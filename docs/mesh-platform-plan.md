@@ -1,0 +1,551 @@
+# OzmaOS mesh platform — repository and delivery plan
+
+## Purpose
+
+OzmaOS is Ozma's reference implementation at the operating-system layer. It
+defines and demonstrates robust OS-level contracts for mesh membership,
+capability/resource discovery, leases, workload lifecycle, storage and native
+application APIs. It is not required to be one universal distribution or image:
+multiple builds may target different hardware, product classes, base operating
+systems and runtime combinations while implementing the same applicable Core
+contracts.
+
+This is a platform plan, not a promise that every device can run every workload
+or render every interface. A speaker, vacuum, PC, Raspberry Pi, TV, or embedded
+board can participate in the same mesh, advertise its actual capabilities, and
+receive work only when the required capability, policy, and local implementation
+are present. “Any function in the mesh” means composable mesh roles, not
+fabricated hardware support or unsafe remote privilege. Multiple OzmaOS builds
+are expected; consistency comes from shared, versioned contracts and
+conformance tests rather than a single image.
+
+## Reference Core and build-family model
+
+OzmaOS defines a robust logical Core contract, implemented by one or more
+qualified build families. A build family is a coherent combination of boot
+chain, base OS, kernel, drivers, update/recovery mechanism, Core services,
+runtime adapters and device profile. Builds may share Rust crates and SDK
+schemas without sharing an identical root filesystem or package manager.
+Each publishes a versioned capability manifest and runs the shared applicable
+conformance suites described in
+[`build-families-and-conformance.md`](build-families-and-conformance.md).
+
+Examples include an embedded appliance image, an edge-compute image, a full
+desktop/PC image, a TV/media-centre image, and constrained integrations that
+run an Ozma agent on a vendor OS. A desktop-class OzmaOS build should be a
+credible replacement for a general desktop OS, while focused builds may
+replace systems such as MagicMirror-style dashboards or LibreELEC-style media
+centres. These are separate product profiles over shared Ozma contracts, not
+assumptions that all devices run the same image. A build advertises exactly
+which Core and SDK capabilities it implements; conformance is per capability
+and version, not one blanket claim.
+
+On capable machines, OzmaOS Core is the robust host foundation and workloads
+are independently managed guests. The following invariants apply to builds
+that claim the corresponding capability:
+
+- **Immutable active Core:** the running system image, including kernel, base
+  services, drivers and Core binaries, is not modified in place. Updates build
+  and verify a new image/deployment, then switch through a supported boot
+  mechanism. Mutable configuration is small, schema-versioned and explicitly
+  outside the image; it cannot silently replace executable Core files.
+- **Recoverable image update:** capable machines use two bootable image slots or
+  equivalent bootloader-managed deployments. Stage and verify the inactive
+  image, boot it as a trial, and mark it healthy only after defined Core and
+  device checks. Failed health, interrupted writes or failed boot roll back to
+  the last known-good image. The exact A/B mechanism is platform-specific and
+  must be qualified per board. The boot/update transaction includes signed
+  metadata, image verification, trial state, health evidence and explicit
+  commit/rollback; merely writing an inactive slot is not sufficient.
+- **Declarative, identifiable generations:** each Core generation is a signed,
+  inspectable closure of kernel, base services, drivers/modules, policy/schema,
+  SDK/broker versions and provenance. Build inputs and resulting artifacts are
+  content-addressed where practical. Active, trial, fallback and recovery
+  generations are protected roots and cannot be garbage-collected.
+- **Workload separation:** arbitrary supported workloads are installed,
+  updated, restarted and removed independently of Core. They cannot mutate the
+  active Core image and receive only declared storage, device, network and
+  process capabilities through a workload-specific namespace. Persistent
+  workload data is separately managed; Core-image rollback does not silently
+  roll back data, and schema migration/compatibility is explicit.
+- **Core is independently useful:** with no optional workloads installed, Core
+  can boot, discover and describe the device, expose local diagnostics, recover
+  or establish mesh membership, receive authorized system updates, and report
+  health. Core availability must not depend on the workload being supervised.
+- **Mesh-authenticated disk unlock:** capable Core builds support encrypted
+  persistent storage whose normal boot can be authorized by an authenticated
+  mesh identity, avoiding repeated passphrase entry when policy permits. Mesh
+  authentication authorizes a device-bound key operation; it does not send or
+  expose a reusable disk key to the network. Offline recovery and local unlock
+  paths remain explicit and tested.
+- **User-authenticated vaults:** desktop-class builds may keep user profile/home
+  data encrypted and locked after machine/Core boot until that user
+  authenticates, in a ChromeOS-style separation of system boot from user data.
+  Machine mesh identity, local user authentication, and per-app volume grants
+  are separate authorization layers; mesh membership alone cannot unlock a
+  user's private vault.
+- **Append-only bounded logs by default:** system and workload logs are written
+  as append-only records into bounded circular stores with explicit per-class
+  quotas, retention, rotation and backpressure policy. They do not grow without
+  bound or silently consume storage reserved for persistent data or updates.
+  Export is explicit and policy-authorized; secrets and sensitive device/user
+  data are redacted or excluded before persistence/export.
+- **Honest integrity claims:** append-only describes the normal write interface,
+  not cryptographic tamper-proofing. If tamper evidence is enabled, chain or
+  sign records/checkpoints with protected keys, report gaps/overwrites and
+  distinguish local integrity from remote durable receipt. Circular overwrite
+  is expected and observable; logs are not an audit archive unless a separate
+  retention/export guarantee exists.
+- **Explicit development mode:** capable machines may be installed or switched
+  into a clearly marked development profile that permits read/write Core
+  mutation, custom kernels/modules, local builds, unsupported runtimes and
+  experimental settings. This is an intentional escape hatch for users who
+  want to tinker, optimize, or break their setup—not a production guarantee.
+  Development mode has visible boot/login/status warnings, records the active
+  Core generation and unsupported changes, and provides documented recovery or
+  reinstall paths. It must never be enabled remotely or silently by an app.
+
+Immutable/A/B Core is a production build-profile requirement where the hardware
+and boot chain support it, not a requirement that every development image or
+vendor-OS integration use the identical mechanism. A constrained appliance may
+implement mesh identity, capability reporting and safe device APIs without
+hosting arbitrary workloads. Such an integration is an OzmaOS reference
+profile, not falsely described as the full capable-host Core.
+Development mode is separate from both the immutable production profile and
+developer workloads inside an isolated sandbox. The user explicitly chooses
+the risk boundary. A development image may disable verified-rootfs enforcement
+or modify Core, but accurately reports which protections remain. Disk
+encryption, account isolation and backup/recovery stay independently
+configurable. Returning to protected production mode may require a clean image
+reinstall and explicit user-data migration; mutable Core state cannot be made
+trusted by flipping a mode flag.
+Detailed log storage, privacy and integrity policy is specified in
+[`logging-and-retention.md`](logging-and-retention.md).
+Comparative lessons from NixOS, Plan 9, ChromeOS, OpenWrt, Kubernetes, Nomad,
+Borg, Akka Cluster and image-based Linux systems are in
+[`architecture-comparative-review.md`](architecture-comparative-review.md).
+
+## Inspiration and design constraints
+
+Ozagia's resource system is a useful precedent for four separable layers:
+
+1. observe resources read-only and preserve unknown values;
+2. perform admission against explicit requests and reserve headroom;
+3. enforce budgets with the strongest available local kernel primitive;
+4. report the enforcement mode and fallback reason rather than overclaiming.
+
+OzmaOS extends this from local jobs to a federated resource graph. The graph is
+the desired/observed model and coordination index; it is not itself a distributed
+lock manager or an authority to run code. Leases are explicit, bounded, and
+fenced; each node remains the final enforcement point.
+
+Constraints:
+
+- Rust is the production implementation language. Shell is limited to bootstrap,
+  image assembly, and diagnostics; Python is not a runtime dependency.
+- Userspace Rust remains the reference path. Kernel features are optional
+  accelerators or isolation/enforcement mechanisms with capability probes and
+  safe fallback.
+- No remote root shell or ambient device control. A mesh grant is scoped by
+  operation, resource, identity, policy, and expiry.
+- Unsupported or unknown resources are visible as unknown/unsupported, never
+  silently mapped to a weaker capability.
+- Compute implementation is pluggable. Containers, VMs, microVMs, native
+  services, WASM, and device-native actions are implementation choices behind a
+  common workload contract, not one mandatory runtime.
+
+## Repository boundary
+
+New repository name: **`ozmaos`**. The local path `/applications/data/projects/ozmaos`
+is currently unused. Confirm organization, visibility, and remote before
+publishing it.
+
+Initial workspace boundaries:
+
+- `ozmaos-core`: node identity, boot/session lifecycle, capability and health
+  model, signed local configuration, policy hooks, stable extension contracts.
+- `ozmaos-agent`: native mesh membership, discovery, authenticated control
+  plane, reporting, placement requests, local lease enforcement and telemetry.
+- `ozmaos-resource-graph`: typed resource/topology graph, provenance,
+  observations, desired state, snapshots, and graph query interfaces. Keep graph
+  storage behind a trait so single-node SQLite, local files, and mesh replicas
+  can evolve independently.
+- `ozmaos-lease`: lease schema, issuance validation, renewal, expiration,
+  fencing tokens, revocation, idempotency, and crash recovery.
+- `ozmaos-workload`: portable workload declaration and lifecycle contract,
+  independent of container/VM/native backend.
+- `ozmaos-process`: backend-neutral process/workload lifecycle state machine,
+  supervisor adapter contract, durable reconciliation and process-tree
+  ownership. Native process supervision is not treated as a thin wrapper over
+  one host service manager.
+- The existing Ozma SDK owns the versioned native-app API and bindings for mesh identity,
+  capability/resource discovery, workload intent, storage requirements and
+  authorized volume handles. The SDK is the supported application boundary;
+  applications must not need OS-internal graph or privileged storage APIs. The
+  core app APIs/libraries must also have implementations for Windows and macOS
+  (and other supported host OSes) so an Ozma app can run portably outside an
+  OzmaOS image when its required capabilities are available there.
+- `ozmaos-runtime-*`: separate adapters for OCI containers, VM/microVM, native
+  services, WASM where applicable, and device-specific actions. Do not force a
+  low-end embedded image to include desktop or VM machinery.
+- `ozmaos-image`: reproducible image definitions, board manifests, SBOM,
+  signing, update channel metadata, and image qualification records.
+- `ozmaos-ui-*`: optional TV/desktop/operator surfaces; UI processes are mesh
+  workloads, not privileged operating-system control planes.
+
+The initial repository should contain the shared architecture contracts,
+schemas, capability conformance suite, and build-family manifests before broad
+runtime implementation. Start with one executable reference build, but keep
+its image/base OS as one profile rather than defining the whole project. Existing
+Ozma crates should be consumed through explicit versioned APIs; avoid copying
+mesh protocol, crypto, auth, or device contracts.
+
+All platform capabilities intended for native applications—including storage
+characteristics and lifecycle—must be exposed through the versioned OzmaOS SDK.
+See [`sdk-and-native-apps.md`](sdk-and-native-apps.md) for the contract boundary
+and compatibility strategy. Process creation, readiness, health, shutdown,
+recovery, and backend capability negotiation are specified in
+[`process-and-runtime-management.md`](process-and-runtime-management.md).
+
+## Native mesh membership
+
+An OS node is a normal Ozma mesh member with an OS-specific agent profile. On
+enrollment it proves node identity, negotiates protocol/version and capabilities,
+receives scoped policy, and publishes signed observations. Mesh placement remains
+advisory until a node's local admission controller accepts a specific workload.
+
+Minimum integration contracts:
+
+- reuse Ozma identity, enrollment, node/mesh protocol, crypto, revocation, and
+  discovery; define explicit compatibility gates rather than parallel trust;
+- advertise stable device identity separately from replaceable hardware
+  observations and image identity;
+- carry capability versions, evidence/provenance, freshness, and confidence;
+- require mutual authentication and end-to-end confidentiality for control;
+- authorize actions by signed policy and a scoped lease, not by mesh membership
+  alone;
+- support offline operation: existing local policy and unexpired lease behavior
+  are deterministic without a controller, and expiry fails closed for new
+  allocations;
+- make lifecycle events and resource accounting observable through the existing
+  mesh health/diagnostic path without exposing secrets or raw command arguments.
+
+Disk-unlock integration is a separate high-risk authorization surface. The
+enrolled device proves possession of a hardware-protected identity key, and an
+authorized mesh authority issues a short-lived, nonce-bound unlock authorization
+to the local trusted boot/unlock component. The device-bound key protector
+releases/decrypts the volume key locally; the authority never receives the
+volume key. Enrollment, mesh authentication, operator recovery, and data-key
+rotation are distinct workflows and must have separate policy/audit events.
+On desktop builds, user-vault unlock is a separate flow bound to local user
+authentication and session isolation; a device-level mesh grant cannot
+impersonate the user. Full details and acceptance tests are in
+[`mesh-authenticated-disk-unlock.md`](mesh-authenticated-disk-unlock.md).
+
+## Resource graph and lease model
+
+Represent at least these typed entities:
+
+- `Node`, `Device`, `Capability`, `ResourcePool`, `Workload`, `Placement`,
+  `Lease`, `Policy`, `Image`, `Runtime`, `Observation`, and `Evidence`.
+- Edges such as `has_device`, `provides`, `attached_to`, `depends_on`,
+  `placed_on`, `reserves`, `authorized_by`, `observed_by`, and `derived_from`.
+- Quantities include CPU shares/cores, memory, storage and I/O, accelerators,
+  network bandwidth, power budget, thermal envelope, display/audio/input paths,
+  and device-specific slots. Every quantity has a unit, source, timestamp,
+  validity interval, and uncertainty where relevant.
+- Storage is modeled beyond free capacity: media/device identity, topology and
+  failure domain, usable capacity, block/sector geometry, filesystem and mount
+  capabilities, read/write performance observations, latency distributions,
+  I/O limits, health/wear/temperature signals where available, encryption and
+  key status, trim/discard, snapshot/clone and replication capabilities, and
+  persistence class. Each field is independently supported, measured,
+  advertised, stale, or unknown; no unsupported characteristic is inferred.
+
+Lease safety properties:
+
+- A lease names the owner/tenant, workload digest, exact resource set and
+  quantities, permitted operations, policy digest, issuer, node, issue/expiry
+  times, renewal window, and monotonically increasing fencing token.
+- A node grants a lease only after local admission. A coordinator's graph view
+  is not sufficient evidence of available capacity.
+- Leases are short-lived, renewable, revocable, idempotent, and bound to
+  workload/image identity. Clock uncertainty is accounted for; expiration uses
+  conservative bounds.
+- V1 assigns one issuing authority per exclusive resource, keyed by canonical
+  backing ID across mount aliases and nodes. The backend persists the highest
+  accepted authority generation and grant counter independently of the issuer's
+  journal. After restore or issuer transfer, halt issuance until the backend
+  fences prior sessions and confirms a strictly newer generation. If both
+  histories are uncertain, quarantine for operator recovery. No disconnected
+  peer elects itself issuer; unrelated local nonexclusive work may continue.
+- Every backend checks the current fencing token before starting, mutating, or
+  stopping a workload. Stale commands cannot regain a resource after expiry or
+  reassignment.
+- Expiry ends authorization. For exclusive resources record `expired → fenced
+  → safe_to_reassign`: the storage service, device broker or other enforcement
+  point must durably reject the old epoch on **existing and new** access and
+  drain outstanding effects before releasing capacity. Lost acknowledgements,
+  partitions and restarts leave the resource held until reconciliation. If the
+  backend cannot confirm a fence, automatic reassignment is unsupported.
+- Preemption is policy-defined and workload-class-specific; no silent killing
+  of user desktop sessions or safety-critical device work.
+
+Graph facts must distinguish `desired`, `observed`, `reserved`, and `effective`.
+Observation freshness and provenance are queryable. Graph replication is
+eventual; lease safety comes from authority, fencing, and local enforcement,
+not graph consistency assumptions.
+
+At mesh scope, distinguish desired workload count, placement proposal, issued
+lease, local instance state, and reported observation. The controller may
+propose placement, but local admission and execution remain node-owned. Heartbeat
+loss is suspicion, not proof that an instance stopped; partition replacement
+requires workload-specific duplicate-execution safety or a backend-enforced
+fence.
+
+Core reconciliation is declarative: desired signed generation/configuration is
+resolved to a digest, previewed, capability-checked and applied with durable
+operation state. Observed drift is reported separately; it does not silently
+rewrite desired state. Workload namespaces are constructed from granted
+capabilities before start. Core rollback and workload-data compatibility are
+separate, explicitly planned transactions.
+
+Storage discovery, nested backing/presentation layers, network reachability,
+IOPS, metadata overhead, deduplication, reflinks, placement, and volume
+lifecycle are specified separately in
+[`storage-and-data-plan.md`](storage-and-data-plan.md). Capacity, I/O
+reservations, device health, persistence, and data placement are distinct
+resources and constraints; a free-space figure alone is not a placement signal.
+
+## Workload contract and heterogeneous roles
+
+Portable workload intent should declare an image/artifact digest, entrypoint or
+device action, resource requests/limits, required capabilities, placement
+constraints, network identity, persistent-data needs, health/readiness contract,
+update policy, and security profile. Separate intent from backend-specific
+implementation details.
+
+Persistent-data intent must additionally specify capacity and growth bounds,
+read/write and latency needs, persistence and durability class, sharing mode,
+retention/backup expectations, data classification, encryption/key policy,
+locality/region constraints, and whether migration or replication is allowed.
+The storage planner may reject a workload if any required property is unknown.
+
+Initial abstract workload classes:
+
+- **Compute service:** container, VM/microVM, native process, or WASM module.
+- **Interactive surface:** full desktop session, TV/10-foot UI, browser/kiosk,
+  dashboard/home surface, media-centre shell, or remote display endpoint.
+- **Media/device service:** audio output, camera, display, input, sensor, or
+  actuator with explicit capability and ownership contracts.
+- **Appliance function:** vacuum/robot/device-native operation exposed as a
+  constrained service with safety interlocks, not arbitrary code execution.
+
+Examples by device class (profiles must describe actual hardware):
+
+- Speaker: audio sink/source, wake/sleep and power budget; may host a small
+  service or voice UI only if CPU/memory and privacy policy allow.
+- Vacuum: robot/device-native actions, sensors, charging and safety state;
+  typically a low-power endpoint, not a general container/VM host.
+- PC: desktop/TV UI, containers, VMs, media processing, and mesh services, gated
+  by available resources and user consent.
+- Raspberry Pi / embedded board: appliance or edge compute roles with board,
+  thermal, storage, and accelerator constraints; optional lightweight runtime.
+- TV: interactive display client and media endpoint; compute hosting is optional
+  and profile-dependent.
+
+“Standard PC stuff” should be available in the full desktop build family as
+composable desktop/session workloads. Focused appliance builds may instead
+provide dashboard/media-centre experiences (e.g. MagicMirror-/LibreELEC-like
+roles) without carrying a full desktop stack. The same Ozma apps should target
+the portable SDK and declare capabilities; build-family UI shells and host
+integrations are presentation/runtime layers, not app-specific forks.
+
+## Prefab image strategy
+
+Prefab means a reproducible, signed base image plus a device profile and
+first-boot enrollment—not one giant image with all roles enabled.
+
+Image families:
+
+1. **Mesh appliance** — minimal read-only/atomic Linux base, Rust mesh agent,
+   device capability services, secure update, diagnostics, no container/VM
+   runtime by default.
+2. **Edge compute** — appliance base plus resource controls and one lightweight
+   runtime; container backend only on qualified boards.
+3. **PC desktop** — general Linux base with a complete interactive desktop,
+   normal PC applications, media/device integrations, containers and optional
+   VM/microVM backend.
+4. **TV / media centre** — focused 10-foot shell, remote-control/input model,
+   media pipelines and optional local apps; does not require the full desktop.
+5. **Developer/reference image** — broader diagnostics, development toolchain,
+   experimental backends, and an explicit Core read/write development-mode
+   option; never the production default. Prefer immutable Core plus isolated
+   dev workloads for ordinary development, and enable Core mutation only by
+   deliberate choice.
+
+Each board prefab declares boot chain, kernel/config, modules and firmware,
+device tree, storage layout, secure boot/signing status, update/rollback
+mechanism, runtime adapters, capability evidence, resource budgets, known
+limitations, and qualification tests. Produce an SBOM, build provenance, image
+digest, and signed release metadata. Start with QEMU and one supported Pi/board;
+add speaker/vacuum/TV profiles only where hardware and vendor update paths are
+known.
+
+### Provisional base-OS recommendation
+
+Use **Fedora IoT / rpm-ostree as the first appliance-image prototype**, subject
+to validating current board support, kernel configuration, update lifecycle,
+and the custom Ozma QUIC kernel module integration. The image-based model gives
+transactional deployment/rollback while retaining a conventional Linux
+userland and a comparatively direct path to Rust services, OCI runtimes, and
+optional VM tooling. Keep the OzmaOS SDK and runtime contracts independent of
+rpm-ostree so this is a build/update backend choice, not an app API dependency.
+
+Do not make the same image serve every product class. Keep PC/desktop profiles
+separate, and treat speaker/vacuum/vendor appliances as board-specific ports
+only when boot, driver, update, recovery, and support ownership are qualified.
+Ubuntu Core is a serious alternative for tightly controlled appliance SKUs
+where its strict confinement, signed transactional snaps, certified hardware,
+and Canonical lifecycle/support model fit; its snap-centric application model
+must be evaluated against OzmaOS's backend-neutral SDK and container/VM goals.
+Debian stable remains useful for development/reference and compatibility
+testing, but should not be the production appliance image unless OzmaOS supplies
+and qualifies its own immutable update/rollback and recovery system.
+
+This is a prototype recommendation, not a release commitment. The Phase 0 gate
+must compare Fedora IoT, Ubuntu Core, and a Debian-based custom image against the
+same board, storage, update, recovery, SDK, service-supervision, container/VM,
+kernel-module, licensing, and long-term maintenance criteria. See
+[`base-os-evaluation.md`](base-os-evaluation.md) for the decision matrix and
+sources.
+
+Prefab storage policy must distinguish boot/system, application, user, and
+scratch data; report removable/flash/eMMC/NVMe/network storage separately; and
+declare wear-aware write budgets, encryption/key recovery, update rollback
+space, and behavior when a device is absent or unhealthy. Minimal appliance
+images must not assume a disk-backed volume or advertise persistence they cannot
+provide.
+
+## Delivery phases and gates
+
+### Phase 0 — decisions and contracts
+
+- Confirm repository name/owner/visibility and supported base OS/update model.
+- Map existing Ozma identity, mesh protocol, node capabilities, authorization,
+  and revocation contracts; mark reuse vs gaps.
+- Map each exclusive resource to its single v1 issuer and enforcement point.
+- Define schemas for capabilities, observations, workload intent, and lease.
+- Define storage observation/volume/reservation schemas and characterize one
+  virtual disk plus one real target device without destructive benchmarking.
+- Gate: threat model, protocol compatibility plan, and explicit non-goals
+  approved before runtime control is implemented.
+
+### Phase 1 — repo skeleton and simulated mesh
+
+- Create Rust workspace, CI, supply-chain policy, schema fixtures, and docs.
+- Define build-family/profile manifests, Core capability/version declarations,
+  and a shared conformance suite so multiple builds can differ without
+  fragmenting the SDK or mesh contracts.
+- Implement graph model, lease validation/state machine, admission interface,
+  and in-memory/fault-injected fake devices.
+- Exercise expiry, renewal, revocation, clock skew, duplicate messages,
+  partitions, stale graph, stale fencing tokens, crash/restart recovery, and
+  double-allocation attempts.
+- Gate: deterministic simulation proves no exclusive resource gets two valid
+  owners and no stale lease can restart a workload.
+
+### Phase 2 — first capable-host reference build
+
+- Integrate with Ozma mesh identity/control contracts and publish health,
+  resources, capabilities, and provenance.
+- Select one capable host platform as the first runnable build family; this is
+  the reference implementation, not a constraint that all future builds use
+  the same base OS, image layout, or service manager.
+- Implement local lease enforcement and safe process/native-service backend;
+  cgroup v2 resource limits where delegated, explicit fallback otherwise.
+- Implement the backend-neutral workload lifecycle state machine, durable
+  reconciliation, readiness and restart budget before adding more runtime
+  adapters.
+- Add dry-run plan, operator UI/CLI, audit events, and graceful offline behavior.
+- Define development install/activation, visible mode reporting,
+  unsupported-capability audit, and recovery/reinstall workflow separately
+  from production image updates.
+- Gate: unprivileged test suite plus disposable VM tests; no host-root action by
+  default.
+
+### Phase 3 — workloads and abstractions
+
+- Define backend-neutral lifecycle and artifact contract.
+- Add OCI container adapter; add VM/microVM adapter separately where supported.
+- Implement and test core SDK libraries on Windows and macOS, with native
+  adapters for storage, process lifecycle, device discovery, logs and networking;
+  report host capability differences instead of forcing Linux semantics.
+- Prove equivalent admission, identity, health, update, stop, and cleanup
+  semantics across backends. Keep unsupported constraints explicit.
+- Gate: backend conformance suite and workload portability fixture.
+
+### Phase 4 — first qualified build families
+
+- Build a QEMU reference and one embedded-board image with reproducible
+  pipeline, signed updates, rollback, SBOM, and qualification report; record
+  exactly which Core capabilities each profile implements.
+- Bake off the provisional Fedora IoT base against Ubuntu Core and a
+  Debian-based custom image on the selected first board; do not freeze a
+  production base until hard gates in `base-os-evaluation.md` pass.
+- Qualify separate PC-desktop and TV/media-centre builds; keep the desktop
+  replacement goal explicit while allowing smaller appliance UI profiles.
+  Validate normal desktop duties (users/sessions, apps, graphics, audio,
+  networking, updates, accessibility, peripherals, sleep/resume and recovery),
+  not just launching an Ozma dashboard.
+- Add hardware-specific speaker/vacuum integrations only through bounded
+  device-control APIs and vendor safety review.
+- Gate: image boot/update/recovery, secure enrollment, lease expiry under
+  disconnect, resource pressure, and hardware capability tests.
+
+### Phase 5 — mesh placement and heterogeneous operations
+
+- Add graph-based candidate ranking, capacity reservations, fair-share policy,
+  topology/latency/power-aware placement, and federated resource views.
+- Keep final admission local and lease acquisition atomic/fenced.
+- Test partitions, coordinator failure, node reboot, noisy telemetry, device
+  hotplug, overcommit, preemption, and rollback across multiple nodes.
+- Gate: multi-node qualification with measurable SLOs and audited safety cases.
+
+## Explicit non-goals for the first release
+
+- No universal “run anything anywhere” promise.
+- No distributed graph treated as a lock or source of instantaneous truth.
+- No remote root shell, unrestricted actuator commands, silent preemption, or
+  execution merely because a node joined the mesh.
+- No mandatory container/VM layer on speaker, vacuum, or minimal embedded
+  profiles.
+- For now OzmaOS-managed Linux images ship a pinned **linux-next kernel with
+  kernel QUIC**. The distribution choice is a userspace choice. Record the
+  exact next tag and commit, board config, UAPI and matching userspace TLS
+  helper; ship the kernel and signed QUIC module in the same Core generation.
+  Gate promotion on the mesh dashboard status subscription: the OzmaOS endpoint
+  must use kernel QUIC; authorize its peer for this subscription using the
+  enrolled mesh identity and current trust/revocation policy. Preserve all
+  required pin, TLS profile and ALPN checks. If the kernel/helper cannot enforce
+  these, the gate is blocked. Exercise kernel↔userspace in both endpoint roles,
+  reject wrong/revoked peers before status delivery, and record module presence,
+  policy support and actual negotiated backend separately. Require stream and datagram exchange
+  on the booted image and after rollback. A skipped test or userspace fallback
+  cannot pass this gate. Keep userspace QUIC for sessions whose trust policy
+  the kernel path cannot enforce. Native Windows/macOS SDK hosts retain their
+  own kernels.
+- No image release for boards without reproducible builds, update/recovery path,
+  and a documented owner.
+
+## Decisions needed before repository creation
+
+1. Repository name `ozmaos` is confirmed.
+2. Confirm GitHub organization/owner and public/private visibility.
+3. Validate the provisional Fedora IoT/rpm-ostree first-image recommendation
+   against Ubuntu Core and a Debian-based custom image; choose update and
+   rollback ownership.
+4. Identify the durable fencing backend for the first shared test volume.
+5. Select the first capable-host reference profile and embedded board, and
+   decide whether the full desktop replacement build is included in the first
+   release milestone or follows the appliance reference.
