@@ -541,7 +541,8 @@ provide.
 ## Decisions needed before repository creation
 
 1. Repository name `ozmaos` is confirmed.
-2. Confirm GitHub organization/owner and public/private visibility.
+2. GitHub repository `ozmalabs/ozmaos` is public and initialized with the
+   architecture plan; implementation scaffold and maintainers remain to be set.
 3. Validate the provisional Fedora IoT/rpm-ostree first-image recommendation
    against Ubuntu Core and a Debian-based custom image; choose update and
    rollback ownership.

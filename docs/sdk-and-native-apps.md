@@ -46,6 +46,13 @@ supported profiles, confirm one common choice and bind it to the channel.
 Reconnect after an upgrade requires fresh agreement. Never guess a codec from
 payload length or silently weaken a required capability to make a profile fit.
 
+Define canonical bytes before hashing a binding: canonical schema encoding,
+field ordering, integer widths/endianness, normalization rules, unknown-field
+policy, and digest algorithm/domain separator. Golden binding fixtures contain
+the exact canonical bytes, digest, required-feature set, selected profile and
+channel/session context. Both endpoints verify the same digest before payload
+use; no native ABI struct bytes or implementation-specific serializer output.
+
 Example: a dashboard indicator update has three required booleans: `online`,
 `muted`, `charging`. In `flags-v1`, these occupy bits 0, 1 and 2 respectively;
 bits 3–7 must be zero. `(true, false, true)` is exactly `0x05`: one payload
@@ -59,6 +66,9 @@ Conformance: compare full and packed implementations for all eight tuples;
 reject the other 248 byte values, empty and trailing input. Exercise static
 mismatch, dynamic no-match and a newer schema with a required field. Measure
 payload bytes and peak working memory independently on a constrained target.
+Also match delivery behavior: delayed/duplicate datagram snapshots cannot
+overwrite a newer value; a subscription-generation change forces a complete
+snapshot; event-feed gaps are visible and resynchronized.
 
 Bind delivery semantics in the profile digest. Indicators are replaceable
 snapshots: on one ordered stream per subscription a one-byte framed payload
@@ -81,7 +91,15 @@ or exhausted capacity is an operational error, never silent ephemeral storage.
 Portability means unchanged app source and manifest with platform-native builds,
 not identical machine code. Gate v1 on the same dashboard saving settings,
 restarting and reading them on protected QEMU Core and a native non-Linux
-broker. Publish per-host results; certify the other desktop host separately.
+broker. For this row name the host and backend explicitly (v1 target: Windows
+11, native process and local authenticated broker IPC). Publish per-host
+results; qualify macOS separately before claiming that host.
+
+The portable fixture must exercise the whole proposed baseline on each host:
+authenticated application context, capability negotiation (including missing
+required and absent optional capabilities), settings commit/reopen, bounded log
+quota/drop reporting, and typed denial. “Two hosts consume the manifest” alone
+is not a conformance result.
 
 For a single settings record, `accepted` means queued; only `committed(revision)`
 acknowledges atomic, durable replacement under the declared storage failure

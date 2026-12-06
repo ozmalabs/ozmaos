@@ -1,30 +1,114 @@
-# Reference build: dashboard from boot to recovery
+# Bounded reference-build plan: dashboard to recovered Core
 
-Target: one QEMU Linux Core, one dashboard, one non-Linux SDK host, one
-exclusive volume. This is the first executable slice of the broader [platform
-roadmap](mesh-platform-plan.md). Tasks below are planned, not passed.
-Take one row at a time in the owning repository. Record revision, exact build
-and test commands, fixture or image digest, expected/observed result and
-pass/fail/blocked. Stop when the row passes or a prerequisite is missing;
-open a separate task for missing upstream support. Simulator results cannot
-close guest, native-host or hardware gates.
+## Scope and execution rules
 
-| Stage/task | Depends on | Deliverable and exit test |
+Prove one narrow slice: a dashboard app with a compact status protocol and one
+private setting, running on a QEMU OzmaOS Linux Core and a named Windows host;
+the Core status subscription is forced through kernel QUIC. Then interrupt a
+Core update and prove authorized recovery and setting readback. This is a
+reference slice, not a physical-board or product release.
+
+This repository is architecture/docs only. Canonical SDK/schema and host SDK
+work belongs in [`ozma-sdk`](https://github.com/ozmalabs/ozma-sdk); QUIC adapter,
+TLS trust and live transport tests belong in the Ozma transport repository;
+kernel/image work belongs in the selected kernel/image build repository. Keep
+issues/PRs there and record their URLs, commit IDs and artifact digests in the
+task report here. Do not fork or copy the SDK contract into `ozmaos`.
+
+At task start, check prerequisites and record one of `ready`, `blocked` (with
+owner/dependency), or `passed`. Stop at blockers; do not replace a missing
+security check with a skip or fallback. Every result includes exact host/guest
+versions, command, source revision, input fixture, artifact digest, expected and
+actual outcome, and retained evidence. Distinguish `model-tested`,
+`guest-tested`, `native-host-tested`, `kernel-path-security-qualified`, and
+`physical-board-qualified`; one label never implies another.
+
+**Current prerequisite status (2026-12-06): BLOCKED before 0A/0B.** This repo
+has no implementation workspace or CI yet. `ozmalabs/ozma-sdk` exists, but
+needs an assigned SDK owner/PR before its contract can be changed. The Ozma
+monorepo checkout has unrelated dirty work and is not to be modified by these
+tasks. No linux-next commit/config, matching kernel QUIC module/helper, module
+signing pipeline, or QEMU Core image pipeline has been selected. Create owning
+issues and record URLs/revisions first. Recheck this list at each task start;
+do not report plan rows as executed merely because fixtures were written.
+
+## Frozen v1 fixtures
+
+### Portable application fixture
+
+Canonical SDK fixture must contain app ID/digest, authenticated app context,
+required/optional capability request, status subscription, one private setting,
+bounded log request and typed denial. It must exercise capability negotiation
+(missing required rejects before side effects; missing optional is explicit),
+settings `accepted` vs `committed(revision)`, revision lookup after lost reply,
+bounded-log drop/quota event, and typed access denial. Same source and manifest;
+native builds per host.
+
+### Compact status wire fixture
+
+`flags-v1`: `online=bit0`, `muted=bit1`, `charging=bit2`; bits 3–7 MUST be zero.
+Exact payload for `(true,false,true)` is `0x05`. Bind canonical schema bytes,
+field ordering, widths/endianness, unknown-field policy, required feature set,
+profile ID/revision, digest algorithm/domain separator, delivery semantics and
+channel/session context. Pin byte-for-byte binding and digest vectors in the
+SDK. Never hash native struct layout or serializer-dependent output.
+
+`indicator-snapshot-v1` means latest state wins. Stream binding is ordered. The
+datagram envelope carries subscription generation and sequence. Fixture sends,
+in order: `(gen 1, seq 7, 0x01)`, `(1,9,0x05)`, duplicate `(1,9,0x05)`, delayed
+`(1,8,0x02)`, old generation `(0,99,0x03)`. Expected: accept first two; mark
+duplicate idempotent; reject last two as stale; visible state remains `0x05`.
+New generation begins with an explicit full snapshot. Event-stream profiles
+report gaps and require resync. A side-effecting command is not a snapshot: it
+requires a request ID and durable deduplication at the effect boundary or
+returns `outcome_uncertain`; it is never blindly retried. Equal payload encodings
+with incompatible delivery semantics do not bind.
+
+### Kernel transport trust profile
+
+Before implementing a live gate, publish a versioned profile specifying:
+
+- which peer identity the pin identifies and how it binds to authenticated TLS;
+- exact certificate/public-key pin type, rotation overlap and revocation rules;
+- TLS profile, ALPN, server-name rules, stream/datagram policy;
+- subscription authorization claim and exact dashboard status capability;
+- revocation freshness maximum and behavior when the revocation source is stale;
+- negative fixture identities, wrong pins, unauthorized subscription and
+  expected typed errors.
+
+Map each check to code that enforces it. If the kernel/libquic path cannot
+enforce a required check, stop: do not weaken policy or pass the kernel gate.
+
+## Bounded tasks
+
+| ID | Owner / prerequisite | Deliverable and exact exit oracle |
 |---|---|---|
-| 0A — Freeze the app contract | — | In the canonical Ozma SDK, publish one proposed `portable-app/v1` fixture: app identity, status subscription, one private settings record, bounded logging and typed denial. Two host adapters must consume the same manifest unchanged. Review schema before implementation. |
-| 0B — Pin the transport inputs | — | In OzmaOS image inputs, record retrievable linux-next commit/tag, config, UAPI, module signature, helper revision and the selected Ozma dashboard trust/ALPN profile. Map each required peer-authentication check to the adapter that enforces it. Missing support is a blocker, not a test exception. |
-| 1A — Bind the compact snapshot codec | 0A | SDK: implement static profile binding and eight golden tuples. Reject other byte values, incompatible schemas and delivery modes. For datagrams inject duplicate, delayed and old-subscription packets; final display must reflect the newest snapshot. Dynamic negotiation is a later task. |
-| 1B — Commit one setting locally | 0A | Linux broker: implement atomic replacement and revision lookup for one app-private record. Interrupt before write, before durable commit and after commit/before reply. After restart assert complete old/new value, acknowledged revision retained, failed flush never acknowledged. |
-| 1C — Fence one shared volume | — | Fake backend: two clients, one issuer, two aliases of one pool. Hold an old writer open; expire, partition, restore issuer snapshot, lose fence acknowledgement. New writes cannot overlap; unresolved fencing keeps the reservation unavailable. Verify the 60/40 GiB accounting cases in the storage plan. |
-| 1D — Bind one boot challenge | — | Fake verifier/protector: verify the [unlock exchange](mesh-authenticated-disk-unlock.md). Replay old evidence on a new channel and production evidence on a developer boot of the same device. Both must fail; user vault stays locked. |
-| 2A — Boot the image | 0B | Build one signed QEMU Core generation. Record guest boot identity, actual kernel/module and helper; confirm a kernel socket opens. No performance or session-security claim at this step. |
-| 2B — Qualify the dashboard session | 1A, 2A | Transport/guest: subscribe using forced kernel QUIC on Core and userspace on its peer, then swap roles. Verify stream and datagram snapshots, expected identities and actual backend. Wrong identity, revoked peer, unsupported required policy or silent fallback must never deliver a snapshot. |
-| 2C — Qualify one non-Linux provider | 1A, 1B | Choose Windows or macOS. Build identical dashboard source/manifest for that host; run the same settings interruption, denial and profile fixtures through its native broker. Record per-host durability bounds. The second host gets its own qualification row later. |
-| 3A — Trial and recover an encrypted system | 1B, 1D, 2A | In QEMU stage signed generations A/B and disposable encrypted data. Interrupt each slot/key-policy journal boundary, disconnect verifier, revoke A, and exercise authorized independent recovery. No unauthorized unlock; data retained; distinguish blocked boot from successful fallback. |
-| 3B — Demonstrate the complete slice | 1C, 2B, 2C, 3A | Save and acknowledge a dashboard preference; interrupt an update, recover the prior permitted generation, reopen the saved revision, and repeat forced-kernel session qualification on the recovered image. Retain guest and native-host reports. Run an explicit negative case with the kernel backend unavailable. |
+| **0A — Freeze portable app contract** | `ozma-sdk`; no code until a schema owner reviews | Check in the portable fixture above, canonical serialization/binding vectors, error values, setting revision rules and durability vocabulary (`process_crash`, `host_restart`, `power_loss`). Two adapter harnesses parse the exact same manifest. Missing authenticated-context or required/optional capability semantics blocks. Retain fixture digest and SDK PR/commit. |
+| **0B — Kernel/image feasibility & trust profile** | Ozma transport + kernel/image owners | Record exact retrievable linux-next source URL, commit and hashes; patches; toolchain/container; config; UAPI; module/helper revisions; module signer/trust policy; update owner/cadence; and trust profile above. Test peer must support both endpoint roles. Prove forced-kernel selection fails closed if unsupported. Any pin/TLS/ALPN/revocation requirement without an enforcing adapter blocks 2A/2B; no user-space result substitutes. Retain build provenance and profile vectors. |
+| **1A — Codec/profile conformance** | 0A | Implement `flags-v1`, static canonical binding and specified packet schedule. Assert each packet accept/drop and final `0x05`; reject all other 248 octets, empty/trailing data, mismatched digest/schema/delivery, stale generation and no-common-profile. Property-test full-reference ↔ packed roundtrip and preserve minimized failing traces. Dynamic profile negotiation remains a later task. |
+| **1B — Durable private setting** | 0A; Linux broker owner | Pin monotonic revision and idempotency/request lookup semantics. Inject process death before write, between temp write/flush/rename, after durable commit/before reply, then host restart. Expected old complete revision before commit, new complete revision after acknowledged commit; never partial. Lost reply resolved by request ID/revision. State exact filesystem/backend and flush guarantee. Power-loss claims are separate and require physical fault testing. |
+| **1C — Model one exclusive volume** | `ozmaos` fake backend; no storage vendor dependency | Fake state machine: canonical backing ID merges mount aliases; one issuer; epochs durable separately from issuer journal; old open writer exists. Test expiration, lost fence ack, partition, issuer snapshot restore and transfer. New grant succeeds only after backend rejects old epoch on existing/new handles and drains effects. Otherwise state remains `held/unknown`, not reassignable. Assert capacity fixtures `(60 free,40 unreflected reserved,0 headroom)=20` and `(60,40,40 already reflected,0)=60 GiB. This proves model only, not real backend fencing. |
+| **1D — Unlock protocol model** | Boot/security owner | Fake verifier/protector with named boot profiles: `protected-approved`, `development-mutable`, `unknown`. Verifier issues a one-use challenge; evidence/grant bind challenge, authenticated session, device, generation, measurements, volume and key epoch. Assert replay, wrong session/device/volume, stale policy, revoked generation, and production evidence on mutable boot are denied; no DEK appears in messages/logs. User vault remains locked. Model result is not hardware attestation qualification. |
+| **2A — Reproducible QEMU image** | 0B must pass; image owner and signing test key ready | Build signed Core generation with exact kernel/module/helper tuple. Verify source/build hashes, booted generation, signature and signer enforcement. Negative install: unsigned, wrong-signer and ABI-mismatched module rejected. Socket-open check proves availability only, not transport/security qualification. If image pipeline or signing policy is not available, mark blocked. |
+| **2B — Forced-kernel trust/session gate** | 0A, 0B, 1A, 2A; trust-profile test peers available | In guest, run dashboard status profile with kernel QUIC forced on Core and userspace peer, then swap roles. Correlate each test connection with runtime socket/backend evidence; fail if fallback or proxy handled it. Exercise stream and datagram fixture. Wrong pin, wrong identity, revoked peer, stale revocation, unauthorized subscription, wrong ALPN/profile and unavailable kernel each produce expected denial and **zero delivered status payloads**. Positive result records handshake/trust/backend evidence and actual helper/UAPI digests. No generic echo-only pass. |
+| **2C — Windows 11 native provider** | 0A, 1A, 1B; pin Windows edition/build and storage backend before run | Build same app source/manifest. Run all portable fixture cases: authenticated context, required/optional capability negotiation, static binding, packet schedule, setting commit/reopen/lost reply, bounded log/drop report and typed denial. Record filesystem, API/flush primitive and only the tested crash model. Process termination cannot support a power-loss claim. MacOS remains a distinct, unpassed host. |
+| **3A — Trial update/recovery matrix** | 1B, 1D, 2A; A/B layout, signing keys, recovery medium and offline policy decided | Name boot slots A/B, durable journal records and each persistence boundary. For every boundary inject power-loss simulation before/after write+flush; record booted slot, verifier decision, data integrity and recovery path. Cover authority outage, candidate B approved, A revoked, fallback A still permitted, and neither permitted. Expected: boot only a currently permitted generation; if none, signed recovery while preserving ciphertext; never broaden measurement allowlist. QEMU is crash simulation, not hardware power-cut proof. |
+| **3B — End-to-end reference slice** | 1A–1D, 2A–2C, 3A; real fencing backend only if shared storage is claimed | Seed setting `revision=r1,value=0x05`. Stage signed B; interrupt after trial marker but before commit; with A still permitted, expect A booted, setting `r1/0x05` readable, user vault still locked, and a fresh forced-kernel session passing 2B. When kernel transport is unavailable, expect typed `backend_unavailable`, **zero status payload**, no userspace fallback. If only fake fencing ran, label result `model-tested`, omit shared-volume support claim, and block shared storage promotion. Retain all child artifacts and one pass/blocked matrix. |
 
-**Promotion boundary:** before advertising a physical prefab, repeat the boot,
-power-cut, unlock, fencing (if shared storage is claimed) and transport gates
-on one named board and storage backend. A second distro, second board, VM
-runtime, dynamic codec negotiation and secret-provider integrations are separate
-slices; none is required to debug this first dashboard.
+## Shared-storage promotion subgate
+
+Before any build advertises shared exclusive volumes, choose one actual backend
+and prove 1C against its persistent fence semantics, open-handle revocation,
+restart/restore behavior and failure modes. Until then, support only local
+single-node volumes or nonexclusive read-only sharing with an explicit contract.
+Never infer backend fencing from the fake model.
+
+## Promotion boundary and reports
+
+The reference slice is guest-tested only. Before advertising a physical prefab,
+repeat relevant boot/power-cut, hardware protector, fencing and transport gates
+on a named board/backend. Each report lists independent statuses for
+`model-tested`, `guest-tested`, `native-host-tested`,
+`kernel-path-security-qualified`, and `physical-board-qualified`; include exact
+unpassed/blocked rows. A second Windows/macOS host, dynamic negotiation,
+secrets providers, other boards/distros and VM runtime are separate tasks.
