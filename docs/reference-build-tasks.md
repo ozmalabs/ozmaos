@@ -24,13 +24,32 @@ actual outcome, and retained evidence. Distinguish `model-tested`,
 `physical-board-qualified`; one label never implies another.
 
 **Current prerequisite status (2026-12-06): BLOCKED before 0A/0B.** This repo
-has no implementation workspace or CI yet. `ozmalabs/ozma-sdk` exists, but
-needs an assigned SDK owner/PR before its contract can be changed. The Ozma
-monorepo checkout has unrelated dirty work and is not to be modified by these
-tasks. No linux-next commit/config, matching kernel QUIC module/helper, module
-signing pipeline, or QEMU Core image pipeline has been selected. Create owning
-issues and record URLs/revisions first. Recheck this list at each task start;
-do not report plan rows as executed merely because fixtures were written.
+has no implementation workspace or CI yet. Read-only SDK review confirms
+`ozmalabs/ozma-sdk` lacks the portable-app identity/context, capability
+negotiation, settings commit/recovery, bounded logging and typed denial
+contract. A clean independent checkout is available at
+`/applications/data/projects/ozma-sdk`, fast-forwarded to `c9d29a2` on
+2026-12-06; the parent Ozma submodule remains at its recorded older gitlink.
+The SDK identifies canonical schemas and requires owner review/PR; its existing
+application-graph schema is for display/window state, not app packaging. No
+contract change was made. 0A requires the schema owner to decide new schema vs
+extension, review semantics, then approve an SDK PR. The Ozma monorepo checkout
+has unrelated dirty work and is not to be modified by these tasks. No linux-next commit/config,
+matching kernel QUIC module/helper, module signing pipeline, or QEMU Core image
+pipeline has been selected. Create owning issues and record URLs/revisions
+first. Recheck this list at each task start; do not report plan rows as executed
+merely because fixtures were written.
+
+**0B inspection result:** the inspected Ozma transport adapter is explicitly a
+stub: readiness is false and bind/connect return `NotImplemented`. The current
+`dev/kernel-build/` path targets Linux 6.12.74 for USB gadget modules, not
+linux-next QUIC. No QUIC module source, matching UAPI/TLS helper, QUIC kernel
+config, or module-signing/image path was found. Existing userspace pinning is
+not implemented by the kernel path, so no kernel trust-profile gate can pass.
+Smallest next prerequisite is an owner-provided retrievable kernel commit that
+contains the datapath/UAPI, plus the matching userspace helper and a reviewed
+peer-trust design. Do not begin 2A/2B or claim kernel QUIC support until those
+exist and are tied to an image generation.
 
 ## Frozen v1 fixtures
 

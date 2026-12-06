@@ -2,6 +2,11 @@
 
 Start implementation with the [bounded reference-build tasks](docs/reference-build-tasks.md).
 
+Current prerequisite findings are recorded in
+[`docs/reference-build-readiness.md`](docs/reference-build-readiness.md). Model
+test-vector oracles live in `docs/test-vectors/`; they are not executable
+qualification.
+
 OzmaOS is Ozma's planned Rust-first reference implementation at the OS layer
 for heterogeneous, native Ozma mesh members. It is not one mandatory distro or
 image: multiple build families can target embedded appliances, edge compute,
