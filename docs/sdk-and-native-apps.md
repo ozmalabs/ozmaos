@@ -83,9 +83,12 @@ profiles even when payload encodings match.
 The canonical public schemas, bindings and golden fixtures belong in the
 [Ozma SDK](https://github.com/ozmalabs/ozma-sdk); OzmaOS implements its broker
 and platform providers. Publish new contracts there once reviewed rather than
-forking an OS-specific SDK. Proposed `portable-app/v1` minimum: authenticated
-app context, version/capability negotiation, private persistent settings
-storage (write, reopen, read), bounded own-app logging and typed failures.
+forking an OS-specific SDK. The SDK now registers the draft
+`org.ozma.portable-app/1` profile: authenticated app context,
+required/optional capability negotiation, private settings, bounded own-app
+logging and typed failures. Its settings namespace is host-bound to the
+authenticated app identity; app manifests do not grant access to paths or
+objects. The profile grants no ambient filesystem/object-store/search access.
 A host lacking any mandatory semantic cannot claim this profile. Policy denial
 or exhausted capacity is an operational error, never silent ephemeral storage.
 Portability means unchanged app source and manifest with platform-native builds,
@@ -95,20 +98,23 @@ broker. For this row name the host and backend explicitly (v1 target: Windows
 11, native process and local authenticated broker IPC). Publish per-host
 results; qualify macOS separately before claiming that host.
 
-The portable fixture must exercise the whole proposed baseline on each host:
+The portable fixture must exercise the whole profile baseline on each host:
 authenticated application context, capability negotiation (including missing
 required and absent optional capabilities), settings commit/reopen, bounded log
 quota/drop reporting, and typed denial. “Two hosts consume the manifest” alone
 is not a conformance result.
 
-For a single settings record, `accepted` means queued; only `committed(revision)`
-acknowledges atomic, durable replacement under the declared storage failure
-model. After interruption before acknowledgement, readers see the complete old
-or complete new revision. After commit they must see the new revision after app
-crash and host restart (absent a later write). Declare power-loss guarantees
-separately and qualify them on the actual storage stack. Never acknowledge
-commit on a failed flush; a lost reply requires revision lookup. A provider
-without atomic durable replacement cannot claim the baseline settings feature.
+Use the SDK’s exact settings receipt semantics: `accepted` means queued;
+`committed(revision)` acknowledges atomic durable replacement under the
+provider’s declared and qualified failure model. A lost reply is resolved with
+`settings.lookup` using the original request ID. Preserve idempotency and
+revision-conflict rules and never claim stronger durability than qualified.
+V1 has no settings-delete operation (`value: null` stores JSON null); replacing a
+value is not secure erasure. Settings are app-private key/value state, not
+filesystem entries or object-storage objects. Any future file/search/erase
+operation must use separately specified SDK contracts and Control grants; object
+unlinking or settings replacement must not be reported as erasure without the
+applicable data-lifecycle evidence.
 
 1. **Core contract/schema** — language-neutral, versioned messages and typed
    errors. Define evolution and unknown-field rules once.
