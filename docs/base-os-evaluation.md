@@ -96,8 +96,10 @@ not convert an unknown into a neutral 3.
 - **Edge compute:** reuse the signed appliance base when board support fits;
   add an OCI backend only to qualified profiles. Where the hardware supports
   KVM, Core can host VMs for other operating systems ([hypervisor](ozmad.md#hypervisor)).
-- **PC/TV hub:** a Debian-based composition may be more practical
-  for desktop, media, GPU and VM compatibility. This is a full desktop
+- **PC/TV hub:** Core plus OzmaOS Desktop, which carries the desktop
+  packages; Core stays the same composition as on other hosts. A Debian-based
+  composition may be more practical for the Desktop image's desktop, media and
+  GPU compatibility. This is a full desktop
   replacement target, not merely an optional UI workload. Do not force
   immutable IoT restrictions where they harm interactive hardware support;
   retain signed, recoverable image/update policy at the product layer. TV/media
@@ -142,8 +144,11 @@ firmware, board revision, tests, results, known gaps, and rollback evidence.
 
 1. First supported board and responsible hardware maintainer.
 2. Required security-support horizon and whether commercial support is needed.
-3. Which desktop packages hard-depend on systemd or logind, and whether each is
-   patched, replaced or emulated through the `ozmad` seat broker.
+3. Which OzmaOS Desktop packages hard-depend on systemd or logind, and whether
+   each is patched, replaced or emulated through the `ozmad` seat broker. This
+   depends on how Desktop is isolated ([ozmad](ozmad.md#open-decisions),
+   decision 6): a Desktop VM may run its own systemd, while a domain sharing
+   the Core kernel may not.
 4. Which desktop build family best balances full PC replacement, hardware
    support, user-session management, native SDK distribution, and immutable
    recovery; it may use a different base from appliance images.

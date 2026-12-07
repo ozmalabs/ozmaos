@@ -4,7 +4,8 @@
 
 OzmaOS is a native Ozma operating system, not a distribution with Ozma
 packaged on top. On an OzmaOS host, Ozma owns process supervision, boot
-generations, identity, admission and logging end-to-end. There is no systemd.
+generations, identity, admission and logging end-to-end. The host runs no
+systemd; guests may.
 Units, services, timers and sockets are Ozma graph records
 (`org.ozma.service-dispatch/1` in the SDK); they are not translated from or
 into another service manager's format.
@@ -16,22 +17,27 @@ manager, through the adapters in
 `systemd-unit/1` round-trip profile remains the way to adopt such hosts
 without residual. It is not an OzmaOS dependency.
 
-## OzmaOS Core and OzmaOS
+## OzmaOS Core and OzmaOS Desktop
 
 OzmaOS has two layers, built and updated separately:
 
 | Layer | What it is | Status |
 |---|---|---|
-| **OzmaOS Core** | The immutable host: kernel, `ozma-init`, `ozmad`, mesh, seats, admission and the workload backends, including the hypervisor. Updated only by switching boot generations. | First step. Everything in this document is Core unless marked otherwise. |
-| **OzmaOS** (optional) | A full user operating system that runs native Ozma apps. It runs as a workload on Core, with its own image, state and update cycle, and never writes into the Core image. | Later. Depends on a qualified Core. |
+| **OzmaOS Core** | The immutable host: kernel, `ozma-init`, `ozmad`, mesh, seats, admission and the workload backends the build family selects (the hypervisor is one of them). Updated only by switching boot generations. | First step. Everything in this document is Core unless marked otherwise. |
+| **OzmaOS Desktop** (optional) | A full user operating system that runs native Ozma apps. It runs as a workload on Core, with its own image, state and update cycle, and never writes into the Core image. | Later. Depends on a qualified Core. |
 
-A Core host with no OzmaOS user layer is complete: it can serve as an
-appliance, a node, or a hypervisor for other operating systems and containers.
-The user layer gets devices, storage and mesh access through Core leases,
-like any other guest. A failure or reinstall of the user layer does not change
-the Core generation, and a Core rollback does not roll back user data.
+A Core host without OzmaOS Desktop is complete: it can serve as an appliance, a
+node, or a hypervisor for other operating systems and containers. OzmaOS
+Desktop gets devices, storage and mesh access through Core leases, like any
+other guest. A failure or reinstall of OzmaOS Desktop does not change the Core
+generation, and a Core rollback does not roll back Desktop data.
 
-How the user layer is isolated (a VM, or a separately supervised domain sharing
+Each OzmaOS Desktop image declares the minimum Core contract versions it
+needs. If Core rolls back below that minimum, `ozmad` does not start the
+Desktop and reports which contract is missing; Desktop data stays in place
+for when a compatible Core returns.
+
+How OzmaOS Desktop is isolated (a VM, or a separately supervised domain sharing
 the Core kernel) is an open decision; see below.
 
 ## Process structure
@@ -85,16 +91,31 @@ compositor.
 
 `ozmad` does not depend on udev. It reads kernel uevents from netlink
 (`NETLINK_KOBJECT_UEVENT`) and device attributes from sysfs, and records
-devices in the graph keyed by stable attributes (bus path, serial, vendor and
-product IDs), not by udev-assigned names. `ozmad` opens the devices it brokers
-itself, so it does not wait for udev to set permissions. The kernel loads
-firmware directly, without udev.
+devices in the graph by their own attributes, not by udev-assigned names.
+The kernel loads firmware directly, without udev.
+
+- **Full rescans.** Uevents report changes only. `ozmad` walks sysfs at boot,
+  after each `ozmad` restart, and whenever the netlink socket reports a
+  receive-buffer overflow (`ENOBUFS`), then reconciles the graph against what
+  it found.
+- **Device identity.** In order of preference: vendor and product IDs with a
+  serial number; then a stable platform or firmware identifier; then the bus
+  path. A bus-path identity changes when the device moves port and is recorded
+  as such. Two devices that resolve to the same identity are reported as a
+  clash and neither is bound by identity until resolved.
+- **Permissions.** `ozmad` is the only authority over the owner, mode and
+  access lists of device nodes it brokers, and opens them itself. udev rules
+  shipped in Core must not set `OWNER`, `GROUP`, `MODE` or `uaccess` on those
+  devices; `ozmad` checks the node's permissions after each udev event and
+  reports and corrects any change.
 
 Core images include a standalone udev by default (eudev or systemd-udevd built
 without systemd as PID 1; to be selected in the bake-off). It is there for
 other software that uses libudev to enumerate devices and read their
 properties, for example libinput, Mesa, PipeWire and compositors, not for
-`ozmad`. A build may omit udev only when it runs no such software, as in the
+`ozmad`. udev runs as an ordinary `ozmad` service. `ozmad` starts it, waits
+for its initial coldplug to settle, and only then starts services that use
+libudev. A build may omit udev only when it runs no such software, as in the
 [embedded profile](#embedded-profile-ozmad-only). Decision status: udev
 included by default and optional; whether `ozmad` should ever consume udev
 properties is open, and no current requirement needs it.
@@ -120,17 +141,23 @@ VM, so the host itself stays free of them.
   and stops the VM process; the guest's soft node is the only QMP client.
   `ozmad` does not open the socket while the node holds it.
 - **Passthrough is a lease.** A GPU, USB controller or other device passed to
-  a guest is granted as a lease, only when the IOMMU group isolates it. On
-  revocation, `ozmad` detaches the device from the guest before granting it
-  elsewhere, and reports a device it could not detach.
+  a guest is granted as a lease, only when the IOMMU group isolates it. Each
+  device declares whether it supports removal from a running guest; most GPUs
+  and many PCI devices do not. On revocation, `ozmad` hot-unplugs a device that
+  supports it, and otherwise pauses or stops the guest first. It grants the
+  device elsewhere only after detachment, and reports a device it could not
+  detach.
 - **Resources.** CPU pinning, hugepages and memory limits for guests are set
   through the `ozmad`-owned cgroup tree and reported as hard limits.
 - **VMM.** QEMU/KVM first, since the runtime already depends on QMP. Smaller
-  VMMs are an open decision.
+  VMMs are an open decision. The hypervisor backend is part of Core only in
+  build families that select it; it adds QEMU to the protected image.
 
 Guests are workloads, so they survive an `ozmad` restart: after restarting,
-`ozmad` re-adopts running VM processes from their cgroups rather than starting
-new ones.
+`ozmad` re-adopts running VM processes and their soft nodes from their
+cgroups rather than starting new ones. A soft node that exited is restarted on
+its existing QMP socket and node API port (7382+N), so the guest regains its
+keyboard, video, mouse and audio without a guest restart.
 
 ## Kernel transport
 
@@ -228,8 +255,8 @@ longer fit as the update owner. See [base OS evaluation](base-os-evaluation.md).
 4. Whether D-Bus is shipped at all, and if so which services may depend on it.
 5. Which libseat and logind interfaces the PC/TV family must emulate for
    desktop applications beyond compositors.
-6. How the optional OzmaOS user layer is isolated from Core: a VM, or a
-   separately supervised domain sharing the Core kernel.
+6. How OzmaOS Desktop is isolated from Core: a VM, or a separately supervised
+   domain sharing the Core kernel.
 7. Whether VMMs other than QEMU (for example cloud-hypervisor or crosvm) are
    supported, and for which build families.
 
@@ -244,6 +271,8 @@ Each item is a test on the QEMU reference before it is claimed:
 - A hard memory limit is enforced and reported as hard.
 - With udev stopped, `ozmad` still records a hotplugged USB device and brokers
   it to a session; with udev running, a libinput client sees the same device.
+  A device plugged in while `ozmad` is down is recorded after restart, and a
+  udev rule that changes a brokered node's mode is reported and reverted.
 - An unmodified Wayland compositor, linked against the pinned libseat release,
   starts through the libseat socket, and loses
   input and DRM access when its seat lease is revoked.
@@ -251,4 +280,7 @@ Each item is a test on the QEMU reference before it is claimed:
   initramfs.
 - With nested KVM on the QEMU reference: an unmodified distribution guest
   boots; focus switches between two guests; a passed-through device is revoked
-  and detached; restarting `ozmad` leaves both guests running.
+  and detached; restarting `ozmad` leaves both guests running with working
+  soft nodes.
+- After a Core rollback below the OzmaOS Desktop minimum, Desktop does not
+  start, the missing contract is reported and Desktop data is unchanged.

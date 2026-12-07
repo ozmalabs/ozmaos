@@ -99,8 +99,8 @@ pass does not substitute for live hardware qualification.
 - `core-edge-*`: appliance Core plus selected OCI/accelerator/storage backends.
 - `core-hypervisor-*`: Core hosting other operating systems and containers as
   guests, each with its own soft node ([hypervisor](ozmad.md#hypervisor)).
-- `core-desktop-*`: Core plus the optional OzmaOS user layer
-  ([OzmaOS Core and OzmaOS](ozmad.md#ozmaos-core-and-ozmaos)): a
+- `core-desktop-*`: Core plus the optional OzmaOS Desktop
+  ([OzmaOS Core and OzmaOS Desktop](ozmad.md#ozmaos-core-and-ozmaos-desktop)): a
   complete interactive PC desktop replacement with normal
   desktop applications, user/session management, display/audio/input,
   accessibility, software installation/update, containers and optional VMs;
