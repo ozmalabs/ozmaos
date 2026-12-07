@@ -1,5 +1,8 @@
 # OzmaOS storage and data management plan
 
+See [OzmaFS](ozmafs.md) for the brokered item and Git graph data services built
+on admitted storage and their implementation and recovery gates.
+
 ## Goal
 
 Make storage characteristics discoverable and usable for safe mesh placement,

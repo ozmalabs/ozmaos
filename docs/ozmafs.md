@@ -1,0 +1,58 @@
+# OzmaFS: architecture and implementation plan
+
+OzmaFS is the brokered storage layer for versioned items and native storage
+graphs. The first release pairs a local authoritative item store with a
+first-class Git repository provider. Native file trees are views; applications
+may still use a sandboxed filesystem or a dedicated database on a leased
+volume. The [SDK](https://github.com/ozmalabs/ozma-sdk) owns the wire-independent
+contracts. `ozmad` binds those contracts to authenticated callers, provider
+instances, admitted volumes and policy. See [storage and data management](storage-and-data-plan.md)
+for allocation and [reference build tasks](reference-build-tasks.md) for
+host qualification. Pin the SDK revision before running any gate below.
+
+## Authority and backend boundaries
+
+| Backend or service | Authority and behavior |
+|---|---|
+| Local item store | One `ozmad`-admitted writer authority per collection. SQLite holds immutable revision metadata, heads, entries, typed edges, request receipts and a commit sequence. Immutable, checksummed blobs live on an admitted local filesystem. |
+| Git graph | Git owns refs, object identity, commit ancestry, trees and tags. Ozma joins source provenance to domain graphs, approvals, artifacts and observed deployments. A mounted or browsable tree is optional. |
+| Catalog/index | Derived from authoritative records or provider observations. Rebuildable; reports a watermark, freshness and coverage. Catalog access does not grant byte access. |
+| Logs and audit | Independent bounded streams with scoped tail/export, cursor gaps and retention. Audit has its own integrity and remote acknowledgement policy. Neither circular logs nor their indexes are the commit journal. |
+| Application SQL or graph engines | Can use their native transaction model on a qualified volume, or expose records/edges through a separately declared adapter. OzmaFS does not impose SQLite on providers. |
+| Remote object, file and block storage | Initially an independent backup target or read-only origin. Writable SMB/NFS/NVMe-oF bindings follow the separate `ozmad` attachment lifecycle, with measured access and fencing properties. |
+
+## Delivery sequence and gates
+
+| Gate | Deliverable | Evidence required |
+|---|---|---|
+| FS0 — SDK baseline | Pin the OzmaFS draft item, catalog and Git graph contracts; select capability scopes and payload limits. Plan streaming, entries, typed edges, change feeds, provenance and recovery contracts before promotion. | Contract validation and native Git vectors. Mark this contract-tested only. |
+| FS1 — Local reference | Implement a local broker/provider with revision compare-and-swap, pinned reads, typed records, and durable receipt lookup. Add byte streaming and atomic collection-local entry/edge changes as their contracts land. | Crash at each stage: before durable blob publication, before catalog commit, and after commit before reply. No acknowledged dangling references; concurrent stale writers conflict; retry yields the original receipt. Verify ENOSPC, quotas and authorization. |
+| FS2 — Git graph | Register repositories explicitly; use native Git object/ref machinery. Expose pinned objects, ordered parents, merge bases, and tree/history and semantic diffs. Track source repo, commit, path, object ID and projection revision. Enable guarded ref updates only when ref change and receipt are recoverable. | Exercise standard Git tools, annotated tags, raw tree names/modes, moved refs, shallow history, unauthorized edges, and missing LFS/submodule data. Prove that a clean text merge with conflicting exclusive-volume claims does not advance the deployed state. |
+| FS3 — Views and indexing | Serve stable snapshot pages and a committed change feed. Project files as entries; support an authorized read-only view of existing files or snapshots. Rebuild indexes without copying authoritative bytes. | Compare a rebuilt index with authoritative records. Test stale/invalid cursors, partial empty results, and hidden predicate/count leakage. Unlinking one reference preserves other authorized views. |
+| FS4 — Recoverability | Export catalog and referenced blobs from a consistent checkpoint to an independent target. Verify before publishing a restore. Track the backup watermark and its failure domain; declare receipt continuity only where it is authorized and preserved. | Restore into an empty store with the origin offline. Verify pinned old bytes, Git objects and any separately included LFS or submodule data, integrity failure behavior, and documented loss relative to the acknowledged watermark. |
+| FS5 — Additional providers | Qualify scoped log tail/export, delegated indexes, remote read origins and asynchronous copies independently. Add writable relocation only against a real backend that enforces generation fencing. | Test quota-induced log gaps and remote receipt reporting; test partition, stale writers with open handles, issuer restart/restore and I/O settlement before any writable failover claim. |
+
+FS1 and FS2 can proceed independently after FS0. FS3 and FS4 are required for
+the v1 reference; FS5 is independent of local storage promotion. Keep provider
+status explicit: contract-tested, guest-tested, native-host-tested or physically
+qualified. A killed process test does not qualify power loss.
+
+### Local commit and recovery
+
+Verify content and make blobs durable under the advertised crash model before
+publishing any reference to them. Commit heads, entries, edges and the receipt
+in the same metadata transaction. Track staging independently and do not collect
+blobs still visible to a transaction, checkpoint, pinned revision or retained
+snapshot. Separate quota enforcement from deduplication and keep update/rollback
+reserves outside workload capacity. On failure return the actual committed,
+stale, denied or uncertain outcome; never substitute implicit ephemeral writes.
+
+### Git to runtime
+
+Resolve a branch to a commit once and evaluate exactly that commit. A native Git
+object retains its bytes and object format; Ozma projections retain their schema,
+interpreter revision, authority and source links. Keep merge, validation, admission,
+activation and observed state distinct. A signed tag or commit has no deployment
+authority by itself. For a shallow or restricted graph, an incomplete traversal
+does not establish unrelated histories. Refs and commits may move or become
+unavailable respectively; retention and independent restore are separate claims.

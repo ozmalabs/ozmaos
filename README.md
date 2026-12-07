@@ -26,6 +26,9 @@ failure handling.
 versioned native-app API boundary for capabilities, workload requests, and
 authorized storage access.
 
+[`docs/ozmafs.md`](docs/ozmafs.md) defines the OzmaFS local item store, native
+Git graph provider, indexing and recovery plan, with implementation gates.
+
 [`docs/process-and-runtime-management.md`](docs/process-and-runtime-management.md)
 defines portable workload/process lifecycle, supervisor adapters, recovery,
 resource enforcement, and the cross-OS SDK process API.
