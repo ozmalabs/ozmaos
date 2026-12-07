@@ -41,8 +41,11 @@ predicate. Expiry alone, issuer intent, a lost acknowledgement, or an
 unreachable backend is never evidence of fencing. Until proof is available the
 resource remains `held/unknown`; no new owner may write. The backend's durable
 epoch is separate from the issuer journal and cannot be rolled back by restoring
-an issuer snapshot. Issuance must derive a strictly newer epoch from durable
-backend state; if that state cannot be consulted, it must fail closed.
+an issuer snapshot. For a transfer, capture the old writer epoch and durable backend epoch
+before fencing. Install a fence epoch strictly greater than both; B uses that
+same epoch only after fence proof and drain. Verify old and newly opened
+handles presenting the old epoch cannot write, then verify a write by B
+succeeds. A subsequent transfer allocates another epoch; if that state cannot be consulted, it must fail closed.
 
 ## Deterministic bounded vectors
 
@@ -53,7 +56,7 @@ expiry boundary.
 | ID | Steps | Required assertions | Plan mapping |
 |---|---|---|---|
 | V1 aliases | Resolve `/mnt/a` and `/dev/mapper/v1` to `backing-A`; admit owner A through the first alias, then request a second exclusive grant through the other. | Both aliases identify one canonical backing and one budget. Owner B is rejected while A holds it; no duplicate reservation is created. | 1C canonical backing aliases; storage plan “two mount aliases … one budget”. |
-| V2 expiry and drain | Grant A generation 1 / epoch 1; open a writer at epoch 1 and queue an effect; advance beyond expiry; request B; record any prepared receipt; fence backend to epoch 2; drain effects. | Expiry and a prepared receipt by themselves leave `safe_to_reassign=false`. Before fencing and drain, B is denied and state is held/unknown. After durable backend rejection of epoch 1 on existing and new handles **and** drain, `safe_to_reassign=true`; only then may B receive epoch 2 or later. | 1C old open writer, expiry, transfer oracle; storage plan lease expiry/reassignment; SDK rule that prepared is not exclusive ownership. |
+| V2 expiry and drain | Grant A generation 1 / epoch 1; open a writer at epoch 1 and queue an effect; advance beyond expiry; request B; record any prepared receipt; fence backend to epoch 2; drain effects. | Expiry and a prepared receipt by themselves leave `safe_to_reassign=false`. Before fencing and drain, B is denied and state is held/unknown. After durable backend rejection of epoch 1 on existing and new handles **and** drain, `safe_to_reassign=true`; only then may B receive epoch 2. | 1C old open writer, expiry, transfer oracle; storage plan lease expiry/reassignment; SDK rule that prepared is not exclusive ownership. |
 | V3 lost fence acknowledgement / receipt recovery | Repeat V2; fence request ID is `handoff-7`; backend durably installs epoch 2 and rejects epoch 1, but the fence acknowledgement is lost. The SDK contract's `reconcile` reply may also be lost after recording its disposition. | Do not create a new mutation ID or infer success from timeout. Inspect/replay the original scoped request according to the generation-management contract. Missing receipt coverage is `uncertain`, so state remains held/unknown. Only an authoritative receipt plus independent backend proof of durable epoch 2, rejection on both handle classes, and completed drain permits transfer. | SDK managed-handoff lost-reply/inspect vector plus 1C lost fence ack; no false reassignment. |
 | V4 partition | With A's old handle open, partition issuer from backend at expiry; request transfer to B and attempt receipt inspection. | No backend proof is possible, so no new grant. Existing writer is not assumed revoked; state remains held/unknown even if issuer lease expired. A missing/unavailable receipt is not treated as `not-found` unless history coverage proves absence. | 1C partition; SDK incomplete-history uncertainty; no reassignment while held/unknown. |
 | V5 stale issuer restore | Persist backend epoch 7 separately from issuer journal; save issuer snapshot at epoch 7; fence to durable backend epoch 8; restore old issuer snapshot and retry an old request ID, then request a new grant. | Restored issuer data cannot lower backend epoch or re-authorize epoch 7. An identical request ID returns only its recorded disposition; conflicting reuse fails. A new grant must use an epoch greater than 8 after backend proof/drain; if backend durable state is unavailable, reject the request as uncertain/held. | 1C issuer generation/epoch persistence and snapshot restore; SDK replay-before-generation and conflict rules. |
@@ -82,7 +85,8 @@ every enumerated state assert the safety invariant:
 ```text
 new_owner_granted => backend_rejects_old_epoch_on_existing_and_new_handles
                     && old_epoch_effects_drained
-                    && new_epoch > durable_backend_epoch_before_transfer
+                    && new_epoch == installed_fence_epoch
+                    && installed_fence_epoch > max(old_writer_epoch, durable_backend_epoch_before_fence)
 ```
 
 Enumeration is not a proof about arbitrary backends, crash persistence,

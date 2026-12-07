@@ -96,7 +96,7 @@ and platform providers. Publish new contracts there once reviewed rather than
 forking an OS-specific SDK. The SDK now registers the draft
 `org.ozma.portable-app/1` profile: authenticated app context,
 required/optional capability negotiation, private settings, bounded own-app
-logging and typed failures. Its settings namespace is host-bound to the
+logging and typed failures. Its manifest declares `settings.namespace`, which the host binds to the
 authenticated app identity; app manifests do not grant access to paths or
 objects. The profile grants no ambient filesystem/object-store/search access.
 A host lacking any mandatory semantic cannot claim this profile. Policy denial
