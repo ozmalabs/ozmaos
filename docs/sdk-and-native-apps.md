@@ -19,6 +19,15 @@ diagnostics, and child-component management are defined in
 SDK exposes the broker-neutral contract and does not leak the host service
 manager or runtime API.
 
+Boot integrity and operating-mode evidence are defined by the SDK's draft
+[`boot-integrity` profile](https://github.com/ozmalabs/ozma-sdk/blob/main/spec/prose/profiles/boot-integrity.md)
+and `org.ozma.boot-integrity-claim/1`. The record is an evidence envelope, not
+proof by shape. The SDK's `tools/boot_integrity.py` validates internal
+consistency and a pinned relying-party example; it does not cryptographically
+verify attestations or implement OS mode-transition enforcement. OzmaOS must
+provide and qualify its own boot evidence provider, Control enforcement, and
+transition/data-lifecycle integration before peers can rely on those claims.
+
 Generation-safe handoff is a distinct draft service contract in the SDK:
 [`generation-management-draft-1.json`](https://github.com/ozmalabs/ozma-sdk/blob/main/spec/contracts/generation-management-draft-1.json),
 with semantics described by the SDK's infrastructure profile. It standardizes
@@ -28,6 +37,17 @@ lease, backend fencing, I/O drain, or successful external effect. OzmaOS adapter
 must bind each receipt to authenticated caller and binding scope, and combine it
 with the backend's enforcement evidence before declaring cutover or safe
 reassignment.
+
+For transport mapping, the SDK now also defines an optional
+[mapping bootstrap v1](https://github.com/ozmalabs/ozma-sdk/blob/main/spec/prose/protocol/mapping-bootstrap-v1.md)
+and [transport graph profile](https://github.com/ozmalabs/ozma-sdk/blob/main/spec/prose/profiles/transport-graph.md).
+Bootstrap negotiates one immutable mapping descriptor on a fresh authenticated,
+ordered, reliable, bidirectional octet channel bound to the intended attachment,
+service instance and caller scope. It is not discovery, authorization for the
+selected service operation, a data-plane protocol, or evidence that a carrier
+meets the declared mapping. Carrier-specific adapters must establish these
+preconditions and independently qualify framing, delivery, peer trust, limits,
+failure behavior and end-to-end effect semantics.
 
 Vault and secret operations are also part of the core SDK contract, backed by
 pluggable providers. An application names a logical secret/vault reference and
