@@ -415,33 +415,21 @@ digest, and signed release metadata. Start with QEMU and one supported Pi/board;
 add speaker/vacuum/TV profiles only where hardware and vendor update paths are
 known.
 
-### Provisional base-OS recommendation
+### Native host and base
 
-Use **Fedora IoT / rpm-ostree as the first appliance-image prototype**, subject
-to validating current board support, kernel configuration, update lifecycle,
-and the custom Ozma QUIC kernel module integration. The image-based model gives
-transactional deployment/rollback while retaining a conventional Linux
-userland and a comparatively direct path to Rust services, OCI runtimes, and
-optional VM tooling. Keep the OzmaOS SDK and runtime contracts independent of
-rpm-ostree so this is a build/update backend choice, not an app API dependency.
+OzmaOS hosts run `ozma-init` as PID 1 and `ozmad` as the Supervisor, with no
+systemd ([ozmad](ozmad.md)). Ozma owns image composition, signing, boot
+generations, update, rollback and recovery. The base is a composition source
+(Buildroot, Yocto, or Debian/Alpine packages assembled by Ozma tooling), not a
+distribution update owner. The earlier Fedora IoT/rpm-ostree prototype choice
+is withdrawn because its rollback and package set assume systemd.
 
 Do not make the same image serve every product class. Keep PC/desktop profiles
 separate, and treat speaker/vacuum/vendor appliances as board-specific ports
 only when boot, driver, update, recovery, and support ownership are qualified.
-Ubuntu Core is a serious alternative for tightly controlled appliance SKUs
-where its strict confinement, signed transactional snaps, certified hardware,
-and Canonical lifecycle/support model fit; its snap-centric application model
-must be evaluated against OzmaOS's backend-neutral SDK and container/VM goals.
-Debian stable remains useful for development/reference and compatibility
-testing, but should not be the production appliance image unless OzmaOS supplies
-and qualifies its own immutable update/rollback and recovery system.
-
-This is a prototype recommendation, not a release commitment. The Phase 0 gate
-must compare Fedora IoT, Ubuntu Core, and a Debian-based custom image against the
-same board, storage, update, recovery, SDK, service-supervision, container/VM,
-kernel-module, licensing, and long-term maintenance criteria. See
-[`base-os-evaluation.md`](base-os-evaluation.md) for the decision matrix and
-sources.
+The Phase 0 gate compares composition sources on the same board, storage,
+update, recovery, SDK, supervision, container/VM, kernel-module, licensing and
+maintenance criteria. See [`base-os-evaluation.md`](base-os-evaluation.md).
 
 Prefab storage policy must distinguish boot/system, application, user, and
 scratch data; report removable/flash/eMMC/NVMe/network storage separately; and
@@ -513,9 +501,10 @@ provide.
 - Build a QEMU reference and one embedded-board image with reproducible
   pipeline, signed updates, rollback, SBOM, and qualification report; record
   exactly which Core capabilities each profile implements.
-- Bake off the provisional Fedora IoT base against Ubuntu Core and a
-  Debian-based custom image on the selected first board; do not freeze a
-  production base until hard gates in `base-os-evaluation.md` pass.
+- Bring up `ozma-init`/`ozmad` on the QEMU reference and pass the
+  qualification list in [`ozmad.md`](ozmad.md); then compare composition
+  sources on the selected first board. Do not freeze a production base until
+  hard gates in `base-os-evaluation.md` pass.
 - Qualify separate PC-desktop and TV/media-centre builds; keep the desktop
   replacement goal explicit while allowing smaller appliance UI profiles.
   Validate normal desktop duties (users/sessions, apps, graphics, audio,
@@ -566,9 +555,8 @@ provide.
 1. Repository name `ozmaos` is confirmed.
 2. GitHub repository `ozmalabs/ozmaos` is public and initialized with the
    architecture plan; implementation scaffold and maintainers remain to be set.
-3. Validate the provisional Fedora IoT/rpm-ostree first-image recommendation
-   against Ubuntu Core and a Debian-based custom image; choose update and
-   rollback ownership.
+3. Choose the first image composition source. Update and rollback ownership
+   is decided: `ozma-init`/`ozmad`.
 4. Identify the durable fencing backend for the first shared test volume.
 5. Select the first capable-host reference profile and embedded board, and
    decide whether the full desktop replacement build is included in the first

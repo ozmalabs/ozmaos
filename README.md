@@ -35,9 +35,13 @@ recoverable updates, independently managed workloads, and bounded append-only
 circular logs by default. Details are in
 [`docs/logging-and-retention.md`](docs/logging-and-retention.md).
 
-[`docs/base-os-evaluation.md`](docs/base-os-evaluation.md) records the
-provisional Fedora IoT first-prototype recommendation and compares it with
-Ubuntu Core and a Debian-based custom image.
+[`docs/ozmad.md`](docs/ozmad.md) defines the native host: `ozma-init` as PID 1
+and `ozmad` as service manager, seat broker and boot-generation owner, with no
+systemd.
+
+[`docs/base-os-evaluation.md`](docs/base-os-evaluation.md) compares image
+composition sources (Buildroot, Yocto, Debian/Alpine packages) for the
+Ozma-owned image.
 
 [`docs/logging-and-retention.md`](docs/logging-and-retention.md) specifies
 bounded append-only circular logging, quotas, privacy and optional integrity

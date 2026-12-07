@@ -1,0 +1,116 @@
+# ozmad: the native OzmaOS host
+
+## Position
+
+OzmaOS is a native Ozma operating system, not a distribution with Ozma
+packaged on top. On an OzmaOS host, Ozma owns process supervision, boot
+generations, identity, admission and logging end-to-end. There is no systemd.
+Units, services, timers and sockets are Ozma graph records
+(`org.ozma.service-dispatch/1` in the SDK); they are not translated from or
+into another service manager's format.
+
+This decision applies to OzmaOS hosts only. Ozma on Windows, macOS or a
+conventional Linux distribution still runs as an agent over the native service
+manager, through the adapters in
+[process and runtime management](process-and-runtime-management.md). The SDK
+`systemd-unit/1` round-trip profile remains the way to adopt such hosts
+without residual. It is not an OzmaOS dependency.
+
+## Process structure
+
+PID 1 failure panics the kernel, so the code that must never crash is kept
+separate from the code that does most of the work.
+
+| Process | Role | Must not |
+|---|---|---|
+| `ozma-init` (PID 1) | Mount the early filesystems, establish the cgroup v2 root, reap orphans, handle power and reboot signals, start `ozmad` and restart it with bounded backoff. On repeated `ozmad` failure, follow the boot-generation fallback rule. | Parse network input, configuration documents, or workload definitions. Hold mesh credentials. Allocate without bound. |
+| `ozmad` | The Supervisor: durable operation journal, desired and observed workload state, leases, admission, service dispatch, workload backends, log collection, mesh RPC. | Assume it is PID 1. Assume its own restart preserved any in-memory state. |
+
+`ozma-init` is small enough to review in full and to fuzz the few inputs it
+does have (signals, the `ozmad` exit status, the boot-generation record). An
+`ozmad` crash costs a supervisor restart and a reconcile under the existing
+restart rules, not a reboot. After restart, `ozmad` enumerates the cgroups it
+owns before starting anything, as in
+[restart, shutdown and reconciliation](process-and-runtime-management.md#restart-shutdown-and-reconciliation).
+
+## What ozmad owns
+
+| Function | conventional Linux owner | On OzmaOS |
+|---|---|---|
+| Service lifecycle and dependencies | systemd | `ozmad`, from service-dispatch records. |
+| Resource control | systemd over cgroups | `ozmad` is the only writer to the cgroup tree, so hard limits are enforced directly and reported as hard. |
+| Socket and timer activation | systemd | Service-dispatch dispatchers. |
+| Logging | journald | Bounded append-only circular logs ([logging and retention](logging-and-retention.md)). |
+| Network configuration, DNS | networkd, resolved | `ozma-mesh` and the network profile. |
+| Boot generations, trial, fallback | bootloader plus distro updater (greenboot, rpm-ostree) | `ozma-init` and `ozmad`, emitting the SDK boot-integrity claims. |
+| Disk unlock | initramfs generator (dracut) | Ozma initramfs implementing [mesh-authenticated unlock](mesh-authenticated-disk-unlock.md). |
+| Seats, DRM and input access | logind | `ozmad` seat broker (below). |
+| Device hotplug | udev | Standalone udev for the first build (below). |
+
+## Seats
+
+Seats are brokered by `ozmad`. A seat is a graph record binding display,
+input and audio devices to one session; this is the model Ozma's multi-seat
+planner already uses. `ozmad` opens DRM and evdev devices and passes file
+descriptors to the session holder, revoking them on focus loss or lease
+revocation.
+
+Compositors expect logind or seatd through libseat. `ozmad` therefore
+implements the libseat seatd protocol on a local socket, so unmodified
+compositors and libinput users work. Decision status: chosen for the first
+build; revisit if the libseat surface proves too narrow for a target
+compositor.
+
+## Device management
+
+The first build keeps a standalone udev (eudev or systemd-udevd built without
+systemd as PID 1; to be selected in the bake-off) for kernel uevent handling,
+device naming, permissions and firmware loading. Ozma depends heavily on
+hotplug (USB gadget, uinput, V4L2, DRM, audio), and a replacement is a separate
+project. `ozmad` subscribes to udev events and records devices in the graph.
+Decision status: chosen for the first build; replacing udev requires its own
+plan and conformance evidence.
+
+## Workload backends
+
+Native processes, OCI containers, VMs and WASM run as `ozmad` backends, each
+in an `ozmad`-owned cgroup. A container image that expects systemd as its own
+init is a backend capability `ozmad` must report (for example by running it
+with a container-local init); `ozmad` must not assume it works.
+
+## Constrained appliances
+
+A constrained appliance runs `ozma-init` plus `ozmad` with one native backend
+and the device service. There is no separate "minimal agent" stack.
+
+## Consequences for the base
+
+The base is now a kernel, firmware, a C library and a small set of userspace
+components, composed into an Ozma-owned signed image. Distribution update
+mechanisms that assume systemd (Fedora IoT greenboot, Ubuntu Core snapd) no
+longer fit as the update owner. See [base OS evaluation](base-os-evaluation.md).
+
+## Open decisions
+
+1. udev implementation for the first build.
+2. C library (glibc or musl), constrained by GPU drivers and the desktop
+   family.
+3. Image composition tooling (Buildroot, Yocto, or a Debian/Alpine package
+   set assembled by Ozma tooling).
+4. Whether D-Bus is shipped at all, and if so which services may depend on it.
+5. Which libseat and logind interfaces the PC/TV family must emulate for
+   desktop applications beyond compositors.
+
+## Qualification
+
+Each item is a test on the QEMU reference before it is claimed:
+
+- `ozma-init` restarts a killed `ozmad`; `ozmad` reconciles running workloads
+  without duplicate start.
+- Repeated `ozmad` failure during a trial generation falls back to the
+  previous generation and emits a matching boot-integrity claim.
+- A hard memory limit is enforced and reported as hard.
+- An unmodified Wayland compositor starts through the libseat socket, and loses
+  input and DRM access when its seat lease is revoked.
+- Mesh-authenticated unlock succeeds and fails as specified, from the Ozma
+  initramfs.
