@@ -33,7 +33,7 @@ On capable OzmaOS Core hosts, the active Core image is immutable and workload
 artifacts/lifecycles are separate. No workload lifecycle operation may write
 into the active Core image. Core update and boot-slot transitions are owned by
 the system updater, not by an ordinary workload runtime. Constrained appliance
-profiles may run only the Core agent and a bounded device service.
+profiles may run only `ozmad` ([embedded profile](ozmad.md#embedded-profile-ozmad-only)).
 
 ## Terminology and object model
 
