@@ -117,10 +117,31 @@ with no IP configured, using a codec negotiated by the mapping bootstrap;
 replace the codec on a fresh attachment and repeat; a codec that calls `emit`
 on an unsealed buffer is rejected by the verifier.
 
-## Constrained appliances
+## Embedded profile: ozmad only
 
-A constrained appliance runs `ozma-init` plus `ozmad` with one native backend
-and the device service. There is no separate "minimal agent" stack.
+An embedded build may contain nothing in userspace except `ozmad`: one static
+binary, no shell, no udev, no separate device service.
+
+- **Init is a mode of the same binary.** As PID 1, `ozmad` runs only the
+  `ozma-init` loop, then forks itself to run the Supervisor. Crash isolation
+  from the two-process split is kept without a second executable.
+- **Single process where memory forbids the fork.** The Supervisor runs as
+  PID 1 directly, and a hardware watchdog replaces `ozma-init` restarts: an
+  `ozmad` panic reboots, and repeated failure in a trial generation falls back
+  to the previous one. The build declares which of the two it uses.
+- **Devices without udev.** `devtmpfs` creates nodes; `ozmad` reads kernel
+  uevents from netlink and records devices in the graph. Static device sets
+  need no hotplug handling.
+- **Device behaviour runs inside ozmad.** Device IR programs execute in the
+  Supervisor as an in-process backend instead of a separate service.
+- **Transport is `AF_OZMA`.** With the kernel transport, the node needs no IP
+  stack unless the IP carrier is used.
+- **Logs** go to the bounded ring; export is a mesh service, not a local shell.
+
+Qualification adds: an image whose only userspace file is `ozmad` boots, joins
+the mesh over a non-IP carrier and serves a device IR program; killing the
+Supervisor (fork mode) or panicking it (single-process mode) recovers as
+declared.
 
 ## Consequences for the base
 
