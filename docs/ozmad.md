@@ -192,9 +192,10 @@ than layered on IP. Kernel QUIC assumes UDP/IP and remains only the IP carrier.
   Workloads see no IP address unless the IP carrier is used.
 - **No fixed frame format:** each attachment runs the frame codec its
   negotiated mapping carries, a BPF program under the SDK
-  [BPF frame mapping](https://github.com/ozmalabs/ozma-sdk/pull/34) codec ABI.
-  That SDK contract is an open draft; this section depends on it and must link
-  the merged SDK specification before it is claimed.
+  [BPF frame mapping v1](https://github.com/ozmalabs/ozma-sdk/blob/b2276e57c43cac4ff02ac0812fe0a98acb87db5e/spec/prose/protocol/bpf-frame-mapping-v1.md)
+  codec ABI (SDK draft, pinned at `b2276e5`). It has no reference codec,
+  userspace engine or registered edge contract yet, so this section is a
+  design target until those exist.
   An out-of-tree module registers the codec's `encode`, `decode` and `flush`
   programs as a module-defined `struct_ops` type (Linux 6.9 or later) and
   provides the ABI operations as kfuncs: `ozma_seal`/`ozma_emit` (plaintext
@@ -210,8 +211,10 @@ than layered on IP. Kernel QUIC assumes UDP/IP and remains only the IP carrier.
 - **Per-attachment keys:** under key schedule `01`, `ozmad` takes each
   attachment's secret from the TLS or QUIC exporter of the session that
   carried its bootstrap, with that attachment's bootstrap transcript and
-  channel ID as context, so no two attachments share keys. Non-IP carriers
-  without TLS or QUIC need a further key schedule in the SDK.
+  channel ID as context, so no two attachments share keys. Until the SDK
+  defines a further key schedule, a non-IP carrier runs TLS 1.3 over its
+  bootstrap channel, and frames are encrypted by both TLS or QUIC and the
+  codec.
 - **Per-attachment codec state:** each attachment gets its own loaded,
   verified instance of the codec object and its own maps, so attachment setup
   includes BPF verification time.
