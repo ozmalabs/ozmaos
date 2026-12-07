@@ -61,9 +61,11 @@ parallel track: the local OzmaFS reference need only qualify the storage it uses
 | FS3 — Views and indexing | Serve stable snapshot pages and a committed change feed. Project files as entries; support an authorized read-only view of existing files or snapshots. Rebuild indexes without copying authoritative bytes. | Compare a rebuilt index with authoritative records. Test stale/invalid cursors, partial empty results, and hidden predicate/count leakage. Unlinking one reference preserves other authorized views. |
 | FS4 — Recoverability | Export catalog and referenced blobs from a consistent checkpoint to an independent target. Verify before publishing a restore. Track the backup watermark and its failure domain; declare receipt continuity only where it is authorized and preserved. | Restore into an empty store with the origin offline. Verify pinned old bytes, Git objects and any separately included LFS or submodule data, integrity failure behavior, and documented loss relative to the acknowledged watermark. |
 | FS5 — Additional providers | Qualify scoped log tail/export, delegated indexes, remote read origins and asynchronous copies independently. Add writable relocation only against a real backend that enforces generation fencing. | Test quota-induced log gaps and remote receipt reporting; test partition, stale writers with open handles, issuer restart/restore and I/O settlement before any writable failover claim. |
+| FS6 — Access and cache lifecycle | Add file access leases, optional residency leases, intent notifications, prefetch/warming, bounded readahead and scoped removal. Depends on FS1 and FS3. | Test expiry, offline grants, cancellation, verified partial readiness, quota isolation and eviction during another caller's reservation. |
 
 FS1 and FS2 can proceed independently after FS0. FS3 and FS4 are required for
-the v1 reference; FS5 is independent of local storage promotion. Keep provider
+the v1 reference; FS6 gates the leased-file and cache claims. FS5 is independent
+of local storage promotion. Keep provider
 status explicit: contract-tested, guest-tested, native-host-tested or physically
 qualified. A killed process test does not qualify power loss.
 
@@ -86,3 +88,25 @@ activation and observed state distinct. A signed tag or commit has no deployment
 authority by itself. For a shallow or restricted graph, an incomplete traversal
 does not establish unrelated histories. Refs and commits may move or become
 unavailable respectively; retention and independent restore are separate claims.
+
+### File leases, prefetch and cache lifecycle
+
+Model an open file as scoped access to a pinned revision, with a separate
+optional residency reservation for verified bytes. `ozmad` brokers acquisition,
+renewal, release and expiry; a provider advertises whether it can enforce
+revocation on open handles and what happens to in-flight I/O. Expired access
+or cache eviction does not remove a durable entry or delete origin data.
+
+After FS1 and FS3, qualify the materialization slice with a local cache and an
+authorized slower origin. Accept intent notifications and explicit warming
+requests separately. Bound speculative readahead by bytes, bandwidth, I/O
+budget and workload quotas; cancel stale work on seek or expiry. Report
+verified ranges, partial readiness, deadlines the provider can actually
+guarantee, and scoped eviction outcomes. Admission may add an Ozma-managed
+cache as a cross-layer dependency if the origin cannot honor those features.
+
+Exercise access expiry after warming, origin loss with and without a valid
+offline grant, cancellation during fetch, seeks that invalidate readahead,
+and eviction with another caller's residency lease outstanding. Verify that
+eviction never deletes the origin, one caller cannot discover another's cache
+activity, and warming cannot exhaust protected Core or recovery quotas.
