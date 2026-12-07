@@ -24,21 +24,41 @@ OzmaOS has two layers, built and updated separately:
 | Layer | What it is | Status |
 |---|---|---|
 | **OzmaOS Core** | The immutable host: kernel, `ozma-init`, `ozmad`, mesh, seats, admission and the workload backends the build family selects (the hypervisor is one of them). Updated only by switching boot generations. | First step. Everything in this document is Core unless marked otherwise. |
-| **OzmaOS Desktop** (optional) | A full user operating system that runs native Ozma apps. It runs as a workload on Core, with its own image, state and update cycle, and never writes into the Core image. | Later. Depends on a qualified Core. |
+| **OzmaOS Desktop** (optional) | A full user operating system that runs native Ozma apps, integrated with Core. It has its own image, state and update cycle and never writes into the Core image, but no service manager of its own. | Later. Depends on a qualified Core. |
 
 A Core host without OzmaOS Desktop is complete: it can serve as an appliance, a
-node, or a hypervisor for other operating systems and containers. OzmaOS
-Desktop gets devices, storage and mesh access through Core leases, like any
-other guest. A failure or reinstall of OzmaOS Desktop does not change the Core
-generation, and a Core rollback does not roll back Desktop data.
+node, or a hypervisor for other operating systems and containers. A failure or
+reinstall of OzmaOS Desktop does not change the Core generation, and a Core
+rollback does not roll back Desktop data.
+
+OzmaOS Desktop integrates with Core rather than running beside it:
+
+- **No systemd and no separate supervisor.** Desktop services, user sessions,
+  timers and sockets are service-dispatch records run by Core's `ozmad`.
+  Desktop does not ship systemd, logind or another init or service manager.
+- **Core services directly.** Desktop sessions get seats from the `ozmad` seat
+  broker, devices and storage through Core leases, and mesh access through
+  `AF_OZMA` and the Core mesh, the same interfaces native Ozma apps use.
+- **Desktop software must fit Core.** Packages that hard-depend on systemd or
+  logind are patched, replaced, or served by the logind and libseat interfaces
+  `ozmad` emulates (open decision 5). They are not satisfied by adding a
+  service manager to Desktop.
+
+Other operating systems are different. They run as hypervisor guests with
+their own init and service manager, and reach Core only through their soft
+node and any leased passthrough devices. Core does not supervise their
+services or share seats, storage leases or mesh sockets with them directly.
 
 Each OzmaOS Desktop image declares the minimum Core contract versions it
 needs. If Core rolls back below that minimum, `ozmad` does not start the
 Desktop and reports which contract is missing; Desktop data stays in place
 for when a compatible Core returns.
 
-How OzmaOS Desktop is isolated (a VM, or a separately supervised domain sharing
-the Core kernel) is an open decision; see below.
+OzmaOS Desktop therefore runs on the Core kernel, not in a VM. Its processes
+sit in an `ozmad`-owned cgroup subtree, with a separate root filesystem from
+the Desktop image. Which further boundaries apply (mount, user and IPC
+namespaces, and what Desktop software may see of Core) is an open decision;
+see below.
 
 ## Process structure
 
@@ -255,8 +275,10 @@ longer fit as the update owner. See [base OS evaluation](base-os-evaluation.md).
 4. Whether D-Bus is shipped at all, and if so which services may depend on it.
 5. Which libseat and logind interfaces the PC/TV family must emulate for
    desktop applications beyond compositors.
-6. How OzmaOS Desktop is isolated from Core: a VM, or a separately supervised
-   domain sharing the Core kernel.
+6. The boundary between OzmaOS Desktop and Core on the shared kernel: which
+   namespaces Desktop runs in, and which Core state, sockets and devices its
+   software may see. (Decided: Desktop is not a VM guest and runs no service
+   manager of its own.)
 7. Whether VMMs other than QEMU (for example cloud-hypervisor or crosvm) are
    supported, and for which build families.
 
@@ -284,3 +306,6 @@ Each item is a test on the QEMU reference before it is claimed:
   soft nodes.
 - After a Core rollback below the OzmaOS Desktop minimum, Desktop does not
   start, the missing contract is reported and Desktop data is unchanged.
+- An OzmaOS Desktop session starts with no init or service manager in the
+  Desktop image; its services appear as service-dispatch records under
+  `ozmad`, and its compositor gets its seat from the `ozmad` broker.

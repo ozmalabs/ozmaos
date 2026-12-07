@@ -145,10 +145,10 @@ firmware, board revision, tests, results, known gaps, and rollback evidence.
 1. First supported board and responsible hardware maintainer.
 2. Required security-support horizon and whether commercial support is needed.
 3. Which OzmaOS Desktop packages hard-depend on systemd or logind, and whether
-   each is patched, replaced or emulated through the `ozmad` seat broker. This
-   depends on how Desktop is isolated ([ozmad](ozmad.md#open-decisions),
-   decision 6): a Desktop VM may run its own systemd, while a domain sharing
-   the Core kernel may not.
+   each is patched, replaced or served by the interfaces `ozmad` emulates.
+   Desktop runs no service manager of its own
+   ([ozmad](ozmad.md#ozmaos-core-and-ozmaos-desktop)), so a package that
+   cannot work under `ozmad` is excluded from Desktop.
 4. Which desktop build family best balances full PC replacement, hardware
    support, user-session management, native SDK distribution, and immutable
    recovery; it may use a different base from appliance images.
