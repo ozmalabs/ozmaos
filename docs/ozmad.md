@@ -78,6 +78,41 @@ in an `ozmad`-owned cgroup. A container image that expects systemd as its own
 init is a backend capability `ozmad` must report (for example by running it
 with a container-local init); `ozmad` must not assume it works.
 
+## Kernel transport
+
+OzmaOS builds its own linux-next kernel, so Ozma wire is native there rather
+than layered on IP. Kernel QUIC assumes UDP/IP and remains only the IP carrier.
+
+- **Language and tree:** Rust for Linux, carried out of tree on each
+  linux-next rebase. Wire-independent `no_std` code (AEAD, replay windows) is
+  shared with `ozma-crypto` where the kernel Rust toolchain allows.
+- **`AF_OZMA` sockets:** addressed by mesh node ID and service selector.
+  Workloads see no IP address unless the IP carrier is used.
+- **No fixed frame format:** each attachment runs the frame codec its
+  negotiated mapping carries, a BPF program under the SDK
+  [BPF frame mapping](https://github.com/ozmalabs/ozma-sdk/pull/34) codec ABI.
+  The kernel provides that ABI as kfuncs: `seal`/`emit` (plaintext egress is
+  unrepresentable), `open`/`deliver`, host-owned retransmission and read-only
+  flow parameters.
+- **Carrier adapters:** raw Ethernet (own EtherType), USB gadget function,
+  CAN-FD, Thunderbolt XDomain, serial and UDP/IP. Each declares MTU,
+  segmentation and loss behaviour to the codec.
+- **Handshake and keys stay in `ozmad`:** key agreement (including the hybrid
+  post-quantum profile) and identity validation run in userspace; `ozmad`
+  installs per-flow keys, as kTLS and IPsec do.
+- **Admission:** the kernel loads a codec only after `ozmad` admits that exact
+  descriptor digest. A peer offer never loads code.
+- **Input path:** HID-BPF on the controller's physical devices passes reports to
+  the focused node's flow through the same kfuncs. Focus is a map entry; a
+  switch is one map update.
+- **Enforcement:** cgroup device programs and `AF_OZMA` socket hooks implement
+  leases; revocation takes effect in the kernel and emits a receipt event.
+
+Qualification: two QEMU guests exchange an `AF_OZMA` stream over raw Ethernet
+with no IP configured, using a codec negotiated by the mapping bootstrap;
+replace the codec on a fresh attachment and repeat; a codec that calls `emit`
+on an unsealed buffer is rejected by the verifier.
+
 ## Constrained appliances
 
 A constrained appliance runs `ozma-init` plus `ozmad` with one native backend
@@ -100,6 +135,8 @@ longer fit as the update owner. See [base OS evaluation](base-os-evaluation.md).
 4. Whether D-Bus is shipped at all, and if so which services may depend on it.
 5. Which libseat and logind interfaces the PC/TV family must emulate for
    desktop applications beyond compositors.
+6. Whether a userspace BPF interpreter of the codec ABI is the fallback on
+   non-OzmaOS hosts, or each runtime ships native codecs.
 
 ## Qualification
 
