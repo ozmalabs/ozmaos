@@ -132,8 +132,13 @@ binary, no shell, no udev, no separate device service.
 - **Devices without udev.** `devtmpfs` creates nodes; `ozmad` reads kernel
   uevents from netlink and records devices in the graph. Static device sets
   need no hotplug handling.
-- **Device behaviour runs inside ozmad.** Device IR programs execute in the
-  Supervisor as an in-process backend instead of a separate service.
+- **Device IR placement is per system.** `ozmad` chooses where each Device IR
+  program executes: in process (lowest overhead), in a forked `ozmad` worker,
+  or another backend the system offers. In process relies on the interpreter
+  enforcing the program's declared bounds, because a fault or stall there is a
+  Supervisor fault; a forked worker isolates it at the cost of a process. The
+  build declares which placements it supports, and each program instance
+  records the one used.
 - **Transport is `AF_OZMA`.** With the kernel transport, the node needs no IP
   stack unless the IP carrier is used.
 - **Logs** go to the bounded ring; export is a mesh service, not a local shell.
