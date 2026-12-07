@@ -16,6 +16,24 @@ manager, through the adapters in
 `systemd-unit/1` round-trip profile remains the way to adopt such hosts
 without residual. It is not an OzmaOS dependency.
 
+## OzmaOS Core and OzmaOS
+
+OzmaOS has two layers, built and updated separately:
+
+| Layer | What it is | Status |
+|---|---|---|
+| **OzmaOS Core** | The immutable host: kernel, `ozma-init`, `ozmad`, mesh, seats, admission and the workload backends, including the hypervisor. Updated only by switching boot generations. | First step. Everything in this document is Core unless marked otherwise. |
+| **OzmaOS** (optional) | A full user operating system that runs native Ozma apps. It runs as a workload on Core, with its own image, state and update cycle, and never writes into the Core image. | Later. Depends on a qualified Core. |
+
+A Core host with no OzmaOS user layer is complete: it can serve as an
+appliance, a node, or a hypervisor for other operating systems and containers.
+The user layer gets devices, storage and mesh access through Core leases,
+like any other guest. A failure or reinstall of the user layer does not change
+the Core generation, and a Core rollback does not roll back user data.
+
+How the user layer is isolated (a VM, or a separately supervised domain sharing
+the Core kernel) is an open decision; see below.
+
 ## Process structure
 
 PID 1 failure panics the kernel, so the code that must never crash is kept
@@ -57,7 +75,9 @@ revocation.
 
 Compositors expect logind or seatd through libseat. `ozmad` therefore
 implements the libseat seatd protocol on a local socket, so unmodified
-compositors and libinput users work. Decision status: chosen for the first
+compositors and libinput users work. The seatd protocol has no external
+stability promise, so each build pins the libseat/seatd release range it
+emulates. Decision status: chosen for the first
 build; revisit if the libseat surface proves too narrow for a target
 compositor.
 
@@ -78,6 +98,32 @@ in an `ozmad`-owned cgroup. A container image that expects systemd as its own
 init is a backend capability `ozmad` must report (for example by running it
 with a container-local init); `ozmad` must not assume it works.
 
+## Hypervisor
+
+Core can run as a hypervisor for any other operating system or container. A
+guest that needs systemd, logind or a stock distribution runs unmodified in a
+VM, so the host itself stays free of them.
+
+- **One node per guest.** Each VM gets a soft node (`ozma-node --profile vm`,
+  as `ozma-virtual-node` does today) that provides its keyboard, video, mouse
+  and audio. The guest stays wired to its node, and a focus switch only
+  reroutes input, as with physical machines.
+- **QMP ownership.** A QMP socket accepts one client at a time. `ozmad` starts
+  and stops the VM process; the guest's soft node is the only QMP client.
+  `ozmad` does not open the socket while the node holds it.
+- **Passthrough is a lease.** A GPU, USB controller or other device passed to
+  a guest is granted as a lease, only when the IOMMU group isolates it. On
+  revocation, `ozmad` detaches the device from the guest before granting it
+  elsewhere, and reports a device it could not detach.
+- **Resources.** CPU pinning, hugepages and memory limits for guests are set
+  through the `ozmad`-owned cgroup tree and reported as hard limits.
+- **VMM.** QEMU/KVM first, since the runtime already depends on QMP. Smaller
+  VMMs are an open decision.
+
+Guests are workloads, so they survive an `ozmad` restart: after restarting,
+`ozmad` re-adopts running VM processes from their cgroups rather than starting
+new ones.
+
 ## Kernel transport
 
 OzmaOS builds its own linux-next kernel, so Ozma wire is native there rather
@@ -91,6 +137,8 @@ than layered on IP. Kernel QUIC assumes UDP/IP and remains only the IP carrier.
 - **No fixed frame format:** each attachment runs the frame codec its
   negotiated mapping carries, a BPF program under the SDK
   [BPF frame mapping](https://github.com/ozmalabs/ozma-sdk/pull/34) codec ABI.
+  That SDK contract is an open draft; this section depends on it and must link
+  the merged SDK specification before it is claimed.
   The kernel provides that ABI as kfuncs: `seal`/`emit` (plaintext egress is
   unrepresentable), `open`/`deliver`, host-owned retransmission and read-only
   flow parameters.
@@ -119,19 +167,25 @@ on an unsealed buffer is rejected by the verifier.
 
 ## Embedded profile: ozmad only
 
-An embedded build may contain nothing in userspace except `ozmad`: one static
-binary, no shell, no udev, no separate device service.
+An embedded build may contain no executable in userspace except `ozmad`: one
+static binary, no shell, no udev, no separate device service. Data files the
+kernel or `ozmad` read, such as firmware blobs in `/lib/firmware` and the
+boot-generation record, are still present.
 
 - **Init is a mode of the same binary.** As PID 1, `ozmad` runs only the
   `ozma-init` loop, then forks itself to run the Supervisor. Crash isolation
   from the two-process split is kept without a second executable.
 - **Single process where memory forbids the fork.** The Supervisor runs as
-  PID 1 directly, and a hardware watchdog replaces `ozma-init` restarts: an
-  `ozmad` panic reboots, and repeated failure in a trial generation falls back
-  to the previous one. The build declares which of the two it uses.
+  PID 1 directly. This is an explicit exception to the process structure
+  above: PID 1 then parses network input and holds mesh credentials, and any
+  Supervisor crash is a reboot rather than a restart. The kernel panics when
+  PID 1 exits and `panic=` reboots it; a hardware watchdog covers hangs and
+  stalls, which do not panic. Repeated failure in a trial generation falls back
+  to the previous one. The build declares which of the two modes it uses.
 - **Devices without udev.** `devtmpfs` creates nodes; `ozmad` reads kernel
-  uevents from netlink and records devices in the graph. Static device sets
-  need no hotplug handling.
+  uevents from netlink, sets device node ownership and permissions itself and
+  records devices in the graph. Without udev there are no persistent device
+  names or rules, so this applies to builds with a static device set.
 - **Device IR placement is per system.** `ozmad` chooses where each Device IR
   program executes: in process (lowest overhead), in a forked `ozmad` worker,
   or another backend the system offers. In process relies on the interpreter
@@ -143,7 +197,7 @@ binary, no shell, no udev, no separate device service.
   stack unless the IP carrier is used.
 - **Logs** go to the bounded ring; export is a mesh service, not a local shell.
 
-Qualification adds: an image whose only userspace file is `ozmad` boots, joins
+Qualification adds: an image whose only userspace executable is `ozmad` boots, joins
 the mesh over a non-IP carrier and serves a device IR program; killing the
 Supervisor (fork mode) or panicking it (single-process mode) recovers as
 declared.
@@ -165,6 +219,10 @@ longer fit as the update owner. See [base OS evaluation](base-os-evaluation.md).
 4. Whether D-Bus is shipped at all, and if so which services may depend on it.
 5. Which libseat and logind interfaces the PC/TV family must emulate for
    desktop applications beyond compositors.
+6. How the optional OzmaOS user layer is isolated from Core: a VM, or a
+   separately supervised domain sharing the Core kernel.
+7. Whether VMMs other than QEMU (for example cloud-hypervisor or crosvm) are
+   supported, and for which build families.
 
 ## Qualification
 
@@ -175,7 +233,11 @@ Each item is a test on the QEMU reference before it is claimed:
 - Repeated `ozmad` failure during a trial generation falls back to the
   previous generation and emits a matching boot-integrity claim.
 - A hard memory limit is enforced and reported as hard.
-- An unmodified Wayland compositor starts through the libseat socket, and loses
+- An unmodified Wayland compositor, linked against the pinned libseat release,
+  starts through the libseat socket, and loses
   input and DRM access when its seat lease is revoked.
 - Mesh-authenticated unlock succeeds and fails as specified, from the Ozma
   initramfs.
+- With nested KVM on the QEMU reference: an unmodified distribution guest
+  boots; focus switches between two guests; a passed-through device is revoked
+  and detached; restarting `ozmad` leaves both guests running.

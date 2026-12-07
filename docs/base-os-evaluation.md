@@ -42,7 +42,7 @@ non-OzmaOS service manager.
 |---|---|---|---|
 | **Buildroot** | Small, fully specified images; no init assumptions; reproducible cross-builds; good fit for one-binary appliances. | Narrow package set; GPU, desktop and VM stacks need Ozma packaging; security updates are rebuilds Ozma owns. | Constrained appliances and node images. |
 | **Yocto / OpenEmbedded** | Board support layers from SoC vendors; init-system-agnostic; SBOM and license tooling; long-term branches. | Steep tooling and build cost; layer quality varies by vendor. | Vendor boards and products with BSP requirements. |
-| **Debian or Alpine packages assembled by Ozma tooling** | Broad hardware, desktop, GPU and OCI/VM packages; Alpine is already built without systemd (OpenRC) and is used by the dev RISC-V node; Debian runs without systemd for most packages. | Ozma owns composition, signing, CVE response and removal of packages that hard-depend on systemd or logind; Debian desktop packages must be checked one by one. | PC/TV hub and edge compute; Alpine for small capable nodes. |
+| **Debian or Alpine packages assembled by Ozma tooling** | Broad hardware, desktop, GPU and OCI/VM packages; Alpine is already built without systemd (OpenRC) and is used by the dev RISC-V node; Debian supports alternative init systems, but how much of its desktop set runs without systemd or logind is to be measured. | Ozma owns composition, signing, CVE response and removal of packages that hard-depend on systemd or logind; Debian desktop packages must be checked one by one. | PC/TV hub and edge compute; Alpine for small capable nodes. |
 
 Fedora IoT, Ubuntu Core and openSUSE MicroOS/bootc remain references for
 image-based update design (see the comparative review); they are not
@@ -94,8 +94,8 @@ not convert an unknown into a neutral 3.
   prototype; compare Yocto where a vendor BSP is required. Minimize writable root and keep app/user data on separately
   characterized persistent storage.
 - **Edge compute:** reuse the signed appliance base when board support fits;
-  add an OCI backend only to qualified profiles. VMs are optional and generally
-  PC-class/large-edge only.
+  add an OCI backend only to qualified profiles. Where the hardware supports
+  KVM, Core can host VMs for other operating systems ([hypervisor](ozmad.md#hypervisor)).
 - **PC/TV hub:** a Debian-based composition may be more practical
   for desktop, media, GPU and VM compatibility. This is a full desktop
   replacement target, not merely an optional UI workload. Do not force

@@ -37,7 +37,9 @@ circular logs by default. Details are in
 
 [`docs/ozmad.md`](docs/ozmad.md) defines the native host: `ozma-init` as PID 1
 and `ozmad` as service manager, seat broker and boot-generation owner, with no
-systemd.
+systemd. It separates the immutable OzmaOS Core, built first, from the optional
+OzmaOS user layer that runs native Ozma apps, and lets Core host other
+operating systems as VM guests.
 
 [`docs/base-os-evaluation.md`](docs/base-os-evaluation.md) compares image
 composition sources (Buildroot, Yocto, Debian/Alpine packages) for the

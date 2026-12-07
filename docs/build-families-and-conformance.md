@@ -97,7 +97,11 @@ pass does not substitute for live hardware qualification.
 - `core-appliance-*`: minimal embedded image, signed/recoverable Core, limited
   runtime set, board-specific device services and small resource budget.
 - `core-edge-*`: appliance Core plus selected OCI/accelerator/storage backends.
-- `core-desktop-*`: complete interactive PC desktop replacement with normal
+- `core-hypervisor-*`: Core hosting other operating systems and containers as
+  guests, each with its own soft node ([hypervisor](ozmad.md#hypervisor)).
+- `core-desktop-*`: Core plus the optional OzmaOS user layer
+  ([OzmaOS Core and OzmaOS](ozmad.md#ozmaos-core-and-ozmaos)): a
+  complete interactive PC desktop replacement with normal
   desktop applications, user/session management, display/audio/input,
   accessibility, software installation/update, containers and optional VMs;
   supports separate user-authenticated encrypted vaults.
