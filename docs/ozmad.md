@@ -207,10 +207,14 @@ than layered on IP. Kernel QUIC assumes UDP/IP and remains only the IP carrier.
   never split frames: a link whose datagrams are smaller than a frame is
   offered only as an ordered stream, with the adapter providing reliable,
   ordered octets.
-- **Per-attachment keys:** `ozmad` derives each attachment's secret from its
-  own key agreement, or from a shared connection's exporter with that
-  attachment's bootstrap transcript as context, so no two attachments share
-  keys.
+- **Per-attachment keys:** under key schedule `01`, `ozmad` takes each
+  attachment's secret from the TLS or QUIC exporter of the session that
+  carried its bootstrap, with that attachment's bootstrap transcript and
+  channel ID as context, so no two attachments share keys. Non-IP carriers
+  without TLS or QUIC need a further key schedule in the SDK.
+- **Per-attachment codec state:** each attachment gets its own loaded,
+  verified instance of the codec object and its own maps, so attachment setup
+  includes BPF verification time.
 - **Handshake and keys stay in `ozmad`:** key agreement (including the hybrid
   post-quantum profile) and identity validation run in userspace; `ozmad`
   installs per-flow keys, as kTLS and IPsec do.
