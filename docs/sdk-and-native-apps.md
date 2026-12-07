@@ -19,6 +19,16 @@ diagnostics, and child-component management are defined in
 SDK exposes the broker-neutral contract and does not leak the host service
 manager or runtime API.
 
+Generation-safe handoff is a distinct draft service contract in the SDK:
+[`generation-management-draft-1.json`](https://github.com/ozmalabs/ozma-sdk/blob/main/spec/contracts/generation-management-draft-1.json),
+with semantics described by the SDK's infrastructure profile. It standardizes
+scoped mutation receipts, expected-generation checks, replay and inspection
+after a lost reply, and typed uncertainty. It does not itself prove an exclusive
+lease, backend fencing, I/O drain, or successful external effect. OzmaOS adapters
+must bind each receipt to authenticated caller and binding scope, and combine it
+with the backend's enforcement evidence before declaring cutover or safe
+reassignment.
+
 Vault and secret operations are also part of the core SDK contract, backed by
 pluggable providers. An application names a logical secret/vault reference and
 requests a narrowly scoped operation; it does not select a provider by passing

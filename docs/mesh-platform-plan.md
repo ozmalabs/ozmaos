@@ -282,6 +282,13 @@ Lease safety properties:
 - Every backend checks the current fencing token before starting, mutating, or
   stopping a workload. Stale commands cannot regain a resource after expiry or
   reassignment.
+- A generation-management receipt is a record of a scoped operation disposition,
+  not a lease or fence. `prepared` does not establish ownership; `release` does
+  not establish that I/O has drained. After a lost reply, inspect the same
+  request ID under current authority. If receipt coverage or effect state is
+  uncertain, keep exclusive resources held/quarantined and do not launch a
+  replacement owner. Only backend-enforced fencing and confirmed drain permit
+  `safe_to_reassign`.
 - Expiry ends authorization. For exclusive resources record `expired → fenced
   → safe_to_reassign`: the storage service, device broker or other enforcement
   point must durably reject the old epoch on **existing and new** access and

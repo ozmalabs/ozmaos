@@ -98,6 +98,20 @@ Lifecycle operations:
 Commands are idempotent or use idempotency keys. Results distinguish operation
 accepted, operation completed, and final observed state. Concurrent conflicting
 operations use instance-generation compare-and-set or typed conflict errors.
+Where an operation implements the SDK's draft
+[generation-management contract](https://github.com/ozmalabs/ozma-sdk/blob/main/spec/contracts/generation-management-draft-1.json),
+pin the exact SDK commit and contract digest in the implementation evidence and
+preserve its receipt rules: mutation IDs are scoped to the authenticated caller
+and binding; identical retries return the recorded disposition before checking
+the current generation; conflicting reuse fails; a new mutation requires the
+current expected generation. After a lost reply, inspect the original mutation
+ID (or replay the identical operation where permitted). Missing receipt history
+is `uncertain`, not proof of `not-found`. A `prepared` receipt is not authority
+to run a second owner, and `release` is not evidence that outstanding I/O has
+settled. Do not report cutover or safe reassignment until workload state and the
+backend fence/drain conditions are independently established. This service
+contract remains draft; provider conformance and backend qualification are
+separate gates.
 
 ## Workload specification
 
@@ -176,12 +190,19 @@ not cross-platform promises.
 ## Restart, shutdown, and reconciliation
 
 - The supervisor durably stores desired workload generation, accepted lease,
-  backend handle, resolved config digest and last known state before/around
-  external side effects using a recoverable operation journal.
+  backend handle, resolved config digest, scoped operation receipt and last
+  known state before/around external side effects using a recoverable operation
+  journal. The receipt and effect must have a documented recovery relationship;
+  a local journal entry alone does not prove what an external backend applied.
 - On restart, enumerate/reconcile backend-owned instances before starting more.
   Avoid duplicate launch when a previous start succeeded but its response was
   lost. If identity cannot be proven, mark `Lost` and require policy-controlled
   recovery rather than matching by process name.
+- Recover unresolved generation mutations by inspecting/replaying their original
+  scoped request IDs. Preserve `uncertain` when the backend cannot establish
+  receipt coverage or effect state; do not invent a new request ID, assume a
+  missing receipt means no effect, or start a replacement owner while exclusive
+  ownership is unresolved.
 - Restart budgets prevent crash loops. Backoff is bounded with jitter; stable
   readiness resets retry accounting according to explicit policy. Distinguish
   application failure, host reboot, runtime failure, lease expiry, policy
