@@ -63,7 +63,7 @@ owns before starting anything, as in
 | Boot generations, trial, fallback | bootloader plus distro updater (greenboot, rpm-ostree) | `ozma-init` and `ozmad`, emitting the SDK boot-integrity claims. |
 | Disk unlock | initramfs generator (dracut) | Ozma initramfs implementing [mesh-authenticated unlock](mesh-authenticated-disk-unlock.md). |
 | Seats, DRM and input access | logind | `ozmad` seat broker (below). |
-| Device hotplug | udev | Standalone udev for the first build (below). |
+| Device hotplug | udev | `ozmad` reads kernel uevents directly; standalone udev included by default for libudev users (below). |
 
 ## Seats
 
@@ -83,13 +83,21 @@ compositor.
 
 ## Device management
 
-The first build keeps a standalone udev (eudev or systemd-udevd built without
-systemd as PID 1; to be selected in the bake-off) for kernel uevent handling,
-device naming, permissions and firmware loading. Ozma depends heavily on
-hotplug (USB gadget, uinput, V4L2, DRM, audio), and a replacement is a separate
-project. `ozmad` subscribes to udev events and records devices in the graph.
-Decision status: chosen for the first build; replacing udev requires its own
-plan and conformance evidence.
+`ozmad` does not depend on udev. It reads kernel uevents from netlink
+(`NETLINK_KOBJECT_UEVENT`) and device attributes from sysfs, and records
+devices in the graph keyed by stable attributes (bus path, serial, vendor and
+product IDs), not by udev-assigned names. `ozmad` opens the devices it brokers
+itself, so it does not wait for udev to set permissions. The kernel loads
+firmware directly, without udev.
+
+Core images include a standalone udev by default (eudev or systemd-udevd built
+without systemd as PID 1; to be selected in the bake-off). It is there for
+other software that uses libudev to enumerate devices and read their
+properties, for example libinput, Mesa, PipeWire and compositors, not for
+`ozmad`. A build may omit udev only when it runs no such software, as in the
+[embedded profile](#embedded-profile-ozmad-only). Decision status: udev
+included by default and optional; whether `ozmad` should ever consume udev
+properties is open, and no current requirement needs it.
 
 ## Workload backends
 
@@ -182,10 +190,10 @@ boot-generation record, are still present.
   PID 1 exits and `panic=` reboots it; a hardware watchdog covers hangs and
   stalls, which do not panic. Repeated failure in a trial generation falls back
   to the previous one. The build declares which of the two modes it uses.
-- **Devices without udev.** `devtmpfs` creates nodes; `ozmad` reads kernel
-  uevents from netlink, sets device node ownership and permissions itself and
-  records devices in the graph. Without udev there are no persistent device
-  names or rules, so this applies to builds with a static device set.
+- **No udev.** `devtmpfs` creates nodes and `ozmad` handles hotplug from
+  kernel uevents, as on every Core build. What is lost is udev itself: no
+  `/dev/disk/by-*` or other rule-created links, and no libudev for other
+  software, which this profile does not run.
 - **Device IR placement is per system.** `ozmad` chooses where each Device IR
   program executes: in process (lowest overhead), in a forked `ozmad` worker,
   or another backend the system offers. In process relies on the interpreter
@@ -211,7 +219,8 @@ longer fit as the update owner. See [base OS evaluation](base-os-evaluation.md).
 
 ## Open decisions
 
-1. udev implementation for the first build.
+1. udev implementation shipped by default (eudev or standalone
+   systemd-udevd).
 2. C library (glibc or musl), constrained by GPU drivers and the desktop
    family.
 3. Image composition tooling (Buildroot, Yocto, or a Debian/Alpine package
@@ -233,6 +242,8 @@ Each item is a test on the QEMU reference before it is claimed:
 - Repeated `ozmad` failure during a trial generation falls back to the
   previous generation and emits a matching boot-integrity claim.
 - A hard memory limit is enforced and reported as hard.
+- With udev stopped, `ozmad` still records a hotplugged USB device and brokers
+  it to a session; with udev running, a libinput client sees the same device.
 - An unmodified Wayland compositor, linked against the pinned libseat release,
   starts through the libseat socket, and loses
   input and DRM access when its seat lease is revoked.
