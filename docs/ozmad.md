@@ -102,6 +102,10 @@ than layered on IP. Kernel QUIC assumes UDP/IP and remains only the IP carrier.
   installs per-flow keys, as kTLS and IPsec do.
 - **Admission:** the kernel loads a codec only after `ozmad` admits that exact
   descriptor digest. A peer offer never loads code.
+- **Other hosts (decided):** non-OzmaOS runtimes run the same codecs in a
+  userspace BPF engine implementing the codec ABI. Native codecs are used where
+  performance matters, only for a digest they have been differentially
+  qualified against; the BPF program remains the reference.
 - **Input path:** HID-BPF on the controller's physical devices passes reports to
   the focused node's flow through the same kfuncs. Focus is a map entry; a
   switch is one map update.
@@ -135,8 +139,6 @@ longer fit as the update owner. See [base OS evaluation](base-os-evaluation.md).
 4. Whether D-Bus is shipped at all, and if so which services may depend on it.
 5. Which libseat and logind interfaces the PC/TV family must emulate for
    desktop applications beyond compositors.
-6. Whether a userspace BPF interpreter of the codec ABI is the fallback on
-   non-OzmaOS hosts, or each runtime ships native codecs.
 
 ## Qualification
 
