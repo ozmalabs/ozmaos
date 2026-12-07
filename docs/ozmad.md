@@ -38,11 +38,18 @@ OzmaOS Desktop integrates with Core rather than running beside it:
   Desktop does not ship systemd, logind or another init or service manager.
 - **Core services directly.** Desktop sessions get seats from the `ozmad` seat
   broker, devices and storage through Core leases, and mesh access through
-  `AF_OZMA` and the Core mesh, the same interfaces native Ozma apps use.
+  the Core mesh (`AF_OZMA` once the [kernel transport](#kernel-transport) is
+  qualified), the same interfaces native Ozma apps use.
 - **Desktop software must fit Core.** Packages that hard-depend on systemd or
   logind are patched, replaced, or served by the logind and libseat interfaces
   `ozmad` emulates (open decision 5). They are not satisfied by adding a
   service manager to Desktop.
+
+OzmaOS Desktop therefore runs on the Core kernel, not in a VM. Its processes
+sit in an `ozmad`-owned cgroup subtree, with a root filesystem from the
+Desktop image. Which further boundaries apply (mount, user and IPC
+namespaces, and what Desktop software may see of Core) is an open decision;
+see below.
 
 Other operating systems are different. They run as hypervisor guests with
 their own init and service manager, and reach Core only through their soft
@@ -53,12 +60,6 @@ Each OzmaOS Desktop image declares the minimum Core contract versions it
 needs. If Core rolls back below that minimum, `ozmad` does not start the
 Desktop and reports which contract is missing; Desktop data stays in place
 for when a compatible Core returns.
-
-OzmaOS Desktop therefore runs on the Core kernel, not in a VM. Its processes
-sit in an `ozmad`-owned cgroup subtree, with a separate root filesystem from
-the Desktop image. Which further boundaries apply (mount, user and IPC
-namespaces, and what Desktop software may see of Core) is an open decision;
-see below.
 
 ## Process structure
 
@@ -272,7 +273,9 @@ longer fit as the update owner. See [base OS evaluation](base-os-evaluation.md).
    family.
 3. Image composition tooling (Buildroot, Yocto, or a Debian/Alpine package
    set assembled by Ozma tooling).
-4. Whether D-Bus is shipped at all, and if so which services may depend on it.
+4. Whether Core ships D-Bus, and if so which Core services may depend on it.
+   OzmaOS Desktop will need a session bus for most desktop applications; it
+   runs as an `ozmad` service like any other Desktop service.
 5. Which libseat and logind interfaces the PC/TV family must emulate for
    desktop applications beyond compositors.
 6. The boundary between OzmaOS Desktop and Core on the shared kernel: which

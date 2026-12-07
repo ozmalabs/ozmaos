@@ -396,9 +396,11 @@ Image families:
    runtime by default.
 2. **Edge compute** — appliance base plus resource controls and one lightweight
    runtime; container backend only on qualified boards.
-3. **PC desktop** — general Linux base with a complete interactive desktop,
-   normal PC applications, media/device integrations, containers and optional
-   VM/microVM backend.
+3. **PC desktop** — OzmaOS Core plus OzmaOS Desktop
+   ([ozmad](ozmad.md#ozmaos-core-and-ozmaos-desktop)): a complete interactive
+   desktop running under Core's `ozmad`, normal PC applications, media/device
+   integrations, containers and an optional hypervisor backend for other
+   operating systems.
 4. **TV / media centre** — focused 10-foot shell, remote-control/input model,
    media pipelines and optional local apps; does not require the full desktop.
 5. **Developer/reference image** — broader diagnostics, development toolchain,
