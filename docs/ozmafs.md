@@ -10,6 +10,25 @@ instances, admitted volumes and policy. See [storage and data management](storag
 for allocation and [reference build tasks](reference-build-tasks.md) for
 host qualification. Pin the SDK revision before running any gate below.
 
+## Storage IR
+
+Storage IR describes the resources underneath OzmaFS and other storage
+consumers. It includes Git repositories and their native graph references,
+Ceph pools and their RBD/CephFS/RGW surfaces, S3 namespaces, ZFS datasets and
+zvols, Btrfs subvolumes, LVM block layers and XFS filesystems. These can be
+layers of one deployment: Git on XFS on an LVM volume is one backing chain,
+not three independent stores. An S3 service may expose Ceph backing to an
+operator while a tenant sees only its authorized object namespace.
+
+`ozmad` consumes scoped Storage IR observations for discovery and admission;
+native providers supply the topology and evidence. Start with read-only
+mappings and keep desired configuration, observed health, capacity reservations
+and granted guarantees separate. Add mixed topology fixtures for Git/XFS/LVM,
+ZFS and Btrfs snapshots, and Ceph/S3. Require native-tool/API comparison,
+explicit unknown backing, no double-counting and verified failure-domain and
+watermark evidence before claiming redundancy. Full mapping coverage is a
+parallel track: the local OzmaFS reference need only qualify the storage it uses.
+
 ## Authority and backend boundaries
 
 | Backend or service | Authority and behavior |

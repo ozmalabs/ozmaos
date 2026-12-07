@@ -2,6 +2,8 @@
 
 See [OzmaFS](ozmafs.md) for the brokered item and Git graph data services built
 on admitted storage and their implementation and recovery gates.
+The proposed [Storage IR](ozmafs.md#storage-ir) carries common topology and
+qualified native details across Git, Ceph, S3, ZFS, Btrfs, LVM and XFS.
 
 ## Goal
 
