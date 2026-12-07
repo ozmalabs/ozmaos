@@ -2,52 +2,52 @@
 
 ## Recommendation
 
-For one appliance-image prototype, evaluate **Fedora IoT with
-rpm-ostree/OSTree** first. It is the best initial engineering fit among the
-shortlisted options: an image-based Linux system with atomic updates/rollback,
-a conventional Linux userspace, support paths for Raspberry Pi 3/4/Zero 2W and
-amd64/arm64 IoT images, and a straightforward path to Rust services plus
-optional OCI and VM tooling.
+OzmaOS is a native Ozma host: `ozma-init` is PID 1 and `ozmad` supervises
+everything, with no systemd ([ozmad](ozmad.md)). Ozma therefore owns the image,
+update, boot-generation and recovery stack. The base is a kernel, firmware, a C
+library and a small userspace set composed into an Ozma-signed image, not a
+distribution whose updater owns the device.
+
+The earlier provisional choice of Fedora IoT with rpm-ostree is withdrawn as
+the update owner: its health-check rollback (greenboot) and much of its package
+set assume systemd. Ubuntu Core is excluded for the same reason (snapd and its
+service model). The shortlist below now compares **image composition sources**
+for the Ozma-owned image. Fedora and Ubuntu remain useful as package and board
+enablement references.
 
 This recommendation addresses a Linux OzmaOS build only. Ozma applications
 must remain portable through shared SDK libraries and native host adapters on
 Windows and macOS; they should not require the OzmaOS kernel or image to run.
 The OS build supplies richer local integration and enforcement where present.
 
-This is deliberately a profile-specific prototype recommendation, not a
-settled production base for all OzmaOS builds. Different qualified build
-families may choose different OS bases and update mechanisms while implementing
-the same applicable Core, SDK and mesh contracts. Before selecting Fedora IoT
-for a release, validate the exact supported board,
-kernel configuration and update maintenance policy—including whether and how
-the Ozma QUIC module can be built, signed, updated and rolled back. A general
-Linux base is not evidence of availability of `CONFIG_IP_QUIC` or any other
-specific kernel feature.
+Build families may differ in board, kernel and composition source, but every
+OzmaOS family runs `ozma-init`/`ozmad` and implements the same Core, SDK and
+mesh contracts. Before a release, validate the exact supported board, kernel
+configuration and maintenance policy, including whether and how the Ozma QUIC
+module can be built, signed, updated and rolled back. A general Linux base is
+not evidence of `CONFIG_IP_QUIC` or any other specific kernel feature.
 
-For capable production builds, the base-OS choice is subordinate to the Core
-invariant: the active Core is
-immutable, with a verified inactive image/deployment staged for update and a
-known-good fallback. If the selected distribution's native update mechanism
-cannot provide the required boot-trial, health confirmation, rollback, and
-recovery behavior on the target board, OzmaOS must add and qualify that layer
-or choose another base. Merely calling an image-based distro “atomic” does not
-prove the complete OzmaOS Core update contract.
+The Core invariant is Ozma's to implement: the active Core is immutable, with a
+verified inactive generation staged for update and a known-good fallback.
+`ozma-init` and `ozmad` own boot trial, health confirmation, rollback and
+recovery; no composition source is credited with them.
 
 Keep the app-facing SDK, workload declaration, capability graph, lease model,
-storage contract, and lifecycle API independent of rpm-ostree, systemd,
-containers, or any single distro. Base OS and runtime are replaceable adapters.
+storage contract and lifecycle API independent of any composition source or
+non-OzmaOS service manager.
 
-## Shortlist
+## Shortlist (image composition sources)
 
 | Candidate | Strengths for OzmaOS | Risks / open questions | Best fit |
 |---|---|---|---|
-| **Fedora IoT + rpm-ostree** | Image-based OS; atomic staged upgrades and rollback; conventional Linux userspace; Fedora documents IoT Raspberry Pi support and arm64/amd64 OSTree refs; systemd, cgroups, SELinux, OCI ecosystem. Familiar path for Rust, device services, and optional container/VM backends. | Release cadence and lifecycle must be pinned per product; board support is not uniform across every Pi/vendor device; kernel config/module signing and downstream patch maintenance are Ozma responsibilities; layered packages can weaken image reproducibility if overused. | First general-purpose appliance/edge prototype; potential common Linux base for embedded profiles. |
-| **Ubuntu Core** | Immutable, strictly confined and transaction-oriented; signed component/update model, recovery/rollback and fleet-oriented lifecycle; good fit for tightly controlled appliance SKUs and certified hardware. | Snap-centric packaging and service model may constrain or reshape the desired SDK/runtime model; hardware-specific gadget/kernel support and Canonical certification/support economics need evaluation; VM/desktop/general PC flexibility is not the target. Custom kernel/module integration must be proven per gadget. | Locked-down speaker/TV/appliance product where supported hardware and snap model are acceptable. |
-| **Debian stable + Ozma-managed image system** | Broad hardware/package availability, familiar development/desktop ecosystem, flexible Rust/OCI/VM support, strong fit for reference and PC installations. | Debian itself does not provide OzmaOS's desired fleet image/update contract as one integrated immutable device platform; Ozma would own image composition, signing, rollback, recovery, CVE response, lifecycle and board qualification. Avoid silently treating apt package updates as transactional appliance updates. | Development/reference, PC/desktop, or custom base only if Ozma commits to owning the image/update stack. |
+| **Buildroot** | Small, fully specified images; no init assumptions; reproducible cross-builds; good fit for one-binary appliances. | Narrow package set; GPU, desktop and VM stacks need Ozma packaging; security updates are rebuilds Ozma owns. | Constrained appliances and node images. |
+| **Yocto / OpenEmbedded** | Board support layers from SoC vendors; init-system-agnostic; SBOM and license tooling; long-term branches. | Steep tooling and build cost; layer quality varies by vendor. | Vendor boards and products with BSP requirements. |
+| **Debian or Alpine packages assembled by Ozma tooling** | Broad hardware, desktop, GPU and OCI/VM packages; Alpine is already built without systemd (OpenRC) and is used by the dev RISC-V node; Debian supports alternative init systems, but how much of its desktop set runs without systemd or logind is to be measured. | Ozma owns composition, signing, CVE response and removal of packages that hard-depend on systemd or logind; Debian desktop packages must be checked one by one. | PC/TV hub and edge compute; Alpine for small capable nodes. |
 
-Other systems (Yocto, Buildroot, NixOS, Alpine, openSUSE MicroOS/bootc-based
-systems) may be revisited for specific product constraints. Avoid expanding the
-initial matrix before one target board and its support owner are selected.
+Fedora IoT, Ubuntu Core and openSUSE MicroOS/bootc remain references for
+image-based update design (see the comparative review); they are not
+candidates for the update owner. NixOS may be revisited for reproducible
+composition.
 
 ## Decision criteria and proposed weighting
 
@@ -65,7 +65,8 @@ hard gates separate from weighted preferences.
 - board-specific kernel, device tree, firmware and out-of-tree module policy;
 - offline enrollment/runtime behavior and a documented security-update owner;
 - storage layout with preserved persistent data and tested rollback compatibility;
-- workable Rust toolchain/artifact delivery and local service supervision;
+- workable Rust toolchain/artifact delivery, and packages that run under
+  `ozma-init`/`ozmad` without systemd or logind;
 - licensing and support terms compatible with the planned product.
 
 If any hard gate fails for the first board, the candidate is not the production
@@ -89,15 +90,16 @@ not convert an unknown into a neutral 3.
 
 ## Build-family strategy
 
-- **Embedded appliance image:** start with one Fedora IoT prototype; compare Ubuntu
-  Core on the same supported hardware if strict confinement and managed snaps
-  are attractive. Minimize writable root and keep app/user data on separately
+- **Embedded appliance image:** start with one Buildroot or Alpine-based
+  prototype; compare Yocto where a vendor BSP is required. Minimize writable root and keep app/user data on separately
   characterized persistent storage.
 - **Edge compute:** reuse the signed appliance base when board support fits;
-  add an OCI backend only to qualified profiles. VMs are optional and generally
-  PC-class/large-edge only.
-- **PC/TV hub:** a Fedora or Debian-family build may be more practical
-  for desktop, media, GPU and VM compatibility. This is a full desktop
+  add an OCI backend only to qualified profiles. Where the hardware supports
+  KVM, Core can host VMs for other operating systems ([hypervisor](ozmad.md#hypervisor)).
+- **PC/TV hub:** Core plus OzmaOS Desktop, which carries the desktop
+  packages; Core stays the same composition as on other hosts. A Debian-based
+  composition may be more practical for the Desktop image's desktop, media and
+  GPU compatibility. This is a full desktop
   replacement target, not merely an optional UI workload. Do not force
   immutable IoT restrictions where they harm interactive hardware support;
   retain signed, recoverable image/update policy at the product layer. TV/media
@@ -142,12 +144,15 @@ firmware, board revision, tests, results, known gaps, and rollback evidence.
 
 1. First supported board and responsible hardware maintainer.
 2. Required security-support horizon and whether commercial support is needed.
-3. Whether snap packaging/confinement is acceptable for any production profile.
+3. Which OzmaOS Desktop packages hard-depend on systemd or logind, and whether
+   each is patched, replaced or served by the interfaces `ozmad` emulates.
+   Desktop runs no service manager of its own
+   ([ozmad](ozmad.md#ozmaos-core-and-ozmaos-desktop)), so a package that
+   cannot work under `ozmad` is excluded from Desktop.
 4. Which desktop build family best balances full PC replacement, hardware
    support, user-session management, native SDK distribution, and immutable
    recovery; it may use a different base from appliance images.
-5. Whether Ozma owns the boot/update stack end-to-end or integrates a vendor
-   update system.
+5. Decided: Ozma owns the boot/update stack end-to-end (`ozma-init`/`ozmad`).
 
 ## Sources consulted
 

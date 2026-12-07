@@ -24,11 +24,16 @@ Relevant precedents have distinct scopes:
   resource control need explicit backend capability reporting; process IDs and
   parent-child relationships alone are not reliable workload boundaries.
 
+On OzmaOS hosts the Supervisor is `ozmad`, the native service manager under a
+minimal `ozma-init` PID 1; there is no systemd and no service-manager adapter
+([ozmad](ozmad.md)). The adapters below apply to Ozma on other operating
+systems.
+
 On capable OzmaOS Core hosts, the active Core image is immutable and workload
 artifacts/lifecycles are separate. No workload lifecycle operation may write
-into the active Core image. Core update and boot-slot transitions are owned by
-the system updater, not by an ordinary workload runtime. Constrained appliance
-profiles may run only the Core agent and a bounded device service.
+into the active Core image. Core update and boot-generation transitions are
+owned by `ozma-init` and `ozmad`, not by an ordinary workload runtime. Constrained appliance
+profiles may run only `ozmad` ([embedded profile](ozmad.md#embedded-profile-ozmad-only)).
 
 ## Terminology and object model
 

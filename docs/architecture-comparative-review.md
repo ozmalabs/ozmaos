@@ -116,8 +116,9 @@ These provide useful image-based update models, but are not the OzmaOS app API.
 Fedora IoT provides OSTree deployments/rollback and a conventional Linux
 ecosystem; Ubuntu Core provides a tightly integrated immutable/confined snap
 and device-update model. The exact device, kernel, support and packaging fit
-must be qualified. Keep base-OS-specific deployment behind the OzmaOS update
-adapter and preserve workload SDK/runtime portability.
+must be qualified. OzmaOS takes design lessons from both but owns its own
+update and boot-generation stack under `ozmad`, since both assume systemd or
+snapd as the device's service manager ([ozmad](ozmad.md)).
 
 ## Distributed orchestration frameworks
 
