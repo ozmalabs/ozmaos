@@ -72,6 +72,16 @@ that claim the corresponding capability:
   can boot, discover and describe the device, expose local diagnostics, recover
   or establish mesh membership, receive authorized system updates, and report
   health. Core availability must not depend on the workload being supervised.
+- **Appraised boot-integrity mode:** build families expose the SDK's
+  `org.ozma.boot-integrity-claim/1` evidence envelope where an independent
+  evidence provider exists. A relying mesh policy may require protected-mode
+  evidence for a workload, accept a constrained flexible-mode Control revision,
+  or admit development mode for non-integrity-dependent workloads. Self-reported
+  mode, manifest signature, image digest, or A/B slot selection alone does not
+  establish the current boot posture. Report evidence coverage, freshness,
+  revocation and platform limitations; unknown is not protected. The SDK's
+  `tools/boot_integrity.py` is a structural reference checker and pinned relying
+  rule, not cryptographic verification or an OzmaOS enforcement provider.
 - **Mesh-authenticated disk unlock:** capable Core builds support encrypted
   persistent storage whose normal boot can be authorized by an authenticated
   mesh identity, avoiding repeated passphrase entry when policy permits. Mesh
@@ -104,6 +114,12 @@ that claim the corresponding capability:
   Development mode has visible boot/login/status warnings, records the active
   Core generation and unsupported changes, and provides documented recovery or
   reinstall paths. It must never be enabled remotely or silently by an app.
+  Mode transitions are governed by current Control revisions. A policy may make
+  disposal or re-sealing of data whose controls relied on production integrity a
+  prerequisite to entering development mode; no universal wipe is implied.
+  Flexible-mode restrictions are ordinary Control revisions, not a parallel
+  package/install rules engine. ChromeOS and CachyOS are informative production
+  and development reference points respectively, not Ozma qualification claims.
 
 Immutable/A/B Core is a production build-profile requirement where the hardware
 and boot chain support it, not a requirement that every development image or

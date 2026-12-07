@@ -14,6 +14,19 @@ workload/container/VM against immutable Core when it achieves the task. Core
 read/write mode exists for changes that genuinely require mutating the system
 image or kernel.
 
+The SDK now has a draft [boot-integrity and operating-mode evidence
+profile](https://github.com/ozmalabs/ozma-sdk/blob/main/spec/prose/profiles/boot-integrity.md)
+and `org.ozma.boot-integrity-claim/1` record. The reference checker
+[`tools/boot_integrity.py`](https://github.com/ozmalabs/ozma-sdk/blob/main/tools/boot_integrity.py)
+checks structural consistency and an example relying-party rule; it does not
+verify signatures, measurements or that an attester actually ran. The profile
+standardizes the claim envelope for appraised mode, active/standby generations
+and governed transitions; it does not provide a bootloader, attestation
+mechanism, or production guarantee. In
+that profile's informative comparisons, ChromeOS is the production-mode
+reference point and CachyOS is the development-mode reference point. Neither
+project is itself evidence that an Ozma build satisfies either mode.
+
 ## Modes and transition
 
 Keep at least these modes distinct in user-visible status and the build manifest:
@@ -33,6 +46,12 @@ backup/recovery state. It cannot be enabled by a mesh controller, workload,
 ordinary SDK call, or unattended remote command. On systems with secure boot,
 custom kernels/modules may require a developer key or a documented boot-policy
 change; report whether verified boot, measured boot, and rollback remain active.
+Govern this transition through the currently effective Control revisions. A
+Control decision may require affected data to be disposed of or re-sealed under
+the weaker mode before transition; this is a policy duty, not a hard-coded wipe.
+Record the exact candidate, decision and enforcement receipts. A mode label or
+local confirmation without independent appraisal is not evidence other nodes may
+rely on.
 
 Returning to protected production is not a boolean toggle. The supported path is
 to boot/reinstall a clean signed production generation, validate it, restore or
@@ -45,8 +64,14 @@ declare a mutated Core trusted merely because the user requests production mode.
 Expose `operating_mode`, `core_mutable`, `verified_boot`, `core_generation`,
 `image_signature_state`, `unsupported_changes`, `developer_key_state`, and
 `production_recovery_available` in local diagnostics and the authorized SDK.
+Where an independent verifier is available, publish the SDK claim with subject
+incarnation, boot/session binding, active image digest and signer, standby/trial/
+fallback/recovery identities, evidence-provider appraisal, validity/revocation,
+effective flexible-mode Control revisions and transition history. A signed
+manifest or the running kernel's self-report alone is not independent appraisal.
 Mesh advertisements expose only the security/capability summary needed for
-placement, not local paths, command lines or secrets.
+placement, not local paths, command lines or secrets; disclose evidence references
+under a narrower aperture than raw evidence.
 
 Show a persistent visual/login/CLI warning when Core mutation or unsupported
 builds are active. Label locally built artifacts with source revision, build

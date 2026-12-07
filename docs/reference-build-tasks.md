@@ -9,8 +9,9 @@ Core update and prove authorized recovery and setting readback. This is a
 reference slice, not a physical-board or product release.
 
 This repository is architecture/docs only. Canonical SDK/schema and host SDK
-work belongs in [`ozma-sdk`](https://github.com/ozmalabs/ozma-sdk); QUIC adapter,
-TLS trust and live transport tests belong in the Ozma transport repository;
+work belongs in [`ozma-sdk`](https://github.com/ozmalabs/ozma-sdk); mapping
+bootstrap profiles live there, while QUIC adapter, TLS trust and live carrier
+tests belong in the Ozma transport repository;
 kernel/image work belongs in the selected kernel/image build repository. Keep
 issues/PRs there and record their URLs, commit IDs and artifact digests in the
 task report here. Do not fork or copy the SDK contract into `ozmaos`.
@@ -25,8 +26,8 @@ actual outcome, and retained evidence. Distinguish `model-tested`,
 
 **Current prerequisite status (2026-12-07): 0A contract exists; execution remains
 blocked before host qualification.** The SDK registers draft
-`org.ozma.portable-app/1` on `main` (reviewed SDK snapshot `05e1e2d`, superseded
-by `bbb0598`). It
+`org.ozma.portable-app/1` on `main` (latest reviewed SDK snapshot `4207a77`;
+portable-app contract retained from earlier snapshots). It
 defines host-authenticated app context, required/optional capability grants,
 private settings receipt/revision semantics, bounded logging and typed denials.
 The schema and golden vectors are envelope/model evidence, not a qualified
@@ -45,15 +46,34 @@ pipeline has been selected. Create owning issues and record URLs/revisions
 first. Recheck this list at each task start; do not report plan rows as executed
 merely because fixtures were written.
 
+The SDK now registers the draft boot-integrity profile and
+`org.ozma.boot-integrity-claim/1` at merged commit `e56f33e`. Pin this SDK
+revision and claim schema digest when implementing a consumer. The record
+contains one `claim.status`, a revocation observation, generation roles,
+appraisal references, and base-bound mode/activation/rollback transitions with
+requester, approval, decision, policy revisions, receipts and duties. Flexible
+mode names effective Control revisions; rollback includes a reason. The
+structural checker `tools/boot_integrity.py` validates consistency and a pinned
+relying-party rule. It does not verify cryptographic signatures, measurements,
+or that a named verifier actually ran. A schema-valid claim or a self-report
+remains untrusted absent the selected provider's independent appraisal.
+`08-ota.md` remains an older update sketch and is not the attestation or
+enforcement mechanism. ChromeOS (production) and CachyOS (development) are
+informative comparisons only, not conformance claims.
+
 The SDK's generation-management service contract was added after the snapshot
-above (current reviewed SDK `bbb0598`, draft revision 1). Its `reconcile`, `inspect`,
+above (reviewed SDK `bbb0598`, draft revision 1). Its `reconcile`, `inspect`,
 `cancel` and `release` operations provide scoped generation receipts and
-idempotency/recovery semantics. They do not qualify OzmaOS lease issuance,
-backend fencing, effect drain, or cutover. Before a runtime or mesh handoff task
-starts, pin the contract and fixtures, then define the OzmaOS binding scope,
-durable receipt journal, external-effect reconciliation and backend proof needed
-for each state. Keep `uncertain` held; do not treat prepared/released as exclusive
-ownership or safe reassignment.
+idempotency/recovery semantics. The SDK mapping-bootstrap/transport-graph draft
+was added in `4207a77`; it negotiates a mapping only over a fresh authenticated
+ordered/reliable bidirectional channel. Neither addition qualifies OzmaOS lease
+issuance, backend fencing, effect drain, data-plane delivery, peer trust
+enforcement, or cutover. Before runtime, mesh-handoff, or transport work starts,
+pin the applicable contract and fixtures, then define the OzmaOS binding scope,
+durable receipt journal, carrier preconditions, external-effect reconciliation
+and backend proof needed for each state. Keep `uncertain` held; do not treat
+prepared/released as exclusive ownership, or successful mapping negotiation as
+service authorization or delivery.
 
 **0B inspection result:** the inspected Ozma transport adapter is explicitly a
 stub: readiness is false and bind/connect return `NotImplemented`. The current
@@ -63,8 +83,19 @@ config, or module-signing/image path was found. Existing userspace pinning is
 not implemented by the kernel path, so no kernel trust-profile gate can pass.
 Smallest next prerequisite is an owner-provided retrievable kernel commit that
 contains the datapath/UAPI, plus the matching userspace helper and a reviewed
-peer-trust design. Do not begin 2A/2B or claim kernel QUIC support until those
+peer-trust design. Do not begin 2K/2B or claim kernel QUIC support until those
 exist and are tied to an image generation.
+
+The SDK now has mapping bootstrap v1 (current reviewed SDK snapshot `4207a77`).
+It is an optional negotiation over a fresh authenticated, ordered, reliable,
+bidirectional octet channel—not a kernel-QUIC protocol or trust substitute.
+Before reusing it for the dashboard, specify and pin the actual mapping
+descriptor, attachment/service/caller binding, direction, framing, delivery and
+failure semantics. A carrier may enter the bootstrap gate only after proving
+those channel preconditions and current peer/service authorization. Successful
+SELECT/CONFIRM/READY does not establish the requested service operation's
+authorization or delivery; the operation and transport path still need their
+own end-to-end evidence.
 
 ## Frozen v1 fixtures
 
@@ -78,11 +109,18 @@ that the portable-app profile defines transport subscriptions. Exercise missing
 required capability rejection before side effects, explicit missing-optional
 reporting, `accepted` versus `committed(revision)`, and lookup after a lost reply
 using the original request ID. Preserve SDK idempotency/revision-conflict and
-declared crash-model semantics. The app declares no settings namespace; the host
-binds the reserved namespace to authenticated app identity. V1 has no delete
-operation (`value: null` stores JSON null). Do not equate settings with filesystem
-objects, or report replacement/unlink as secure erasure. Exercise bounded-log
-drop/quota and typed denial. Same source and manifest; native builds per host.
+declared crash-model semantics. Use the canonical dashboard manifest unchanged
+on Linux and Windows. The manifest declares `settings.namespace`; the host binds
+it to authenticated app identity at activation, and keyed requests cannot select
+a namespace. On each host, give two authenticated apps the same namespace and key,
+write different values, and verify that each reads back only its own value. V1 has
+no delete operation (`value: null` stores JSON null). Do not equate settings with
+filesystem objects, or report replacement/unlink as secure erasure. Exercise
+bounded-log drop/quota and typed denial. Same source and manifest; native builds
+per host. A receipt lookup is scoped to the authenticated app instance. After
+restart/update, recover it only if the host can re-establish that same instance
+binding under current authority; otherwise preserve `outcome_uncertain` and do
+not retry as a new write. The SDK does not define cross-instance receipt rebinding.
 
 ### Compact status wire fixture
 
@@ -123,18 +161,48 @@ enforce a required check, stop: do not weaken policy or pass the kernel gate.
 
 | ID | Owner / prerequisite | Deliverable and exact exit oracle |
 |---|---|---|
-| **0A — Consume canonical portable app contract** | `ozma-sdk` draft merged; pin canonical SDK snapshot | Bind this plan to the exact SDK commit/fixture digest. Do not fork the schema or invent settings namespace/delete semantics. Validate shared envelope vectors, then keep native-provider and host-security qualification as separate gates. Compact transport binding is not implied by `org.ozma.portable-app/1`. |
-| **0C — Consume generation-management contract** | `ozma-sdk` draft at `bbb0598`; workload broker and storage/backend owners | Pin `generation-management-draft-1.json`, SDK infrastructure prose and handoff golden vector by commit/digest. Map `reconcile`/`inspect`/`cancel`/`release` onto authenticated caller+binding scope and a recoverable local receipt journal. Test identical retry, conflicting ID reuse, stale generation, lost reply/inspect, incomplete receipt history (`uncertain`), prepared-without-ownership, delayed release, and cancellation eligibility. SDK vector ends at a `released` receipt; prove separately that lease release, backend fencing, and I/O drain authorize no unsafe reassignment and that release does not mean deletion. SDK model tests alone cannot pass this gate. |
-| **0B — Kernel/image feasibility & trust profile** | Ozma transport + kernel/image owners | Record exact retrievable linux-next source URL, commit and hashes; patches; toolchain/container; config; UAPI; module/helper revisions; module signer/trust policy; update owner/cadence; and trust profile above. Test peer must support both endpoint roles. Prove forced-kernel selection fails closed if unsupported. Any pin/TLS/ALPN/revocation requirement without an enforcing adapter blocks 2A/2B; no user-space result substitutes. Retain build provenance and profile vectors. |
-| **1A — Codec/profile conformance** | Separately pinned SDK transport/profile contract; not 0A alone | Implement `flags-v1`, static canonical binding and specified packet schedule. Assert each packet accept/drop and final `0x05`; reject all other 248 octets, empty/trailing data, mismatched digest/schema/delivery, stale generation and no-common-profile. Property-test full-reference ↔ packed roundtrip and preserve minimized failing traces. Dynamic profile negotiation remains a later task. This codec/binding is not defined by `org.ozma.portable-app/1` or the generation-management contract. |
-| **1B — Durable private setting** | Canonical SDK draft; Linux broker owner | Implement the SDK receipt contract without changing it: host-bound namespace, monotonic revision, expected-revision conflict, stable request-ID idempotency and `settings.lookup` of the original write receipt. Inject process death before write, between temp write/flush/rename, after durable commit/before reply, then host restart. Expected old complete revision before commit, new complete revision after acknowledged commit; never partial. State exact backend and flush primitive. Qualify only the declared crash model; power-loss claims are separate. No portable delete operation; `null` is a JSON value, and secure erasure is not inferred. |
+| **0A — Consume canonical portable app contract** | SDK draft merged; pin canonical SDK snapshot | Bind this plan to the exact SDK commit/fixture digest. Do not fork the schema or invent settings namespace/delete semantics. Validate shared envelope vectors, then keep native-provider and host-security qualification as separate gates. Compact transport binding is not implied by `org.ozma.portable-app/1`. |
+| **0B — Kernel/image feasibility & trust profile** | Ozma transport + kernel/image owners | Record exact retrievable linux-next source URL, commit and hashes; patches; toolchain/container; config; UAPI; module/helper revisions; module signer/trust policy; update owner/cadence; and trust profile above. Test peer must support both endpoint roles. Prove forced-kernel selection fails closed if unsupported. Any pin/TLS/ALPN/revocation requirement without an enforcing adapter blocks 2K/2B; no user-space result substitutes. Retain build provenance and profile vectors. |
+| **0C — Consume generation-management contract** | SDK draft at `4207a77`; workload broker and storage/backend owners | Pin generation-management contract, infrastructure profile and handoff vector by exact SDK commit/digest. Map operations to authenticated caller/binding scope and recoverable receipts; test replay, conflicting ID reuse, stale generation, lost reply/inspect and uncertain history. Prepared/released receipts do not prove ownership, fencing, I/O drain, reassignment or deletion; prove backend effects separately. SDK model vectors do not qualify a provider. |
+| **0D — Consume mapping bootstrap and transport graph** | SDK draft `4207a77`; transport owner | Pin mapping-bootstrap-v1 prose, transport-graph profile, byte-vector source and SDK commit. Select one immutable mapping descriptor. Prove the carrier is a fresh authenticated ordered/reliable bidirectional channel bound to attachment, service instance and caller. Test bounds, turns, timeout/EOF, mismatch and no payload before READY. This does not grant service authority or qualify data-plane delivery, peer-trust enforcement, or kernel QUIC. |
+| **0E — Consume boot-integrity evidence contract** | SDK draft merged at `e56f33e`; boot/image owner and trust-provider owner | Pin SDK commit `e56f33e`, schema and golden-vector digest. Implement an OzmaOS claim producer and independent evidence-provider binding: subject/boot incarnation, current active versus trial/fallback generations, signer/digest, revocation freshness, Control revisions and transition receipts. Use `tools/boot_integrity.py` only for structural and pinned relying-rule checks; it does not cryptographically appraise evidence. Test that self-report, stale/revoked evidence, trial-vs-active confusion, untrusted verifier/policy, uncertain transitions and unknown mode do not satisfy protected-mode Control. |
+| **1A — Codec/profile conformance** | 0D plus separately pinned SDK transport/profile contract | Pin the dashboard mapping descriptor octets and digest, profile revision, direction, framing, delivery semantics and dependencies. Implement `flags-v1` and the bootstrap OFFER/SELECT/CONFIRM/READY exchange on an authenticated fresh channel. Assert the SDK byte vectors, exact non-first selection, mismatch/duplicate/trailing/oversize/timeout rejection, and no payload dispatch before READY. Then exercise the packet schedule: accept/drop each packet and final `0x05`; reject other 248 octets, empty/trailing data, mismatched binding, stale generation and no-common-profile. Property-test full-reference ↔ packed roundtrip. The current bootstrap vector verifies selected CONFIRM index and record framing, but is not a full negotiation state-machine or service-authorization proof; add end-to-end negative/positive coverage. Negotiation alone does not authorize or prove service effects; dynamic remapping remains a later task. |
+| **1B — Durable private setting** | Canonical SDK draft; Linux broker owner | Pass the instance recovery cases below. Implement the SDK receipt contract without changing it: host-bound namespace, monotonic revision, expected-revision conflict, stable request-ID idempotency and `settings.lookup` of the original write receipt. Inject process death before write, between temp write/flush/rename, after durable commit/before reply, then host restart. Expected old complete revision before commit, new complete revision after acknowledged commit; never partial. State exact backend and flush primitive. Qualify only the declared crash model; power-loss claims are separate. No portable delete operation; `null` is a JSON value, and secure erasure is not inferred. |
 | **1C — Model one exclusive volume** | `ozmaos` fake backend; no storage vendor dependency; 0C receipt rules consumed | Fake state machine: canonical backing ID merges mount aliases; one issuer; epochs durable separately from issuer journal; old open writer exists. Exercise handoff receipts as well as expiry, lost fence ack, partition, issuer snapshot restore and transfer. New grant succeeds only after backend rejects old epoch on existing/new handles and drains effects; a prepared/released receipt alone never suffices. Otherwise state remains `held/unknown`, not reassignable. Assert capacity fixtures `(60 free,40 unreflected reserved,0 headroom)=20` and `(60,40,40 already reflected,0)=60 GiB. This proves model only, not real backend fencing. |
 | **1D — Unlock protocol model** | Boot/security owner | Fake verifier/protector with named boot profiles: `protected-approved`, `development-mutable`, `unknown`. Verifier issues a one-use challenge; evidence/grant bind challenge, authenticated session, device, generation, measurements, volume and key epoch. Assert replay, wrong session/device/volume, stale policy, revoked generation, and production evidence on mutable boot are denied; no DEK appears in messages/logs. User vault remains locked. Model result is not hardware attestation qualification. |
-| **2A — Reproducible QEMU image** | 0B must pass; image owner and signing test key ready | Build signed Core generation with exact kernel/module/helper tuple. Verify source/build hashes, booted generation, signature and signer enforcement. Negative install: unsigned, wrong-signer and ABI-mismatched module rejected. Socket-open check proves availability only, not transport/security qualification. If image pipeline or signing policy is not available, mark blocked. |
-| **2B — Forced-kernel trust/session gate** | 0B, 1A, 2A; trust-profile test peers available | In guest, run dashboard status profile with kernel QUIC forced on Core and userspace peer, then swap roles. Correlate each test connection with runtime socket/backend evidence; fail if fallback or proxy handled it. Exercise stream and datagram fixture. Wrong pin, wrong identity, revoked peer, stale revocation, unauthorized subscription, wrong ALPN/profile and unavailable kernel each produce expected denial and **zero delivered status payloads**. Positive result records handshake/trust/backend evidence and actual helper/UAPI digests. No generic echo-only pass. Portable-app conformance (0A) supplies the app identity/capability context only; generation-management receipts (0C) do not qualify the transport path. |
+| **1E — Mode transition and data-duty model** | 0E; Control/data-lifecycle owner | Use `transitions[]` fields `kind/from/to/base/status/requester/approval/decision/policies/receipts/duties`. Test mode change and image activation separately; reject no-op, stale-base and self-authorized transitions. Apply the checker’s exact consistency rules for transition status and data duties; do not treat a structurally consistent record as proof that Control enforced the transition or that duty evidence is authentic. Model a policy requiring local mode change, a policy allowing retention/re-sealing, and denial. No global wipe is hard-coded. Returning to protected requires fresh appraised generation evidence, not a mode flag. The checker validates record consistency only; it is not the transition enforcer or cryptographic evidence verifier. |
+| **2A — Bootable, recoverable QEMU Core** | Image owner, reproducible inputs, guest boot layout and test signer ready | Build and verify signed A/B generations and signed recovery. Boot each permitted generation, reject an unauthorized image, and record build and boot evidence. This gate and the 3A recovery matrix can run without kernel QUIC. |
+| **2K — Kernel-enabled QEMU image** | 2A and 0B must pass | Build signed Core generation with exact kernel/module/helper tuple. Verify source/build hashes, booted generation, signature and signer enforcement. Negative install: unsigned, wrong-signer and ABI-mismatched module rejected. Socket-open check proves availability only, not transport/security qualification. If image pipeline or signing policy is not available, mark blocked. |
+| **2B — Forced-kernel trust/session gate** | 0B, 0D, 1A, 2K; trust-profile test peers available | In guest, run dashboard status profile with kernel QUIC forced on Core and userspace peer, then swap roles. First establish that the selected carrier supplies the fresh authenticated, ordered, reliable, bidirectional channel required by mapping bootstrap and binds attachment, service instance and caller scope. Correlate each test connection with runtime socket/backend evidence; fail if fallback or proxy handled it. Exercise stream/datagram delivery semantics separately from the bootstrap control exchange. Wrong pin, wrong identity, wrong service/caller binding, revoked peer, stale revocation, unauthorized subscription, wrong mapping digest/profile and unavailable kernel each produce expected denial and **zero delivered status payloads**. Record the selected descriptor digest, four bootstrap records, backend evidence and helper/UAPI digests. No generic echo-only pass. Portable-app conformance (0A) supplies app identity/capability context only; mapping negotiation does not grant service authority; generation-management receipts (0C) do not qualify transport. |
 | **2C — Windows 11 native provider** | Canonical SDK draft, 1B; pin Windows edition/build and settings backend before run | Build same app source/manifest. Run all portable-app fixture cases: authenticated context, required/optional capability negotiation, settings commit/reopen/lost-reply lookup, bounded log/drop report and typed denial. Run compact binding/packet schedule only against its separately pinned SDK transport contract, not as part of `portable-app/1`. Record exact settings backend/API and only the tested crash model. Process termination cannot support a power-loss claim. MacOS remains a distinct, unpassed host. |
-| **3A — Trial update/recovery matrix** | 1B, 0C, 1D, 2A; A/B layout, signing keys, recovery medium and offline policy decided | Name boot slots A/B, durable journal records and each persistence boundary. For every boundary inject power-loss simulation before/after write+flush; record booted slot, verifier decision, data integrity and recovery path. Cover authority outage, candidate B approved, A revoked, fallback A still permitted, and neither permitted. Exercise receipt inspection after lost update/handoff replies; uncertainty must not trigger a second owner or broaden the measurement allowlist. Expected: boot only a currently permitted generation; if none, signed recovery while preserving ciphertext. QEMU is crash simulation, not hardware power-cut proof. |
-| **3B — End-to-end reference slice** | 0C, 1A–1D, 2A–2C, 3A; real fencing backend only if shared storage is claimed | Seed setting `revision=r1,value=0x05`. Stage signed B; interrupt after trial marker but before commit; with A still permitted, expect A booted, setting `r1/0x05` readable, user vault still locked, and a fresh forced-kernel session passing 2B. Reconcile the generation mutation by its original scoped receipt. If receipt/effect state is uncertain, keep ownership held and do not launch a replacement. When kernel transport is unavailable, expect typed `backend_unavailable`, **zero status payload**, no userspace fallback. If only fake fencing ran, label result `model-tested`, omit shared-volume support claim, and block shared storage promotion. Retain all child artifacts and one pass/blocked matrix. |
+| **3A — Trial update/recovery matrix** | 1B, 0C, 1D, 2A; A/B layout, signing keys, recovery medium and offline policy decided | Pass the trial-write rollback cases below. Name boot slots A/B, durable journal records and each persistence boundary. For every boundary inject power-loss simulation before/after write+flush; record booted slot, verifier decision, data integrity and recovery path. Cover authority outage, candidate B approved, A revoked, fallback A still permitted, and neither permitted. Exercise receipt inspection after lost update/handoff replies; uncertainty must not trigger a second owner or broaden the measurement allowlist. Apply 0C's receipt rule only to generation-management mutations; settings receipt recovery follows the app-instance scope and continuity rules in 1B. Expected: boot only a currently permitted generation; if none, signed recovery while preserving ciphertext. QEMU is crash simulation, not hardware power-cut proof. |
+| **3B — End-to-end reference slice** | 0C, 0D, 0E, 1A–1E, 2A, 2K, 2B, 2C, 3A; real fencing backend only if shared storage is claimed | Seed setting `revision=r1,value=0x05`. Stage signed B; before image promotion, commit `r2/0x06` during trial and lose the reply. With fallback A permitted, require A booted and `r2/0x06` readable. Recover the original receipt only under an authorized same-instance continuity binding; otherwise retain `outcome_uncertain` and do not retry. Publish an SDK boot-integrity claim whose active generation is A after rollback, and preserve the failed activation/rollback transition with its reason; do not invent generation roles beyond the schema. The structural checker is not the appraiser. Require mode and generation appraisal under current Control before relying on protected status, keep the user vault locked, and require a fresh forced-kernel session passing 2B. If any claim or effect is uncertain, do not launch a replacement owner. When kernel transport is unavailable, expect typed `backend_unavailable`, **zero status payload**, no userspace fallback. If only fake fencing ran, label result `model-tested`, omit shared-volume support claim, and block shared storage promotion. Retain all child artifacts and one pass/blocked matrix. |
+
+### Instance recovery cases (1B and 2C)
+
+First lose a committed reply with the same authenticated app instance still
+bound: lookup by the original request ID returns its original revision without
+another mutation. Then restart the host and issue a fresh authenticated session.
+Recover the old receipt only if the host has an explicit, authorized continuity
+binding for that same app instance under current authority. If the binding is
+unavailable, retain `outcome_uncertain` and do not retry as a new write. A
+different app instance presenting the same request ID must not receive the
+original receipt. Reading the latest setting does not identify which request
+wrote it. Record the provider's instance-continuity policy; this is OS/provider
+behavior, not a promise made by portable-app v1.
+
+### Trial-write rollback cases (3A)
+
+Run a compatible trial B that commits a new setting while A is still eligible
+for fallback. Exercise both delivered and lost commit replies. Interrupt before
+image promotion; boot authorized A and verify the new value and revision. Recover
+the original receipt only through the authorized same-instance continuity path
+above; otherwise retain uncertainty and do not retry. An incompatible trial
+must instead prove either that it defers writes without acknowledging
+commitment until promotion, or that it durably disables fallback to
+incompatible A before acknowledging a write and uses authorized compatible
+recovery. Reject any run that reports commitment and restores pre-trial data.
+Record the policy tested; only the compatible case qualifies the 3B scenario.
 
 ## Shared-storage promotion subgate
 
