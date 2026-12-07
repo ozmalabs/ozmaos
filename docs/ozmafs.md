@@ -20,11 +20,22 @@ layers of one deployment: Git on XFS on an LVM volume is one backing chain,
 not three independent stores. An S3 service may expose Ceph backing to an
 operator while a tenant sees only its authorized object namespace.
 
+`ozmad` may substitute providers for the same declared intent. It presents a
+translation report before admission: what the target preserves natively, what
+another layer or adapter supplies, what changes or is lost, and what remains
+unknown. A required property blocks admission if unproven or lost; optional
+loss is allowed only by the caller's policy and appears in the effective grant.
+For example, Git, S3 and ZFS can all serve a pinned read. Git ancestry survives
+an S3 substitution only if the binding preserves the graph and exposes a Git
+reader. An LVM snapshot below XFS can provide a block consistency point;
+application consistency requires separate evidence from higher layers.
+
 `ozmad` consumes scoped Storage IR observations for discovery and admission;
 native providers supply the topology and evidence. Start with read-only
 mappings and keep desired configuration, observed health, capacity reservations
 and granted guarantees separate. Add mixed topology fixtures for Git/XFS/LVM,
-ZFS and Btrfs snapshots, and Ceph/S3. Require native-tool/API comparison,
+ZFS and Btrfs snapshots, and Ceph/S3. Run the same intent against multiple
+bindings and compare the translation report with observed behavior. Require native-tool/API comparison,
 explicit unknown backing, no double-counting and verified failure-domain and
 watermark evidence before claiming redundancy. Full mapping coverage is a
 parallel track: the local OzmaFS reference need only qualify the storage it uses.
