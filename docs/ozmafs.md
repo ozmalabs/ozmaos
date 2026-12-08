@@ -62,9 +62,10 @@ parallel track: the local OzmaFS reference need only qualify the storage it uses
 | FS4 — Recoverability | Export catalog and referenced blobs from a consistent checkpoint to an independent target. Verify before publishing a restore. Track the backup watermark and its failure domain; declare receipt continuity only where it is authorized and preserved. | Restore into an empty store with the origin offline. Verify pinned old bytes, Git objects and any separately included LFS or submodule data, integrity failure behavior, and documented loss relative to the acknowledged watermark. |
 | FS5 — Additional providers | Qualify scoped log tail/export, delegated indexes, remote read origins and asynchronous copies independently. Add writable relocation only against a real backend that enforces generation fencing. | Test quota-induced log gaps and remote receipt reporting; test partition, stale writers with open handles, issuer restart/restore and I/O settlement before any writable failover claim. |
 | FS6 — Access and cache lifecycle | Add file access leases, optional residency leases, intent notifications, prefetch/warming, bounded readahead and scoped removal. Depends on FS1 and FS3. | Test expiry, offline grants, cancellation, verified partial readiness, quota isolation and eviction during another caller's reservation. |
+| FS7 — Concurrent opens and collaboration | Admit pinned, following, exclusive, optimistic and collaborative opens under explicit compatibility rules. Add scoped direct peer negotiation and an arbitrated document-session provider. Builds on FS6 access leases. | Test a pinned reader across publication, competing writers, peer handoff, simultaneous collaborative edits, revocation, reconnect and arbitrator loss. Distinguish accepted edits from durable publication. |
 
 FS1 and FS2 can proceed independently after FS0. FS3 and FS4 are required for
-the v1 reference; FS6 gates the leased-file and cache claims. FS5 is independent
+the v1 reference; FS6 and FS7 separately gate leased-file/cache and collaboration claims. FS5 is independent
 of local storage promotion. Keep provider
 status explicit: contract-tested, guest-tested, native-host-tested or physically
 qualified. A killed process test does not qualify power loss.
@@ -110,3 +111,21 @@ offline grant, cancellation during fetch, seeks that invalidate readahead,
 and eviction with another caller's residency lease outstanding. Verify that
 eviction never deletes the origin, one caller cannot discover another's cache
 activity, and warming cannot exhaust protected Core or recovery quotas.
+
+### Concurrent opens and collaboration
+
+Keep open admission in `ozmad` and enforce compatibility at the authoritative
+resource boundary. Admit direct peer negotiation or a named arbitrator only
+with scoped participant discovery, channels and capabilities; one caller's
+agreement cannot expand another caller's access or authorize publication.
+An editor service can run over OzmaFS and publish immutable checkpoints to
+the local item store or Git. Its edit protocol owns merge or convergence;
+the backing provider still owns the guarded publication and its receipt.
+
+Use one document fixture: a pinned reader stays on A, two participants join
+a live session from A, and they publish B without disturbing the pinned read.
+Exercise direct coordination and arbitrated editing as distinct cases. Cut a
+peer or the arbitrator during edits, revoke one participant, and verify that
+reconnect resolves, retains or rejects pending edits as declared. An edit
+acknowledged in the session must not be reported as durably published until
+the backing provider confirms it.
