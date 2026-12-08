@@ -74,6 +74,10 @@ and any allowed fallback. The broker admits the source separately from the
 widget. Qualify a preview tile that can fall back to an icon, a video widget
 using the existing capture path, and a source-anchored overlay that remains
 correct through crop and scale or reports an unresolved mapping.
+Test distinct posters at different frame times and the same timestamp across
+capture restarts. Revoke a displayed cached preview and a live stream; verify
+withdrawal at the renderer, rejection of late frames and independently
+authorized fallback.
 Also render the same texture slot with a premade pack image and a generated
 image. Preserve source and generation provenance and verify that switching
 the image source does not silently change the widget's sampling or mask rules.
@@ -98,10 +102,11 @@ translation report before admission: what the target preserves natively, what
 another layer or adapter supplies, what changes or is lost, and what remains
 unknown. A required property blocks admission if unproven or lost; optional
 loss is allowed only by the caller's policy and appears in the effective grant.
-Pin approval to the report digest, intent and policy revisions, binding
-generations and evidence. Enforce those preconditions at application; changed
+Pin approval to the report digest, intent and policy revisions, binding and
+relied-on dependency generations, and evidence. Enforce those preconditions at application; changed
 bindings or stale evidence require a new report and approval. Exercise that
-race in the mixed-provider fixtures.
+race in the mixed-provider fixtures, including a substituted dependency behind
+an unchanged outer binding.
 For example, Git, S3 and ZFS can all serve a pinned read. Git ancestry survives
 an S3 substitution only if the binding preserves the graph and exposes a Git
 reader. This read-only composition does not qualify merge execution or ref
@@ -165,6 +170,9 @@ reserves outside workload capacity. On failure return the actual committed,
 stale, denied or uncertain outcome; never substitute implicit ephemeral writes.
 Test retry equality across equivalent JSON serializations and exact decoded
 binary values, including conflicts for changed content or encoding.
+Persist stale-revision and quota rejections as terminal receipts. Lose each
+reply, change the head or quota and confirm both retry and lookup still return
+the same rejection; a new attempt requires a new request ID.
 
 ### Git to runtime
 
