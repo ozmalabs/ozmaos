@@ -49,6 +49,15 @@ their effective grants. A provider may expose native editing, an exported
 copy and delegated search independently. Pin the provider API and compare
 workspace behavior against the translated view before claiming portability.
 
+Document IR gives the native editor and index a structured view of an item.
+Reuse established ODF, OOXML, HTML and Markdown models and keep native
+workspace documents addressable through their providers. A document revision
+can expose native editing, original bytes, structured text, or a rendered
+view with distinct capabilities. Preserve source and revision-scoped anchors;
+report when an export or edit loses structure, annotations or editability.
+Opening a document through OzmaFS still establishes its lease and observation
+relationship; Document IR describes what is being edited or observed.
+
 ## Storage IR
 
 Storage IR describes the resources underneath OzmaFS and other storage
@@ -111,6 +120,7 @@ parallel track: the local OzmaFS reference need only qualify the storage it uses
 | FS8 — Data graph portability | Pin the SDK graph records and provider capability contracts. Use SQLite as the reference, add a second independent writable provider and a manifest-pinned Parquet read projection. | Read the same scoped data through a file view and a record/edge view, substitute providers with a translation report, and reject an unproven transaction or open-observation guarantee. Verify authority, revision, and coverage against native results. |
 | FS9 — HTTP items and delegated search | Add HTTP/S opens and first independent search/index bindings to the shared graph. | Open a public URL and an authenticated shared document in the same editor. Check redirect policy, cache variants, pinned reads after replacement, unsupported follow, and stale or partial index results. A search hit must not bypass read authority. |
 | FS10 — Workspace graph providers | Map Google Workspace, Microsoft 365 and ownCloud identities, libraries, shares, revisions, search and editor bindings. Qualify each provider independently. | Resolve multiple share links to the same item without conflating grants; distinguish native edit from export; test revoked shares, scoped delta/resync and translation loss against the native service. |
+| FS11 — Document IR | Pin the SDK structured-text profile and codecs for ODT/DOCX, HTML or CommonMark, and one native workspace source. Wire the native editor and index to qualified document projections. | Open a document, follow edits, and index revision-scoped headings and anchors. Verify native recovery, editability and reported losses separately; reject an export that cannot preserve a required comment or tracked change. |
 
 FS1 and FS2 can proceed independently after FS0. FS3 and FS4 are required for
 the v1 reference; FS6 and FS7 separately gate leased-file/cache and collaboration claims. FS5 is independent
