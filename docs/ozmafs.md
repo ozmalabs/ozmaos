@@ -58,13 +58,15 @@ report when an export or edit loses structure, annotations or editability.
 Opening a document through OzmaFS still establishes its lease and observation
 relationship; Document IR describes what is being edited or observed.
 
-Visual assets are also graph items. Image IR separates native raster/vector
-structure and revision-scoped regions from generated previews and symbolic
-icons. The editor, browser and search UI can resolve those roles without
-guessing from a filename. A file browser can show a themed icon while an
-authorized preview warms; it must distinguish the fallback from the actual
-preview. Reuse cache leases and authorization for derivatives, and retain
-source provenance for search, annotation and rendering.
+Media assets and live captures are also graph resources. Media IR represents
+stills, video, audio and composite media, with native metadata, tracks,
+timebases, regions and provenance. Project existing Ozma capture and media
+pipelines into the graph; live availability does not imply recording or
+historical seek. A frame can be an image representation of a named capture
+interval, and a motion photo can link still, timed and auxiliary tracks.
+Keep previews and symbolic icons distinct. A browser can show a themed icon
+while an authorized preview warms. Reuse cache leases and disclosure policy
+for derivatives, including thumbnails, transcripts and metadata indexes.
 
 ## Storage IR
 
@@ -129,7 +131,7 @@ parallel track: the local OzmaFS reference need only qualify the storage it uses
 | FS9 — HTTP items and delegated search | Add HTTP/S opens and first independent search/index bindings to the shared graph. | Open a public URL and an authenticated shared document in the same editor. Check redirect policy, cache variants, pinned reads after replacement, unsupported follow, and stale or partial index results. A search hit must not bypass read authority. |
 | FS10 — Workspace graph providers | Map Google Workspace, Microsoft 365 and ownCloud identities, libraries, shares, revisions, search and editor bindings. Qualify each provider independently. | Resolve multiple share links to the same item without conflating grants; distinguish native edit from export; test revoked shares, scoped delta/resync and translation loss against the native service. |
 | FS11 — Document IR | Pin the SDK structured-text profile and codecs for ODT/DOCX, HTML or CommonMark, and one native workspace source. Wire the native editor and index to qualified document projections. | Open a document, follow edits, and index revision-scoped headings and anchors. Verify native recovery, editability and reported losses separately; reject an export that cannot preserve a required comment or tracked change. |
-| FS12 — Visual graph bindings | Pin Image IR and qualify a raster thumbnail, a themed SVG icon, and a document page preview. Expose role-aware resolution, derivative provenance and cache policy. | Verify explicit icon fallback, crop/orientation region mapping, pinned preview behavior on source changes, and no unauthorized disclosure through thumbnails or their indexes. |
+| FS12 — Media graph bindings | Pin Media IR; project an existing capture path, a timed poster frame, a raster thumbnail with native metadata, an SVG/theme icon and a document page preview. | Verify live versus recorded coverage, motion/still relationships, spatial and temporal mapping, icon fallback, pinned preview behavior and no unauthorized disclosure through media derivatives or metadata. |
 
 FS1 and FS2 can proceed independently after FS0. FS3 and FS4 are required for
 the v1 reference; FS6 and FS7 separately gate leased-file/cache and collaboration claims. FS5 is independent
