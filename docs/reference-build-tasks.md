@@ -206,6 +206,9 @@ Record the policy tested; only the compatible case qualifies the 3B scenario.
 
 ## Shared-storage promotion subgate
 
+The [OzmaFS implementation gates](ozmafs.md#delivery-sequence-and-gates)
+track the local item store and Git graph reference as a separate feature slice.
+
 Before any build advertises shared exclusive volumes, choose one actual backend
 and prove 1C against its persistent fence semantics, open-handle revocation,
 restart/restore behavior and failure modes. Until then, support only local
