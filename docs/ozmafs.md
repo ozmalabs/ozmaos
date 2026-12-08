@@ -25,9 +25,14 @@ translation report before admission: what the target preserves natively, what
 another layer or adapter supplies, what changes or is lost, and what remains
 unknown. A required property blocks admission if unproven or lost; optional
 loss is allowed only by the caller's policy and appears in the effective grant.
+Pin approval to the report digest, intent and policy revisions, binding
+generations and evidence. Enforce those preconditions at application; changed
+bindings or stale evidence require a new report and approval. Exercise that
+race in the mixed-provider fixtures.
 For example, Git, S3 and ZFS can all serve a pinned read. Git ancestry survives
 an S3 substitution only if the binding preserves the graph and exposes a Git
-reader. An LVM snapshot below XFS can provide a block consistency point;
+reader. This read-only composition does not qualify merge execution or ref
+updates. An LVM snapshot below XFS can provide a block consistency point;
 application consistency requires separate evidence from higher layers.
 
 `ozmad` consumes scoped Storage IR observations for discovery and admission;
@@ -79,6 +84,8 @@ blobs still visible to a transaction, checkpoint, pinned revision or retained
 snapshot. Separate quota enforcement from deduplication and keep update/rollback
 reserves outside workload capacity. On failure return the actual committed,
 stale, denied or uncertain outcome; never substitute implicit ephemeral writes.
+Test retry equality across equivalent JSON serializations and exact decoded
+binary values, including conflicts for changed content or encoding.
 
 ### Git to runtime
 
