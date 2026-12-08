@@ -288,8 +288,9 @@ longer fit as the update owner. See [base OS evaluation](base-os-evaluation.md).
 
 1. udev implementation shipped by default (eudev or standalone
    systemd-udevd).
-2. C library (glibc or musl), constrained by GPU drivers and the desktop
-   family.
+2. **Core C library: musl.** Core executables target static-capable musl
+   binaries. Desktop and guest compatibility is a separate image decision;
+   the Core and Desktop need not share a libc.
 3. Image composition tooling (Buildroot, Yocto, or a Debian/Alpine package
    set assembled by Ozma tooling).
 4. Whether Core ships D-Bus, and if so which Core services may depend on it.
