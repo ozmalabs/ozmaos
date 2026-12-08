@@ -28,6 +28,20 @@ cross-layer dependencies, including when a separate index, catalog or change
 feed supplies a feature. `ozmad` brokers admission; it does not require
 providers to store their native data in one common database.
 
+An HTTP or HTTPS URL is also an entry point into the graph. The native editor
+can open a web document through the same brokered item operation; `ozmad`
+selects the binding and reports effective access, revision and change
+coverage. A shared-document service may attach a separately authorized edit
+or collaboration binding. An ordinary page can be a read-only item. Resolve
+redirects under network and credential policy and retain variant and validator
+evidence; do not treat a URL, redirect or ETag as a permanent revision.
+
+Search and indexing are general services over the graph. Support an app-owned
+index, a delegated site search, or a native index as a provider. Expose query
+capabilities, provenance, watermark and coverage independently from data
+access; opening a result must go through the same authority checks as opening
+the underlying item directly.
+
 ## Storage IR
 
 Storage IR describes the resources underneath OzmaFS and other storage
@@ -88,6 +102,7 @@ parallel track: the local OzmaFS reference need only qualify the storage it uses
 | FS7 — Concurrent opens and collaboration | Admit pinned, following, exclusive, optimistic and collaborative opens under explicit compatibility rules. Add scoped direct peer negotiation and an arbitrated document-session provider. Builds on FS6 access leases. | Test a pinned reader across publication, competing writers, peer handoff, simultaneous collaborative edits, revocation, reconnect and arbitrator loss. Distinguish accepted edits from durable publication. |
 | FS7a — Native editor open | Open creates the app–item relationship, its initial state and its change stream in one operation. Use the commit/session feed; the editor installs no path watcher. | Race a commit against open, test rename and path replacement, preserve a dirty buffer, reconnect after a gap, and measure idle handle cost with unrelated activity. |
 | FS8 — Data graph portability | Pin the SDK graph records and provider capability contracts. Use SQLite as the reference, add a second independent writable provider and a manifest-pinned Parquet read projection. | Read the same scoped data through a file view and a record/edge view, substitute providers with a translation report, and reject an unproven transaction or open-observation guarantee. Verify authority, revision, and coverage against native results. |
+| FS9 — HTTP items and delegated search | Add HTTP/S opens and first independent search/index bindings to the shared graph. | Open a public URL and an authenticated shared document in the same editor. Check redirect policy, cache variants, pinned reads after replacement, unsupported follow, and stale or partial index results. A search hit must not bypass read authority. |
 
 FS1 and FS2 can proceed independently after FS0. FS3 and FS4 are required for
 the v1 reference; FS6 and FS7 separately gate leased-file/cache and collaboration claims. FS5 is independent
