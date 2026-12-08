@@ -68,6 +68,16 @@ Keep previews and symbolic icons distinct. A browser can show a themed icon
 while an authorized preview warms. Reuse cache leases and disclosure policy
 for derivatives, including thumbnails, transcripts and metadata indexes.
 
+Widget IR requests media for a presentation role; the resolved Display IR
+scene records the actual revision or live stream, role, crop/timing mapping
+and any allowed fallback. The broker admits the source separately from the
+widget. Qualify a preview tile that can fall back to an icon, a video widget
+using the existing capture path, and a source-anchored overlay that remains
+correct through crop and scale or reports an unresolved mapping.
+Also render the same texture slot with a premade pack image and a generated
+image. Preserve source and generation provenance and verify that switching
+the image source does not silently change the widget's sampling or mask rules.
+
 ## Storage IR
 
 Storage IR describes the resources underneath OzmaFS and other storage
