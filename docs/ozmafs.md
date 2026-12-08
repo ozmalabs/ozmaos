@@ -68,6 +68,7 @@ parallel track: the local OzmaFS reference need only qualify the storage it uses
 | FS5 — Additional providers | Qualify scoped log tail/export, delegated indexes, remote read origins and asynchronous copies independently. Add writable relocation only against a real backend that enforces generation fencing. | Test quota-induced log gaps and remote receipt reporting; test partition, stale writers with open handles, issuer restart/restore and I/O settlement before any writable failover claim. |
 | FS6 — Access and cache lifecycle | Add file access leases, optional residency leases, intent notifications, prefetch/warming, bounded readahead and scoped removal. Depends on FS1 and FS3. | Test expiry, offline grants, cancellation, verified partial readiness, quota isolation and eviction during another caller's reservation. |
 | FS7 — Concurrent opens and collaboration | Admit pinned, following, exclusive, optimistic and collaborative opens under explicit compatibility rules. Add scoped direct peer negotiation and an arbitrated document-session provider. Builds on FS6 access leases. | Test a pinned reader across publication, competing writers, peer handoff, simultaneous collaborative edits, revocation, reconnect and arbitrator loss. Distinguish accepted edits from durable publication. |
+| FS7a — Native editor open | Open creates the app–item relationship, its initial state and its change stream in one operation. Use the commit/session feed; the editor installs no path watcher. | Race a commit against open, test rename and path replacement, preserve a dirty buffer, reconnect after a gap, and measure idle handle cost with unrelated activity. |
 
 FS1 and FS2 can proceed independently after FS0. FS3 and FS4 are required for
 the v1 reference; FS6 and FS7 separately gate leased-file/cache and collaboration claims. FS5 is independent
@@ -120,6 +121,15 @@ eviction never deletes the origin, one caller cannot discover another's cache
 activity, and warming cannot exhaust protected Core or recovery quotas.
 
 ### Concurrent opens and collaboration
+
+The native editor opens a document once. The broker represents that open as
+live graph state with a lease, initial revision and observation position.
+Mux change delivery from the provider's commit or collaboration feed; keep
+an idle tab cheap and avoid a dedicated watcher or OS descriptor per open.
+Deliver a relevant change or a declared gap, and tear down the relationship
+on close or expiry. For an external filesystem adapter, declare coverage and
+overflow behavior; an adapter's inability to supply reliable observation must
+be visible at admission, not left for the editor to discover later.
 
 Keep open admission in `ozmad` and enforce compatibility at the authoritative
 resource boundary. Admit direct peer negotiation or a named arbitrator only
