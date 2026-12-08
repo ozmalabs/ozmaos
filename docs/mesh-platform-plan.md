@@ -440,7 +440,7 @@ space, and behavior when a device is absent or unhealthy. Minimal appliance
 images must not assume a disk-backed volume or advertise persistence they cannot
 provide.
 
-## Delivery phases and gates
+## Delivery phases and gates (normative)
 
 ### Phase 0 — decisions and contracts
 
@@ -454,21 +454,36 @@ provide.
 - Gate: threat model, protocol compatibility plan, and explicit non-goals
   approved before runtime control is implemented.
 
-### Phase 1 — repo skeleton and simulated mesh
+### Phase 1 — Model contracts and build recoverable QEMU Core
 
-- Create Rust workspace, CI, supply-chain policy, schema fixtures, and docs.
-- Define build-family/profile manifests, Core capability/version declarations,
-  and a shared conformance suite so multiple builds can differ without
-  fragmenting the SDK or mesh contracts.
-- Implement graph model, lease validation/state machine, admission interface,
-  and in-memory/fault-injected fake devices.
-- Exercise expiry, renewal, revocation, clock skew, duplicate messages,
-  partitions, stale graph, stale fencing tokens, crash/restart recovery, and
-  double-allocation attempts.
-- Gate: deterministic simulation proves no exclusive resource gets two valid
-  owners and no stale lease can restart a workload.
+The implementation branch starts with a Rust/musl `ozmad` bootstrap, bounded
+NoCloud parser, non-authoritative CSR-enrollment state model, and signed
+generation-intent verification against an explicitly pinned public key. These
+are protocol/building-block prototypes; they do not establish signer policy,
+boot-chain trust, enrollment authority, A/B transitions, or a production Core
+image.
+
+- Build and boot Core as a musl static binary in a QEMU initramfs. `ozmad` as
+  PID 1 forks a Supervisor child, reaps it, applies bounded restart backoff and
+  recovers durable desired state after child failure.
+- Add reproducible signed image inputs, a test signer and a profile manifest;
+  keep dev-kernel results distinct from pinned linux-next/QUIC qualification.
+- Parse only the supported NoCloud subset. Seed data is input, not trusted
+  enrollment authorization; mesh join requires separate CSR-bound authority.
+- Implement graph/lease/admission models with fault-injected fake devices.
+  Exercise expiry, revocation, skew, partitions, stale fencing and duplicate
+  allocation; model results do not establish backend fencing.
+- **Gate:** CI tests and Clippy pass, QEMU demonstrates the declared PID 1 and
+  Supervisor restart/reconciliation path, and provisioning rejection cases
+  pass. A pinned-key signature primitive test is software evidence only. The
+  development CLI/profile are not a signing policy or bootable signed image.
+  Signed A/B update and recovery remain separate gates.
 
 ### Phase 2 — first capable-host reference build
+
+This legacy phase summary is superseded by the bounded sequence in
+[Delivery phases and gates](#delivery-phases-and-gates-normative); do not schedule it as
+an additional milestone.
 
 - Integrate with Ozma mesh identity/control contracts and publish health,
   resources, capabilities, and provenance.
@@ -489,6 +504,9 @@ provide.
 
 ### Phase 3 — workloads and abstractions
 
+This legacy phase summary is superseded by P4.4 and the independent capability
+gates below.
+
 - Define backend-neutral lifecycle and artifact contract.
 - Add OCI container adapter; add VM/microVM adapter separately where supported.
 - Implement and test core SDK libraries on Windows and macOS, with native
@@ -499,6 +517,9 @@ provide.
 - Gate: backend conformance suite and workload portability fixture.
 
 ### Phase 4 — first qualified build families
+
+This legacy phase summary is superseded by Phase 3's physical-prefab gates and
+Phase 4's per-capability gates below.
 
 - Build a QEMU reference and one embedded-board image with reproducible
   pipeline, signed updates, rollback, SBOM, and qualification report; record
@@ -518,6 +539,9 @@ provide.
   disconnect, resource pressure, and hardware capability tests.
 
 ### Phase 5 — mesh placement and heterogeneous operations
+
+This legacy phase summary is superseded by the bounded placement tasks in
+[Phase 5 — Federated placement](#phase-5--federated-placement).
 
 - Add graph-based candidate ranking, capacity reservations, fair-share policy,
   topology/latency/power-aware placement, and federated resource views.

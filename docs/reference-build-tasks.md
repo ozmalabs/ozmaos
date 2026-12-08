@@ -159,13 +159,60 @@ enforce a required check, stop: do not weaken policy or pass the kernel gate.
 
 ## Bounded tasks
 
+### Implementation execution record
+
+- Source branch: `implementation/qemu-core-bootstrap`; Core target
+  `x86_64-unknown-linux-musl` (static PIE). Native Windows/macOS SDK builds
+  remain independent of Core libc.
+- The generated test binary was invoked directly because the harness Cargo
+  wrapper suppresses runner output: **20 passed, 0 failed** (NoCloud parser and
+  reader, enrollment-state model, signed generation verifier, state persistence
+  and wait/restart process model).
+- `cargo clippy -p ozmad --target x86_64-unknown-linux-musl --all-targets -- -D warnings`
+  and `cargo build -p ozmad --release --target x86_64-unknown-linux-musl`
+  passed.
+- QEMU used Ubuntu's Linux 6.18.1 mainline-test kernel package
+  `linux-image-unsigned-6.18.1-061801-generic_6.18.1-061801.202512121839_amd64.deb`,
+  verified against published SHA-256
+  `5f7692037aee0b75468e5d68f0c63f872403284570871b007db52cac46093876`.
+  Extracted kernel SHA-256:
+  `1dae1dd9ae8a0ede1b31467e7667d69256bc63e007848c4e51a2cf848b1bac8a`.
+- QEMU direct `ozmad`-as-PID-1 boot logged a forked Supervisor child and
+  generation 1. With the test-only `qemu-smoke` feature, the initial child
+  exited deliberately; PID 1 recorded the failure, forked a replacement, and
+  the replacement logged generation 2. No kernel panic occurred. This is
+  development QEMU evidence only, not 2A: there is no signed Core image, A/B
+  updater, health-commit/recovery selector, enrolled mesh, or real workload
+  backend.
+- The reproducible QEMU smoke script builds and verifies a static musl ELF;
+  the initramfs does not need glibc libraries.
+- A bounded NoCloud reader uses `/var/lib/ozma/seed/nocloud`; missing seed
+  leaves the node unprovisioned, malformed input fails closed, and the
+  provisioning summary omits enrollment request IDs. Parsing does not join.
+- `generation.rs` validates descriptor shape and artifact SHA-256, and verifies
+  an Ed25519 signature over a domain-separated statement using a caller-pinned
+  public key. This does not implement trusted-key policy/rotation, boot-chain
+  verification, signer authorization, slot selection, or the 2R trial/rollback
+  transaction.
+- `sign-core-generation` is a development-only CLI to sign and verify test
+  descriptors. A sign/verify round trip with an ephemeral test key passed;
+  never use it with a production key. `core/ozmad/profiles/qemu-dev.json` has
+  no trusted key and makes no transport qualification claim.
+- `enrollment.rs` models identity-bound authorization, expiry, replay and
+  metadata-only state. A seed can only result in `AwaitingAuthorization`, never
+  an issued token or enrolled claim. Local key generation, durable identity
+  storage, API exchange, and certificate/revocation validation remain
+  unimplemented.
+- No credentialed enrollment, kernel transport, physical-board, power-cut, or
+  security-policy qualification ran.
+
 | ID | Owner / prerequisite | Deliverable and exact exit oracle |
 |---|---|---|
 | **0A — Consume canonical portable app contract** | SDK draft merged; pin canonical SDK snapshot | Bind this plan to the exact SDK commit/fixture digest. Do not fork the schema or invent settings namespace/delete semantics. Validate shared envelope vectors, then keep native-provider and host-security qualification as separate gates. Compact transport binding is not implied by `org.ozma.portable-app/1`. |
 | **0B — Kernel/image feasibility & trust profile** | Ozma transport + kernel/image owners | Record exact retrievable linux-next source URL, commit and hashes; patches; toolchain/container; config; UAPI; module/helper revisions; module signer/trust policy; update owner/cadence; and trust profile above. Test peer must support both endpoint roles. Prove forced-kernel selection fails closed if unsupported. Any pin/TLS/ALPN/revocation requirement without an enforcing adapter blocks 2K/2B; no user-space result substitutes. Retain build provenance and profile vectors. |
-| **0C — Consume generation-management contract** | SDK draft at `4207a77`; workload broker and storage/backend owners | Pin generation-management contract, infrastructure profile and handoff vector by exact SDK commit/digest. Map operations to authenticated caller/binding scope and recoverable receipts; test replay, conflicting ID reuse, stale generation, lost reply/inspect and uncertain history. Prepared/released receipts do not prove ownership, fencing, I/O drain, reassignment or deletion; prove backend effects separately. SDK model vectors do not qualify a provider. |
-| **0D — Consume mapping bootstrap and transport graph** | SDK draft `4207a77`; transport owner | Pin mapping-bootstrap-v1 prose, transport-graph profile, byte-vector source and SDK commit. Select one immutable mapping descriptor. Prove the carrier is a fresh authenticated ordered/reliable bidirectional channel bound to attachment, service instance and caller. Test bounds, turns, timeout/EOF, mismatch and no payload before READY. This does not grant service authority or qualify data-plane delivery, peer-trust enforcement, or kernel QUIC. |
-| **0E — Consume boot-integrity evidence contract** | SDK draft merged at `e56f33e`; boot/image owner and trust-provider owner | Pin SDK commit `e56f33e`, schema and golden-vector digest. Implement an OzmaOS claim producer and independent evidence-provider binding: subject/boot incarnation, current active versus trial/fallback generations, signer/digest, revocation freshness, Control revisions and transition receipts. Use `tools/boot_integrity.py` only for structural and pinned relying-rule checks; it does not cryptographically appraise evidence. Test that self-report, stale/revoked evidence, trial-vs-active confusion, untrusted verifier/policy, uncertain transitions and unknown mode do not satisfy protected-mode Control. |
+| **0C — Consume generation-management contract** | SDK `5a99252`; workload broker and storage/backend owners | Pin generation-management contract, infrastructure profile and handoff vector by exact SDK commit/digest. Map operations to authenticated caller/binding scope and recoverable receipts; test replay, conflicting ID reuse, stale generation, lost reply/inspect and uncertain history. Prepared/released receipts do not prove ownership, fencing, I/O drain, reassignment or deletion; prove backend effects separately. SDK model vectors do not qualify a provider. |
+| **0D — Consume mapping bootstrap and transport graph** | SDK `5a99252`; transport owner | Pin mapping-bootstrap-v1 prose, transport-graph profile, byte-vector source and SDK commit. Select one immutable mapping descriptor. Prove the carrier is a fresh authenticated ordered/reliable bidirectional channel bound to attachment, service instance and caller. Test bounds, turns, timeout/EOF, mismatch and no payload before READY. This does not grant service authority or qualify data-plane delivery, peer-trust enforcement, or kernel QUIC. |
+| **0E — Consume boot-integrity evidence contract** | SDK `5a99252`; boot/image owner and trust-provider owner | Pin SDK commit `5a99252`, schema and golden-vector digest. Implement an OzmaOS claim producer and independent evidence-provider binding: subject/boot incarnation, current active versus trial/fallback generations, signer/digest, revocation freshness, Control revisions and transition receipts. Structural checks do not cryptographically appraise evidence. Test that self-report, stale/revoked evidence, trial-vs-active confusion, untrusted verifier/policy, uncertain transitions and unknown mode do not satisfy protected-mode Control. |
 | **1A — Codec/profile conformance** | 0D plus separately pinned SDK transport/profile contract | Pin the dashboard mapping descriptor octets and digest, profile revision, direction, framing, delivery semantics and dependencies. Implement `flags-v1` and the bootstrap OFFER/SELECT/CONFIRM/READY exchange on an authenticated fresh channel. Assert the SDK byte vectors, exact non-first selection, mismatch/duplicate/trailing/oversize/timeout rejection, and no payload dispatch before READY. Then exercise the packet schedule: accept/drop each packet and final `0x05`; reject other 248 octets, empty/trailing data, mismatched binding, stale generation and no-common-profile. Property-test full-reference ↔ packed roundtrip. The current bootstrap vector verifies selected CONFIRM index and record framing, but is not a full negotiation state-machine or service-authorization proof; add end-to-end negative/positive coverage. Negotiation alone does not authorize or prove service effects; dynamic remapping remains a later task. |
 | **1B — Durable private setting** | Canonical SDK draft; Linux broker owner | Pass the instance recovery cases below. Implement the SDK receipt contract without changing it: host-bound namespace, monotonic revision, expected-revision conflict, stable request-ID idempotency and `settings.lookup` of the original write receipt. Inject process death before write, between temp write/flush/rename, after durable commit/before reply, then host restart. Expected old complete revision before commit, new complete revision after acknowledged commit; never partial. State exact backend and flush primitive. Qualify only the declared crash model; power-loss claims are separate. No portable delete operation; `null` is a JSON value, and secure erasure is not inferred. |
 | **1C — Model one exclusive volume** | `ozmaos` fake backend; no storage vendor dependency; 0C receipt rules consumed | Fake state machine: canonical backing ID merges mount aliases; one issuer; epochs durable separately from issuer journal; old open writer exists. Exercise handoff receipts as well as expiry, lost fence ack, partition, issuer snapshot restore and transfer. New grant succeeds only after backend rejects old epoch on existing/new handles and drains effects; a prepared/released receipt alone never suffices. Otherwise state remains `held/unknown`, not reassignable. Assert capacity fixtures `(60 free,40 unreflected reserved,0 headroom)=20` and `(60,40,40 already reflected,0)=60 GiB. This proves model only, not real backend fencing. |

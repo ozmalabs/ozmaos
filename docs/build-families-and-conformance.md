@@ -58,6 +58,9 @@ stable authorized query handles remain local/SDK-visible.
   unknown security-critical semantics fail closed.
 - Core contract compatibility, SDK compatibility, workload artifact
   compatibility, and data schema compatibility are separate axes.
+- Treat artifact digest, signature validity under a pinned public key, signer
+  authorization/rotation, measured boot, and boot-slot selection as distinct
+  claims. Passing one does not imply the next.
 - A build may advertise mesh membership and constrained device APIs without
   advertising arbitrary workload execution or full capable-host Core features.
 - Conformance is a per-contract/per-capability result, not one green/red

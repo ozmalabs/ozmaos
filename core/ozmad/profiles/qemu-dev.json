@@ -1,0 +1,11 @@
+{
+  "profile_version": 1,
+  "profile_id": "ozmaos-qemu-dev-x86_64",
+  "architecture": "x86_64",
+  "libc": "musl",
+  "init": "ozmad",
+  "kernel_qualification": "development-only",
+  "transport_qualification": "none",
+  "trusted_generation_key": null,
+  "notes": "Development profile only. No production signer trust, A/B selector, or kernel-QUIC qualification is implied."
+}

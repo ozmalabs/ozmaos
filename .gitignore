@@ -1,0 +1,5 @@
+/target/
+*.qcow2
+*.cpio
+*.log
+core-dump

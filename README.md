@@ -13,7 +13,9 @@ on Windows and macOS without requiring OzmaOS. OzmaOS provides the richer
 system-level Core and enforcement where deployed; it is not a prerequisite for
 the app ecosystem.
 
-The project is currently in architecture planning. See
+Implementation is beginning with the Rust, musl-based Core init/Supervisor vertical slice.
+The current code is not yet a qualified OS image; see the plan's milestone
+status before relying on any capability. See
 [`docs/mesh-platform-plan.md`](docs/mesh-platform-plan.md) for repository scope,
 mesh membership, resource graph and lease design, workload/runtime abstractions,
 prefab image strategy, safety constraints, and phased delivery gates.
@@ -38,9 +40,10 @@ recoverable updates, independently managed workloads, and bounded append-only
 circular logs by default. Details are in
 [`docs/logging-and-retention.md`](docs/logging-and-retention.md).
 
-[`docs/ozmad.md`](docs/ozmad.md) defines the native host: `ozma-init` as PID 1
-and `ozmad` as service manager, seat broker and boot-generation owner, with no
-systemd on the host. It separates the immutable OzmaOS Core, built first, from
+[`docs/ozmad.md`](docs/ozmad.md) defines the native host: `ozmad` as service
+manager, seat broker and boot-generation owner, with no systemd on the host.
+PID 1 may be standalone `ozma-init` or `ozmad` in init mode, which forks itself
+to run the Supervisor. It separates immutable Core from
 the optional OzmaOS Desktop that runs native Ozma apps, and lets Core host
 other operating systems as VM guests.
 
