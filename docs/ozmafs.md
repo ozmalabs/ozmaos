@@ -152,6 +152,7 @@ parallel track: the local OzmaFS reference need only qualify the storage it uses
 | FS10 — Workspace graph providers | Map Google Workspace, Microsoft 365 and ownCloud identities, libraries, shares, revisions, search and editor bindings. Qualify each provider independently. | Resolve multiple share links to the same item without conflating grants; distinguish native edit from export; test revoked shares, scoped delta/resync and translation loss against the native service. |
 | FS11 — Document IR | Pin the SDK structured-text profile and codecs for ODT/DOCX, HTML or CommonMark, and one native workspace source. Wire the native editor and index to qualified document projections. | Open a document, follow edits, and index revision-scoped headings and anchors. Verify native recovery, editability and reported losses separately; reject an export that cannot preserve a required comment or tracked change. |
 | FS12 — Media graph bindings | Pin Media IR; project an existing capture path, a timed poster frame, a raster thumbnail with native metadata, an SVG/theme icon and a document page preview. | Verify live versus recorded coverage, motion/still relationships, spatial and temporal mapping, icon fallback, pinned preview behavior and no unauthorized disclosure through media derivatives or metadata. |
+| FS13 — Live relationship continuity | Switch a PostgreSQL-backed document to a different qualified persistence provider while its pinned reader and collaborative session stay open. Depends on provider portability, open/session semantics and real writer fencing. | Keep existing handles, pinned bytes, session and observation guarantees. Verify preview/index provenance and receipts, reject stale writers, and exercise failure before and after cutover. |
 
 FS1 and FS2 can proceed independently after FS0. FS3 and FS4 are required for
 the v1 reference; FS6 and FS7 separately gate leased-file/cache and collaboration claims. FS5 is independent
@@ -232,3 +233,29 @@ peer or the arbitrator during edits, revoke one participant, and verify that
 reconnect resolves, retains or rejects pending edits as declared. An edit
 acknowledged in the session must not be reported as durably published until
 the backing provider confirms it.
+
+### Qualification: change the implementation, preserve the relationship
+
+1. Open a PostgreSQL-backed document. Pin one reader to revision A; admit a
+   second client into a collaborative edit session. Record their logical
+   handle IDs, grants, revision and observation positions.
+2. Materialize a preview and index the document. Keep edits active and record
+   a recoverable write receipt at the cutover boundary.
+3. Move persistence to another qualified provider. Verify the revision and
+   session checkpoint, recheck admission, fence the old writer on existing
+   handles, and switch the backing generation. The application handles stay
+   open and neither app rejoins or reopens the resource.
+4. With the old provider unavailable, read A from the existing pinned handle,
+   continue editing and publish from the existing session, and recover the
+   original receipt without replaying its effect. Verify observation against
+   the original resume position, including any gaps permitted by the grant.
+   Verify that previews and index hits still carry the right revision and
+   authority, whether retained or rebuilt.
+5. Repeat with a failure before and after the switch, a late old-generation
+   write, and a destination unable to preserve one required guarantee. Assert
+   no double writer, hidden downgrade, or silent forced reopen. Measure pause
+   and loss against the admitted continuity bounds.
+
+Passing the same interface suite on two providers is necessary but does not
+pass this gate. The observable result is continuity of the relationship while
+its implementation changes.
