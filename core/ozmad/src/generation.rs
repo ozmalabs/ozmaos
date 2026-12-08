@@ -6,7 +6,7 @@
 //! commit and rollback remain platform-verifier/bootloader responsibilities.
 
 use ed25519_dalek::{Signature, VerifyingKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
@@ -14,7 +14,7 @@ use std::path::Path;
 pub const MAX_DESCRIPTOR_BYTES: usize = 64 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerationIntent {
     pub version: u32,
@@ -69,6 +69,54 @@ impl From<std::io::Error> for IntentError {
 }
 
 impl GenerationIntent {
+    /// Produce the canonical domain-separated statement authenticated by the
+    /// descriptor signature. The artifact is bounded and hash-checked first.
+    pub fn signing_message(&self) -> Result<Vec<u8>, IntentError> {
+        let metadata = fs::metadata(&self.artifact_path)?;
+        if metadata.len() > MAX_ARTIFACT_BYTES {
+            return Err(IntentError::ArtifactTooLarge);
+        }
+        let artifact = fs::read(&self.artifact_path)?;
+        if artifact.len() as u64 != metadata.len() {
+            return Err(IntentError::Io(std::io::Error::other(
+                "artifact changed while reading",
+            )));
+        }
+        let digest = format!("{:x}", Sha256::digest(&artifact));
+        if !digest.eq_ignore_ascii_case(&self.artifact_sha256) {
+            return Err(IntentError::DigestMismatch);
+        }
+        if !token(&self.generation_id) {
+            return Err(IntentError::InvalidField("generation_id"));
+        }
+        let mut message = b"OZMAOS-CORE-GENERATION\0v1\0".to_vec();
+        message.extend_from_slice(&self.version.to_be_bytes());
+        message.extend_from_slice(&(self.generation_id.len() as u32).to_be_bytes());
+        message.extend_from_slice(self.generation_id.as_bytes());
+        message.extend_from_slice(&Sha256::digest(&artifact));
+        Ok(message)
+    }
+
+    pub fn sign_with_key(&mut self, key: &ed25519_dalek::SigningKey) -> Result<(), IntentError> {
+        use ed25519_dalek::Signer;
+        let signature = key.sign(&self.signing_message()?);
+        self.signature_hex = signature
+            .to_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Ok(())
+    }
+
+    pub fn write_to_path(&self, path: impl AsRef<Path>) -> Result<(), IntentError> {
+        let bytes = serde_json::to_vec(self).map_err(|_| IntentError::InvalidDescriptor)?;
+        if bytes.len() > MAX_DESCRIPTOR_BYTES {
+            return Err(IntentError::TooLarge);
+        }
+        fs::write(path, bytes)?;
+        Ok(())
+    }
+
     pub fn read_from_path(path: impl AsRef<Path>) -> Result<Self, IntentError> {
         let metadata = fs::metadata(path.as_ref())?;
         if metadata.len() > MAX_DESCRIPTOR_BYTES as u64 {
@@ -144,23 +192,6 @@ impl GenerationIntent {
             .map_err(|_| IntentError::InvalidSignature)?;
         Ok(report)
     }
-
-    fn signing_message(&self) -> Result<Vec<u8>, IntentError> {
-        let artifact = fs::read(&self.artifact_path)?;
-        if artifact.len() as u64 > MAX_ARTIFACT_BYTES {
-            return Err(IntentError::ArtifactTooLarge);
-        }
-        let digest = format!("{:x}", Sha256::digest(&artifact));
-        if !digest.eq_ignore_ascii_case(&self.artifact_sha256) {
-            return Err(IntentError::DigestMismatch);
-        }
-        let mut message = b"OZMAOS-CORE-GENERATION\0v1\0".to_vec();
-        message.extend_from_slice(&self.version.to_be_bytes());
-        message.extend_from_slice(&(self.generation_id.len() as u32).to_be_bytes());
-        message.extend_from_slice(self.generation_id.as_bytes());
-        message.extend_from_slice(&Sha256::digest(&artifact));
-        Ok(message)
-    }
 }
 
 fn decode_hex_64(value: &str) -> Result<[u8; 64], IntentError> {
@@ -186,8 +217,7 @@ fn token(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
-    use std::fmt::Write as _;
+    use ed25519_dalek::SigningKey;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -212,7 +242,7 @@ mod tests {
             artifact_sha256: hash,
             signature_hex: String::new(),
         };
-        intent.signature_hex = hex_signature(&signing_key.sign(&intent.signing_message().unwrap()));
+        intent.sign_with_key(&signing_key).unwrap();
         let report = intent
             .verify_with_pinned_key(signing_key.verifying_key().as_bytes())
             .unwrap();
@@ -224,14 +254,6 @@ mod tests {
             Err(IntentError::InvalidSignature)
         ));
         fs::remove_file(artifact).unwrap();
-    }
-
-    fn hex_signature(signature: &Signature) -> String {
-        let mut result = String::with_capacity(128);
-        for byte in signature.to_bytes() {
-            write!(&mut result, "{byte:02x}").unwrap();
-        }
-        result
     }
 
     #[test]

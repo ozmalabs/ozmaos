@@ -15,6 +15,10 @@ path = "src/main.rs"
 test = true
 bench = false
 
+[[bin]]
+name = "sign-core-generation"
+path = "src/bin/sign-core-generation.rs"
+
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

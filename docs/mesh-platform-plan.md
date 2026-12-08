@@ -475,7 +475,8 @@ image.
   allocation; model results do not establish backend fencing.
 - **Gate:** CI tests and Clippy pass, QEMU demonstrates the declared PID 1 and
   Supervisor restart/reconciliation path, and provisioning rejection cases
-  pass. A pinned-key signature primitive test is software evidence only.
+  pass. A pinned-key signature primitive test is software evidence only. The
+  development CLI/profile are not a signing policy or bootable signed image.
   Signed A/B update and recovery remain separate gates.
 
 ### Phase 2 — first capable-host reference build

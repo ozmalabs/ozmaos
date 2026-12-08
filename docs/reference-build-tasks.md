@@ -194,6 +194,10 @@ enforce a required check, stop: do not weaken policy or pass the kernel gate.
   public key. This does not implement trusted-key policy/rotation, boot-chain
   verification, signer authorization, slot selection, or the 2R trial/rollback
   transaction.
+- `sign-core-generation` is a development-only CLI to sign and verify test
+  descriptors. A sign/verify round trip with an ephemeral test key passed;
+  never use it with a production key. `core/ozmad/profiles/qemu-dev.json` has
+  no trusted key and makes no transport qualification claim.
 - `enrollment.rs` models identity-bound authorization, expiry, replay and
   metadata-only state. A seed can only result in `AwaitingAuthorization`, never
   an issued token or enrolled claim. Local key generation, durable identity
