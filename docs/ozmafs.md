@@ -10,6 +10,24 @@ instances, admitted volumes and policy. See [storage and data management](storag
 for allocation and [reference build tasks](reference-build-tasks.md) for
 host qualification. Pin the SDK revision before running any gate below.
 
+## Inherent data graph
+
+The same logical graph represents an item, a relational row, a document or a
+Git object as a scoped typed node. Named directory entries, record relations
+and native graph links are typed edges with their own semantics. A filesystem
+and a database differ in which views, constraints, queries and transactions
+they expose. Treat storage engines as providers of graph operations; preserve
+native identities and permit native access alongside Ozma views.
+
+SQLite is the first local reference engine. A provider can instead use a
+custom WAL, Parquet with a manifest/catalog, PostgreSQL, a NoSQL engine or an
+application-defined backend. Describe what actually owns each fact and write
+scope, and what is derived. A graph query across providers does not imply a
+shared transaction or snapshot. Use Storage IR to expose translation loss and
+cross-layer dependencies, including when a separate index, catalog or change
+feed supplies a feature. `ozmad` brokers admission; it does not require
+providers to store their native data in one common database.
+
 ## Storage IR
 
 Storage IR describes the resources underneath OzmaFS and other storage
@@ -69,6 +87,7 @@ parallel track: the local OzmaFS reference need only qualify the storage it uses
 | FS6 — Access and cache lifecycle | Add file access leases, optional residency leases, intent notifications, prefetch/warming, bounded readahead and scoped removal. Depends on FS1 and FS3. | Test expiry, offline grants, cancellation, verified partial readiness, quota isolation and eviction during another caller's reservation. |
 | FS7 — Concurrent opens and collaboration | Admit pinned, following, exclusive, optimistic and collaborative opens under explicit compatibility rules. Add scoped direct peer negotiation and an arbitrated document-session provider. Builds on FS6 access leases. | Test a pinned reader across publication, competing writers, peer handoff, simultaneous collaborative edits, revocation, reconnect and arbitrator loss. Distinguish accepted edits from durable publication. |
 | FS7a — Native editor open | Open creates the app–item relationship, its initial state and its change stream in one operation. Use the commit/session feed; the editor installs no path watcher. | Race a commit against open, test rename and path replacement, preserve a dirty buffer, reconnect after a gap, and measure idle handle cost with unrelated activity. |
+| FS8 — Data graph portability | Pin the SDK graph records and provider capability contracts. Use SQLite as the reference, add a second independent writable provider and a manifest-pinned Parquet read projection. | Read the same scoped data through a file view and a record/edge view, substitute providers with a translation report, and reject an unproven transaction or open-observation guarantee. Verify authority, revision, and coverage against native results. |
 
 FS1 and FS2 can proceed independently after FS0. FS3 and FS4 are required for
 the v1 reference; FS6 and FS7 separately gate leased-file/cache and collaboration claims. FS5 is independent
