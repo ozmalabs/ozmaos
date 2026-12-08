@@ -77,6 +77,11 @@ correct through crop and scale or reports an unresolved mapping.
 Also render the same texture slot with a premade pack image and a generated
 image. Preserve source and generation provenance and verify that switching
 the image source does not silently change the widget's sampling or mask rules.
+Qualify layered artwork and 3D models through the same binding. Preserve
+native layers, masks and mesh/scene identities where available. Test a
+flattened preview and a rendered STL poster; keep inferred units explicit.
+Test an interactive glTF scene separately and verify that a renderer can fall
+back to a poster only if the widget permits losing interaction and geometry.
 
 ## Storage IR
 
