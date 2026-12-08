@@ -4,7 +4,7 @@ OzmaFS is the brokered storage layer for versioned items and native storage
 graphs. The first release pairs a local authoritative item store with a
 first-class Git repository provider. Native file trees are views; applications
 may still use a sandboxed filesystem or a dedicated database on a leased
-volume. The [SDK](https://github.com/ozmalabs/ozma-sdk) owns the wire-independent
+volume. The [SDK OzmaFS profile](https://github.com/ozmalabs/ozma-sdk/blob/292e4c2/spec/prose/profiles/ozmafs.md) owns the wire-independent
 contracts. `ozmad` binds those contracts to authenticated callers, provider
 instances, admitted volumes and policy. See [storage and data management](storage-and-data-plan.md)
 for allocation and [reference build tasks](reference-build-tasks.md) for
@@ -138,15 +138,15 @@ parallel track: the local OzmaFS reference need only qualify the storage it uses
 
 | Gate | Deliverable | Evidence required |
 |---|---|---|
-| FS0 — SDK baseline | Pin the OzmaFS draft item, catalog and Git graph contracts; select capability scopes and payload limits. Plan streaming, entries, typed edges, change feeds, provenance and recovery contracts before promotion. | Contract validation and native Git vectors. Mark this contract-tested only. |
-| FS1 — Local reference | Implement a local broker/provider with revision compare-and-swap, pinned reads, typed records, and durable receipt lookup. Add byte streaming and atomic collection-local entry/edge changes as their contracts land. | Crash at each stage: before durable blob publication, before catalog commit, and after commit before reply. No acknowledged dangling references; concurrent stale writers conflict; retry yields the original receipt. Verify ENOSPC, quotas and authorization. |
+| FS0 — SDK baseline | Pin shared storage references and the item, catalog, open and Git graph drafts. Select capability scopes and payload limits. | Contract validation and native Git vectors. Mark this contract-tested only. |
+| FS1 — Local reference | Implement the local broker/provider with revision compare-and-swap, typed records, durable receipts, and pinned/following open with an initial observation position, resume/gap and close. | Crash at each stage: before durable blob publication, before catalog commit, and after commit before reply. Verify no acknowledged dangling references, request replay, bounded open state, the open/save race, expiry, ENOSPC and authorization. |
 | FS2 — Git graph | Register repositories explicitly; use native Git object/ref machinery. Expose pinned objects, ordered parents, merge bases, and tree/history and semantic diffs. Track source repo, commit, path, object ID and projection revision. Enable guarded ref updates only when ref change and receipt are recoverable. | Exercise standard Git tools, annotated tags, raw tree names/modes, moved refs, shallow history, unauthorized edges, and missing LFS/submodule data. Prove that a clean text merge with conflicting exclusive-volume claims does not advance the deployed state. |
 | FS3 — Views and indexing | Serve stable snapshot pages and a committed change feed. Project files as entries; support an authorized read-only view of existing files or snapshots. Rebuild indexes without copying authoritative bytes. | Compare a rebuilt index with authoritative records. Test stale/invalid cursors, partial empty results, and hidden predicate/count leakage. Unlinking one reference preserves other authorized views. |
 | FS4 — Recoverability | Export catalog and referenced blobs from a consistent checkpoint to an independent target. Verify before publishing a restore. Track the backup watermark and its failure domain; declare receipt continuity only where it is authorized and preserved. | Restore into an empty store with the origin offline. Verify pinned old bytes, Git objects and any separately included LFS or submodule data, integrity failure behavior, and documented loss relative to the acknowledged watermark. |
 | FS5 — Additional providers | Qualify scoped log tail/export, delegated indexes, remote read origins and asynchronous copies independently. Add writable relocation only against a real backend that enforces generation fencing. | Test quota-induced log gaps and remote receipt reporting; test partition, stale writers with open handles, issuer restart/restore and I/O settlement before any writable failover claim. |
 | FS6 — Access and cache lifecycle | Add file access leases, optional residency leases, intent notifications, prefetch/warming, bounded readahead and scoped removal. Depends on FS1 and FS3. | Test expiry, offline grants, cancellation, verified partial readiness, quota isolation and eviction during another caller's reservation. |
 | FS7 — Concurrent opens and collaboration | Admit pinned, following, exclusive, optimistic and collaborative opens under explicit compatibility rules. Add scoped direct peer negotiation and an arbitrated document-session provider. Builds on FS6 access leases. | Test a pinned reader across publication, competing writers, peer handoff, simultaneous collaborative edits, revocation, reconnect and arbitrator loss. Distinguish accepted edits from durable publication. |
-| FS7a — Native editor open | Open creates the app–item relationship, its initial state and its change stream in one operation. Use the commit/session feed; the editor installs no path watcher. | Race a commit against open, test rename and path replacement, preserve a dirty buffer, reconnect after a gap, and measure idle handle cost with unrelated activity. |
+| FS7a — Native editor open | Build the basic read/follow editor path on FS1; add entry moves after FS3 and collaborative sessions after FS7. Open creates the relationship and initial observation boundary without an editor-installed path watcher. | Race a commit against open, test rename and path replacement, preserve a dirty buffer, reconnect after a gap, and measure idle handle cost with unrelated activity. |
 | FS8 — Data graph portability | Pin the SDK graph records and provider capability contracts. Use SQLite as the reference, add a second independent writable provider and a manifest-pinned Parquet read projection. | Read the same scoped data through a file view and a record/edge view, substitute providers with a translation report, and reject an unproven transaction or open-observation guarantee. Verify authority, revision, and coverage against native results. |
 | FS9 — HTTP items and delegated search | Add HTTP/S opens and first independent search/index bindings to the shared graph. | Open a public URL and an authenticated shared document in the same editor. Check redirect policy, cache variants, pinned reads after replacement, unsupported follow, and stale or partial index results. A search hit must not bypass read authority. |
 | FS10 — Workspace graph providers | Map Google Workspace, Microsoft 365 and ownCloud identities, libraries, shares, revisions, search and editor bindings. Qualify each provider independently. | Resolve multiple share links to the same item without conflating grants; distinguish native edit from export; test revoked shares, scoped delta/resync and translation loss against the native service. |
@@ -154,11 +154,61 @@ parallel track: the local OzmaFS reference need only qualify the storage it uses
 | FS12 — Media graph bindings | Pin Media IR; project an existing capture path, a timed poster frame, a raster thumbnail with native metadata, an SVG/theme icon and a document page preview. | Verify live versus recorded coverage, motion/still relationships, spatial and temporal mapping, icon fallback, pinned preview behavior and no unauthorized disclosure through media derivatives or metadata. |
 | FS13 — Live relationship continuity | Switch a PostgreSQL-backed document to a different qualified persistence provider while its pinned reader and collaborative session stay open. Depends on provider portability, open/session semantics and real writer fencing. | Keep existing handles, pinned bytes, session and observation guarantees. Verify preview/index provenance and receipts, reject stale writers, and exercise failure before and after cutover. |
 
-FS1 and FS2 can proceed independently after FS0. FS3 and FS4 are required for
-the v1 reference; FS6 and FS7 separately gate leased-file/cache and collaboration claims. FS5 is independent
-of local storage promotion. Keep provider
+FS1 and FS2 can proceed independently after FS0. The joined reference gate
+below combines FS1–FS4 and the basic editor path from FS7a. FS6–FS13 qualify
+additional claims, including cache and collaboration; FS13 is required before
+advertising live provider replacement. Keep provider
 status explicit: contract-tested, guest-tested, native-host-tested or physically
 qualified. A killed process test does not qualify power loss.
+
+### Reference binding and restart
+
+Use a length-bounded, versioned JSON request/result binding over a local
+Unix-domain socket for the first Linux reference. Admit the app through
+`ozmad`'s host-bound application context, validate socket peer credentials,
+and bind them to the broker-admitted instance/session. An app-supplied identity
+is never proof. Keep SQLite and blob access inside the trusted local provider;
+other providers run under separately scoped credentials. The reference uses
+bounded `observe` calls on the open handle, not a second registration.
+Negotiate the broker incarnation when establishing the session and bind
+acquisitions to it. Reject old-incarnation acquisitions before receipt lookup.
+SDK reconnect does not silently resubmit them to the new incarnation.
+
+Keep committed data, mutation receipts and the authoritative change sequence
+durable under the qualified crash model. For the first reference, handles and
+positions are broker-incarnation scoped: a broker restart closes them and old
+handle requests return a typed closed outcome; unrecoverable open-request
+history is uncertain. Keep a distinct, non-reusable broker incarnation and do
+not accept old-generation handles or treat their request IDs as fresh. A
+provider restart with the same broker may resume only after revalidation and
+proof of coverage; otherwise return a gap, unavailable or closed as applicable.
+Persist admission policy and durable revocation decisions before acknowledging
+them; reacquire grants after a restart that closes handles. This restart model
+does not qualify handle continuity across a broker restart. FS13 is an admitted
+provider change with a continuing logical broker authority.
+
+### Joined v1 reference gate
+
+1. Resolve and open a local document through the native editor. Keep a second
+   reader pinned to A while the editor publishes B; recover the receipt after
+   a lost reply and observe B without adding another watch.
+2. Find B through the catalog and display an authorized revision-bound preview.
+   Verify that a denied caller cannot learn protected content through a hit,
+   preview, or a revoked open handle. Check derivative and renderer withdrawal
+   independently from origin retention.
+3. Open a Git-backed representation through the same open contract. Use an
+   explicit identity mapping when the sources represent the same item; show a
+   real translation loss such as unsupported write or follow behavior. Use a
+   pinned open if follow is unsupported and do not silently downgrade an
+   application that required follow.
+4. Restore a checkpoint to a clean node with the origin offline. Verify the
+   pinned bytes, provenance, and logical reference mapping. Exercise unlink
+   and retained revisions and confirm that restore does not revive retired
+   entries or old grants without separate authority.
+
+Use one recorded trace across the steps. Independent component passes do not
+qualify the joined gate or its claims. FS13 additionally proves existing
+relationships can survive a change in the underlying implementation.
 
 ### Local commit and recovery
 
