@@ -192,15 +192,32 @@ than layered on IP. Kernel QUIC assumes UDP/IP and remains only the IP carrier.
   Workloads see no IP address unless the IP carrier is used.
 - **No fixed frame format:** each attachment runs the frame codec its
   negotiated mapping carries, a BPF program under the SDK
-  [BPF frame mapping](https://github.com/ozmalabs/ozma-sdk/pull/34) codec ABI.
-  That SDK contract is an open draft; this section depends on it and must link
-  the merged SDK specification before it is claimed.
-  The kernel provides that ABI as kfuncs: `seal`/`emit` (plaintext egress is
-  unrepresentable), `open`/`deliver`, host-owned retransmission and read-only
-  flow parameters.
+  [BPF frame mapping v1](https://github.com/ozmalabs/ozma-sdk/blob/b2276e57c43cac4ff02ac0812fe0a98acb87db5e/spec/prose/protocol/bpf-frame-mapping-v1.md)
+  codec ABI (SDK draft, pinned at `b2276e5`). It has no reference codec,
+  userspace engine or registered edge contract yet, so this section is a
+  design target until those exist.
+  An out-of-tree module registers the codec's `encode`, `decode` and `flush`
+  programs as a module-defined `struct_ops` type (Linux 6.9 or later) and
+  provides the ABI operations as kfuncs: `ozma_seal`/`ozma_emit` (plaintext
+  egress is unrepresentable), `ozma_plain_read`/`ozma_deliver`, host-owned
+  retention and retransmission, and read-only flow parameters.
 - **Carrier adapters:** raw Ethernet (own EtherType), USB gadget function,
-  CAN-FD, Thunderbolt XDomain, serial and UDP/IP. Each declares MTU,
-  segmentation and loss behaviour to the codec.
+  CAN-FD, Thunderbolt XDomain, serial and UDP/IP. Each declares its carrier
+  class and guaranteed datagram size. A datagram adapter separates each
+  attachment's datagrams by a selector fixed during the bootstrap. Adapters
+  never split frames: a link whose datagrams are smaller than a frame is
+  offered only as an ordered stream, with the adapter providing reliable,
+  ordered octets.
+- **Per-attachment keys:** under key schedule `01`, `ozmad` takes each
+  attachment's secret from the TLS or QUIC exporter of the session that
+  carried its bootstrap, with that attachment's bootstrap transcript and
+  channel ID as context, so no two attachments share keys. Until the SDK
+  defines a further key schedule, a non-IP carrier runs TLS 1.3 over its
+  bootstrap channel, and frames are encrypted by both TLS or QUIC and the
+  codec.
+- **Per-attachment codec state:** each attachment gets its own loaded,
+  verified instance of the codec object and its own maps, so attachment setup
+  includes BPF verification time.
 - **Handshake and keys stay in `ozmad`:** key agreement (including the hybrid
   post-quantum profile) and identity validation run in userspace; `ozmad`
   installs per-flow keys, as kTLS and IPsec do.
@@ -210,9 +227,11 @@ than layered on IP. Kernel QUIC assumes UDP/IP and remains only the IP carrier.
   userspace BPF engine implementing the codec ABI. Native codecs are used where
   performance matters, only for a digest they have been differentially
   qualified against; the BPF program remains the reference.
-- **Input path:** HID-BPF on the controller's physical devices passes reports to
-  the focused node's flow through the same kfuncs. Focus is a map entry; a
-  switch is one map update.
+- **Input path:** HID-BPF on the controller's physical devices hands each
+  report to the kernel transport as a payload for the focused node's
+  attachment, which that attachment's `encode` program frames. HID-BPF
+  programs do not call the codec kfuncs, since codec handles exist only inside
+  a codec invocation. Focus is a map entry; a switch is one map update.
 - **Enforcement:** cgroup device programs and `AF_OZMA` socket hooks implement
   leases; revocation takes effect in the kernel and emits a receipt event.
 
