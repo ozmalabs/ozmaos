@@ -63,18 +63,26 @@ The configured collector tests verify that mount preflight completes before
 the fake statvfs source is called, block and pressure records are included,
 and missing, unreadable, malformed, or oversized pressure files remain
 explicitly unknown. Diskstats fixture checks cover major/minor mapping,
-missing/malformed/overflow samples, duplicate major:minor rows, and unmatched devices. The counters are
-cumulative snapshots: the API derives no rates or workload/filesystem
-attribution from one sample. Snapshot freshness uses the shortest configured
-pool TTL; each statvfs sample uses the shortest TTL among policies naming its
-mount.
+missing/malformed/overflow samples, duplicate major:minor rows, and unmatched
+devices. The counters are cumulative snapshots: the discovery API derives no
+rates or workload/filesystem attribution from one sample. Snapshot freshness
+uses the shortest configured pool TTL; each statvfs sample uses the shortest
+TTL among policies naming its mount.
+
+`core/ozmad/src/storage_io_rates.rs` derives host-device read/write IOPS and
+bytes per second from two typed snapshots joined by major/minor. It requires
+both counter observations and snapshots to be fresh at the evaluation time,
+and rejects counter resets, identity mismatches, and intervals longer than five
+minutes. IOPS are represented in thousandths per second; throughput is integer
+bytes per second rounded down. These host-device measurements are not
+attributed to filesystems or workloads and do not drive admission or QoS.
 
 ## Remaining work
 
 This is a read-only runtime collector and snapshot scaffold, not a qualified
 storage graph. Filesystem feature discovery, transport and failure-domain
-details, health telemetry, and interval-rate or workload-level I/O attribution
-are not implemented.
+details, health telemetry, and workload-level I/O attribution are not
+implemented.
 Network filesystem reachability has only the injected interface described
 below; no protocol backend or namespace-entry adapter is implemented. There is
 no persistent observation store, graph CLI, host-facing inventory API, or peer

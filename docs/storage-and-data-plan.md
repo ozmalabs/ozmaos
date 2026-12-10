@@ -207,6 +207,12 @@ its namespace/network policy? Model both paths explicitly.
   not one headline MB/s value.
 - Expose kernel/filesystem queue and I/O pressure metrics when available; keep
   workload attribution separate from host-wide counters.
+- The provisional two-snapshot helper derives host-device IOPS and throughput
+  only when major/minor identity, counter freshness, and the bounded monotonic
+  interval are valid. One cumulative sample is not a rate; counter resets are
+  unknown.
+  These counters do not establish per-filesystem or per-workload attribution,
+  and are not admission or QoS enforcement.
 - Wear, SMART/NVMe health, temperature, media errors, and remaining-life values
   are optional and vendor-dependent. Missing or stale health telemetry means
   unknown, not healthy.

@@ -2341,7 +2341,26 @@
         "core/ozmad/src/main.rs"
       ],
       "limitations": [
-        "Read-only fixture-injectable discovery parses block geometry, mountinfo, I/O pressure, and per-device cumulative /proc/diskstats counters joined by major/minor; the configured collector preflights root-policy mountpoints, samples only those exact paths with read-only statvfs, and bounds snapshot freshness by the shortest configured TTL. Focused fixture tests cover backing topology, escaped mountpoints, capacities, pressure, missing/unreadable/malformed/oversized pressure data, diskstats major/minor joins and missing/malformed/overflow/duplicate/unmatched records, stale/unknown capacity, arithmetic overflow, and ensuring mount preflight precedes statvfs (`cargo test -p ozmad linux_storage_discovery --lib`: 11 passed). Runtime explicitly selects /sys and /proc. One cumulative sample does not prove rates or attribute I/O to filesystems/workloads. No host devices or mounts were inspected in this test run; filesystem feature probes, media health, diskstats interval attribution, backing-pool alias canonicalization, persistent inventory, and quota enforcement remain absent. This is model/fixture-tested development evidence, not a qualified storage observer."
+        "Read-only fixture-injectable discovery parses block geometry, mountinfo, I/O pressure, and per-device cumulative /proc/diskstats counters joined by major/minor; the configured collector preflights root-policy mountpoints, samples only those exact paths with read-only statvfs, and bounds snapshot freshness by the shortest configured TTL. Focused fixture tests cover backing topology, escaped mountpoints, capacities, pressure, missing/unreadable/malformed/oversized pressure data, diskstats major/minor joins and missing/malformed/overflow/duplicate/unmatched records, stale/unknown capacity, arithmetic overflow, and ensuring mount preflight precedes statvfs (`cargo test -p ozmad linux_storage_discovery --lib`: 11 passed). Runtime explicitly selects /sys and /proc. One cumulative sample does not prove rates or attribute I/O to filesystems/workloads. No host devices or mounts were inspected in this test run; filesystem feature probes, media health, filesystem/workload-level diskstats attribution, backing-pool alias canonicalization, persistent inventory, and quota enforcement remain absent. This is model/fixture-tested development evidence, not a qualified storage observer."
+      ]
+    },
+    {
+      "id": "storage-io-rate-derivation",
+      "stage": 8,
+      "owner": "storage-runtime",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "storage-linux-discovery-slice"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/storage_io_rates.rs",
+        "core/ozmad/src/lib.rs",
+        "docs/storage-discovery-linux.md",
+        "docs/storage-and-data-plan.md"
+      ],
+      "limitations": [
+        "A pure helper derives per-host-device read/write IOPS (thousandths per second) and throughput (bytes/second) from two typed snapshots joined by major/minor. It requires known counter sets, valid source timestamps/freshness, and a positive interval no longer than five minutes. Deterministic fixture tests cover valid throughput/rates, valid zero activity, counter reset, missing/stale counters, stale snapshots, zero/reversed/overlong intervals, identity mismatch, and arithmetic overflow (`cargo test -p ozmad storage_io_rates --lib`: 4 passed). It performs no I/O and does not attribute rates to filesystems/workloads or feed admission/QoS. No host devices, media, or QEMU were used; this is development model evidence, not production performance qualification."
       ]
     },
     {
