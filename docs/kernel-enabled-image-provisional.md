@@ -29,3 +29,18 @@ This is a provisional image and packaging gate only. The payload module is not
 loaded; ABI compatibility, module signer policy, production signing, and
 kernel transport are not qualified. This run does not satisfy exact source and
 build provenance requirements in 0B or the forced-kernel session in 2B.
+
+The hosted Core workflow also runs a separate module-loader probe. It builds a
+harmless unsigned module against the highest installed `/boot/vmlinuz-*` kernel
+that has its exact matching headers, and against Ubuntu 24.04's pinned
+`6.8.0-31` generic headers, whose
+`Module.symvers` must have a different `module_layout` CRC. QEMU must load and
+unload the matching module and reject the negative module for that CRC
+mismatch. The probe uses QEMU's `max` CPU profile to match the Core development
+boot and records that profile and invocation in the closed report. The report
+also records both header releases and `Module.symvers` digests, module hashes,
+the booted kernel, and QEMU evidence. This probes one
+loader compatibility check only; its provisional kernel and unsigned test
+modules do not qualify general ABI compatibility, module-signature policy,
+QUIC/UAPI, transport, or production trust. The GitHub Actions artifact is
+`ozmaos-2k-module-loader-development-evidence`.

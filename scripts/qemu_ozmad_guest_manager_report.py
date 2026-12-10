@@ -45,6 +45,9 @@ def validate(root: Path) -> dict:
     if report.get("events") != ["booted", "paused", "fresh-manager-adopted", "resumed", "stopped"]:
         raise ValueError("manager lifecycle events are incomplete or out of order")
     manager = report.get("manager", {})
+    qemu = report.get("qemu", {})
+    if qemu.get("cpu_model") != "max":
+        raise ValueError("QEMU guest manager report must pin the development CPU model")
     if manager.get("supervisor_backend_integrated") is not False:
         raise ValueError("report may not promote the Supervisor VM backend")
     for required in ("process_identity_bound", "qmp_control", "checksummed_journal", "single_writer_lock", "manager_process_restart_adoption"):

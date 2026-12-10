@@ -38,7 +38,7 @@ if readelf -l "$OUT/inputs/helper" | grep -q INTERP; then echo 'guest helper is 
 install -m 0555 "$OUT/inputs/helper" "$OUT/root/init"
 (cd "$OUT/root" && find . -print0 | cpio --null -o --format=newc --owner=0:0 > "$OUT/guest.initrd")
 rc=0
-timeout "$TIMEOUT_SECONDS" "$OUT/inputs/qemu-system-x86_64" -machine q35,accel=tcg -m 512 -smp 2 -device virtio-rng-pci \
+timeout "$TIMEOUT_SECONDS" "$OUT/inputs/qemu-system-x86_64" -machine q35,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m 512 -smp 2 -device virtio-rng-pci \
   -kernel "$OUT/inputs/provisional-vmlinuz" -initrd "$OUT/guest.initrd" \
   -append 'console=ttyS0 rdinit=/init panic=-1' -nographic -no-reboot > "$OUT/guest.qemu.log" 2>&1 || rc=$?
 if [[ "$rc" != 124 && "$rc" != 0 ]]; then echo "QEMU exited unexpectedly: $rc" >&2; cat "$OUT/guest.qemu.log" >&2; exit 1; fi

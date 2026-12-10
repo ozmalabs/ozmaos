@@ -192,7 +192,7 @@ mkfs.ext4 -F -q "$STATE_DISK"
 boot_once() {
   local label="$1" expected="$2" phase_marker="${3:-}" rc=0
   timeout "$BOOT_SECONDS" "$QEMU" \
-    -machine q35,smm=on,accel=tcg -m 768 -smp 2 \
+    -machine q35,smm=on,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m 768 -smp 2 \
     -global driver=cfi.pflash01,property=secure,value=on \
     -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" \
     -drive "if=pflash,format=raw,unit=1,file=$VARS" \

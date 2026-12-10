@@ -59,6 +59,6 @@ fi
 )
 echo "kernel_sha256=$(sha256sum "$KERNEL" | cut -d' ' -f1)"
 echo "initramfs_sha256=$(sha256sum "$OUT/initramfs.cpio" | cut -d' ' -f1)"
-exec "$QEMU" -machine accel=tcg -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
+exec "$QEMU" -machine accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
   -kernel "$KERNEL" -initrd "$OUT/initramfs.cpio" \
   -append 'console=ttyS0 panic=-1 rdinit=/init' -nographic -no-reboot

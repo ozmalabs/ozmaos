@@ -13,7 +13,7 @@
       "limitations": [
         "Selected Linux Unix-listener routes are tested; production identity, full OS isolation, and other broker transports are not qualified"
       ],
-      "normative_source_sha256": "bfc66e67fd25b36c8e903ed5036795f37cdba2cfbd9e5abe177036944a5803c0"
+      "normative_source_sha256": "9a99cd056bfc3a2a50534f514980eacd8d4e3486887d74eb76f9098d679edcff"
     },
     {
       "id": "capability-grants",
@@ -65,7 +65,7 @@
       "limitations": [
         "Process-tree and cgroup behavior are local development adapters; filesystem and network isolation are not established"
       ],
-      "normative_source_sha256": "bfc66e67fd25b36c8e903ed5036795f37cdba2cfbd9e5abe177036944a5803c0"
+      "normative_source_sha256": "9a99cd056bfc3a2a50534f514980eacd8d4e3486887d74eb76f9098d679edcff"
     },
     {
       "id": "enrollment-revocation-freshness",

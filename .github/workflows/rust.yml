@@ -106,7 +106,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install QEMU development build inputs
-        run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 linux-image-generic binutils mtools dosfstools sbsigntool ovmf systemd-ukify systemd-boot-efi python3-pefile
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 linux-image-generic linux-headers-generic linux-headers-6.8.0-31-generic=6.8.0-31.31 binutils mtools dosfstools sbsigntool ovmf systemd-ukify systemd-boot-efi python3-pefile
       - name: Install musl Rust target
         run: rustup target add x86_64-unknown-linux-musl
       # check.sh exercises the opt-in rusqlite feature on the host; the
@@ -120,10 +120,18 @@ jobs:
           OZMA_QEMU_BOOT_SECONDS: '20'
         run: |
           set -euo pipefail
-          kernel="$(find /boot -maxdepth 1 -type f -name 'vmlinuz-*' -print | sort -V | tail -n 1)"
+          kernel=""
+          while IFS= read -r candidate; do
+            release="${candidate##*/vmlinuz-}"
+            headers="/usr/src/linux-headers-$release"
+            if [[ -f "$headers/Makefile" && -f "$headers/Module.symvers" ]]; then
+              kernel="$candidate"
+            fi
+          done < <(find /boot -maxdepth 1 -type f -name 'vmlinuz-*' -print | sort -V)
           test -n "$kernel"
           # Ubuntu installs kernels as root-only files; make the provisional
           # development input readable to the unprivileged QEMU runner.
+          echo "OZMA_PROVISIONAL_KERNEL_RELEASE=${kernel##*/vmlinuz-}" >> "$GITHUB_ENV"
           sudo install -m 0644 "$kernel" "$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
           kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
           busybox="$(command -v busybox)"
@@ -272,6 +280,30 @@ jobs:
           echo "provisional_kernel_module_source=$module_source"
           scripts/qemu-secureboot-slots-dev.sh
           test -s "$OZMA_SECUREBOOT_OUT/kernel-enabled-image-manifest.json"
+      - name: Build and exercise provisional 2K module loader pair in QEMU
+        env:
+          OZMA_QEMU_KERNEL: ${{ runner.temp }}/ozmaos-provisional-vmlinuz
+          OZMA_KERNEL_MODULE_PROBE_OUT: ${{ runner.temp }}/ozmaos-qemu-2k-module-loader
+          OZMA_QEMU_BOOT_SECONDS: '20'
+          OZMA_QEMU_CPU: max
+        run: |
+          set -euo pipefail
+          release="$OZMA_PROVISIONAL_KERNEL_RELEASE"
+          matching_headers="/usr/src/linux-headers-$release"
+          mismatched_headers=/usr/src/linux-headers-6.8.0-31-generic
+          test -r "$OZMA_QEMU_KERNEL"
+          test -f "$matching_headers/Module.symvers"
+          test -f "$mismatched_headers/Module.symvers"
+          build_out="$RUNNER_TEMP/ozmaos-kernel-module-build"
+          test ! -e "$build_out"
+          mkdir -p "$build_out"
+          scripts/build-kernel-module-probe.sh \
+            "$matching_headers" "$mismatched_headers" "$release" "$build_out"
+          scripts/qemu-kernel-module-probe.sh \
+            "$OZMA_QEMU_KERNEL" "$release" \
+            "$build_out/matching.ko" "$build_out/mismatched.ko" \
+            "$(command -v busybox)" "$build_out/module-build-provenance.json" \
+            "$OZMA_KERNEL_MODULE_PROBE_OUT"
       - name: Boot a signed runtime app catalog in QEMU
         env:
           OZMA_QEMU_BOOT_SECONDS: '30'
@@ -401,6 +433,14 @@ jobs:
         with:
           name: ozmaos-2k-provisional-kernel-image-development-evidence
           path: ${{ runner.temp }}/ozmaos-qemu-2k-kernel-enabled/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload provisional 2K module-loader evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-2k-module-loader-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-2k-module-loader/
           if-no-files-found: warn
           retention-days: 7
       - name: Upload cgroup v2 QEMU evidence

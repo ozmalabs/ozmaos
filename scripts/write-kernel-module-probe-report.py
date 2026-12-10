@@ -15,10 +15,11 @@ def main() -> int:
     parser.add_argument("--matching-vermagic", required=True)
     parser.add_argument("--mismatched-vermagic", required=True)
     parser.add_argument("--qemu-version", required=True)
+    parser.add_argument("--qemu-cpu-model", required=True)
     args = parser.parse_args()
     report = render_report(
         args.output_dir.resolve(), args.kernel_release, args.matching_vermagic,
-        args.mismatched_vermagic, args.qemu_version,
+        args.mismatched_vermagic, args.qemu_version, args.qemu_cpu_model,
     )
     path = args.output_dir / "kernel-module-probe-report.json"
     print(f"report_sha256={hashlib.sha256(path.read_bytes()).hexdigest()}")

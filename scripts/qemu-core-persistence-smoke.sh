@@ -64,7 +64,7 @@ mkfs.ext4 -q -F "$OUT/state.ext4"
 run_boot() {
   local label="$1" rc=0
   timeout "${BOOT_SECONDS}s" "$QEMU" \
-    -machine accel=tcg -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
+    -machine accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
     -kernel "$KERNEL" -initrd "$OUT/initramfs.cpio" \
     -drive "file=$OUT/state.ext4,format=raw,if=virtio" \
     -append 'console=ttyS0 panic=-1 rdinit=/init' -nographic -no-reboot \

@@ -69,6 +69,7 @@ pub mod placement_model;
 pub mod portable_app;
 pub mod private_settings;
 pub mod qemu_guest_manager;
+pub mod qemu_workload_backend;
 pub mod relationship_continuity;
 #[path = "model/resource_graph_lease.rs"]
 pub mod resource_graph_lease;

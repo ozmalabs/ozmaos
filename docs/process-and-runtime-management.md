@@ -327,6 +327,8 @@ only after controller validation and readback; the ceiling is not measured
 host headroom. The development image has no such config, so its listener stays
 deny-only. Positive and missing-config negative signed-app Submit/Get/Stop
 smokes pass in provisional QEMU.
+
+A separate development-only `QemuVmWorkloadBackend` implements the same lifecycle trait through `QemuGuestManager`. Its local registry pins QEMU, kernel, initramfs, command line, and guest resource settings by digest; recovery uncertainty maps to `Lost`, and only trusted-artifact verification is declared. The adapter is not wired into Supervisor configuration and has not been exercised through a live admitted VM workload. It claims no guest isolation, CPU or memory enforcement, guest capability discovery, or device leasing.
 When wired, the broker socket is mode `0666` inside an owned mode `0711`
 directory: apps can traverse the known socket path without listing or
 modifying runtime entries. After accept, the listener checks `SO_PEERCRED` and

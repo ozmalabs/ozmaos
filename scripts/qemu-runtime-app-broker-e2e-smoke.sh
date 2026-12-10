@@ -469,7 +469,7 @@ QEMU_LOG="$OUT/qemu-app-broker-e2e.log"
 RUNNER="$(realpath "$0")"
 set +e
 timeout "${BOOT_SECONDS}s" "$QEMU" \
-  -machine q35,accel=tcg -m "$MEMORY" -smp "$CPUS" \
+  -machine q35,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m "$MEMORY" -smp "$CPUS" \
   -kernel "$KERNEL" -initrd "$OUT/initramfs-app-broker-e2e.cpio.gz" \
   -append 'console=ttyS0 panic=-1 rdinit=/init' -nographic -no-reboot \
   > "$QEMU_LOG" 2>&1

@@ -52,7 +52,7 @@ gzip --no-name --best --stdout "$OUT/initramfs.cpio" > "$OUT/initramfs.cpio.gz"
 QEMU_LOG="$OUT/qemu.log"
 set +e
 timeout "${BOOT_SECONDS}s" "$QEMU" \
-  -machine q35,accel=tcg -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
+  -machine q35,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
   -kernel "$KERNEL" -initrd "$OUT/initramfs.cpio.gz" \
   -append 'console=ttyS0 panic=-1 rdinit=/init' -nographic -no-reboot \
   > "$QEMU_LOG" 2>&1

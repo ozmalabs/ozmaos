@@ -630,101 +630,101 @@ mod tests {
         let fail_stop = backend.fail_stop.clone();
         let alice = WorkloadOwnerId::parse("app.alice").unwrap();
         let bob = WorkloadOwnerId::parse("app.bob").unwrap();
-        let mut service = AdmittedWorkloadService::new(Some(&mut admission), &mut store, Policy)
-            .with_backend(&mut backend);
+        {
+            let mut service =
+                AdmittedWorkloadService::new(Some(&mut admission), &mut store, Policy)
+                    .with_backend(&mut backend);
 
-        service
-            .handle(
-                &alice,
-                &request(
-                    "alice-submit",
-                    Operation::WorkloadSubmit,
-                    json!({
-                        "workload_id":"alice-work",
-                        "expected_store_revision":0,
-                        "backend":"native_process",
-                        "artifact_digest":DIGEST
-                    }),
-                ),
+            service
+                .handle(
+                    &alice,
+                    &request(
+                        "alice-submit",
+                        Operation::WorkloadSubmit,
+                        json!({
+                            "workload_id":"alice-work",
+                            "expected_store_revision":0,
+                            "backend":"native_process",
+                            "artifact_digest":DIGEST
+                        }),
+                    ),
+                )
+                .unwrap();
+            service
+                .handle(
+                    &bob,
+                    &request(
+                        "bob-submit",
+                        Operation::WorkloadSubmit,
+                        json!({
+                            "workload_id":"bob-work",
+                            "expected_store_revision":1,
+                            "backend":"native_process",
+                            "artifact_digest":DIGEST
+                        }),
+                    ),
+                )
+                .unwrap();
+
+            fail_stop.set(true);
+            assert_eq!(
+                service.stop_owned_workloads_and_wait(&alice, Duration::from_millis(20)),
+                Err(BrokerFault::Unavailable)
+            );
+            let alice_id = WorkloadId::parse("alice-work").unwrap();
+            let bob_id = WorkloadId::parse("bob-work").unwrap();
+            let pending = service.workloads.snapshot();
+            assert_eq!(
+                pending.desired(&alice_id).unwrap().phase,
+                DesiredPhase::Stopped
+            );
+            assert_ne!(
+                pending.observed(&alice_id).unwrap().phase,
+                ObservedPhase::Stopped
+            );
+            assert_eq!(
+                pending.desired(&bob_id).unwrap().phase,
+                DesiredPhase::Running
+            );
+            assert_eq!(
+                service
+                    .admission
+                    .as_deref_mut()
+                    .unwrap()
+                    .snapshot()
+                    .unwrap()
+                    .reserved[&ResourceDimension::MemoryBytes],
+                80
+            );
+
+            fail_stop.set(false);
+            crate::trusted_launcher::DesktopSessionWorkloadStopper::stop_owned_workloads(
+                &mut service,
+                alice.as_str(),
+                Duration::from_secs(1),
             )
             .unwrap();
-        service
-            .handle(
-                &bob,
-                &request(
-                    "bob-submit",
-                    Operation::WorkloadSubmit,
-                    json!({
-                        "workload_id":"bob-work",
-                        "expected_store_revision":1,
-                        "backend":"native_process",
-                        "artifact_digest":DIGEST
-                    }),
-                ),
-            )
-            .unwrap();
-
-        fail_stop.set(true);
-        assert_eq!(
-            service.stop_owned_workloads_and_wait(&alice, Duration::from_millis(20)),
-            Err(BrokerFault::Unavailable)
-        );
-        let alice_id = WorkloadId::parse("alice-work").unwrap();
-        let bob_id = WorkloadId::parse("bob-work").unwrap();
-        let pending = service.workloads.snapshot();
-        assert_eq!(
-            pending.desired(&alice_id).unwrap().phase,
-            DesiredPhase::Stopped
-        );
-        assert_ne!(
-            pending.observed(&alice_id).unwrap().phase,
-            ObservedPhase::Stopped
-        );
-        assert_eq!(
-            pending.desired(&bob_id).unwrap().phase,
-            DesiredPhase::Running
-        );
-        assert_eq!(
-            service
-                .admission
-                .as_deref_mut()
-                .unwrap()
-                .snapshot()
-                .unwrap()
-                .reserved[&ResourceDimension::MemoryBytes],
-            80
-        );
-
-        fail_stop.set(false);
-        crate::trusted_launcher::DesktopSessionWorkloadStopper::stop_owned_workloads(
-            &mut service,
-            alice.as_str(),
-            Duration::from_secs(1),
-        )
-        .unwrap();
-        let converged = service.workloads.snapshot();
-        let stopped = converged.desired(&alice_id).unwrap();
-        let observed = converged.observed(&alice_id).unwrap();
-        assert_eq!(stopped.phase, DesiredPhase::Stopped);
-        assert_eq!(observed.phase, ObservedPhase::Stopped);
-        assert_eq!(observed.applied_revision, Some(stopped.revision));
-        assert_eq!(
-            converged.desired(&bob_id).unwrap().phase,
-            DesiredPhase::Running
-        );
-        assert_eq!(
-            service
-                .admission
-                .as_deref_mut()
-                .unwrap()
-                .snapshot()
-                .unwrap()
-                .reserved[&ResourceDimension::MemoryBytes],
-            40
-        );
-        // Release the service's store handles before removing the directory.
-        #[allow(clippy::drop_non_drop)]
-        drop(service);
+            let converged = service.workloads.snapshot();
+            let stopped = converged.desired(&alice_id).unwrap();
+            let observed = converged.observed(&alice_id).unwrap();
+            assert_eq!(stopped.phase, DesiredPhase::Stopped);
+            assert_eq!(observed.phase, ObservedPhase::Stopped);
+            assert_eq!(observed.applied_revision, Some(stopped.revision));
+            assert_eq!(
+                converged.desired(&bob_id).unwrap().phase,
+                DesiredPhase::Running
+            );
+            assert_eq!(
+                service
+                    .admission
+                    .as_deref_mut()
+                    .unwrap()
+                    .snapshot()
+                    .unwrap()
+                    .reserved[&ResourceDimension::MemoryBytes],
+                40
+            );
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

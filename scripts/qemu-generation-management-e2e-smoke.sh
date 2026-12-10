@@ -168,7 +168,7 @@ INIT
   gzip --no-name --best --stdout "$OUT/initramfs-generation-$scenario.cpio" > "$OUT/initramfs-generation-$scenario.cpio.gz"
   LOG="$OUT/qemu-generation-$scenario.log"
   set +e
-  timeout "${BOOT_SECONDS}s" "$QEMU" -machine q35,accel=tcg -m "$MEMORY" -smp "$CPUS" \
+  timeout "${BOOT_SECONDS}s" "$QEMU" -machine q35,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m "$MEMORY" -smp "$CPUS" \
     -kernel "$KERNEL" -initrd "$OUT/initramfs-generation-$scenario.cpio.gz" \
     -append 'console=ttyS0 panic=-1 rdinit=/init' -nographic -no-reboot > "$LOG" 2>&1
   status=$?

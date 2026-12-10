@@ -74,12 +74,20 @@ def digest(path):
             h.update(chunk)
     return h.hexdigest()
 
+def header_release(headers):
+    release_file = headers / "include/config/kernel.release"
+    return release_file.read_text(encoding="utf-8").strip()
+
 report = {
     "classification": "development-only",
     "qualification": "none",
     "kernel_release": kernel_release,
     "matching_headers": str(matching_headers),
     "mismatched_headers": str(mismatched_headers),
+    "matching_headers_release": header_release(matching_headers),
+    "mismatched_headers_release": header_release(mismatched_headers),
+    "matching_module_symvers_sha256": digest(matching_headers / "Module.symvers"),
+    "mismatched_module_symvers_sha256": digest(mismatched_headers / "Module.symvers"),
     "matching_vermagic": matching_vermagic,
     "mismatched_vermagic": mismatched_vermagic,
     "matching_module_layout_crc": matching_crc,

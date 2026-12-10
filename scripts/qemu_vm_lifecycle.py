@@ -17,9 +17,10 @@ import time
 from typing import Any
 
 
-REPORT_VERSION = 1
+REPORT_VERSION = 2
 CLASSIFICATION = "development-only"
 QUALIFICATION = "none"
+CPU_MODEL = os.environ.get("OZMA_QEMU_CPU", "max")
 EVENTS = ["booted", "paused", "resumed", "stopped", "reopened-stopped"]
 ARTIFACTS = {
     "profile": "metadata/core-hypervisor-dev-probe.json",
@@ -38,7 +39,7 @@ ARTIFACTS = {
 }
 REPORT_FIELDS = {
     "report_version", "family_id", "profile_id", "classification", "qualification", "result", "scope",
-    "acceleration", "qemu_version", "kernel_release", "events",
+    "acceleration", "cpu_model", "qemu_version", "kernel_release", "events",
     "qmp_observations", "guest_markers", "limitations", "artifacts",
 }
 LIMITATIONS = [
@@ -233,6 +234,8 @@ def validate_report(report: Any, output: Path, verify_files: bool = True) -> dic
         raise ValueError("VM lifecycle family/profile identity is invalid")
     if report["scope"] != "generic-qemu-process-lifecycle" or report["acceleration"] not in {"kvm", "tcg"}:
         raise ValueError("VM lifecycle scope or acceleration is invalid")
+    if not isinstance(report["cpu_model"], str) or not report["cpu_model"]:
+        raise ValueError("VM lifecycle CPU model is missing")
     if report["events"] != EVENTS:
         raise ValueError("VM lifecycle event sequence differs from contract")
     if report["qmp_observations"] != ["running", "paused", "running"]:
@@ -343,7 +346,7 @@ def run_lifecycle(kernel: Path, busybox: Path, qemu_binary: Path, output: Path, 
         state: dict[str, Any] = {"vm_id": "development-qemu-guest", "state": "starting", "events": []}
         journal.write(state)
         qemu_args = [
-            str(qemu_binary), "-machine", f"q35,accel={acceleration}", "-m", "256", "-smp", "1",
+            str(qemu_binary), "-machine", f"q35,accel={acceleration}", "-cpu", CPU_MODEL, "-m", "256", "-smp", "1",
             "-kernel", str(output / ARTIFACTS["kernel"]), "-initrd", str(output / ARTIFACTS["initramfs"]),
             "-append", "console=ttyS0 panic=-1 rdinit=/init", "-display", "none", "-monitor", "none",
             "-serial", f"file:{serial_path}", "-qmp", f"unix:{qmp_path},server=on,wait=off", "-no-reboot",
@@ -407,6 +410,7 @@ def run_lifecycle(kernel: Path, busybox: Path, qemu_binary: Path, output: Path, 
         "result": "passed",
         "scope": "generic-qemu-process-lifecycle",
         "acceleration": acceleration,
+        "cpu_model": CPU_MODEL,
         "qemu_version": qemu_version,
         "kernel_release": "provisional-input",
         "events": events,

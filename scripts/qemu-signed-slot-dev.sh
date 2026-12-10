@@ -96,7 +96,7 @@ boot_slot() {
   # Verify the exact selected descriptor immediately before launching QEMU.
   "$SIGNER" verify "$OUT/$slot.json" "$PUBKEY" > "$OUT/$slot.preboot-verify.log"
   timeout "${BOOT_SECONDS}s" "$QEMU" \
-    -machine accel=tcg -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
+    -machine accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
     -kernel "$KERNEL" -initrd "$OUT/$slot.initramfs" \
     -append 'console=ttyS0 panic=-1 rdinit=/init' -nographic -no-reboot \
     > "$OUT/$slot.qemu.log" 2>&1 || rc=$?

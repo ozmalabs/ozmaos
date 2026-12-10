@@ -22,6 +22,7 @@ QEMU="${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}"
 BOOT_SECONDS="${OZMA_QEMU_BOOT_SECONDS:-10}"
 MEMORY="${OZMA_QEMU_MEMORY:-768}"
 CPUS="${OZMA_QEMU_CPUS:-2}"
+CPU_MODEL="${OZMA_QEMU_CPU:-max}"
 
 [[ "$BOOT_SECONDS" =~ ^[1-9][0-9]*$ ]] || {
   echo 'OZMA_QEMU_BOOT_SECONDS must be a positive integer.' >&2
@@ -39,7 +40,7 @@ QEMU_LOG="$OUT/qemu.log"
 RUNNER="$(realpath "$0")"
 set +e
 timeout "${BOOT_SECONDS}s" "$QEMU" \
-  -machine q35,accel=tcg -m "$MEMORY" -smp "$CPUS" \
+  -machine q35,accel=tcg -cpu "$CPU_MODEL" -m "$MEMORY" -smp "$CPUS" \
   -kernel "$KERNEL" -initrd "$OUT/initramfs.cpio.gz" \
   -append 'console=ttyS0 panic=-1 rdinit=/init' -nographic -no-reboot \
   > "$QEMU_LOG" 2>&1
@@ -66,7 +67,7 @@ for marker in "${markers[@]}"; do
   fi
 done
 
-python3 - "$OUT" "$KERNEL" "$QEMU" "$BOOT_SECONDS" "$QEMU_STATUS" "$RUNNER" "$MEMORY" "$CPUS" <<'PY'
+python3 - "$OUT" "$KERNEL" "$QEMU" "$BOOT_SECONDS" "$QEMU_STATUS" "$RUNNER" "$MEMORY" "$CPUS" "$CPU_MODEL" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -81,6 +82,7 @@ status = int(sys.argv[5])
 runner = pathlib.Path(sys.argv[6]).resolve()
 memory = sys.argv[7]
 cpus = sys.argv[8]
+cpu_model = sys.argv[9]
 
 def digest(path):
     h = hashlib.sha256()
@@ -109,12 +111,13 @@ report = {
     "kernel_sha256": digest(kernel),
     "qemu": {"path": str(qemu), "sha256": digest(qemu), "version": qemu_version},
     "qemu_arguments": [
-        "-machine", "q35,accel=tcg", "-m", memory, "-smp", cpus,
+        "-machine", "q35,accel=tcg", "-cpu", cpu_model, "-m", memory, "-smp", cpus,
         "-kernel", str(kernel), "-initrd", str(out / "initramfs.cpio.gz"),
         "-append", "console=ttyS0 panic=-1 rdinit=/init", "-nographic", "-no-reboot",
     ],
     "host_kernel": subprocess.run(["uname", "-sr"], check=True, stdout=subprocess.PIPE,
                                    text=True).stdout.strip(),
+    "cpu_model": cpu_model,
     "observation_timeout_seconds": seconds,
     "qemu_exit_status": status,
     "expected_guest_markers": [

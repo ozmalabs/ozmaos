@@ -65,6 +65,7 @@ class QemuVmLifecycleTests(unittest.TestCase):
             "result": "passed",
             "scope": "generic-qemu-process-lifecycle",
             "acceleration": "kvm",
+            "cpu_model": "max",
             "qemu_version": "QEMU emulator version test",
             "kernel_release": "provisional-input",
             "events": list(EVENTS),

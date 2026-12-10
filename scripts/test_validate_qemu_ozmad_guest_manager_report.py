@@ -49,6 +49,7 @@ class QemuOzmadManagerReportTests(unittest.TestCase):
             "report_version": 1, "family_id": "family-core-hypervisor", "classification": "development-only",
             "qualification": "none", "result": "passed",
             "events": ["booted", "paused", "fresh-manager-adopted", "resumed", "stopped"],
+            "qemu": {"cpu_model": "max"},
             "manager": {"process_identity_bound": True, "qmp_control": True, "checksummed_journal": True,
                         "single_writer_lock": True, "manager_process_restart_adoption": True,
                         "supervisor_backend_integrated": False},

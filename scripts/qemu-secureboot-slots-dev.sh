@@ -148,7 +148,7 @@ boot_esp() {
   make_esp "$name" "$efi"
   cp "$OVMF_VARS_TEMPLATE" "$vars"
   timeout "${BOOT_SECONDS}s" "$QEMU" \
-    -machine q35,smm=on,accel=tcg -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
+  -machine q35,smm=on,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
     -global driver=cfi.pflash01,property=secure,value=on \
     -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" \
     -drive "if=pflash,format=raw,unit=1,file=$vars" \

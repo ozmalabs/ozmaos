@@ -17,7 +17,8 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_VERSION: u32 = 2;
+const QEMU_CPU_MODEL: &str = "max";
 const MAX_QMP_LINE: usize = 64 * 1024;
 const MAX_CMDLINE: usize = 4096;
 static JOURNAL_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -96,6 +97,7 @@ struct GuestRecord {
     kernel_sha256: String,
     initramfs_sha256: String,
     qemu_sha256: String,
+    cpu_model: String,
     cmdline_sha256: String,
     memory_mib: u32,
     vcpus: u8,
@@ -144,6 +146,8 @@ impl QemuGuestManager {
             .arg("-nodefaults")
             .arg("-machine")
             .arg("q35,accel=tcg")
+            .arg("-cpu")
+            .arg(QEMU_CPU_MODEL)
             .arg("-m")
             .arg(config.memory_mib.to_string())
             .arg("-smp")
@@ -200,6 +204,7 @@ impl QemuGuestManager {
                 kernel_sha256: digest_file(&paths.kernel)?,
                 initramfs_sha256: digest_file(&paths.initramfs)?,
                 qemu_sha256: digest_file(&paths.qemu)?,
+                cpu_model: QEMU_CPU_MODEL.to_owned(),
                 cmdline_sha256: digest_bytes(config.kernel_cmdline.as_bytes()),
                 memory_mib: config.memory_mib,
                 vcpus: config.vcpus,
@@ -235,6 +240,7 @@ impl QemuGuestManager {
         if record.id != config.id
             || record.memory_mib != config.memory_mib
             || record.vcpus != config.vcpus
+            || record.cpu_model != QEMU_CPU_MODEL
             || record.kernel_sha256 != digest_file(&paths.kernel)?
             || record.initramfs_sha256 != digest_file(&paths.initramfs)?
             || record.qemu_sha256 != digest_file(&paths.qemu)?
@@ -671,7 +677,7 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.join("guest.json");
         let record = GuestRecord {
-            version: 1,
+            version: JOURNAL_VERSION,
             id: "test".into(),
             phase: GuestPhase::Paused,
             identity: ProcessIdentity {
@@ -684,6 +690,7 @@ mod tests {
             kernel_sha256: "a".repeat(64),
             initramfs_sha256: "b".repeat(64),
             qemu_sha256: "c".repeat(64),
+            cpu_model: QEMU_CPU_MODEL.into(),
             cmdline_sha256: "d".repeat(64),
             memory_mib: 64,
             vcpus: 1,

@@ -82,6 +82,7 @@ report = {
         'version': subprocess.run([str(qemu), '--version'], check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout.splitlines()[0],
         'sha256': digest(qemu),
         'acceleration': 'tcg',
+        'cpu_model': 'max',
     },
     'inputs': {
         'provisional_kernel': {'path': 'inputs/provisional-kernel', 'sha256': digest(kernel)},

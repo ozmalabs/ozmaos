@@ -280,24 +280,26 @@ impl SessionAuthority {
         if self.unavailable.load(Ordering::Acquire) {
             return Err(BrokerFault::Unavailable);
         }
-        let pids = match self.registry.lock() {
-            Ok(registry) => registry
+        let result = (|| {
+            // Keep the registry locked from selection through publication.
+            // Otherwise a PID rebound to another session after this snapshot
+            // could be revoked by the old session's logout operation.
+            let mut registry = self.registry.lock().map_err(|_| BrokerFault::Unavailable)?;
+            let pids = registry
                 .by_pid
                 .iter()
                 .filter_map(|(pid, binding)| (binding.context.session == session).then_some(*pid))
-                .collect::<Vec<_>>(),
-            Err(_) => {
-                self.unavailable.store(true, Ordering::Release);
-                return Err(BrokerFault::Unavailable);
+                .collect::<Vec<_>>();
+            for pid in &pids {
+                let binding = registry.by_pid.get(pid).ok_or(BrokerFault::Unavailable)?;
+                self.revoke_attached_leases(&binding.context.app_instance)?;
             }
-        };
-        for pid in &pids {
-            if let Err(error) = self.revoke_pid(*pid) {
-                self.unavailable.store(true, Ordering::Release);
-                return Err(error);
-            }
+            registry.revoke_session_checked(session)
+        })();
+        if result.is_err() {
+            self.unavailable.store(true, Ordering::Release);
         }
-        Ok(pids)
+        result
     }
 
     fn revoke_attached_leases(&self, app_instance: &str) -> Result<(), BrokerFault> {
@@ -631,6 +633,28 @@ impl SessionRegistry {
         Ok(true)
     }
 
+    /// Remove all bindings for one trusted host session in one durable
+    /// publication. Callers hold the authority lock while revoking attached
+    /// handles and publishing this change, so a concurrent rebind cannot be
+    /// swept into the logout.
+    fn revoke_session_checked(&mut self, session: &str) -> Result<Vec<u32>, BrokerFault> {
+        let pids = self
+            .by_pid
+            .iter()
+            .filter_map(|(pid, binding)| (binding.context.session == session).then_some(*pid))
+            .collect::<Vec<_>>();
+        if pids.is_empty() {
+            return Ok(pids);
+        }
+        let mut candidate = self.by_pid.clone();
+        for pid in &pids {
+            candidate.remove(pid);
+        }
+        self.persist_candidate(&candidate)?;
+        self.by_pid = candidate;
+        Ok(pids)
+    }
+
     fn persist(&self) -> Result<(), BrokerFault> {
         self.persist_candidate(&self.by_pid)
     }
@@ -928,6 +952,34 @@ mod tests {
             Err(BrokerFault::Denied)
         );
         assert_eq!(authority.revoke_session("user-session-2"), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn registry_session_revocation_is_scoped_and_published_as_one_change() {
+        let mut registry = SessionRegistry::default();
+        let mut other_session = context();
+        other_session.session = "other-session".into();
+        for (pid, binding_context) in [(101, context()), (202, other_session), (303, context())] {
+            registry.by_pid.insert(
+                pid,
+                Binding {
+                    uid: 1000,
+                    pid_start_time: u64::from(pid),
+                    context: binding_context,
+                    allowed: vec![Operation::Health],
+                },
+            );
+        }
+
+        assert_eq!(
+            registry.revoke_session_checked("user-session-2"),
+            Ok(vec![101, 303])
+        );
+        assert_eq!(
+            registry.by_pid.keys().copied().collect::<Vec<_>>(),
+            vec![202]
+        );
+        assert_eq!(registry.by_pid[&202].context.session, "other-session");
     }
 
     #[test]

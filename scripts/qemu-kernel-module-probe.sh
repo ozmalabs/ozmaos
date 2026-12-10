@@ -24,10 +24,12 @@ BUILD_PROVENANCE="$(realpath "$6")"
 OUT="$(realpath -m "$7")"
 QEMU="${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}"
 BOOT_SECONDS="${OZMA_QEMU_BOOT_SECONDS:-12}"
+CPU_MODEL="${OZMA_QEMU_CPU:-max}"
 for input in "$KERNEL" "$MATCH_MODULE" "$MISMATCH_MODULE" "$BUSYBOX" "$BUILD_PROVENANCE"; do
   [[ -f "$input" && -r "$input" ]] || { echo "input is not a readable file: $input" >&2; exit 2; }
 done
 [[ "$BOOT_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo 'OZMA_QEMU_BOOT_SECONDS must be positive' >&2; exit 2; }
+[[ "$CPU_MODEL" =~ ^[A-Za-z0-9_.+-]+$ ]] || { echo 'OZMA_QEMU_CPU contains unsupported characters' >&2; exit 2; }
 command -v "$QEMU" >/dev/null || { echo "missing QEMU executable: $QEMU" >&2; exit 2; }
 command -v timeout >/dev/null || { echo 'missing timeout' >&2; exit 2; }
 command -v modinfo >/dev/null || { echo 'missing modinfo' >&2; exit 2; }
@@ -49,6 +51,13 @@ if [[ -n "$(find "$OUT" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
   exit 2
 fi
 mkdir -p "$OUT/inputs" "$OUT/root"/{bin,dev,proc,sys,tmp,lib/ozma}
+cat > "$OUT/qemu-invocation.txt" <<INVOCATION
+machine=q35,accel=tcg
+cpu_model=$CPU_MODEL
+memory_mib=${OZMA_QEMU_MEMORY:-768}
+cpus=${OZMA_QEMU_CPUS:-2}
+kernel_release=$KERNEL_RELEASE
+INVOCATION
 install -m 0644 "$KERNEL" "$OUT/inputs/provisional-vmlinuz"
 install -m 0644 "$MATCH_MODULE" "$OUT/inputs/matching.ko"
 install -m 0644 "$MISMATCH_MODULE" "$OUT/inputs/mismatched.ko"
@@ -126,7 +135,8 @@ chmod 1777 "$OUT/root/tmp"
 
 rc=0
 timeout "${BOOT_SECONDS}s" "$QEMU" \
-  -machine q35,accel=tcg -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
+  -machine q35,accel=tcg -cpu "$CPU_MODEL" \
+  -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
   -kernel "$OUT/inputs/provisional-vmlinuz" -initrd "$OUT/initramfs.cpio" \
   -append 'console=ttyS0 panic=-1 rdinit=/init' -nographic -no-reboot \
   > "$OUT/qemu.log" 2>&1 || rc=$?
@@ -153,7 +163,8 @@ done
 python3 "$ROOT/scripts/write-kernel-module-probe-report.py" \
   --output-dir "$OUT" --kernel-release "$KERNEL_RELEASE" \
   --matching-vermagic "$MATCH_VERMAGIC" --mismatched-vermagic "$MISMATCH_VERMAGIC" \
-  --qemu-version "$("$QEMU" --version | head -n 1)"
+  --qemu-version "$("$QEMU" --version | head -n 1)" \
+  --qemu-cpu-model "$CPU_MODEL"
 python3 "$ROOT/scripts/validate-kernel-module-probe-report.py" \
   "$OUT/kernel-module-probe-report.json" --verify-files
 echo "result=passed provisional QEMU kernel module load and ABI negative probe"
