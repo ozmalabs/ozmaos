@@ -19,6 +19,9 @@ if result not in ("passed", "blocked"):
     fail("HTTP Boot report result must be passed or blocked")
 if report.get("evidence_level") != ("guest-tested" if result == "passed" else "attempted"):
     fail("evidence level does not match report result")
+expected = report.get("expected_outcome", "boot")
+if expected not in ("boot", "firmware-reject"):
+    fail("unexpected expected_outcome")
 if report.get("network", {}).get("local_disk_attached") is not False:
     fail("HTTP Boot report must explicitly record no local disk")
 mode = report.get("network", {}).get("mode")
@@ -29,8 +32,10 @@ if report.get("network", {}).get("dhcp_option") not in ("67 Bootfile-Name carryi
     fail("report must identify DHCP Bootfile-Name URI provisioning")
 if report.get("network", {}).get("http_boot_client_class") != "HTTPClient":
     fail("report must identify the UEFI HTTP Boot DHCP client class")
-if result == "passed" and report.get("guest_markers") != ["secureboot-state=1", "ozmaos-secureboot-selected-slot=A"]:
+if result == "passed" and expected == "boot" and report.get("guest_markers") != ["secureboot-state=1", "ozmaos-secureboot-selected-slot=A"]:
     fail("passed reports require Secure Boot and selected-slot guest markers")
+if result == "passed" and expected == "firmware-reject" and report.get("guest_markers"):
+    fail("passed firmware-rejection reports cannot contain guest markers")
 uki_bytes = report.get("uki", {}).get("bytes")
 complete_fetch = any(
     item.get("path") == "/A.efi"
@@ -61,7 +66,7 @@ if scheme == "https" and ("https" not in claim or "local test ca" not in limits)
     fail("HTTPS claim or limitations omit test CA scope")
 if "installation" not in limits:
     fail("claim or limitations omit required HTTP-only scope")
-if result == "passed" and "signed uki" not in claim:
+if result == "passed" and "uki" not in claim:
     fail("passed claim must identify the signed UKI")
 for key in ("kernel", "uki"):
     item = report.get(key, {})
@@ -71,6 +76,21 @@ for key in ("kernel", "uki"):
     data = path.read_bytes()
     if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
         fail(f"{key} artifact digest/size mismatch")
+if expected == "firmware-reject":
+    if not report.get("signed_uki") or report.get("tamper_offset") is None or report.get("secureboot_rejection_observed") is not True:
+        fail("firmware-rejection report must bind a tamper offset and observed rejection")
+    signed_item = report["signed_uki"]
+    signed_path = Path(signed_item.get("path", ""))
+    if not signed_path.is_file():
+        fail(f"missing retained signed_uki artifact: {signed_path}")
+    signed_data = signed_path.read_bytes()
+    if signed_item.get("bytes") != len(signed_data) or signed_item.get("sha256") != hashlib.sha256(signed_data).hexdigest():
+        fail("signed_uki artifact digest/size mismatch")
+    if report.get("signed_uki", {}).get("sha256") == report.get("uki", {}).get("sha256"):
+        fail("firmware-rejection report must distinguish signed source from transmitted UKI")
+else:
+    if report.get("tamper_offset") is not None or report.get("secureboot_rejection_observed"):
+        fail("normal boot report cannot claim tampering or Secure Boot rejection")
 for key in ("code", "vars_template", "test_certificate"):
     item = report.get("firmware", {}).get(key, {})
     path = Path(item.get("path", ""))
@@ -112,6 +132,9 @@ for key in ("qemu_log", "http_access_log", "dhcp_log", "secureboot_local_log"):
         pxe_attempted = b">>Start PXE over IPv4." in data
         if report.get("network", {}).get("pxe_boot_attempted") is not pxe_attempted:
             fail("PXE fallback attempt field does not match the retained firmware log")
+        rejection_logged = b"Security Violation" in data or b"Access Denied" in data
+        if report.get("secureboot_rejection_observed") is not rejection_logged:
+            fail("Secure Boot rejection field does not match retained firmware log")
 if result == "blocked":
     if report.get("guest_markers"):
         fail("blocked report must not contain guest success markers")

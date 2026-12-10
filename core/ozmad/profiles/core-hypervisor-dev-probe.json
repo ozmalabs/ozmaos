@@ -6,5 +6,5 @@
   "qualification": "none",
   "scope": "generic-qemu-probe-and-ozmad-child-lifecycle-development-smoke",
   "host_backend": "external QEMU probe plus a qemu-smoke-only Supervisor adapter for system-owned VM workload records; no production hypervisor backend",
-  "notes": "The development manager launches and can adopt a directly owned QEMU child. A separate Supervisor WorkloadBackend adapter can be selected in qemu-smoke builds for system-owned records, but no live Supervisor-owned VM lifecycle has been recorded. App admission, guest isolation, host resource enforcement, and Core hypervisor family qualification are unsupported."
+  "notes": "The development manager launches and can adopt a directly owned QEMU child. A separate qemu-smoke-only Supervisor backend for system-owned VM workload records completed a local standalone start, SIGKILL/restart adoption, and durable stop cycle; it was not run as PID 1. App admission, guest isolation, host resource enforcement, and Core hypervisor family qualification remain unsupported."
 }

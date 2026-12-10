@@ -10,6 +10,8 @@ SCHEME="${OZMA_HTTPBOOT_SCHEME:-http}"
 TLS_CERT="${OZMA_HTTPBOOT_TLS_CERT:-}"
 TLS_KEY="${OZMA_HTTPBOOT_TLS_KEY:-}"
 TLS_CACERTS="${OZMA_HTTPBOOT_TLS_CACERTS:-}"
+EXPECT="${OZMA_HTTPBOOT_EXPECT:-boot}"
+TAMPER_OFFSET="${OZMA_HTTPBOOT_TAMPER_OFFSET:-}"
 CODE="${OZMA_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd}"
 VARS="${OZMA_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd}"
 CERT="${OZMA_SECUREBOOT_TEST_CERT:-/usr/share/ovmf/PkKek-1-snakeoil.pem}"
@@ -19,6 +21,10 @@ for t in "$QEMU" sbverify timeout python3; do command -v "$t" >/dev/null || { ec
 for t in dnsmasq ip sudo; do command -v "$t" >/dev/null || { echo "missing tool $t" >&2; exit 2; }; done
 [[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1024 && PORT <= 65535 )) || { echo 'invalid OZMA_HTTPBOOT_PORT' >&2; exit 2; }
 [[ "$SCHEME" == http || "$SCHEME" == https ]] || { echo 'OZMA_HTTPBOOT_SCHEME must be http or https' >&2; exit 2; }
+[[ "$EXPECT" == boot || "$EXPECT" == firmware-reject ]] || { echo 'OZMA_HTTPBOOT_EXPECT must be boot or firmware-reject' >&2; exit 2; }
+if [[ "$EXPECT" == firmware-reject ]]; then
+  [[ "$TAMPER_OFFSET" =~ ^[0-9]+$ ]] || { echo 'firmware-reject mode requires numeric OZMA_HTTPBOOT_TAMPER_OFFSET' >&2; exit 2; }
+fi
 if [[ "$SCHEME" == https ]]; then
   for f in "$TLS_CERT" "$TLS_KEY" "$TLS_CACERTS"; do [[ -n "$f" && -r "$f" ]] || { echo 'HTTPS requires readable OZMA_HTTPBOOT_TLS_CERT, OZMA_HTTPBOOT_TLS_KEY, and OZMA_HTTPBOOT_TLS_CACERTS' >&2; exit 2; }; done
 fi
@@ -28,6 +34,7 @@ ART="$OUT/secureboot-artifacts"
 UKI="${OZMA_HTTPBOOT_UKI:-}"
 if [[ -n "$UKI" ]]; then
   [[ -r "$UKI" ]] || { echo "unreadable OZMA_HTTPBOOT_UKI: $UKI" >&2; exit 2; }
+  SIGNED_SOURCE="$UKI"
   cp "$UKI" "$ART/A.efi"
   UKI="$ART/A.efi"
   sbverify --cert "$CERT" "$UKI" >"$OUT/secureboot-local.log" 2>&1
@@ -35,8 +42,22 @@ else
   for t in cargo rustup cpio busybox musl-gcc readelf sbsign openssl; do command -v "$t" >/dev/null || { echo "missing tool $t" >&2; exit 2; }; done
   OZMA_QEMU_KERNEL="$KERNEL" OZMA_QEMU_BOOT_SECONDS="${OZMA_QEMU_BOOT_SECONDS:-12}" OZMA_SECUREBOOT_OUT="$ART" OZMA_OVMF_CODE="$CODE" OZMA_OVMF_VARS="$VARS" QEMU_SYSTEM_X86_64="$QEMU" "$ROOT/scripts/qemu-secureboot-slots-dev.sh" >"$OUT/secureboot-local.log" 2>&1
   UKI="$ART/A.efi"
+  SIGNED_SOURCE="$UKI"
 fi
 [[ -s "$UKI" ]] || { echo 'signed A.efi missing' >&2; exit 1; }
+
+SIGNED_COPY="$OUT/A.signed.efi"
+cp "$UKI" "$SIGNED_COPY"
+if [[ "$EXPECT" == firmware-reject ]]; then
+  python3 - "$UKI" "$TAMPER_OFFSET" <<'PY'
+from pathlib import Path
+import sys
+p=Path(sys.argv[1]); offset=int(sys.argv[2]); data=bytearray(p.read_bytes())
+if offset >= len(data): raise SystemExit('tamper offset is outside signed UKI')
+data[offset] ^= 1
+p.write_bytes(data)
+PY
+fi
 
 URL="$SCHEME://192.0.2.1:$PORT/A.efi"
 TAP="ozmh${BASHPID}"
@@ -123,12 +144,12 @@ if [[ -n "$SERVER" ]]; then
   wait "$SERVER" 2>/dev/null || true
   SERVER=""
 fi
-python3 - "$ROOT" "$OUT" "$KERNEL" "$UKI" "$QEMU" "$CODE" "$VARS" "$CERT" "$PORT" "$RC" "$SCHEME" "$TLS_CERT" "$TLS_CACERTS" <<'PY'
+python3 - "$ROOT" "$OUT" "$KERNEL" "$UKI" "$SIGNED_COPY" "$QEMU" "$CODE" "$VARS" "$CERT" "$PORT" "$RC" "$SCHEME" "$TLS_CERT" "$TLS_CACERTS" "$EXPECT" "$TAMPER_OFFSET" <<'PY'
 import hashlib, json, platform, subprocess, sys
 from pathlib import Path
-root,out,kernel,uki,qemu,code,vars_,cert=map(Path,sys.argv[1:9]); port=int(sys.argv[9]); rc=int(sys.argv[10]); scheme=sys.argv[11]
-tls_cert=Path(sys.argv[12]) if sys.argv[12] else None
-tls_cacerts=Path(sys.argv[13]) if sys.argv[13] else None
+root,out,kernel,uki,signed_copy,qemu,code,vars_,cert=map(Path,sys.argv[1:10]); port=int(sys.argv[10]); rc=int(sys.argv[11]); scheme=sys.argv[12]; expected=sys.argv[15]; tamper_offset=sys.argv[16]
+tls_cert=Path(sys.argv[13]) if sys.argv[13] else None
+tls_cacerts=Path(sys.argv[14]) if sys.argv[14] else None
 def file(p):
  b=p.read_bytes(); return {'path':str(p),'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
 def version(args): return subprocess.run(args,check=True,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT).stdout.splitlines()[0]
@@ -138,16 +159,20 @@ size=uki.stat().st_size
 fetch=any(x.get('method')=='GET' and x.get('path')=='/A.efi' and x.get('status')==200 and x.get('bytes')==size for x in rows)
 head=any(x.get('method')=='HEAD' and x.get('path')=='/A.efi' and x.get('status')==200 and x.get('bytes')==size for x in rows)
 markers=[m for m in ['secureboot-state=1','ozmaos-secureboot-selected-slot=A'] if m in qemu_log]
-passed=rc==124 and fetch and len(markers)==2
+secureboot_rejection=any(m in qemu_log for m in ['Security Violation','Access Denied'])
+rejection_case=expected=='firmware-reject'
+passed=rc==124 and fetch and ((rejection_case and not markers and secureboot_rejection) or (not rejection_case and len(markers)==2))
 failures=[]
 if rc!=124: failures.append(f'QEMU exited with status {rc}, expected observation timeout 124')
 if not fetch: failures.append('HTTP server observed no complete GET of the signed UKI')
-if len(markers)!=2: failures.append('guest init did not emit both expected Secure Boot and selected-slot markers')
+if rejection_case and not secureboot_rejection: failures.append('firmware log contains no Secure Boot rejection marker')
+if rejection_case and markers: failures.append('guest init ran despite expected firmware rejection')
+if not rejection_case and len(markers)!=2: failures.append('guest init did not emit both expected Secure Boot and selected-slot markers')
 if 'PXE-E99' in qemu_log: failures.append('firmware selected PXEv4 and reported PXE-E99 while handling the HTTP URI as an NBP filename')
 limitations=['No network installation, persistent state, anti-rollback, production keys, or physical firmware qualification.']
 if scheme == 'http': limitations.insert(0,'HTTP only; no HTTPS/TLS confidentiality or CA, hostname, or redirect enforcement claim.')
 else: limitations.insert(0,'HTTPS was tested with a local test CA and IP SubjectAltName; this does not qualify public CA policy or physical firmware.')
-r={'schema':'ozmaos-qemu-uefi-httpboot-report/1','result':'passed' if passed else 'blocked','evidence_level':'guest-tested' if passed else 'attempted','claim':f'OVMF fetched a test-signed UKI over {scheme.upper()} with no local disk attached; Secure Boot was enabled and guest init was observed.' if passed else f'No {scheme.upper()} Boot success claim: this run records the firmware/network behavior and why the guest did not boot.','failure_reasons':failures,'limitations':limitations,'source_revision':subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip(),'host':platform.platform(),'qemu_version':version([str(qemu),'--version']),'firmware':{'code':file(code),'vars_template':file(vars_),'test_certificate':file(cert)},'kernel':file(kernel),'uki':file(uki),'runner_script':file(root/'scripts/qemu-httpboot-dev.sh'),'report_validator':file(root/'scripts/validate-qemu-httpboot-report.py'),'network':{'mode':f'qemu-tap-dnsmasq-{scheme}','boot_url':f'{scheme}://192.0.2.1:{port}/A.efi','dhcp_option':'67 Bootfile-Name carrying a URI','http_boot_client_class':'HTTPClient','local_disk_attached':False,'pxe_boot_attempted':('>>Start PXE over IPv4.' in qemu_log)},'guest_markers':markers,'qemu_exit_status':rc,'http_access_requests':rows,'qemu_log':file(out/'httpboot.qemu.log'),'http_access_log':file(out/'http-access.jsonl'),'dhcp_log':file(out/'dnsmasq.log'),'secureboot_local_log':file(out/'secureboot-local.log'),'output_dir':str(out)}
+r={'schema':'ozmaos-qemu-uefi-httpboot-report/1','result':'passed' if passed else 'blocked','evidence_level':'guest-tested' if passed else 'attempted','expected_outcome':'firmware-reject' if rejection_case else 'boot','secureboot_rejection_observed':secureboot_rejection,'tamper_offset':int(tamper_offset) if tamper_offset else None,'claim':f'OVMF fetched a test-signed UKI over {scheme.upper()} with no local disk attached; Secure Boot was enabled and guest init was observed.' if passed and not rejection_case else (f'OVMF fetched a post-sign-tampered UKI over {scheme.upper()} and rejected it under Secure Boot before guest init.' if passed else f'No {scheme.upper()} Boot success claim: this run records the firmware/network behavior and why the guest did not boot.'),'failure_reasons':failures,'limitations':limitations,'source_revision':subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip(),'host':platform.platform(),'qemu_version':version([str(qemu),'--version']),'firmware':{'code':file(code),'vars_template':file(vars_),'test_certificate':file(cert)},'kernel':file(kernel),'uki':file(uki),'signed_uki':file(signed_copy),'runner_script':file(root/'scripts/qemu-httpboot-dev.sh'),'report_validator':file(root/'scripts/validate-qemu-httpboot-report.py'),'network':{'mode':f'qemu-tap-dnsmasq-{scheme}','boot_url':f'{scheme}://192.0.2.1:{port}/A.efi','dhcp_option':'67 Bootfile-Name carrying a URI','http_boot_client_class':'HTTPClient','local_disk_attached':False,'pxe_boot_attempted':('>>Start PXE over IPv4.' in qemu_log)},'guest_markers':markers,'qemu_exit_status':rc,'http_access_requests':rows,'qemu_log':file(out/'httpboot.qemu.log'),'http_access_log':file(out/'http-access.jsonl'),'dhcp_log':file(out/'dnsmasq.log'),'secureboot_local_log':file(out/'secureboot-local.log'),'output_dir':str(out)}
 if tls_cert: r['tls_server_certificate']=file(tls_cert)
 if tls_cacerts: r['tls_firmware_ca_database']=file(tls_cacerts)
 (out/'httpboot-report.json').write_text(json.dumps(r,indent=2)+'\n')

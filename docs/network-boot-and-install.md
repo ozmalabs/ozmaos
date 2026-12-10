@@ -165,8 +165,16 @@ firmware CA database for HTTPS attempts. QEMU `8.2.2` performed a successful
 HTTP HEAD and complete GET of the 27,026,744-byte signed UKI. Guest markers
 `secureboot-state=1` and `ozmaos-secureboot-selected-slot=A` were observed with
 no local disk attached. The updated-harness report is
-`/tmp/ozmaos-httpboot-http11-2026-12-10/httpboot-report.json` (SHA-256
-`e50a577419e5aa9a73271774e3df22185543d057fdfe1b56f5c8b4d8b4932c97`).
+`/tmp/ozmaos-httpboot-current-2026-12-10/httpboot-report.json` (SHA-256
+`b65815d469fe50a80c51977e380a8ff432422eec3799820e1953fbcf0185f99c`).
+The current harness also has a negative mode that flips one byte after
+validating the signed input, serves the mutated UKI, and requires both a full
+network GET and firmware rejection before guest init. Offset 4096 was rejected
+with `Access Denied` and no guest markers; report
+`/tmp/ozmaos-httpboot-tamper-2026-12-10/httpboot-report.json` (SHA-256
+`6678fbf0fcca67f7c7cbc75d4133c40efb8c021b711beaad97b0b35d66cb81c8`). This
+is one HTTP post-sign-tamper case; wrong-signer and HTTPS negative cases remain
+open.
 
 The first HTTPS attempt reached a successful HEAD but failed before GET.
 EDK2 reuses its TLS connection between these requests; the Python server's
@@ -174,13 +182,9 @@ default HTTP/1.0 response closed that connection. Setting the local server to
 HTTP/1.1 keep-alive resolved the failure. The TLS-enabled OVMF then fetched the
 complete 27,026,744-byte UKI over HTTPS, and the guest emitted
 `secureboot-state=1` and `ozmaos-secureboot-selected-slot=A`. The validated
-report is `/tmp/ozmaos-httpboot-https-final-2026-12-10/httpboot-report.json`
+report is `/tmp/ozmaos-httpboot-https-current-2026-12-10/httpboot-report.json`
 (SHA-256
-`1f10668a8751334492aee7625006e4835b001373697efc7574d665892858947b`);
-QEMU log SHA-256
-`dc570bb1799d36414d4c982327fea56890a62767a144ef2c6471ea83102ec26c` and
-access log SHA-256
-`87cdc341e496627b127bd2e365b88bace31ac4e486a68f080624afa7a5ce803b`.
+`6ffbe59858cb8a2c06201eeef092d6b55dedb073bbf7f07abe720c27ec9ad6b5`).
 The test uses a local CA and IP SAN. It establishes an HTTPS development guest
 case, not CA policy qualification or the full 2N matrix. Wrong-signer and
 tampered network images, installation, anti-rollback, offline fallback, and
