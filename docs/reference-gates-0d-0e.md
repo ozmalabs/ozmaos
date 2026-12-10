@@ -3,9 +3,10 @@
 [`scripts/run-reference-gates-0d-0e.py`](../scripts/run-reference-gates-0d-0e.py)
 executes focused Rust selectors for the mapping-bootstrap and boot-integrity
 work. It fails on a nonzero Cargo exit or a selector that matches no tests.
-The selected cases cover the exact pinned mapping-bootstrap vector, the local
-broker flow and denial/replay paths (including expiry exactly at the 30-second
-deadline), signed boot-evidence negative checks, and
+The selected cases cover the exact pinned mapping-bootstrap vector, admission
+revocation after READY creation but before the responder reports its completed
+write, the local broker flow and denial/replay paths (including expiry exactly
+at the 30-second deadline), signed boot-evidence negative checks, and
 transition consumption bound to the appraised target generation. The 0E SDK
 claim adapter emits the pinned claim shape from an existing `AppraisedBoot`
 and explicit references, checking the active generation/digest and evidence

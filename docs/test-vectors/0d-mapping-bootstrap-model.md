@@ -65,6 +65,8 @@ before the corresponding READY activation boundary.
 - Oversized record payload is rejected above the SDK's 513-byte bound.
 - Initiator and responder admission revocation between SELECT and CONFIRM/READY
   prevents activation.
+- Responder admission revocation after READY is created but before the carrier
+  reports its complete write prevents activation at `ready_sent()`.
 - Channel closure retires a previously activated modeled binding.
 - Channel-binding keys are deterministic, domain-separated, and change when
   attachment, service instance, or caller scope changes; unbounded/control

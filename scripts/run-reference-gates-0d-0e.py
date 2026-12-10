@@ -21,6 +21,11 @@ SELECTORS = [
         "exact_sdk_vector_selects_second_profile_and_blocks_payload_until_ready",
     ),
     (
+        "0D responder rechecks admission after READY write",
+        "--lib",
+        "responder_rechecks_admission_after_ready_write_before_activation",
+    ),
+    (
         "0D mapping bootstrap broker completion",
         "--lib",
         "broker_services_mapping_bootstrap_completes_exact_profile_flow",

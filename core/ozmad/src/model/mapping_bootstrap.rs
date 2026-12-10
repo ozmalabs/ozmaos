@@ -325,6 +325,13 @@ impl Responder {
                 BootstrapError::WrongTurn
             });
         }
+        let selected = self
+            .selected_profile()
+            .ok_or(BootstrapError::SelectionMismatch)?;
+        if !self.currently_admitted.contains(&selected) {
+            self.phase = Phase::Closed;
+            return Err(BootstrapError::AdmissionRevoked);
+        }
         self.phase = Phase::Active;
         Ok(())
     }
@@ -578,6 +585,27 @@ mod tests {
         responder.replace_admission([]);
         assert_eq!(responder.receive(&confirm).unwrap(), record(0x05, &[]));
         assert!(!responder.payload_ready());
+    }
+
+    #[test]
+    fn responder_rechecks_admission_after_ready_write_before_activation() {
+        let selected = key(2);
+        let (mut initiator, offer) =
+            Initiator::start(context(), vec![selected], [selected]).unwrap();
+        let mut responder = Responder::new(context(), [selected]).unwrap();
+        let select = responder.receive(&offer).unwrap();
+        let confirm = initiator.receive(&select).unwrap();
+        let ready = responder.receive(&confirm).unwrap();
+        assert_eq!(ready, record(0x04, &[0]));
+        assert!(!responder.payload_ready());
+
+        responder.replace_admission([]);
+        assert_eq!(
+            responder.ready_sent(),
+            Err(BootstrapError::AdmissionRevoked)
+        );
+        assert!(!responder.payload_ready());
+        assert_eq!(responder.selected_profile(), Some(selected));
     }
 
     #[test]
