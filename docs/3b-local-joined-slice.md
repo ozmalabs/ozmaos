@@ -171,8 +171,19 @@ runner bytes and marks the worktree dirty at capture. The invocation explicitly
 set 60 seconds; the runner's local default was 25 seconds at capture, while CI
 already set 60. The local default is now aligned with CI, so the effective
 timeout matches the validated run.
-The result remains synthetic development evidence, not production authority,
-independent appraisal, or physical power-loss qualification.
+
+## Hosted joined run (2026-12-11)
+
+Hosted CI run `48656090441` passed the six-boot joined scenario on commit
+`377c6f8`. Its artifact report
+`/tmp/ozmaos-ci-48656090441-3b/3b-joined-settings-report.json` (SHA-256
+`fbf5f5742aab6de5a3b98ca53e91a7102e7ebcd43b462b450baccb7b80bc9f2f`) validates
+with all retained files and records `worktree_dirty=false`. The same invocation
+covers trial B, interruption, fallback A, settings receipt recovery, app status
+and generation operations, and the recovery boot. This closes the bounded joined
+3A/3B development slice at `guest-tested`, `qualification=none`. Full 3B remains
+blocked on 2B and 2C; the synthetic authority/appraisal and provisional kernel
+do not qualify production behavior or physical power-loss recovery.
 
 ## Protected status appraisal join (model-only)
 

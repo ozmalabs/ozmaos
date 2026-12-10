@@ -272,11 +272,14 @@ scope.
    is now passed as `guest-tested`, `qualification=none`. Anti-rollback and
    offline fallback are explicitly unsupported without trusted persistent
    freshness state.
-3. Next, close the bounded [3A/3B development slice](project-roadmap.md#3a3b-closure-boundary)
-   in one repeatable joined run. Keep the full 3B gate blocked on 2B and 2C.
-4. Advance 0B (exact kernel/QUIC UAPI, helper, module signing, trust profile)
-   and 2C (native Windows host provider) as the critical path. They need named
-   owners and concrete artifacts, not more models.
+3. The bounded [3A/3B development slice](project-roadmap.md#3a3b-closure-boundary)
+   passed in hosted run `48656090441` as one six-boot joined invocation. Its
+   report is recorded in the roadmap checkpoint. Keep full 3B blocked on 2B
+   and 2C.
+4. Next, advance 0B and 2C. Use arbitrary provisional kernel/image inputs for
+   transitive scaffolding; keep the exact production kernel/QUIC tuple and trust
+   profile as explicit 0B qualification work that does not block unrelated
+   slices. The native Windows host provider remains the other critical path.
 5. Only then resume breadth.
 
 The plan's full matrix remains the eventual target. This order changes when

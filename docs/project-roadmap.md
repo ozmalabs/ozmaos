@@ -40,23 +40,28 @@ security boundary.
 
 ## Delivery priority and scope freeze (2026-12-11)
 
-The project has broad development evidence but only two passed gates. Stop
-starting new capability tracks, build families, storage providers, mesh slices,
-or model-only scaffolds until the following order is complete. A change that
-adds breadth without closing one of these items is out of scope for this phase.
+The project has broad development evidence. The bounded 2N QEMU profile and
+joined 3A/3B development slice have now passed; full qualification gates remain
+open. Stop starting new capability tracks, build families, storage providers,
+mesh slices, or model-only scaffolds until the following order is complete. A
+change that adds breadth without closing one of these items is out of scope for
+this phase.
 Maintenance, correctness fixes, and evidence repairs remain in scope.
 
-1. **Keep the pipeline green.** Protect the last fully green CI run. Fix
-   regressions before adding features; a red pipeline blocks every closure.
-2. **Close 2N for the QEMU/EDK2 development profile.** Freeze the profile and
-   finish the bounded matrix below. Do not keep adding firmware variants.
-3. **Close the bounded 3A/3B development slice.** Prove the signed trial,
-   fallback, recovery, settings receipt, and local joined app path in one
-   repeatable run. Keep production authority and forced kernel transport
-   separate.
-4. **Assign and advance 0B and 2C.** These are the critical path to the
-   original dashboard slice: an exact kernel/QUIC tuple with an enforcing trust
-   profile, and a native Windows host provider.
+1. **Keep the pipeline green.** Run `48656090441` passed on commit `377c6f8`;
+   keep regressions from blocking the next execution stages.
+2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
+   `guest-tested`, `qualification=none`; do not add firmware variants in this
+   phase.
+3. **The bounded 3A/3B development slice passed.** Hosted run `48656090441`
+   validated the signed trial, fallback, recovery, settings receipt, and local
+   joined app path in one repeatable run. Keep production authority and forced
+   kernel transport separate.
+4. **Advance 0B and 2C next.** Use arbitrary provisional kernel/image inputs
+   for transitive scaffolding and integration. Keep the exact production
+   kernel/QUIC tuple and enforcing trust profile as explicit 0B qualification
+   work; they must not block unrelated slices. Continue the native Windows host
+   provider as the other critical path.
 5. **Resume breadth.** Only after 2N and the bounded 3A/3B slice close, and 0B
    and 2C have named owners and concrete artifacts, may new FS, family, mesh,
    storage, or adapter work start.
@@ -82,8 +87,8 @@ In scope for the QEMU/EDK2 development profile:
 Out of scope and deferred to separate gates: public CA policy, production
 firmware, physical board behavior, production slot selection/update/rollback,
 production install policy, durable diskless state, and hardware power loss.
-2N may pass as `guest-tested` with `qualification=none`; it must not claim
-production boot trust.
+The bounded 2N gate passed as `guest-tested` with `qualification=none`; this
+does not claim production boot trust.
 
 ### 3A/3B closure boundary
 
@@ -384,6 +389,21 @@ out of scope. Hosted run `48644500002` completed successfully on baseline
 `a2bf683`, including core QEMU and platform SDK jobs. It predates these runner
 changes, so refresh CI after committing them before starting the next execution
 stage.
+
+### Bounded 3A/3B joined slice checkpoint (2026-12-11)
+
+The existing six-boot joined runner now passes in hosted CI run `48656090441` on
+commit `377c6f8`. Its report
+`/tmp/ozmaos-ci-48656090441-3b/3b-joined-settings-report.json` (SHA-256
+`fbf5f5742aab6de5a3b98ca53e91a7102e7ebcd43b462b450baccb7b80bc9f2f`) validates
+with all report artifacts. It records `source_revision=377c6f8` and
+`worktree_dirty=false`. The single invocation covers signed trial B, interrupted
+trial, fallback to A, settings value and exact receipt recovery, the local app
+status/generation path, and recovery boot with a test-signed claim. The bounded
+3A/3B development slice therefore passes as `guest-tested`,
+`qualification=none`. Full 3B remains blocked on 2B forced-kernel transport and
+2C native Windows provider; synthetic appraisal/authority and physical
+durability remain unqualified.
 
 ### Historical development evidence (2026-12-10)
 
