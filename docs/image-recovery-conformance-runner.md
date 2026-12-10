@@ -31,9 +31,19 @@ that exact receipt replay still works at capacity and a new mutation fails
 without changing the committed revision.
 
 Current retained run report SHA-256:
-`d8a6963da8ddb9f99dc659a119bba43b8cb5588d7c00b854292e5ed050e3ae22`.
+`1bfe32b21bd15fbb9871657ee20342fd40508d6ad641f29024e6fad4567a7bcd`.
 Pinned evidence fixture SHA-256:
-`cc1658920e784c3894dc2580bab4db7f0863070ac42604d5cd80e22d26049349`.
+`94cb29641b5b64cb8e6e0e6889b6890ecfa07d7cfa5b5fb474d319cc5e5c7127`.
+
+A fresh 2026-12-11 provisional boot-count run replaced an incomplete retained
+directory and passed all four phases with a 60-second observation window per
+QEMU boot. Its closed report is
+`/tmp/ozmaos-bootcount-next-2026-12-11-60s/bootcount-trial-report.json`
+(SHA-256 `bfbe2c19bac4a05ca6617a16be4566c1a46dd43789ae5949231d23122c079909`).
+The updated conformance runner verified 2A, both 3A bundles, and provisional
+2K payload evidence, then passed all nine model selectors. Report:
+`/tmp/ozmaos-image-recovery-conformance-3a-write-bounds.json` (SHA-256
+`1bfe32b21bd15fbb9871657ee20342fd40508d6ad641f29024e6fad4567a7bcd`).
 
 The report keeps QEMU guest checks distinct from model tests. OVMF and signing
 keys are development inputs; 3A uses a synthetic settings provider and boot

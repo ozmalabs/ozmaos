@@ -208,6 +208,7 @@ def run_selector(selector: str) -> dict[str, object]:
         "absent_continuity_preserves_uncertainty_and_blocks_retry",
         "different_instance_cannot_read_or_recover_receipt",
         "incompatible_trial_write_is_deferred_without_acknowledging_commit",
+        "trial_write_model_bounds_receipts_values_and_identifiers",
     }:
         command = ["cargo", "test", "-p", "ozmad", "--bin", "ozmad", "--", selector]
     else:

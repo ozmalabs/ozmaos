@@ -23,27 +23,31 @@
   },
   "trial_rollback_3a": {
     "evidence_level": "guest-tested",
-    "profile": "supplemental-provisional-qemu-run",
-    "output_dir": "/tmp/ozmaos-bootcount-integrated-2026-12-09-c",
+    "profile": "fresh-provisional-qemu-run-2026-12-11",
+    "output_dir": "/tmp/ozmaos-bootcount-next-2026-12-11-60s",
     "artifacts": {
-      "A-active.efi": "24da1eeca08f6d0d9674e65668e697a7123c23eee96d7cabea277487a99e2e93",
-      "B-trial-write.efi": "6e01ebddcac72d643dde8ad5d0ae53eb0688c12ae04ef8061430d2fa95dad93c",
-      "recovery-verify.efi": "b6c0ab9ccbf675f70a834dcc7ab480471a76c8982a47daf06b3a426507178bfe"
+      "A-active.efi": "d511972c0eae1db2fe32e5f23e19edd89a8ae3c2ffee2fbc443e1c4853cbedff",
+      "B-trial-write.efi": "b67a2cda35bad3cc264fa0cb56ad9cfe23fd1b35fd0a1098c59452d28e874376",
+      "recovery-verify.efi": "a9aaa6bd7520a3665f5ca2f3a11035f6d0eff5852c308f3435af9a17624e6219"
     },
     "log_hashes": {
-      "seed.qemu.log": "491af0630cbbfe27423e411f8d04f9ee21c3a953e1c2d5a24bcc3b32a45d4e1c",
-      "trial1.qemu.log": "266a36815525ab4d9d6b84997d4d5dbf1d2f3b1d8050a0fad8b3951a253f0a98",
-      "rollback.qemu.log": "08fad5f28b58e2496b8d257baba79338be98d104b3929c25b4eb0565db22bdb3",
-      "recovery.qemu.log": "c42f1b361a82e6ecd978d910467f15069c6cd3d527e8f1baf3ae3f914c26783a"
+      "seed.qemu.log": "f357af2cf9c332e005d76fc662419a2adf242887673411d0504b9051a2815054",
+      "trial1.qemu.log": "67055475892a4669a7364b27d39afea972b62082378e5909081a5397a1ad0557",
+      "rollback.qemu.log": "a293c4a27f2221994fac692a3906dd541f01cca88d1aaa51032f5b8850a37b09",
+      "recovery.qemu.log": "47ee5a059c2b9f483da3f83d9fb459b7501028eb4231ec298ab15b4f04217e42"
     },
     "markers": {
       "seed.qemu.log": [
         "secureboot-state=1",
-        "settings-seed=committed revision=1 value=0x05"
+        "settings-seed=committed revision=1 value=0x05",
+        "update-selector-trial=selected",
+        "update-selector-oneshot=selected entry=ozma-b*.efi"
       ],
       "trial1.qemu.log": [
         "secureboot-state=1",
-        "ozmaos-bootcount-slot=B"
+        "ozmaos-bootcount-slot=B",
+        "bootcount-oneshot-consumed=yes",
+        "settings-trial-commit=durable reply=discarded"
       ],
       "rollback.qemu.log": [
         "secureboot-state=1",
@@ -53,13 +57,13 @@
       "recovery.qemu.log": [
         "secureboot-state=1",
         "ozmaos-bootcount-slot=recovery",
-        "settings-recovery-verified revision=2 value=0x06 receipt=trial-r2"
+        "settings-recovery-verified revision=2 value=0x06 receipt=trial-r2",
+        "update-selector-trial-outcome=recorded decision=health_rejected generation=trial-B journal-revision=3 attempt=recovery-after-bootcount-fallback trial-cleared=yes receipt-reopened=yes"
       ]
     },
     "metadata_markers": {
       "loader-after-seed.conf": "default ozma-a.efi",
-      "LoaderEntryOneShot": "ozma-b*.efi",
-      "loader.conf": "default ozma-a.efi",
+      "loader.conf": "default ozma-A.efi",
       "loader-recovery.conf": "default ozma-recovery.efi",
       "after-trial1.mdir": "ozma-b+0-1.efi",
       "after-rollback.mdir": "ozma-A.efi"

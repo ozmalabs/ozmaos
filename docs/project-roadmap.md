@@ -456,6 +456,16 @@ The work ledger records their evidence and remaining gates.
   passed seven model selectors and six focused runner tests. It remains
   development-only with `qualification=none`; the 2K module is not loaded and
   ABI, transport, production trust, and physical recovery remain unqualified.
+- A fresh 2026-12-11 boot-count run replaced the incomplete supplemental 3A
+  evidence directory. The closed report
+  `/tmp/ozmaos-bootcount-next-2026-12-11-60s/bootcount-trial-report.json`
+  (SHA-256 `bfbe2c19bac4a05ca6617a16be4566c1a46dd43789ae5949231d23122c079909`)
+  verifies seed A, interrupted B, A fallback with receipt recovery, and manual
+  recovery with reopened synthetic rejection. The evidence fixture now checks
+  one-shot consumption in the B guest log. Its runner passes nine model
+  selectors and verifies 2A, 3A and provisional 2K artifacts. The 3A synthetic
+  write model also matches local settings bounds for receipt count, value size,
+  and identifiers. These results remain unqualified development evidence.
 - A provisional QEMU guest probe now runs the local 0D mapping-bootstrap
   broker with synthetic channel/caller inputs, appraises signed test evidence
   into a model-limited 0E claim, and checks the forced-kernel 2B unavailable
