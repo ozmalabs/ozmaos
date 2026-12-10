@@ -1582,6 +1582,17 @@ fn run_supervisor() -> io::Result<()> {
                     false
                 }
             };
+            let storage_scope_resolver = match
+                ozmad::broker_runtime::load_root_workload_storage_scope_resolver(
+                    Path::new(ozmad::broker_runtime::WORKLOAD_STORAGE_SCOPE_CONFIG),
+                    0,
+                ) {
+                Ok(resolver) => resolver,
+                Err(error) => {
+                    eprintln!("ozmad-broker: root workload storage scope config rejected; storage workload admission remains denied: {error}");
+                    None
+                }
+            };
             let session_path = Path::new(&state_dir_for_listener).join("app-sessions-v1.json");
             let sessions = match ozmad::app_session::SessionAuthority::open_durable(
                 &session_path,
@@ -1884,6 +1895,9 @@ fn run_supervisor() -> io::Result<()> {
                     } else {
                         None
                     },
+                    storage_scope_resolver: storage_scope_resolver.as_ref().map(|resolver| {
+                        resolver as &dyn ozmad::admitted_workload::WorkloadStorageScopeResolver
+                    }),
                     ready_tx: broker_ready_tx,
                 },
             );

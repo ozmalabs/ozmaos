@@ -5,10 +5,12 @@
 //! module does not create those bindings; the caller must use the trusted
 //! launcher and policy path before enabling app operations.
 
+use crate::admission::StorageReservationScope;
 use crate::admission::{
     AdmissionSnapshot, CapacityObservation, EnforcementStrength, LocalAdmissionController,
     MinimumEnforcement, MonotonicClock, ResourceClaim, ResourceDimension,
 };
+use crate::admitted_workload::WorkloadStorageScopeResolver;
 use crate::admitted_workload_service::{
     AdmittedWorkloadPolicy, AdmittedWorkloadService, TrustedAdmissionPolicy,
 };
@@ -22,10 +24,13 @@ use crate::broker_services::{
 };
 use crate::ozmafs::{DurableOpenLeaseManager, LocalItemStore};
 use crate::private_settings::{ManifestSettingsLimits, PrivateSettingsStore};
-use crate::workload::{BackendKind, LocalWorkloadStore, WorkloadOwnerId, WorkloadRequirements};
+use crate::workload::{
+    BackendKind, LocalWorkloadStore, WorkloadId, WorkloadOwnerId, WorkloadRequirements,
+};
 use crate::workload_service::WorkloadAccessPolicy;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::Read;
@@ -37,6 +42,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RUNTIME_DIR: &str = "/run/ozma";
 const SOCKET_PATH: &str = "/run/ozma/broker.sock";
+pub const WORKLOAD_STORAGE_SCOPE_CONFIG: &str = "/etc/ozma/workload-storage-scopes.json";
+const MAX_WORKLOAD_STORAGE_SCOPE_CONFIG_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeContext {
@@ -65,7 +72,143 @@ pub struct RuntimeListenerServices<'a> {
     pub ozmafs: RuntimeOzmaFs<'a>,
     pub admission: Option<&'a mut LocalAdmissionController<RuntimeMonotonicClock>>,
     pub backend: Option<&'a mut dyn crate::workload::WorkloadBackend>,
+    /// Optional root-owned workload to storage identity mapping. Capacity
+    /// still requires a separate fresh local pool observation.
+    pub storage_scope_resolver: Option<&'a dyn WorkloadStorageScopeResolver>,
     pub ready_tx: std::sync::mpsc::SyncSender<()>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkloadStorageScopeConfig {
+    format: u32,
+    entries: Vec<WorkloadStorageScopeEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkloadStorageScopeEntry {
+    workload_id: String,
+    accounting_pool_id: String,
+    volume_id: String,
+}
+
+#[derive(Debug, Default)]
+pub struct RootWorkloadStorageScopeResolver {
+    scopes: BTreeMap<String, StorageReservationScope>,
+}
+
+impl WorkloadStorageScopeResolver for RootWorkloadStorageScopeResolver {
+    fn resolve(
+        &self,
+        _owner: &WorkloadOwnerId,
+        workload_id: &WorkloadId,
+    ) -> Option<StorageReservationScope> {
+        self.scopes.get(workload_id.as_str()).cloned()
+    }
+}
+
+/// Read a root-owned static mapping from workload identity to canonical pool
+/// and volume identities. It never probes storage or supplies capacity.
+pub fn load_root_workload_storage_scope_resolver(
+    path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<RootWorkloadStorageScopeResolver>> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "storage scope config has no parent",
+        )
+    })?;
+    let parent_metadata = match std::fs::symlink_metadata(parent) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !parent_metadata.is_dir()
+        || parent_metadata.file_type().is_symlink()
+        || parent_metadata.uid() != expected_owner_uid
+        || parent_metadata.mode() & 0o022 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "storage scope config parent must be a trusted non-writable directory",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != expected_owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_WORKLOAD_STORAGE_SCOPE_CONFIG_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "storage scope config must be a bounded trusted regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_WORKLOAD_STORAGE_SCOPE_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_WORKLOAD_STORAGE_SCOPE_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "storage scope config too large",
+        ));
+    }
+    let config: WorkloadStorageScopeConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid storage scope config: {error}"),
+        )
+    })?;
+    if config.format != 1 || config.entries.len() > 128 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported storage scope config",
+        ));
+    }
+    let mut scopes = BTreeMap::new();
+    for entry in config.entries {
+        WorkloadId::parse(entry.workload_id.clone())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if !valid_storage_scope_token(&entry.accounting_pool_id)
+            || !valid_storage_scope_token(&entry.volume_id)
+            || scopes
+                .insert(
+                    entry.workload_id,
+                    StorageReservationScope {
+                        accounting_pool_id: entry.accounting_pool_id,
+                        volume_id: entry.volume_id,
+                        exclusive: true,
+                    },
+                )
+                .is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid or duplicate storage scope entry",
+            ));
+        }
+    }
+    Ok(Some(RootWorkloadStorageScopeResolver { scopes }))
+}
+
+fn valid_storage_scope_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 const MAX_SETTINGS_CONTINUITY_POLICY_BYTES: u64 = 4096;
@@ -686,6 +829,7 @@ impl<'a> RuntimeHandler<'a> {
             settings,
             admission,
             backend,
+            None,
             false,
         )
     }
@@ -696,15 +840,20 @@ impl<'a> RuntimeHandler<'a> {
         settings: &'a mut PrivateSettingsStore,
         admission: &'a mut LocalAdmissionController<RuntimeMonotonicClock>,
         backend: &'a mut dyn crate::workload::WorkloadBackend,
+        storage_scope_resolver: Option<&'a dyn WorkloadStorageScopeResolver>,
         continuity: bool,
     ) -> Self {
         let policy = runtime_policy(continuity);
         let workload_handler = if runtime_admission_ready(admission) {
             let admitted_policy = RuntimeAdmissionPolicy(policy.clone());
-            RuntimeWorkloads::Admitted(
-                AdmittedWorkloadService::new(Some(admission), workloads, admitted_policy)
-                    .with_backend(backend),
-            )
+            let service = AdmittedWorkloadService::new(Some(admission), workloads, admitted_policy)
+                .with_backend(backend);
+            let service = if let Some(resolver) = storage_scope_resolver {
+                service.with_storage_scope_resolver(resolver)
+            } else {
+                service
+            };
+            RuntimeWorkloads::Admitted(service)
         } else {
             RuntimeWorkloads::Deny
         };
@@ -801,6 +950,7 @@ pub fn run_local_runtime_listener(
         ozmafs,
         admission,
         backend,
+        storage_scope_resolver,
         ready_tx,
     } = services;
     crate::broker_health::ensure_runtime_directories(RUNTIME_DIR)?;
@@ -819,6 +969,7 @@ pub fn run_local_runtime_listener(
                 settings,
                 admission,
                 backend,
+                storage_scope_resolver,
                 config.settings_instance_continuity,
             )
         }
@@ -969,6 +1120,76 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn root_storage_scope_config_maps_only_configured_workloads() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = policy_temp_path("storage-scope");
+        assert!(
+            load_root_workload_storage_scope_resolver(&path, unsafe { libc::geteuid() })
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(
+            &path,
+            br#"{"format":1,"entries":[{"workload_id":"dashboard","accounting_pool_id":"pool-main","volume_id":"dashboard-data"}]}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let resolver = load_root_workload_storage_scope_resolver(&path, unsafe { libc::geteuid() })
+            .unwrap()
+            .unwrap();
+        let scope = resolver
+            .resolve(
+                &WorkloadOwnerId::parse("user:alice").unwrap(),
+                &WorkloadId::parse("dashboard").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(scope.accounting_pool_id, "pool-main");
+        assert_eq!(scope.volume_id, "dashboard-data");
+        assert!(scope.exclusive);
+        assert!(resolver
+            .resolve(
+                &WorkloadOwnerId::parse("user:alice").unwrap(),
+                &WorkloadId::parse("other").unwrap(),
+            )
+            .is_none());
+        let directory = path.parent().unwrap().to_owned();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn root_storage_scope_config_rejects_duplicate_and_unknown_entries() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = policy_temp_path("storage-scope-invalid");
+        std::fs::write(
+            &path,
+            br#"{"format":1,"entries":[{"workload_id":"dashboard","accounting_pool_id":"pool-a","volume_id":"vol-a"},{"workload_id":"dashboard","accounting_pool_id":"pool-b","volume_id":"vol-b"}]}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            load_root_workload_storage_scope_resolver(&path, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::write(
+            &path,
+            br#"{"format":1,"entries":[{"workload_id":"dashboard","accounting_pool_id":"pool-a","volume_id":"vol-a","client_supplied":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_root_workload_storage_scope_resolver(&path, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let directory = path.parent().unwrap().to_owned();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
     }

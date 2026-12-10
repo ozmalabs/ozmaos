@@ -12,7 +12,9 @@
 use crate::admission::{
     LocalAdmissionController, MonotonicClock, ResourceClaim, ResourceDimension,
 };
-use crate::admitted_workload::{AdmittedWorkloadCoordinator, AdmittedWorkloadSubmit};
+use crate::admitted_workload::{
+    AdmittedWorkloadCoordinator, AdmittedWorkloadSubmit, WorkloadStorageScopeResolver,
+};
 use crate::broker::{BrokerFault, BrokerRequest, Operation, RequestHandler};
 use crate::workload::{
     reconcile_workload, BackendKind, DesiredPhase, LocalWorkloadStore, ObservedPhase,
@@ -53,6 +55,7 @@ pub struct AdmittedWorkloadService<'a, K, P> {
     workloads: &'a mut LocalWorkloadStore,
     backend: Option<&'a mut dyn WorkloadBackend>,
     policy: P,
+    storage_scope_resolver: Option<&'a dyn WorkloadStorageScopeResolver>,
 }
 
 impl<'a, K: MonotonicClock, P> AdmittedWorkloadService<'a, K, P> {
@@ -66,7 +69,16 @@ impl<'a, K: MonotonicClock, P> AdmittedWorkloadService<'a, K, P> {
             workloads,
             backend: None,
             policy,
+            storage_scope_resolver: None,
         }
+    }
+
+    pub fn with_storage_scope_resolver(
+        mut self,
+        resolver: &'a dyn WorkloadStorageScopeResolver,
+    ) -> Self {
+        self.storage_scope_resolver = Some(resolver);
+        self
     }
 
     /// Attach a trusted execution backend. The backend runs only after the
@@ -275,7 +287,13 @@ impl<K: MonotonicClock, X, P: AdmittedWorkloadPolicy<X>> RequestHandler<X>
                     Some(revision) => revision,
                     None => admission.snapshot().map_err(map_error)?.revision,
                 };
-                let reply = AdmittedWorkloadCoordinator::new(admission, self.workloads)
+                let coordinator = AdmittedWorkloadCoordinator::new(admission, self.workloads);
+                let mut coordinator = if let Some(resolver) = self.storage_scope_resolver {
+                    coordinator.with_storage_scope_resolver(resolver)
+                } else {
+                    coordinator
+                };
+                let reply = coordinator
                     .submit(AdmittedWorkloadSubmit {
                         owner: owner.clone(),
                         request_id: request.request_id.clone(),
@@ -479,6 +497,58 @@ mod tests {
             } else {
                 Err(BrokerFault::Denied)
             }
+        }
+    }
+
+    struct StoragePolicy;
+    impl AdmittedWorkloadPolicy<WorkloadOwnerId> for StoragePolicy {
+        fn owner(&self, context: &WorkloadOwnerId) -> Result<WorkloadOwnerId, BrokerFault> {
+            Ok(context.clone())
+        }
+        fn for_submit(
+            &self,
+            _: &WorkloadOwnerId,
+            _: BackendKind,
+            _: &str,
+        ) -> Result<TrustedAdmissionPolicy, BrokerFault> {
+            Ok(TrustedAdmissionPolicy {
+                requirements: WorkloadRequirements::default(),
+                expected_admission_revision: None,
+                lease_ttl_ms: 100,
+                claims: BTreeMap::from([(
+                    ResourceDimension::StorageBytes,
+                    ResourceClaim {
+                        units: 20,
+                        minimum_enforcement: crate::admission::MinimumEnforcement::Hard,
+                    },
+                )]),
+            })
+        }
+        fn authorize_existing(
+            &self,
+            context: &WorkloadOwnerId,
+            owner: &WorkloadOwnerId,
+        ) -> Result<(), BrokerFault> {
+            if context == owner {
+                Ok(())
+            } else {
+                Err(BrokerFault::Denied)
+            }
+        }
+    }
+
+    struct TestStorageScope;
+    impl WorkloadStorageScopeResolver for TestStorageScope {
+        fn resolve(
+            &self,
+            _: &WorkloadOwnerId,
+            _: &WorkloadId,
+        ) -> Option<crate::admission::StorageReservationScope> {
+            Some(crate::admission::StorageReservationScope {
+                accounting_pool_id: "root-pool".into(),
+                volume_id: "dashboard-data".into(),
+                exclusive: true,
+            })
         }
     }
 
@@ -957,6 +1027,61 @@ mod tests {
             rpc(Some(&mut admission), &mut store, "app.mallory", get)["result"]["Err"],
             "not_found"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn server_side_storage_resolver_supplies_scope_to_trusted_claim() {
+        use crate::admission::{EnforcementStrength, StoragePoolObservation};
+        let dir = temp_dir("trusted-storage-scope");
+        let mut admission = LocalAdmissionController::new(
+            Clock(Rc::new(Cell::new(10))),
+            BTreeMap::from([(ResourceDimension::StorageBytes, EnforcementStrength::Hard)]),
+        );
+        admission.update_observations(0, observations(100)).unwrap();
+        admission
+            .update_storage_pool(
+                1,
+                StoragePoolObservation {
+                    accounting_pool_id: "root-pool".into(),
+                    capacity_bytes: 100,
+                    reserved_headroom_bytes: 10,
+                    observed_at_ms: 10,
+                    max_age_ms: 100,
+                },
+            )
+            .unwrap();
+        let mut store = LocalWorkloadStore::open(dir.join("workload.json")).unwrap();
+        let owner = WorkloadOwnerId::parse("user:alice").unwrap();
+        let request = request(
+            "server-storage",
+            Operation::WorkloadSubmit,
+            json!({
+                "workload_id":"dashboard",
+                "expected_store_revision":0,
+                "backend":"native_process",
+                "artifact_digest":DIGEST
+            }),
+        );
+        {
+            let mut service =
+                AdmittedWorkloadService::new(Some(&mut admission), &mut store, StoragePolicy)
+                    .with_storage_scope_resolver(&TestStorageScope);
+            let reply = service.handle(&owner, &request).unwrap();
+            assert_eq!(reply["admission"]["disposition"]["kind"], "granted");
+            let snapshot = service
+                .admission
+                .as_deref_mut()
+                .unwrap()
+                .snapshot()
+                .unwrap();
+            assert_eq!(
+                snapshot.reservations[0].storage.as_ref().unwrap().volume_id,
+                "dashboard-data"
+            );
+            assert_eq!(snapshot.reserved[&ResourceDimension::StorageBytes], 20);
+        }
+        drop(store);
         let _ = fs::remove_dir_all(dir);
     }
 

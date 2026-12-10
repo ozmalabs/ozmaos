@@ -178,6 +178,29 @@ in an `ozmad`-owned cgroup. A container image that expects systemd as its own
 init is a backend capability `ozmad` must report (for example by running it
 with a container-local init); `ozmad` must not assume it works.
 
+Storage scopes for admitted workloads are configured only by the host in the
+root-owned `/etc/ozma/workload-storage-scopes.json` file. Version 1 maps
+workload IDs to canonical accounting-pool and volume IDs; clients cannot
+provide either ID. The bounded file and its parent directory must be owned by
+root and not writable by group or other. Missing, malformed, duplicate, or
+untrusted entries leave storage admission denied. This mapping does not measure
+capacity or grant storage access. A trusted fresh pool-capacity observer and a
+root policy that issues a hard storage claim are still required before a
+storage request can be admitted.
+
+```json
+{
+  "format": 1,
+  "entries": [
+    {
+      "workload_id": "dashboard",
+      "accounting_pool_id": "pool-main",
+      "volume_id": "dashboard-data"
+    }
+  ]
+}
+```
+
 ## Hypervisor
 
 Core can run as a hypervisor for any other operating system or container. A

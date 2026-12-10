@@ -389,3 +389,19 @@ QEMU or artifact evidence altered.
 - No persistence claim from a network boot alone.
 - PXE/iPXE and vendor-specific network boot are optional later paths, not the
   first 2N gate.
+
+## Network-install probe (2026-12-11)
+
+The network-install subpath passes a local QEMU run using the HTTP-Boot-enabled
+OVMF build. Firmware requested HTTPClient DHCP options, fetched the signed
+installer UKI, and the installer wrote the prebuilt A/B disk image to an empty
+virtual disk and verified its complete SHA-256. A second boot with no NIC
+selected installed A with Secure Boot enabled. Report
+`/tmp/ozmaos-network-install-active-2026-12-11/network-install-report.json`
+(SHA-256 `0cd665d0341b4837fff09d9a1dafffc09e46a4fd0fb315160516362d927f8eda`);
+the installed and expected disk SHA-256 values both equal
+`69faf57e9de54c2c8ff7a52e22bcc5050c458129cfa005f945bac26b1b84a838`.
+This is development evidence with a provisional kernel and test signer. The
+installer writes a host-prepared raw image wholesale; it does not qualify
+partitioning, existing-disk or reinstall policy, B selection, rollback,
+anti-rollback, or physical firmware.
