@@ -26,11 +26,12 @@
     },
     {
       "id": "ozmad-vm-workload-backend",
-      "status": "unsupported",
-      "enforcement": "unsupported",
-      "evidence": "model-tested",
+      "status": "supported_with_limits",
+      "enforcement": "observed_only",
+      "evidence": "guest-tested",
       "limitations": [
-        "A development QEMU backend is selectable for system-owned records in qemu-smoke builds, but no live Supervisor-owned start/adopt cycle is recorded; app admission, guest isolation, and host resource enforcement remain unsupported"
+        "A qemu-smoke harness drove a system-owned LocalWorkloadStore record through start, process exit, backend reopen/adoption, and stop with QEMU TCG; this exercises the selected backend and Supervisor reconciliation API but does not boot the full ozmad Supervisor process",
+        "App admission, guest isolation, host resource enforcement, QMP arbitration, and production hypervisor support remain unsupported"
       ]
     },
     {

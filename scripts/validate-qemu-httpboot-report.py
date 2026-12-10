@@ -21,9 +21,11 @@ if report.get("evidence_level") != ("guest-tested" if result == "passed" else "a
     fail("evidence level does not match report result")
 if report.get("network", {}).get("local_disk_attached") is not False:
     fail("HTTP Boot report must explicitly record no local disk")
-if report.get("network", {}).get("mode") != "qemu-tap-dnsmasq-http":
-    fail("unexpected network mode")
-if report.get("network", {}).get("dhcp_option") != "67 Bootfile-Name carrying an HTTP URI":
+mode = report.get("network", {}).get("mode")
+scheme = report.get("network", {}).get("boot_url", "").split(":", 1)[0]
+if scheme not in ("http", "https") or mode != f"qemu-tap-dnsmasq-{scheme}":
+    fail("unexpected network mode or boot URL scheme")
+if report.get("network", {}).get("dhcp_option") not in ("67 Bootfile-Name carrying an HTTP URI", "67 Bootfile-Name carrying a URI"):
     fail("report must identify DHCP Bootfile-Name URI provisioning")
 if report.get("network", {}).get("http_boot_client_class") != "HTTPClient":
     fail("report must identify the UEFI HTTP Boot DHCP client class")
@@ -53,7 +55,11 @@ if result == "blocked" and not report.get("failure_reasons"):
     fail("blocked reports require explicit failure reasons")
 claim = report.get("claim", "").lower()
 limits = " ".join(report.get("limitations", [])).lower()
-if "http" not in claim or "https" not in limits or "installation" not in limits:
+if scheme == "http" and ("http" not in claim or "https" not in limits):
+    fail("HTTP-only claim or limitations omit transport scope")
+if scheme == "https" and ("https" not in claim or "local test ca" not in limits):
+    fail("HTTPS claim or limitations omit test CA scope")
+if "installation" not in limits:
     fail("claim or limitations omit required HTTP-only scope")
 if result == "passed" and "signed uki" not in claim:
     fail("passed claim must identify the signed UKI")
@@ -73,6 +79,17 @@ for key in ("code", "vars_template", "test_certificate"):
     data = path.read_bytes()
     if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
         fail(f"OVMF {key} digest/size mismatch")
+for key in ("tls_server_certificate", "tls_firmware_ca_database"):
+    item = report.get(key)
+    if scheme == "https" and not item:
+        fail(f"HTTPS report requires {key}")
+    if item:
+        path = Path(item.get("path", ""))
+        if not path.is_file():
+            fail(f"missing retained {key}: {path}")
+        data = path.read_bytes()
+        if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
+            fail(f"{key} digest/size mismatch")
 for key in ("runner_script", "report_validator"):
     item = report.get(key, {})
     path = Path(item.get("path", ""))

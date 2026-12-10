@@ -69,6 +69,11 @@ name = "qemu-guest-manager-smoke"
 path = "src/bin/qemu-guest-manager-smoke.rs"
 required-features = ["qemu-smoke"]
 
+[[bin]]
+name = "qemu-supervisor-vm-workload-smoke"
+path = "src/bin/qemu-supervisor-vm-workload-smoke.rs"
+required-features = ["qemu-smoke"]
+
 [dependencies]
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

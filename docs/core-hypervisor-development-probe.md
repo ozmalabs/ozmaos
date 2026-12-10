@@ -37,6 +37,22 @@ spawn but before the first durable process-identity record is not recovered.
 The journal and QEMU child manager are development scaffolding, not a production
 hypervisor or power-loss-qualified service.
 
+A separate qemu-smoke harness now exercises the `QemuVmWorkloadBackend`
+through `LocalWorkloadStore::reconcile_system_owned_once`: one process commits
+and starts a system-owned VM record, exits, and another process reopens the
+store/backend, adopts the same QEMU child, and applies Stopped. The QEMU child
+was launched with TCG and provisional Linux kernel/initramfs inputs. Logs are
+`/tmp/svm2-start.log` (SHA-256
+`6010cac0af9842bb06453b61d92ce9a89279d5a217443c2c83158d5772dfffb2`) and
+`/tmp/svm2-adopt-stop.log` (SHA-256
+`792927b3822e890a1dda3ed06b8d4a9d0b31433b2d7cc7fc1951a83e3ba6d28a`); final
+backend journal SHA-256
+`515c3f18b670d8712f7803ee096ae52e9f71f29fa968b46a8221ead481b5bbdb`. This
+exercises the same system-owned store reconciliation API and selected backend
+implementation, but does not boot the full `ozmad` Supervisor process or prove
+host resource enforcement, guest isolation, QMP arbitration, or production
+hypervisor support.
+
 The generic external-QEMU probe remains separate evidence:
 `/tmp/ozmaos-qemu-vm-lifecycle-final-matrix-2026-12-10/qemu-vm-lifecycle-report.json`
 (SHA-256

@@ -158,18 +158,29 @@ A separate EDK2 stable202502 build at commit
 `NETWORK_HTTP_BOOT_ENABLE=TRUE` and `SECURE_BOOT_ENABLE=TRUE`. Its code image
 SHA-256 is `07c00be22080f7872e15fac20f64e16b7c77540a1401c5f16eb1e61f0d22e906`;
 the run used the Ubuntu 4M SnakeOil variables template and test certificate.
-The harness now answers HTTP Boot DHCP requests with the `HTTPClient` vendor
-class and boot URI, supports the firmware's HTTP HEAD size probe, and allows
-enough time for PXE fallback and HTTP Boot retries. QEMU `8.2.2` then performed
-a successful HEAD and complete GET of the 27,026,744-byte signed UKI. Guest
-markers `secureboot-state=1` and `ozmaos-secureboot-selected-slot=A` were
-observed with no local disk attached. The passed, validated report is
-`/tmp/ozmaos-httpboot-edk2-final-2026-12-10/httpboot-report.json` (SHA-256
-`323c02276a16fe4d9fa68e7bcb1333a1c9fa5d6028d7627f5a7f59374aa4f87f`). The
-provisional kernel digest is recorded in that report. This establishes one
-HTTP-only development case, not the full 2N matrix. HTTPS/TLS and CA behavior,
-wrong-signer and tampered network images, installation, anti-rollback, offline
-fallback, and physical firmware remain untested.
+The harness answers HTTP Boot DHCP requests with the `HTTPClient` vendor class
+and boot URI, supports the firmware's HTTP HEAD size probe, allows enough time
+for PXE fallback and retries, and accepts a TLS server certificate/key plus a
+firmware CA database for HTTPS attempts. QEMU `8.2.2` performed a successful
+HTTP HEAD and complete GET of the 27,026,744-byte signed UKI. Guest markers
+`secureboot-state=1` and `ozmaos-secureboot-selected-slot=A` were observed with
+no local disk attached. The updated-harness report is
+`/tmp/ozmaos-httpboot-updated-harness-2026-12-10/httpboot-report.json` (SHA-256
+`e50a577419e5aa9a73271774e3df22185543d057fdfe1b56f5c8b4d8b4932c97`).
+
+A TLS-enabled OVMF attempt completed HTTPS HEAD with status 200 and the expected
+UKI size, then reported `Unexpected network error` before requesting the image
+body. The QEMU log is
+`/tmp/ozmaos-httpboot-https-2026-12-10/httpboot.qemu.log` (SHA-256
+`af9c1a3df946b5e45abc6029acad10f7f57ccefe9b97946ba8d21b0b6f997e89`); the
+server access log is
+`/tmp/ozmaos-httpboot-https-2026-12-10/http-access.jsonl` (SHA-256
+`cd473e627ca526e7d2e2ee51b39e61425a92a32b57e74d6f856a5dc9e7642e2a`). The
+earlier HTTP-only firmware build was restored after the attempt. This records
+one HTTP-only development pass and an unsuccessful HTTPS interoperability
+attempt, not the full 2N matrix. TLS fetch, network negative cases,
+installation, anti-rollback, offline fallback, and physical firmware remain
+open.
 
 ## Non-goals
 

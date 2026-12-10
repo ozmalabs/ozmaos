@@ -393,6 +393,10 @@ if [[ "$check_musl" == "1" || "$check_musl" == "true" ]]; then
   RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
     --target x86_64-unknown-linux-musl --features qemu-smoke \
     --bin qemu-guest-manager-smoke
+  echo '== Build Supervisor VM workload smoke (not executed) =='
+  RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
+    --target x86_64-unknown-linux-musl --features qemu-smoke \
+    --bin qemu-supervisor-vm-workload-smoke
 elif [[ "$check_musl" == "auto" ]]; then
   if command -v musl-gcc >/dev/null && rustup target list --installed | grep -qx 'x86_64-unknown-linux-musl'; then
     echo '== Build musl Core release =='
@@ -429,6 +433,10 @@ elif [[ "$check_musl" == "auto" ]]; then
     RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
       --target x86_64-unknown-linux-musl --features qemu-smoke \
       --bin qemu-guest-manager-smoke
+    echo '== Build Supervisor VM workload smoke (not executed) =='
+    RUSTFLAGS='-C target-feature=+crt-static' cargo build -p ozmad --release \
+      --target x86_64-unknown-linux-musl --features qemu-smoke \
+      --bin qemu-supervisor-vm-workload-smoke
   else
     echo '== Skip musl build (set OZMA_CHECK_MUSL=1 in a provisioned environment) =='
   fi

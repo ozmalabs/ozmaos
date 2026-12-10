@@ -6,6 +6,10 @@ QEMU="${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}"
 OUT="${OZMA_HTTPBOOT_OUT:-$(mktemp -d /tmp/ozmaos-httpboot.XXXXXX)}"
 PORT="${OZMA_HTTPBOOT_PORT:-18080}"
 BOOT_TIMEOUT="${OZMA_HTTPBOOT_SECONDS:-120}"
+SCHEME="${OZMA_HTTPBOOT_SCHEME:-http}"
+TLS_CERT="${OZMA_HTTPBOOT_TLS_CERT:-}"
+TLS_KEY="${OZMA_HTTPBOOT_TLS_KEY:-}"
+TLS_CACERTS="${OZMA_HTTPBOOT_TLS_CACERTS:-}"
 CODE="${OZMA_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd}"
 VARS="${OZMA_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd}"
 CERT="${OZMA_SECUREBOOT_TEST_CERT:-/usr/share/ovmf/PkKek-1-snakeoil.pem}"
@@ -14,6 +18,10 @@ for f in "$CODE" "$VARS" "$CERT"; do [[ -r "$f" ]] || { echo "missing input $f" 
 for t in "$QEMU" sbverify timeout python3; do command -v "$t" >/dev/null || { echo "missing tool $t" >&2; exit 2; }; done
 for t in dnsmasq ip sudo; do command -v "$t" >/dev/null || { echo "missing tool $t" >&2; exit 2; }; done
 [[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1024 && PORT <= 65535 )) || { echo 'invalid OZMA_HTTPBOOT_PORT' >&2; exit 2; }
+[[ "$SCHEME" == http || "$SCHEME" == https ]] || { echo 'OZMA_HTTPBOOT_SCHEME must be http or https' >&2; exit 2; }
+if [[ "$SCHEME" == https ]]; then
+  for f in "$TLS_CERT" "$TLS_KEY" "$TLS_CACERTS"; do [[ -n "$f" && -r "$f" ]] || { echo 'HTTPS requires readable OZMA_HTTPBOOT_TLS_CERT, OZMA_HTTPBOOT_TLS_KEY, and OZMA_HTTPBOOT_TLS_CACERTS' >&2; exit 2; }; done
+fi
 mkdir -p "$OUT/secureboot-artifacts"
 OUT="$(cd "$OUT" && pwd)"
 ART="$OUT/secureboot-artifacts"
@@ -30,7 +38,7 @@ else
 fi
 [[ -s "$UKI" ]] || { echo 'signed A.efi missing' >&2; exit 1; }
 
-URL="http://192.0.2.1:$PORT/A.efi"
+URL="$SCHEME://192.0.2.1:$PORT/A.efi"
 TAP="ozmh${BASHPID}"
 DNSMASQ_PID=""
 SERVER=""
@@ -43,11 +51,13 @@ trap cleanup EXIT
 sudo -n ip tuntap add dev "$TAP" mode tap user "$(id -u)"
 sudo -n ip address add 192.0.2.1/24 dev "$TAP"
 sudo -n ip link set dev "$TAP" up
-python3 -u - "$ART" "$PORT" "$OUT/http-access.jsonl" <<'PY' >"$OUT/http-server.log" 2>&1 &
+python3 -u - "$ART" "$PORT" "$OUT/http-access.jsonl" "$SCHEME" "$TLS_CERT" "$TLS_KEY" <<'PY' >"$OUT/http-server.log" 2>&1 &
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import ssl
 import json, sys
 root, port, log = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
+scheme, cert, key = sys.argv[4], sys.argv[5], sys.argv[6]
 class H(BaseHTTPRequestHandler):
     def respond(self, send_body):
         name = self.path.split('?', 1)[0].lstrip('/')
@@ -64,7 +74,12 @@ class H(BaseHTTPRequestHandler):
     def do_HEAD(self): self.respond(False)
     def do_GET(self): self.respond(True)
     def log_message(self, *args): pass
-ThreadingHTTPServer(('192.0.2.1', port), H).serve_forever()
+server = ThreadingHTTPServer(('192.0.2.1', port), H)
+if scheme == 'https':
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(cert, key)
+    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+server.serve_forever()
 PY
 SERVER=$!
 touch "$OUT/http-access.jsonl"
@@ -92,6 +107,7 @@ timeout "${BOOT_TIMEOUT}s" "$QEMU" -machine q35,smm=on,accel=tcg -cpu "${OZMA_QE
   -global driver=cfi.pflash01,property=secure,value=on \
   -drive "if=pflash,format=raw,unit=0,readonly=on,file=$CODE" \
   -drive "if=pflash,format=raw,unit=1,file=$OUT/httpboot-vars.fd" \
+  ${TLS_CACERTS:+-fw_cfg name=etc/edk2/https/cacerts,file=$TLS_CACERTS} \
   -netdev "tap,id=net0,ifname=$TAP,script=no,downscript=no" -device e1000,netdev=net0 \
   -nographic -no-reboot >"$OUT/httpboot.qemu.log" 2>&1
 RC=$?
@@ -106,10 +122,12 @@ if [[ -n "$SERVER" ]]; then
   wait "$SERVER" 2>/dev/null || true
   SERVER=""
 fi
-python3 - "$ROOT" "$OUT" "$KERNEL" "$UKI" "$QEMU" "$CODE" "$VARS" "$CERT" "$PORT" "$RC" <<'PY'
+python3 - "$ROOT" "$OUT" "$KERNEL" "$UKI" "$QEMU" "$CODE" "$VARS" "$CERT" "$PORT" "$RC" "$SCHEME" "$TLS_CERT" "$TLS_CACERTS" <<'PY'
 import hashlib, json, platform, subprocess, sys
 from pathlib import Path
-root,out,kernel,uki,qemu,code,vars_,cert=map(Path,sys.argv[1:9]); port=int(sys.argv[9]); rc=int(sys.argv[10])
+root,out,kernel,uki,qemu,code,vars_,cert=map(Path,sys.argv[1:9]); port=int(sys.argv[9]); rc=int(sys.argv[10]); scheme=sys.argv[11]
+tls_cert=Path(sys.argv[12]) if sys.argv[12] else None
+tls_cacerts=Path(sys.argv[13]) if sys.argv[13] else None
 def file(p):
  b=p.read_bytes(); return {'path':str(p),'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
 def version(args): return subprocess.run(args,check=True,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT).stdout.splitlines()[0]
@@ -125,7 +143,12 @@ if rc!=124: failures.append(f'QEMU exited with status {rc}, expected observation
 if not fetch: failures.append('HTTP server observed no complete GET of the signed UKI')
 if len(markers)!=2: failures.append('guest init did not emit both expected Secure Boot and selected-slot markers')
 if 'PXE-E99' in qemu_log: failures.append('firmware selected PXEv4 and reported PXE-E99 while handling the HTTP URI as an NBP filename')
-r={'schema':'ozmaos-qemu-uefi-httpboot-report/1','result':'passed' if passed else 'blocked','evidence_level':'guest-tested' if passed else 'attempted','claim':'OVMF fetched a test-signed UKI over HTTP with no local disk attached; Secure Boot was enabled and guest init was observed.' if passed else 'No HTTP Boot success claim: this run records the firmware/network behavior and why the guest did not boot.','failure_reasons':failures,'limitations':['HTTP only; no HTTPS/TLS confidentiality or CA, hostname, or redirect enforcement claim.','No network installation, persistent state, anti-rollback, production keys, or physical firmware qualification.'],'source_revision':subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip(),'host':platform.platform(),'qemu_version':version([str(qemu),'--version']),'firmware':{'code':file(code),'vars_template':file(vars_),'test_certificate':file(cert)},'kernel':file(kernel),'uki':file(uki),'runner_script':file(root/'scripts/qemu-httpboot-dev.sh'),'report_validator':file(root/'scripts/validate-qemu-httpboot-report.py'),'network':{'mode':'qemu-tap-dnsmasq-http','boot_url':f'http://192.0.2.1:{port}/A.efi','dhcp_option':'67 Bootfile-Name carrying an HTTP URI','http_boot_client_class':'HTTPClient','local_disk_attached':False,'pxe_boot_attempted':('>>Start PXE over IPv4.' in qemu_log)},'guest_markers':markers,'qemu_exit_status':rc,'http_access_requests':rows,'qemu_log':file(out/'httpboot.qemu.log'),'http_access_log':file(out/'http-access.jsonl'),'dhcp_log':file(out/'dnsmasq.log'),'secureboot_local_log':file(out/'secureboot-local.log'),'output_dir':str(out)}
+limitations=['No network installation, persistent state, anti-rollback, production keys, or physical firmware qualification.']
+if scheme == 'http': limitations.insert(0,'HTTP only; no HTTPS/TLS confidentiality or CA, hostname, or redirect enforcement claim.')
+else: limitations.insert(0,'HTTPS was tested with a local test CA and IP SubjectAltName; this does not qualify public CA policy or physical firmware.')
+r={'schema':'ozmaos-qemu-uefi-httpboot-report/1','result':'passed' if passed else 'blocked','evidence_level':'guest-tested' if passed else 'attempted','claim':f'OVMF fetched a test-signed UKI over {scheme.upper()} with no local disk attached; Secure Boot was enabled and guest init was observed.' if passed else f'No {scheme.upper()} Boot success claim: this run records the firmware/network behavior and why the guest did not boot.','failure_reasons':failures,'limitations':limitations,'source_revision':subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip(),'host':platform.platform(),'qemu_version':version([str(qemu),'--version']),'firmware':{'code':file(code),'vars_template':file(vars_),'test_certificate':file(cert)},'kernel':file(kernel),'uki':file(uki),'runner_script':file(root/'scripts/qemu-httpboot-dev.sh'),'report_validator':file(root/'scripts/validate-qemu-httpboot-report.py'),'network':{'mode':f'qemu-tap-dnsmasq-{scheme}','boot_url':f'{scheme}://192.0.2.1:{port}/A.efi','dhcp_option':'67 Bootfile-Name carrying a URI','http_boot_client_class':'HTTPClient','local_disk_attached':False,'pxe_boot_attempted':('>>Start PXE over IPv4.' in qemu_log)},'guest_markers':markers,'qemu_exit_status':rc,'http_access_requests':rows,'qemu_log':file(out/'httpboot.qemu.log'),'http_access_log':file(out/'http-access.jsonl'),'dhcp_log':file(out/'dnsmasq.log'),'secureboot_local_log':file(out/'secureboot-local.log'),'output_dir':str(out)}
+if tls_cert: r['tls_server_certificate']=file(tls_cert)
+if tls_cacerts: r['tls_firmware_ca_database']=file(tls_cacerts)
 (out/'httpboot-report.json').write_text(json.dumps(r,indent=2)+'\n')
 PY
 python3 "$ROOT/scripts/validate-qemu-httpboot-report.py" "$OUT/httpboot-report.json"
