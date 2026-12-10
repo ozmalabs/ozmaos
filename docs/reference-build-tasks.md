@@ -258,6 +258,30 @@ Before implementing a live gate, publish a versioned profile specifying:
 Map each check to code that enforces it. If the kernel/libquic path cannot
 enforce a required check, stop: do not weaken policy or pass the kernel gate.
 
+## Current execution order (2026-12-11)
+
+Scope is frozen until the first slice closes. Do not start new build families,
+FS providers, mesh/storage models, or optional adapters while the following
+items are open. Maintenance, correctness fixes, and evidence repairs remain in
+scope.
+
+1. Restore and protect a green CI run.
+2. Close 2N for the QEMU/EDK2 development profile using the
+   [bounded scope](project-roadmap.md#2n-closure-boundary): signed A/B/recovery
+   over HTTP and HTTPS with no disk, Secure Boot rejection cases, bounded
+   CA/hostname/redirect observations, outage, malformed images, the signed
+   install writer, and explicit anti-rollback/offline declarations.
+3. Close the bounded [3A/3B development slice](project-roadmap.md#3a3b-closure-boundary)
+   in one repeatable joined run. Keep the full 3B gate blocked on 2B and 2C.
+4. Advance 0B (exact kernel/QUIC UAPI, helper, module signing, trust profile)
+   and 2C (native Windows host provider) as the critical path. They need named
+   owners and concrete artifacts, not more models.
+5. Only then resume breadth.
+
+The plan's full matrix remains the eventual target. This order changes when
+work starts, not what the gates require; a bounded pass must still state every
+deferred claim.
+
 ## Bounded tasks
 
 ### Implementation execution record

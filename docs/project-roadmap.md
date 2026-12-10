@@ -38,6 +38,66 @@ or `unknown`, and state whether it is hard-enforced, best-effort, observed-only,
 or simulated. Never advertise a simulated adapter as a real authority or
 security boundary.
 
+## Delivery priority and scope freeze (2026-12-11)
+
+The project has broad development evidence but only two passed gates. Stop
+starting new capability tracks, build families, storage providers, mesh slices,
+or model-only scaffolds until the following order is complete. A change that
+adds breadth without closing one of these items is out of scope for this phase.
+Maintenance, correctness fixes, and evidence repairs remain in scope.
+
+1. **Keep the pipeline green.** Protect the last fully green CI run. Fix
+   regressions before adding features; a red pipeline blocks every closure.
+2. **Close 2N for the QEMU/EDK2 development profile.** Freeze the profile and
+   finish the bounded matrix below. Do not keep adding firmware variants.
+3. **Close the bounded 3A/3B development slice.** Prove the signed trial,
+   fallback, recovery, settings receipt, and local joined app path in one
+   repeatable run. Keep production authority and forced kernel transport
+   separate.
+4. **Assign and advance 0B and 2C.** These are the critical path to the
+   original dashboard slice: an exact kernel/QUIC tuple with an enforcing trust
+   profile, and a native Windows host provider.
+5. **Resume breadth.** Only after 2N and the bounded 3A/3B slice close, and 0B
+   and 2C have named owners and concrete artifacts, may new FS, family, mesh,
+   storage, or adapter work start.
+
+### 2N closure boundary
+
+In scope for the QEMU/EDK2 development profile:
+
+- signed A, B, and recovery UKIs fetched over HTTP and HTTPS with no local
+  disk, Secure Boot enabled, and the selected slot observed in the guest;
+- unsigned, wrong-signer, and post-sign-tampered images rejected before guest
+  init;
+- wrong-CA, hostname, and redirect behavior recorded as a bounded firmware
+  observation, or explicitly marked unsupported where the firmware gives no
+  policy reason;
+- server-unavailable behavior declared and observed fail-closed;
+- malformed, truncated, and oversized image handling;
+- a signed network-install writer that verifies and boots the installed A/B
+  image on an empty disk;
+- explicit declarations for anti-rollback and offline fallback. If no trusted
+  monotonic counter or durable cache exists, mark those claims unsupported.
+
+Out of scope and deferred to separate gates: public CA policy, production
+firmware, physical board behavior, production slot selection/update/rollback,
+production install policy, durable diskless state, and hardware power loss.
+2N may pass as `guest-tested` with `qualification=none`; it must not claim
+production boot trust.
+
+### 3A/3B closure boundary
+
+The bounded 3A pass is the signed selector trial/interruption/fallback/recovery
+path with settings receipt recovery, a synthetic health rejection, and the
+declared process-restart and simulated-cut boundaries. Test keys, a provisional
+kernel, and a synthetic health authority are allowed but must be labeled. Full
+power-loss durability and production authority remain separate.
+
+The bounded 3B pass is the local joined app/status/settings/generation path with
+fallback recovery and a test-signed boot claim, in one repeatable run. Full 3B
+remains blocked until 2B forced-kernel transport and 2C native Windows provider
+pass; do not claim the full gate from the local sub-slice.
+
 ## Current project status (2026-12-10)
 
 The first profile and evidence vocabulary are defined. A machine-validated work

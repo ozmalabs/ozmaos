@@ -108,3 +108,8 @@ Supervisor prototype, local state and security models, and QEMU development
 smokes. These do not constitute a production image, qualified runtime, lease
 authority, or hardware support. Track implementation stages and capability
 evidence in the [project roadmap](docs/project-roadmap.md).
+
+**Current focus (2026-12-11): close the first slice, not add breadth.** New
+capability tracks are paused until 2N's bounded QEMU profile and the bounded
+3A/3B development slice close. 0B kernel QUIC and 2C native Windows provider are
+the critical path. See the [delivery priority and scope freeze](docs/project-roadmap.md#delivery-priority-and-scope-freeze-2026-12-11).

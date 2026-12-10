@@ -380,6 +380,28 @@ strictly validated against the current source; their report files only received
 an updated validator provenance record after this validator changed, with no
 QEMU or artifact evidence altered.
 
+## 2N closure boundary (2026-12-11)
+
+Freeze the QEMU/EDK2 development profile and finish this matrix before adding
+more firmware variants or network-boot features:
+
+- signed A, B and recovery over HTTP and HTTPS with no local disk, Secure Boot,
+  and the selected slot observed in the guest;
+- unsigned, wrong-signer and post-sign-tampered images rejected before guest
+  init;
+- wrong CA, hostname and redirect recorded as bounded observations or explicit
+  unsupported claims where firmware gives no policy reason;
+- server unavailable, malformed, truncated and oversized image handling;
+- signed network install to an empty disk, verified and booted locally;
+- explicit anti-rollback and offline-fallback declarations. Mark unsupported
+  where no trusted counter or durable cache exists.
+
+A pass is `guest-tested` with `qualification=none`. Public CA policy,
+production firmware, physical board behavior, production install/update policy,
+durable diskless state and hardware power loss remain separate gates. Use the
+[roadmap closure boundary](project-roadmap.md#2n-closure-boundary) as the
+authoritative scope; do not expand it while the gate is open.
+
 ## Non-goals
 
 - No claim that every UEFI firmware supports HTTPS Boot or validates
