@@ -711,8 +711,12 @@ mod tests {
     }
 
     fn temp_socket(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "ozma-sdk-unix-{name}-{}-{}",
+        // Keep the socket path short enough for Darwin's smaller SUN_LEN
+        // bound. The default macOS temp directory includes a long per-user
+        // path, so putting another descriptive directory beneath it can make
+        // otherwise-valid test sockets fail before the provider is created.
+        let dir = std::path::PathBuf::from("/tmp").join(format!(
+            "o{}-{}-{name}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
