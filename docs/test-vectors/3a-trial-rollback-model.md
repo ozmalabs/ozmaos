@@ -17,6 +17,14 @@ service, A/B image selector, boot verifier, or QEMU power-loss recovery.
   represent independent provider decisions and are not inferred from a setting
   value or request ID.
 
+The model caps retained write receipts at 4,096 and setting values at 1 MiB,
+matching the local private-settings provider's limits. Request and app-instance
+IDs use that provider's 256-byte identifier bound and character set. Exact
+replay remains available when the receipt table is full; new writes fail before
+changing the revision or value. Revision and mutation counters fail closed at
+integer exhaustion. This keeps the test model's retained state bounded and
+does not qualify an actual settings provider or power-loss behavior.
+
 ## Deterministic vectors
 
 | ID | Steps | Required result |

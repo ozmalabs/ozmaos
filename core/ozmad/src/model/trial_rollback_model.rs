@@ -8,6 +8,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+const MAX_SETTING_VALUE_BYTES: usize = 1_048_576;
+const MAX_WRITE_RECEIPTS: usize = 4096;
+const MAX_ID_BYTES: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DataCompatibility {
     Compatible,
@@ -59,6 +63,8 @@ pub enum DenialReason {
     AppInstanceMismatch,
     RequestIdConflict,
     RetryAfterUncertainOutcome,
+    InvalidRequest,
+    ReceiptCapacity,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,9 +97,16 @@ pub struct TrialRollbackModel {
 }
 
 impl TrialRollbackModel {
-    pub fn new(active_generation: impl Into<String>, setting: Setting) -> Self {
-        Self {
-            active_generation: active_generation.into(),
+    pub fn new(
+        active_generation: impl Into<String>,
+        setting: Setting,
+    ) -> Result<Self, DenialReason> {
+        let active_generation = active_generation.into();
+        if !valid_id(&active_generation) || setting.value.len() > MAX_SETTING_VALUE_BYTES {
+            return Err(DenialReason::InvalidRequest);
+        }
+        Ok(Self {
+            active_generation,
             candidate_generation: None,
             fallback_a_authorized: false,
             compatibility: None,
@@ -102,7 +115,7 @@ impl TrialRollbackModel {
             writes: HashMap::new(),
             mutation_count: 0,
             same_instance_continuity_authorized: false,
-        }
+        })
     }
 
     pub fn begin_trial(
@@ -110,12 +123,17 @@ impl TrialRollbackModel {
         candidate_generation: impl Into<String>,
         compatibility: DataCompatibility,
         fallback_a_authorized: bool,
-    ) {
-        self.candidate_generation = Some(candidate_generation.into());
+    ) -> Result<(), DenialReason> {
+        let candidate_generation = candidate_generation.into();
+        if !valid_id(&candidate_generation) || candidate_generation == self.active_generation {
+            return Err(DenialReason::InvalidRequest);
+        }
+        self.candidate_generation = Some(candidate_generation);
         self.compatibility = Some(compatibility);
         self.fallback_a_authorized = fallback_a_authorized;
         self.phase = TrialPhase::Trial;
         self.same_instance_continuity_authorized = false;
+        Ok(())
     }
 
     pub fn commit_setting(
@@ -123,6 +141,12 @@ impl TrialRollbackModel {
         request: &WriteRequest,
         reply_delivered: bool,
     ) -> WriteOutcome {
+        if !valid_id(&request.request_id)
+            || !valid_id(&request.app_instance_id)
+            || request.value.len() > MAX_SETTING_VALUE_BYTES
+        {
+            return WriteOutcome::Denied(DenialReason::InvalidRequest);
+        }
         if self.phase != TrialPhase::Trial {
             return WriteOutcome::Denied(if self.phase == TrialPhase::RolledBack {
                 DenialReason::AlreadyRolledBack
@@ -153,9 +177,19 @@ impl TrialRollbackModel {
             };
         }
 
-        self.setting.revision += 1;
+        if self.writes.len() >= MAX_WRITE_RECEIPTS {
+            return WriteOutcome::Denied(DenialReason::ReceiptCapacity);
+        }
+        let Some(next_revision) = self.setting.revision.checked_add(1) else {
+            return WriteOutcome::Denied(DenialReason::ReceiptCapacity);
+        };
+        let Some(next_mutation_count) = self.mutation_count.checked_add(1) else {
+            return WriteOutcome::Denied(DenialReason::ReceiptCapacity);
+        };
+
+        self.setting.revision = next_revision;
         self.setting.value = request.value.clone();
-        self.mutation_count += 1;
+        self.mutation_count = next_mutation_count;
         let receipt = WriteReceipt {
             request_id: request.request_id.clone(),
             app_instance_id: request.app_instance_id.clone(),
@@ -251,6 +285,16 @@ impl TrialRollbackModel {
     }
 }
 
+fn valid_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_ID_BYTES
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:/-".contains(byte))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,8 +306,9 @@ mod tests {
                 revision: 1,
                 value: "0x05".into(),
             },
-        );
-        model.begin_trial("B", compatibility, true);
+        )
+        .unwrap();
+        model.begin_trial("B", compatibility, true).unwrap();
         model
     }
 
@@ -363,5 +408,72 @@ mod tests {
         assert_eq!(model.setting().revision, 1);
         assert_eq!(model.setting().value, "0x05");
         assert_eq!(model.mutation_count(), 0);
+    }
+
+    #[test]
+    fn trial_write_model_bounds_receipts_values_and_identifiers() {
+        let mut model = fixture(DataCompatibility::Compatible);
+        for index in 0..MAX_WRITE_RECEIPTS {
+            let request = WriteRequest {
+                request_id: format!("write-{index}"),
+                app_instance_id: "app-instance-1".into(),
+                value: "0x06".into(),
+            };
+            assert!(matches!(
+                model.commit_setting(&request, true),
+                WriteOutcome::Committed(_)
+            ));
+        }
+        let revision_at_capacity = model.setting().revision;
+        let count_at_capacity = model.mutation_count();
+        assert_eq!(model.writes.len(), MAX_WRITE_RECEIPTS);
+
+        let exact_replay = WriteRequest {
+            request_id: "write-0".into(),
+            app_instance_id: "app-instance-1".into(),
+            value: "0x06".into(),
+        };
+        assert!(matches!(
+            model.commit_setting(&exact_replay, true),
+            WriteOutcome::Committed(WriteReceipt { revision: 2, .. })
+        ));
+
+        let mut new_request = write_request();
+        new_request.request_id = "capacity-overflow".into();
+        assert_eq!(
+            model.commit_setting(&new_request, true),
+            WriteOutcome::Denied(DenialReason::ReceiptCapacity)
+        );
+
+        let mut oversized_value = write_request();
+        oversized_value.value = "x".repeat(MAX_SETTING_VALUE_BYTES + 1);
+        assert_eq!(
+            model.commit_setting(&oversized_value, true),
+            WriteOutcome::Denied(DenialReason::InvalidRequest)
+        );
+        let mut malformed_id = write_request();
+        malformed_id.request_id = "bad id".into();
+        assert_eq!(
+            model.commit_setting(&malformed_id, true),
+            WriteOutcome::Denied(DenialReason::InvalidRequest)
+        );
+        assert_eq!(model.setting().revision, revision_at_capacity);
+        assert_eq!(model.mutation_count(), count_at_capacity);
+
+        let mut exhausted_revision = fixture(DataCompatibility::Compatible);
+        exhausted_revision.setting.revision = u64::MAX;
+        assert_eq!(
+            exhausted_revision.commit_setting(&write_request(), true),
+            WriteOutcome::Denied(DenialReason::ReceiptCapacity)
+        );
+        assert_eq!(exhausted_revision.mutation_count(), 0);
+
+        let mut exhausted_mutations = fixture(DataCompatibility::Compatible);
+        exhausted_mutations.mutation_count = u64::MAX;
+        assert_eq!(
+            exhausted_mutations.commit_setting(&write_request(), true),
+            WriteOutcome::Denied(DenialReason::ReceiptCapacity)
+        );
+        assert_eq!(exhausted_mutations.setting().revision, 1);
     }
 }

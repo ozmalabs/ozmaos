@@ -67,6 +67,7 @@
   },
   "model_selectors": [
     "compatible_trial_write_with_lost_reply_recovers_for_continuous_instance",
+    "trial_write_model_bounds_receipts_values_and_identifiers",
     "absent_continuity_preserves_uncertainty_and_blocks_retry",
     "different_instance_cannot_read_or_recover_receipt",
     "incompatible_trial_write_is_deferred_without_acknowledging_commit",

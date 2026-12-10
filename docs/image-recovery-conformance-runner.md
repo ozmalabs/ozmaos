@@ -2,7 +2,7 @@
 
 [`scripts/run-image-recovery-conformance.py`](../scripts/run-image-recovery-conformance.py)
 keeps the retained Secure Boot 2A and trial/fallback 3A guest artifacts
-checkable, while separately running seven focused update/recovery model tests.
+checkable, while separately running focused update/recovery model selectors.
 [`image-recovery-evidence-v1.json`](test-vectors/image-recovery-evidence-v1.json)
 pins the retained log and UKI SHA-256 values and their expected markers.
 
@@ -25,7 +25,10 @@ rejections (wrong signer and altered UKI), and the supplemental 3A A seed, B
 trial interruption, A fallback, and manually selected recovery boot. The
 runner verifies the recorded log and UKI hashes before checking markers. Its
 model selectors cover lost-reply continuity, denial without continuity,
-publication-cut recovery/uncertainty, and signed counted-trial selection.
+publication-cut recovery/uncertainty, signed counted-trial selection, and the
+3A trial-write model's receipt/value bounds. The bounded model selector confirms
+that exact receipt replay still works at capacity and a new mutation fails
+without changing the committed revision.
 
 Current retained run report SHA-256:
 `d8a6963da8ddb9f99dc659a119bba43b8cb5588d7c00b854292e5ed050e3ae22`.
