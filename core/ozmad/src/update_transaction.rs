@@ -12,6 +12,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -126,6 +127,7 @@ pub enum UpdateError {
     DuplicateGeneration,
     InvalidIntent(IntentError),
     InvalidTrialOutcome,
+    WriterLocked,
     /// The journal rename completed, but syncing its parent failed. Reopen and
     /// inspect the revision before retrying; the replacement may be visible.
     CommitOutcomeUnknown,
@@ -144,6 +146,7 @@ impl std::fmt::Display for UpdateError {
             Self::DuplicateGeneration => write!(f, "generation ID is already active or recovery"),
             Self::InvalidIntent(error) => write!(f, "generation intent rejected: {error}"),
             Self::InvalidTrialOutcome => write!(f, "trial outcome attestation is invalid"),
+            Self::WriterLocked => write!(f, "update journal already has a writer"),
             Self::CommitOutcomeUnknown => write!(
                 f,
                 "update journal commit outcome is unknown; inspect the revision before retrying"
@@ -167,6 +170,7 @@ pub struct UpdateTransaction {
     owner_uid: u32,
     pinned_key: [u8; 32],
     journal: Journal,
+    _writer_lock: File,
 }
 
 impl UpdateTransaction {
@@ -178,6 +182,7 @@ impl UpdateTransaction {
         recovery: GenerationIntent,
     ) -> Result<Self, UpdateError> {
         let path = path.into();
+        let writer_lock = acquire_writer_lock(&path, owner_uid)?;
         if fs::symlink_metadata(&path).is_ok() {
             return Err(UpdateError::UnsafeJournal);
         }
@@ -198,6 +203,7 @@ impl UpdateTransaction {
                 recovery,
                 last_trial_outcome: None,
             },
+            _writer_lock: writer_lock,
         };
         transaction.persist()?;
         Ok(transaction)
@@ -209,6 +215,7 @@ impl UpdateTransaction {
         pinned_key: [u8; 32],
     ) -> Result<Self, UpdateError> {
         let path = path.into();
+        let writer_lock = acquire_writer_lock(&path, owner_uid)?;
         let file = open_private_journal(&path, owner_uid)?;
         let metadata = file.metadata()?;
         if metadata.len() > MAX_JOURNAL_BYTES {
@@ -245,6 +252,7 @@ impl UpdateTransaction {
             owner_uid,
             pinned_key,
             journal,
+            _writer_lock: writer_lock,
         })
     }
 
@@ -532,6 +540,46 @@ fn decode_signature(value: &str) -> Result<[u8; 64], UpdateError> {
     Ok(signature)
 }
 
+fn acquire_writer_lock(path: &Path, owner_uid: u32) -> Result<File, UpdateError> {
+    let parent = path.parent().ok_or(UpdateError::UnsafeJournal)?;
+    fs::create_dir_all(parent)?;
+    let parent_metadata = fs::metadata(parent)?;
+    if !parent_metadata.is_dir()
+        || parent_metadata.uid() != owner_uid
+        || parent_metadata.mode() & 0o077 != 0
+    {
+        return Err(UpdateError::UnsafeJournal);
+    }
+    let lock_path = path.with_extension("lock");
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = options.open(lock_path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != owner_uid
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(UpdateError::UnsafeJournal);
+    }
+    // SAFETY: `file` owns a live descriptor for the stable lock file.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || error.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return Err(UpdateError::WriterLocked);
+        }
+        return Err(UpdateError::Io(error));
+    }
+    Ok(file)
+}
+
 fn open_private_journal(path: &Path, owner_uid: u32) -> Result<File, UpdateError> {
     let mut options = OpenOptions::new();
     options
@@ -690,6 +738,42 @@ mod tests {
             drop(reopened);
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn persistent_update_journal_rejects_second_writer_until_owner_drops_lock() {
+        let (path, dir, key) = setup("single-writer");
+        let active = intent(&dir, "active", b"A", &key);
+        let recovery = intent(&dir, "recovery", b"R", &key);
+        let owner = unsafe { libc::geteuid() };
+        let pinned_key = key.verifying_key().to_bytes();
+        let transaction = UpdateTransaction::initialize(
+            &path,
+            owner,
+            pinned_key,
+            active.clone(),
+            recovery.clone(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            UpdateTransaction::open(&path, owner, pinned_key),
+            Err(UpdateError::WriterLocked)
+        ));
+        assert!(matches!(
+            UpdateTransaction::initialize(&path, owner, pinned_key, active, recovery),
+            Err(UpdateError::WriterLocked)
+        ));
+        drop(transaction);
+
+        let reopened = UpdateTransaction::open(&path, owner, pinned_key).unwrap();
+        assert!(matches!(
+            UpdateTransaction::open(&path, owner, pinned_key),
+            Err(UpdateError::WriterLocked)
+        ));
+        drop(reopened);
+        assert!(UpdateTransaction::open(&path, owner, pinned_key).is_ok());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -855,6 +939,7 @@ mod tests {
             reopened.last_trial_outcome().unwrap().boot_attempt_id,
             "boot-attempt-1"
         );
+        drop(reopened);
 
         let mut journal: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

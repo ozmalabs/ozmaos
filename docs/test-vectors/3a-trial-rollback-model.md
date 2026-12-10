@@ -42,6 +42,12 @@ the active A descriptor, absence of a pending B trial, and retained rejection
 metadata. The signing key is a local test authority; this does not establish
 trusted health appraisal, durable boot selection, or power-loss recovery.
 
+The update journal now takes an owner/mode-checked nonblocking single-writer
+lock for both initialization and reopen. A second opener or initializer is
+rejected until the current transaction is dropped; reopening after release
+succeeds. This protects against concurrent journal writers in the local
+process model, not against malicious root, network filesystems, or power loss.
+
 The adjacent A/B update model includes V6 and V8 authority/selection cases.
 They exercise an abstract trust-policy matrix over signer validity,
 cached/online approval, revocation, expiry input, and recovery. They remain a
