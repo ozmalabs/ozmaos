@@ -70,6 +70,9 @@ echo '== Run shared local storage conformance =='
 python3 scripts/run-storage-conformance.py
 python3 -m unittest scripts/test_run_storage_conformance.py -v
 
+echo '== Run file-entry graph provider conformance =='
+python3 scripts/run-file-entry-conformance.py
+
 echo '== Run reference build 0D/0E focused local conformance =='
 python3 scripts/run-reference-gates-0d-0e.py
 

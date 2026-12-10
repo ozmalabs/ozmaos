@@ -410,6 +410,10 @@ feed pages use the existing 1–128 view limit. The local provider also remains
 subject to its 8 MiB catalog bound. These are internal provider APIs; broker
 routes and SDK operations do not expose file-entry operations, and no host
 directory or filesystem watcher is involved.
+`scripts/run-file-entry-conformance.py` runs the focused migration and graph
+behavior selectors for both providers and can emit a JSON development report.
+The runner is included in `scripts/check.sh`; it does not change the internal
+API boundary or constitute storage qualification.
 
 ### FS5 scoped log tail and export scaffold
 
