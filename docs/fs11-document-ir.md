@@ -67,9 +67,11 @@ importer or a claim that Word preserves private metadata on save.
 `core/ozmad/src/document_loss.rs` compares two valid IR projections using
 canonical document and block digests. It reports sorted preserved, changed,
 missing, and added block IDs, plus whether source provenance is unchanged;
-document text is not copied into the report. This gives future provider codecs
-a stable way to surface detectable projection loss without implying native
-features were parsed or preserved.
+it also reports whether shared blocks retain their relative order, while
+ignoring insertions and removals when comparing that order. Document text is
+not copied into the report. This gives future provider codecs a stable way to
+surface detectable projection loss without implying native features were
+parsed or preserved.
 
 These codecs preserve only headings, plain text paragraphs, and rectangular
 tables represented by IR v1. There is still no ODT codec, workspace source

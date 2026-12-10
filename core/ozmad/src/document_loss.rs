@@ -45,6 +45,8 @@ pub struct DocumentLossReport {
     pub source_ir_sha256: String,
     pub converted_ir_sha256: String,
     pub provenance_preserved: bool,
+    /// Whether blocks shared by both projections retain their relative order.
+    pub order_preserved: bool,
     pub preserved_block_ids: Vec<String>,
     pub changed_block_ids: Vec<String>,
     pub missing_block_ids: Vec<String>,
@@ -57,6 +59,8 @@ impl DocumentLossReport {
         converted.validate()?;
         let source_blocks = block_digests(&source.blocks)?;
         let converted_blocks = block_digests(&converted.blocks)?;
+        let source_order = common_block_order(&source.blocks, &converted_blocks);
+        let converted_order = common_block_order(&converted.blocks, &source_blocks);
 
         let mut preserved_block_ids = Vec::new();
         let mut changed_block_ids = Vec::new();
@@ -82,6 +86,7 @@ impl DocumentLossReport {
             source_ir_sha256: source.digest()?,
             converted_ir_sha256: converted.digest()?,
             provenance_preserved: source.source == converted.source,
+            order_preserved: source_order == converted_order,
             preserved_block_ids,
             changed_block_ids,
             missing_block_ids,
@@ -97,6 +102,20 @@ impl DocumentLossReport {
         }
         Ok(bytes)
     }
+}
+
+fn common_block_order(blocks: &[DocumentBlock], other: &BTreeMap<String, String>) -> Vec<String> {
+    blocks
+        .iter()
+        .filter_map(|block| {
+            let id = match block {
+                DocumentBlock::Heading { id, .. }
+                | DocumentBlock::Paragraph { id, .. }
+                | DocumentBlock::Table { id, .. } => id,
+            };
+            other.contains_key(id).then(|| id.clone())
+        })
+        .collect()
 }
 
 fn block_digests(blocks: &[DocumentBlock]) -> Result<BTreeMap<String, String>, DocumentLossError> {
@@ -186,6 +205,26 @@ mod tests {
     }
 
     #[test]
+    fn reports_reordered_unchanged_blocks() {
+        let source = document(vec![paragraph("a", "one"), paragraph("b", "two")]);
+        let converted = document(vec![paragraph("b", "two"), paragraph("a", "one")]);
+        let report = DocumentLossReport::compare(&source, &converted).unwrap();
+        assert_eq!(report.preserved_block_ids, ["a", "b"]);
+        assert!(!report.order_preserved);
+
+        let insertion = document(vec![
+            paragraph("a", "one"),
+            paragraph("new", "extra"),
+            paragraph("b", "two"),
+        ]);
+        assert!(
+            DocumentLossReport::compare(&source, &insertion)
+                .unwrap()
+                .order_preserved
+        );
+    }
+
+    #[test]
     fn reports_source_provenance_change_and_rejects_invalid_input() {
         let source = document(vec![paragraph("a", "text")]);
         let mut converted = source.clone();
@@ -202,6 +241,7 @@ mod tests {
             source_ir_sha256: "a".repeat(64),
             converted_ir_sha256: "b".repeat(64),
             provenance_preserved: true,
+            order_preserved: true,
             preserved_block_ids: vec!["x".repeat(MAX_LOSS_REPORT_BYTES)],
             changed_block_ids: Vec::new(),
             missing_block_ids: Vec::new(),
