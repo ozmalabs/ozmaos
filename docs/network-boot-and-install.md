@@ -206,13 +206,30 @@ markers appeared. The retained report is
 The server certificate was verified not to chain to the supplied CA. OVMF did
 not print an explicit TLS policy reason, so the observation is consistent with
 CA rejection but does not distinguish it from other firmware HTTPS failures.
+For a hostname-mismatch probe, the server certificate chained to the firmware
+CA but its DNS SAN did not match the advertised IP address. OVMF received the
+URI, made no HTTP request, and logged the same NBP-size and unexpected-network
+errors. No guest markers appeared, and the firmware gave no explicit TLS
+reason, so hostname enforcement cannot be distinguished from another HTTPS
+failure. Report
+`/tmp/ozmaos-httpboot-https-wrong-hostname-2026-12-10/httpboot-report.json`
+(SHA-256 `6eb4ccea36dfd61afb3d055eef959c0a84a53354062042a4f0140b9feebd7982`).
+A redirect probe served a 302 response to both the initial HEAD and GET, with a
+cross-host HTTPS target whose certificate was valid for `redirect.test` and
+chained to the same CA. OVMF made no request to the target and did not start the
+guest; its log again contained NBP-size and unexpected-network errors without
+an explicit redirect-policy reason. Report
+`/tmp/ozmaos-httpboot-https-wrong-redirect-2026-12-10/httpboot-report.json`
+(SHA-256 `1c55e09a10db4ff3d99d3b7eda6218dafaa797c6c77c040132814bbb8723c968`).
+These are bounded OVMF observations; they do not establish general hostname or
+redirect policy for UEFI firmware.
 The test uses a local CA and IP SAN. It establishes an HTTPS development guest
 case, not CA policy qualification or the full 2N matrix. A separate HTTPS
 post-sign-tamper case used the same TLS-enabled OVMF and CA, fetched the full
 UKI over HEAD and GET, and received firmware `Access Denied` before guest init.
 Its report is `/tmp/ozmaos-httpboot-wrong-signer-https-tamper-2026-12-10/httpboot-report.json`
 (SHA-256 `148a02a03d3ac91f0c8dc4338062e8e5548a5235cd4addbe343022465bee3236`).
-Hostname and redirect HTTPS policy tests, B/recovery network images,
+General hostname and redirect HTTPS policy, B/recovery network images,
 production installation policy, anti-rollback, cached/local offline fallback,
 and physical firmware remain open. A separate QEMU development subcase booted a
 signed installer UKI over UEFI HTTP Boot with Secure Boot enabled. The guest

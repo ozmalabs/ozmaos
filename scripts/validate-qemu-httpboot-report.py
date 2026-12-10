@@ -3,6 +3,7 @@
 import hashlib
 import base64
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -20,9 +21,9 @@ result = report.get("result")
 if result not in ("passed", "blocked"):
     fail("HTTP Boot report result must be passed or blocked")
 expected = report.get("expected_outcome", "boot")
-if expected not in ("boot", "firmware-reject", "wrong-signer", "wrong-ca", "server-unavailable"):
+if expected not in ("boot", "firmware-reject", "wrong-signer", "wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable"):
     fail("unexpected expected_outcome")
-expected_evidence_level = "firmware-observed" if result == "passed" and expected in ("wrong-ca", "server-unavailable") else ("guest-tested" if result == "passed" else "attempted")
+expected_evidence_level = "attempted" if result != "passed" else ("guest-tested" if report.get("guest_markers") else ("firmware-observed" if expected in ("wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable") else "guest-tested"))
 if report.get("evidence_level") != expected_evidence_level:
     fail("evidence level does not match report result and expected outcome")
 expected_rejection_kind = {"firmware-reject": "tampered", "wrong-signer": "wrong-signer", "wrong-ca": "wrong-ca"}.get(expected)
@@ -38,6 +39,45 @@ if report.get("network", {}).get("dhcp_option") not in ("67 Bootfile-Name carryi
     fail("report must identify DHCP Bootfile-Name URI provisioning")
 if report.get("network", {}).get("http_boot_client_class") != "HTTPClient":
     fail("report must identify the UEFI HTTP Boot DHCP client class")
+access_log_path = Path(report.get("http_access_log", {}).get("path", ""))
+if not access_log_path.is_file():
+    fail(f"missing retained HTTP access log: {access_log_path}")
+try:
+    access_rows = [json.loads(line) for line in access_log_path.read_text(encoding="utf-8").splitlines() if line]
+except (json.JSONDecodeError, UnicodeDecodeError) as error:
+    fail(f"HTTP access log is not valid JSON Lines: {error}")
+if access_rows != report.get("http_access_requests"):
+    fail("reported HTTP access requests do not match the retained access log")
+dhcp_log_path = Path(report.get("dhcp_log", {}).get("path", ""))
+if not dhcp_log_path.is_file():
+    fail(f"missing retained DHCP log: {dhcp_log_path}")
+dhcp_transactions: dict[str, list[str]] = {}
+for line in dhcp_log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    match = re.search(r"dnsmasq-dhcp\[\d+\]:\s+(\d+)\s+(.*)$", line)
+    if match:
+        dhcp_transactions.setdefault(match.group(1), []).append(match.group(2))
+http_client_transactions = {
+    transaction
+    for transaction, messages in dhcp_transactions.items()
+    if any(re.search(r"vendor class:\s*HTTPClient:", message) for message in messages)
+}
+advertised_transactions = {
+    transaction
+    for transaction in http_client_transactions
+    if any(
+        re.search(r"option:\s*67\s+bootfile-name\s+(\S+)", message)
+        and re.search(r"option:\s*67\s+bootfile-name\s+(\S+)", message).group(1)
+        == report.get("network", {}).get("boot_url")
+        for message in dhcp_transactions[transaction]
+    )
+}
+derived_httpboot_client = bool(http_client_transactions)
+derived_uri_advertised = bool(advertised_transactions)
+network = report.get("network", {})
+if network.get("httpboot_client_observed") is not derived_httpboot_client:
+    fail("HTTPClient observation field does not match the retained DHCP log")
+if network.get("boot_uri_advertised") is not derived_uri_advertised:
+    fail("advertised URI field is not supported by a matching HTTPClient DHCP transaction")
 if result == "passed" and expected == "boot" and report.get("guest_markers") != ["secureboot-state=1", "ozmaos-secureboot-selected-slot=A"]:
     fail("passed reports require Secure Boot and selected-slot guest markers")
 if result == "passed" and expected in ("firmware-reject", "wrong-signer", "wrong-ca", "server-unavailable") and report.get("guest_markers"):
@@ -49,7 +89,7 @@ complete_fetch = any(
     and item.get("bytes") == uki_bytes
     for item in report.get("http_access_requests", [])
 )
-if result == "passed" and expected not in ("wrong-ca", "server-unavailable") and not complete_fetch:
+if result == "passed" and expected not in ("wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable") and not complete_fetch:
     fail("passed reports require a complete HTTP fetch of the UKI")
 complete_head = any(
     item.get("method") == "HEAD"
@@ -58,7 +98,7 @@ complete_head = any(
     and item.get("bytes") == uki_bytes
     for item in report.get("http_access_requests", [])
 )
-if result == "passed" and expected not in ("wrong-ca", "server-unavailable") and not complete_head:
+if result == "passed" and expected not in ("wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable") and not complete_head:
     fail("passed reports require a successful HTTP HEAD response before download")
 if result == "blocked" and complete_fetch:
     fail("blocked report cannot contain a complete HTTP fetch of the UKI")
@@ -84,6 +124,41 @@ if result == "passed" and expected == "wrong-ca":
         fail("wrong-CA report cannot classify TLS failure as a Secure Boot signature rejection")
     if not any("no explicit tls policy reason" in item.lower() for item in report.get("limitations", [])):
         fail("wrong-CA report must state that firmware emitted no explicit TLS policy reason")
+if result == "passed" and expected in ("wrong-hostname", "wrong-redirect"):
+    network = report.get("network", {})
+    if report.get("qemu_exit_status") != 124:
+        fail(f"{expected} report requires the full firmware observation timeout")
+    if network.get("httpboot_client_observed") is not True or network.get("boot_uri_advertised") is not True:
+        fail(f"{expected} report must prove an HTTPClient request and advertised HTTPS boot URI")
+    if network.get("tls_policy_probe") != expected:
+        fail(f"{expected} report must identify its TLS policy probe type")
+    if len(report.get("guest_markers", [])) not in (0, 2):
+        fail(f"{expected} report cannot contain a partial guest marker set")
+    if not report.get("tls_trusted_ca_certificate"):
+        fail(f"{expected} report must bind the trusted test CA certificate")
+    if not any("no explicit tls policy reason" in item.lower() or "does not qualify general redirect policy" in item.lower() for item in report.get("limitations", [])):
+        fail(f"{expected} report must state the limits of its TLS policy observation")
+if result == "passed" and expected == "wrong-hostname":
+    if network.get("hostname_probe_server_requests_absent") is not (not report.get("http_access_requests")):
+        fail("hostname probe no-request field does not match the retained access log")
+    if report.get("secureboot_rejection_observed"):
+        fail("hostname probe cannot label a TLS failure as a Secure Boot signature rejection")
+    if not any("does not match the advertised ip" in item.lower() for item in report.get("limitations", [])):
+        fail("hostname probe must identify the verified SAN/IP mismatch")
+if result == "passed" and expected == "wrong-redirect":
+    redirects = [item for item in report.get("http_access_requests", []) if item.get("path", "").split("?", 1)[0] == "/A.efi" and item.get("status") == 302]
+    targets = [item for item in report.get("http_access_requests", []) if item.get("path", "").split("?", 1)[0] == "/redirected.efi"]
+    if not redirects or network.get("redirect_response_observed") is not True:
+        fail("redirect probe must bind the server's initial 302 response")
+    if report.get("redirect_target_requests") != targets or network.get("redirect_target_requested") is not bool(targets):
+        fail("redirect target request fields do not match the retained access log")
+    target_fetch = any(item.get("method") == "GET" and item.get("status") == 200 and item.get("bytes") == report.get("uki", {}).get("bytes") for item in targets)
+    if report.get("redirect_target_fetched") is not target_fetch:
+        fail("redirect target fetch field does not match the retained access log")
+    if targets and any(not item.get("host", "").startswith("redirect.test:") for item in targets):
+        fail("redirect target requests must bind the cross-host redirect authority")
+    if not network.get("redirect_target_uri", "").startswith("https://redirect.test:"):
+        fail("redirect probe must identify its HTTPS cross-host target")
 if expected == "server-unavailable" and not any(term in " ".join(report.get("limitations", [])).lower() for term in ("server unavailable", "server is unavailable")):
     fail("server-unavailable report must limit its offline claim")
 claim = report.get("claim", "").lower()
@@ -153,6 +228,46 @@ for key in ("tls_server_certificate", "tls_firmware_ca_database"):
         data = path.read_bytes()
         if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
             fail(f"{key} digest/size mismatch")
+for key in ("tls_trusted_ca_certificate", "tls_redirect_server_certificate"):
+    item = report.get(key)
+    required = (expected == "wrong-hostname" and key == "tls_trusted_ca_certificate") or (expected == "wrong-redirect" and key in ("tls_trusted_ca_certificate", "tls_redirect_server_certificate"))
+    if required and not item:
+        fail(f"{expected} report requires {key}")
+    if item:
+        path = Path(item.get("path", ""))
+        if not path.is_file():
+            fail(f"missing retained {key}: {path}")
+        data = path.read_bytes()
+        if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
+            fail(f"{key} digest/size mismatch")
+if expected in ("wrong-hostname", "wrong-redirect"):
+    trusted_ca = Path(report["tls_trusted_ca_certificate"]["path"])
+    server_cert = Path(report["tls_server_certificate"]["path"])
+    ca_database = Path(report["tls_firmware_ca_database"]["path"]).read_bytes()
+    x509_guid = bytes.fromhex("a159c0a5e494a74a87b5ab155c2bf072")
+    if len(ca_database) < 44 or ca_database[:16] != x509_guid:
+        fail("TLS policy probe firmware CA database must contain an EFI X.509 signature list")
+    list_size = int.from_bytes(ca_database[16:20], "little")
+    header_size = int.from_bytes(ca_database[20:24], "little")
+    signature_size = int.from_bytes(ca_database[24:28], "little")
+    if list_size != len(ca_database) or header_size != 0 or signature_size != len(ca_database) - 28 or signature_size < 16:
+        fail("TLS policy probe EFI X.509 signature list has invalid lengths")
+    ca_der = base64.b64decode("".join(line.strip() for line in trusted_ca.read_text(encoding="ascii").splitlines() if not line.startswith("-----")), validate=True)
+    if ca_database[44:] != ca_der:
+        fail("trusted CA certificate does not match the firmware CA database")
+    chain_check = subprocess.run(["openssl", "verify", "-CAfile", str(trusted_ca), str(server_cert)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if chain_check.returncode != 0:
+        fail("TLS policy probe's server certificate does not chain to the trusted test CA")
+    if expected == "wrong-hostname":
+        ip_check = subprocess.run(["openssl", "verify", "-CAfile", str(trusted_ca), "-verify_ip", "192.0.2.1", str(server_cert)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if ip_check.returncode == 0:
+            fail("hostname-mismatch certificate unexpectedly matches the advertised IP address")
+    if expected == "wrong-redirect":
+        redirect_cert = Path(report["tls_redirect_server_certificate"]["path"])
+        target_chain = subprocess.run(["openssl", "verify", "-CAfile", str(trusted_ca), str(redirect_cert)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        target_host = subprocess.run(["openssl", "verify", "-CAfile", str(trusted_ca), "-verify_hostname", "redirect.test", str(redirect_cert)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if target_chain.returncode != 0 or target_host.returncode != 0:
+            fail("redirect target certificate must chain to the trusted CA and match redirect.test")
 if expected == "wrong-ca":
     item = report.get("tls_untrusted_ca_certificate", {})
     path = Path(item.get("path", ""))
@@ -188,7 +303,7 @@ for key in ("runner_script", "report_validator"):
     data = path.read_bytes()
     if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
         fail(f"{key} digest/size mismatch")
-for key in ("qemu_log", "http_access_log", "dhcp_log", "secureboot_local_log"):
+for key in ("qemu_log", "http_access_log", "dhcp_log", "secureboot_local_log", "http_server_log"):
     item = report.get(key, {})
     path = Path(item.get("path", ""))
     if not path.is_file():
@@ -196,7 +311,7 @@ for key in ("qemu_log", "http_access_log", "dhcp_log", "secureboot_local_log"):
     data = path.read_bytes()
     if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
         fail(f"{key} digest/size mismatch")
-    if not data and not (key == "http_access_log" and (result == "blocked" or expected in ("wrong-ca", "server-unavailable"))):
+    if not data and not (key == "http_access_log" and (result == "blocked" or expected in ("wrong-ca", "wrong-hostname", "server-unavailable")) or key == "http_server_log"):
         fail(f"empty retained {key}")
     if key == "qemu_log":
         pxe_attempted = b">>Start PXE over IPv4." in data
