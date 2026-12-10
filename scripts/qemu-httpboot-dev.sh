@@ -152,14 +152,26 @@ DNSMASQ_PID=$!
 sleep 0.2
 kill -0 "$DNSMASQ_PID" 2>/dev/null || { cat "$OUT/dnsmasq.log" >&2; exit 1; }
 cp "$VARS" "$OUT/httpboot-vars.fd"
+QEMU_ARGS=(
+  -machine q35,smm=on,accel=tcg
+  -cpu "${OZMA_QEMU_CPU:-max}"
+  -m 768
+  -smp 2
+  -global driver=cfi.pflash01,property=secure,value=on
+  -drive "if=pflash,format=raw,unit=0,readonly=on,file=$CODE"
+  -drive "if=pflash,format=raw,unit=1,file=$OUT/httpboot-vars.fd"
+)
+if [[ -n "$TLS_CACERTS" ]]; then
+  QEMU_ARGS+=(-fw_cfg "name=etc/edk2/https/cacerts,file=$TLS_CACERTS")
+fi
+QEMU_ARGS+=(
+  -netdev "tap,id=net0,ifname=$TAP,script=no,downscript=no"
+  -device e1000,netdev=net0
+  -nographic
+  -no-reboot
+)
 set +e
-timeout "${BOOT_TIMEOUT}s" "$QEMU" -machine q35,smm=on,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m 768 -smp 2 \
-  -global driver=cfi.pflash01,property=secure,value=on \
-  -drive "if=pflash,format=raw,unit=0,readonly=on,file=$CODE" \
-  -drive "if=pflash,format=raw,unit=1,file=$OUT/httpboot-vars.fd" \
-  ${TLS_CACERTS:+-fw_cfg name=etc/edk2/https/cacerts,file=$TLS_CACERTS} \
-  -netdev "tap,id=net0,ifname=$TAP,script=no,downscript=no" -device e1000,netdev=net0 \
-  -nographic -no-reboot >"$OUT/httpboot.qemu.log" 2>&1
+timeout "${BOOT_TIMEOUT}s" "$QEMU" "${QEMU_ARGS[@]}" >"$OUT/httpboot.qemu.log" 2>&1
 RC=$?
 set -e
 if [[ -n "$DNSMASQ_PID" ]]; then

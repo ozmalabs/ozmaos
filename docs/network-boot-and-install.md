@@ -181,6 +181,11 @@ full 27,026,512-byte wrong-signer UKI over HTTP, then returned `Access Denied`
 with no guest markers. Report
 `/tmp/ozmaos-httpboot-wrong-signer-verified-2026-12-10/httpboot-report.json`
 (SHA-256 `68587125abd02d2ad9556d52f5536dc2ea18667417dd2a64dc1be04a09cdf16e`).
+The same negative case passed over HTTPS with the TLS-enabled OVMF: it fetched
+the complete 27,026,512-byte UKI signed by a fresh untrusted certificate, then
+returned `Access Denied` with no guest markers. The report is
+`/tmp/ozmaos-httpboot-https-wrong-signer-rerun-2026-12-10/httpboot-report.json`
+(SHA-256 `728282237f0a91b5d59e25d5d6f4ae7835f4de23aad536ed225809f035994a1d`).
 
 The first HTTPS attempt reached a successful HEAD but failed before GET.
 EDK2 reuses its TLS connection between these requests; the Python server's
