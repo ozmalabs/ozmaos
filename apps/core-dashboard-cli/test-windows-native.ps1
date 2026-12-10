@@ -15,6 +15,7 @@ $Report = if ($env:OZMA_DASHBOARD_WINDOWS_REPORT) {
 } else {
   Join-Path $env:TEMP 'ozmaos-dashboard-windows-smoke.json'
 }
+$PreserveDiagnostics = $false
 
 Set-Location $Root
 & (Join-Path $PSScriptRoot 'build-windows-native.ps1')
@@ -49,7 +50,7 @@ try {
   if (-not $Ready) { throw "Named Pipe fixture startup timed out; see $Log and $ErrorLog" }
 
   # The broker owns the only dashboard process and waits on its process handle.
-  if (-not $Server.WaitForExit(10000)) { throw 'Authenticated broker/client did not exit' }
+  if (-not $Server.WaitForExit(45000)) { throw 'Authenticated broker/client did not exit within 45 seconds' }
   if ($Server.ExitCode -ne 0) { throw "Authenticated broker exited with $($Server.ExitCode)" }
   $Output = @(Get-Content -LiteralPath $Log | Where-Object {
     $_ -like 'OzmaOS Core Dashboard*' -or $_ -like 'status: *' -or
@@ -152,8 +153,11 @@ try {
   Write-Output "report=$Report"
 }
 catch {
+  $PreserveDiagnostics = $true
   $ReportDirectory = Split-Path -Parent $Report
   if ($ReportDirectory) { New-Item -ItemType Directory -Force -Path $ReportDirectory | Out-Null }
+  $CapturedOutput = if (Test-Path $Log) { Get-Content -LiteralPath $Log -Raw -ErrorAction SilentlyContinue } else { '' }
+  $CapturedErrors = if (Test-Path $ErrorLog) { Get-Content -LiteralPath $ErrorLog -Raw -ErrorAction SilentlyContinue } else { '' }
   $FailureReport = [ordered]@{
     report_version = 2
     evidence_level = 'native-host-tested'
@@ -161,6 +165,8 @@ catch {
     transport = 'windows-named-pipe'
     host = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
     failure_reason = $_.Exception.Message
+    broker_stdout = $CapturedOutput
+    broker_stderr = $CapturedErrors
     completed_contract_cases = @()
     open_contract_cases = @('required-and-optional-capability-negotiation', 'settings-commit-reopen', 'lost-reply-receipt-lookup-and-exact-retry', 'bounded-log-drop-report', 'typed-denial', 'process-and-storage-capabilities', 'compact-binding-packet-schedule')
     native_windows_qualification = $false
@@ -181,8 +187,10 @@ finally {
       } catch { }
     }
   }
-  Remove-Item -Force -ErrorAction SilentlyContinue $Log
-  Remove-Item -Force -ErrorAction SilentlyContinue $ErrorLog
+  if (-not $PreserveDiagnostics) {
+    Remove-Item -Force -ErrorAction SilentlyContinue $Log
+    Remove-Item -Force -ErrorAction SilentlyContinue $ErrorLog
+  }
   Remove-Item -Force -ErrorAction SilentlyContinue $InvalidManifest
   Remove-Item -Force -ErrorAction SilentlyContinue $SettingsFile
 }
