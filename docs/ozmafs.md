@@ -773,7 +773,10 @@ participant identities. Each session bounds membership to 32 participants,
 retains 256 ordered events, caps edit proposals at 16 KiB, and expires within
 five minutes. Observation is participant-scoped and reports a retention gap
 explicitly. Host revocation removes participant authority immediately; session
-close and expiry deny subsequent operations. The coordinator is process-local,
+close and expiry deny subsequent operations. Trusted process-wide participant
+revocation preflights event-sequence capacity across every affected session
+before changing any session, so sequence exhaustion cannot leave a partially
+revoked set of sessions. The coordinator is process-local,
 with no network transport, durable reconnect, merge algorithm, or provider
 subscription. Accepted edits retain their bounded bytes as lowercase hex in the
 volatile session event stream, alongside digest and size. Only participants

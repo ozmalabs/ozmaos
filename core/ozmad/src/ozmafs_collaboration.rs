@@ -607,6 +607,17 @@ impl CollaborationSessions {
     /// revoking a peer removes only that peer's participant authority.
     pub fn revoke_participant(&mut self, participant: &str) -> Result<usize, CollaborationError> {
         validate_id(participant, "participant")?;
+        // This operation spans every live session owned by the participant.
+        // Check sequence headroom for all peer revocations before closing host
+        // sessions or changing membership in any session.
+        if self.sessions.values().any(|session| {
+            !session.closed
+                && session.host != participant
+                && session.participants.contains_key(participant)
+                && session.next_sequence.checked_add(1).is_none()
+        }) {
+            return Err(CollaborationError::EventCapacity);
+        }
         let mut affected = 0;
         for session in self.sessions.values_mut().filter(|session| !session.closed) {
             if session.host == participant {
@@ -994,6 +1005,62 @@ mod tests {
             .unwrap()
             .participants
             .contains_key("editor"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn participant_revocation_preflights_all_sessions_before_mutating_any() {
+        let (root, store, mut sessions, first_token) = fixture();
+        sessions
+            .join(
+                &first_token,
+                "alice",
+                "editor",
+                ParticipantRole::Editor,
+                110,
+            )
+            .unwrap();
+        let (second_token, _) = sessions
+            .open(
+                &store,
+                CollaborationOpenRequest {
+                    owner: "alice",
+                    item: "doc",
+                    host: "second-host",
+                    mode: CoordinationMode::Direct,
+                    now_ms: 110,
+                    ttl_ms: 1_000,
+                },
+            )
+            .unwrap();
+        sessions
+            .join(
+                &second_token,
+                "alice",
+                "editor",
+                ParticipantRole::Editor,
+                111,
+            )
+            .unwrap();
+
+        // Make the final map entry fail sequence allocation, ensuring an
+        // earlier eligible session would otherwise have been revoked first.
+        let last_id = sessions.sessions.keys().next_back().unwrap().clone();
+        sessions.sessions.get_mut(&last_id).unwrap().next_sequence = u64::MAX;
+        let first_events = sessions.sessions[first_token.id()].events.clone();
+        let second_events = sessions.sessions[second_token.id()].events.clone();
+
+        assert_eq!(
+            sessions.revoke_participant("editor"),
+            Err(CollaborationError::EventCapacity)
+        );
+        for token in [&first_token, &second_token] {
+            assert!(sessions.sessions[token.id()]
+                .participants
+                .contains_key("editor"));
+        }
+        assert_eq!(sessions.sessions[first_token.id()].events, first_events);
+        assert_eq!(sessions.sessions[second_token.id()].events, second_events);
         std::fs::remove_dir_all(root).unwrap();
     }
 
