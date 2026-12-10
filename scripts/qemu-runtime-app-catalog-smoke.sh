@@ -72,8 +72,10 @@ import sys
 pathlib.Path(sys.argv[1]).write_text(json.dumps({
     "manifest_version": 1,
     "app_id": "org.ozmaos.qemu-app-host-smoke",
-    "required_capabilities": ["org.ozma.status.read"],
-    "optional_capabilities": [],
+    # Status is not configured in this catalog smoke. Keep it optional so the
+    # runtime can omit it while granting only the independent health route.
+    "required_capabilities": [],
+    "optional_capabilities": ["org.ozma.status.read"],
     "settings": None,
     "max_log_bytes": 4096,
 }, sort_keys=True) + "\n", encoding="utf-8")
