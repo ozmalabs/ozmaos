@@ -28,6 +28,7 @@ pub struct StoragePoolPolicy {
 pub enum StoragePoolObservationError {
     InvalidPolicy,
     DuplicatePool(String),
+    DuplicateMountpoint(String),
     MissingMount(String),
     AmbiguousMount(String),
     CapacityUnknown(String),
@@ -224,6 +225,7 @@ impl StoragePoolObservationProvider for LinuxSnapshotStoragePoolProvider<'_> {
             return Err(StoragePoolObservationError::InvalidPolicy);
         }
         let mut seen = BTreeSet::new();
+        let mut seen_mountpoints = BTreeSet::new();
         let mut observations = Vec::with_capacity(policies.len());
         for policy in policies {
             if !valid_pool_id(&policy.accounting_pool_id)
@@ -235,6 +237,14 @@ impl StoragePoolObservationProvider for LinuxSnapshotStoragePoolProvider<'_> {
             if !seen.insert(policy.accounting_pool_id.as_str()) {
                 return Err(StoragePoolObservationError::DuplicatePool(
                     policy.accounting_pool_id.clone(),
+                ));
+            }
+            // Two accounting IDs cannot independently claim the same
+            // filesystem capacity. Doing so would let admission count one
+            // physical pool more than once under aliases.
+            if !seen_mountpoints.insert(policy.mountpoint.as_str()) {
+                return Err(StoragePoolObservationError::DuplicateMountpoint(
+                    policy.mountpoint.clone(),
                 ));
             }
             let mut mounts = self
@@ -1316,11 +1326,22 @@ mod tests {
             .push(ambiguous_snapshot.mounts[0].clone());
         assert!(matches!(
             LinuxSnapshotStoragePoolProvider::new(&ambiguous_snapshot).observe_pools(
-                &[policy],
+                std::slice::from_ref(&policy),
                 122_500,
                 80
             ),
             Err(StoragePoolObservationError::AmbiguousMount(_))
+        ));
+
+        let mut alias = policy.clone();
+        alias.accounting_pool_id = "pool-data-alias".into();
+        assert!(matches!(
+            LinuxSnapshotStoragePoolProvider::new(&stale_snapshot).observe_pools(
+                &[policy, alias],
+                122_500,
+                80
+            ),
+            Err(StoragePoolObservationError::DuplicateMountpoint(_))
         ));
     }
 

@@ -90,6 +90,12 @@ reopen until the existing recovery protocol resolves them. Monotonic pool
 observations are discarded on reopen, so storage admissions require a fresh
 observation after restart.
 
+The Linux snapshot provider also rejects a policy batch that assigns the same
+mountpoint to multiple accounting pool IDs. This prevents one observed
+filesystem capacity from being counted more than once in a single observation
+set; it does not canonicalize bind mounts or prove distinct mountpoints have
+independent backing pools.
+
 Focused model tests cover headroom, overcommit, volume exclusivity, stale and
 unknown observations, and reservation recovery. Public workload and SDK routes
 currently pass no storage scope. The coordinator accepts a trusted
