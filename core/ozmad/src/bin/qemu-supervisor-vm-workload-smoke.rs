@@ -15,11 +15,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() != 6 {
-        return Err("usage: qemu-supervisor-vm-workload-smoke start|adopt-stop QEMU KERNEL INITRAMFS PRIVATE_STATE_ROOT".into());
+        return Err("usage: qemu-supervisor-vm-workload-smoke seed|set-stop|start|adopt-stop QEMU KERNEL INITRAMFS PRIVATE_STATE_ROOT".into());
     }
     let mode = args[1].to_string_lossy();
-    if mode != "start" && mode != "adopt-stop" {
-        return Err("mode must be start or adopt-stop".into());
+    if mode != "seed" && mode != "set-stop" && mode != "start" && mode != "adopt-stop" {
+        return Err("mode must be seed, set-stop, start, or adopt-stop".into());
     }
     let root = PathBuf::from(&args[5]);
     fs::create_dir_all(&root)?;
@@ -27,16 +27,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let vm_state = root.join("vm-state");
     fs::create_dir_all(&vm_state)?;
     fs::set_permissions(&vm_state, fs::Permissions::from_mode(0o700))?;
-    let guests = vm_state.join("guests");
-    fs::create_dir_all(&guests)?;
-    fs::set_permissions(&guests, fs::Permissions::from_mode(0o700))?;
+    fs::create_dir_all(&vm_state)?;
+    fs::set_permissions(&vm_state, fs::Permissions::from_mode(0o700))?;
     let inputs = root.join("inputs");
     fs::create_dir_all(&inputs)?;
     fs::set_permissions(&inputs, fs::Permissions::from_mode(0o700))?;
     let qemu = inputs.join("qemu-system-x86_64");
     let kernel = inputs.join("kernel");
     let initramfs = inputs.join("initramfs");
-    if mode == "start" {
+    if mode == "seed" || mode == "start" {
         fs::copy(fs::canonicalize(&args[2])?, &qemu)?;
         fs::copy(&args[3], &kernel)?;
         fs::copy(&args[4], &initramfs)?;
@@ -49,14 +48,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         qemu,
         kernel,
         initramfs,
-        state_root: guests,
+        // Match the Supervisor config loader: guest state directories are
+        // derived from this root and the guest ID by QemuGuestManager.
+        state_root: vm_state.clone(),
         kernel_cmdline: "console=ttyS0 panic=-1 rdinit=/init".into(),
         memory_mib: 512,
         vcpus: 1,
     })?;
     let id = WorkloadId::parse("qemu-vm-lifecycle-smoke")?;
     let mut store = LocalWorkloadStore::open(root.join("workloads-v1.json"))?;
-    if mode == "start" {
+    if mode == "set-stop" {
+        let desired = store
+            .snapshot()
+            .desired(&id)
+            .ok_or("missing persisted workload")?;
+        store.set_desired(
+            id.clone(),
+            BackendKind::VirtualMachine,
+            DesiredPhase::Stopped,
+            desired.artifact_digest.clone(),
+        )?;
+        println!("result=desired_stopped system_owned=true reconcile_by_supervisor=true");
+        return Ok(());
+    }
+    if mode == "seed" || mode == "start" {
         if store.snapshot().desired(&id).is_some() {
             return Err("workload already exists in smoke state".into());
         }
@@ -74,6 +89,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if desired.phase != DesiredPhase::Running || desired.artifact_digest != artifact.digest() {
             return Err("persisted workload does not match the running smoke artifact".into());
         }
+    }
+
+    if mode == "seed" {
+        println!("result=seeded desired_running=true system_owned=true");
+        println!("artifact_digest={}", artifact.digest());
+        return Ok(());
     }
 
     let mut backend = QemuVmWorkloadBackend::open(vm_state.join("workloads-v1.json"), [artifact])?;

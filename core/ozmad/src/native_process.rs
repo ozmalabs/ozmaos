@@ -1258,11 +1258,45 @@ mod tests {
         (dir.join("journal.json"), executable, digest)
     }
 
+    fn diagnostic_sleep_fixture() -> (PathBuf, PathBuf, String, PathBuf) {
+        let (journal, executable, _) = fixture();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            &executable,
+            b"#!/bin/sh\nlog=\"$1\"\nshift\n{ printf 'start pid=%s ppid=%s argv=' \"$$\" \"$PPID\"; printf ' <%s>' \"$@\"; printf '\\nstart_uptime='; cat /proc/uptime; } >> \"$log\"\ntrap 'printf \"signal=TERM pid=%s uptime=\" \"$$\" >> \"$log\"; cat /proc/uptime >> \"$log\"; exit 143' TERM\ntrap 'printf \"signal=INT pid=%s uptime=\" \"$$\" >> \"$log\"; cat /proc/uptime >> \"$log\"; exit 130' INT\n/bin/sleep \"$@\" 2>> \"$log\" &\nchild=$!\nwait \"$child\"\nstatus=$?\nprintf 'child_pid=%s child_exit=%s end_uptime=' \"$child\" \"$status\" >> \"$log\"\ncat /proc/uptime >> \"$log\"\nexit \"$status\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o555)).unwrap();
+        let digest = digest_file(&executable).unwrap();
+        let diagnostics = executable.with_extension("diagnostics.log");
+        (journal, executable, digest, diagnostics)
+    }
+
+    fn child_diagnostics(path: &Path) -> String {
+        fs::read_to_string(path).unwrap_or_else(|error| format!("diagnostics unavailable: {error}"))
+    }
+
     fn registry(path: PathBuf, digest: String) -> ArtifactRegistry {
         let mut registry = ArtifactRegistry::new(unsafe { libc::geteuid() });
         registry
             .register(
                 RegisteredArtifact::new(digest, path, vec!["30".into()], BTreeMap::new()).unwrap(),
+            )
+            .unwrap();
+        registry
+    }
+
+    fn diagnostic_registry(path: PathBuf, digest: String, diagnostics: &Path) -> ArtifactRegistry {
+        let mut registry = ArtifactRegistry::new(unsafe { libc::geteuid() });
+        registry
+            .register(
+                RegisteredArtifact::new(
+                    digest,
+                    path,
+                    vec![diagnostics.to_string_lossy().into_owned(), "30".into()],
+                    BTreeMap::new(),
+                )
+                .unwrap(),
             )
             .unwrap();
         registry
@@ -1456,24 +1490,36 @@ mod tests {
 
     #[test]
     fn starts_idempotently_and_stops_owned_process_group() {
-        let (journal, executable, digest) = fixture();
+        let (journal, executable, digest, diagnostics) = diagnostic_sleep_fixture();
         let mut backend = test_backend_with_stop_grace(
             journal,
-            registry(executable, digest.clone()),
+            diagnostic_registry(executable, digest.clone(), &diagnostics),
             Duration::from_secs(2),
         );
         let running = desired(&digest, DesiredPhase::Running, 1);
-        backend.apply(&running).unwrap();
+        if let Err(error) = backend.apply(&running) {
+            panic!(
+                "idempotent running apply failed: {error}; child process diagnostics: {}",
+                child_diagnostics(&diagnostics)
+            );
+        }
         let pid = backend.active.get(&running.id).unwrap().child.id();
         assert_eq!(
             unsafe { libc::getsid(pid as libc::pid_t) },
             pid as libc::pid_t
         );
-        backend.apply(&running).unwrap();
+        if let Err(error) = backend.apply(&running) {
+            panic!(
+                "second idempotent running apply failed: {error}; child process diagnostics: {}",
+                child_diagnostics(&diagnostics)
+            );
+        }
         assert_eq!(backend.active.get(&running.id).unwrap().child.id(), pid);
         assert_eq!(
             backend.inspect(&running.id).unwrap().phase,
-            ObservedPhase::Running
+            ObservedPhase::Running,
+            "child process diagnostics: {}",
+            child_diagnostics(&diagnostics)
         );
 
         backend
@@ -1488,15 +1534,24 @@ mod tests {
 
     #[test]
     fn native_process_adapter_passes_shared_lifecycle_conformance() {
-        let (journal, executable, digest) = fixture();
+        let (journal, executable, digest, diagnostics) = diagnostic_sleep_fixture();
         // This invokes the shared behavioral checks with the existing
         // test-only uncontained launch bypass. It does not qualify the
         // production hard-containment requirement.
-        let mut backend = test_backend(journal, registry(executable, digest.clone()));
+        let mut backend = test_backend(
+            journal,
+            diagnostic_registry(executable, digest.clone(), &diagnostics),
+        );
         let running = desired(&digest, DesiredPhase::Running, 1);
         let stopped = desired(&digest, DesiredPhase::Stopped, 2);
-        crate::workload::conformance::assert_basic_lifecycle(&mut backend, &running, &stopped)
-            .unwrap();
+        if let Err(error) =
+            crate::workload::conformance::assert_basic_lifecycle(&mut backend, &running, &stopped)
+        {
+            panic!(
+                "lifecycle conformance failed: {error}; child process diagnostics: {}",
+                child_diagnostics(&diagnostics)
+            );
+        }
         assert!(backend.active.is_empty());
     }
 

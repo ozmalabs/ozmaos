@@ -59,6 +59,7 @@ import json, sys
 root, port, log = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
 scheme, cert, key = sys.argv[4], sys.argv[5], sys.argv[6]
 class H(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
     def respond(self, send_body):
         name = self.path.split('?', 1)[0].lstrip('/')
         p = root / name

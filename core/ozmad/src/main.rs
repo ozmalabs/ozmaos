@@ -1044,11 +1044,18 @@ fn load_configured_workload_backend() -> io::Result<Option<native_process::Nativ
 
 fn load_configured_qemu_vm_backend(
 ) -> io::Result<Option<ozmad::qemu_workload_backend::QemuVmWorkloadBackend>> {
+    // The qemu-smoke build can point its development backend at an isolated
+    // test root. Production builds always use the fixed system paths below.
+    #[cfg(feature = "qemu-smoke")]
+    let config_path = env::var_os("OZMA_QEMU_VM_BACKEND_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(QEMU_VM_BACKEND_CONFIG));
+    #[cfg(not(feature = "qemu-smoke"))]
+    let config_path = PathBuf::from(QEMU_VM_BACKEND_CONFIG);
+
     #[cfg(not(feature = "qemu-smoke"))]
     {
-        if read_qemu_vm_backend_config(Path::new(QEMU_VM_BACKEND_CONFIG), 0)?
-            .is_some_and(|config| config.enabled)
-        {
+        if read_qemu_vm_backend_config(&config_path, 0)?.is_some_and(|config| config.enabled) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "QEMU VM workload backend is available only in qemu-smoke development builds",
@@ -1067,17 +1074,18 @@ fn load_configured_qemu_vm_backend(
                 "configured QEMU VM workload backend requires root",
             ));
         }
-        let Some(config) = read_qemu_vm_backend_config(Path::new(QEMU_VM_BACKEND_CONFIG), 0)?
-        else {
+        let Some(config) = read_qemu_vm_backend_config(&config_path, 0)? else {
             return Ok(None);
         };
         if !config.enabled {
             return Ok(None);
         }
 
-        let state_dir = Path::new(QEMU_VM_BACKEND_STATE);
-        ensure_trusted_state_directory(state_dir)?;
-        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))?;
+        let state_dir = env::var_os("OZMA_QEMU_VM_BACKEND_STATE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(QEMU_VM_BACKEND_STATE));
+        ensure_trusted_state_directory(&state_dir)?;
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
         let mut artifacts = Vec::with_capacity(config.artifacts.len());
         for entry in config.artifacts {
             let artifact = ozmad::qemu_workload_backend::QemuVmArtifact::new(

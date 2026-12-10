@@ -165,22 +165,26 @@ firmware CA database for HTTPS attempts. QEMU `8.2.2` performed a successful
 HTTP HEAD and complete GET of the 27,026,744-byte signed UKI. Guest markers
 `secureboot-state=1` and `ozmaos-secureboot-selected-slot=A` were observed with
 no local disk attached. The updated-harness report is
-`/tmp/ozmaos-httpboot-updated-harness-2026-12-10/httpboot-report.json` (SHA-256
+`/tmp/ozmaos-httpboot-http11-2026-12-10/httpboot-report.json` (SHA-256
 `e50a577419e5aa9a73271774e3df22185543d057fdfe1b56f5c8b4d8b4932c97`).
 
-A TLS-enabled OVMF attempt completed HTTPS HEAD with status 200 and the expected
-UKI size, then reported `Unexpected network error` before requesting the image
-body. The QEMU log is
-`/tmp/ozmaos-httpboot-https-2026-12-10/httpboot.qemu.log` (SHA-256
-`af9c1a3df946b5e45abc6029acad10f7f57ccefe9b97946ba8d21b0b6f997e89`); the
-server access log is
-`/tmp/ozmaos-httpboot-https-2026-12-10/http-access.jsonl` (SHA-256
-`cd473e627ca526e7d2e2ee51b39e61425a92a32b57e74d6f856a5dc9e7642e2a`). The
-earlier HTTP-only firmware build was restored after the attempt. This records
-one HTTP-only development pass and an unsuccessful HTTPS interoperability
-attempt, not the full 2N matrix. TLS fetch, network negative cases,
-installation, anti-rollback, offline fallback, and physical firmware remain
-open.
+The first HTTPS attempt reached a successful HEAD but failed before GET.
+EDK2 reuses its TLS connection between these requests; the Python server's
+default HTTP/1.0 response closed that connection. Setting the local server to
+HTTP/1.1 keep-alive resolved the failure. The TLS-enabled OVMF then fetched the
+complete 27,026,744-byte UKI over HTTPS, and the guest emitted
+`secureboot-state=1` and `ozmaos-secureboot-selected-slot=A`. The validated
+report is `/tmp/ozmaos-httpboot-https-final-2026-12-10/httpboot-report.json`
+(SHA-256
+`1f10668a8751334492aee7625006e4835b001373697efc7574d665892858947b`);
+QEMU log SHA-256
+`dc570bb1799d36414d4c982327fea56890a62767a144ef2c6471ea83102ec26c` and
+access log SHA-256
+`87cdc341e496627b127bd2e365b88bace31ac4e486a68f080624afa7a5ce803b`.
+The test uses a local CA and IP SAN. It establishes an HTTPS development guest
+case, not CA policy qualification or the full 2N matrix. Wrong-signer and
+tampered network images, installation, anti-rollback, offline fallback, and
+physical firmware remain open.
 
 ## Non-goals
 

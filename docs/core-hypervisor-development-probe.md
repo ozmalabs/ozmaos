@@ -37,7 +37,7 @@ spawn but before the first durable process-identity record is not recovered.
 The journal and QEMU child manager are development scaffolding, not a production
 hypervisor or power-loss-qualified service.
 
-A separate qemu-smoke harness now exercises the `QemuVmWorkloadBackend`
+Before the full process integration, a separate qemu-smoke harness exercised the `QemuVmWorkloadBackend`
 through `LocalWorkloadStore::reconcile_system_owned_once`: one process commits
 and starts a system-owned VM record, exits, and another process reopens the
 store/backend, adopts the same QEMU child, and applies Stopped. The QEMU child
@@ -52,6 +52,25 @@ exercises the same system-owned store reconciliation API and selected backend
 implementation, but does not boot the full `ozmad` Supervisor process or prove
 host resource enforcement, guest isolation, QMP arbitration, or production
 hypervisor support.
+
+The qemu-smoke Supervisor was then exercised as a real standalone host process
+with an isolated root-owned config/state tree. Generation 1 started the
+system-owned VM; after SIGKILL, generation 2 reopened state and adopted the
+same QEMU PID; after another SIGKILL and a durable Stopped request, generation
+3 stopped the VM. The final backend journal records revision 2, phase stopped,
+and guest ID `w-5c59016489b6fd4428f2fb03f805caca2a2bb236`; no matching QEMU
+process remained. Logs `/tmp/ozsvm2-start.log` (SHA-256
+`add2027f771c76b9fee74133f09410b0a816a9bf266c70d1fed4f48ca8fda535`),
+`/tmp/ozsvm2-adopt.log` (SHA-256
+`043a5ca627b30db214a3378faecf721e686068da40dd5375910a24d5730ab89f`), and
+`/tmp/ozsvm2-stop.log` (SHA-256
+`91c836fd9b5b063dc56701a4d202053efe2899240dbaf2ff08b06e1564d962c3`). The
+final backend journal `/var/lib/ozsvm2/vm-state/workloads-v1.json` has SHA-256
+`07279ac621132c2defdd0abf546ab8ea5a05f9e7dafbf3eb8bf8296696be3885`. This
+proves the configured qemu-smoke Supervisor's process-restart lifecycle on one
+host. It does not qualify independent power failure, guest isolation, resource
+enforcement, QMP arbitration with another service, or production hypervisor
+support.
 
 The generic external-QEMU probe remains separate evidence:
 `/tmp/ozmaos-qemu-vm-lifecycle-final-matrix-2026-12-10/qemu-vm-lifecycle-report.json`
