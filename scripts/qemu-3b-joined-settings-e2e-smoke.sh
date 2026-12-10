@@ -123,6 +123,10 @@ cat > "$OUT/settings-continuity-policy.json" <<'POLICY'
 {"format":1,"settings_instance_continuity":true}
 POLICY
 chmod 0600 "$OUT/settings-continuity-policy.json"
+cat > "$OUT/settings-continuity-policy-disabled.json" <<'POLICY'
+{"format":1,"settings_instance_continuity":false}
+POLICY
+chmod 0600 "$OUT/settings-continuity-policy-disabled.json"
 cat > "$OUT/3b-update-transaction.json" <<'UPDATE_CONFIG'
 {"format":1,"journal_path":"/state/update-journal.json","report_path":"/run/ozma/update-transaction-outcome.json","expected_active_generation":"active-A","expected_trial_generation":"trial-B","boot_attempt_id":"qemu-3b-fallback-A-after-B"}
 UPDATE_CONFIG
@@ -148,14 +152,24 @@ GROUP
   install -m 0755 "$SELECTOR_HELPER" "$root/bin/update-selector-smoke"
   install -m 0555 "$APP" "$root/bin/qemu-3b-joined-settings-e2e"
   install -m 0600 "$STATUS_CONFIG" "$root/etc/ozma/status-profile.json"
-  install -m 0600 "$OUT/settings-continuity-policy.json" "$root/etc/ozma/settings-continuity-policy.json"
+  if [ "$phase" = continuity-disabled ]; then
+    install -m 0600 "$OUT/settings-continuity-policy-disabled.json" "$root/etc/ozma/settings-continuity-policy.json"
+  else
+    install -m 0600 "$OUT/settings-continuity-policy.json" "$root/etc/ozma/settings-continuity-policy.json"
+  fi
   install -m 0600 "$OUT/3b-update-transaction.json" "$root/etc/ozma/3b-update-transaction.json"
   install -m 0600 "$OUT/generation-management.json" "$root/etc/ozma/generation-management.json"
   python3 - "$root/etc/ozma/apps-v1.json" "$APP_PUBLIC_KEY" "$APP_ENVELOPE" "$phase" <<'PY'
 import json, pathlib, sys
 out, public_key, envelope_path, phase = sys.argv[1:]
 envelope = json.loads(pathlib.Path(envelope_path).read_text())
-scenario = "trial" if phase == "trial-write" else ("recovery" if phase == "verify" else "active")
+scenario = {
+    "trial-write": "trial",
+    "verify": "recovery",
+    "different-instance": "different-instance",
+    "continuity-disabled": "continuity-disabled",
+}.get(phase, "active")
+instance = "org.ozmaos.qemu.3b-joined-settings.instance-different" if phase == "different-instance" else "org.ozmaos.qemu.3b-joined-settings.instance"
 catalog = {
     "format": 1,
     "signer_public_key_hex": public_key,
@@ -170,7 +184,7 @@ catalog = {
         "arguments": [scenario], "environment": {}, "manifest": envelope,
         "allowed_operations": ["health", "status_read", "settings_get", "settings_put", "generation_management_reconcile", "generation_management_inspect"],
         "owner": "owner:3b-qemu",
-        "app_instance": "org.ozmaos.qemu.3b-joined-settings.instance",
+        "app_instance": instance,
         "settings": {"namespace":"org.ozmaos.qemu.3b-joined-settings.private","limits":{"max_value_bytes":128,"max_total_bytes":512},"instance_continuity_authorized":True},
         "autostart": True,
     }],
@@ -270,7 +284,7 @@ make_uki() {
   sbverify --cert "$SB_CERT" "$OUT/$slot.efi" > "$OUT/$slot.verify.log" 2>&1
 }
 
-for pair in 'A active' 'B trial-write' 'recovery verify'; do
+for pair in 'A active' 'B trial-write' 'recovery verify' 'different different-instance' 'disabled continuity-disabled'; do
   read -r slot phase <<< "$pair"
   make_initrd "$slot" "$phase"
   make_uki "$slot-$phase"
@@ -298,6 +312,8 @@ mmd -i "$ESP_FS" ::/EFI ::/EFI/BOOT ::/EFI/Linux ::/EFI/Ozma ::/EFI/Ozma/slots :
 mcopy -i "$ESP_FS" "$OUT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$ESP_FS" "$OUT/A-active.efi" ::/EFI/Linux/ozma-A.efi
 mcopy -i "$ESP_FS" "$OUT/B-trial-write.efi" ::/EFI/Linux/ozma-b+1-0.efi
+mcopy -i "$ESP_FS" "$OUT/different-different-instance.efi" ::/EFI/Linux/ozma-different-instance.efi
+mcopy -i "$ESP_FS" "$OUT/disabled-continuity-disabled.efi" ::/EFI/Linux/ozma-continuity-disabled.efi
 mcopy -i "$ESP_FS" "$OUT/A-active.efi" ::/EFI/Ozma/slots/ozma-A.efi
 mcopy -i "$ESP_FS" "$OUT/B-trial-write.efi" ::/EFI/Ozma/slots/ozma-B.efi
 printf 'default ozma-A.efi\ntimeout 0\nconsole-mode keep\n' > "$OUT/loader.conf"
@@ -357,7 +373,16 @@ printf 'default ozma-recovery.efi\ntimeout 0\nconsole-mode keep\n' > "$OUT/loade
 mcopy -o -i "$ESP_FS" "$OUT/loader-recovery.conf" ::/loader/loader.conf
 boot_once recovery recovery '3b-app-result=recovery-value-ok'
 
-echo 'result=passed Secure Boot trial/fallback with same test app instance seed, no-reply write, exact receipt retry, status read, and generation-management action'
+# These boots use the same durable state disk and restarted Supervisor/broker,
+# then challenge receipt recovery under a new instance and disabled continuity.
+printf 'default ozma-different-instance.efi\ntimeout 0\nconsole-mode keep\n' > "$OUT/loader-different-instance.conf"
+mcopy -o -i "$ESP_FS" "$OUT/loader-different-instance.conf" ::/loader/loader.conf
+boot_once different-instance different '3b-app-result=different-instance-replay-outcome-uncertain'
+printf 'default ozma-continuity-disabled.efi\ntimeout 0\nconsole-mode keep\n' > "$OUT/loader-continuity-disabled.conf"
+mcopy -o -i "$ESP_FS" "$OUT/loader-continuity-disabled.conf" ::/loader/loader.conf
+boot_once continuity-disabled disabled '3b-app-result=continuity-disabled-replay-outcome-uncertain'
+
+echo 'result=passed Secure Boot trial/fallback with same test app instance seed, no-reply write, exact receipt retry, different-instance receipt denial, disabled-continuity uncertainty, status read, and generation-management action'
 echo 'claim=development-signed app, synthetic instance continuity, and same-run test-signed A boot-evidence appraisal/SDK claim; no independent appraisal, production app identity, production boot authority, or kernel transport qualification'
 echo "host=$(uname -srmo)"
 echo "qemu_version=$($QEMU --version | head -n 1)"
@@ -376,7 +401,7 @@ echo "recovery_uki_sha256=$(sha256sum "$OUT/recovery-verify.efi" | cut -d' ' -f1
 echo "esp_sha256=$(sha256sum "$ESP" | cut -d' ' -f1)"
 echo "vars_sha256=$(sha256sum "$VARS" | cut -d' ' -f1)"
 echo "state_disk_sha256=$(sha256sum "$STATE_DISK" | cut -d' ' -f1)"
-for label in seed trial1 rollback recovery; do
+for label in seed trial1 rollback recovery different-instance continuity-disabled; do
   echo "${label}_log_sha256=$(sha256sum "$OUT/$label.qemu.log" | cut -d' ' -f1)"
 done
 for label in after-trial1 after-rollback; do
@@ -431,17 +456,21 @@ inputs = {
     "app_envelope": file_record(out / "app-envelope.json"),
     "status_profile": file_record(out / "status-profile.json"),
     "settings_continuity_core_policy": {**file_record(out / "settings-continuity-policy.json"), "guest_owner_uid": 0, "guest_mode": "0600"},
+    "settings_continuity_disabled_policy": {**file_record(out / "settings-continuity-policy-disabled.json"), "guest_owner_uid": 0, "guest_mode": "0600"},
     "app_signer_public_key": {"value": pathlib.Path(out / "app-public-key.txt").read_text().strip(), "classification": "ephemeral-development-signer"},
 }
 artifact_names = [
     "BOOTX64.EFI", "A-active.efi", "B-trial-write.efi", "recovery-verify.efi",
+    "different-different-instance.efi", "disabled-continuity-disabled.efi",
     "A-active.initrd", "B-trial-write.initrd", "recovery-verify.initrd",
+    "different-different-instance.initrd", "disabled-continuity-disabled.initrd",
     "boot.esp", "esp-partition.fat", "state.ext4", "vars.fd", "after-trial1.mdir", "after-rollback.mdir",
     "seed.qemu.log", "trial1.qemu.log", "rollback.qemu.log",
-    "recovery.qemu.log",
-    "apps-A.json", "apps-B.json", "apps-recovery.json", "generation-management.json",
+    "recovery.qemu.log", "different-instance.qemu.log", "continuity-disabled.qemu.log",
+    "apps-A.json", "apps-B.json", "apps-recovery.json", "apps-different.json", "apps-disabled.json", "generation-management.json",
     "app-sign.log", "A-active.initrd", "B-trial-write.initrd", "recovery-verify.initrd",
-    "settings-continuity-policy.json", "loader-after-seed.conf", "loader-seed-expected.conf",
+    "settings-continuity-policy.json", "settings-continuity-policy-disabled.json",
+    "loader-after-seed.conf", "loader-seed-expected.conf",
 ]
 artifacts = {name: file_record(out / name) for name in artifact_names}
 qemu_path = pathlib.Path(subprocess.run(["which", str(qemu)], check=True, text=True,
@@ -524,6 +553,8 @@ report = {
         {"phase": "trial", "slot": "B", "app_action": "sent r2/0x06 request and closed without reading response", "result": "passed"},
         {"phase": "fallback", "slot": "A", "app_action": "exact retry recovered r2 receipt and value; status read, generation reconcile/inspect, test-signed A appraisal, and SDK claim passed", "result": "passed"},
         {"phase": "recovery", "slot": "recovery", "app_action": "read r2/0x06 and status after synthetic trial rejection", "result": "passed"},
+        {"phase": "different-instance", "slot": "different", "app_action": "same request ID under a distinct app_instance returned outcome_uncertain", "result": "passed"},
+        {"phase": "continuity-disabled", "slot": "disabled", "app_action": "same-instance replay with root continuity disabled returned outcome_uncertain", "result": "passed"},
     ],
     "limitations": [
         "provisional kernel and development Secure Boot test keys",
@@ -532,6 +563,7 @@ report = {
         "the 3B guest app action is test-signed and uses a synthetic status provider; no production-authenticated identity, trusted health appraisal, boot authority, or revocation policy",
         "fallback A emits same-run test-signed synthetic BootEvidence appraisal and SDK claim; this is not independent appraisal or production authority",
         "QEMU restart evidence does not qualify physical power loss or production recovery",
+        "different-instance and continuity-disabled phases verify receipt replay uncertainty; settings values remain scoped to app_id/namespace and are not claimed to be instance-private",
     ],
 }
 report_path = out / "3b-joined-settings-report.json"

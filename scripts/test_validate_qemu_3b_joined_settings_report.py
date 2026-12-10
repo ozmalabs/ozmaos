@@ -10,12 +10,15 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 VALIDATOR = ROOT / "scripts/validate-qemu-3b-joined-settings-report.py"
 POLICY = b'{"format":1,"settings_instance_continuity":true}\n'
+POLICY_DISABLED = b'{"format":1,"settings_instance_continuity":false}\n'
 MARKERS = {
     "seed.qemu.log": "3b-app-result=seeded-r1",
     "trial1.qemu.log": "3b-app-result=trial-request-sent-reply-not-read",
     "trial1.qemu.log#oneshot": "bootcount-oneshot-consumed=yes",
     "rollback.qemu.log": "3b-app-result=fallback-replay-read-generation-ok",
     "recovery.qemu.log": "3b-app-result=recovery-value-ok",
+    "different-instance.qemu.log": "3b-app-result=different-instance-replay-outcome-uncertain",
+    "continuity-disabled.qemu.log": "3b-app-result=continuity-disabled-replay-outcome-uncertain",
 }
 UPDATE_MARKERS = {
     "seed.qemu.log": "update-selector-trial=selected journal-revision=2 entry=ozma-b+1-0.efi",
@@ -84,7 +87,7 @@ class JoinedSettingsReportTests(unittest.TestCase):
             "source": {"runner": self.record(self.runner)},
             "inputs": {"settings_continuity_core_policy": {**self.record(self.policy_path), "guest_owner_uid": 0, "guest_mode": "0600"}},
             "artifacts": {},
-            "phase_results": [{"result": "passed"} for _ in range(4)],
+            "phase_results": [{"result": "passed"} for _ in range(6)],
             "fallback_boot_claim": CORRELATION,
         }
         self.outcome = {
@@ -116,13 +119,39 @@ class JoinedSettingsReportTests(unittest.TestCase):
             "classification": "development-only",
             "qualification": "none",
         }
-        for name in ("A-active.initrd", "B-trial-write.initrd", "recovery-verify.initrd"):
+        self.disabled_policy_path = self.base / "settings-continuity-policy-disabled.json"
+        self.disabled_policy_path.write_bytes(POLICY_DISABLED)
+        self.report["inputs"]["settings_continuity_disabled_policy"] = {
+            **self.record(self.disabled_policy_path), "guest_owner_uid": 0, "guest_mode": "0600"
+        }
+        for name, embedded_policy in (
+            ("A-active.initrd", POLICY),
+            ("B-trial-write.initrd", POLICY),
+            ("recovery-verify.initrd", POLICY),
+            ("different-different-instance.initrd", POLICY),
+            ("disabled-continuity-disabled.initrd", POLICY_DISABLED),
+        ):
             path = self.base / name
-            path.write_bytes(initrd)
+            path.write_bytes(b"".join([
+                cpio_entry("etc", 0o040755),
+                cpio_entry("etc/ozma", 0o040755),
+                cpio_entry("etc/ozma/settings-continuity-policy.json", 0o100600, embedded_policy),
+                cpio_entry("TRAILER!!!", 0),
+            ]))
             self.report["artifacts"][name] = self.record(path)
-        for name in ("apps-A.json", "apps-B.json", "apps-recovery.json"):
+        for name, instance in (
+            ("apps-A.json", "org.ozmaos.qemu.3b-joined-settings.instance"),
+            ("apps-B.json", "org.ozmaos.qemu.3b-joined-settings.instance"),
+            ("apps-recovery.json", "org.ozmaos.qemu.3b-joined-settings.instance"),
+            ("apps-different.json", "org.ozmaos.qemu.3b-joined-settings.instance-different"),
+            ("apps-disabled.json", "org.ozmaos.qemu.3b-joined-settings.instance"),
+        ):
             path = self.base / name
-            path.write_text(json.dumps({"apps": [{"settings": {"instance_continuity_authorized": True}}]}))
+            path.write_text(json.dumps({"apps": [{
+                "app_id": "org.ozmaos.qemu.3b-joined-settings",
+                "app_instance": instance,
+                "settings": {"instance_continuity_authorized": True},
+            }]}))
             self.report["artifacts"][name] = self.record(path)
         log_markers = {}
         for marker_map in (MARKERS, UPDATE_MARKERS):
@@ -172,6 +201,24 @@ class JoinedSettingsReportTests(unittest.TestCase):
         log = self.base / "recovery.qemu.log"
         log.write_text("guest timed out\n")
         self.report["artifacts"][log.name] = self.record(log)
+        self.save_report()
+        self.assertNotEqual(self.validate().returncode, 0)
+
+    def test_rejects_missing_different_instance_uncertainty_evidence(self):
+        log = self.base / "different-instance.qemu.log"
+        log.write_text("3b-app-result=passed-without-check\n")
+        self.report["artifacts"][log.name] = self.record(log)
+        self.save_report()
+        self.assertNotEqual(self.validate().returncode, 0)
+
+    def test_rejects_wrong_instance_binding(self):
+        catalog = self.base / "apps-different.json"
+        catalog.write_text(json.dumps({"apps": [{
+            "app_id": "org.ozmaos.qemu.3b-joined-settings",
+            "app_instance": "org.ozmaos.qemu.3b-joined-settings.instance",
+            "settings": {"instance_continuity_authorized": True},
+        }]}))
+        self.report["artifacts"][catalog.name] = self.record(catalog)
         self.save_report()
         self.assertNotEqual(self.validate().returncode, 0)
 

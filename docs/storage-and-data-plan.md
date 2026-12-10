@@ -386,6 +386,12 @@ It does not query the host or provide a live `statvfs` adapter. See the
 [Linux storage discovery scaffold](storage-discovery-linux.md) for its API,
 fixture command and remaining work.
 
+A second fixture-only slice provides independent, injected read-only probes for
+configured service reachability and workload-namespace access. Credential,
+target, and namespace references stay opaque/redacted; expired deadlines and
+stale observations remain bounded and explicit. This defines no network
+filesystem backend and does not mount or mutate remote state.
+
 Not in first scope: automatic RAID/ZFS/LVM assembly, filesystem repair, remote
 formatting, arbitrary network filesystem support, global deduplication,
 cross-node concurrent writers, or promises of durability without a qualified

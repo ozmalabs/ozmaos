@@ -48,9 +48,26 @@ cargo test -p ozmad linux_storage_discovery --lib
 This is a parser and snapshot scaffold, not a live system collector or a
 qualified storage graph. A caller must still provide a safe read-only statvfs
 adapter. Filesystem feature discovery, transport and failure-domain details,
-health telemetry, diskstats/I/O attribution, network filesystem reachability,
-and mount-namespace selection are not implemented. There is no persistent
+health telemetry, and diskstats/I/O attribution are not implemented. Network
+filesystem reachability has only the injected interface described below; no
+protocol backend or namespace-entry adapter is implemented. There is no persistent
 observation store, graph CLI, admission integration, host-facing API, or peer
 publication/redaction layer. Any future live adapter must make its root and
 namespace explicit and must not turn absent or stale telemetry into healthy or
 allocatable capacity.
+
+## Read-only reachability interface
+
+`core/ozmad/src/storage_reachability.rs` defines injected interfaces for
+checking configured service reachability and access through an existing
+workload namespace view. It has no mount, write, create, or repair operation.
+Target and namespace references are validated opaque IDs; credential handles
+and references are redacted from debug output. Reports keep service reachability
+separate from workload access and carry bounded status, reason, latency, and
+freshness fields.
+
+Six fake-only tests cover independent observations, denial, unavailable service,
+expired deadlines, invalid references/freshness, and diagnostic redaction. No
+network filesystem backend, namespace-entry adapter, credential store, or real
+remote service probe is included. These traits are scaffolding, not evidence that
+any configured remote filesystem is reachable or usable by a real workload.

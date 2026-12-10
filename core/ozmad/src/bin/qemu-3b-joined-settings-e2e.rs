@@ -26,6 +26,8 @@ fn main() {
         Some("active") => run_active_or_fallback(),
         Some("trial") => run_trial_lost_reply(),
         Some("recovery") => run_recovery_check(),
+        Some("different-instance") => run_uncertain_replay_check("different-instance"),
+        Some("continuity-disabled") => run_uncertain_replay_check("continuity-disabled"),
         _ => Err(invalid("expected active, trial, or recovery scenario")),
     };
     if let Err(error) = result {
@@ -255,6 +257,21 @@ fn run_recovery_check() -> io::Result<()> {
     complete("recovery-value-ok")
 }
 
+fn run_uncertain_replay_check(scenario: &str) -> io::Result<()> {
+    verify_status()?;
+    match settings_put(REQUEST_ID, "0x06", 1) {
+        Err(error) if error.to_string().contains("uncertain") => {
+            complete(&format!("{scenario}-replay-outcome-uncertain"))
+        }
+        Err(error) => Err(invalid(&format!(
+            "{scenario} replay returned the wrong failure: {error}"
+        ))),
+        Ok(_) => Err(invalid(&format!(
+            "{scenario} replay unexpectedly returned a receipt"
+        ))),
+    }
+}
+
 fn verify_status() -> io::Result<()> {
     let status = exchange(
         "app-status-read",
@@ -381,6 +398,8 @@ fn exchange(request_id: &str, operation: &str, payload: Value) -> io::Result<Val
             let normalized = detail.to_ascii_lowercase();
             let kind = if normalized.contains("not_found") || normalized.contains("notfound") {
                 io::ErrorKind::NotFound
+            } else if normalized.contains("uncertain") {
+                io::ErrorKind::Other
             } else {
                 io::ErrorKind::PermissionDenied
             };

@@ -565,13 +565,17 @@
         "scripts/test_run_reference_gates_1a_2b.py",
         "scripts/qemu-runtime-app-broker-e2e-smoke.sh",
         "scripts/validate_cabi_private_settings_report.py",
+        "core/ozmad/src/bin/qemu-3b-joined-settings-e2e.rs",
+        "scripts/qemu-3b-joined-settings-e2e-smoke.sh",
+        "scripts/validate-qemu-3b-joined-settings-report.py",
         "docs/reference-gates-1a-2b-runner.md",
         "/tmp/ozmaos-reference-gates-1a-2b.json",
-        "/tmp/ozmaos-cabi-debug3/runtime-app-broker-e2e-report.json"
+        "/tmp/ozmaos-cabi-debug3/runtime-app-broker-e2e-report.json",
+        "/tmp/ozmaos-1b-runtime-recovery-final/3b-joined-settings-report.json"
       ],
       "limitations": [
         "Local provider has process-crash receipts; production host binding and restart/power-loss qualification are incomplete",
-        "The focused local reference-gate runner passed 17 zero-match-checked selectors; report /tmp/ozmaos-reference-gates-1a-2b.json SHA-256 e441cd999d227a524dbb4ceb9b6b46365186b53ab6b5671c193d436f0002b940. The forced-kernel model source SHA-256 is a931e11ab30c225fbac028b8023a0bd5f7027d6d47c9bffdc253519c924a55b5 and its vector SHA-256 is 58bc19da164be34f5ffbedb264f292449f2d9f7dd88e1b6bce01b84dfbd5d56d. A signed C ABI app also sent a fixed-ID settings write through the runtime broker, closed before reading its first reply, verified the committed value, and replayed the identical frame with the original revision-1 receipt; the closed QEMU report /tmp/ozmaos-cabi-debug3/runtime-app-broker-e2e-report.json SHA-256 716b83943ea425b72111dff49f618bd7f6108ece58aa48aa47f834267b7b04a5 validates as development-only, qualification=none. This is same-boot handler/store evidence; it does not establish broker restart continuity, authenticated status transport, native host provider execution, hardware-backed unlock, independent boot appraisal, kernel-path qualification, or power-loss behavior."
+        "The focused local reference-gate runner passed 17 zero-match-checked selectors; report /tmp/ozmaos-reference-gates-1a-2b.json SHA-256 e441cd999d227a524dbb4ceb9b6b46365186b53ab6b5671c193d436f0002b940. The forced-kernel model source SHA-256 is a931e11ab30c225fbac028b8023a0bd5f7027d6d47c9bffdc253519c924a55b5 and its vector SHA-256 is 58bc19da164be34f5ffbedb264f292449f2d9f7dd88e1b6bce01b84dfbd5d56d. A signed C ABI app also sent a fixed-ID settings write through the runtime broker, closed before reading its first reply, verified the committed value, and replayed the identical frame with the original revision-1 receipt; the closed QEMU report /tmp/ozmaos-cabi-debug3/runtime-app-broker-e2e-report.json SHA-256 716b83943ea425b72111dff49f618bd7f6108ece58aa48aa47f834267b7b04a5 validates as development-only, qualification=none. A six-boot QEMU run then reused one ext4 state disk across fresh Supervisors and brokers: same-instance replay recovered the original receipt/value, while a distinct instance and disabled continuity each returned explicit `uncertain`; report /tmp/ozmaos-1b-runtime-recovery-final/3b-joined-settings-report.json SHA-256 d98be5f810394f06673491f8816522a8149ce741cda06988a4f7039beed44d64 validates as development-only, qualification=none. These are development process-restart observations; production host identity, power-loss behavior, authenticated status transport, hardware-backed unlock, independent boot appraisal, and kernel-path qualification remain open."
       ]
     },
     {
@@ -917,6 +921,7 @@
         "scripts/validate-qemu-3b-joined-settings-report.py",
         "/tmp/ozmaos-3b-continuity-policy-2026-12-10/3b-joined-settings-report.json",
         "scripts/test_validate_qemu_3b_joined_settings_report.py",
+        "/tmp/ozmaos-1b-runtime-recovery-final/3b-joined-settings-report.json",
         "/tmp/ozmaos-3b-joined-resume-2026-12-10/3b-joined-settings-report.json",
         "/tmp/ozmaos-3b-oneshot-2026-12-10/3b-joined-settings-report.json",
         ".github/workflows/rust.yml",
@@ -2282,10 +2287,11 @@
       "docs/storage-discovery-linux.md",
       "core/ozmad/src/lib.rs",
       "core/ozmad/src/linux_storage_discovery.rs",
+        "core/ozmad/src/storage_reachability.rs",
       "core/ozmad/tests/fixtures/storage"
     ],
     "limitations": [
-      "Read-only parser scaffold over caller-supplied sysfs/procfs fixture roots covers block and partition geometry, sysfs slave relationships, mountinfo options and escapes, caller-supplied statvfs samples, I/O pressure, and per-field provenance/freshness/unknowns. Four fixture-only unit tests passed with `cargo test -p ozmad linux_storage_discovery --lib`; `cargo clippy -p ozmad --lib -- -D warnings` passed. No host `/sys`, `/proc`, mounts, or media were read. There is no live statvfs adapter, filesystem feature probe, media-health source, diskstats attribution, graph CLI, persistence, admission integration, or peer redaction/publication layer. This is model-tested development scaffolding, not a qualified storage observer."
+        "Read-only parser scaffold over caller-supplied sysfs/procfs fixture roots covers block and partition geometry, sysfs slave relationships, mountinfo options and escapes, caller-supplied statvfs samples, I/O pressure, and per-field provenance/freshness/unknowns. Four fixture-only unit tests passed with `cargo test -p ozmad linux_storage_discovery --lib`; `cargo clippy -p ozmad --lib -- -D warnings` passed. A separate six-test fake-only reachability interface reports configured-service reachability independently from existing workload-namespace access, bounds deadlines/freshness, and redacts target, namespace, and credential references. No host `/sys`, `/proc`, mounts, network filesystem, or media were inspected. There is no live statvfs adapter, filesystem feature probe, media-health source, diskstats attribution, concrete protocol/namespace adapter, graph CLI, persistence, admission integration, or peer publication layer. This is model-tested development scaffolding, not a qualified storage observer."
     ]
   }
 

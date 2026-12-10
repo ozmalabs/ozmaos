@@ -1494,9 +1494,8 @@ fn map_settings_error(error: SettingsError) -> BrokerFault {
         SettingsError::Conflict => BrokerFault::Conflict,
         SettingsError::ResourceExhausted => BrokerFault::ResourceExhausted,
         SettingsError::NotFound => BrokerFault::NotFound,
-        SettingsError::OutcomeUncertain | SettingsError::BackendUnavailable => {
-            BrokerFault::Unavailable
-        }
+        SettingsError::OutcomeUncertain => BrokerFault::Uncertain,
+        SettingsError::BackendUnavailable => BrokerFault::Unavailable,
         SettingsError::CorruptState => BrokerFault::Unavailable,
     }
 }
@@ -1639,6 +1638,18 @@ mod tests {
 
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     const DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn private_settings_uncertain_outcome_keeps_its_wire_fault() {
+        assert_eq!(
+            map_settings_error(SettingsError::OutcomeUncertain),
+            BrokerFault::Uncertain
+        );
+        assert_eq!(
+            map_settings_error(SettingsError::BackendUnavailable),
+            BrokerFault::Unavailable
+        );
+    }
 
     struct PublicHttpTestPolicy {
         origin: crate::ozmafs_http::PublicHttpOrigin,

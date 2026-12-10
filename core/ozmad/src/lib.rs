@@ -87,6 +87,7 @@ pub mod status_broker;
 pub mod status_profile;
 #[path = "model/status_wire_model.rs"]
 pub mod status_wire_model;
+pub mod storage_reachability;
 pub mod trusted_launcher;
 pub mod update_transaction;
 pub mod workload;

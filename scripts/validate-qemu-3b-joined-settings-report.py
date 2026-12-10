@@ -69,7 +69,22 @@ def main() -> None:
         fail("Core policy input does not explicitly enable continuity")
     if policy_record.get("guest_owner_uid") != 0 or policy_record.get("guest_mode") != "0600":
         fail("Core policy guest ownership/mode metadata missing")
-    for initrd_name in ("A-active.initrd", "B-trial-write.initrd", "recovery-verify.initrd"):
+    disabled_record = report.get("inputs", {}).get("settings_continuity_disabled_policy")
+    if not isinstance(disabled_record, dict):
+        fail("disabled Core settings continuity policy is not recorded")
+    disabled_path = check_record(base, disabled_record, "disabled Core settings continuity policy")
+    if json.loads(disabled_path.read_text()) != {"format": 1, "settings_instance_continuity": False}:
+        fail("disabled Core policy does not explicitly disable continuity")
+    if disabled_record.get("guest_owner_uid") != 0 or disabled_record.get("guest_mode") != "0600":
+        fail("disabled Core policy guest ownership/mode metadata missing")
+    initrd_policies = {
+        "A-active.initrd": policy_path,
+        "B-trial-write.initrd": policy_path,
+        "recovery-verify.initrd": policy_path,
+        "different-different-instance.initrd": policy_path,
+        "disabled-continuity-disabled.initrd": disabled_path,
+    }
+    for initrd_name, expected_policy_path in initrd_policies.items():
         initrd_record = report["artifacts"][initrd_name]
         entries = cpio_entries(check_record(base, initrd_record, initrd_name))
         directory = entries.get("etc/ozma")
@@ -78,14 +93,19 @@ def main() -> None:
             fail(f"{initrd_name} lacks a root-owned safe /etc/ozma directory")
         if embedded is None or embedded[0] != 0 or embedded[1] & 0o777 != 0o600:
             fail(f"{initrd_name} lacks a root-owned mode-0600 Core policy")
-        if embedded[2] != policy_path.read_bytes():
+        if embedded[2] != expected_policy_path.read_bytes():
             fail(f"{initrd_name} Core policy differs from recorded policy")
-    for catalog_name in ("apps-A.json", "apps-B.json", "apps-recovery.json"):
+    expected_instances = {
+        "apps-A.json": "org.ozmaos.qemu.3b-joined-settings.instance",
+        "apps-B.json": "org.ozmaos.qemu.3b-joined-settings.instance",
+        "apps-recovery.json": "org.ozmaos.qemu.3b-joined-settings.instance",
+        "apps-different.json": "org.ozmaos.qemu.3b-joined-settings.instance-different",
+        "apps-disabled.json": "org.ozmaos.qemu.3b-joined-settings.instance",
+    }
+    for catalog_name, expected_instance in expected_instances.items():
         catalog = json.loads(check_record(base, report["artifacts"][catalog_name], catalog_name).read_text())
-        if not any(
-            app.get("settings", {}).get("instance_continuity_authorized") is True
-            for app in catalog.get("apps", [])
-        ):
+        app = next((app for app in catalog.get("apps", []) if app.get("app_id") == "org.ozmaos.qemu.3b-joined-settings"), None)
+        if app is None or app.get("app_instance") != expected_instance or app.get("settings", {}).get("instance_continuity_authorized") is not True:
             fail(f"{catalog_name} lacks the per-app continuity authorization")
     phases = report.get("phase_results", [])
     expected = [
@@ -94,9 +114,11 @@ def main() -> None:
         ("trial1.qemu.log", "bootcount-oneshot-consumed=yes"),
         ("rollback.qemu.log", "3b-app-result=fallback-replay-read-generation-ok"),
         ("recovery.qemu.log", "3b-app-result=recovery-value-ok"),
+        ("different-instance.qemu.log", "3b-app-result=different-instance-replay-outcome-uncertain"),
+        ("continuity-disabled.qemu.log", "3b-app-result=continuity-disabled-replay-outcome-uncertain"),
     ]
-    if len(phases) != 4 or any(phase.get("result") != "passed" for phase in phases):
-        fail("all four guest phase results are not marked passed")
+    if len(phases) != 6 or any(phase.get("result") != "passed" for phase in phases):
+        fail("all six guest phase results are not marked passed")
     for log_name, marker in expected:
         record = report["artifacts"].get(log_name)
         if not isinstance(record, dict):
