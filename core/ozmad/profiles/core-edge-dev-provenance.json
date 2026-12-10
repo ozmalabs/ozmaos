@@ -29,7 +29,7 @@
   "declaration_digests": {
     "core/ozmad/profiles/core-edge-dev.json": "1a4707779dfecec5c543f1607efbb580dad613516d9b6ba154917b35978ce4d1",
     "core/ozmad/profiles/core-edge-dev-capabilities.json": "fd2ba2da4fb09b500ae8875c4bfb3748886ef93dc5054743e021f04f77ae2834",
-    "docs/build-families/matrix.json": "9cdf0b363fbdce56d8f03236915382b2a068bdc7b01e84ef125372be3d83298c"
+    "docs/build-families/matrix.json": "a04c4011a01a14cf583b0f2b083aec45be7e39754a31883cae780334a393cb89"
   },
   "limitations": [
     "Declaration provenance only; runtime evidence is recorded by the separate QEMU scaffold report",
