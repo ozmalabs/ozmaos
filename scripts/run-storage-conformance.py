@@ -227,6 +227,10 @@ def main() -> int:
     ]
     residency_selectors = [
         (
+            "residency validates cached hits before batch mutation",
+            "cache_digest_corruption_is_preflighted_before_batch_mutation",
+        ),
+        (
             "residency counter exhaustion preserves cache state",
             "counter_exhaustion_is_preflighted_before_cache_mutation",
         ),

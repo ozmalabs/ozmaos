@@ -248,6 +248,13 @@ impl LocalResidencyCache {
             if size <= preflight_bytes {
                 preflight_bytes -= size;
                 possible_ready += 1;
+                let key = CacheKey {
+                    owner: owner.to_owned(),
+                    digest: value.digest.clone(),
+                };
+                if let Some(existing) = self.entries.get(&key) {
+                    verify_cached(&key, existing)?;
+                }
             }
         }
         if possible_ready != 0 {
@@ -282,9 +289,7 @@ impl LocalResidencyCache {
                 owner: owner.to_owned(),
                 digest: value.digest.clone(),
             };
-            if let Some(existing) = self.entries.get(&key) {
-                verify_cached(&key, existing)?;
-            } else {
+            if !self.entries.contains_key(&key) {
                 match self.reserve_capacity(owner, size, &protected) {
                     Ok(()) => {
                         self.entries.insert(
@@ -860,6 +865,54 @@ mod tests {
             cache.read(&token, "session-a", "alice", "a", 2),
             Err(ResidencyError::CacheCorrupt)
         );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cache_digest_corruption_is_preflighted_before_batch_mutation() {
+        let root = root("corrupt-warm");
+        let mut store = LocalItemStore::open(&root).unwrap();
+        store.put("alice", "a", "a1", 0, b"aaaa").unwrap();
+        store.put("alice", "b", "b1", 0, b"bbbb").unwrap();
+        let mut cache = LocalResidencyCache::new(16, 16, 8).unwrap();
+        let batch = cache
+            .warm(&store, "session-a", "alice", &[request("b")], 1, 100, 8)
+            .unwrap();
+        let token = batch.token.unwrap();
+        let key_b = CacheKey {
+            owner: "alice".into(),
+            digest: item_digest(&store, "alice", "b"),
+        };
+        cache.entries.get_mut(&key_b).unwrap().bytes[0] ^= 1;
+        let sequence_before = cache.sequence;
+        let entry_keys_before: BTreeSet<_> = cache.entries.keys().cloned().collect();
+        let lease_count_before = cache.leases.len();
+
+        assert_eq!(
+            cache.warm(
+                &store,
+                "session-a",
+                "alice",
+                &[request("a"), request("b")],
+                2,
+                100,
+                8,
+            ),
+            Err(ResidencyError::CacheCorrupt)
+        );
+        assert_eq!(
+            cache.entries.keys().cloned().collect::<BTreeSet<_>>(),
+            entry_keys_before
+        );
+        assert_eq!(cache.sequence, sequence_before);
+        assert_eq!(cache.leases.len(), lease_count_before);
+        assert_eq!(cache.leases.len(), 1);
+        assert_eq!(
+            cache.leases.keys().next().map(String::as_str),
+            Some(token.id())
+        );
+
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

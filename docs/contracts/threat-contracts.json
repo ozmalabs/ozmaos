@@ -39,7 +39,7 @@
       "limitations": [
         "Interruption after completed syscalls and process reopen are tested; partial writes, power loss, and hardware durability are not"
       ],
-      "normative_source_sha256": "3441ac179d5f798210267204a074c3123127da5fabe42f9e894192ad8c0f71cd"
+      "normative_source_sha256": "9401ac2cd4dc08fd7de65dd66b5242437f98ed6662e3211010d024f2c9598140"
     },
     {
       "id": "provider-fencing",
@@ -52,7 +52,7 @@
       "limitations": [
         "No qualified provider enforces distributed writer fencing or writable relocation"
       ],
-      "normative_source_sha256": "3441ac179d5f798210267204a074c3123127da5fabe42f9e894192ad8c0f71cd"
+      "normative_source_sha256": "9401ac2cd4dc08fd7de65dd66b5242437f98ed6662e3211010d024f2c9598140"
     },
     {
       "id": "workload-containment",
