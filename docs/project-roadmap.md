@@ -260,15 +260,19 @@ The work ledger records their evidence and remaining gates.
 
 ### Development evidence (2026-12-10)
 
-- The 2N boot-source probe now has one passing HTTP case. A locally built EDK2
-  stable202502 OVMF with `HttpBootDxe` fetched the signed UKI over HTTP with no
-  disk attached; QEMU guest markers confirmed Secure Boot and slot A. The
-  retained report is
-  `/tmp/ozmaos-httpboot-edk2-final-2026-12-10/httpboot-report.json`
-  (SHA-256 `323c02276a16fe4d9fa68e7bcb1333a1c9fa5d6028d7627f5a7f59374aa4f87f`).
-  This is HTTP-only development evidence. HTTPS/TLS policy, negative signer
-  cases, network installation, anti-rollback, offline fallback and physical
-  firmware remain untested.
+- The 2N boot-source probe now has passing signed HTTP and HTTPS cases using
+  locally built EDK2 stable202502 OVMF. Both fetched the 27,026,744-byte UKI
+  with no disk attached and emitted Secure Boot and slot A guest markers. The
+  current HTTP report is `/tmp/ozmaos-httpboot-current-2026-12-10/httpboot-report.json`
+  (SHA-256 `b65815d469fe50a80c51977e380a8ff432422eec3799820e1953fbcf0185f99c`);
+  HTTPS report is `/tmp/ozmaos-httpboot-https-current-2026-12-10/httpboot-report.json`
+  (SHA-256 `6ffbe59858cb8a2c06201eeef092d6b55dedb073bbf7f07abe720c27ec9ad6b5`).
+  A post-sign mutation at byte 4096 was fetched fully over HTTP, rejected by
+  firmware with `Access Denied`, and produced no guest markers; report
+  `/tmp/ozmaos-httpboot-tamper-2026-12-10/httpboot-report.json` (SHA-256
+  `6678fbf0fcca67f7c7cbc75d4133c40efb8c021b711beaad97b0b35d66cb81c8`). These
+  remain development cases with a local test CA and provisional kernel. Wrong-signer and TLS CA/hostname negative cases, installation, anti-rollback,
+  offline fallback and physical firmware remain open.
 - Filesystem checkpoint targets now reclaim private `.staging-*` directories
   left by interrupted exports when reopening under the exclusive target lock,
   then sync the target directory. The new regression and all seven focused

@@ -173,8 +173,7 @@ network GET and firmware rejection before guest init. Offset 4096 was rejected
 with `Access Denied` and no guest markers; report
 `/tmp/ozmaos-httpboot-tamper-2026-12-10/httpboot-report.json` (SHA-256
 `6678fbf0fcca67f7c7cbc75d4133c40efb8c021b711beaad97b0b35d66cb81c8`). This
-is one HTTP post-sign-tamper case; wrong-signer and HTTPS negative cases remain
-open.
+is one HTTP post-sign-tamper case; wrong-signer rejection remains open.
 
 The first HTTPS attempt reached a successful HEAD but failed before GET.
 EDK2 reuses its TLS connection between these requests; the Python server's
@@ -186,8 +185,12 @@ report is `/tmp/ozmaos-httpboot-https-current-2026-12-10/httpboot-report.json`
 (SHA-256
 `6ffbe59858cb8a2c06201eeef092d6b55dedb073bbf7f07abe720c27ec9ad6b5`).
 The test uses a local CA and IP SAN. It establishes an HTTPS development guest
-case, not CA policy qualification or the full 2N matrix. Wrong-signer and
-tampered network images, installation, anti-rollback, offline fallback, and
+case, not CA policy qualification or the full 2N matrix. A separate HTTPS
+post-sign-tamper case used the same TLS-enabled OVMF and CA, fetched the full
+UKI over HEAD and GET, and received firmware `Access Denied` before guest init.
+Its report is `/tmp/ozmaos-httpboot-https-tamper-2026-12-10/httpboot-report.json`
+(SHA-256 `ac6198f06e004c66109b0f1a846f778033e61d74bdcdbf609dac38e1245c5a89`).
+Wrong-signer network images, installation, anti-rollback, offline fallback, and
 physical firmware remain open.
 
 ## Non-goals
