@@ -38,6 +38,11 @@ This is an adapter primitive only: all effects must pass through the callback,
 and it cannot revoke external handles, distributed writers, or effects outside
 the process/API boundary.
 
+Journal parsing also bounds the read itself to 33 bytes and rejects content
+over 32 bytes, so a file-growth race after the metadata check cannot cause an
+unbounded read. The oversized-journal test covers rejection only; it does not
+expand the adapter's single-host fencing scope.
+
 ## Reference state and rules
 
 Model one logical exclusive volume backed by a canonical backing ID. Multiple

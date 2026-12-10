@@ -156,7 +156,7 @@ impl LocalVolumeFence {
     }
 
     fn read_token(&self) -> Result<u64, FenceError> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&self.journal)?;
@@ -165,7 +165,13 @@ impl LocalVolumeFence {
             return Err(FenceError::InvalidJournal);
         }
         let mut text = String::new();
-        file.read_to_string(&mut text)?;
+        // Bound the read itself as well as checking metadata: another process
+        // that can mutate this path must not turn a metadata/read race into an
+        // unbounded allocation.
+        file.take(33).read_to_string(&mut text)?;
+        if text.len() > 32 {
+            return Err(FenceError::InvalidJournal);
+        }
         let token = text.strip_suffix('\n').ok_or(FenceError::InvalidJournal)?;
         if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_digit()) {
             return Err(FenceError::InvalidJournal);
@@ -339,6 +345,16 @@ mod tests {
             })
         ));
 
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(lock_path(&path));
+    }
+
+    #[test]
+    fn oversized_journal_is_rejected() {
+        let path = path();
+        fs::write(&path, "7".repeat(33)).unwrap();
+        let fence = LocalVolumeFence::open(&path);
+        assert!(matches!(fence, Err(FenceError::InvalidJournal)));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(lock_path(&path));
     }
