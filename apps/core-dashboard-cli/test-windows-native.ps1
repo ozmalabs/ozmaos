@@ -38,7 +38,8 @@ $Server = Start-Process -FilePath $AuthenticatedBroker -ArgumentList @(
 try {
   $Ready = $false
   for ($attempt = 0; $attempt -lt 200; $attempt++) {
-    if ((Test-Path $Log) -and (Get-Content -Raw $Log -ErrorAction SilentlyContinue).Contains("child-launched")) {
+    $LogText = if (Test-Path $Log) { Get-Content -Raw $Log -ErrorAction SilentlyContinue } else { '' }
+    if ($LogText -and $LogText.Contains("child-launched")) {
       $Ready = $true
       break
     }
