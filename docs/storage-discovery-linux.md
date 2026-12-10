@@ -23,6 +23,11 @@ The current snapshot includes:
   and an unknown reason; descriptive fields carry record-level source and
   freshness metadata from the interface they were read from.
 
+For block-device backing relationships, an empty `backed_by` list is evidence
+of no sysfs slaves only when `backing_topology_known` is true. If the `slaves`
+entry is missing or unreadable, the list remains empty and the known flag is
+false; callers must not infer a direct or independent device from that state.
+
 Device sizes and mount capacities are kept as separate observations. The API
 does not add filesystem capacity to block-layer capacity or infer an allocatable
 pool size. Missing feature probes remain unknown. The limited sysfs device
@@ -36,6 +41,9 @@ options, synthetic statvfs samples, and I/O pressure. Focused tests also cover
 overflow, absent capacity and health data, malformed mountinfo, and invalid
 observation clock parameters. They do not read the machine's `/sys`, `/proc`,
 mounts, or media.
+
+A regression also makes the `slaves` entry unreadable in a fixture and verifies
+that this produces unknown topology instead of a known empty relationship set.
 
 Run the focused fixture tests with:
 

@@ -413,8 +413,11 @@ pub struct BlockDevice {
     pub removable: Observation<bool>,
     pub rotational: Observation<bool>,
     pub parent: Option<String>,
-    /// Device-mapper/RAID slave names, when sysfs exposes them.
+    /// Device-mapper/RAID slave names, when sysfs exposes them. An empty list
+    /// only means "no slaves" when `backing_topology_known` is true.
     pub backed_by: Vec<String>,
+    /// False when sysfs did not permit a reliable read of the `slaves` entry.
+    pub backing_topology_known: bool,
     /// No absent or unsupported health attribute is interpreted as healthy.
     /// A limited sysfs state attribute, not a SMART/media-health verdict.
     pub device_state: Observation<String>,
@@ -659,7 +662,10 @@ fn read_device(
         observed_at,
         freshness,
     );
-    let mut backed_by = read_dir_names(&path.join("slaves")).unwrap_or_default();
+    let (mut backed_by, backing_topology_known) = match read_dir_names(&path.join("slaves")) {
+        Ok(names) => (names, true),
+        Err(_) => (Vec::new(), false),
+    };
     backed_by.sort();
     backed_by.dedup();
     BlockDevice {
@@ -673,6 +679,7 @@ fn read_device(
         rotational,
         parent,
         backed_by,
+        backing_topology_known,
         device_state,
     }
 }
@@ -1097,11 +1104,7 @@ fn file_name(path: &Path) -> Result<String, DiscoveryError> {
 }
 
 fn read_dir_names(path: &Path) -> Result<Vec<String>, DiscoveryError> {
-    let entries = match fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(io_error(path, error)),
-    };
+    let entries = fs::read_dir(path).map_err(|error| io_error(path, error))?;
     let mut names = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| io_error(path, e))?;
@@ -1324,6 +1327,8 @@ mod tests {
     #[test]
     fn discovers_block_geometry_mounts_capacity_and_io_pressure_from_fixtures() {
         let (sys, proc) = fixture_roots();
+        fs::create_dir(sys.join("block/nvme0n1/slaves")).unwrap();
+        fs::create_dir(sys.join("block/nvme0n1/nvme0n1p1/slaves")).unwrap();
         let mut capacity = BTreeMap::new();
         capacity.insert(
             "/data with space".into(),
@@ -1352,12 +1357,15 @@ mod tests {
         assert_eq!(disk.physical_block_bytes.value, Some(4096));
         assert_eq!(disk.rotational.value, Some(false));
         assert_eq!(disk.device_state.value.as_deref(), Some("live"));
+        assert!(disk.backing_topology_known);
         let partition = snapshot
             .devices
             .iter()
             .find(|d| d.name == "nvme0n1p1")
             .unwrap();
         assert_eq!(partition.parent.as_deref(), Some("nvme0n1"));
+        assert!(partition.backed_by.is_empty());
+        assert!(partition.backing_topology_known);
         assert_eq!(
             snapshot
                 .devices
@@ -1391,6 +1399,20 @@ mod tests {
         assert_eq!(disk.capacity_bytes.source, EvidenceSource::Sysfs);
         assert_eq!(mount.total_bytes.source, EvidenceSource::Statvfs);
         assert_eq!(disk.capacity_bytes.fresh_until_unix_ms, 128_000);
+        fs::remove_dir_all(sys.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unreadable_block_backing_topology_is_not_reported_as_empty() {
+        let (sys, _proc) = fixture_roots();
+        let device_path = sys.join("block/dm-0");
+        fs::remove_dir_all(device_path.join("slaves")).unwrap();
+        fs::write(device_path.join("slaves"), b"not a directory").unwrap();
+
+        let device = read_device(&device_path, "dm-0".into(), None, 123_000, 5_000);
+        assert!(!device.backing_topology_known);
+        assert!(device.backed_by.is_empty());
+
         fs::remove_dir_all(sys.parent().unwrap()).unwrap();
     }
 
