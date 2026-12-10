@@ -116,7 +116,7 @@ Current gate summary (this is a recheck, not an execution report):
 | Gate | Status | Evidence / unblock condition |
 |---|---|---|
 | 0A | passed (`model-tested`); native provider qualification pending | Pinned `0dfbc50` baseline; the schema/example/golden and SDK runtime suite validated at `5a99252` are unchanged. No qualified Linux/Windows provider is present. |
-| 0B | in progress with provisional inputs; kernel-path qualification pending | Provisional QEMU input selected: Linux `6.18.1-061801-generic`, SHA-256 `1dae1dd9ae8a0ede1b31467e7667d69256bc63e007848c4e51a2cf848b1bac8a`, with generated initramfs SHA-256 `62ef9d171bca664c8ebd2b79f0fa3bb2a8d595a2999cdf4fc7aa37122fc7e5cf`. No retrievable linux-next QUIC source/UAPI/helper tuple, trust profile, signed module/image pipeline, or owner evidence is present, so kernel-path security remains unqualified. |
+| 0B | in progress with provisional inputs; kernel-path qualification pending | A closed provisional bundle now records a retained Linux `6.8.0-155-generic` kernel, harmless matching test module, BusyBox helper, module source/build provenance, and the existing module-probe report. Manifest `/tmp/ozmaos-0b-provisional-input-bundle-2026-12-10-rerun/kernel-input-bundle.json` SHA-256 `4da05ec145a64a153a0a77088b3a1644141eb0745f1f2e30e19717a5ae291e0d`; it binds copied artifacts and cross-checks kernel, module, helper, and module source against the retained probe/build provenance records. All eleven production provenance fields remain `unresolved` and every qualification flag false. This is provenance scaffolding around existing provisional module-loader evidence only. The separate provisional QEMU input remains Linux `6.18.1-061801-generic`, SHA-256 `1dae1dd9ae8a0ede1b31467e7667d69256bc63e007848c4e51a2cf848b1bac8a`, with generated initramfs SHA-256 `62ef9d171bca664c8ebd2b79f0fa3bb2a8d595a2999cdf4fc7aa37122fc7e5cf`. No retrievable target linux-next QUIC source/UAPI/helper tuple, reviewed trust profile, signed module/image pipeline, or owner evidence is present; kernel-path security remains unqualified. See [provisional kernel-input bundle](kernel-input-bundle-provisional.md). |
 | 0C | pinned contract/vector plus local broker/journal provider (`guest-tested`, development); backend qualification pending | The exact SDK contract, schema, handoff vector, and suite pinned at `0dfbc50` (byte-identical to `5a99252`) are vendored and hash checked. The explicitly enabled root-owned local runtime config opens the single-writer receipt journal and fixes caller/app/owner scope and effect disposition; no app request can select disposition. A signed QEMU app passed reconcile, inspect, exact replay, release, and disposition-injection denial; a separate boot without config denied the generation route. This exercises only the local synthetic provider. See [provider runtime and QEMU evidence](generation-management-local-provider.md). Backend execution/fencing, I/O drain, production authority, and distributed safety remain unqualified. |
 | 0D | contract/vector consumption passed (`model-tested`); test-only mutual-TLS carrier exercised; production carrier qualification pending | The SDK `0dfbc50` mapping-bootstrap suite passes (bytes unchanged from `5a99252`). A loopback Rustls fake-PKI harness proves fresh mutual TLS, peer-certificate pinning, a context-bound TLS exporter, replay rejection, non-first bootstrap selection, and status payload gating through READY. This is test-only userspace evidence; no production broker carrier, canonical dashboard descriptor, or kernel QUIC binding is integrated. |
 | 0E | pinned schema/vector consumption plus local test-key appraisal and model-only SDK claim adapter (`model-tested`); producer/authority qualification pending | The local verifier checks signed boot evidence freshness, revocation freshness/status, boot incarnation, active generation and digest, Control revision, and transition receipt; the transition model consumes its output and rejects protected-mode appraisal for a different generation. The adapter serializes an existing `AppraisedBoot` with explicit caller-supplied SDK references and checks active generation/digest, evidence coverage, and transition consistency. Its test signer and supplied context do not appraise measured boot or establish provider authority. No hardware evidence provider, trusted revocation source, Control authority, or independent verifier is integrated. |
@@ -171,12 +171,18 @@ stub: readiness is false and bind/connect return `NotImplemented`. The current
 linux-next QUIC. No QUIC module source, matching UAPI/TLS helper, QUIC kernel
 config, or module-signing/image path was found. Existing userspace pinning is
 not implemented by the kernel path, so no kernel trust-profile gate can pass.
-Smallest next prerequisite is an owner-provided retrievable kernel commit that
-contains the datapath/UAPI, plus the matching userspace helper and a reviewed
-peer-trust design. Continue development harness and QEMU work with provisional
-inputs where useful; the missing tuple blocks kernel-path qualification, not
-transitive implementation. Do not claim kernel QUIC support until the enforcing
-adapter and its trust inputs exist and are tied to an image generation.
+The new [provisional kernel-input bundle](kernel-input-bundle-provisional.md)
+records the already-retained arbitrary kernel/module/helper bytes and their
+existing module-loader report in a closed, hash-bound manifest. Its production
+source/config/toolchain/UAPI/signer/trust/update fields are explicitly
+unresolved, and all qualification flags are false. It does not close the
+inspection gaps above. The prerequisite for kernel-path qualification remains
+an owner-provided retrievable kernel commit that contains the datapath/UAPI,
+the matching userspace helper, and a reviewed peer-trust design. Continue
+development harness and QEMU work with provisional inputs where useful; the
+missing tuple blocks kernel-path qualification, not transitive implementation.
+Do not claim kernel QUIC support until the enforcing adapter and its trust
+inputs exist and are tied to an image generation.
 
 The SDK added mapping bootstrap v1 at `4207a77`; this plan pins it through the
 coherent SDK snapshot below.

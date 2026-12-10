@@ -370,10 +370,12 @@
       "evidence": "none",
       "prerequisites": [],
       "evidence_paths": [
-        "docs/reference-build-tasks.md"
+        "docs/reference-build-tasks.md",
+        "docs/kernel-input-bundle-provisional.md",
+        "scripts/kernel_input_bundle.py"
       ],
       "limitations": [
-        "in_progress with provisional development inputs; exact kernel source/config/helper/UAPI and trust-profile qualification remains open. Continue unrelated image and recovery scaffolding without claiming kernel-path security.",
+        "in_progress with provisional development inputs; a closed bundle records the retained 6.8.0-155 kernel, harmless matching module, BusyBox helper, module source/build provenance, and source probe report. Manifest /tmp/ozmaos-0b-provisional-input-bundle-2026-12-10-rerun/kernel-input-bundle.json SHA-256 4da05ec145a64a153a0a77088b3a1644141eb0745f1f2e30e19717a5ae291e0d; all eleven production provenance fields remain explicitly unresolved and all qualification fields are false. This reuses existing module-loader evidence only; exact target kernel source/config/toolchain/helper/UAPI and trust-profile qualification remain open. No kernel QUIC support or 0B pass is claimed.",
         "Development may continue with arbitrary provisional kernel/image inputs"
       ]
     },
