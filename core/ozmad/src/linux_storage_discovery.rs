@@ -192,11 +192,19 @@ impl<S: StatvfsSampleSource> ConfiguredLinuxStorageSnapshotCollector<S> {
         // configured mount. Finish the snapshot through the same parsers used
         // by fixture discovery: failed/unsupported sysfs attributes and I/O
         // pressure remain explicit unknown observations.
-        let devices = discover_devices(
+        let mut devices = discover_devices(
             &self.sysfs_root.join("block"),
             observed_at_unix_ms,
             freshness_ms,
         )?;
+        let diskstats_path = self.procfs_root.join("diskstats");
+        let diskstats = read_bounded_optional(&diskstats_path);
+        apply_diskstats(
+            &mut devices,
+            diskstats.as_deref().map_err(Clone::clone),
+            observed_at_unix_ms,
+            freshness_ms,
+        );
         let mounts = parse_mountinfo(&mountinfo, &capacities, observed_at_unix_ms, freshness_ms)?;
         let pressure_path = self.procfs_root.join("pressure/io");
         let pressure_text = read_bounded_optional(&pressure_path);
@@ -468,6 +476,24 @@ pub struct BlockDevice {
     /// No absent or unsupported health attribute is interpreted as healthy.
     /// A limited sysfs state attribute, not a SMART/media-health verdict.
     pub device_state: Observation<String>,
+    /// Cumulative kernel counters from `/proc/diskstats`; one sample does not
+    /// provide rates or attribute work to a particular filesystem/workload.
+    pub io_counters: Observation<DiskIoCounters>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskIoCounters {
+    pub reads_completed: u64,
+    pub reads_merged: u64,
+    pub sectors_read_512: u64,
+    pub milliseconds_reading: u64,
+    pub writes_completed: u64,
+    pub writes_merged: u64,
+    pub sectors_written_512: u64,
+    pub milliseconds_writing: u64,
+    pub ios_in_progress: u64,
+    pub milliseconds_doing_io: u64,
+    pub weighted_milliseconds_doing_io: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -535,9 +561,10 @@ pub enum DiscoveryError {
 }
 
 /// Discover a bounded read-only snapshot from caller-selected sysfs/procfs
-/// trees. The capacity map is an explicit adapter seam for a future statvfs
-/// reader; it must be keyed by decoded mountpoint. Supplying no capacity keeps
-/// those fields unknown instead of estimating them from device sizes.
+/// trees and explicit capacity samples. The capacity map must be keyed by
+/// decoded mountpoint; callers that need live statvfs samples can use the
+/// configured collector below. Supplying no capacity keeps those fields
+/// unknown instead of estimating them from device sizes.
 pub fn discover_linux_storage(
     sysfs_root: &Path,
     procfs_root: &Path,
@@ -548,11 +575,19 @@ pub fn discover_linux_storage(
     if generated_at_unix_ms == 0 || freshness_ms == 0 {
         return Err(DiscoveryError::InvalidRoot);
     }
-    let devices = discover_devices(
+    let mut devices = discover_devices(
         &sysfs_root.join("block"),
         generated_at_unix_ms,
         freshness_ms,
     )?;
+    let diskstats_path = procfs_root.join("diskstats");
+    let diskstats = read_bounded_optional(&diskstats_path);
+    apply_diskstats(
+        &mut devices,
+        diskstats.as_deref().map_err(Clone::clone),
+        generated_at_unix_ms,
+        freshness_ms,
+    );
     let mountinfo_path = procfs_root.join("self/mountinfo");
     let mountinfo = read_bounded(&mountinfo_path).map_err(|e| io_error(&mountinfo_path, e))?;
     let mounts = parse_mountinfo(
@@ -731,7 +766,110 @@ fn read_device(
         backed_by,
         backing_topology_known,
         device_state,
+        io_counters: unknown(
+            UnknownReason::NotCollected,
+            "cumulative-kernel-counters",
+            EvidenceSource::Procfs,
+            observed_at,
+            freshness,
+        ),
     }
+}
+
+fn apply_diskstats(
+    devices: &mut [BlockDevice],
+    input: Result<&str, UnknownReason>,
+    observed_at: u64,
+    freshness: u64,
+) {
+    let counters = match input {
+        Ok(input) => parse_diskstats(input),
+        Err(reason) => Err(reason),
+    };
+    for device in devices {
+        let value = match (&device.major_minor.value, &counters) {
+            (Some(major_minor), Ok(counters)) => counters
+                .get(major_minor)
+                .cloned()
+                .ok_or(UnknownReason::NotCollected),
+            (_, Err(reason)) => Err(reason.clone()),
+            (None, Ok(_)) => Err(UnknownReason::NotCollected),
+        };
+        device.io_counters = match value {
+            Ok(counters) => known(
+                counters,
+                "cumulative-kernel-counters",
+                EvidenceSource::Procfs,
+                observed_at,
+                freshness,
+                "kernel-reported",
+            ),
+            Err(reason) => unknown(
+                reason,
+                "cumulative-kernel-counters",
+                EvidenceSource::Procfs,
+                observed_at,
+                freshness,
+            ),
+        };
+    }
+}
+
+fn parse_diskstats(input: &str) -> Result<BTreeMap<String, DiskIoCounters>, UnknownReason> {
+    let mut result = BTreeMap::new();
+    for line in input.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if result.len() >= MAX_DEVICES {
+            return Err(UnknownReason::Invalid);
+        }
+        let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+        if fields.len() < 14 {
+            return Err(UnknownReason::Invalid);
+        }
+        let major = parse_counter(fields[0])?;
+        let minor = parse_counter(fields[1])?;
+        let name = fields[2];
+        if name.is_empty() || name.len() > 128 || !name.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(UnknownReason::Invalid);
+        }
+        // Validate future kernel fields as counters even though this API only
+        // publishes the stable first eleven fields.
+        let values = fields[3..]
+            .iter()
+            .map(|value| parse_counter(value))
+            .collect::<Result<Vec<_>, _>>()?;
+        let key = format!("{major}:{minor}");
+        let counters = DiskIoCounters {
+            reads_completed: values[0],
+            reads_merged: values[1],
+            sectors_read_512: values[2],
+            milliseconds_reading: values[3],
+            writes_completed: values[4],
+            writes_merged: values[5],
+            sectors_written_512: values[6],
+            milliseconds_writing: values[7],
+            ios_in_progress: values[8],
+            milliseconds_doing_io: values[9],
+            weighted_milliseconds_doing_io: values[10],
+        };
+        if result.insert(key, counters).is_some() {
+            return Err(UnknownReason::Invalid);
+        }
+    }
+    if result.is_empty() {
+        return Err(UnknownReason::Invalid);
+    }
+    Ok(result)
+}
+
+fn parse_counter(value: &str) -> Result<u64, UnknownReason> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(UnknownReason::Invalid);
+    }
+    value.parse().map_err(|_| UnknownReason::Overflow)
 }
 
 fn parse_mountinfo(
@@ -1259,6 +1397,83 @@ mod tests {
         discover_linux_storage(&sys, &proc, &capacity, observed_at_unix_ms + 1000, 5000).unwrap()
     }
 
+    #[test]
+    fn diskstats_counters_are_bound_to_major_minor_and_unknowns_are_explicit() {
+        let (sys, procfs) = fixture_roots();
+        let snapshot =
+            discover_linux_storage(&sys, &procfs, &BTreeMap::new(), 123_000, 5_000).unwrap();
+        let dm = snapshot
+            .devices
+            .iter()
+            .find(|device| device.name == "dm-0")
+            .unwrap();
+        let counters = dm.io_counters.value.as_ref().unwrap();
+        assert_eq!(counters.reads_completed, 200);
+        assert_eq!(counters.reads_merged, 4);
+        assert_eq!(counters.sectors_read_512, 500);
+        assert_eq!(counters.writes_completed, 70);
+        assert_eq!(counters.sectors_written_512, 800);
+        assert_eq!(counters.ios_in_progress, 2);
+        assert_eq!(dm.io_counters.source, EvidenceSource::Procfs);
+        assert_eq!(dm.io_counters.observed_at_unix_ms, 123_000);
+
+        let diskstats = procfs.join("diskstats");
+        fs::remove_file(&diskstats).unwrap();
+        let missing =
+            discover_linux_storage(&sys, &procfs, &BTreeMap::new(), 124_000, 5_000).unwrap();
+        assert!(missing
+            .devices
+            .iter()
+            .all(|device| { device.io_counters.unknown_reason == Some(UnknownReason::Missing) }));
+
+        fs::write(
+            &diskstats,
+            b"259 0 nvme0n1 1 not-a-counter 3 4 5 6 7 8 9 10 11\n",
+        )
+        .unwrap();
+        let malformed =
+            discover_linux_storage(&sys, &procfs, &BTreeMap::new(), 125_000, 5_000).unwrap();
+        assert!(malformed
+            .devices
+            .iter()
+            .all(|device| { device.io_counters.unknown_reason == Some(UnknownReason::Invalid) }));
+
+        fs::write(
+            &diskstats,
+            concat!(
+                "259 0 nvme0n1 1 2 3 4 5 6 7 8 9 10 11\n",
+                "259 0 duplicate 1 2 3 4 5 6 7 8 9 10 11\n"
+            ),
+        )
+        .unwrap();
+        let duplicate =
+            discover_linux_storage(&sys, &procfs, &BTreeMap::new(), 125_500, 5_000).unwrap();
+        assert!(duplicate
+            .devices
+            .iter()
+            .all(|device| { device.io_counters.unknown_reason == Some(UnknownReason::Invalid) }));
+
+        fs::write(
+            &diskstats,
+            b"259 0 nvme0n1 18446744073709551616 2 3 4 5 6 7 8 9 10 11\n",
+        )
+        .unwrap();
+        let overflow =
+            discover_linux_storage(&sys, &procfs, &BTreeMap::new(), 126_000, 5_000).unwrap();
+        assert!(overflow
+            .devices
+            .iter()
+            .all(|device| { device.io_counters.unknown_reason == Some(UnknownReason::Overflow) }));
+
+        fs::write(&diskstats, b"8 0 sda 1 2 3 4 5 6 7 8 9 10 11\n").unwrap();
+        let unmatched =
+            discover_linux_storage(&sys, &procfs, &BTreeMap::new(), 127_000, 5_000).unwrap();
+        assert!(unmatched.devices.iter().all(|device| {
+            device.io_counters.unknown_reason == Some(UnknownReason::NotCollected)
+        }));
+        fs::remove_dir_all(sys.parent().unwrap()).unwrap();
+    }
+
     #[derive(Clone, Default)]
     struct FakeStatvfsSource(Rc<RefCell<Vec<PathBuf>>>);
 
@@ -1357,6 +1572,14 @@ mod tests {
             .expect("fixture block device is included");
         assert_eq!(device.capacity_bytes.value, Some(80_000 * 512));
         assert!(device.backing_topology_known);
+        assert_eq!(
+            device
+                .io_counters
+                .value
+                .as_ref()
+                .map(|counters| counters.sectors_read_512),
+            Some(500)
+        );
         assert_eq!(snapshot.io_pressure.some_avg10_percent.value, Some(125));
 
         let pressure = procfs.join("pressure/io");

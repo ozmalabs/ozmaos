@@ -17,6 +17,9 @@ The current snapshot includes:
 - block device major/minor, size converted from the kernel's 512-byte sector
   count, logical and physical block sizes, removable/rotational flags, direct
   partition parentage, and sysfs `slaves` names for backing relationships;
+- per-device cumulative read/write operations, merged operations, 512-byte
+  sectors, elapsed I/O times and in-flight count from `/proc/diskstats`, joined
+  to sysfs devices by major/minor rather than transient device names;
 - mount IDs, device numbers, decoded mount points and roots, filesystem type,
   source, mount options, and superblock options from mountinfo;
 - total/free/available bytes and inode counts from caller-supplied statvfs
@@ -58,15 +61,20 @@ cargo test -p ozmad linux_storage_discovery --lib
 
 The configured collector tests verify that mount preflight completes before
 the fake statvfs source is called, block and pressure records are included,
-and a missing pressure file remains explicitly unknown. Snapshot freshness
-uses the shortest configured pool TTL; each statvfs sample uses the shortest
-TTL among policies naming its mount.
+and missing, unreadable, malformed, or oversized pressure files remain
+explicitly unknown. Diskstats fixture checks cover major/minor mapping,
+missing/malformed/overflow samples, duplicate major:minor rows, and unmatched devices. The counters are
+cumulative snapshots: the API derives no rates or workload/filesystem
+attribution from one sample. Snapshot freshness uses the shortest configured
+pool TTL; each statvfs sample uses the shortest TTL among policies naming its
+mount.
 
 ## Remaining work
 
 This is a read-only runtime collector and snapshot scaffold, not a qualified
 storage graph. Filesystem feature discovery, transport and failure-domain
-details, health telemetry, and diskstats/I/O attribution are not implemented.
+details, health telemetry, and interval-rate or workload-level I/O attribution
+are not implemented.
 Network filesystem reachability has only the injected interface described
 below; no protocol backend or namespace-entry adapter is implemented. There is
 no persistent observation store, graph CLI, host-facing inventory API, or peer

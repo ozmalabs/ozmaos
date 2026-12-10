@@ -381,8 +381,10 @@ observable evidence, and recovery action.
 The Linux discovery scaffold has fixture-injectable sysfs/procfs roots and a
 configured collector that samples only root-policy mountpoints with read-only
 `statvfs`. Runtime snapshots include block geometry, mount options and I/O
-pressure, with provenance/freshness and explicit unknowns for missing or invalid
-fields. Fixture tests do not inspect the current host's devices or mounts. See
+pressure, and per-device cumulative `/proc/diskstats` counters joined by
+major/minor, with provenance/freshness and explicit unknowns for missing or
+invalid fields. One counter sample does not establish I/O rates or workload
+attribution. Fixture tests do not inspect the current host's devices or mounts. See
 the [Linux storage discovery scaffold](storage-discovery-linux.md) for its API,
 fixture command and remaining work.
 
