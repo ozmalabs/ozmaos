@@ -159,3 +159,17 @@ A local six-boot run with the refresh passed and validates as development-only:
 Its provisional kernel, test signer, synthetic app authority, and boot
 appraisal limitations still apply. Hosted reruns for the pushed refresh are
 pending.
+
+## Protected status appraisal join (model-only)
+
+The opt-in `AppraisedStatusSubscription` model wraps an activated status
+subscription and checks an `AppraisedBoot` against the caller-pinned subject,
+boot/session, device, active generation/artifact, measurement, Control revision,
+and transition receipt before accepting or exposing a snapshot. It also
+requires protected mode, current revocation, and a current validity interval.
+Tests cover generation mismatch, expiry, the inclusive validity boundary,
+flexible mode, and revoked evidence rejected during appraisal.
+
+This joins two local models only. It does not wire the facade into the runtime
+broker, authenticate the caller-pinned context, or establish hardware-backed
+measurements, an independent appraisal authority, or production revocation.
