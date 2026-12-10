@@ -46,6 +46,11 @@ namespace.
 
 ## Startup and recovery
 
+Catalog validation and state recovery happen during broker startup. Entries
+marked for autostart launch only after the local broker socket is bound and
+the request handler is ready to accept requests. This lets an app's provider
+connect as soon as its process starts without racing listener initialization.
+
 The Supervisor opens its durable session authority, loads the catalog, pins the
 signer, opens the signer-bound replay journal, and recovers the singleton
 launcher before serving app routes. The replay journal is stored at

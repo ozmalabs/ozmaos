@@ -110,6 +110,25 @@ impl BrokerListener {
         A: RequestAuthorizer,
         H: RequestHandler<A::Context>,
     {
+        self.run_with_ready(shutdown, authorizer, handler, || Ok(()))
+    }
+
+    /// Serve requests after invoking `ready` on the request-handling thread.
+    /// The socket is already bound, authorization and handler state are ready,
+    /// and the accept loop begins immediately after the callback returns.
+    pub fn run_with_ready<A, H, F>(
+        &self,
+        shutdown: &AtomicBool,
+        authorizer: &mut A,
+        handler: &mut H,
+        ready: F,
+    ) -> io::Result<()>
+    where
+        A: RequestAuthorizer,
+        H: RequestHandler<A::Context>,
+        F: FnOnce() -> io::Result<()>,
+    {
+        ready()?;
         while !shutdown.load(Ordering::Acquire) {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
@@ -462,6 +481,56 @@ mod tests {
         shutdown.store(true, Ordering::Release);
         server.join().unwrap();
         drop(client);
+        drop(listener);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ready_callback_runs_on_request_thread_before_client_requests_are_served() {
+        let dir = private_dir("ready-callback");
+        let path = dir.join("broker.sock");
+        let listener = Arc::new(BrokerListener::bind(&path, Duration::from_millis(500)).unwrap());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let listener_ready = Arc::new(AtomicBool::new(false));
+        let launch_started = Arc::new(AtomicBool::new(false));
+        let run_listener = Arc::clone(&listener);
+        let run_shutdown = Arc::clone(&shutdown);
+        let run_ready = Arc::clone(&listener_ready);
+        let server = thread::spawn(move || {
+            run_listener
+                .run_with_ready(&run_shutdown, &mut Deny, &mut MustNotRun, || {
+                    run_ready.store(true, Ordering::Release);
+                    ready_tx.send(()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "readiness receiver closed")
+                    })
+                })
+                .unwrap();
+        });
+
+        let launch_ready = Arc::clone(&listener_ready);
+        let launch_started_flag = Arc::clone(&launch_started);
+        let app_host = thread::spawn(move || {
+            ready_rx.recv().unwrap();
+            assert!(launch_ready.load(Ordering::Acquire));
+            let mut client = UnixStream::connect(&path).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+            send_request(&mut client);
+            let mut prefix = [0_u8; 4];
+            client.read_exact(&mut prefix).unwrap();
+            let mut response = vec![0; u32::from_be_bytes(prefix) as usize];
+            client.read_exact(&mut response).unwrap();
+            let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+            assert_eq!(response["result"]["Err"], "denied");
+            launch_started_flag.store(true, Ordering::Release);
+        });
+        app_host.join().unwrap();
+        assert!(launch_started.load(Ordering::Acquire));
+
+        shutdown.store(true, Ordering::Release);
+        server.join().unwrap();
         drop(listener);
         fs::remove_dir_all(dir).unwrap();
     }

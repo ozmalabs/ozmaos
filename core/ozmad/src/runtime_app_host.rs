@@ -49,6 +49,7 @@ pub struct RuntimeAppHost<P> {
     launcher: Option<TrustedAppLauncher>,
     policy: Option<P>,
     sessions: SessionAuthority,
+    autostart_app_ids: Vec<String>,
 }
 
 impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
@@ -69,6 +70,7 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
             launcher: None,
             policy: None,
             sessions,
+            autostart_app_ids: Vec::new(),
         }
     }
 
@@ -101,6 +103,7 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
             launcher: Some(launcher),
             policy: Some(policy),
             sessions,
+            autostart_app_ids: Vec::new(),
         })
     }
 
@@ -192,6 +195,52 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
         status_capabilities_enabled: bool,
         public_http_capabilities_enabled: bool,
     ) -> io::Result<RuntimeAppHost<CatalogLaunchPolicy>> {
+        Self::load_system_with_provider_capabilities_and_services_mode(
+            sessions,
+            workload_capabilities_enabled,
+            log_capabilities_enabled,
+            collaboration_capabilities_enabled,
+            generation_management_capabilities_enabled,
+            status_capabilities_enabled,
+            public_http_capabilities_enabled,
+            true,
+        )
+    }
+
+    /// Validate and recover the optional system catalog without launching
+    /// autostart entries. The caller must invoke [`Self::launch_autostart`]
+    /// only after the broker request loop is ready to serve those apps.
+    pub fn load_system_with_provider_capabilities_and_services_deferred(
+        sessions: SessionAuthority,
+        workload_capabilities_enabled: bool,
+        log_capabilities_enabled: bool,
+        collaboration_capabilities_enabled: bool,
+        generation_management_capabilities_enabled: bool,
+        status_capabilities_enabled: bool,
+        public_http_capabilities_enabled: bool,
+    ) -> io::Result<RuntimeAppHost<CatalogLaunchPolicy>> {
+        Self::load_system_with_provider_capabilities_and_services_mode(
+            sessions,
+            workload_capabilities_enabled,
+            log_capabilities_enabled,
+            collaboration_capabilities_enabled,
+            generation_management_capabilities_enabled,
+            status_capabilities_enabled,
+            public_http_capabilities_enabled,
+            false,
+        )
+    }
+
+    fn load_system_with_provider_capabilities_and_services_mode(
+        sessions: SessionAuthority,
+        workload_capabilities_enabled: bool,
+        log_capabilities_enabled: bool,
+        collaboration_capabilities_enabled: bool,
+        generation_management_capabilities_enabled: bool,
+        status_capabilities_enabled: bool,
+        public_http_capabilities_enabled: bool,
+        launch_autostart: bool,
+    ) -> io::Result<RuntimeAppHost<CatalogLaunchPolicy>> {
         let shared_sessions = sessions.clone();
         let result = Self::load_system_inner(
             sessions,
@@ -201,6 +250,7 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
             generation_management_capabilities_enabled,
             status_capabilities_enabled,
             public_http_capabilities_enabled,
+            launch_autostart,
         );
         if result.is_err() {
             shared_sessions.disable();
@@ -216,6 +266,7 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
         generation_management_capabilities_enabled: bool,
         status_capabilities_enabled: bool,
         public_http_capabilities_enabled: bool,
+        launch_autostart: bool,
     ) -> io::Result<RuntimeAppHost<CatalogLaunchPolicy>> {
         let owner_uid = unsafe { libc::geteuid() };
         let state_dir = Path::new(APP_STATE_DIR);
@@ -269,14 +320,26 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
             specs,
             launch_policy,
         )?;
-        for app_id in autostart {
-            match host.launch(&app_id) {
+        host.autostart_app_ids = autostart;
+        if launch_autostart {
+            host.launch_autostart()?;
+        }
+        Ok(host)
+    }
+
+    /// Launch only the catalog entries explicitly marked for autostart.
+    /// This is idempotent: a failed launch disables the shared session
+    /// authority, and no entry is attempted again by a repeated call.
+    pub fn launch_autostart(&mut self) -> io::Result<()> {
+        let app_ids = std::mem::take(&mut self.autostart_app_ids);
+        for app_id in app_ids {
+            match self.launch(&app_id) {
                 Ok(pid) => eprintln!(
                     "ozmad-app-host: catalog validation passed; autostart launch returned success app_id={app_id} pid={pid}"
                 ),
                 Err(error) => {
-                    let _ = host.shutdown(Duration::from_secs(2));
-                    host.sessions.disable();
+                    let _ = self.shutdown(Duration::from_secs(2));
+                    self.sessions.disable();
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         format!("configured app {app_id} failed autostart: {error}"),
@@ -284,7 +347,7 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
                 }
             }
         }
-        Ok(host)
+        Ok(())
     }
 
     /// Clone this exact authority into the broker authorizer.

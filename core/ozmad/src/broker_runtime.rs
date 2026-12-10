@@ -789,13 +789,11 @@ pub fn run_local_runtime_listener(
     ozmafs: RuntimeOzmaFs<'_>,
     admission: Option<&mut LocalAdmissionController<RuntimeMonotonicClock>>,
     backend: Option<&mut dyn crate::workload::WorkloadBackend>,
+    ready_tx: std::sync::mpsc::SyncSender<()>,
 ) -> io::Result<()> {
     crate::broker_health::ensure_runtime_directories(RUNTIME_DIR)?;
     let listener =
         crate::broker_listener::BrokerListener::bind(SOCKET_PATH, Duration::from_secs(2))?;
-    eprintln!(
-        "ozmad-broker: owner-UID read-only health socket ready; app access follows catalog and session policy"
-    );
     let mut authorizer = RuntimeAuthorizer::new(config.owner_uid, config.sessions);
     let handler = match (admission, backend) {
         (Some(admission), Some(backend)) => {
@@ -861,7 +859,17 @@ pub fn run_local_runtime_listener(
     if let (Some(manager), Some(policy)) = (ozmafs.generation_manager, ozmafs.generation_policy) {
         handler = handler.with_generation_management(manager, policy);
     }
-    listener.run(shutdown, &mut authorizer, &mut handler)
+    listener.run_with_ready(shutdown, &mut authorizer, &mut handler, || {
+        eprintln!(
+            "ozmad-broker: owner-UID read-only health socket ready; app access follows catalog and session policy"
+        );
+        ready_tx.send(()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "app host readiness receiver closed",
+            )
+        })
+    })
 }
 
 #[cfg(test)]
