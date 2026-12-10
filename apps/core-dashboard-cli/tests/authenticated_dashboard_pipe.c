@@ -16,6 +16,7 @@ typedef struct {
     unsigned char *body;
     DWORD length;
     char request_id[65];
+    const char *operation;
 } Request;
 
 static int read_exact(HANDLE h, unsigned char *p, DWORD n) {
@@ -157,9 +158,13 @@ static void close_request(Request *request) {
     free(request->body);
     request->body = NULL;
     if (request->pipe != INVALID_HANDLE_VALUE) {
+        printf("fixture-request-disconnect=%s\n", request->operation ? request->operation : "unknown");
+        fflush(stdout);
         DisconnectNamedPipe(request->pipe);
         CloseHandle(request->pipe);
         request->pipe = INVALID_HANDLE_VALUE;
+        printf("fixture-request-closed=%s\n", request->operation ? request->operation : "unknown");
+        fflush(stdout);
     }
 }
 
@@ -217,6 +222,9 @@ static int begin_request(const wchar_t *pipe_name, HANDLE child, PSID expected_s
     }
     memcpy(request->request_id, id, 64);
     request->request_id[64] = 0;
+    request->operation = operation;
+    printf("fixture-request-received=%s pid=%lu\n", operation, (unsigned long)client_pid);
+    fflush(stdout);
     return 1;
 }
 
@@ -230,8 +238,11 @@ static int respond(Request *request, const char *result_json) {
     unsigned char prefix[4] = {(unsigned char)(length >> 24),
         (unsigned char)(length >> 16), (unsigned char)(length >> 8),
         (unsigned char)length};
-    return write_all(request->pipe, prefix, 4) &&
+    int ok = write_all(request->pipe, prefix, 4) &&
         write_all(request->pipe, (const unsigned char *)response, length);
+    printf("fixture-response=%s result=%s\n", request->operation ? request->operation : "unknown", ok ? "written" : "failed");
+    fflush(stdout);
+    return ok;
 }
 
 static int serve_status(const wchar_t *pipe, HANDLE child, PSID sid) {
@@ -256,8 +267,10 @@ static int request_settings_put(const wchar_t *pipe, HANDLE child, PSID sid,
     char *state = read_text_file(state_path, SETTINGS_MAX_VALUE + 256u);
     int ok = 0;
     if (!shape_ok) {
+        printf("fixture-settings-put=invalid-request\n"); fflush(stdout);
         ok = respond(&req, "{\"Err\":\"denied\"}");
     } else if (value_bytes > SETTINGS_MAX_VALUE) {
+        printf("fixture-settings-put=oversized\n"); fflush(stdout);
         ok = respond(&req, "{\"Err\":\"resource_exhausted\"}");
     } else if (!state) {
         char record[512];
@@ -265,6 +278,8 @@ static int request_settings_put(const wchar_t *pipe, HANDLE child, PSID sid,
             "request_id=%s\nrevision=1\nkey=dashboard.view\nvalue={\"density\":\"compact\"}\n",
             req.request_id);
         ok = n > 0 && (size_t)n < sizeof(record) && write_text_file(state_path, record);
+        printf("fixture-settings-put=commit-lost-reply result=%s error=%lu\n", ok ? "committed" : "failed", (unsigned long)GetLastError());
+        fflush(stdout);
         /* Deliberately drop this committed reply; the child must retry exactly. */
         *replayed = 0;
     } else {
@@ -275,6 +290,8 @@ static int request_settings_put(const wchar_t *pipe, HANDLE child, PSID sid,
             n = snprintf(result, sizeof(result),
                 "{\"Ok\":{\"request_id\":\"%s\",\"revision\":1}}", req.request_id);
             ok = n > 0 && (size_t)n < sizeof(result) && respond(&req, result);
+            printf("fixture-settings-put=receipt-replay result=%s\n", ok ? "replied" : "failed");
+            fflush(stdout);
             *replayed = 1;
         } else {
             ok = respond(&req, "{\"Err\":\"conflict\"}");
