@@ -323,15 +323,29 @@ fn valid_pool_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
-fn valid_absolute_mountpoint(value: &str) -> bool {
+pub(crate) fn valid_absolute_mountpoint(value: &str) -> bool {
     let path = Path::new(value);
-    path.is_absolute()
-        && path.components().all(|component| {
+    if !path.is_absolute()
+        || !path.components().all(|component| {
             matches!(
                 component,
                 std::path::Component::RootDir | std::path::Component::Normal(_)
             )
         })
+    {
+        return false;
+    }
+    // Path::components collapses repeated separators and a trailing slash.
+    // Require one spelling so textual policy comparisons cannot treat aliases
+    // as distinct pool mappings.
+    let mut canonical = String::from("/");
+    for component in path.components().skip(1) {
+        if canonical.len() > 1 {
+            canonical.push('/');
+        }
+        canonical.push_str(&component.as_os_str().to_string_lossy());
+    }
+    canonical == value
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1337,11 +1351,22 @@ mod tests {
         alias.accounting_pool_id = "pool-data-alias".into();
         assert!(matches!(
             LinuxSnapshotStoragePoolProvider::new(&stale_snapshot).observe_pools(
-                &[policy, alias],
+                &[policy.clone(), alias],
                 122_500,
                 80
             ),
             Err(StoragePoolObservationError::DuplicateMountpoint(_))
+        ));
+
+        let mut noncanonical = policy;
+        noncanonical.mountpoint = "/data//with space/".into();
+        assert!(matches!(
+            LinuxSnapshotStoragePoolProvider::new(&stale_snapshot).observe_pools(
+                &[noncanonical],
+                122_500,
+                80
+            ),
+            Err(StoragePoolObservationError::InvalidPolicy)
         ));
     }
 

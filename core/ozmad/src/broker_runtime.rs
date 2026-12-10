@@ -23,7 +23,7 @@ use crate::broker_services::{
     ItemStoreAccessPolicy, LocalGenerationManagementGrant, SettingsAccessPolicy,
 };
 use crate::linux_storage_discovery::{
-    LinuxSnapshotStoragePoolProvider, LinuxStorageSnapshotCollector,
+    valid_absolute_mountpoint, LinuxSnapshotStoragePoolProvider, LinuxStorageSnapshotCollector,
     StoragePoolObservationProvider, StoragePoolPolicy,
 };
 use crate::ozmafs::{DurableOpenLeaseManager, LocalItemStore};
@@ -334,16 +334,8 @@ pub fn load_root_storage_pool_policies(
     let mut pools = BTreeMap::new();
     let mut mountpoints = std::collections::BTreeSet::new();
     for entry in config.pools {
-        let mountpoint = Path::new(&entry.mountpoint);
-        let safe_mountpoint = mountpoint.is_absolute()
-            && mountpoint.components().all(|component| {
-                matches!(
-                    component,
-                    std::path::Component::RootDir | std::path::Component::Normal(_)
-                )
-            });
         if !valid_storage_scope_token(&entry.accounting_pool_id)
-            || !safe_mountpoint
+            || !valid_absolute_mountpoint(&entry.mountpoint)
             || entry.max_observation_age_ms == 0
             || !mountpoints.insert(entry.mountpoint.clone())
             || pools
@@ -1569,6 +1561,7 @@ mod tests {
 
         for invalid in [
             br#"{"format":1,"pools":[{"accounting_pool_id":"pool-main","mountpoint":"/srv/../etc","reserved_headroom_bytes":0,"max_observation_age_ms":5000}]}"#.as_slice(),
+            br#"{"format":1,"pools":[{"accounting_pool_id":"pool-main","mountpoint":"/srv//data/","reserved_headroom_bytes":0,"max_observation_age_ms":5000}]}"#.as_slice(),
             br#"{"format":1,"pools":[{"accounting_pool_id":"pool-main","mountpoint":"/srv/data","reserved_headroom_bytes":0,"max_observation_age_ms":0}]}"#.as_slice(),
             br#"{"format":1,"pools":[{"accounting_pool_id":"pool-a","mountpoint":"/srv/data","reserved_headroom_bytes":0,"max_observation_age_ms":5000},{"accounting_pool_id":"pool-b","mountpoint":"/srv/data","reserved_headroom_bytes":0,"max_observation_age_ms":5000}]}"#.as_slice(),
         ] {
