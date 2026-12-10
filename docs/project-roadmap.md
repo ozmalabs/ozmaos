@@ -263,16 +263,23 @@ The work ledger records their evidence and remaining gates.
 - The 2N boot-source probe now has passing signed HTTP and HTTPS cases using
   locally built EDK2 stable202502 OVMF. Both fetched the 27,026,744-byte UKI
   with no disk attached and emitted Secure Boot and slot A guest markers. The
-  current HTTP report is `/tmp/ozmaos-httpboot-current-2026-12-10/httpboot-report.json`
-  (SHA-256 `b65815d469fe50a80c51977e380a8ff432422eec3799820e1953fbcf0185f99c`);
-  HTTPS report is `/tmp/ozmaos-httpboot-https-current-2026-12-10/httpboot-report.json`
-  (SHA-256 `6ffbe59858cb8a2c06201eeef092d6b55dedb073bbf7f07abe720c27ec9ad6b5`).
-  A post-sign mutation at byte 4096 was fetched fully over HTTP, rejected by
-  firmware with `Access Denied`, and produced no guest markers; report
-  `/tmp/ozmaos-httpboot-tamper-2026-12-10/httpboot-report.json` (SHA-256
-  `6678fbf0fcca67f7c7cbc75d4133c40efb8c021b711beaad97b0b35d66cb81c8`). These
-  remain development cases with a local test CA and provisional kernel. Wrong-signer and TLS CA/hostname negative cases, installation, anti-rollback,
-  offline fallback and physical firmware remain open.
+  current HTTP report is `/tmp/ozmaos-httpboot-wrong-signer-http-positive-2026-12-10/httpboot-report.json`
+  (SHA-256 `fcf836bbb1eeb49f36b39b5f3a450eb14cee5101d51357bd2fe4b82c949f3b00`);
+  HTTPS report is `/tmp/ozmaos-httpboot-wrong-signer-https-positive-2026-12-10/httpboot-report.json`
+  (SHA-256 `09847b982dc1f3b437734f0c0d9e07e9c76261f7a7f265d12a0880984adc393e`).
+  Post-sign mutation at byte 4096 was fetched fully over HTTP and HTTPS,
+  rejected by firmware with `Access Denied`, and produced no guest markers.
+  Reports: HTTP `/tmp/ozmaos-httpboot-wrong-signer-http-tamper-2026-12-10/httpboot-report.json`
+  (SHA-256 `2eaae94560fb0c4e11ec56d6f35bf41cc27458fb6c2f2a4a4a8756c08018da93`)
+  and HTTPS `/tmp/ozmaos-httpboot-wrong-signer-https-tamper-2026-12-10/httpboot-report.json`
+  (SHA-256 `148a02a03d3ac91f0c8dc4338062e8e5548a5235cd4addbe343022465bee3236`).
+  A wrong-signer UKI signed with a fresh untrusted test certificate was fully
+  fetched over HTTP and rejected before guest init; report
+  `/tmp/ozmaos-httpboot-wrong-signer-verified-2026-12-10/httpboot-report.json`
+  (SHA-256 `68587125abd02d2ad9556d52f5536dc2ea18667417dd2a64dc1be04a09cdf16e`).
+  These remain development cases with a local test CA and provisional kernel.
+  Wrong-CA/hostname/redirect HTTPS cases, installation, anti-rollback, offline
+  fallback and physical firmware remain open.
 - Filesystem checkpoint targets now reclaim private `.staging-*` directories
   left by interrupted exports when reopening under the exclusive target lock,
   then sync the target directory. The new regression and all seven focused

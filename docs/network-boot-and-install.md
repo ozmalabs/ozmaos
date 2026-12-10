@@ -165,15 +165,22 @@ firmware CA database for HTTPS attempts. QEMU `8.2.2` performed a successful
 HTTP HEAD and complete GET of the 27,026,744-byte signed UKI. Guest markers
 `secureboot-state=1` and `ozmaos-secureboot-selected-slot=A` were observed with
 no local disk attached. The updated-harness report is
-`/tmp/ozmaos-httpboot-current-2026-12-10/httpboot-report.json` (SHA-256
-`b65815d469fe50a80c51977e380a8ff432422eec3799820e1953fbcf0185f99c`).
+`/tmp/ozmaos-httpboot-wrong-signer-http-positive-2026-12-10/httpboot-report.json` (SHA-256
+`fcf836bbb1eeb49f36b39b5f3a450eb14cee5101d51357bd2fe4b82c949f3b00`).
 The current harness also has a negative mode that flips one byte after
 validating the signed input, serves the mutated UKI, and requires both a full
 network GET and firmware rejection before guest init. Offset 4096 was rejected
 with `Access Denied` and no guest markers; report
-`/tmp/ozmaos-httpboot-tamper-2026-12-10/httpboot-report.json` (SHA-256
-`6678fbf0fcca67f7c7cbc75d4133c40efb8c021b711beaad97b0b35d66cb81c8`). This
-is one HTTP post-sign-tamper case; wrong-signer rejection remains open.
+`/tmp/ozmaos-httpboot-wrong-signer-http-tamper-2026-12-10/httpboot-report.json` (SHA-256
+`2eaae94560fb0c4e11ec56d6f35bf41cc27458fb6c2f2a4a4a8756c08018da93`). This
+is one HTTP post-sign-tamper case. A separate wrong-signer test generated an
+unsigned copy of the same UKI, signed it with a fresh self-signed RSA-2048 test
+certificate, verified that certificate locally, and confirmed it does not
+verify against the firmware's trusted SnakeOil certificate. OVMF fetched the
+full 27,026,512-byte wrong-signer UKI over HTTP, then returned `Access Denied`
+with no guest markers. Report
+`/tmp/ozmaos-httpboot-wrong-signer-verified-2026-12-10/httpboot-report.json`
+(SHA-256 `68587125abd02d2ad9556d52f5536dc2ea18667417dd2a64dc1be04a09cdf16e`).
 
 The first HTTPS attempt reached a successful HEAD but failed before GET.
 EDK2 reuses its TLS connection between these requests; the Python server's
@@ -181,17 +188,18 @@ default HTTP/1.0 response closed that connection. Setting the local server to
 HTTP/1.1 keep-alive resolved the failure. The TLS-enabled OVMF then fetched the
 complete 27,026,744-byte UKI over HTTPS, and the guest emitted
 `secureboot-state=1` and `ozmaos-secureboot-selected-slot=A`. The validated
-report is `/tmp/ozmaos-httpboot-https-current-2026-12-10/httpboot-report.json`
+report is `/tmp/ozmaos-httpboot-wrong-signer-https-positive-2026-12-10/httpboot-report.json`
 (SHA-256
-`6ffbe59858cb8a2c06201eeef092d6b55dedb073bbf7f07abe720c27ec9ad6b5`).
+`09847b982dc1f3b437734f0c0d9e07e9c76261f7a7f265d12a0880984adc393e`).
 The test uses a local CA and IP SAN. It establishes an HTTPS development guest
 case, not CA policy qualification or the full 2N matrix. A separate HTTPS
 post-sign-tamper case used the same TLS-enabled OVMF and CA, fetched the full
 UKI over HEAD and GET, and received firmware `Access Denied` before guest init.
-Its report is `/tmp/ozmaos-httpboot-https-tamper-2026-12-10/httpboot-report.json`
-(SHA-256 `ac6198f06e004c66109b0f1a846f778033e61d74bdcdbf609dac38e1245c5a89`).
-Wrong-signer network images, installation, anti-rollback, offline fallback, and
-physical firmware remain open.
+Its report is `/tmp/ozmaos-httpboot-wrong-signer-https-tamper-2026-12-10/httpboot-report.json`
+(SHA-256 `148a02a03d3ac91f0c8dc4338062e8e5548a5235cd4addbe343022465bee3236`).
+Wrong-CA, hostname, and redirect HTTPS policy tests, B/recovery images,
+installation, anti-rollback, offline fallback, and physical firmware remain
+open.
 
 ## Non-goals
 

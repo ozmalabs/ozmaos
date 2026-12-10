@@ -20,8 +20,11 @@ if result not in ("passed", "blocked"):
 if report.get("evidence_level") != ("guest-tested" if result == "passed" else "attempted"):
     fail("evidence level does not match report result")
 expected = report.get("expected_outcome", "boot")
-if expected not in ("boot", "firmware-reject"):
+if expected not in ("boot", "firmware-reject", "wrong-signer"):
     fail("unexpected expected_outcome")
+expected_rejection_kind = {"firmware-reject": "tampered", "wrong-signer": "wrong-signer"}.get(expected)
+if report.get("rejection_kind") != expected_rejection_kind:
+    fail("rejection_kind does not match expected_outcome")
 if report.get("network", {}).get("local_disk_attached") is not False:
     fail("HTTP Boot report must explicitly record no local disk")
 mode = report.get("network", {}).get("mode")
@@ -34,7 +37,7 @@ if report.get("network", {}).get("http_boot_client_class") != "HTTPClient":
     fail("report must identify the UEFI HTTP Boot DHCP client class")
 if result == "passed" and expected == "boot" and report.get("guest_markers") != ["secureboot-state=1", "ozmaos-secureboot-selected-slot=A"]:
     fail("passed reports require Secure Boot and selected-slot guest markers")
-if result == "passed" and expected == "firmware-reject" and report.get("guest_markers"):
+if result == "passed" and expected in ("firmware-reject", "wrong-signer") and report.get("guest_markers"):
     fail("passed firmware-rejection reports cannot contain guest markers")
 uki_bytes = report.get("uki", {}).get("bytes")
 complete_fetch = any(
@@ -76,9 +79,9 @@ for key in ("kernel", "uki"):
     data = path.read_bytes()
     if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
         fail(f"{key} artifact digest/size mismatch")
-if expected == "firmware-reject":
-    if not report.get("signed_uki") or report.get("tamper_offset") is None or report.get("secureboot_rejection_observed") is not True:
-        fail("firmware-rejection report must bind a tamper offset and observed rejection")
+if expected in ("firmware-reject", "wrong-signer"):
+    if not report.get("signed_uki") or report.get("secureboot_rejection_observed") is not True:
+        fail("firmware-rejection report must bind a signed UKI and observed rejection")
     signed_item = report["signed_uki"]
     signed_path = Path(signed_item.get("path", ""))
     if not signed_path.is_file():
@@ -86,10 +89,25 @@ if expected == "firmware-reject":
     signed_data = signed_path.read_bytes()
     if signed_item.get("bytes") != len(signed_data) or signed_item.get("sha256") != hashlib.sha256(signed_data).hexdigest():
         fail("signed_uki artifact digest/size mismatch")
-    if report.get("signed_uki", {}).get("sha256") == report.get("uki", {}).get("sha256"):
-        fail("firmware-rejection report must distinguish signed source from transmitted UKI")
+    if expected == "firmware-reject":
+        if report.get("tamper_offset") is None:
+            fail("tampered-image report must bind a tamper offset")
+        if signed_item.get("sha256") == report.get("uki", {}).get("sha256"):
+            fail("tampered-image report must distinguish signed source from transmitted UKI")
+    else:
+        if report.get("tamper_offset") is not None:
+            fail("wrong-signer report cannot record a byte tamper")
+        signer = report.get("wrong_signer_certificate", {})
+        signer_path = Path(signer.get("path", ""))
+        if not signer_path.is_file():
+            fail(f"missing retained wrong-signer certificate: {signer_path}")
+        signer_data = signer_path.read_bytes()
+        if signer.get("bytes") != len(signer_data) or signer.get("sha256") != hashlib.sha256(signer_data).hexdigest():
+            fail("wrong-signer certificate digest/size mismatch")
+        if signer.get("sha256") == report.get("firmware", {}).get("test_certificate", {}).get("sha256"):
+            fail("wrong-signer certificate must differ from the firmware test certificate")
 else:
-    if report.get("tamper_offset") is not None or report.get("secureboot_rejection_observed"):
+    if report.get("tamper_offset") is not None or report.get("secureboot_rejection_observed") or report.get("wrong_signer_certificate"):
         fail("normal boot report cannot claim tampering or Secure Boot rejection")
 for key in ("code", "vars_template", "test_certificate"):
     item = report.get("firmware", {}).get(key, {})
