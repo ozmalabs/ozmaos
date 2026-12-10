@@ -57,8 +57,9 @@ import sys
 pathlib.Path(sys.argv[1]).write_text(json.dumps({
     "manifest_version": 1,
     "app_id": "org.ozmaos.qemu-admitted-workload-e2e",
-    "required_capabilities": ["org.ozma.status.read"],
+    "required_capabilities": [],
     "optional_capabilities": [
+        "org.ozma.status.read",
         "org.ozma.workload.submit",
         "org.ozma.workload.get",
         "org.ozma.workload.stop",
