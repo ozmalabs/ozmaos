@@ -212,14 +212,28 @@ post-sign-tamper case used the same TLS-enabled OVMF and CA, fetched the full
 UKI over HEAD and GET, and received firmware `Access Denied` before guest init.
 Its report is `/tmp/ozmaos-httpboot-wrong-signer-https-tamper-2026-12-10/httpboot-report.json`
 (SHA-256 `148a02a03d3ac91f0c8dc4338062e8e5548a5235cd4addbe343022465bee3236`).
-Hostname and redirect HTTPS policy tests, B/recovery images,
-installation, anti-rollback, cached/local offline fallback, and physical
-firmware remain open. An independent HTTP outage probe used the HTTP Boot
+Hostname and redirect HTTPS policy tests, B/recovery network images,
+production installation policy, anti-rollback, cached/local offline fallback,
+and physical firmware remain open. A separate QEMU development subcase booted a
+signed installer UKI over UEFI HTTP Boot with Secure Boot enabled. The guest
+verified an empty virtual disk, wrote and hashed a prebuilt signed A/B disk
+image, and then a network-disconnected boot selected installed A. The retained
+report is
+`/tmp/ozmaos-network-install-qemu-http-2026-12-10/network-install-report.json`
+(SHA-256 `470c2451ce6052da2934f59f47f78d54a916d901978cb4b0fa7b06f54bbd2281`).
+This only exercises a prebuilt-image writer and local-A boot; it is not a
+general-purpose installer, production install policy, or B update/rollback
+test. In its report, target-disk and NIC attachment flags describe the QEMU
+runner configuration; the empty-target, verified-write, Secure Boot and
+selected-generation markers come from retained guest logs. See
+[the QEMU network-install probe](network-install-qemu-dev.md).
+
+An independent HTTP outage probe used the HTTP Boot
 enabled EDK2 firmware, observed an `HTTPClient` DHCP request and the advertised
 option 67 URI, then kept the HTTP server unavailable. OVMF made no complete UKI
 fetch and guest init did not run. This is firmware-observed fail-closed
 behavior for a diskless HTTP Boot attempt; it does not exercise an in-guest
-offline policy, a cached image, local fallback, or network installation. Its
+offline policy, a cached image or local fallback. Its
 report is `/tmp/ozmaos-httpboot-server-unavailable-2026-12-10/httpboot-report.json`
 (SHA-256 `7f121778cea0a7b0b48bc956a480c04729f10bf4bf06b93476f794a3a5d0d178`).
 
