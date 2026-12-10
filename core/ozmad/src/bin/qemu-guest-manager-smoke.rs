@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "start" => {
             let mut guest = QemuGuestManager::start(config)?;
             let deadline = Instant::now() + Duration::from_secs(30);
-            let marker = "hypervisor_guest_boot=passed";
+            let marker = "ozmad-broker: owner-UID read-only health socket ready";
             loop {
                 if fs::read_to_string(guest.serial_log_path())
                     .unwrap_or_default()
