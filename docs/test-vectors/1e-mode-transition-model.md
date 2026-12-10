@@ -45,6 +45,7 @@ deny the mode change. No policy implicitly wipes global data.
 | V6 claimed state mismatch | Make the latest verified `to` differ from claim mode or active generation, or remove appraisal. | Reject the claim. |
 | V7 data policy | Exercise retain, reseal, and deny policy outcomes. | Retain and reseal are explicit allowed model policies; deny leaves the transition denied. Never perform an implicit global wipe. |
 | V8 return to protected | Change from development to protected for generation B with current appraisal; then test stale appraisal and appraisal for generation A. | Accept only fresh appraisal for B; reject stale or wrong-generation evidence. |
+| V9 protected active-generation change | Activate generation A → B while remaining in protected mode; report claim active generation B with an appraisal for A, then with stale appraisal for B. | Reject both claims. Every protected claim, including protected-to-protected activation, requires fresh appraisal coverage for the claimed active generation. |
 
 Passing these vectors is `model-tested` only. The SDK structural checker is not
 Control enforcement or a cryptographic verifier. The joined local receipt

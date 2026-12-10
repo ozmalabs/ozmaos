@@ -190,6 +190,13 @@ impl Transition {
 
 impl Claim {
     fn validate(&self, data_policy: DataPolicy) -> Result<(), Error> {
+        if self.mode == "protected"
+            && (!self.appraised
+                || !self.appraisal_fresh
+                || self.appraised_generation != Some(self.active_generation))
+        {
+            return Err(Error::ProtectedNeedsFreshAppraisal);
+        }
         let mut ids = std::collections::HashSet::new();
         for transition in &self.transitions {
             if !ids.insert(transition.id) {
@@ -966,6 +973,34 @@ mod tests {
         );
         claim.appraisal_fresh = true;
         claim.appraised_generation = Some("A");
+        assert_eq!(
+            claim.validate(DataPolicy::Retain),
+            Err(Error::ProtectedNeedsFreshAppraisal)
+        );
+    }
+
+    #[test]
+    fn protected_claim_requires_fresh_appraisal_for_active_generation_after_activation() {
+        let transition = transition(
+            Kind::Activation,
+            State {
+                mode: "protected",
+                generation: "A",
+            },
+            State {
+                mode: "protected",
+                generation: "B",
+            },
+        );
+        let mut claim = claim("protected", "B", transition);
+        assert!(claim.validate(DataPolicy::Retain).is_ok());
+        claim.appraised_generation = Some("A");
+        assert_eq!(
+            claim.validate(DataPolicy::Retain),
+            Err(Error::ProtectedNeedsFreshAppraisal)
+        );
+        claim.appraised_generation = Some("B");
+        claim.appraisal_fresh = false;
         assert_eq!(
             claim.validate(DataPolicy::Retain),
             Err(Error::ProtectedNeedsFreshAppraisal)
