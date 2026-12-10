@@ -106,7 +106,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install QEMU development build inputs
-        run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 linux-image-generic linux-headers-generic linux-headers-6.8.0-31-generic=6.8.0-31.31 binutils mtools dosfstools sbsigntool ovmf systemd-ukify systemd-boot-efi python3-pefile
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 linux-image-generic linux-headers-generic linux-headers-aws binutils mtools dosfstools sbsigntool ovmf systemd-ukify systemd-boot-efi python3-pefile
       - name: Install musl Rust target
         run: rustup target add x86_64-unknown-linux-musl
       # check.sh exercises the opt-in rusqlite feature on the host; the
@@ -290,9 +290,26 @@ jobs:
           set -euo pipefail
           release="$OZMA_PROVISIONAL_KERNEL_RELEASE"
           matching_headers="/usr/src/linux-headers-$release"
-          mismatched_headers=/usr/src/linux-headers-6.8.0-31-generic
           test -r "$OZMA_QEMU_KERNEL"
           test -f "$matching_headers/Module.symvers"
+          matching_crc="$(awk '$2 == "module_layout" { print $1; exit }' "$matching_headers/Module.symvers")"
+          test -n "$matching_crc"
+          mismatched_headers=""
+          while IFS= read -r candidate; do
+            candidate_release="$(cat "$candidate/include/config/kernel.release" 2>/dev/null || true)"
+            candidate_crc="$(awk '$2 == "module_layout" { print $1; exit }' "$candidate/Module.symvers" 2>/dev/null || true)"
+            if [[ -n "$candidate_release" && "$candidate_release" != "$release" && \
+                  -n "$candidate_crc" && "$candidate_crc" != "$matching_crc" ]]; then
+              mismatched_headers="$candidate"
+              break
+            fi
+          done < <(find /usr/src -mindepth 1 -maxdepth 1 -type d -name 'linux-headers-*' -print | sort -Vr)
+          if [[ -z "$mismatched_headers" ]]; then
+            echo "no installed header tree has a release and module_layout CRC distinct from $release" >&2
+            exit 1
+          fi
+          echo "matching_headers=$matching_headers release=$release module_layout_crc=$matching_crc"
+          echo "mismatched_headers=$mismatched_headers release=$(cat "$mismatched_headers/include/config/kernel.release") module_layout_crc=$(awk '$2 == "module_layout" { print $1; exit }' "$mismatched_headers/Module.symvers")"
           test -f "$mismatched_headers/Module.symvers"
           build_out="$RUNNER_TEMP/ozmaos-kernel-module-build"
           test ! -e "$build_out"

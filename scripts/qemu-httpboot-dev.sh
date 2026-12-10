@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+KERNEL="${OZMA_QEMU_KERNEL:-}"
+QEMU="${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}"
+OUT="${OZMA_HTTPBOOT_OUT:-$(mktemp -d /tmp/ozmaos-httpboot.XXXXXX)}"
+PORT="${OZMA_HTTPBOOT_PORT:-18080}"
+BOOT_TIMEOUT="${OZMA_HTTPBOOT_SECONDS:-25}"
+CODE="${OZMA_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd}"
+VARS="${OZMA_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd}"
+CERT="${OZMA_SECUREBOOT_TEST_CERT:-/usr/share/ovmf/PkKek-1-snakeoil.pem}"
+[[ -n "$KERNEL" && -r "$KERNEL" ]] || { echo 'Set readable OZMA_QEMU_KERNEL' >&2; exit 2; }
+for f in "$CODE" "$VARS" "$CERT"; do [[ -r "$f" ]] || { echo "missing input $f" >&2; exit 2; }; done
+for t in "$QEMU" sbverify timeout python3; do command -v "$t" >/dev/null || { echo "missing tool $t" >&2; exit 2; }; done
+for t in dnsmasq ip sudo; do command -v "$t" >/dev/null || { echo "missing tool $t" >&2; exit 2; }; done
+[[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1024 && PORT <= 65535 )) || { echo 'invalid OZMA_HTTPBOOT_PORT' >&2; exit 2; }
+mkdir -p "$OUT/secureboot-artifacts"
+OUT="$(cd "$OUT" && pwd)"
+ART="$OUT/secureboot-artifacts"
+UKI="${OZMA_HTTPBOOT_UKI:-}"
+if [[ -n "$UKI" ]]; then
+  [[ -r "$UKI" ]] || { echo "unreadable OZMA_HTTPBOOT_UKI: $UKI" >&2; exit 2; }
+  cp "$UKI" "$ART/A.efi"
+  UKI="$ART/A.efi"
+  sbverify --cert "$CERT" "$UKI" >"$OUT/secureboot-local.log" 2>&1
+else
+  for t in cargo rustup cpio busybox musl-gcc readelf sbsign openssl; do command -v "$t" >/dev/null || { echo "missing tool $t" >&2; exit 2; }; done
+  OZMA_QEMU_KERNEL="$KERNEL" OZMA_QEMU_BOOT_SECONDS="${OZMA_QEMU_BOOT_SECONDS:-12}" OZMA_SECUREBOOT_OUT="$ART" OZMA_OVMF_CODE="$CODE" OZMA_OVMF_VARS="$VARS" QEMU_SYSTEM_X86_64="$QEMU" "$ROOT/scripts/qemu-secureboot-slots-dev.sh" >"$OUT/secureboot-local.log" 2>&1
+  UKI="$ART/A.efi"
+fi
+[[ -s "$UKI" ]] || { echo 'signed A.efi missing' >&2; exit 1; }
+
+URL="http://192.0.2.1:$PORT/A.efi"
+TAP="ozmh${BASHPID}"
+DNSMASQ_PID=""
+SERVER=""
+cleanup() {
+  [[ -z "$DNSMASQ_PID" ]] || { sudo -n kill "$DNSMASQ_PID" 2>/dev/null || true; wait "$DNSMASQ_PID" 2>/dev/null || true; }
+  [[ -z "$SERVER" ]] || { kill "$SERVER" 2>/dev/null || true; wait "$SERVER" 2>/dev/null || true; }
+  sudo -n ip link delete "$TAP" 2>/dev/null || true
+}
+trap cleanup EXIT
+sudo -n ip tuntap add dev "$TAP" mode tap user "$(id -u)"
+sudo -n ip address add 192.0.2.1/24 dev "$TAP"
+sudo -n ip link set dev "$TAP" up
+python3 -u - "$ART" "$PORT" "$OUT/http-access.jsonl" <<'PY' >"$OUT/http-server.log" 2>&1 &
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import json, sys
+root, port, log = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        name = self.path.split('?', 1)[0].lstrip('/')
+        p = root / name
+        if name != 'A.efi' or not p.is_file():
+            self.send_error(404); status, size = 404, 0
+        else:
+            body = p.read_bytes(); self.send_response(200)
+            self.send_header('Content-Type', 'application/efi')
+            self.send_header('Content-Length', str(len(body))); self.end_headers()
+            self.wfile.write(body); status, size = 200, len(body)
+        with log.open('a') as f: f.write(json.dumps({'method':'GET','path':self.path,'status':status,'bytes':size})+'\n')
+    def log_message(self, *args): pass
+ThreadingHTTPServer(('192.0.2.1', port), H).serve_forever()
+PY
+SERVER=$!
+touch "$OUT/http-access.jsonl"
+for _ in $(seq 1 50); do python3 - "$PORT" <<'PY' && break || sleep .1
+import socket, sys
+s=socket.socket()
+try: s.connect(('192.0.2.1', int(sys.argv[1])))
+except OSError: raise SystemExit(1)
+finally: s.close()
+PY
+done
+kill -0 "$SERVER" 2>/dev/null || { cat "$OUT/http-server.log" >&2; exit 1; }
+sudo -n dnsmasq --no-daemon --keep-in-foreground --user="$(id -un)" --interface="$TAP" --bind-interfaces \
+  --listen-address=192.0.2.1 --dhcp-range=192.0.2.10,192.0.2.20,255.255.255.0,1h \
+  --dhcp-option="option:bootfile-name,$URL" \
+  --log-dhcp --log-facility="$OUT/dnsmasq.log" &
+DNSMASQ_PID=$!
+sleep 0.2
+kill -0 "$DNSMASQ_PID" 2>/dev/null || { cat "$OUT/dnsmasq.log" >&2; exit 1; }
+cp "$VARS" "$OUT/httpboot-vars.fd"
+set +e
+timeout "${BOOT_TIMEOUT}s" "$QEMU" -machine q35,smm=on,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m 768 -smp 2 \
+  -global driver=cfi.pflash01,property=secure,value=on \
+  -drive "if=pflash,format=raw,unit=0,readonly=on,file=$CODE" \
+  -drive "if=pflash,format=raw,unit=1,file=$OUT/httpboot-vars.fd" \
+  -netdev "tap,id=net0,ifname=$TAP,script=no,downscript=no" -device e1000,netdev=net0 \
+  -nographic -no-reboot >"$OUT/httpboot.qemu.log" 2>&1
+RC=$?
+set -e
+if [[ -n "$DNSMASQ_PID" ]]; then
+  sudo -n kill "$DNSMASQ_PID" 2>/dev/null || true
+  wait "$DNSMASQ_PID" 2>/dev/null || true
+  DNSMASQ_PID=""
+fi
+if [[ -n "$SERVER" ]]; then
+  kill "$SERVER" 2>/dev/null || true
+  wait "$SERVER" 2>/dev/null || true
+  SERVER=""
+fi
+python3 - "$ROOT" "$OUT" "$KERNEL" "$UKI" "$QEMU" "$CODE" "$VARS" "$CERT" "$PORT" "$RC" <<'PY'
+import hashlib, json, platform, subprocess, sys
+from pathlib import Path
+root,out,kernel,uki,qemu,code,vars_,cert=map(Path,sys.argv[1:9]); port=int(sys.argv[9]); rc=int(sys.argv[10])
+def file(p):
+ b=p.read_bytes(); return {'path':str(p),'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+def version(args): return subprocess.run(args,check=True,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT).stdout.splitlines()[0]
+qemu_log=(out/'httpboot.qemu.log').read_text(errors='replace')
+rows=[json.loads(s) for s in (out/'http-access.jsonl').read_text().splitlines() if s]
+size=uki.stat().st_size
+fetch=any(x.get('path')=='/A.efi' and x.get('status')==200 and x.get('bytes')==size for x in rows)
+markers=[m for m in ['secureboot-state=1','ozmaos-secureboot-selected-slot=A'] if m in qemu_log]
+passed=rc==124 and fetch and len(markers)==2
+failures=[]
+if rc!=124: failures.append(f'QEMU exited with status {rc}, expected observation timeout 124')
+if not fetch: failures.append('HTTP server observed no complete GET of the signed UKI')
+if len(markers)!=2: failures.append('guest init did not emit both expected Secure Boot and selected-slot markers')
+if 'PXE-E99' in qemu_log: failures.append('firmware selected PXEv4 and reported PXE-E99 while handling the HTTP URI as an NBP filename')
+r={'schema':'ozmaos-qemu-uefi-httpboot-report/1','result':'passed' if passed else 'blocked','evidence_level':'guest-tested' if passed else 'attempted','claim':'OVMF fetched a test-signed UKI over HTTP with no local disk attached; Secure Boot was enabled and guest init was observed.' if passed else 'No HTTP Boot success claim: this run records the firmware/network behavior and why the guest did not boot.','failure_reasons':failures,'limitations':['HTTP only; no HTTPS/TLS confidentiality or CA, hostname, or redirect enforcement claim.','No network installation, persistent state, anti-rollback, production keys, or physical firmware qualification.'],'source_revision':subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip(),'host':platform.platform(),'qemu_version':version([str(qemu),'--version']),'firmware':{'code':file(code),'vars_template':file(vars_),'test_certificate':file(cert)},'kernel':file(kernel),'uki':file(uki),'runner_script':file(root/'scripts/qemu-httpboot-dev.sh'),'report_validator':file(root/'scripts/validate-qemu-httpboot-report.py'),'network':{'mode':'qemu-tap-dnsmasq-http','boot_url':f'http://192.0.2.1:{port}/A.efi','dhcp_option':'67 Bootfile-Name carrying an HTTP URI','local_disk_attached':False,'firmware_log_selects_pxe_v4':'PXE-E99' in qemu_log},'guest_markers':markers,'qemu_exit_status':rc,'http_access_requests':rows,'qemu_log':file(out/'httpboot.qemu.log'),'http_access_log':file(out/'http-access.jsonl'),'dhcp_log':file(out/'dnsmasq.log'),'secureboot_local_log':file(out/'secureboot-local.log'),'output_dir':str(out)}
+(out/'httpboot-report.json').write_text(json.dumps(r,indent=2)+'\n')
+PY
+python3 "$ROOT/scripts/validate-qemu-httpboot-report.py" "$OUT/httpboot-report.json"
+RESULT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["result"])' "$OUT/httpboot-report.json")"
+if [[ "$RESULT" != passed ]]; then
+  echo "result=blocked OVMF HTTP Boot probe; inspect retained report and logs"
+  echo "report=$OUT/httpboot-report.json"
+  exit 1
+fi
+echo "result=passed OVMF HTTP Boot development probe"
+echo "report=$OUT/httpboot-report.json"

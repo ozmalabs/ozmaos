@@ -390,15 +390,49 @@ fn bundle_digest(artifact: &QemuVmArtifact) -> Result<String, WorkloadError> {
 }
 
 fn digest_file(path: &Path) -> Result<String, WorkloadError> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o222 != 0
-    {
+    if !path.is_absolute() {
         return Err(WorkloadError::Backend(
-            "VM input is not locally immutable".into(),
+            "VM input path must be absolute".into(),
         ));
+    }
+    let owner_uid = unsafe { libc::geteuid() };
+    let components = path.components().collect::<Vec<_>>();
+    let mut current = PathBuf::new();
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::Normal(_) => {
+                current.push(component.as_os_str());
+            }
+            _ => {
+                return Err(WorkloadError::Backend(
+                    "VM input path contains a non-canonical component".into(),
+                ));
+            }
+        }
+        let metadata = fs::symlink_metadata(&current)?;
+        if metadata.file_type().is_symlink() {
+            return Err(WorkloadError::Backend(
+                "VM input path traverses a symbolic link".into(),
+            ));
+        }
+        if index + 1 == components.len() {
+            if !metadata.is_file() || metadata.uid() != owner_uid || metadata.mode() & 0o222 != 0 {
+                return Err(WorkloadError::Backend(
+                    "VM input is not a locally owned immutable file".into(),
+                ));
+            }
+        } else if !metadata.is_dir()
+            || (metadata.uid() != owner_uid && metadata.uid() != 0)
+            || (metadata.mode() & 0o022 != 0
+                && !(metadata.uid() == 0 && metadata.mode() & 0o1000 != 0))
+        {
+            return Err(WorkloadError::Backend(
+                "VM input path has an untrusted directory".into(),
+            ));
+        }
+    }
+    if components.is_empty() {
+        return Err(WorkloadError::Backend("VM input path is empty".into()));
     }
     let bytes = fs::read(path)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
@@ -476,9 +510,13 @@ mod tests {
 
     #[test]
     fn local_bundle_digest_pins_all_guest_inputs() {
+        use std::os::unix::fs::symlink;
         let (root, artifact) = artifact_fixture();
         assert_eq!(artifact.digest().len(), 64);
         artifact.verify().unwrap();
+        let linked_root = root.join("linked-root");
+        symlink(&root, &linked_root).unwrap();
+        assert!(digest_file(&linked_root.join("kernel")).is_err());
         fs::set_permissions(&artifact.initramfs, fs::Permissions::from_mode(0o644)).unwrap();
         fs::write(&artifact.initramfs, b"changed after registration").unwrap();
         assert!(artifact.verify().is_err());

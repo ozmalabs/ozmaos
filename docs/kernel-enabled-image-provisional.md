@@ -32,9 +32,10 @@ build provenance requirements in 0B or the forced-kernel session in 2B.
 
 The hosted Core workflow also runs a separate module-loader probe. It builds a
 harmless unsigned module against the highest installed `/boot/vmlinuz-*` kernel
-that has its exact matching headers, and against Ubuntu 24.04's pinned
-`6.8.0-31` generic headers, whose
-`Module.symvers` must have a different `module_layout` CRC. QEMU must load and
+that has its exact matching headers, and against the highest installed
+different kernel-flavor headers (the workflow installs generic and AWS header
+metapackages). The negative header tree must expose a different kernel release
+and `module_layout` CRC. QEMU must load and
 unload the matching module and reject the negative module for that CRC
 mismatch. The probe uses QEMU's `max` CPU profile to match the Core development
 boot and records that profile and invocation in the closed report. The report

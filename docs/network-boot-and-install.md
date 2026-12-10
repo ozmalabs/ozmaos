@@ -144,6 +144,26 @@ Record firmware version, CA and URL policy, DHCP mode, image digests, guest
 markers and the exact negative result. QEMU evidence is guest-tested only;
 physical firmware and board behavior are a separate qualification.
 
+## Development probe status (2026-12-10)
+
+`scripts/qemu-httpboot-dev.sh` records an attempted test-signed UKI boot over
+HTTP with no local disk, using an isolated TAP network and dnsmasq DHCP option
+67 carrying an HTTP URI. On this host, QEMU `8.2.2` and the installed OVMF
+`OVMF_CODE_4M.snakeoil.fd` negotiated DHCP as
+`PXEClient:Arch:00007:UNDI:003001`; OVMF selected `UEFI PXEv4`, reported the
+HTTP URI as its NBP filename, then stopped with `PXE-E99: Unexpected network
+error`. The HTTP server saw no request and guest init markers were absent. The
+report therefore says `blocked` and retains DHCP and serial logs; it does not
+claim an HTTP fetch or a successful 2N case. This finding applies only to that
+firmware build and configuration. A future run must use an OVMF
+build/configuration that exposes UEFI HTTP Boot and verify a complete HTTP GET
+and guest markers before reporting a pass. HTTPS, installation, and the other
+2N cases remain untested. The retained blocked report is
+`/tmp/ozmaos-httpboot-report-final3-2026-12-10/httpboot-report.json`
+(SHA-256 `b2bcbd058cf91668fe09e3bb6f18893e8466c9a47e04ba314545f4fc60b36931`);
+its validator also checks the retained kernel, signed UKI, OVMF inputs, logs,
+runner script, and validator digests.
+
 ## Non-goals
 
 - No claim that every UEFI firmware supports HTTPS Boot or validates

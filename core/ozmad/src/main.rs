@@ -210,6 +210,9 @@ fn reap_orphans() {
 
 const WORKLOAD_BACKEND_CONFIG: &str = "/etc/ozma/workload-backend.json";
 const WORKLOAD_BACKEND_STATE: &str = "/var/lib/ozma/native-workload";
+const QEMU_VM_BACKEND_CONFIG: &str = "/etc/ozma/qemu-vm-backend.json";
+#[cfg(feature = "qemu-smoke")]
+const QEMU_VM_BACKEND_STATE: &str = "/var/lib/ozma/qemu-vm-workloads";
 const RESOURCE_BUDGET_CONFIG: &str = "/etc/ozma/resource-budget.json";
 const MAX_WORKLOAD_BACKEND_CONFIG_BYTES: u64 = 1024 * 1024;
 const LOG_STORE_CONFIG: &str = "/etc/ozma/log-store.json";
@@ -249,6 +252,25 @@ struct NativeBackendConfig {
     uid_range: WorkloadUidRangeConfig,
     limits: ozmad::cgroup_v2::Limits,
     artifacts: Vec<StaticArtifactConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QemuVmBackendConfig {
+    format: u32,
+    enabled: bool,
+    artifacts: Vec<QemuVmArtifactConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QemuVmArtifactConfig {
+    qemu: PathBuf,
+    kernel: PathBuf,
+    initramfs: PathBuf,
+    kernel_cmdline: String,
+    memory_mib: u32,
+    vcpus: u8,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1020,6 +1042,184 @@ fn load_configured_workload_backend() -> io::Result<Option<native_process::Nativ
     .map_err(|error| io::Error::other(error.to_string()))
 }
 
+fn load_configured_qemu_vm_backend(
+) -> io::Result<Option<ozmad::qemu_workload_backend::QemuVmWorkloadBackend>> {
+    #[cfg(not(feature = "qemu-smoke"))]
+    {
+        if read_qemu_vm_backend_config(Path::new(QEMU_VM_BACKEND_CONFIG), 0)?
+            .is_some_and(|config| config.enabled)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "QEMU VM workload backend is available only in qemu-smoke development builds",
+            ));
+        }
+        Ok(None)
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "configured QEMU VM workload backend requires root",
+            ));
+        }
+        let Some(config) = read_qemu_vm_backend_config(Path::new(QEMU_VM_BACKEND_CONFIG), 0)?
+        else {
+            return Ok(None);
+        };
+        if !config.enabled {
+            return Ok(None);
+        }
+
+        let state_dir = Path::new(QEMU_VM_BACKEND_STATE);
+        ensure_trusted_state_directory(state_dir)?;
+        std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))?;
+        let mut artifacts = Vec::with_capacity(config.artifacts.len());
+        for entry in config.artifacts {
+            let artifact = ozmad::qemu_workload_backend::QemuVmArtifact::new(
+                ozmad::qemu_guest_manager::QemuGuestConfig {
+                    id: "config-validation-only".into(),
+                    qemu: entry.qemu,
+                    kernel: entry.kernel,
+                    initramfs: entry.initramfs,
+                    state_root: state_dir.to_path_buf(),
+                    kernel_cmdline: entry.kernel_cmdline,
+                    memory_mib: entry.memory_mib,
+                    vcpus: entry.vcpus,
+                },
+            )
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            artifacts.push(artifact);
+        }
+        ozmad::qemu_workload_backend::QemuVmWorkloadBackend::open(
+            state_dir.join("workloads-v1.json"),
+            artifacts,
+        )
+        .map(Some)
+        .map_err(|error| io::Error::other(error.to_string()))
+    }
+}
+
+fn load_supervisor_workload_backend() -> io::Result<(
+    Box<dyn workload::WorkloadBackend + Send>,
+    &'static str,
+    bool,
+)> {
+    let native = load_configured_workload_backend()?
+        .map(|backend| Box::new(backend) as Box<dyn workload::WorkloadBackend + Send>);
+    let qemu = load_configured_qemu_vm_backend()?
+        .map(|backend| Box::new(backend) as Box<dyn workload::WorkloadBackend + Send>);
+    select_supervisor_workload_backend(native, qemu)
+}
+
+fn select_supervisor_workload_backend(
+    native: Option<Box<dyn workload::WorkloadBackend + Send>>,
+    qemu: Option<Box<dyn workload::WorkloadBackend + Send>>,
+) -> io::Result<(
+    Box<dyn workload::WorkloadBackend + Send>,
+    &'static str,
+    bool,
+)> {
+    match (native, qemu) {
+        (Some(_), Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "native and QEMU VM workload backends cannot both be enabled",
+        )),
+        (Some(backend), None) => Ok((backend, "native_process_cgroup_v2", true)),
+        (None, Some(backend)) => Ok((backend, "qemu_vm_development", false)),
+        (None, None) => Ok((
+            Box::new(workload::UnavailableBackend),
+            "unconfigured",
+            false,
+        )),
+    }
+}
+
+fn read_qemu_vm_backend_config(
+    config_path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<QemuVmBackendConfig>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent_path = config_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent"))?;
+    match std::fs::symlink_metadata(parent_path) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == expected_owner_uid
+                && metadata.mode() & 0o022 == 0 => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "QEMU VM config directory must be root-owned and not group/world writable",
+            ))
+        }
+        Err(error) => return Err(error),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = match options.open(config_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != expected_owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_WORKLOAD_BACKEND_CONFIG_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "QEMU VM config must be a bounded root-owned regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_WORKLOAD_BACKEND_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_WORKLOAD_BACKEND_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "QEMU VM config too large",
+        ));
+    }
+    let config: QemuVmBackendConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid QEMU VM config: {error}"),
+        )
+    })?;
+    if config.format != 1
+        || config.artifacts.len() > 32
+        || (config.enabled && config.artifacts.is_empty())
+        || config.artifacts.iter().any(|artifact| {
+            !artifact.qemu.is_absolute()
+                || !artifact.kernel.is_absolute()
+                || !artifact.initramfs.is_absolute()
+                || artifact.kernel_cmdline.len() > 4096
+                || artifact.kernel_cmdline.as_bytes().contains(&0)
+                || !(64..=4096).contains(&artifact.memory_mib)
+                || !(1..=8).contains(&artifact.vcpus)
+        })
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported QEMU VM config format or values",
+        ));
+    }
+    Ok(Some(config))
+}
+
 fn load_runtime_admission(
     state_dir: &Path,
 ) -> Option<ozmad::admission::LocalAdmissionController<ozmad::broker_runtime::RuntimeMonotonicClock>>
@@ -1265,26 +1465,19 @@ fn run_supervisor() -> io::Result<()> {
     // The backend is selected only by root-owned configuration. App-owned
     // desired records are never startup-reconciled; broker admission handles
     // targeted mutations only when a verified capacity budget is also ready.
-    let (mut workload_backend, workload_backend_name, native_backend_selected): (
-        Box<dyn workload::WorkloadBackend + Send>,
-        &'static str,
-        bool,
-    ) = match load_configured_workload_backend() {
-        Ok(Some(backend)) => (Box::new(backend), "native_process_cgroup_v2", true),
-        Ok(None) => (
-            Box::new(workload::UnavailableBackend),
-            "unconfigured",
-            false,
-        ),
-        Err(error) => {
-            eprintln!("ozmad: workload backend config rejected; launches disabled: {error}");
-            (
-                Box::new(workload::UnavailableBackend),
-                "configuration_rejected",
-                false,
-            )
-        }
-    };
+    let (mut workload_backend, workload_backend_name, native_backend_selected) =
+        match load_supervisor_workload_backend() {
+            Ok(backend) => backend,
+            Err(error) => {
+                eprintln!("ozmad: workload backend config rejected; launches disabled: {error}");
+                (
+                    Box::new(workload::UnavailableBackend)
+                        as Box<dyn workload::WorkloadBackend + Send>,
+                    "configuration_rejected",
+                    false,
+                )
+            }
+        };
     if let Err(error) =
         workload::reconcile_system_owned_once(&mut workload_store, &mut *workload_backend)
     {
@@ -1937,6 +2130,14 @@ mod tests {
         path
     }
 
+    fn write_qemu_vm_backend_config(dir: &std::path::Path, contents: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("qemu-vm-backend.json");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
     fn write_log_store_config(dir: &std::path::Path, contents: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join("log-store.json");
@@ -2369,6 +2570,86 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn qemu_vm_backend_config_is_root_scoped_and_strict() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = unique_test_dir("qemu-vm-backend-config");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = unsafe { libc::geteuid() };
+        assert!(
+            read_qemu_vm_backend_config(&dir.join("missing.json"), owner)
+                .unwrap()
+                .is_none()
+        );
+
+        let valid = r#"{"format":1,"enabled":true,"artifacts":[{"qemu":"/usr/bin/qemu-system-x86_64","kernel":"/var/lib/ozma/vmlinuz","initramfs":"/var/lib/ozma/initramfs.cpio","kernel_cmdline":"console=ttyS0","memory_mib":512,"vcpus":1}]}"#;
+        let path = write_qemu_vm_backend_config(&dir, valid);
+        let parsed = read_qemu_vm_backend_config(&path, owner).unwrap().unwrap();
+        assert!(parsed.enabled);
+        assert_eq!(parsed.artifacts.len(), 1);
+        assert!(read_qemu_vm_backend_config(&path, owner.wrapping_add(1)).is_err());
+
+        let unknown = write_qemu_vm_backend_config(
+            &dir,
+            &valid.replace("\"enabled\":true", "\"enabled\":true,\"admit_apps\":true"),
+        );
+        assert_eq!(
+            read_qemu_vm_backend_config(&unknown, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let invalid_limits =
+            write_qemu_vm_backend_config(&dir, &valid.replace("\"vcpus\":1", "\"vcpus\":0"));
+        assert_eq!(
+            read_qemu_vm_backend_config(&invalid_limits, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let writable = write_qemu_vm_backend_config(&dir, valid);
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            read_qemu_vm_backend_config(&writable, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("qemu-vm-link.json");
+        symlink(&writable, &link).unwrap();
+        assert!(read_qemu_vm_backend_config(&link, owner).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn supervisor_qemu_backend_selection_keeps_app_admission_disabled() {
+        let qemu =
+            select_supervisor_workload_backend(None, Some(Box::new(workload::UnavailableBackend)))
+                .unwrap();
+        assert_eq!(qemu.1, "qemu_vm_development");
+        assert!(!qemu.2);
+
+        let native =
+            select_supervisor_workload_backend(Some(Box::new(workload::UnavailableBackend)), None)
+                .unwrap();
+        assert_eq!(native.1, "native_process_cgroup_v2");
+        assert!(native.2);
+
+        assert_eq!(
+            select_supervisor_workload_backend(
+                Some(Box::new(workload::UnavailableBackend)),
+                Some(Box::new(workload::UnavailableBackend)),
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[cfg(unix)]

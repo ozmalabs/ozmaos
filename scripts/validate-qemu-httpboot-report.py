@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Validate the retained evidence shape for the development HTTP Boot probe."""
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+
+def fail(message: str) -> None:
+    raise SystemExit(message)
+
+
+report_path = Path(sys.argv[1])
+report = json.loads(report_path.read_text(encoding="utf-8"))
+if report.get("schema") != "ozmaos-qemu-uefi-httpboot-report/1":
+    fail("unexpected HTTP Boot report schema")
+result = report.get("result")
+if result not in ("passed", "blocked"):
+    fail("HTTP Boot report result must be passed or blocked")
+if report.get("evidence_level") != ("guest-tested" if result == "passed" else "attempted"):
+    fail("evidence level does not match report result")
+if report.get("network", {}).get("local_disk_attached") is not False:
+    fail("HTTP Boot report must explicitly record no local disk")
+if report.get("network", {}).get("mode") != "qemu-tap-dnsmasq-http":
+    fail("unexpected network mode")
+if report.get("network", {}).get("dhcp_option") != "67 Bootfile-Name carrying an HTTP URI":
+    fail("report must identify DHCP Bootfile-Name URI provisioning")
+if result == "passed" and report.get("guest_markers") != ["secureboot-state=1", "ozmaos-secureboot-selected-slot=A"]:
+    fail("passed reports require Secure Boot and selected-slot guest markers")
+uki_bytes = report.get("uki", {}).get("bytes")
+complete_fetch = any(
+    item.get("path") == "/A.efi"
+    and item.get("status") == 200
+    and item.get("bytes") == uki_bytes
+    for item in report.get("http_access_requests", [])
+)
+if result == "passed" and not complete_fetch:
+    fail("passed reports require a complete HTTP fetch of the UKI")
+if result == "blocked" and complete_fetch:
+    fail("blocked report cannot contain a complete HTTP fetch of the UKI")
+if result == "blocked" and not report.get("failure_reasons"):
+    fail("blocked reports require explicit failure reasons")
+claim = report.get("claim", "").lower()
+limits = " ".join(report.get("limitations", [])).lower()
+if "http" not in claim or "https" not in limits or "installation" not in limits:
+    fail("claim or limitations omit required HTTP-only scope")
+if result == "passed" and "signed uki" not in claim:
+    fail("passed claim must identify the signed UKI")
+for key in ("kernel", "uki"):
+    item = report.get(key, {})
+    path = Path(item.get("path", ""))
+    if not path.is_file():
+        fail(f"missing retained {key} artifact: {path}")
+    data = path.read_bytes()
+    if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
+        fail(f"{key} artifact digest/size mismatch")
+for key in ("code", "vars_template", "test_certificate"):
+    item = report.get("firmware", {}).get(key, {})
+    path = Path(item.get("path", ""))
+    if not path.is_file():
+        fail(f"missing retained OVMF input: {path}")
+    data = path.read_bytes()
+    if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
+        fail(f"OVMF {key} digest/size mismatch")
+for key in ("runner_script", "report_validator"):
+    item = report.get(key, {})
+    path = Path(item.get("path", ""))
+    if not path.is_file():
+        fail(f"missing retained {key}: {path}")
+    data = path.read_bytes()
+    if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
+        fail(f"{key} digest/size mismatch")
+for key in ("qemu_log", "http_access_log", "dhcp_log", "secureboot_local_log"):
+    item = report.get(key, {})
+    path = Path(item.get("path", ""))
+    if not path.is_file():
+        fail(f"missing retained {key}: {path}")
+    data = path.read_bytes()
+    if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
+        fail(f"{key} digest/size mismatch")
+    if not data and not (result == "blocked" and key == "http_access_log"):
+        fail(f"empty retained {key}")
+if result == "blocked":
+    if report.get("guest_markers"):
+        fail("blocked report must not contain guest success markers")
+    if report.get("qemu_exit_status") is None:
+        fail("blocked report must retain the QEMU exit status")
+print(f"valid QEMU UEFI HTTP Boot report ({result})")
