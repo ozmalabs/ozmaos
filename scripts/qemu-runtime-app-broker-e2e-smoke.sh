@@ -309,7 +309,7 @@ catalog = {
         "arguments": [],
         "environment": {},
         "manifest": envelope,
-        "allowed_operations": ["health", "status_read", "settings_get", "settings_put", "ozma_fs_get", "ozma_fs_put", "ozma_fs_open", "ozma_fs_read", "ozma_fs_renew", "ozma_fs_release", "ozma_fs_snapshot", "ozma_fs_committed_feed", "ozma_fs_index_query", "ozma_fs_observe", "ozma_fs_warm", "ozma_fs_residency_read", "ozma_fs_session_open", "ozma_fs_session_join", "ozma_fs_session_propose", "ozma_fs_session_observe", "ozma_fs_session_observe_payloads", "ozma_fs_session_revoke", "ozma_fs_session_close", "ozma_log_append", "ozma_log_tail", "ozma_log_export"],
+        "allowed_operations": ["health", "status_read", "settings_get", "settings_put", "ozma_fs_get", "ozma_fs_put", "ozma_fs_open", "ozma_fs_read", "ozma_fs_renew", "ozma_fs_release", "ozma_fs_snapshot", "ozma_fs_committed_feed", "ozma_fs_index_query", "ozma_fs_observe", "ozma_fs_warm", "ozma_fs_residency_read", "ozma_fs_residency_renew", "ozma_fs_session_open", "ozma_fs_session_join", "ozma_fs_session_propose", "ozma_fs_session_observe", "ozma_fs_session_observe_payloads", "ozma_fs_session_revoke", "ozma_fs_session_close", "ozma_log_append", "ozma_log_tail", "ozma_log_export"],
         "owner": "owner:qemu-broker-e2e",
         "app_instance": "org.ozmaos.qemu-broker-e2e.initramfs",
         "settings": {
@@ -428,7 +428,7 @@ echo 'ozmaos-dev-initramfs: starting ozmad (development image)'
       echo 'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
       echo 'ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed'
       echo 'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
-      echo 'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/read and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
+      echo 'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
       exit 0
     fi
     if /bin/busybox test -f /tmp/ozmafs-broker-e2e-failed; then
@@ -488,7 +488,7 @@ markers=(
   'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
   'ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed'
   'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
-  'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/read and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
+  'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
 )
 for marker in "${markers[@]}"; do
   grep -Fq "$marker" "$QEMU_LOG" || { echo "guest log missing marker: $marker" >&2; cat "$QEMU_LOG" >&2; exit 1; }

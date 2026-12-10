@@ -165,6 +165,24 @@ fn run() -> io::Result<()> {
         .get("token")
         .cloned()
         .ok_or_else(|| invalid("residency warm omitted its lease token"))?;
+    let initial_residency_deadline = warm
+        .get("expires_at_ms")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("residency warm omitted its lease deadline"))?;
+    let residency_renew = exchange(
+        "app-ozmafs-residency-renew",
+        "ozma_fs_residency_renew",
+        json!({"token": residency_token.clone(), "ttl_ms": 20000}),
+    )?;
+    let renewed_residency_deadline = residency_renew
+        .get("deadline_ms")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| invalid("residency renewal omitted its deadline"))?;
+    if renewed_residency_deadline <= initial_residency_deadline {
+        return Err(invalid(
+            "residency renewal did not extend the lease deadline",
+        ));
+    }
     let resident = exchange(
         "app-ozmafs-residency-read",
         "ozma_fs_residency_read",
@@ -175,7 +193,7 @@ fn run() -> io::Result<()> {
         || resident.get("digest") != got.get("digest")
     {
         return Err(invalid(
-            "residency read did not return the verified committed item",
+            "renewed residency read did not return the verified committed item",
         ));
     }
     expect_rejected(

@@ -756,11 +756,15 @@ independent failure-domain, or power-loss claim.
 
 ### Provisional residency QEMU evidence
 
-The signed-app broker smoke now warms the committed item through the broker,
-reads its leased revision and verifies bytes and digest, then confirms release is
-denied when the app lacks that operation grant. Report SHA-256
-`5eb38329c91d36222f67b61a9cc3e7399b59ef2fdbff23e35437a0a770a8f000`; guest-log
-SHA-256 `15915a7543ccd3e163a27c0f484920d54beadda1615e40b5dad282b319f41e7d`.
+The signed-app broker smoke warms the committed item through the broker, renews
+the lease and checks that its deadline advances, reads the leased revision and
+verifies bytes and digest, then confirms release is denied when the app lacks
+that operation grant. Report
+`/tmp/ozmaos-residency-renew-smoke-20261211-final/runtime-app-broker-e2e-report.json`
+SHA-256 `0d48eb405a650f885fc861fa9038fc99c1dc6df4b2b8e1b6c9a5da78b4d44200`;
+guest log
+`/tmp/ozmaos-residency-renew-smoke-20261211-final/qemu-app-broker-e2e.log`
+SHA-256 `672d0d58aea0d8f01a1c1c63479058463ae1aff423bda4eaba238cbbe69b5377`.
 The run uses a provisional kernel and development signer; qualification is
 `none`. It does not test cache revocation or expiry in QEMU.
 

@@ -386,9 +386,10 @@ The work ledger records their evidence and remaining gates.
   `CommitOutcomeUnknown`. Acknowledgements remain model inputs; there
   is no provider integration, actual fencing/effect draining, cross-provider
   rollback, or live relationship continuity.
-- The signed-app provisional QEMU broker smoke now covers residency warm/read
-  with revision, bytes and digest verification, denied residency release when
-  its operation grant is absent, and opt-in local log append replay,
+- The signed-app provisional QEMU broker smoke now covers residency
+  warm/renew/read with deadline advancement and revision, bytes and digest
+  verification, denied residency release when its operation grant is absent,
+  and opt-in local log append replay,
   changed-body conflict, tail and NDJSON export digest. Log-enabled report:
   `/tmp/ozmaos-app-broker-log-e2e-2026-12-09-rerun/runtime-app-broker-e2e-report.json`,
   SHA-256 `21deee25e5a0bbe7156a20dc1db858ea236786726c865b4ae12229a1bac156d9`;
