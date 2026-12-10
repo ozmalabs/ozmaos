@@ -228,6 +228,12 @@ if [ "$slot" = B ]; then
 fi
 mount -t ext4 /dev/vdb /state || { echo state-disk-mount-failed; exec /bin/ozmad; }
 chmod 0700 /state
+status_now=\$(/bin/busybox date +%s 2>/dev/null)
+case "\$status_now" in ''|*[!0-9]*) echo 3b-status-profile-clock-unavailable; exec /bin/ozmad ;; esac
+/bin/busybox sed "s/\"captured_at_ms\":[0-9]*/\"captured_at_ms\":\$((status_now * 1000))/" /etc/ozma/status-profile.json > /etc/ozma/status-profile.json.tmp || { echo 3b-status-profile-refresh-failed; exec /bin/ozmad; }
+chmod 0600 /etc/ozma/status-profile.json.tmp
+mv /etc/ozma/status-profile.json.tmp /etc/ozma/status-profile.json
+echo "3b-status-profile-refreshed-ms=\$((status_now * 1000))"
 if [ "$phase" = active ] && [ ! -e /state/update-journal.json ]; then
   /bin/update-selector-smoke /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
 fi
@@ -407,7 +413,7 @@ done
 for label in after-trial1 after-rollback; do
   echo "${label}_esp_listing_sha256=$(sha256sum "$OUT/$label.mdir" | cut -d' ' -f1)"
 done
-echo "loader_trial_default_sha256=$(sha256sum "$OUT/loader-trial.conf" | cut -d' ' -f1)"
+echo "loader_trial_default_sha256=$(sha256sum "$OUT/loader-after-seed.conf" | cut -d' ' -f1)"
 python3 - "$ROOT" "$OUT" "$KERNEL" "$QEMU" "$OVMF_CODE" "$OVMF_VARS_TEMPLATE" "$SB_CERT" "$SYSTEMD_BOOT" "$UKI_STUB" "$OZMAD" "$SELECTOR_HELPER" "$APP" <<'PY'
 import hashlib
 import json
