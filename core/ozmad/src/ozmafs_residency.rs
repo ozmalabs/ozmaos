@@ -237,6 +237,32 @@ impl LocalResidencyCache {
             }
         }
 
+        // Each ready request may bump the LRU sequence once, and a cache miss
+        // may bump it once more when inserting the verified bytes. Reserve the
+        // worst-case headroom before eviction or insertion so counter
+        // exhaustion cannot leave a partially mutated cache behind.
+        let mut preflight_bytes = request_byte_limit;
+        let mut possible_ready = 0u64;
+        for value in source_values.iter().flatten() {
+            let size = value.bytes.len() as u64;
+            if size <= preflight_bytes {
+                preflight_bytes -= size;
+                possible_ready += 1;
+            }
+        }
+        if possible_ready != 0 {
+            let sequence_steps = possible_ready
+                .checked_mul(2)
+                .and_then(|steps| steps.checked_add(1))
+                .ok_or(ResidencyError::Capacity)?;
+            self.sequence
+                .checked_add(sequence_steps)
+                .ok_or(ResidencyError::Capacity)?;
+            self.next_lease
+                .checked_add(1)
+                .ok_or(ResidencyError::Capacity)?;
+        }
+
         let mut remaining_request_bytes = request_byte_limit;
         let mut ready_bytes = 0u64;
         let mut results = Vec::with_capacity(requests.len());
@@ -355,6 +381,9 @@ impl LocalResidencyCache {
             .get(item)
             .cloned()
             .ok_or(ResidencyError::LeaseDenied)?;
+        self.sequence
+            .checked_add(1)
+            .ok_or(ResidencyError::Capacity)?;
         let bytes = {
             let entry = self
                 .entries
@@ -831,6 +860,69 @@ mod tests {
             cache.read(&token, "session-a", "alice", "a", 2),
             Err(ResidencyError::CacheCorrupt)
         );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn counter_exhaustion_is_preflighted_before_cache_mutation() {
+        let root = root("counter-exhaustion");
+        let mut store = LocalItemStore::open(&root).unwrap();
+        store.put("alice", "a", "a1", 0, b"aaaa").unwrap();
+        store.put("alice", "b", "b1", 0, b"bbbb").unwrap();
+
+        let mut sequence_exhausted = LocalResidencyCache::new(4, 4, 8).unwrap();
+        let initial = sequence_exhausted
+            .warm(&store, "session-a", "alice", &[request("a")], 1, 10, 4)
+            .unwrap();
+        sequence_exhausted
+            .release(&initial.token.unwrap(), "session-a", "alice", 1)
+            .unwrap();
+        let cached_a = CacheKey {
+            owner: "alice".into(),
+            digest: item_digest(&store, "alice", "a"),
+        };
+        let digest_b = item_digest(&store, "alice", "b");
+        sequence_exhausted.sequence = u64::MAX - 2;
+        assert_eq!(
+            sequence_exhausted.warm(&store, "session-a", "alice", &[request("b")], 2, 10, 4,),
+            Err(ResidencyError::Capacity)
+        );
+        assert!(sequence_exhausted.entries.contains_key(&cached_a));
+        assert!(!sequence_exhausted.entries.contains_key(&CacheKey {
+            owner: "alice".into(),
+            digest: digest_b,
+        }));
+        assert!(sequence_exhausted.leases.is_empty());
+
+        let mut lease_id_exhausted = LocalResidencyCache::new(8, 8, 8).unwrap();
+        lease_id_exhausted.next_lease = u64::MAX;
+        assert_eq!(
+            lease_id_exhausted.warm(&store, "session-a", "alice", &[request("a")], 1, 10, 4,),
+            Err(ResidencyError::Capacity)
+        );
+        assert!(lease_id_exhausted.entries.is_empty());
+        assert!(lease_id_exhausted.leases.is_empty());
+        assert_eq!(lease_id_exhausted.sequence, 1);
+
+        let mut read_sequence_exhausted = LocalResidencyCache::new(8, 8, 8).unwrap();
+        let token = read_sequence_exhausted
+            .warm(&store, "session-a", "alice", &[request("a")], 1, 10, 4)
+            .unwrap()
+            .token
+            .unwrap();
+        let key = CacheKey {
+            owner: "alice".into(),
+            digest: item_digest(&store, "alice", "a"),
+        };
+        let last_used = read_sequence_exhausted.entries[&key].last_used;
+        read_sequence_exhausted.sequence = u64::MAX;
+        assert_eq!(
+            read_sequence_exhausted.read(&token, "session-a", "alice", "a", 2),
+            Err(ResidencyError::Capacity)
+        );
+        assert_eq!(read_sequence_exhausted.entries[&key].last_used, last_used);
+
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

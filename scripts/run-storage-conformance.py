@@ -227,6 +227,10 @@ def main() -> int:
     ]
     residency_selectors = [
         (
+            "residency counter exhaustion preserves cache state",
+            "counter_exhaustion_is_preflighted_before_cache_mutation",
+        ),
+        (
             "residency eviction respects reservations held by other callers",
             "another_callers_active_lease_protects_cache_entry_from_eviction",
         ),

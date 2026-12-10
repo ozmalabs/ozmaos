@@ -726,8 +726,11 @@ caller's active lease prevents eviction under global pressure and that scoped
 cache removal leaves authoritative `LocalItemStore` bytes and another owner's
 same-digest cache entry intact. An exact-expiry selector also proves that a
 lease read is denied at its deadline, the expired reservation can be reclaimed
-for another owner, and eviction leaves the source item unchanged. The broker routes have host listener tests and
-C ABI v1.7 transport mappings for operation IDs 17–19, with typed C and C++
+for another owner, and eviction leaves the source item unchanged. Warm and
+leased-read sequence counters are checked before cache mutation, so counter
+exhaustion does not partially evict, insert, or retouch cached entries. The
+broker routes have host listener tests and C ABI v1.7 transport mappings for
+operation IDs 17–19, with typed C and C++
 request helpers. Renewal, remote fetch through the cache, speculative readahead,
 and restart continuity remain absent. QEMU verifies signed-app warm/read and
 denial of release without its operation grant, but not revocation or expiry.
