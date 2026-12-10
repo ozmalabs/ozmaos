@@ -37,6 +37,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Windows Named Pipe fixture build failed' }
 
 cl.exe /nologo /std:c11 /W4 /WX `
   (Join-Path $Root 'apps\core-dashboard-cli\tests\authenticated_dashboard_pipe.c') `
+  Advapi32.lib `
   "/Fo$AuthenticatedBrokerObject" "/Fe:$AuthenticatedBroker"
 if ($LASTEXITCODE -ne 0) { throw 'Authenticated development broker build failed' }
 
