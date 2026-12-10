@@ -294,6 +294,38 @@ Both reports are registered historical artifacts and validate only with
 `--allow-historical`; their exact runner and validator snapshots are preserved
 in the registry.
 
+Three additional HTTP-only wire probes ran with the stable202611 RELEASE CODE
+above (SHA-256
+`95ab184fe27114b2032e0477d63762cfccbd9a6b5f8a6a5782ba5d9299a605e0`). The
+reports strictly validate against the current runner and validator bytes. They
+retain the signed source UKI separately from the served artifact and bind the
+observed HEAD/GET lengths and bytes sent:
+
+- Malformed payload: OVMF received a complete 19-byte `OZMA-MALFORMED-UKI\n`
+  GET after HEAD, then reported `Not Found`; no guest markers appeared. This is
+  a single malformed-image observation, not a general image-format or Secure
+  Boot rejection policy. Report
+  `/tmp/ozmaos-httpboot-wire-malformed-final-2026-12-10/httpboot-report.json`
+  (SHA-256
+  `732eeb556a440df8c126df35db6ed6c6fc5a1cb7acd4b4979690f084c526807f`).
+- Oversized declaration: OVMF received a HEAD response declaring 4,294,967,296
+  bytes and made no GET request or guest start. This does not establish a
+  general firmware size limit. Report
+  `/tmp/ozmaos-httpboot-wire-oversized-final-2026-12-10/httpboot-report.json`
+  (SHA-256
+  `af06e62a0b1d3b057e54eaf27b92842c4e2d6e537d0ae81b0b679c49f16e4156`).
+- Truncated response: OVMF requested the UKI after a matching HEAD, but the
+  server sent 1,048,576 of 27,026,744 declared bytes before closing. OVMF
+  reported an unexpected network error and no guest markers appeared. This
+  does not qualify retry, cache, or offline behavior. Report
+  `/tmp/ozmaos-httpboot-wire-truncated-final-2026-12-10/httpboot-report.json`
+  (SHA-256
+  `a427618acb73735141ea2187cdbb5ffe45ef07d55bf71db1f3334d828b184104`).
+
+These are bounded observations for this HTTP-enabled stable202611 firmware and
+test-signed source image. They do not qualify production image-format policy,
+transport security, retries, offline fallback, or physical firmware.
+
 A separate QEMU development subcase booted a
 signed installer UKI over UEFI HTTP Boot with Secure Boot enabled. The guest
 verified an empty virtual disk, wrote and hashed a prebuilt signed A/B disk

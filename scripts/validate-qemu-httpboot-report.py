@@ -89,12 +89,12 @@ result = report.get("result")
 if result not in ("passed", "blocked"):
     fail("HTTP Boot report result must be passed or blocked")
 expected = report.get("expected_outcome", "boot")
-if expected not in ("boot", "firmware-reject", "wrong-signer", "wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable"):
+if expected not in ("boot", "firmware-reject", "wrong-signer", "wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable", "malformed", "oversized", "truncated"):
     fail("unexpected expected_outcome")
-expected_evidence_level = "attempted" if result != "passed" else ("guest-tested" if report.get("guest_markers") else ("firmware-observed" if expected in ("wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable") else "guest-tested"))
+expected_evidence_level = "attempted" if result != "passed" else ("guest-tested" if report.get("guest_markers") else ("firmware-observed" if expected in ("wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable", "malformed", "oversized", "truncated") else "guest-tested"))
 if report.get("evidence_level") != expected_evidence_level:
     fail("evidence level does not match report result and expected outcome")
-expected_rejection_kind = {"firmware-reject": "tampered", "wrong-signer": "wrong-signer", "wrong-ca": "wrong-ca"}.get(expected)
+expected_rejection_kind = {"firmware-reject": "tampered", "wrong-signer": "wrong-signer", "wrong-ca": "wrong-ca", "malformed": "malformed-image"}.get(expected)
 if report.get("rejection_kind") != expected_rejection_kind:
     fail("rejection_kind does not match expected_outcome")
 if report.get("network", {}).get("local_disk_attached") is not False:
@@ -168,7 +168,7 @@ for field, observed, message in (
         fail(message)
 if result == "passed" and expected == "boot" and report.get("guest_markers") != ["secureboot-state=1", f"ozmaos-secureboot-selected-slot={selected_slot}"]:
     fail("passed reports require Secure Boot and the selected-slot guest marker")
-if result == "passed" and expected in ("firmware-reject", "wrong-signer", "wrong-ca", "server-unavailable") and report.get("guest_markers"):
+if result == "passed" and expected in ("firmware-reject", "wrong-signer", "wrong-ca", "server-unavailable", "malformed", "oversized", "truncated") and report.get("guest_markers"):
     fail("passed firmware-rejection reports cannot contain guest markers")
 uki_bytes = report.get("uki", {}).get("bytes")
 complete_fetch = any(
@@ -176,9 +176,10 @@ complete_fetch = any(
     and item.get("path", "").split("?", 1)[0] == expected_route
     and item.get("status") == 200
     and item.get("bytes") == uki_bytes
+    and (expected not in ("malformed", "oversized", "truncated") or item.get("bytes_sent") == item.get("content_length") == uki_bytes)
     for item in report.get("http_access_requests", [])
 )
-if result == "passed" and expected not in ("wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable") and not complete_fetch:
+if result == "passed" and expected not in ("wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable", "oversized", "truncated") and not complete_fetch:
     fail("passed reports require a complete HTTP fetch of the UKI")
 complete_head = any(
     item.get("method") == "HEAD"
@@ -187,7 +188,7 @@ complete_head = any(
     and item.get("bytes") == uki_bytes
     for item in report.get("http_access_requests", [])
 )
-if result == "passed" and expected not in ("wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable") and not complete_head:
+if result == "passed" and expected not in ("wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable", "oversized") and not complete_head:
     fail("passed reports require a successful HTTP HEAD response before download")
 if report.get("uki_source") == "prebuilt-slot-set":
     inputs = report.get("slot_input_artifacts")
@@ -222,7 +223,7 @@ if historical_entry is None:
             fail("network fetched UKI digest does not match the retained HTTP response")
     elif network.get("fetched_uki_sha256") is not None:
         fail("report claims a UKI digest without a complete selected-route fetch")
-if result == "blocked" and complete_fetch:
+if result == "blocked" and complete_fetch and expected != "malformed":
     fail("blocked report cannot contain a complete HTTP fetch of the UKI")
 if result == "blocked" and not report.get("failure_reasons"):
     fail("blocked reports require explicit failure reasons")
@@ -328,6 +329,55 @@ if expected in ("firmware-reject", "wrong-signer"):
             fail("wrong-signer certificate digest/size mismatch")
         if signer.get("sha256") == report.get("firmware", {}).get("test_certificate", {}).get("sha256"):
             fail("wrong-signer certificate must differ from the firmware test certificate")
+elif expected in ("malformed", "oversized", "truncated"):
+    signed_item = report.get("signed_uki", {})
+    signed_path = Path(signed_item.get("path", ""))
+    if not signed_path.is_file():
+        fail("wire-case report must retain the original signed UKI")
+    signed_data = signed_path.read_bytes()
+    if signed_item.get("bytes") != len(signed_data) or signed_item.get("sha256") != hashlib.sha256(signed_data).hexdigest():
+        fail("wire-case signed source digest/size mismatch")
+    cert_path = Path(report.get("firmware", {}).get("test_certificate", {}).get("path", ""))
+    verified = subprocess.run(["sbverify", "--cert", str(cert_path), str(signed_path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if verified.returncode != 0:
+        fail("wire-case source UKI does not verify against the firmware test certificate")
+    wire = report.get("wire_transfer")
+    required_wire_fields = {"mode", "source_signed_uki", "served_uki", "request_methods", "head_content_lengths", "get_content_lengths", "get_bytes_sent", "complete_get_observed", "configured_oversized_content_length", "configured_truncated_prefix_bytes"}
+    if not isinstance(wire, dict) or set(wire) != required_wire_fields or wire.get("mode") != expected:
+        fail("wire-case transfer report does not match its closed schema")
+    for label, item in (("source_signed_uki", signed_item), ("served_uki", report.get("uki", {}))):
+        path = Path(wire[label].get("path", ""))
+        data = path.read_bytes() if path.is_file() else b""
+        if not path.is_file() or wire[label] != item or item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
+            fail(f"wire-case {label} artifact binding is invalid")
+    selected_rows = [item for item in report.get("http_access_requests", []) if item.get("path", "").split("?", 1)[0] == expected_route]
+    selected_head = [item for item in selected_rows if item.get("method") == "HEAD"]
+    selected_get = [item for item in selected_rows if item.get("method") == "GET"]
+    if wire["request_methods"] != [item.get("method") for item in selected_rows] or wire["head_content_lengths"] != [item.get("content_length") for item in selected_head] or wire["get_content_lengths"] != [item.get("content_length") for item in selected_get] or wire["get_bytes_sent"] != [item.get("bytes_sent") for item in selected_get]:
+        fail("wire-case request accounting does not match retained HTTP access log")
+    if any(not isinstance(item.get("content_length"), int) or not isinstance(item.get("bytes_sent"), int) or item["bytes_sent"] < 0 or item["content_length"] < item["bytes_sent"] for item in selected_rows):
+        fail("wire-case response byte accounting is invalid")
+    if wire["complete_get_observed"] is not any(item.get("status") == 200 and item["bytes_sent"] == item["content_length"] for item in selected_get):
+        fail("wire-case complete GET field does not match observed body transfer")
+    if expected == "malformed":
+        if Path(report["uki"]["path"]).read_bytes() != b"OZMA-MALFORMED-UKI\n":
+            fail("malformed-image report must bind the exact malformed payload")
+        if result == "passed" and (not complete_fetch or report.get("guest_markers")):
+            fail("malformed-image report must bind the exact malformed payload, complete download, and no guest")
+    elif expected == "oversized":
+        if wire["configured_oversized_content_length"] != 4294967296:
+            fail("oversized report must bind the 4 GiB configured length")
+        if result == "passed" and (not any(item.get("status") == 200 and item.get("content_length") == 4294967296 for item in selected_head) or selected_get or report.get("guest_markers")):
+            fail("oversized report must bind the 4 GiB HEAD and absence of body request/guest")
+        if report.get("network", {}).get("fetched_uki_sha256") is not None:
+            fail("oversized report cannot claim a fetched UKI digest")
+    else:
+        if not isinstance(wire["configured_truncated_prefix_bytes"], int) or wire["configured_truncated_prefix_bytes"] <= 0:
+            fail("truncated report must bind a positive configured prefix length")
+        if result == "passed" and (not any(item.get("status") == 200 and 0 < item.get("bytes_sent", 0) < item.get("content_length", 0) for item in selected_get) or report.get("guest_markers")):
+            fail("truncated report must bind a partial response and no guest")
+        if report.get("network", {}).get("fetched_uki_sha256") is not None:
+            fail("truncated report cannot claim a fetched UKI digest")
 else:
     if report.get("tamper_offset") is not None or report.get("secureboot_rejection_observed") or report.get("wrong_signer_certificate"):
         fail("normal boot report cannot claim tampering or Secure Boot rejection")

@@ -281,6 +281,102 @@
           "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         }
       }
+    },
+    "9f8a35fd7981a8abec9bbc55d32bdf236d99fb43d396047757225eca55ada46f": {
+      "source_revision": "e673ade9990c080ed9a3164cedb61bfb6476a151",
+      "runner_script": {
+        "path": "/applications/data/projects/ozmadev/ozmaos/scripts/qemu-httpboot-dev.sh",
+        "bytes": 26243,
+        "sha256": "c71cc2cdc134aea49df38ae7de91fb3ff94b63adc47a7af1073aeda825c4d8f9",
+        "snapshot": "scripts/httpboot-historical-snapshots/runner-c71cc2cdc134aea49df38ae7de91fb3ff94b63adc47a7af1073aeda825c4d8f9.sh",
+        "snapshot_commit": "48e26dc5137929f92fac8bb452d5ae6372afdb67"
+      },
+      "report_validator": {
+        "path": "/applications/data/projects/ozmadev/ozmaos/scripts/validate-qemu-httpboot-report.py",
+        "bytes": 30365,
+        "sha256": "3657daea257348b69a9362929528f6251abe613f0dbd6acb9e30e880455e8edd",
+        "snapshot": "scripts/httpboot-historical-snapshots/validator-3657daea257348b69a9362929528f6251abe613f0dbd6acb9e30e880455e8edd.py",
+        "snapshot_commit": "48e26dc5137929f92fac8bb452d5ae6372afdb67"
+      },
+      "supplemental_artifacts": {
+        "http_server_log": {
+          "path": "http-server.log",
+          "bytes": 1013,
+          "sha256": "b8c3ff2616264b31d8abcace7ede9c68c72eeb47d13084ecf976cd6ebd000016"
+        }
+      }
+    },
+    "f929552ea6638b8d71e77033b5b58eeac353dc97804895b9c332c7e2ed448efa": {
+      "source_revision": "e673ade9990c080ed9a3164cedb61bfb6476a151",
+      "runner_script": {
+        "path": "/applications/data/projects/ozmadev/ozmaos/scripts/qemu-httpboot-dev.sh",
+        "bytes": 26243,
+        "sha256": "c71cc2cdc134aea49df38ae7de91fb3ff94b63adc47a7af1073aeda825c4d8f9",
+        "snapshot": "scripts/httpboot-historical-snapshots/runner-c71cc2cdc134aea49df38ae7de91fb3ff94b63adc47a7af1073aeda825c4d8f9.sh",
+        "snapshot_commit": "48e26dc5137929f92fac8bb452d5ae6372afdb67"
+      },
+      "report_validator": {
+        "path": "/applications/data/projects/ozmadev/ozmaos/scripts/validate-qemu-httpboot-report.py",
+        "bytes": 30365,
+        "sha256": "3657daea257348b69a9362929528f6251abe613f0dbd6acb9e30e880455e8edd",
+        "snapshot": "scripts/httpboot-historical-snapshots/validator-3657daea257348b69a9362929528f6251abe613f0dbd6acb9e30e880455e8edd.py",
+        "snapshot_commit": "48e26dc5137929f92fac8bb452d5ae6372afdb67"
+      },
+      "supplemental_artifacts": {
+        "http_server_log": {
+          "path": "http-server.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      }
+    },
+    "a4e61ff22c1672cd26aca62761075ba84f2173786cfefcc1183a4d89354a1291": {
+      "source_revision": "e673ade9990c080ed9a3164cedb61bfb6476a151",
+      "runner_script": {
+        "path": "/applications/data/projects/ozmadev/ozmaos/scripts/qemu-httpboot-dev.sh",
+        "bytes": 26243,
+        "sha256": "c71cc2cdc134aea49df38ae7de91fb3ff94b63adc47a7af1073aeda825c4d8f9",
+        "snapshot": "scripts/httpboot-historical-snapshots/runner-c71cc2cdc134aea49df38ae7de91fb3ff94b63adc47a7af1073aeda825c4d8f9.sh",
+        "snapshot_commit": "48e26dc5137929f92fac8bb452d5ae6372afdb67"
+      },
+      "report_validator": {
+        "path": "/applications/data/projects/ozmadev/ozmaos/scripts/validate-qemu-httpboot-report.py",
+        "bytes": 30365,
+        "sha256": "3657daea257348b69a9362929528f6251abe613f0dbd6acb9e30e880455e8edd",
+        "snapshot": "scripts/httpboot-historical-snapshots/validator-3657daea257348b69a9362929528f6251abe613f0dbd6acb9e30e880455e8edd.py",
+        "snapshot_commit": "48e26dc5137929f92fac8bb452d5ae6372afdb67"
+      },
+      "supplemental_artifacts": {
+        "http_server_log": {
+          "path": "http-server.log",
+          "bytes": 1013,
+          "sha256": "c0d70c27e0fe5a85471080fc1dc6c9e78371921b6bfdca2697f99df114cb8e9a"
+        }
+      }
+    },
+    "b04581f9e0b4139da45280ced0358f920c22cdcb75240c5e693d80f79dfdcda8": {
+      "source_revision": "e673ade9990c080ed9a3164cedb61bfb6476a151",
+      "runner_script": {
+        "path": "/applications/data/projects/ozmadev/ozmaos/scripts/qemu-httpboot-dev.sh",
+        "bytes": 26243,
+        "sha256": "c71cc2cdc134aea49df38ae7de91fb3ff94b63adc47a7af1073aeda825c4d8f9",
+        "snapshot": "scripts/httpboot-historical-snapshots/runner-c71cc2cdc134aea49df38ae7de91fb3ff94b63adc47a7af1073aeda825c4d8f9.sh",
+        "snapshot_commit": "48e26dc5137929f92fac8bb452d5ae6372afdb67"
+      },
+      "report_validator": {
+        "path": "/applications/data/projects/ozmadev/ozmaos/scripts/validate-qemu-httpboot-report.py",
+        "bytes": 30365,
+        "sha256": "3657daea257348b69a9362929528f6251abe613f0dbd6acb9e30e880455e8edd",
+        "snapshot": "scripts/httpboot-historical-snapshots/validator-3657daea257348b69a9362929528f6251abe613f0dbd6acb9e30e880455e8edd.py",
+        "snapshot_commit": "48e26dc5137929f92fac8bb452d5ae6372afdb67"
+      },
+      "supplemental_artifacts": {
+        "http_server_log": {
+          "path": "http-server.log",
+          "bytes": 0,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      }
     }
   },
   "schema": "ozmaos-httpboot-historical-provenance/1"
