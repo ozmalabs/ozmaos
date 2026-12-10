@@ -100,9 +100,11 @@ exact duplicate, rejects conflicting duplicates, stale sequence/generation,
 and reserved bits without consuming a sequence, then accepts the corrected
 snapshot. Separate live cases reject empty and trailing-length snapshot frames.
 
-This still is not the complete 1A gate. The descriptor is a local development
-fixture, not an SDK-standardized production descriptor. TLS peer identities,
-binding preface, replay guard, and service authorization remain test fixtures;
-they do not establish a production carrier or independent production
-service-side authorization. These tests do not qualify kernel QUIC, 2B, or
-production policy.
+The descriptor bytes are now pinned as an SDK development contract at
+[`status-mapping-v1.md`](../../sdk/c-abi/contracts/status-mapping-v1.md); a Core
+conformance test requires its descriptor octets to match the TLS carrier
+fixture and the pinned SHA-256. This still is not the complete 1A gate. TLS
+peer identities, binding preface, replay guard, and service authorization
+remain test fixtures; they do not establish a production carrier or
+independent production service-side authorization. These tests do not qualify
+kernel QUIC, 2B, or production policy.

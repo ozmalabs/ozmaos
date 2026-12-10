@@ -51,6 +51,10 @@ SELECTORS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "C ABI preserves shared typed broker faults",
         ("cargo", "test", "-p", "ozmaos-sdk-c-abi", "--lib", "provider_statuses_preserve_extended_broker_faults"),
     ),
+    (
+        "SDK status mapping descriptor matches Core carrier bytes",
+        ("cargo", "test", "-p", "ozmad", "--lib", "sdk_status_mapping_descriptor_is_the_core_carrier_fixture"),
+    ),
 )
 
 SOURCES = (
@@ -58,6 +62,10 @@ SOURCES = (
     "core/ozmad/tests/sdk_discovery_admission.rs",
     "core/ozmad/tests/portable_sdk_fake_broker.rs",
     "sdk/c-abi/contracts/broker-faults-v1.json",
+    "sdk/c-abi/contracts/status-mapping-descriptor-v1.json",
+    "sdk/c-abi/contracts/status-mapping-v1.md",
+    "core/ozmad/tests/fixtures/status_mapping_descriptor_v1.json",
+    "core/ozmad/src/mapping_tls_carrier_tests.rs",
     "sdk/c-abi/src/lib.rs",
     "sdk/c-abi/src/unix_provider.rs",
     "sdk/c-abi/src/windows_pipe_provider.rs",

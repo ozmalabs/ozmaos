@@ -37,7 +37,22 @@ const TEST_CLIENT_CERT: &[u8] = include_bytes!("../tests/fixtures/mapping_tls/cl
 const TEST_CLIENT_KEY: &[u8] = include_bytes!("../tests/fixtures/mapping_tls/client-key.der");
 const STATUS_MAPPING_DESCRIPTOR: &[u8] =
     include_bytes!("../tests/fixtures/status_mapping_descriptor_v1.json");
+const SDK_STATUS_MAPPING_DESCRIPTOR: &[u8] =
+    include_bytes!("../../../sdk/c-abi/contracts/status-mapping-descriptor-v1.json");
 const STATUS_SNAPSHOT_BYTES: usize = 8 + 8 + 1;
+
+#[test]
+fn sdk_status_mapping_descriptor_is_the_core_carrier_fixture() {
+    assert_eq!(STATUS_MAPPING_DESCRIPTOR, SDK_STATUS_MAPPING_DESCRIPTOR);
+    let digest = Sha256::digest(SDK_STATUS_MAPPING_DESCRIPTOR)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    assert_eq!(
+        digest,
+        "b78f7dc40b6d5ee98f3bf57a29e9760c2cac2bd55e0d8b4c7353aad8d0f108b4"
+    );
+}
 
 fn encode_status_snapshot(packet: SnapshotPacket) -> [u8; STATUS_SNAPSHOT_BYTES] {
     let mut encoded = [0; STATUS_SNAPSHOT_BYTES];

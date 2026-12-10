@@ -73,6 +73,8 @@ class JoinedSettingsReportTests(unittest.TestCase):
         self.policy_path.write_bytes(POLICY)
         self.runner = self.base / "runner.sh"
         self.runner.write_text("test runner input\n")
+        self.status_profile_path = self.base / "status-profile.json"
+        self.status_profile_path.write_text(json.dumps({"max_age_ms": 300000}) + "\n")
         initrd = b"".join(
             [
                 cpio_entry("etc", 0o040755),
@@ -85,7 +87,10 @@ class JoinedSettingsReportTests(unittest.TestCase):
             "report_version": 1,
             "result": "passed",
             "source": {"runner": self.record(self.runner)},
-            "inputs": {"settings_continuity_core_policy": {**self.record(self.policy_path), "guest_owner_uid": 0, "guest_mode": "0600"}},
+            "inputs": {
+                "settings_continuity_core_policy": {**self.record(self.policy_path), "guest_owner_uid": 0, "guest_mode": "0600"},
+                "status_profile": self.record(self.status_profile_path),
+            },
             "artifacts": {},
             "phase_results": [{"result": "passed"} for _ in range(6)],
             "fallback_boot_claim": CORRELATION,
@@ -160,7 +165,7 @@ class JoinedSettingsReportTests(unittest.TestCase):
                 log_markers.setdefault(name, []).append(marker)
         for name, markers in log_markers.items():
             path = self.base / name
-            content = "\n".join(dict.fromkeys(markers)) + "\n"
+            content = "\n".join(dict.fromkeys(markers)) + "\n3b-status-profile-refreshed-ms=123456789\n"
             if name == "rollback.qemu.log":
                 content += "3b-update-outcome=" + outcome_line + "\n"
                 content += CORRELATION["log_marker"] + json.dumps(sample_claim(), separators=(",", ":")) + "\n"
@@ -224,7 +229,7 @@ class JoinedSettingsReportTests(unittest.TestCase):
 
     def test_rejects_missing_update_transaction_lifecycle_marker(self):
         log = self.base / "seed.qemu.log"
-        log.write_text(MARKERS[log.name] + "\n")
+        log.write_text(MARKERS[log.name] + "\n3b-status-profile-refreshed-ms=123456789\n")
         self.report["artifacts"][log.name] = self.record(log)
         self.save_report()
         result = self.validate()
@@ -233,7 +238,7 @@ class JoinedSettingsReportTests(unittest.TestCase):
 
     def test_rejects_claim_not_bound_to_active_a(self):
         log = self.base / "rollback.qemu.log"
-        log.write_text(MARKERS[log.name] + "\n" + CORRELATION["log_marker"] + json.dumps({**sample_claim(), "generations": [{"id": "B", "role": "active"}]}) + "\n")
+        log.write_text(MARKERS[log.name] + "\n3b-status-profile-refreshed-ms=123456789\n" + CORRELATION["log_marker"] + json.dumps({**sample_claim(), "generations": [{"id": "B", "role": "active"}]}) + "\n")
         self.report["artifacts"][log.name] = self.record(log)
         self.save_report()
         self.assertNotEqual(self.validate().returncode, 0)
