@@ -28,8 +28,9 @@ One payload is exactly one byte. `online` is bit 0, `muted` bit 1, and
 | `0x08`–`0xff` | — | — | — | reject reserved bits |
 
 The codec also rejects an empty payload and any payload whose length is not one.
-All eight defined values round-trip; all 248 octets with a reserved bit set are
-rejected.
+An exhaustive 256-octet test accepts bytes 0x00–0x07, checks each corresponding
+full reference value against its packed byte and round-trips both directions,
+and rejects all 248 bytes with a reserved bit set.
 
 ## `indicator-snapshot-v1`
 
@@ -84,13 +85,24 @@ synthetic-channel probes also consume these pieces.
 
 These are local model checks over fixture-supplied channel context. Timeout
 behavior is checked at the broker policy-clock boundary, not by an authenticated
-carrier deadline. No payload bytes were delivered over a real transport.
+carrier deadline. A separate test-only mutual-TLS loopback fixture binds the
+selection to exact canonical JSON bytes in
+[`status_mapping_descriptor_v1.json`](../../core/ozmad/tests/fixtures/status_mapping_descriptor_v1.json),
+SHA-256
+`b78f7dc40b6d5ee98f3bf57a29e9760c2cac2bd55e0d8b4c7353aad8d0f108b4`. The
+descriptor pins profile ID/revision, service-to-client direction,
+attachment/service/caller scope, u16 big-endian framing, u64 big-endian
+generation and sequence, `flags-v1`, ordered reliable latest-state delivery,
+and the `org.ozma.status.read` dependency. TLS tests check the 17-byte snapshot
+golden encoding for generation 4, sequence 9, and payload `0x05`, and send
+records only after READY. The live schedule accepts newer snapshots and an
+exact duplicate, rejects conflicting duplicates, stale sequence/generation,
+and reserved bits without consuming a sequence, then accepts the corrected
+snapshot. Separate live cases reject empty and trailing-length snapshot frames.
 
-This still is not the complete 1A gate. The status packet model has no pinned
-canonical profile descriptor that binds the mapping digest, direction,
-framing, and delivery semantics to the negotiated channel and service
-instance. Channel properties and identity are fixture-supplied, and no live
-authenticated carrier or independent service-side authorization is qualified.
-Complete the pinned descriptor and packet schedule, then run positive and
-negative delivery tests over an authenticated carrier. These local models do
-not qualify kernel QUIC, 2B, or production policy.
+This still is not the complete 1A gate. The descriptor is a local development
+fixture, not an SDK-standardized production descriptor. TLS peer identities,
+binding preface, replay guard, and service authorization remain test fixtures;
+they do not establish a production carrier or independent production
+service-side authorization. These tests do not qualify kernel QUIC, 2B, or
+production policy.

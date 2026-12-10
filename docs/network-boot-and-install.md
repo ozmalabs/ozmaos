@@ -229,9 +229,72 @@ post-sign-tamper case used the same TLS-enabled OVMF and CA, fetched the full
 UKI over HEAD and GET, and received firmware `Access Denied` before guest init.
 Its report is `/tmp/ozmaos-httpboot-wrong-signer-https-tamper-2026-12-10/httpboot-report.json`
 (SHA-256 `148a02a03d3ac91f0c8dc4338062e8e5548a5235cd4addbe343022465bee3236`).
-General hostname and redirect HTTPS policy, B/recovery network images,
-production installation policy, anti-rollback, cached/local offline fallback,
-and physical firmware remain open. A separate QEMU development subcase booted a
+General hostname and redirect HTTPS policy, production installation policy,
+anti-rollback, cached/local offline fallback, recovery policy, and physical
+firmware remain open.
+
+The slot-specific HTTP Boot runner now accepts
+`OZMA_HTTPBOOT_SLOT=A|B|recovery`
+and binds the selected route, expected guest marker, fetched byte count and
+SHA-256 into its report. A prebuilt signed slot set may be supplied for these
+transitive firmware gates with `OZMA_HTTPBOOT_SLOT_ARTIFACTS`; the runner checks
+all three signatures and records all three source UKI digests. A single supplied
+`OZMA_HTTPBOOT_UKI` remains A-only. This probe manually chooses the image: it
+does not exercise production slot selection, update, rollback or recovery
+policy.
+
+Four fresh diskless slot-specific cases passed with the HTTP Boot enabled EDK2
+stable202502 firmware. OVMF fetched the selected UKI through HEAD and GET, and
+guest init reported Secure Boot enabled and the requested slot marker in each
+case. The reports bind the requested URI, selected UKI digest, fetched response
+digest, firmware, and guest markers:
+
+- B over HTTP: `/tmp/ozmaos-httpboot-b-http-verified-2026-12-10/httpboot-report.json` (SHA-256 `9f8a35fd7981a8abec9bbc55d32bdf236d99fb43d396047757225eca55ada46f`).
+- B over HTTPS: `/tmp/ozmaos-httpboot-b-https-verified-2026-12-10/httpboot-report.json` (SHA-256 `f929552ea6638b8d71e77033b5b58eeac353dc97804895b9c332c7e2ed448efa`).
+- Recovery over HTTP: `/tmp/ozmaos-httpboot-recovery-http-verified-2026-12-10/httpboot-report.json` (SHA-256 `a4e61ff22c1672cd26aca62761075ba84f2173786cfefcc1183a4d89354a1291`).
+- Recovery over HTTPS: `/tmp/ozmaos-httpboot-recovery-https-verified-2026-12-10/httpboot-report.json` (SHA-256 `b04581f9e0b4139da45280ced0358f920c22cdcb75240c5e693d80f79dfdcda8`).
+
+The HTTP cases used firmware code SHA-256
+`07c00be22080f7872e15fac20f64e16b7c77540a1401c5f16eb1e61f0d22e906`; the
+HTTPS cases used the TLS-enabled firmware code SHA-256
+`9c496e9a90c31f0023f848bcba5a84166936d1a10962f153ad75af059581855f`. All
+four reports validate against the recorded runner and validator bytes. These
+are manual boots of a prebuilt, test-signed UKI set. They do not test production
+slot selection, network update, rollback, or recovery policy, and do not close
+the 2N gate.
+
+A separate EDK2 stable202611 experiment records firmware selection behavior.
+With PXE enabled, its blocked report shows that OVMF emitted PXEClient DHCP
+requests only and did not advertise or consume the HTTP Boot URI; this is a
+firmware selection observation, not a hostname-policy test. Report
+`/tmp/ozmaos-httpboot-edk2-202611-hostname-probe/run2/httpboot-report.json`
+(SHA-256 `fb702b9ec5a844c2b56c1daac950a5189ce1ead41b1cc70d9d06e722bd2fb8d7`),
+using DEBUG CODE SHA-256
+`16b99989df4eced818cbd90de3cabe62e0ef8b1c5bf4869e45d8e53ea87b14e3`. A later
+stable202611 RELEASE build disabled PXE and enabled network, TLS, HTTP Boot and
+Secure Boot with:
+
+```sh
+build -a X64 -t GCC -p OvmfPkg/OvmfPkgX64.dsc -b RELEASE \
+  -D NETWORK_ENABLE=TRUE -D NETWORK_TLS_ENABLE=TRUE \
+  -D NETWORK_HTTP_BOOT_ENABLE=TRUE -D NETWORK_PXE_BOOT_ENABLE=FALSE \
+  -D SECURE_BOOT_ENABLE=TRUE
+```
+
+The firmware source commit was
+`556dcfb466e9f05affeaff881d738807f8156d3c`; RELEASE CODE SHA-256 was
+`95ab184fe27114b2032e0477d63762cfccbd9a6b5f8a6a5782ba5d9299a605e0`. The
+wrong-hostname probe received an HTTPClient request and advertised HTTPS URI,
+but made no server request or guest start. Because OVMF emitted no explicit TLS
+policy reason, this observation cannot distinguish hostname rejection from
+another HTTPS failure and does not qualify hostname policy. Report
+`/tmp/ozmaos-httpboot-edk2-202611-hostname-probe/run3/httpboot-report.json`
+(SHA-256 `366f8f4f6af3df45ce99d8b12df98ffe87e284e7480a2dbfb2ec071f54799900`).
+Both reports are registered historical artifacts and validate only with
+`--allow-historical`; their exact runner and validator snapshots are preserved
+in the registry.
+
+A separate QEMU development subcase booted a
 signed installer UKI over UEFI HTTP Boot with Secure Boot enabled. The guest
 verified an empty virtual disk, wrote and hashed a prebuilt signed A/B disk
 image, and then a network-disconnected boot selected installed A. The retained
@@ -257,7 +320,7 @@ report is `/tmp/ozmaos-httpboot-server-unavailable-2026-12-10/httpboot-report.js
 ### Historical report provenance
 
 Validation is strict by default: the runner and validator bytes at the paths
-recorded in a report must match its recorded sizes and hashes. Eight earlier
+recorded in a report must match its recorded sizes and hashes. Twelve earlier
 HTTP Boot reports were produced from working-tree versions that are not the
 current scripts. `--allow-historical` accepts only those exact report SHA-256
 values and their recorded `source_revision` and runner/validator provenance

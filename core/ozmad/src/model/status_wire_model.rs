@@ -155,16 +155,32 @@ mod tests {
     }
 
     #[test]
-    fn rejects_all_248_octets_with_reserved_bits() {
-        for byte in 0x08..=u8::MAX {
-            assert_eq!(
-                FlagsV1::decode(byte),
-                Err(CodecError::ReservedBitsSet),
-                "unexpectedly accepted 0x{byte:02x}"
-            );
-        }
-        for byte in 0x00..=0x07 {
-            assert!(FlagsV1::decode(byte).is_ok());
+    fn all_256_octets_partition_and_valid_reference_values_round_trip() {
+        for byte in 0..=u8::MAX {
+            let result = FlagsV1::decode(byte);
+            if byte <= 0x07 {
+                let reference = result.expect("all defined flag combinations must decode");
+                assert_eq!(reference.encode(), byte, "packed 0x{byte:02x}");
+                assert_eq!(
+                    FlagsV1::decode(reference.encode()),
+                    Ok(reference),
+                    "reference round trip for 0x{byte:02x}"
+                );
+                assert_eq!(
+                    reference,
+                    FlagsV1 {
+                        online: byte & ONLINE != 0,
+                        muted: byte & MUTED != 0,
+                        charging: byte & CHARGING != 0,
+                    }
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    Err(CodecError::ReservedBitsSet),
+                    "reserved flags byte 0x{byte:02x} must be rejected"
+                );
+            }
         }
     }
 

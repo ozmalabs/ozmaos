@@ -31,16 +31,29 @@ carrier preface validates the trusted attachment, service-instance, and caller
 tuple against server policy, checks a random nonce against a bounded replay
 guard, and includes a Rustls TLS exporter in the status model's channel binding.
 Only after those checks can the test send mapping-bootstrap records. The test
-uses a non-first profile selection, refuses the status payload before READY,
-then transfers one `flags-v1` byte over TLS and accepts it after READY. Negative
-cases reject context mismatch, a wrong client certificate pin, and reuse of a
-peer nonce on a fresh TLS connection.
+uses a non-first profile selection bound to the canonical development
+descriptor fixture
+[`status_mapping_descriptor_v1.json`](../core/ozmad/tests/fixtures/status_mapping_descriptor_v1.json)
+(SHA-256
+`b78f7dc40b6d5ee98f3bf57a29e9760c2cac2bd55e0d8b4c7353aad8d0f108b4`). It
+refuses status before READY, then transfers 17-byte status snapshots containing
+u64be generation, u64be sequence, and one `flags-v1` byte. The TLS tests cover
+the golden record, accepted latest snapshots, idempotent and conflicting
+duplicates, stale sequence/generation, reserved bits, and empty/trailing frame
+rejection. Negative carrier cases also reject context mismatch, a wrong client
+certificate pin, and reuse of a peer nonce on a fresh TLS connection.
 
-The certificates, private keys, tuple preface, and status packet wrapper are
-test fixtures, not production trust or wire contracts. The selected profile is
-a placeholder descriptor rather than a pinned dashboard mapping descriptor;
-snapshot generation and sequence are test-side metadata. This is a Rustls
-userspace loopback test only. It does not wire a production broker carrier,
-establish external Ozma peer identity, qualify the canonical mapping descriptor,
-prove live data-plane service effects, or implement kernel QUIC. Gate 0D and 1A
-remain unqualified.
+A separate integration test uses `MappingBootstrapBrokerService` as the local
+initiator while a mutual-TLS peer acts as responder. The local handler's OFFER,
+CONFIRM, and final READY consumption are relayed over TLS; it reports `ready`
+only after receiving READY, after which one status snapshot is accepted over
+the same connection. This joins the bounded local broker request state with
+the TLS fixture; the broker policy and trusted channel context are still
+test-supplied.
+
+The descriptor, certificates, private keys, tuple preface, and status packet
+wrapper are local test fixtures, not SDK-standardized production wire contracts
+or trust. This is a Rustls userspace loopback test only. It does not wire a
+production broker carrier, establish external Ozma peer identity, prove
+production service authorization or data-plane effects, or implement kernel
+QUIC. Gates 0D and 1A remain unqualified.

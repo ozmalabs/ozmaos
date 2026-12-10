@@ -142,6 +142,16 @@ advertised_transactions = {
 derived_httpboot_client = bool(http_client_transactions)
 derived_uri_advertised = bool(advertised_transactions)
 network = report.get("network", {})
+selected_slot = report.get("selected_slot", network.get("selected_slot", "A"))
+if selected_slot not in ("A", "B", "recovery"):
+    fail("selected_slot must be A, B, or recovery")
+expected_route = f"/{selected_slot}.efi"
+if network.get("selected_slot", selected_slot) != selected_slot or network.get("uki_route", expected_route) != expected_route:
+    fail("report slot and UKI route bindings do not match")
+if network.get("boot_url", "").split("?", 1)[0].endswith(expected_route) is False:
+    fail("advertised boot URL does not identify the selected UKI route")
+if selected_slot != "A" and report.get("uki_source") == "supplied":
+    fail("a supplied single UKI cannot claim a B or recovery slot")
 for field, observed, message in (
     ("httpboot_client_observed", derived_httpboot_client,
      "HTTPClient observation field does not match the retained DHCP log"),
@@ -156,13 +166,14 @@ for field, observed, message in (
             fail(f"historical DHCP log does not prove {field}")
     elif recorded is not observed:
         fail(message)
-if result == "passed" and expected == "boot" and report.get("guest_markers") != ["secureboot-state=1", "ozmaos-secureboot-selected-slot=A"]:
-    fail("passed reports require Secure Boot and selected-slot guest markers")
+if result == "passed" and expected == "boot" and report.get("guest_markers") != ["secureboot-state=1", f"ozmaos-secureboot-selected-slot={selected_slot}"]:
+    fail("passed reports require Secure Boot and the selected-slot guest marker")
 if result == "passed" and expected in ("firmware-reject", "wrong-signer", "wrong-ca", "server-unavailable") and report.get("guest_markers"):
     fail("passed firmware-rejection reports cannot contain guest markers")
 uki_bytes = report.get("uki", {}).get("bytes")
 complete_fetch = any(
-    item.get("path") == "/A.efi"
+    item.get("method") == "GET"
+    and item.get("path", "").split("?", 1)[0] == expected_route
     and item.get("status") == 200
     and item.get("bytes") == uki_bytes
     for item in report.get("http_access_requests", [])
@@ -171,13 +182,46 @@ if result == "passed" and expected not in ("wrong-ca", "wrong-hostname", "wrong-
     fail("passed reports require a complete HTTP fetch of the UKI")
 complete_head = any(
     item.get("method") == "HEAD"
-    and item.get("path") == "/A.efi"
+    and item.get("path", "").split("?", 1)[0] == expected_route
     and item.get("status") == 200
     and item.get("bytes") == uki_bytes
     for item in report.get("http_access_requests", [])
 )
 if result == "passed" and expected not in ("wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable") and not complete_head:
     fail("passed reports require a successful HTTP HEAD response before download")
+if report.get("uki_source") == "prebuilt-slot-set":
+    inputs = report.get("slot_input_artifacts")
+    if not isinstance(inputs, dict) or set(inputs) != {"A", "B", "recovery"}:
+        fail("prebuilt slot-set reports must bind all three input UKIs")
+    for name, item in inputs.items():
+        input_path = Path(item.get("path", ""))
+        if not input_path.is_file():
+            fail(f"missing prebuilt {name} UKI: {input_path}")
+        input_data = input_path.read_bytes()
+        if item.get("bytes") != len(input_data) or item.get("sha256") != hashlib.sha256(input_data).hexdigest():
+            fail(f"prebuilt {name} UKI digest/size mismatch")
+    selected_input = inputs[selected_slot]
+    if selected_input.get("sha256") != report.get("uki", {}).get("sha256"):
+        fail("selected prebuilt slot UKI does not match the retained fetched UKI")
+elif report.get("slot_input_artifacts") is not None:
+    fail("slot_input_artifacts are allowed only for a prebuilt slot set")
+if historical_entry is None:
+    if report.get("selected_slot") != selected_slot or network.get("selected_slot") != selected_slot:
+        fail("current reports must bind selected_slot at both report and network levels")
+    if network.get("uki_route") != expected_route:
+        fail("current reports must bind the slot-specific UKI route")
+    if complete_fetch:
+        fetched = next(item for item in report.get("http_access_requests", [])
+                       if item.get("method") == "GET"
+                       and item.get("path", "").split("?", 1)[0] == expected_route
+                       and item.get("status") == 200
+                       and item.get("bytes") == uki_bytes)
+        if fetched.get("sha256") != report.get("uki", {}).get("sha256"):
+            fail("fetched UKI digest does not match retained selected UKI")
+        if network.get("fetched_uki_sha256") != fetched.get("sha256"):
+            fail("network fetched UKI digest does not match the retained HTTP response")
+    elif network.get("fetched_uki_sha256") is not None:
+        fail("report claims a UKI digest without a complete selected-route fetch")
 if result == "blocked" and complete_fetch:
     fail("blocked report cannot contain a complete HTTP fetch of the UKI")
 if result == "blocked" and not report.get("failure_reasons"):
@@ -224,7 +268,7 @@ if result == "passed" and expected == "wrong-hostname":
     if not any("does not match the advertised ip" in item.lower() for item in report.get("limitations", [])):
         fail("hostname probe must identify the verified SAN/IP mismatch")
 if result == "passed" and expected == "wrong-redirect":
-    redirects = [item for item in report.get("http_access_requests", []) if item.get("path", "").split("?", 1)[0] == "/A.efi" and item.get("status") == 302]
+    redirects = [item for item in report.get("http_access_requests", []) if item.get("path", "").split("?", 1)[0] == expected_route and item.get("status") == 302]
     targets = [item for item in report.get("http_access_requests", []) if item.get("path", "").split("?", 1)[0] == "/redirected.efi"]
     if not redirects or network.get("redirect_response_observed") is not True:
         fail("redirect probe must bind the server's initial 302 response")
@@ -415,6 +459,12 @@ for key in ("qemu_log", "http_access_log", "dhcp_log", "secureboot_local_log", "
         rejection_logged = b"Security Violation" in data or b"Access Denied" in data
         if report.get("secureboot_rejection_observed") is not rejection_logged:
             fail("Secure Boot rejection field does not match retained firmware log")
+if historical_entry is None:
+    qemu_log_path = Path(report.get("qemu_log", {}).get("path", ""))
+    qemu_log_text = qemu_log_path.read_text(encoding="utf-8", errors="replace")
+    expected_markers = [marker for marker in ("secureboot-state=1", f"ozmaos-secureboot-selected-slot={selected_slot}") if marker in qemu_log_text]
+    if report.get("guest_markers") != expected_markers:
+        fail("guest markers do not match the retained QEMU log and selected slot")
 if result == "blocked":
     if report.get("guest_markers"):
         fail("blocked report must not contain guest success markers")
