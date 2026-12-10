@@ -53,6 +53,7 @@ pub mod membership_lease_authorizer;
 pub mod mesh_authority_simulator;
 pub mod mesh_enrollment_protocol;
 pub mod mesh_local_admission;
+pub mod mesh_runtime_policy;
 pub mod mesh_workload_broker;
 pub mod native_editor_open;
 pub mod native_process;

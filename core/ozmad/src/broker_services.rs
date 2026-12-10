@@ -618,6 +618,9 @@ where
             Operation::WorkloadSubmit | Operation::WorkloadGet | Operation::WorkloadStop => {
                 self.workloads.handle(context, request)
             }
+            Operation::MeshWorkloadSubmit
+            | Operation::MeshWorkloadGet
+            | Operation::MeshWorkloadStop => Err(BrokerFault::Unsupported),
             Operation::SettingsGet => {
                 let body: SettingsGetRequest = parse_payload(request)?;
                 let binding = self.settings_policy.binding_for(context)?;

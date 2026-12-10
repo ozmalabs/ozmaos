@@ -2076,7 +2076,7 @@ mod tests {
                 &(),
                 &mesh_broker_request(
                     "broker-submit-1",
-                    crate::broker::Operation::WorkloadSubmit,
+                    crate::broker::Operation::MeshWorkloadSubmit,
                     serde_json::json!({
                         "expected_store_revision": 0,
                         "workload_id": "broker-workload-1",
@@ -2094,7 +2094,7 @@ mod tests {
                 &(),
                 &mesh_broker_request(
                     "broker-get-1",
-                    crate::broker::Operation::WorkloadGet,
+                    crate::broker::Operation::MeshWorkloadGet,
                     serde_json::json!({ "workload_id": "broker-workload-1" }),
                 ),
             )
@@ -2107,7 +2107,7 @@ mod tests {
                 &(),
                 &mesh_broker_request(
                     "broker-stop-1",
-                    crate::broker::Operation::WorkloadStop,
+                    crate::broker::Operation::MeshWorkloadStop,
                     serde_json::json!({
                         "workload_id": "broker-workload-1",
                         "expected_workload_revision": 1
@@ -2146,7 +2146,7 @@ mod tests {
             &(),
             &mesh_broker_request(
                 "broker-submit-injection",
-                crate::broker::Operation::WorkloadSubmit,
+                crate::broker::Operation::MeshWorkloadSubmit,
                 serde_json::json!({
                     "expected_store_revision": 0,
                     "workload_id": "broker-workload-1",

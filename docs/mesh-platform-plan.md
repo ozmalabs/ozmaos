@@ -471,13 +471,15 @@ model; they do not verify host process ownership, containment, or cross-backend
 behavior unless an adapter-specific fixture supplies that evidence.
 
 The bounded [local mesh workload broker adapter](mesh-workload-broker-adapter.md)
-now exposes the local membership/lease/workload saga through typed broker
-Submit/Get/Stop operations. An adapter policy over already-authorized broker
-context supplies owner, membership, selected local node, claim, and operation
-scope; request JSON cannot select those fields. Focused tests prove this local
-composition and denial of owner/placement injection. The adapter is not wired
-to the production listener or remote controller and does not establish mesh
-transport, distributed fencing, or qualified workload isolation.
+now exposes the local membership/lease/workload saga through distinct typed
+`MeshWorkload*` operations, preserving legacy workload routing. An optional
+runtime handler denies by default. The development loader binds signed
+membership to the local node identity, trusted app owner/artifact, and current
+durable revocation journal. Host tests prove opt-in dispatch and fail-closed
+config cases. Production `main` still injects no mesh handler because it lacks
+a mesh lease coordinator and trusted observation source. Local key pins do not
+establish production authority provenance, transport, distributed fencing, or
+qualified workload isolation.
 
 Storage discovery, nested backing/presentation layers, network reachability,
 IOPS, metadata overhead, deduplication, reflinks, placement, and volume

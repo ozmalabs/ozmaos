@@ -83,6 +83,9 @@ pub struct RuntimeListenerServices<'a> {
     /// still requires a separate fresh local pool observation.
     pub storage_scope_resolver: Option<&'a dyn WorkloadStorageScopeResolver>,
     pub ready_tx: std::sync::mpsc::SyncSender<()>,
+    /// Optional separately authorized mesh workload route. Mesh operations
+    /// remain denied unless the host explicitly composes this handler.
+    pub mesh_workloads: Option<&'a mut dyn RequestHandler<RuntimeContext>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -748,6 +751,7 @@ pub struct RuntimeHandler<'a> {
     desired_workloads: usize,
     workload_backend: &'static str,
     services: BrokerServices<'a, RuntimeContext, RuntimeWorkloads<'a>, RuntimePolicy>,
+    mesh_workloads: Option<&'a mut dyn RequestHandler<RuntimeContext>>,
 }
 
 #[derive(Clone, Copy)]
@@ -882,6 +886,14 @@ impl AdmittedWorkloadPolicy<RuntimeContext> for RuntimeAdmissionPolicy {
 }
 
 impl<'a> RuntimeHandler<'a> {
+    pub fn with_mesh_workload_handler(
+        mut self,
+        handler: &'a mut dyn RequestHandler<RuntimeContext>,
+    ) -> Self {
+        self.mesh_workloads = Some(handler);
+        self
+    }
+
     pub fn with_status_handler(
         mut self,
         handler: &'a mut dyn RequestHandler<RuntimeContext>,
@@ -990,6 +1002,7 @@ impl<'a> RuntimeHandler<'a> {
             desired_workloads: metadata.desired_workloads,
             workload_backend: metadata.workload_backend,
             services,
+            mesh_workloads: None,
         }
     }
 
@@ -1022,6 +1035,7 @@ impl<'a> RuntimeHandler<'a> {
             desired_workloads,
             workload_backend,
             services,
+            mesh_workloads: None,
         }
     }
 
@@ -1081,6 +1095,7 @@ impl<'a> RuntimeHandler<'a> {
             desired_workloads: metadata.desired_workloads,
             workload_backend: metadata.workload_backend,
             services,
+            mesh_workloads: None,
         }
     }
 }
@@ -1149,7 +1164,16 @@ impl RequestHandler<RuntimeContext> for RuntimeHandler<'_> {
             RuntimeContext::App(_) if request.operation == Operation::Health => {
                 Ok(json!({"status":"ok"}))
             }
-            RuntimeContext::App(_) => self.services.handle(context, request),
+            RuntimeContext::App(_) => match request.operation {
+                Operation::MeshWorkloadSubmit
+                | Operation::MeshWorkloadGet
+                | Operation::MeshWorkloadStop => self
+                    .mesh_workloads
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Denied)?
+                    .handle(context, request),
+                _ => self.services.handle(context, request),
+            },
         }
     }
 }
@@ -1170,6 +1194,7 @@ pub fn run_local_runtime_listener(
         backend,
         storage_scope_resolver,
         ready_tx,
+        mesh_workloads,
     } = services;
     crate::broker_health::ensure_runtime_directories(RUNTIME_DIR)?;
     let listener =
@@ -1201,6 +1226,11 @@ pub fn run_local_runtime_listener(
             settings,
             config.settings_instance_continuity,
         ),
+    };
+    let handler = if let Some(mesh_handler) = mesh_workloads {
+        handler.with_mesh_workload_handler(mesh_handler)
+    } else {
+        handler
     };
     #[cfg(feature = "sqlite-provider")]
     let mut handler = if let Some(store) = ozmafs.sqlite_item_store {
@@ -1787,6 +1817,67 @@ mod tests {
             operation,
             payload: StrictJson(payload),
         }
+    }
+
+    struct MeshRouteEcho;
+    impl RequestHandler<RuntimeContext> for MeshRouteEcho {
+        fn handle(
+            &mut self,
+            context: &RuntimeContext,
+            request: &BrokerRequest,
+        ) -> Result<Value, BrokerFault> {
+            let RuntimeContext::App(app) = context else {
+                return Err(BrokerFault::Denied);
+            };
+            Ok(json!({"route":"mesh", "owner":app.owner, "operation":request.operation}))
+        }
+    }
+
+    #[test]
+    fn mesh_runtime_route_is_opt_in_and_separate_from_legacy_workloads() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory =
+            std::env::temp_dir().join(format!("ozma-runtime-mesh-route-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let context = RuntimeContext::App(AppSessionContext {
+            app_instance: "app@mesh".into(),
+            session: "session-mesh".into(),
+            owner: "tenant.app".into(),
+            artifact_sha256: Some("aa".repeat(32)),
+            settings: None,
+        });
+        let mesh_request = request(
+            Operation::MeshWorkloadSubmit,
+            json!({
+                "expected_store_revision":0, "workload_id":"demo", "backend":"wasm", "artifact_digest":"aa".repeat(32)
+            }),
+        );
+        let mut workloads = LocalWorkloadStore::open(directory.join("workloads.json")).unwrap();
+        let mut settings = PrivateSettingsStore::open(directory.join("settings.json")).unwrap();
+        let mut handler = RuntimeHandler::new(1, 0, "test", &mut workloads, &mut settings);
+        assert_eq!(
+            handler.handle(&context, &mesh_request),
+            Err(BrokerFault::Denied)
+        );
+        drop(handler);
+
+        let mut workloads = LocalWorkloadStore::open(directory.join("workloads.json")).unwrap();
+        let mut settings = PrivateSettingsStore::open(directory.join("settings.json")).unwrap();
+        let mut mesh = MeshRouteEcho;
+        let mut handler = RuntimeHandler::new(1, 0, "test", &mut workloads, &mut settings)
+            .with_mesh_workload_handler(&mut mesh);
+        let routed = handler.handle(&context, &mesh_request).unwrap();
+        assert_eq!(routed["route"], "mesh");
+        assert_eq!(routed["owner"], "tenant.app");
+        assert_eq!(
+            handler.handle(&context, &request(Operation::WorkloadSubmit, json!({}))),
+            Err(BrokerFault::Denied),
+            "the optional mesh handler must not replace the legacy workload handler"
+        );
+        drop(handler);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

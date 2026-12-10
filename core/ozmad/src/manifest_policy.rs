@@ -21,6 +21,9 @@ pub const MAPPING_BOOTSTRAP_CAPABILITY: &str = "org.ozma.mapping.bootstrap";
 pub const WORKLOAD_SUBMIT_CAPABILITY: &str = "org.ozma.workload.submit";
 pub const WORKLOAD_GET_CAPABILITY: &str = "org.ozma.workload.get";
 pub const WORKLOAD_STOP_CAPABILITY: &str = "org.ozma.workload.stop";
+pub const MESH_WORKLOAD_SUBMIT_CAPABILITY: &str = "org.ozma.mesh.workload.submit";
+pub const MESH_WORKLOAD_GET_CAPABILITY: &str = "org.ozma.mesh.workload.get";
+pub const MESH_WORKLOAD_STOP_CAPABILITY: &str = "org.ozma.mesh.workload.stop";
 pub const OZMAFS_READ_CAPABILITY: &str = "org.ozma.fs.read";
 pub const OZMAFS_HTTP_READ_CAPABILITY: &str = "org.ozma.fs.http.read";
 pub const OZMAFS_WRITE_CAPABILITY: &str = "org.ozma.fs.write";
@@ -31,12 +34,15 @@ pub const OZMA_LOG_READ_CAPABILITY: &str = "org.ozma.log.read";
 pub const OZMA_LOG_APPEND_CAPABILITY: &str = "org.ozma.log.append";
 pub const GENERATION_MANAGEMENT_CAPABILITY: &str = "org.ozma.generation.manage";
 
-const OPERATIONS: [Operation; 38] = [
+const OPERATIONS: [Operation; 41] = [
     Operation::Health,
     Operation::StatusRead,
     Operation::WorkloadSubmit,
     Operation::WorkloadGet,
     Operation::WorkloadStop,
+    Operation::MeshWorkloadSubmit,
+    Operation::MeshWorkloadGet,
+    Operation::MeshWorkloadStop,
     Operation::SettingsGet,
     Operation::SettingsPut,
     Operation::GenerationManagementReconcile,
@@ -325,6 +331,9 @@ fn required_capability(operation: Operation) -> &'static str {
         Operation::WorkloadSubmit => WORKLOAD_SUBMIT_CAPABILITY,
         Operation::WorkloadGet => WORKLOAD_GET_CAPABILITY,
         Operation::WorkloadStop => WORKLOAD_STOP_CAPABILITY,
+        Operation::MeshWorkloadSubmit => MESH_WORKLOAD_SUBMIT_CAPABILITY,
+        Operation::MeshWorkloadGet => MESH_WORKLOAD_GET_CAPABILITY,
+        Operation::MeshWorkloadStop => MESH_WORKLOAD_STOP_CAPABILITY,
         Operation::SettingsGet | Operation::SettingsPut => PRIVATE_SETTINGS_CAPABILITY,
         Operation::OzmaFsGet
         | Operation::OzmaFsOpen

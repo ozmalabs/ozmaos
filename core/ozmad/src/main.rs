@@ -1947,6 +1947,7 @@ fn run_supervisor() -> io::Result<()> {
                         resolver as &dyn ozmad::admitted_workload::WorkloadStorageScopeResolver
                     }),
                     ready_tx: broker_ready_tx,
+                    mesh_workloads: None,
                 },
             );
             if let Err(error) = result {

@@ -518,6 +518,16 @@ The work ledger records their evidence and remaining gates.
   including the two adapter composition tests. This is fake-backend local
   evidence; it is not wired to the production listener and does not qualify
   remote membership/transport, distributed fencing, or workload isolation.
+- The adapter now has separate `MeshWorkload*` operations and manifest
+  capabilities, plus an opt-in runtime listener slot that denies when no mesh
+  handler is injected. A root-pinned development config loader binds the signed
+  credential to the local `NodeIdentityStore` identity and authenticated app
+  owner/artifact, and carries its verifier and durable revocation journal into
+  `MeshLocalAdmission` for use-time checks. Host tests cover route isolation,
+  config safety, signature/identity/expiry/revocation failures, and the existing
+  submit/get/stop saga. Production `main` still supplies no mesh handler because
+  it lacks a mesh lease coordinator and trusted observation source. The local
+  pins do not establish authority provenance or revocation-feed transport.
 - The 3B settings-continuity QEMU slice now runs a signed app through status
   read, seeded private settings, a trial-B write whose reply is left unread,
   fallback-A read and exact receipt replay, and a recovery read. Continuity

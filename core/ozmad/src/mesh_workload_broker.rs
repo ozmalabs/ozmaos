@@ -118,7 +118,7 @@ where
 {
     fn handle(&mut self, context: &C, request: &BrokerRequest) -> Result<Value, BrokerFault> {
         match request.operation {
-            Operation::WorkloadSubmit => {
+            Operation::MeshWorkloadSubmit => {
                 let body: MeshSubmitRequest = parse_payload(request)?;
                 let workload_id = WorkloadId::parse(body.workload_id.clone())
                     .map_err(|_| BrokerFault::InvalidRequest)?;
@@ -152,7 +152,7 @@ where
                 })
                 .map_err(|_| BrokerFault::Unavailable)
             }
-            Operation::WorkloadGet => {
+            Operation::MeshWorkloadGet => {
                 let body: MeshGetRequest = parse_payload(request)?;
                 let id =
                     WorkloadId::parse(body.workload_id).map_err(|_| BrokerFault::InvalidRequest)?;
@@ -169,7 +169,7 @@ where
                     "observed": observed,
                 }))
             }
-            Operation::WorkloadStop => {
+            Operation::MeshWorkloadStop => {
                 let body: MeshStopRequest = parse_payload(request)?;
                 let workload_id =
                     WorkloadId::parse(body.workload_id).map_err(|_| BrokerFault::InvalidRequest)?;
