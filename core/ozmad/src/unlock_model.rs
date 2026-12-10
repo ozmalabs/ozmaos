@@ -6,7 +6,7 @@
 
 use crate::boot_integrity::{AppraisedBoot, BootMode};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BootProfile {
@@ -74,6 +74,14 @@ pub enum UnlockWireError {
 
 const MAX_UNLOCK_REQUEST_BYTES: usize = 8 * 1024;
 const MAX_UNLOCK_RESPONSE_BYTES: usize = 1024;
+const MAX_OUTSTANDING_CHALLENGES: usize = 1024;
+const MAX_RECENT_CONSUMED_CHALLENGES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChallengeIssueError {
+    Capacity,
+    IdentifierExhausted,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UserVaultState {
@@ -125,6 +133,7 @@ pub struct UnlockModel {
     current_policy_revision: String,
     challenges: HashMap<String, Challenge>,
     consumed_challenges: HashSet<String>,
+    consumed_order: VecDeque<String>,
     revoked_generations: HashSet<String>,
     protector: FakeProtector,
     protector_release_attempts: u64,
@@ -139,15 +148,28 @@ impl UnlockModel {
             current_policy_revision: current_policy_revision.into(),
             challenges: HashMap::new(),
             consumed_challenges: HashSet::new(),
+            consumed_order: VecDeque::new(),
             revoked_generations: HashSet::new(),
             protector,
             protector_release_attempts: 0,
         }
     }
 
-    pub fn issue_challenge(&mut self, binding: UnlockBinding, profile: BootProfile) -> String {
+    pub fn issue_challenge(
+        &mut self,
+        binding: UnlockBinding,
+        profile: BootProfile,
+    ) -> Result<String, ChallengeIssueError> {
+        self.challenges
+            .retain(|_, challenge| challenge.expires_at >= self.now);
+        if self.challenges.len() >= MAX_OUTSTANDING_CHALLENGES {
+            return Err(ChallengeIssueError::Capacity);
+        }
         let id = format!("c{}", self.next_challenge);
-        self.next_challenge += 1;
+        self.next_challenge = self
+            .next_challenge
+            .checked_add(1)
+            .ok_or(ChallengeIssueError::IdentifierExhausted)?;
         self.challenges.insert(
             id.clone(),
             Challenge {
@@ -156,7 +178,7 @@ impl UnlockModel {
                 expires_at: self.now.saturating_add(self.challenge_ttl),
             },
         );
-        id
+        Ok(id)
     }
 
     pub fn advance_to(&mut self, logical_time: u64) {
@@ -247,11 +269,10 @@ impl UnlockModel {
 
         // A submitted challenge is single-use, including malformed, expired,
         // or otherwise denied submissions; it can never be retried/transferred.
-        self.consumed_challenges
-            .insert(request.challenge_id.clone());
         let Some(challenge) = self.challenges.remove(&request.challenge_id) else {
             return UnlockDecision::Denied(DenialReason::UnknownChallenge);
         };
+        self.remember_consumed(&request.challenge_id);
 
         let denial = if self.now > challenge.expires_at {
             Some(DenialReason::ExpiredChallenge)
@@ -304,6 +325,16 @@ impl UnlockModel {
         match self.protector.release() {
             Ok(()) => UnlockDecision::Grant,
             Err(reason) => UnlockDecision::Denied(reason),
+        }
+    }
+
+    fn remember_consumed(&mut self, challenge_id: &str) {
+        self.consumed_challenges.insert(challenge_id.to_owned());
+        self.consumed_order.push_back(challenge_id.to_owned());
+        while self.consumed_order.len() > MAX_RECENT_CONSUMED_CHALLENGES {
+            if let Some(expired) = self.consumed_order.pop_front() {
+                self.consumed_challenges.remove(&expired);
+            }
         }
     }
 }
@@ -362,7 +393,7 @@ mod tests {
     fn make_request(model: &mut UnlockModel, profile: BootProfile) -> UnlockRequest {
         let binding = binding();
         UnlockRequest {
-            challenge_id: model.issue_challenge(binding.clone(), profile),
+            challenge_id: model.issue_challenge(binding.clone(), profile).unwrap(),
             binding,
             profile,
         }
@@ -736,6 +767,52 @@ mod tests {
             &request,
             &mut model,
             UnlockDecision::Denied(DenialReason::UnknownChallenge),
+        );
+    }
+
+    #[test]
+    fn challenge_and_replay_state_are_bounded() {
+        let mut model = fixture();
+        for _ in 0..MAX_OUTSTANDING_CHALLENGES {
+            model
+                .issue_challenge(binding(), BootProfile::ProtectedApproved)
+                .unwrap();
+        }
+        assert_eq!(model.challenges.len(), MAX_OUTSTANDING_CHALLENGES);
+        assert_eq!(
+            model.issue_challenge(binding(), BootProfile::ProtectedApproved),
+            Err(ChallengeIssueError::Capacity)
+        );
+
+        // Unknown attacker-chosen IDs must not be retained as replay state.
+        let unknown = UnlockRequest {
+            challenge_id: "not-issued".into(),
+            binding: binding(),
+            profile: BootProfile::ProtectedApproved,
+        };
+        for _ in 0..MAX_RECENT_CONSUMED_CHALLENGES + 1 {
+            assert_eq!(
+                model.submit(&unknown),
+                UnlockDecision::Denied(DenialReason::UnknownChallenge)
+            );
+        }
+        assert!(model.consumed_challenges.is_empty());
+
+        // Expired outstanding entries are reclaimed on issuance.
+        model.advance_to(6);
+        model
+            .issue_challenge(binding(), BootProfile::ProtectedApproved)
+            .unwrap();
+        assert_eq!(model.challenges.len(), 1);
+
+        for _ in 0..MAX_RECENT_CONSUMED_CHALLENGES + 1 {
+            let request = make_request(&mut model, BootProfile::ProtectedApproved);
+            assert_eq!(model.submit(&request), UnlockDecision::Grant);
+        }
+        assert_eq!(model.consumed_order.len(), MAX_RECENT_CONSUMED_CHALLENGES);
+        assert_eq!(
+            model.consumed_challenges.len(),
+            MAX_RECENT_CONSUMED_CHALLENGES
         );
     }
 

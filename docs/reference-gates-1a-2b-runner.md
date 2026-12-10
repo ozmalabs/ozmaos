@@ -43,3 +43,13 @@ updated selection vector SHA-256 is
 `8f67b5ae76381d19444668d1f96e4b80346982d90b92ccabbe444483502c60fe`.
 These checks remain synthetic model evidence and do not qualify kernel
 transport, peer identity, or a production revocation source.
+
+The 1D model now caps pending challenges at 1,024 and its recent replay-ID
+window at 4,096. Expired pending challenges are reclaimed during issuance, and
+unknown attacker-chosen IDs do not enter replay state. The focused selector
+checks capacity denial, expiry reclamation, and both state-size bounds. Old
+consumed IDs outside the replay window remain denied as unknown challenges.
+This is bounded synthetic model behavior; it does not specify production
+service persistence or unlock-provider semantics. The expanded runner passed
+all 25 selectors; report `/tmp/ozmaos-reference-gates-1a-2b-challenge-bounds.json`
+(SHA-256 `e13cf2513d1d3f1aa16795e126546a4cbcdb1f544538d05b427e2a03f68e1e96`).

@@ -95,3 +95,12 @@ keys and unknown fields, and emits only a bounded abstract decision. Parse
 errors occur before challenge consumption or protector consultation. This
 exercises protocol framing/shape behavior for the model and is not a runtime
 unlock API.
+
+The model bounds pending challenges to 1,024 and remembers at most 4,096
+recently consumed challenge IDs for typed replay responses. Issuance reclaims
+expired pending entries and returns a typed capacity error while the pending
+limit is full. Unknown caller-supplied IDs are not retained. Once an old
+consumed ID ages out of the replay window, a replay is reported as an unknown
+challenge; it remains denied because consumed challenges are removed from the
+pending set. These limits bound synthetic model memory only and do not define a
+production unlock service's persistence or replay contract.

@@ -33,6 +33,7 @@ SELECTORS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("1D", "appraisal binding denies before key release", ("--bin", "ozmad", "appraisal_binding_mismatches_are_denied_before_release")),
     ("1D", "strict bounded unlock wire path", ("--bin", "ozmad", "strict_bounded_wire_path_reaches_appraised_decision_without_secret_output")),
     ("1D", "wire parser rejects ambiguous requests before effects", ("--bin", "ozmad", "wire_parser_rejects_duplicate_unknown_malformed_and_oversized_requests_pre_effect")),
+    ("1D", "challenge and replay state stay bounded", ("--bin", "ozmad", "challenge_and_replay_state_are_bounded")),
     ("1D", "unlock challenge replay denied", ("--bin", "ozmad", "v2_replay_is_denied")),
     ("1E", "transition requires matching generation receipt", ("--bin", "ozmad", "verified_rollback_requires_matching_committed_generation_receipt")),
     ("1E", "transition rejects stale and self-authorized changes", ("--bin", "ozmad", "rejects_noop_stale_base_and_self_authorized_transitions")),

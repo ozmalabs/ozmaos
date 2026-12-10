@@ -625,7 +625,8 @@
         "docs/reference-gates-1a-2b-runner.md",
         "/tmp/ozmaos-reference-gates-1a-2b.json",
         "core/ozmad/src/unlock_model.rs",
-        "/tmp/ozmaos-reference-gates-unlock-wire.json"
+        "/tmp/ozmaos-reference-gates-unlock-wire.json",
+        "/tmp/ozmaos-reference-gates-1a-2b-challenge-bounds.json"
       ],
       "limitations": [
         "Fake verifier/protector model only; no hardware attestation or key provider",
@@ -633,7 +634,9 @@
         "The focused local reference-gate runner passed its mapped selectors; report /tmp/ozmaos-reference-gates-1a-2b.json SHA-256 080cdb4050741934984c8618c50849a65cb0711fd0b1d707cd02952b60715899. Results remain model-tested. This does not establish authenticated status transport, native host provider execution, hardware-backed unlock, independent boot appraisal, or kernel-path qualification.",
         "The test-only model now parses serialized requests with an 8 KiB bound, recursive duplicate-key rejection, unknown-field denial, and a bounded abstract response. Focused selectors prove malformed/ambiguous inputs cause no protector effect and leave a valid challenge available for one subsequent evaluation. This does not add a runtime endpoint, TPM source, or real key release.",
         "The 2026-12-10 local rerun passed 22 mapped selectors including both strict bounded unlock-wire selectors; report /tmp/ozmaos-reference-gates-unlock-wire.json SHA-256 053bafc2e23744d015eeb1eef4090e312fd705ed3e3abddbf901e2ba101db772. This remains synthetic model evidence.",
-        "V12 adds a regression that denies a test-signed appraisal when its Control revision differs from the unlock challenge policy revision, before fake-protector release. The focused unlock model suite passed 18 tests. This remains synthetic model evidence; no hardware attestation or production key release is claimed."
+        "V12 adds a regression that denies a test-signed appraisal when its Control revision differs from the unlock challenge policy revision, before fake-protector release. The focused unlock model suite passed 18 tests. This remains synthetic model evidence; no hardware attestation or production key release is claimed.",
+        "The test-only model caps pending challenges at 1,024 and retains at most 4,096 consumed IDs for typed replay responses; expired challenges are reclaimed at issuance and unknown caller-supplied IDs are not retained. The added focused selector verifies capacity, reclamation, and bounded replay state. Replays older than the retained response window remain denied as unknown. This is synthetic memory-bound evidence only; no runtime unlock endpoint, persistent replay journal, hardware attestation, or production key provider is established.",
+        "Expanded focused runner passed 25 selectors; report /tmp/ozmaos-reference-gates-1a-2b-challenge-bounds.json SHA-256 e13cf2513d1d3f1aa16795e126546a4cbcdb1f544538d05b427e2a03f68e1e96. The model caps pending challenges at 1,024 and recent replay IDs at 4,096, and reclaims expired pending entries. This does not qualify runtime unlock, production persistence, hardware attestation, or a key provider."
       ]
     },
     {
