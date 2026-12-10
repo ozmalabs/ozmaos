@@ -428,7 +428,7 @@ echo 'ozmaos-dev-initramfs: starting ozmad (development image)'
       echo 'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
       echo 'ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed'
       echo 'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
-      echo 'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
+      echo 'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
       exit 0
     fi
     if /bin/busybox test -f /tmp/ozmafs-broker-e2e-failed; then
@@ -488,7 +488,7 @@ markers=(
   'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
   'ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed'
   'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
-  'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
+  'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
 )
 for marker in "${markers[@]}"; do
   grep -Fq "$marker" "$QEMU_LOG" || { echo "guest log missing marker: $marker" >&2; cat "$QEMU_LOG" >&2; exit 1; }

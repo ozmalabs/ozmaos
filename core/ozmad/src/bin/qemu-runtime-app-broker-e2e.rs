@@ -196,6 +196,53 @@ fn run() -> io::Result<()> {
             "renewed residency read did not return the verified committed item",
         ));
     }
+    let expiring_warm = exchange(
+        "app-ozmafs-residency-warm-expiring",
+        "ozma_fs_warm",
+        json!({
+            "items": [{"item": item, "revision": 1}],
+            "ttl_ms": 25,
+            "request_byte_limit": 1024
+        }),
+    )?;
+    let expiring_token = expiring_warm
+        .get("token")
+        .cloned()
+        .ok_or_else(|| invalid("short residency warm omitted its lease token"))?;
+    if expiring_warm
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("ready"))
+        .and_then(Value::as_bool)
+        != Some(true)
+        || expiring_warm.get("ready_bytes").and_then(Value::as_u64) != Some(10)
+    {
+        return Err(invalid(
+            "short residency warm did not report the committed item ready",
+        ));
+    }
+    thread::sleep(Duration::from_millis(100));
+    expect_rejected(
+        "app-ozmafs-residency-read-after-expiry",
+        "ozma_fs_residency_read",
+        json!({"token": expiring_token, "item": item}),
+        "denied",
+    )?;
+    let source_after_expiry = exchange(
+        "app-ozmafs-get-after-residency-expiry",
+        "ozma_fs_get",
+        json!({"item": item, "revision": null}),
+    )?;
+    if source_after_expiry != got
+        || source_after_expiry.get("revision").and_then(Value::as_u64) != Some(1)
+        || source_after_expiry.get("bytes") != got.get("bytes")
+        || source_after_expiry.get("digest") != got.get("digest")
+    {
+        return Err(invalid(
+            "residency expiry changed the authoritative OzmaFS item",
+        ));
+    }
     expect_rejected(
         "app-ozmafs-residency-release-without-grant",
         "ozma_fs_residency_release",

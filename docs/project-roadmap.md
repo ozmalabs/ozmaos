@@ -387,8 +387,9 @@ The work ledger records their evidence and remaining gates.
   is no provider integration, actual fencing/effect draining, cross-provider
   rollback, or live relationship continuity.
 - The signed-app provisional QEMU broker smoke now covers residency
-  warm/renew/read with deadline advancement and revision, bytes and digest
-  verification, denied residency release when its operation grant is absent,
+  warm/renew/read with deadline advancement, short-TTL expiry denial with
+  source preservation, and revision, bytes and digest verification. It also
+  covers denied residency release when its operation grant is absent,
   and opt-in local log append replay,
   changed-body conflict, tail and NDJSON export digest. Log-enabled report:
   `/tmp/ozmaos-app-broker-log-e2e-2026-12-09-rerun/runtime-app-broker-e2e-report.json`,
