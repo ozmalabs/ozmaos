@@ -13,11 +13,13 @@ POLICY = b'{"format":1,"settings_instance_continuity":true}\n'
 MARKERS = {
     "seed.qemu.log": "3b-app-result=seeded-r1",
     "trial1.qemu.log": "3b-app-result=trial-request-sent-reply-not-read",
+    "trial1.qemu.log#oneshot": "bootcount-oneshot-consumed=yes",
     "rollback.qemu.log": "3b-app-result=fallback-replay-read-generation-ok",
     "recovery.qemu.log": "3b-app-result=recovery-value-ok",
 }
 UPDATE_MARKERS = {
-    "seed.qemu.log": "update-selector-trial=selected journal-revision=2 entry=ozma-B+1-0.efi",
+    "seed.qemu.log": "update-selector-trial=selected journal-revision=2 entry=ozma-b+1-0.efi",
+    "seed.qemu.log#oneshot": "update-selector-oneshot=selected entry=ozma-b*.efi",
     "rollback.qemu.log": "ozmad-update-transaction-fallback=applied-and-reopened active=active-A",
     "rollback.qemu.log#fallback": "3b-counted-trial-fallback-detected=yes",
 }
@@ -122,13 +124,15 @@ class JoinedSettingsReportTests(unittest.TestCase):
             path = self.base / name
             path.write_text(json.dumps({"apps": [{"settings": {"instance_continuity_authorized": True}}]}))
             self.report["artifacts"][name] = self.record(path)
-        for name, marker in MARKERS.items():
+        log_markers = {}
+        for marker_map in (MARKERS, UPDATE_MARKERS):
+            for key, marker in marker_map.items():
+                name = key.split("#", 1)[0]
+                log_markers.setdefault(name, []).append(marker)
+        for name, markers in log_markers.items():
             path = self.base / name
-            content = marker + "\n"
-            if name in UPDATE_MARKERS:
-                content += UPDATE_MARKERS[name] + "\n"
+            content = "\n".join(dict.fromkeys(markers)) + "\n"
             if name == "rollback.qemu.log":
-                content += "3b-counted-trial-fallback-detected=yes\n"
                 content += "3b-update-outcome=" + outcome_line + "\n"
                 content += CORRELATION["log_marker"] + json.dumps(sample_claim(), separators=(",", ":")) + "\n"
             path.write_text(content)

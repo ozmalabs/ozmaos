@@ -1,9 +1,9 @@
 //! Development-only bridge from the signed update journal to systemd-boot.
 //!
 //! The selector re-verifies the journal's signed artifacts and confines their
-//! paths to a mounted ESP before writing a `loader.conf` default. A counted
-//! trial entry lets systemd-boot fall back after its filename counter is
-//! exhausted. This is not a boot verifier: firmware/bootloader trust,
+//! paths to a mounted ESP before writing a persistent `loader.conf` default
+//! and a one-shot systemd-boot trial selection. This is not a boot verifier:
+//! firmware/bootloader trust,
 //! anti-rollback, health approval, and recovery policy remain external.
 
 use crate::update_transaction::{BootCandidate, UpdateError, UpdateTransaction};
@@ -23,6 +23,7 @@ pub enum SelectorError {
     Update(UpdateError),
     Io(io::Error),
     UnsafeEsp,
+    UnsafeEfivars,
     ArtifactOutsideEsp,
     BootEntryMissing,
     BootEntryDigestMismatch,
@@ -37,6 +38,7 @@ impl std::fmt::Display for SelectorError {
             Self::Update(error) => write!(f, "update candidate rejected: {error}"),
             Self::Io(error) => write!(f, "development selector I/O failed: {error}"),
             Self::UnsafeEsp => write!(f, "ESP root or loader path is unsafe"),
+            Self::UnsafeEfivars => write!(f, "EFI variable directory or target is unsafe"),
             Self::ArtifactOutsideEsp => write!(f, "signed boot artifact is outside the ESP"),
             Self::BootEntryMissing => {
                 write!(f, "derived systemd-boot entry is absent from the ESP")
@@ -72,13 +74,16 @@ impl From<io::Error> for SelectorError {
     }
 }
 
-/// Resolve and render the highest-priority signed candidate as a systemd-boot
-/// default. Signed artifacts live under `EFI/Ozma/slots`; boot entries are
-/// separate files under `EFI/Linux`. This keeps the journal's signed artifact
-/// path stable when systemd-boot renames a counted trial entry.
+/// Render the persistent systemd-boot default from the signed transaction.
+/// A pending trial keeps its active fallback as default; use
+/// `render_loader_entry_oneshot` for the one-attempt trial selection. Signed
+/// artifacts live under `EFI/Ozma/slots`; boot entries are separate files
+/// under `EFI/Linux`.
 ///
-/// Development trials receive one boot attempt (`+1-0`). The boot entry bytes
-/// must match the stable signed artifact exactly.
+/// Development trials receive one boot attempt (`+1-0`). The counted filename
+/// is lowercase; a separate one-shot glob accounts for systemd-boot versions
+/// that retain or strip the count suffix from entry IDs. Boot entry bytes must
+/// match the stable signed artifact exactly.
 pub fn render_loader_conf(
     transaction: &UpdateTransaction,
     esp_root: impl AsRef<Path>,
@@ -109,14 +114,17 @@ pub fn render_loader_conf(
         if counted_entry(stable_name) || stable_name.contains('+') {
             return Err(SelectorError::InvalidEntryName);
         }
-        let entry = match candidate {
+        let stable_id = stable_name.to_ascii_lowercase();
+        let (entry, selector_id) = match candidate {
             BootCandidate::Trial { .. } => {
-                let stem = stable_name
+                let stem = stable_id
                     .strip_suffix(".efi")
                     .ok_or(SelectorError::InvalidEntryName)?;
-                format!("{stem}+1-0.efi")
+                (format!("{stem}+1-0.efi"), format!("{stem}*.efi"))
             }
-            BootCandidate::Active { .. } | BootCandidate::Recovery { .. } => stable_name.to_owned(),
+            BootCandidate::Active { .. } | BootCandidate::Recovery { .. } => {
+                (stable_name.to_owned(), stable_id)
+            }
         };
         if !valid_entry_name(&entry) {
             return Err(SelectorError::InvalidEntryName);
@@ -135,10 +143,10 @@ pub fn render_loader_conf(
         if !boot_digest.eq_ignore_ascii_case(&intent.artifact_sha256) {
             return Err(SelectorError::BootEntryDigestMismatch);
         }
-        resolved.push((candidate, entry));
+        resolved.push((candidate, entry, selector_id));
     }
 
-    let Some((selected, selected_entry)) = resolved.first() else {
+    let Some((selected, selected_entry, selected_id)) = resolved.first() else {
         return Err(SelectorError::ActiveFallbackMissing);
     };
     match selected {
@@ -151,21 +159,91 @@ pub fn render_loader_conf(
         _ => {}
     }
 
-    if matches!(selected, BootCandidate::Trial { .. }) {
+    let selected_id = if matches!(selected, BootCandidate::Trial { .. }) {
         let active_fallback = resolved
             .iter()
-            .find_map(|(candidate, entry)| {
-                matches!(candidate, BootCandidate::Active { .. }).then_some(entry)
+            .find_map(|(candidate, entry, id)| {
+                matches!(candidate, BootCandidate::Active { .. }).then_some((entry, id))
             })
             .ok_or(SelectorError::ActiveFallbackMissing)?;
-        if counted_entry(active_fallback) {
+        if counted_entry(active_fallback.0) {
             return Err(SelectorError::InvalidEntryName);
         }
-    }
+        active_fallback.1
+    } else {
+        selected_id
+    };
 
     Ok(format!(
-        "default {selected_entry}\ntimeout 0\nconsole-mode keep\n"
+        "default {selected_id}\ntimeout 0\nconsole-mode keep\n"
     ))
+}
+
+/// Return the one-shot selector pattern for a pending development trial.
+/// systemd-boot 255 retains counted suffixes in Type #2 entry IDs, while 259
+/// strips them; the lowercase glob matches both forms. The persistent loader
+/// default remains on the active generation so the next reboot falls back.
+pub fn render_loader_entry_oneshot(
+    transaction: &UpdateTransaction,
+) -> Result<Option<String>, SelectorError> {
+    let Some((BootCandidate::Trial { .. }, intent)) = transaction
+        .development_candidate_descriptors()?
+        .into_iter()
+        .find(|(candidate, _)| matches!(candidate, BootCandidate::Trial { .. }))
+    else {
+        return Ok(None);
+    };
+    let stable_name = Path::new(&intent.artifact_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| valid_entry_name(name))
+        .ok_or(SelectorError::InvalidEntryName)?;
+    if counted_entry(stable_name) || stable_name.contains('+') {
+        return Err(SelectorError::InvalidEntryName);
+    }
+    let stem = stable_name
+        .strip_suffix(".efi")
+        .ok_or(SelectorError::InvalidEntryName)?;
+    Ok(Some(format!("{}*.efi", stem.to_ascii_lowercase())))
+}
+
+/// Set the systemd-boot one-shot entry for a pending development trial.
+/// Attribute bits follow the efivarfs format; the value is UTF-16LE plus NUL.
+pub fn write_loader_entry_oneshot(
+    transaction: &UpdateTransaction,
+    efivars_dir: impl AsRef<Path>,
+) -> Result<Option<PathBuf>, SelectorError> {
+    const VARIABLE: &str = "LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f";
+    let Some(pattern) = render_loader_entry_oneshot(transaction)? else {
+        return Ok(None);
+    };
+    let efivars_dir = efivars_dir.as_ref();
+    let directory = fs::symlink_metadata(efivars_dir)?;
+    if directory.file_type().is_symlink()
+        || !directory.is_dir()
+        || directory.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(SelectorError::UnsafeEfivars);
+    }
+    let target = efivars_dir.join(VARIABLE);
+    if let Ok(metadata) = fs::symlink_metadata(&target) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(SelectorError::UnsafeEfivars);
+        }
+    }
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let mut data = 7_u32.to_le_bytes().to_vec();
+    for unit in pattern.encode_utf16().chain(std::iter::once(0)) {
+        data.extend_from_slice(&unit.to_le_bytes());
+    }
+    options.open(&target)?.write_all(&data)?;
+    Ok(Some(target))
 }
 
 /// Atomically replace `loader/loader.conf` beneath an already mounted ESP and
@@ -351,11 +429,17 @@ mod tests {
     #[test]
     fn selects_signed_counted_trial_then_active_after_rollback_and_reopen() {
         let (root, mut transaction, key) = fixture("trial-fallback");
-        let trial = signed_intent(&root, "ozma-B.efi", "ozma-B+1-0.efi", "trial-b", &key);
+        let trial = signed_intent(&root, "ozma-B.efi", "ozma-b+1-0.efi", "trial-b", &key);
         transaction.begin_trial(trial).unwrap();
         assert_eq!(
             render_loader_conf(&transaction, &root).unwrap(),
-            "default ozma-B+1-0.efi\ntimeout 0\nconsole-mode keep\n"
+            "default ozma-a.efi\ntimeout 0\nconsole-mode keep\n"
+        );
+        assert_eq!(
+            render_loader_entry_oneshot(&transaction)
+                .unwrap()
+                .as_deref(),
+            Some("ozma-b*.efi")
         );
 
         transaction.rollback_trial(true).unwrap();
@@ -368,8 +452,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             render_loader_conf(&recovered, &root).unwrap(),
-            "default ozma-A.efi\ntimeout 0\nconsole-mode keep\n"
+            "default ozma-a.efi\ntimeout 0\nconsole-mode keep\n"
         );
+        assert_eq!(render_loader_entry_oneshot(&recovered).unwrap(), None);
         let target = write_loader_conf(&recovered, &root).unwrap();
         assert_eq!(
             fs::read_to_string(target).unwrap(),
@@ -379,9 +464,36 @@ mod tests {
     }
 
     #[test]
+    fn writes_utf16_one_shot_trial_selector_with_active_default() {
+        let (root, mut transaction, key) = fixture("one-shot-trial-selector");
+        let trial = signed_intent(&root, "ozma-B.efi", "ozma-b+1-0.efi", "trial-b", &key);
+        transaction.begin_trial(trial).unwrap();
+        assert_eq!(
+            render_loader_conf(&transaction, &root).unwrap(),
+            "default ozma-a.efi\ntimeout 0\nconsole-mode keep\n"
+        );
+        let efivars = root.join("efivars");
+        fs::create_dir(&efivars).unwrap();
+        fs::set_permissions(&efivars, fs::Permissions::from_mode(0o700)).unwrap();
+        let variable = write_loader_entry_oneshot(&transaction, &efivars)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            variable.file_name().unwrap(),
+            "LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f"
+        );
+        let mut expected = 7_u32.to_le_bytes().to_vec();
+        for unit in "ozma-b*.efi".encode_utf16().chain(std::iter::once(0)) {
+            expected.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(fs::read(variable).unwrap(), expected);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn rejects_tampered_trial_artifact_before_selector_update() {
         let (root, mut transaction, key) = fixture("tampered-trial");
-        let trial = signed_intent(&root, "ozma-B.efi", "ozma-B+1-0.efi", "trial-b", &key);
+        let trial = signed_intent(&root, "ozma-B.efi", "ozma-b+1-0.efi", "trial-b", &key);
         let trial_path = PathBuf::from(&trial.artifact_path);
         transaction.begin_trial(trial).unwrap();
         fs::write(&trial_path, b"tampered UKI").unwrap();
@@ -396,12 +508,12 @@ mod tests {
     #[test]
     fn stable_trial_descriptor_survives_counted_boot_entry_rename() {
         let (root, mut transaction, key) = fixture("stable-trial-path");
-        let trial = signed_intent(&root, "ozma-B.efi", "ozma-B+1-0.efi", "trial-b", &key);
+        let trial = signed_intent(&root, "ozma-B.efi", "ozma-b+1-0.efi", "trial-b", &key);
         let stable_path = PathBuf::from(&trial.artifact_path);
         let trial_digest = trial.artifact_sha256.clone();
         transaction.begin_trial(trial).unwrap();
-        let counted = root.join("EFI/Linux/ozma-B+1-0.efi");
-        fs::rename(&counted, root.join("EFI/Linux/ozma-B+0-1.efi")).unwrap();
+        let counted = root.join("EFI/Linux/ozma-b+1-0.efi");
+        fs::rename(&counted, root.join("EFI/Linux/ozma-b+0-1.efi")).unwrap();
         let mut outcome = TrialOutcomeAttestation {
             version: 1,
             based_on_revision: transaction.revision(),
@@ -435,9 +547,9 @@ mod tests {
     #[test]
     fn rejects_boot_entry_that_differs_from_stable_signed_artifact() {
         let (root, mut transaction, key) = fixture("boot-alias-tamper");
-        let trial = signed_intent(&root, "ozma-B.efi", "ozma-B+1-0.efi", "trial-b", &key);
+        let trial = signed_intent(&root, "ozma-B.efi", "ozma-b+1-0.efi", "trial-b", &key);
         transaction.begin_trial(trial).unwrap();
-        fs::write(root.join("EFI/Linux/ozma-B+1-0.efi"), b"different UKI").unwrap();
+        fs::write(root.join("EFI/Linux/ozma-b+1-0.efi"), b"different UKI").unwrap();
         assert!(matches!(
             render_loader_conf(&transaction, &root),
             Err(SelectorError::BootEntryDigestMismatch)

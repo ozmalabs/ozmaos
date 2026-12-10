@@ -57,10 +57,11 @@
       ]
     },
     "metadata_markers": {
-      "loader-trial.conf": "default ozma-b+1-0.efi",
-      "loader.conf": "default ozma-A.efi",
+      "loader-after-seed.conf": "default ozma-a.efi",
+      "LoaderEntryOneShot": "ozma-b*.efi",
+      "loader.conf": "default ozma-a.efi",
       "loader-recovery.conf": "default ozma-recovery.efi",
-      "after-trial1.mdir": "ozma-B+0-1.efi",
+      "after-trial1.mdir": "ozma-b+0-1.efi",
       "after-rollback.mdir": "ozma-A.efi"
     }
   },

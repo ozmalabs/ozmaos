@@ -112,15 +112,24 @@ evidence signer, appraisal source, and transition references are synthetic and
 do not establish independent appraisal, production authority, or qualified
 transport.
 
-The retained four-phase run also initializes Core `UpdateTransaction` trial
-metadata in the seed boot, writes its counted `ozma-B+1-0.efi` loader entry,
-and reopens that same journal in the recovery boot to record the synthetic
+The retained four-phase runner initializes Core `UpdateTransaction` trial
+metadata in the seed boot, writes the counted `ozma-b+1-0.efi` alias, and sets
+`LoaderEntryOneShot` to the lowercase glob `ozma-b*.efi`. The persistent
+`loader.conf` default stays on A, so the next restart returns to A after the
+one-shot B attempt. The glob matches systemd-boot versions that retain the
+count suffix in the entry ID and versions that strip it. The runner reopens
+that same journal in the recovery boot to record the synthetic
 `trial-B` rejection. The 3B report validator checks those exact lifecycle
 markers alongside the app's seed, unread trial write, fallback receipt replay,
 and recovery read. This joins the metadata helper and app path in one QEMU run;
 systemd-boot still performs counted selection/fallback, and the test-key outcome
 is synthetic. It does not establish production health authority, slot writing,
 independent boot appraisal, physical power-loss recovery, or the full 3B gate.
+
+The corrected full run with systemd-boot 259.9 is retained at
+`/tmp/ozmaos-3b-oneshot-2026-12-10/3b-joined-settings-report.json` (SHA-256
+`530572e3ba173b731d6587e12120f268e1bbfe848ed0368e600eb7fff461abc7`). The
+report validator requires the one-shot selection and consumed markers.
 
 A fresh run using the already retained provisional kernel completed all four
 phases and passed the closed report validator:

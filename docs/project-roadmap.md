@@ -955,6 +955,15 @@ The work ledger records their evidence and remaining gates.
   recovery `a8e3e4d60c85f7c9f5ae1a2cedc56d94ad4b4b53406ff50895c62d82668ff226`.
   Recovery log marker confirms the synthetic `health_rejected` receipt was
   written at journal revision 3, reopened, and cleared the pending trial.
+  Later hosted testing with systemd-boot 259.9 found that the older persistent
+  default named a mixed-case counted UKI ID that did not match systemd-boot's
+  case-folded config pattern, and it could select the exhausted trial again.
+  The current runner uses a lowercase counted alias, a lowercase
+  `LoaderEntryOneShot` glob for B, and persistent default A. Full four-phase
+  run with the captured 259.9 binary, OVMF and provisional kernel passed;
+  report `/tmp/ozmaos-bootcount-oneshot-fixed-2026-12-10/bootcount-trial-report.json`
+  SHA-256 `5b0b097a5aeea12b1727d1db0152042e8c9cffc328b69da91db4b57446b2ce9c`
+  validates with `--verify-files`. This is development-only evidence.
 - Reproducible packaging command, run twice with output dirs
   `/tmp/ozmaos-dev-image-build-c` and `...-d`:
   `scripts/build-qemu-dev-initramfs.sh /tmp/opencode/linux-image-extract/boot/vmlinuz-6.18.1-061801-generic target/x86_64-unknown-linux-musl/release/ozmad /usr/bin/busybox OUTPUT_DIR`.

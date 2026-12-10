@@ -91,6 +91,7 @@ def main() -> None:
     expected = [
         ("seed.qemu.log", "3b-app-result=seeded-r1"),
         ("trial1.qemu.log", "3b-app-result=trial-request-sent-reply-not-read"),
+        ("trial1.qemu.log", "bootcount-oneshot-consumed=yes"),
         ("rollback.qemu.log", "3b-app-result=fallback-replay-read-generation-ok"),
         ("recovery.qemu.log", "3b-app-result=recovery-value-ok"),
     ]
@@ -108,7 +109,8 @@ def main() -> None:
     # markers in their actual phases so a separate selector-helper run cannot
     # masquerade as a joined app boot.
     update_markers = {
-        "seed.qemu.log": "update-selector-trial=selected journal-revision=2 entry=ozma-B+1-0.efi",
+        "seed.qemu.log": "update-selector-trial=selected journal-revision=2 entry=ozma-b+1-0.efi",
+        "seed.qemu.log#oneshot": "update-selector-oneshot=selected entry=ozma-b*.efi",
         "rollback.qemu.log": "ozmad-update-transaction-fallback=applied-and-reopened active=active-A",
         "rollback.qemu.log#fallback": "3b-counted-trial-fallback-detected=yes",
     }

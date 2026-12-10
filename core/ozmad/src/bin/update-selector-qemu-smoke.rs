@@ -5,7 +5,9 @@ compile_error!("update-selector-qemu-smoke requires the qemu-smoke feature");
 
 use ed25519_dalek::SigningKey;
 use ozmad::{
-    development_selector::write_loader_conf,
+    development_selector::{
+        render_loader_entry_oneshot, write_loader_conf, write_loader_entry_oneshot,
+    },
     generation::GenerationIntent,
     update_transaction::{TrialOutcomeAttestation, TrialOutcomeDecision, UpdateTransaction},
 };
@@ -48,10 +50,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     transaction.begin_trial(trial)?;
     let config = write_loader_conf(&transaction, esp)?;
+    let one_shot = render_loader_entry_oneshot(&transaction)?
+        .ok_or("pending trial did not produce a one-shot boot entry")?;
+    let efivars_dir = Path::new("/sys/firmware/efi/efivars");
+    write_loader_entry_oneshot(&transaction, efivars_dir)?
+        .ok_or("pending trial did not write a one-shot boot entry")?;
     println!(
-        "update-selector-trial=selected journal-revision={} entry=ozma-B+1-0.efi",
+        "update-selector-trial=selected journal-revision={} entry=ozma-b+1-0.efi",
         transaction.revision()
     );
+    println!("update-selector-oneshot=selected entry={one_shot}");
     println!("update-selector-loader-conf={}", config.display());
     Ok(())
 }

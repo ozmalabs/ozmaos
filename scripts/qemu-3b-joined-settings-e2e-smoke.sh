@@ -204,6 +204,14 @@ if [ -r "\$v" ]; then
 else b=missing; fi
 echo "secureboot-state=\$b"
 echo "ozmaos-bootcount-slot=$slot"
+if [ "$slot" = B ]; then
+  oneshot=/sys/firmware/efi/efivars/LoaderEntryOneShot-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+  if [ -e "\$oneshot" ]; then
+    echo bootcount-oneshot-consumed=no
+    exec /bin/ozmad
+  fi
+  echo bootcount-oneshot-consumed=yes
+fi
 mount -t ext4 /dev/vdb /state || { echo state-disk-mount-failed; exec /bin/ozmad; }
 chmod 0700 /state
 if [ "$phase" = active ] && [ ! -e /state/update-journal.json ]; then
@@ -211,7 +219,7 @@ if [ "$phase" = active ] && [ ! -e /state/update-journal.json ]; then
 fi
 mkdir -p /run/ozma
 chmod 0700 /run/ozma
-if [ "$slot" = A ] && [ -e /boot/EFI/Linux/ozma-B+0-1.efi ]; then
+if [ "$slot" = A ] && [ -e /boot/EFI/Linux/ozma-b+0-1.efi ]; then
   echo '3b-counted-trial-fallback-detected=yes'
   export OZMA_3B_FALLBACK_DETECTED=1
 fi
@@ -289,7 +297,7 @@ ESP_FS="$ESP@@1048576"
 mmd -i "$ESP_FS" ::/EFI ::/EFI/BOOT ::/EFI/Linux ::/EFI/Ozma ::/EFI/Ozma/slots ::/loader
 mcopy -i "$ESP_FS" "$OUT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$ESP_FS" "$OUT/A-active.efi" ::/EFI/Linux/ozma-A.efi
-mcopy -i "$ESP_FS" "$OUT/B-trial-write.efi" ::/EFI/Linux/ozma-B+1-0.efi
+mcopy -i "$ESP_FS" "$OUT/B-trial-write.efi" ::/EFI/Linux/ozma-b+1-0.efi
 mcopy -i "$ESP_FS" "$OUT/A-active.efi" ::/EFI/Ozma/slots/ozma-A.efi
 mcopy -i "$ESP_FS" "$OUT/B-trial-write.efi" ::/EFI/Ozma/slots/ozma-B.efi
 printf 'default ozma-A.efi\ntimeout 0\nconsole-mode keep\n' > "$OUT/loader.conf"
@@ -327,13 +335,14 @@ boot_once() {
 # should durably decrement the ESP filename counter across QEMU restarts.
 boot_once seed A '3b-app-result=seeded-r1'
 grep -Fq 'update-selector-trial=selected' "$OUT/seed.qemu.log"
-# Make the counted B entry the default for the next reboot. systemd-boot
-# renames it to +0-1 after one unconfirmed boot, then returns to A.
-printf 'default ozma-B+1-0.efi\ntimeout 0\nconsole-mode keep\n' > "$OUT/loader-trial.conf"
-mcopy -o -i "$ESP_FS" "$OUT/loader-trial.conf" ::/loader/loader.conf
+grep -Fq 'update-selector-oneshot=selected entry=ozma-b*.efi' "$OUT/seed.qemu.log"
+printf 'default ozma-a.efi\ntimeout 0\nconsole-mode keep\n' > "$OUT/loader-seed-expected.conf"
+mcopy -o -i "$ESP_FS" ::/loader/loader.conf "$OUT/loader-after-seed.conf"
+cmp -s "$OUT/loader-seed-expected.conf" "$OUT/loader-after-seed.conf"
 boot_once trial1 B '3b-app-result=trial-request-sent-reply-not-read'
+grep -Fq 'bootcount-oneshot-consumed=yes' "$OUT/trial1.qemu.log"
 mdir -i "$ESP_FS" ::/EFI/Linux > "$OUT/after-trial1.mdir"
-grep -Fq 'ozma-B+0-1.efi' "$OUT/after-trial1.mdir"
+grep -Fq 'ozma-b+0-1.efi' "$OUT/after-trial1.mdir"
 boot_once rollback A '3b-app-result=fallback-replay-read-generation-ok'
 grep -Fq 'ozmad-update-transaction-fallback=applied-and-reopened active=active-A' "$OUT/rollback.qemu.log"
 grep -Fq '3b-counted-trial-fallback-detected=yes' "$OUT/rollback.qemu.log"
@@ -342,7 +351,7 @@ grep -Fq 'ozma-A.efi' "$OUT/after-rollback.mdir"
 
 # Boot the signed recovery UKI by changing only the test ESP's selector after
 # the trial rollback demonstration; firmware still verifies its UKI signature.
-mdel -i "$ESP_FS" ::/EFI/Linux/ozma-B+0-1.efi
+mdel -i "$ESP_FS" ::/EFI/Linux/ozma-b+0-1.efi
 mcopy -i "$ESP_FS" "$OUT/recovery-verify.efi" ::/EFI/Linux/ozma-recovery.efi
 printf 'default ozma-recovery.efi\ntimeout 0\nconsole-mode keep\n' > "$OUT/loader-recovery.conf"
 mcopy -o -i "$ESP_FS" "$OUT/loader-recovery.conf" ::/loader/loader.conf
@@ -432,7 +441,7 @@ artifact_names = [
     "recovery.qemu.log",
     "apps-A.json", "apps-B.json", "apps-recovery.json", "generation-management.json",
     "app-sign.log", "A-active.initrd", "B-trial-write.initrd", "recovery-verify.initrd",
-    "settings-continuity-policy.json", "loader-trial.conf",
+    "settings-continuity-policy.json", "loader-after-seed.conf", "loader-seed-expected.conf",
 ]
 artifacts = {name: file_record(out / name) for name in artifact_names}
 qemu_path = pathlib.Path(subprocess.run(["which", str(qemu)], check=True, text=True,
