@@ -277,7 +277,11 @@ power-loss durability nor remote fencing is qualified. The local restore
 helper verifies a checkpoint, reconstructs it in private staging, reopens it
 through the normal store validator, then publishes to a destination that must
 not already exist with one no-replace rename. These remain process-crash
-publication semantics only.
+publication semantics only. On target reopen, after acquiring its exclusive
+writer lock, the adapter removes leftover private `.staging-*` directories from
+an interrupted export and syncs the target directory. This reclaims target
+space before accepting further publications; incomplete staging is never
+treated as a published checkpoint or receipt.
 This does not establish host power-loss durability, Git semantics, or
 multi-node fencing. FS1 and FS4 remain in progress; this scaffold is not a
 provider or recoverability qualification pass.

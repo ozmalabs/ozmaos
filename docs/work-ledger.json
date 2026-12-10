@@ -665,7 +665,7 @@
       "stage": 6,
       "owner": "reference-build",
       "status": "in_progress",
-      "evidence": "none",
+      "evidence": "guest-tested",
       "prerequisites": [
         "ref-2a-qemu-secureboot"
       ],
@@ -673,10 +673,13 @@
         "docs/reference-build-tasks.md",
         "docs/mesh-platform-plan.md",
         "docs/ozmad.md",
-        "docs/network-boot-and-install.md"
+        "docs/network-boot-and-install.md",
+        "scripts/qemu-httpboot-dev.sh",
+        "scripts/validate-qemu-httpboot-report.py",
+        "/tmp/ozmaos-httpboot-edk2-final-2026-12-10/httpboot-report.json"
       ],
       "limitations": [
-        "No UEFI HTTPS Boot or network-install evidence yet. The profile must declare boot source, firmware TLS/CA behavior, anti-rollback, durable state and offline fallback. Secure Boot signature verification authorizes the image; HTTPS is transport protection. Diskless boot does not imply persistence."
+        "One HTTP-only signed UKI case passed under QEMU using a locally built EDK2 stable202502 OVMF with HTTP Boot enabled and Ubuntu test Secure Boot variables; report SHA-256 323c02276a16fe4d9fa68e7bcb1333a1c9fa5d6028d7627f5a7f59374aa4f87f. This is development guest evidence on provisional Linux 6.8.0-155-generic, not HTTPS/TLS or firmware CA qualification. Wrong-signer/tampered network image cases, B/recovery network images, installation, anti-rollback, offline behavior, and physical firmware remain untested. The profile must declare firmware policy, boot source, durable state and offline fallback; diskless boot does not imply persistence."
       ]
     },
     {
@@ -1033,7 +1036,8 @@
       "limitations": [
         "Consistent export, exact-content verification, and staged local restore remain process-crash scoped. A failure/reopen test leaves a verified watermark-named snapshot without a receipt, reopens the target, verifies exact retry adoption and receipt persistence through another reopen, then restores and checks the bytes. FilesystemCheckpointTarget requires a different st_dev, tracks source identity as device/inode, journals monotonic global watermarks, preserves immutable snapshots, verifies and restores latest, and passes /tmp-to-/dev/shm host tests. This only establishes a separate mounted filesystem on one host; the target journal is unauthenticated, device/inode identity is not cryptographic, and no physical failure-domain, power-loss, remote target, or checkpoint-origin authentication qualification exists",
         "The shared storage conformance report adds 11 checks, including six checkpoint target/restore selectors; report SHA-256 0858ec3ee265012ecb6a26673c73d0057acee53ee7d1ea14e66a1a7a440a4295, runner SHA-256 3d67bf69d468eda90026a938ddd3e39c82d8cd2827ec1930215bed85fc22a6e5, and checkpoint module SHA-256 405901377042d800d72b661c4165ab421e0b4ade4bf699552cc2711f6ffbe041. Offline restore is exercised on /dev/shm as a distinct mount on the same host; no independent failure domain is qualified.",
-        "Restore path hardening now has a focused regression proving an existing symlink destination is refused without following or changing its target, and a symlink parent is refused before any restored path is published. The shared runner passes 21 checks with this selector; report /tmp/ozmaos-storage-conformance-fs4-symlink.json SHA-256 048e49f645704ce24ca26bdb8acdfb0ab109205b2ed116609e2defe5b058d2f3. This remains same-host process-level filesystem behavior and does not qualify hostile same-UID races, power loss, or a separate physical failure domain."
+        "Restore path hardening now has a focused regression proving an existing symlink destination is refused without following or changing its target, and a symlink parent is refused before any restored path is published. The shared runner passes 21 checks with this selector; report /tmp/ozmaos-storage-conformance-fs4-symlink.json SHA-256 048e49f645704ce24ca26bdb8acdfb0ab109205b2ed116609e2defe5b058d2f3. This remains same-host process-level filesystem behavior and does not qualify hostile same-UID races, power loss, or a separate physical failure domain.",
+        "FilesystemCheckpointTarget now reclaims private .staging-* directories left by an interrupted export when reopening under the exclusive writer lock, syncing the target directory after cleanup. Focused test opening_target_reclaims_private_staging_left_by_interrupted_export passed. This preserves the distinction between uncommitted staging and receipted checkpoints; it does not qualify power-loss behavior or an independent physical failure domain."
       ]
     },
     {

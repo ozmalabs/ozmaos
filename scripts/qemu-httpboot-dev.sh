@@ -5,7 +5,7 @@ KERNEL="${OZMA_QEMU_KERNEL:-}"
 QEMU="${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}"
 OUT="${OZMA_HTTPBOOT_OUT:-$(mktemp -d /tmp/ozmaos-httpboot.XXXXXX)}"
 PORT="${OZMA_HTTPBOOT_PORT:-18080}"
-BOOT_TIMEOUT="${OZMA_HTTPBOOT_SECONDS:-25}"
+BOOT_TIMEOUT="${OZMA_HTTPBOOT_SECONDS:-120}"
 CODE="${OZMA_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd}"
 VARS="${OZMA_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd}"
 CERT="${OZMA_SECUREBOOT_TEST_CERT:-/usr/share/ovmf/PkKek-1-snakeoil.pem}"
@@ -49,7 +49,7 @@ from pathlib import Path
 import json, sys
 root, port, log = Path(sys.argv[1]), int(sys.argv[2]), Path(sys.argv[3])
 class H(BaseHTTPRequestHandler):
-    def do_GET(self):
+    def respond(self, send_body):
         name = self.path.split('?', 1)[0].lstrip('/')
         p = root / name
         if name != 'A.efi' or not p.is_file():
@@ -58,8 +58,11 @@ class H(BaseHTTPRequestHandler):
             body = p.read_bytes(); self.send_response(200)
             self.send_header('Content-Type', 'application/efi')
             self.send_header('Content-Length', str(len(body))); self.end_headers()
-            self.wfile.write(body); status, size = 200, len(body)
-        with log.open('a') as f: f.write(json.dumps({'method':'GET','path':self.path,'status':status,'bytes':size})+'\n')
+            if send_body: self.wfile.write(body)
+            status, size = 200, len(body)
+        with log.open('a') as f: f.write(json.dumps({'method':self.command,'path':self.path,'status':status,'bytes':size})+'\n')
+    def do_HEAD(self): self.respond(False)
+    def do_GET(self): self.respond(True)
     def log_message(self, *args): pass
 ThreadingHTTPServer(('192.0.2.1', port), H).serve_forever()
 PY
@@ -76,7 +79,9 @@ done
 kill -0 "$SERVER" 2>/dev/null || { cat "$OUT/http-server.log" >&2; exit 1; }
 sudo -n dnsmasq --no-daemon --keep-in-foreground --user="$(id -un)" --interface="$TAP" --bind-interfaces \
   --listen-address=192.0.2.1 --dhcp-range=192.0.2.10,192.0.2.20,255.255.255.0,1h \
-  --dhcp-option="option:bootfile-name,$URL" \
+  --dhcp-match=set:httpboot,option:vendor-class,HTTPClient \
+  --dhcp-option=tag:httpboot,option:vendor-class,HTTPClient \
+  --dhcp-option="tag:httpboot,option:bootfile-name,$URL" \
   --log-dhcp --log-facility="$OUT/dnsmasq.log" &
 DNSMASQ_PID=$!
 sleep 0.2
@@ -111,7 +116,8 @@ def version(args): return subprocess.run(args,check=True,text=True,stdout=subpro
 qemu_log=(out/'httpboot.qemu.log').read_text(errors='replace')
 rows=[json.loads(s) for s in (out/'http-access.jsonl').read_text().splitlines() if s]
 size=uki.stat().st_size
-fetch=any(x.get('path')=='/A.efi' and x.get('status')==200 and x.get('bytes')==size for x in rows)
+fetch=any(x.get('method')=='GET' and x.get('path')=='/A.efi' and x.get('status')==200 and x.get('bytes')==size for x in rows)
+head=any(x.get('method')=='HEAD' and x.get('path')=='/A.efi' and x.get('status')==200 and x.get('bytes')==size for x in rows)
 markers=[m for m in ['secureboot-state=1','ozmaos-secureboot-selected-slot=A'] if m in qemu_log]
 passed=rc==124 and fetch and len(markers)==2
 failures=[]
@@ -119,7 +125,7 @@ if rc!=124: failures.append(f'QEMU exited with status {rc}, expected observation
 if not fetch: failures.append('HTTP server observed no complete GET of the signed UKI')
 if len(markers)!=2: failures.append('guest init did not emit both expected Secure Boot and selected-slot markers')
 if 'PXE-E99' in qemu_log: failures.append('firmware selected PXEv4 and reported PXE-E99 while handling the HTTP URI as an NBP filename')
-r={'schema':'ozmaos-qemu-uefi-httpboot-report/1','result':'passed' if passed else 'blocked','evidence_level':'guest-tested' if passed else 'attempted','claim':'OVMF fetched a test-signed UKI over HTTP with no local disk attached; Secure Boot was enabled and guest init was observed.' if passed else 'No HTTP Boot success claim: this run records the firmware/network behavior and why the guest did not boot.','failure_reasons':failures,'limitations':['HTTP only; no HTTPS/TLS confidentiality or CA, hostname, or redirect enforcement claim.','No network installation, persistent state, anti-rollback, production keys, or physical firmware qualification.'],'source_revision':subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip(),'host':platform.platform(),'qemu_version':version([str(qemu),'--version']),'firmware':{'code':file(code),'vars_template':file(vars_),'test_certificate':file(cert)},'kernel':file(kernel),'uki':file(uki),'runner_script':file(root/'scripts/qemu-httpboot-dev.sh'),'report_validator':file(root/'scripts/validate-qemu-httpboot-report.py'),'network':{'mode':'qemu-tap-dnsmasq-http','boot_url':f'http://192.0.2.1:{port}/A.efi','dhcp_option':'67 Bootfile-Name carrying an HTTP URI','local_disk_attached':False,'firmware_log_selects_pxe_v4':'PXE-E99' in qemu_log},'guest_markers':markers,'qemu_exit_status':rc,'http_access_requests':rows,'qemu_log':file(out/'httpboot.qemu.log'),'http_access_log':file(out/'http-access.jsonl'),'dhcp_log':file(out/'dnsmasq.log'),'secureboot_local_log':file(out/'secureboot-local.log'),'output_dir':str(out)}
+r={'schema':'ozmaos-qemu-uefi-httpboot-report/1','result':'passed' if passed else 'blocked','evidence_level':'guest-tested' if passed else 'attempted','claim':'OVMF fetched a test-signed UKI over HTTP with no local disk attached; Secure Boot was enabled and guest init was observed.' if passed else 'No HTTP Boot success claim: this run records the firmware/network behavior and why the guest did not boot.','failure_reasons':failures,'limitations':['HTTP only; no HTTPS/TLS confidentiality or CA, hostname, or redirect enforcement claim.','No network installation, persistent state, anti-rollback, production keys, or physical firmware qualification.'],'source_revision':subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip(),'host':platform.platform(),'qemu_version':version([str(qemu),'--version']),'firmware':{'code':file(code),'vars_template':file(vars_),'test_certificate':file(cert)},'kernel':file(kernel),'uki':file(uki),'runner_script':file(root/'scripts/qemu-httpboot-dev.sh'),'report_validator':file(root/'scripts/validate-qemu-httpboot-report.py'),'network':{'mode':'qemu-tap-dnsmasq-http','boot_url':f'http://192.0.2.1:{port}/A.efi','dhcp_option':'67 Bootfile-Name carrying an HTTP URI','http_boot_client_class':'HTTPClient','local_disk_attached':False,'pxe_boot_attempted':('>>Start PXE over IPv4.' in qemu_log)},'guest_markers':markers,'qemu_exit_status':rc,'http_access_requests':rows,'qemu_log':file(out/'httpboot.qemu.log'),'http_access_log':file(out/'http-access.jsonl'),'dhcp_log':file(out/'dnsmasq.log'),'secureboot_local_log':file(out/'secureboot-local.log'),'output_dir':str(out)}
 (out/'httpboot-report.json').write_text(json.dumps(r,indent=2)+'\n')
 PY
 python3 "$ROOT/scripts/validate-qemu-httpboot-report.py" "$OUT/httpboot-report.json"

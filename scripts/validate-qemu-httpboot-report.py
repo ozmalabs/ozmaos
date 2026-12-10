@@ -25,6 +25,8 @@ if report.get("network", {}).get("mode") != "qemu-tap-dnsmasq-http":
     fail("unexpected network mode")
 if report.get("network", {}).get("dhcp_option") != "67 Bootfile-Name carrying an HTTP URI":
     fail("report must identify DHCP Bootfile-Name URI provisioning")
+if report.get("network", {}).get("http_boot_client_class") != "HTTPClient":
+    fail("report must identify the UEFI HTTP Boot DHCP client class")
 if result == "passed" and report.get("guest_markers") != ["secureboot-state=1", "ozmaos-secureboot-selected-slot=A"]:
     fail("passed reports require Secure Boot and selected-slot guest markers")
 uki_bytes = report.get("uki", {}).get("bytes")
@@ -36,6 +38,15 @@ complete_fetch = any(
 )
 if result == "passed" and not complete_fetch:
     fail("passed reports require a complete HTTP fetch of the UKI")
+complete_head = any(
+    item.get("method") == "HEAD"
+    and item.get("path") == "/A.efi"
+    and item.get("status") == 200
+    and item.get("bytes") == uki_bytes
+    for item in report.get("http_access_requests", [])
+)
+if result == "passed" and not complete_head:
+    fail("passed reports require a successful HTTP HEAD response before download")
 if result == "blocked" and complete_fetch:
     fail("blocked report cannot contain a complete HTTP fetch of the UKI")
 if result == "blocked" and not report.get("failure_reasons"):
@@ -80,6 +91,10 @@ for key in ("qemu_log", "http_access_log", "dhcp_log", "secureboot_local_log"):
         fail(f"{key} digest/size mismatch")
     if not data and not (result == "blocked" and key == "http_access_log"):
         fail(f"empty retained {key}")
+    if key == "qemu_log":
+        pxe_attempted = b">>Start PXE over IPv4." in data
+        if report.get("network", {}).get("pxe_boot_attempted") is not pxe_attempted:
+            fail("PXE fallback attempt field does not match the retained firmware log")
 if result == "blocked":
     if report.get("guest_markers"):
         fail("blocked report must not contain guest success markers")

@@ -146,6 +146,12 @@ impl FilesystemCheckpointTarget {
             ));
         }
 
+        // A process can stop while LocalItemStore is exporting a checkpoint
+        // into this target. The target lock proves no exporter is currently
+        // using those names, so remove only private real directories created
+        // by this adapter before accepting new publications.
+        cleanup_staging_directories(&root)?;
+
         let snapshots = root.join("snapshots");
         match fs::symlink_metadata(&snapshots) {
             Ok(metadata)
@@ -328,6 +334,33 @@ impl FilesystemCheckpointTarget {
         self.journal = next;
         Ok(())
     }
+}
+
+fn cleanup_staging_directories(root: &Path) -> Result<(), CheckpointTargetError> {
+    let mut removed = false;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(".staging-") {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(CheckpointTargetError::InvalidTarget(
+                "stale staging entry must be an owned private directory",
+            ));
+        }
+        fs::remove_dir_all(entry.path())?;
+        removed = true;
+    }
+    if removed {
+        File::open(root)?.sync_all()?;
+    }
+    Ok(())
 }
 
 fn source_identity(device: u64, inode: u64) -> String {
@@ -518,6 +551,37 @@ mod tests {
         assert!(!target_path.join("target.lock").exists());
         drop(source);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opening_target_reclaims_private_staging_left_by_interrupted_export() {
+        let Some(target_path) = shm_root("staging-recovery") else {
+            return;
+        };
+        let root = temp_root("staging-recovery-source");
+        let source_path = root.join("source");
+        fs::create_dir(&source_path).unwrap();
+        fs::set_permissions(&source_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let source = LocalItemStore::open(&source_path).unwrap();
+        if fs::metadata(&source_path).unwrap().dev() == fs::metadata(&target_path).unwrap().dev() {
+            drop(source);
+            fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(target_path).unwrap();
+            return;
+        }
+
+        let stale = target_path.join(".staging-123-7");
+        fs::create_dir(&stale).unwrap();
+        fs::set_permissions(&stale, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(stale.join("partial"), b"incomplete checkpoint").unwrap();
+
+        let target = FilesystemCheckpointTarget::open(&source, &target_path).unwrap();
+        assert!(!stale.exists());
+        assert!(target.receipts().is_empty());
+        drop(target);
+        drop(source);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(target_path).unwrap();
     }
 
     #[test]

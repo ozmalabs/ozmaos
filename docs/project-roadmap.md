@@ -260,6 +260,20 @@ The work ledger records their evidence and remaining gates.
 
 ### Development evidence (2026-12-10)
 
+- The 2N boot-source probe now has one passing HTTP case. A locally built EDK2
+  stable202502 OVMF with `HttpBootDxe` fetched the signed UKI over HTTP with no
+  disk attached; QEMU guest markers confirmed Secure Boot and slot A. The
+  retained report is
+  `/tmp/ozmaos-httpboot-edk2-final-2026-12-10/httpboot-report.json`
+  (SHA-256 `323c02276a16fe4d9fa68e7bcb1333a1c9fa5d6028d7627f5a7f59374aa4f87f`).
+  This is HTTP-only development evidence. HTTPS/TLS policy, negative signer
+  cases, network installation, anti-rollback, offline fallback and physical
+  firmware remain untested.
+- Filesystem checkpoint targets now reclaim private `.staging-*` directories
+  left by interrupted exports when reopening under the exclusive target lock,
+  then sync the target directory. The new regression and all seven focused
+  checkpoint-target tests pass. This improves process-crash recovery and does
+  not qualify power-loss behavior or an independent failure domain.
 - The local update stager now skips stale exclusive-create temporary names
   left by interrupted attempts without truncating or reusing them. A focused
   fake-cgroup workload test also proves a new contained revision reclaims its

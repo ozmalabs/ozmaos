@@ -146,23 +146,30 @@ physical firmware and board behavior are a separate qualification.
 
 ## Development probe status (2026-12-10)
 
-`scripts/qemu-httpboot-dev.sh` records an attempted test-signed UKI boot over
-HTTP with no local disk, using an isolated TAP network and dnsmasq DHCP option
-67 carrying an HTTP URI. On this host, QEMU `8.2.2` and the installed OVMF
-`OVMF_CODE_4M.snakeoil.fd` negotiated DHCP as
-`PXEClient:Arch:00007:UNDI:003001`; OVMF selected `UEFI PXEv4`, reported the
-HTTP URI as its NBP filename, then stopped with `PXE-E99: Unexpected network
-error`. The HTTP server saw no request and guest init markers were absent. The
-report therefore says `blocked` and retains DHCP and serial logs; it does not
-claim an HTTP fetch or a successful 2N case. This finding applies only to that
-firmware build and configuration. A future run must use an OVMF
-build/configuration that exposes UEFI HTTP Boot and verify a complete HTTP GET
-and guest markers before reporting a pass. HTTPS, installation, and the other
-2N cases remain untested. The retained blocked report is
-`/tmp/ozmaos-httpboot-report-final3-2026-12-10/httpboot-report.json`
-(SHA-256 `b2bcbd058cf91668fe09e3bb6f18893e8466c9a47e04ba314545f4fc60b36931`);
-its validator also checks the retained kernel, signed UKI, OVMF inputs, logs,
-runner script, and validator digests.
+The stock Ubuntu OVMF `2024.02-2ubuntu0.10` build did not expose UEFI HTTP Boot.
+Its PXEv4 entry treated the DHCP option 67 HTTP URI as an NBP filename, returned
+`PXE-E99`, and made no HTTP request. This result applies only to that firmware
+configuration. Its retained blocked report is
+`/tmp/ozmaos-httpboot-report-final3-2026-12-10/httpboot-report.json` (SHA-256
+`b2bcbd058cf91668fe09e3bb6f18893e8466c9a47e04ba314545f4fc60b36931`).
+
+A separate EDK2 stable202502 build at commit
+`fbe0805b2091393406952e84724188f8c1941837` enabled
+`NETWORK_HTTP_BOOT_ENABLE=TRUE` and `SECURE_BOOT_ENABLE=TRUE`. Its code image
+SHA-256 is `07c00be22080f7872e15fac20f64e16b7c77540a1401c5f16eb1e61f0d22e906`;
+the run used the Ubuntu 4M SnakeOil variables template and test certificate.
+The harness now answers HTTP Boot DHCP requests with the `HTTPClient` vendor
+class and boot URI, supports the firmware's HTTP HEAD size probe, and allows
+enough time for PXE fallback and HTTP Boot retries. QEMU `8.2.2` then performed
+a successful HEAD and complete GET of the 27,026,744-byte signed UKI. Guest
+markers `secureboot-state=1` and `ozmaos-secureboot-selected-slot=A` were
+observed with no local disk attached. The passed, validated report is
+`/tmp/ozmaos-httpboot-edk2-final-2026-12-10/httpboot-report.json` (SHA-256
+`323c02276a16fe4d9fa68e7bcb1333a1c9fa5d6028d7627f5a7f59374aa4f87f`). The
+provisional kernel digest is recorded in that report. This establishes one
+HTTP-only development case, not the full 2N matrix. HTTPS/TLS and CA behavior,
+wrong-signer and tampered network images, installation, anti-rollback, offline
+fallback, and physical firmware remain untested.
 
 ## Non-goals
 
