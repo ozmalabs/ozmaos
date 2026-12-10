@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const SETTINGS_CAPABILITY: &str = "org.ozma.app.settings.private";
 const MAX_VALUE_LIMIT: usize = 1_048_576;
 const MAX_TOTAL_LIMIT: usize = 16_777_216;
+const MAX_RECEIPTS: usize = 4096;
 const MAX_ID_BYTES: usize = 256;
 const STATE_FORMAT: u32 = 1;
 
@@ -438,6 +439,9 @@ impl PrivateSettingsStore {
         if !self.state.receipt_history_complete {
             return Err(SettingsError::OutcomeUncertain);
         }
+        if self.state.receipts.len() >= MAX_RECEIPTS {
+            return Err(SettingsError::ResourceExhausted);
+        }
         if value_bytes.len() > binding.limits.max_value_bytes {
             return Err(SettingsError::ResourceExhausted);
         }
@@ -641,6 +645,7 @@ fn decode_state(bytes: &[u8]) -> Result<PersistedState, SettingsError> {
     let state: PersistedState =
         serde_json::from_slice(bytes).map_err(|_| SettingsError::CorruptState)?;
     if state.format != STATE_FORMAT
+        || state.receipts.len() > MAX_RECEIPTS
         || state.settings.values().any(|setting| setting.revision == 0)
         || state.receipts.iter().any(|(scope, receipt)| {
             scope.app_id != receipt.app_id
@@ -820,6 +825,70 @@ mod tests {
         );
         assert_eq!(store.get(&app, "a").unwrap().value, json!("1"));
         assert_eq!(store.get(&app, "b"), Err(SettingsError::NotFound));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn receipt_capacity_fails_closed_without_evicting_exact_replay_history() {
+        let dir = temp_dir("receipt-capacity");
+        let path = dir.join("settings.json");
+        let mut store = PrivateSettingsStore::open(&path).unwrap();
+        for index in 0..MAX_RECEIPTS {
+            let request_id = format!("receipt-{index}");
+            let scope = ReceiptScope {
+                app_id: "app.a".into(),
+                namespace: "private".into(),
+                request_id: request_id.clone(),
+            };
+            store.state.receipts.insert(
+                scope,
+                StoredReceipt {
+                    request_id,
+                    app_id: "app.a".into(),
+                    namespace: "private".into(),
+                    instance_id: "instance-a".into(),
+                    key: "theme".into(),
+                    value: json!("dark"),
+                    expected_revision: 0,
+                    revision: 1,
+                },
+            );
+        }
+        let binding = binding("app.a", "private", "instance-a", 128, 1024);
+        assert_eq!(
+            store.put(&binding, &request("new-request", "theme", json!("dark"), 0)),
+            Err(SettingsError::ResourceExhausted)
+        );
+        assert_eq!(
+            store.put(&binding, &request("receipt-0", "theme", json!("dark"), 0)),
+            Ok(CommitReceipt {
+                request_id: "receipt-0".into(),
+                revision: 1,
+            })
+        );
+        assert_eq!(store.state.receipts.len(), MAX_RECEIPTS);
+        let encoded = serde_json::to_vec(&store.state).unwrap();
+        assert_eq!(decode_state(&encoded).unwrap(), store.state);
+
+        store.state.receipts.insert(
+            ReceiptScope {
+                app_id: "app.a".into(),
+                namespace: "private".into(),
+                request_id: "overflow".into(),
+            },
+            StoredReceipt {
+                request_id: "overflow".into(),
+                app_id: "app.a".into(),
+                namespace: "private".into(),
+                instance_id: "instance-a".into(),
+                key: "theme".into(),
+                value: json!("dark"),
+                expected_revision: 0,
+                revision: 1,
+            },
+        );
+        let encoded = serde_json::to_vec(&store.state).unwrap();
+        assert_eq!(decode_state(&encoded), Err(SettingsError::CorruptState));
         let _ = fs::remove_dir_all(dir);
     }
 
