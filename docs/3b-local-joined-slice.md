@@ -105,8 +105,8 @@ A later four-phase QEMU run adds a test-signed/model-appraised boot-integrity
 claim to the fallback A app session after it reads revision 2 and replays the
 original receipt. The claim names active A and preserves synthetic A-to-B
 activation plus verified B-to-A rollback reason/receipt. Its retained report is
-`/tmp/ozmaos-3b-same-run-claim-rerun-2026-12-10/3b-joined-settings-report.json`
-(SHA-256 `80938741fc67726b5362c2303ef28e97a7ec377d8836da8d415f3d973f2e7874`).
+`/tmp/ozmaos-3b-joined-resume-2026-12-10/3b-joined-settings-report.json`
+(SHA-256 `9acb8c50a0be2d3865f0b7094394ba5ebf81094cf207025636f309fbf6fb9b05`).
 This correlates the app setting recovery and claim in one runner invocation; the
 evidence signer, appraisal source, and transition references are synthetic and
 do not establish independent appraisal, production authority, or qualified

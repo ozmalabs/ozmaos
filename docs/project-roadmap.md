@@ -486,8 +486,8 @@ The work ledger records their evidence and remaining gates.
   to that same fallback app run. The claim names active A, covers the synthetic
   evidence, and preserves synthetic A-to-B activation plus verified B-to-A
   rollback reason/receipt. Report
-  `/tmp/ozmaos-3b-same-run-claim-rerun-2026-12-10/3b-joined-settings-report.json`
-  (SHA-256 `80938741fc67726b5362c2303ef28e97a7ec377d8836da8d415f3d973f2e7874`)
+  `/tmp/ozmaos-3b-joined-resume-2026-12-10/3b-joined-settings-report.json`
+  (SHA-256 `9acb8c50a0be2d3865f0b7094394ba5ebf81094cf207025636f309fbf6fb9b05`)
   validates the claim and all four guest phases. The appraisal and transition
   inputs are test-signed/caller supplied; this is not independent boot
   appraisal, production authority, or physical durability. The same runner
