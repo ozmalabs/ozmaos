@@ -310,7 +310,8 @@ remain compatible but cannot request operation 30. ABI 1.8 adds operation 31,
 `mapping_bootstrap`, requiring `org.ozma.mapping.bootstrap`; it is available
 only through an explicitly injected local handler and does not establish a
 network carrier. C ABI 1.9 adds typed C and C++ convenience methods for the
-existing log append, tail, and export operations (20–22). The helpers validate
+existing log append, tail, and export operations (20–22). ABI 1.10 adds typed
+residency renewal operation 32. The helpers validate
 stream IDs and bounds, build the broker wire payload, and return owned response
 JSON; owner/caller scope remains broker-derived.
 
@@ -463,7 +464,7 @@ backend contract explicitly provides them.
 5. Add C ABI and application-language bindings with shared conformance tests.
 6. Require every build family to declare SDK contract versions and run broker/
    SDK conformance during image qualification. The current build-family matrix
-   pins C ABI 1.9 (`development`) and OzmaFS profile 1 (`draft`, SDK revision
+   pins C ABI 1.10 (`development`) and OzmaFS profile 1 (`draft`, SDK revision
    `292e4c2`); this machine-checked planning declaration is not family
    conformance evidence.
 

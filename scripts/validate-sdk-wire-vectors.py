@@ -134,8 +134,12 @@ if len(invalid_flags) != 1 or not (invalid_flags[0] & 0xF8):
     fail("status invalid vector must set a reserved flags-v1 bit")
 
 operations = vectors["broker_operations"]
-if operations != {"status_read": 30, "mapping_bootstrap": 31}:
-    fail("broker operation codes do not match the status/bootstrap contract")
+if operations != {
+    "status_read": 30,
+    "mapping_bootstrap": 31,
+    "ozmafs_residency_renew": 32,
+}:
+    fail("broker operation codes do not match the status/bootstrap/residency contract")
 
 cases = {case["requested"]: case for case in abi["cases"]}
 for required in (0x00010000, current, 0x00010000 | ((current & 0xFFFF) + 1), 0x00020000):
@@ -161,6 +165,7 @@ header = f'''#ifndef OZMAOS_WIRE_VECTORS_V1_H
 #define OZMA_VECTOR_STATUS_INVALID_RESERVED UINT8_C(0x{invalid_flags[0]:02x})
 #define OZMA_VECTOR_OPERATION_STATUS_READ UINT32_C({operations["status_read"]})
 #define OZMA_VECTOR_OPERATION_MAPPING_BOOTSTRAP UINT32_C({operations["mapping_bootstrap"]})
+#define OZMA_VECTOR_OPERATION_OZMAFS_RESIDENCY_RENEW UINT32_C({operations["ozmafs_residency_renew"]})
 #define OZMA_VECTOR_OPERATION_CODE UINT32_C({broker["operation_code"]})
 #define OZMA_VECTOR_OPERATION_NAME "{broker["operation"]}"
 #define OZMA_VECTOR_PAYLOAD_JSON "{broker["payload_json"].replace(chr(34), chr(92) + chr(34))}"

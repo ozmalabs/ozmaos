@@ -243,10 +243,12 @@ and rebuildable prefix-index broker routes. A separate-filesystem checkpoint
 target tracks local watermarks and verifies/restores immutable snapshots without
 claiming an independent physical failure domain. A signed QEMU app exercises
 the storage routes, exact observation replay, CAS replay, and denied workload
-access with provisional inputs. The C ABI SDK v1.9 maps operations 7–31 through Linux/macOS Unix-socket and Windows
-Named Pipe protocols, including residency operations 17–19, local log
-operations 20–22, collaboration lifecycle operations 23–28, and separately
-granted collaboration payload observation at operation 29, plus status read operation 30 (ABI 1.7) and mapping bootstrap operation 31 (ABI 1.8). The status
+access with provisional inputs. The C ABI SDK v1.10 maps operations 7–32
+through Linux/macOS Unix-socket and Windows Named Pipe protocols, including
+residency operations 17–19 and renewal 32, local log operations 20–22,
+collaboration lifecycle operations 23–28, separately granted collaboration
+payload observation at operation 29, status read operation 30 (ABI 1.7), and
+mapping bootstrap operation 31 (ABI 1.8). The status
 handler is only an explicit composition seam and is not enabled in the default
 Supervisor. C/C++ examples and bounded framing/deadlines cover transport
 contracts. Hosted run `48586321326` passed the macOS Unix-provider C

@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-pub const ABI_VERSION: u32 = 0x0001_0009;
+pub const ABI_VERSION: u32 = 0x0001_000a;
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LOG_STREAM_BYTES: usize = 128;
 const MAX_LOG_RECORD_BYTES: usize = 8 * 1024;
@@ -317,6 +317,58 @@ pub unsafe extern "C" fn ozma_ozmafs_residency_release(
                 client,
                 19,
                 serde_json::json!({"token":{"id":id,"incarnation":incarnation}}),
+                out_response,
+            )
+        }
+    })
+}
+
+/// Renew an active residency lease using broker-authenticated caller scope.
+/// Success returns the broker's `{"deadline_ms": ...}` JSON.
+#[no_mangle]
+/// # Safety
+/// `client`, `out_response`, and both token UTF-8 byte ranges must be valid for
+/// this call and nonempty.
+pub unsafe extern "C" fn ozma_ozmafs_residency_renew(
+    client: *mut OzmaClient,
+    token_id: *const u8,
+    token_id_len: usize,
+    incarnation: *const u8,
+    incarnation_len: usize,
+    ttl_ms: u64,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if out_response.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        unsafe { *out_response = ptr::null_mut() };
+        if client.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        // SAFETY: caller guarantees readable UTF-8 ranges.
+        let (id, incarnation) = match unsafe {
+            (
+                residency_string(token_id, token_id_len),
+                residency_string(incarnation, incarnation_len),
+            )
+        } {
+            (Ok(id), Ok(incarnation)) => (id, incarnation),
+            (a, b) => {
+                return a
+                    .err()
+                    .or_else(|| b.err())
+                    .unwrap_or(OzmaStatus::InvalidArgument)
+            }
+        };
+        unsafe {
+            residency_exchange(
+                client,
+                32,
+                serde_json::json!({
+                    "token":{"id":id,"incarnation":incarnation},
+                    "ttl_ms":ttl_ms
+                }),
                 out_response,
             )
         }
@@ -663,7 +715,7 @@ pub unsafe extern "C" fn ozma_client_destroy(client: *mut OzmaClient) {
 }
 
 fn operation_is_supported(code: u32) -> bool {
-    (1..=31).contains(&code)
+    (1..=32).contains(&code)
 }
 
 fn abi_version_supported(requested: u32) -> bool {
@@ -803,7 +855,7 @@ mod tests {
         assert!(operation_is_supported(29));
         assert!(operation_is_supported(30));
         assert!(operation_is_supported(31));
-        assert!(!operation_is_supported(32));
+        assert!(operation_is_supported(32));
     }
 
     #[test]
@@ -814,7 +866,8 @@ mod tests {
         assert!(abi_version_supported(0x0001_0007));
         assert!(abi_version_supported(0x0001_0008));
         assert!(abi_version_supported(0x0001_0009));
-        assert!(!abi_version_supported(0x0001_000a));
+        assert!(abi_version_supported(0x0001_000a));
+        assert!(!abi_version_supported(0x0001_000b));
         assert!(!abi_version_supported(0x0002_0000));
         assert!(!abi_version_supported(0x0000_0000));
     }

@@ -55,6 +55,7 @@ enum Operation {
     OzmaFsWarm,
     OzmaFsResidencyRead,
     OzmaFsResidencyRelease,
+    OzmaFsResidencyRenew,
     OzmaLogAppend,
     OzmaLogTail,
     OzmaLogExport,
@@ -485,6 +486,7 @@ fn operation_from_code(code: u32) -> Option<Operation> {
         29 => Some(Operation::OzmaFsSessionObservePayloads),
         30 => Some(Operation::StatusRead),
         31 => Some(Operation::MappingBootstrap),
+        32 => Some(Operation::OzmaFsResidencyRenew),
         _ => None,
     }
 }
@@ -579,6 +581,10 @@ mod tests {
         assert!(matches!(
             operation_from_code(19),
             Some(Operation::OzmaFsResidencyRelease)
+        ));
+        assert!(matches!(
+            operation_from_code(32),
+            Some(Operation::OzmaFsResidencyRenew)
         ));
         assert_eq!(
             serde_json::to_string(&operation_from_code(13).unwrap()).unwrap(),
@@ -695,6 +701,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&operation_from_code(31).unwrap()).unwrap(),
             "\"mapping_bootstrap\""
+        );
+        assert_eq!(
+            serde_json::to_string(&operation_from_code(32).unwrap()).unwrap(),
+            "\"ozma_fs_residency_renew\""
         );
         assert_eq!(
             serde_json::to_string(&Operation::OzmaFsGet).unwrap(),

@@ -26,7 +26,7 @@
       "limitations": [
         "Development manifest and signer policy are not production authority"
       ],
-      "normative_source_sha256": "2519ba70638f4eafdae8ab328978793648e87d8ba6009454f01cd54d01f79067"
+      "normative_source_sha256": "9f24c5a70146ac2ae6d944db312b2c0e8246d99705a3ac8eae48715339b25d55"
     },
     {
       "id": "persistence-receipts",
@@ -39,7 +39,7 @@
       "limitations": [
         "Interruption after completed syscalls and process reopen are tested; partial writes, power loss, and hardware durability are not"
       ],
-      "normative_source_sha256": "32c92f109a27f5b3dfdfe525c26bc517e24c2c95451c72649f5873275de3e811"
+      "normative_source_sha256": "7092e4bc593a5aaac4a93e66fdd1c8152b31b78da016febece471936ac7159c2"
     },
     {
       "id": "provider-fencing",
@@ -52,7 +52,7 @@
       "limitations": [
         "No qualified provider enforces distributed writer fencing or writable relocation"
       ],
-      "normative_source_sha256": "32c92f109a27f5b3dfdfe525c26bc517e24c2c95451c72649f5873275de3e811"
+      "normative_source_sha256": "7092e4bc593a5aaac4a93e66fdd1c8152b31b78da016febece471936ac7159c2"
     },
     {
       "id": "workload-containment",

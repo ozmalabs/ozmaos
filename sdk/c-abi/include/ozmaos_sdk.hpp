@@ -117,6 +117,19 @@ public:
         return response(buffer);
     }
 
+    response ozmafs_residency_renew(const std::string &token_id,
+                                    const std::string &incarnation,
+                                    std::uint64_t ttl_ms,
+                                    ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_residency_renew(
+            client_,
+            reinterpret_cast<const std::uint8_t *>(token_id.data()), token_id.size(),
+            reinterpret_cast<const std::uint8_t *>(incarnation.data()), incarnation.size(),
+            ttl_ms, &buffer);
+        return response(buffer);
+    }
+
     response ozmalog_append(const std::string &stream, const log_bytes &payload,
                             ozma_status_t &status) const noexcept {
         ozma_buffer_t *buffer = nullptr;

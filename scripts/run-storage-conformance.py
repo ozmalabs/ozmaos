@@ -227,6 +227,10 @@ def main() -> int:
     ]
     residency_selectors = [
         (
+            "broker residency renewal binds authenticated owner/caller and grant",
+            "real_unix_listener_uses_session_authority_before_composed_services",
+        ),
+        (
             "residency renewal enforces scope, TTL and expiry",
             "renewal_checks_scope_ttl_expiry_and_extends_from_current_time",
         ),
@@ -352,6 +356,9 @@ def main() -> int:
             ).hexdigest(),
             "core/ozmad/src/ozmafs_residency.rs": hashlib.sha256(
                 (ROOT / "core/ozmad/src/ozmafs_residency.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/broker_services.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/broker_services.rs").read_bytes()
             ).hexdigest(),
             "core/ozmad/src/ozmafs_index.rs": hashlib.sha256(
                 (ROOT / "core/ozmad/src/ozmafs_index.rs").read_bytes()

@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define OZMA_SDK_ABI_VERSION UINT32_C(0x00010009)
+#define OZMA_SDK_ABI_VERSION UINT32_C(0x0001000a)
 #define OZMA_LOG_MAX_STREAM_BYTES 128
 #define OZMA_LOG_MAX_RECORD_BYTES 8192
 #define OZMA_LOG_MAX_PAGE 16
@@ -75,7 +75,8 @@ typedef enum ozma_operation {
     OZMA_OPERATION_OZMAFS_SESSION_CLOSE = 28,
     OZMA_OPERATION_OZMAFS_SESSION_OBSERVE_PAYLOADS = 29,
     OZMA_OPERATION_STATUS_READ = 30,
-    OZMA_OPERATION_MAPPING_BOOTSTRAP = 31
+    OZMA_OPERATION_MAPPING_BOOTSTRAP = 31,
+    OZMA_OPERATION_OZMAFS_RESIDENCY_RENEW = 32
 } ozma_operation_t;
 
 /*
@@ -148,6 +149,12 @@ ozma_status_t ozma_ozmafs_residency_release(
     ozma_client_t *client,
     const uint8_t *token_id, size_t token_id_len,
     const uint8_t *incarnation, size_t incarnation_len,
+    ozma_buffer_t **out_response);
+ozma_status_t ozma_ozmafs_residency_renew(
+    ozma_client_t *client,
+    const uint8_t *token_id, size_t token_id_len,
+    const uint8_t *incarnation, size_t incarnation_len,
+    uint64_t ttl_ms,
     ozma_buffer_t **out_response);
 
 /* Typed OzmaLog helpers. The broker binds owner/caller scope from the session;

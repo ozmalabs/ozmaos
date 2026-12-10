@@ -90,7 +90,7 @@ unsupported until a vendor OS and enforcing APIs are selected. This is planning
 scaffolding only; there is no native build, implementation, or host conformance
 evidence.
 
-Every family entry now pins the local C ABI at version 1.9 with
+Every family entry now pins the local C ABI at version 1.10 with
 `development` maturity and the upstream OzmaFS profile at version 1, labeled
 `draft` and pinned to SDK revision `292e4c2`. The validator reads the C ABI
 version from the public header and checks both declaration labels and the

@@ -643,15 +643,15 @@ source bytes; the cache supports at most 64 item requests and five-minute
 leases. The current daemon creates a volatile in-memory cache with 64 MiB
 global capacity, 16 MiB per owner, and up to 1,024 leases. `SessionAuthority`
 releases an app instance's residency leases before unbinding it and on disable.
-C ABI v1.4 maps operation IDs 17–19 through the Unix/macOS and Windows Named
-Pipe protocol layers. This is transport mapping only: there is no typed
-convenience API. The in-memory cache now provides an owner/caller-scoped renew
-primitive that extends an active lease from the supplied current time without
+C ABI v1.10 maps residency operations 17–19 and renewal operation 32 through
+the Unix/macOS and Windows Named Pipe protocol layers, with typed C/C++ renewal
+helpers. The broker binds renewal to authenticated caller and owner context and
+requires the same read capability plus explicit operation grant as other
+residency calls. Renewal extends an active lease from current time without
 fetching or changing cached bytes; invalid TTLs and expired leases are denied.
-No broker or SDK renewal route exposes this primitive yet. Persistence, boot
-continuity, remote origin, prefetch worker, and power-loss qualification remain
-absent. The cache and authority tests establish local process behavior; QEMU
-evidence is recorded below.
+Persistence, boot continuity, remote origin, prefetch worker, and power-loss
+qualification remain absent. The cache and authority tests establish local
+process behavior; QEMU evidence is recorded below.
 
 Model an open file as scoped access to a pinned revision, with a separate
 optional residency reservation for verified bytes. `ozmad` brokers acquisition,
@@ -744,11 +744,13 @@ leased-read sequence counters are checked before cache mutation, so counter
 exhaustion does not partially evict, insert, or retouch cached entries. The
 warm preflights the digests of requested cached hits before mutating any batch
 entry, so corruption in a later hit cannot leave earlier batch items inserted.
-The broker routes have host listener tests and C ABI v1.7 transport mappings for
-operation IDs 17–19, with typed C and C++
-request helpers. Renewal, remote fetch through the cache, speculative readahead,
-and restart continuity remain absent. QEMU verifies signed-app warm/read and
-denial of release without its operation grant, but not revocation or expiry.
+The broker routes have host listener tests and C ABI v1.10 transport mappings
+for operation IDs 17–19 and 32, with typed C and C++ request helpers. Renewal
+checks the active lease's authenticated caller/owner binding and TTL and
+returns its new deadline. Remote fetch through the cache, speculative
+readahead, and restart continuity remain absent. QEMU verifies signed-app
+warm/read and denial of release without its operation grant, but not revocation
+or expiry.
 The cache is volatile and host-local; it makes no offline-availability,
 independent failure-domain, or power-loss claim.
 
@@ -860,6 +862,7 @@ Qualification is `none`. Its bearer token handoff uses a guest-only temporary
 file and is not a production invitation mechanism. C ABI 1.8 introduced the six session lifecycle operation IDs, payload-observe
 operation 29, status-read operation 30, and mapping-bootstrap operation 31.
 Operation 30 was added in ABI 1.7; operation 31 is ABI 1.8 only. ABI 1.9 adds
-typed convenience methods for log append/tail/export (operations 20–22); typed
+typed convenience methods for log append/tail/export (operations 20–22); ABI
+1.10 adds residency renewal operation 32 and typed C/C++ helpers. Typed
 collaboration convenience APIs, network coordination, durable reconnect, merge
 logic, and native Windows runtime remain absent.

@@ -21,9 +21,9 @@ around the shared `storage-provider-v1.json` vector:
 8. Run three FS3 metadata-index selectors for owner isolation and stale
    watermark reporting, query/source-bound cursors, and bounded multi-page
    rebuild.
-9. Run five FS6 residency selectors for renewal scope/TTL/expiry, cached-digest
-   preflight, counter-exhaustion preflight, cross-caller reservations under
-   eviction pressure, and scoped cache removal.
+9. Run six FS6 residency selectors for broker renewal authorization, renewal
+   scope/TTL/expiry, cached-digest preflight, counter-exhaustion preflight,
+   cross-caller reservations under eviction pressure, and scoped cache removal.
 
 The runner rejects a successful test command if its output shows that the
 selector matched zero tests. Pass `--report PATH` to write a JSON report with

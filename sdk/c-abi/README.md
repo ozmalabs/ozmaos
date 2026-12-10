@@ -1,13 +1,14 @@
 # OzmaOS C transport ABI (development scaffold)
 
 `include/ozmaos_sdk.h` is the versioned C consumer contract. The current
-version is `1.9`; the library accepts same-major requested versions at or
+version is `1.10`; the library accepts same-major requested versions at or
 below its minor version and reports the current version through
 `ozma_sdk_negotiate_abi`. Provider creation follows the same rule and still
 checks the provider struct size before reading its v1 fields.
 Operation 30 (`status_read`) was added in ABI 1.7. Operation 31
-(`mapping_bootstrap`) is available only with ABI 1.8. ABI 1.6 and 1.7 callers
-remain compatible but do not know or request operation 31.
+(`mapping_bootstrap`) is available only with ABI 1.8. Operation 32
+(`ozmafs_residency_renew`) is available with ABI 1.10; older same-major ABI
+callers remain compatible but do not know or request it.
 `examples/fake_settings_client.c`
 shows client creation, one exchange, response access, and handle destruction.
 Its provider is deliberately fake; it demonstrates the transport seam and is
@@ -15,9 +16,9 @@ not an authenticated host integration.
 `include/ozmaos_sdk.hpp` adds C++17 move-only RAII wrappers over the exact same
 C ABI, and `examples/fake_settings_client.cpp` demonstrates them with the same
 fake response. C++ `client` also exposes typed
-`ozmafs_residency_warm/read/release` methods over the existing C helpers. Warm
+`ozmafs_residency_warm/read/release/renew` methods over the C helpers. Warm
 accepts `std::vector<residency_item>`; the returned `response` owns and releases
-the broker JSON buffer. `tests/cpp_residency.cpp` verifies all three operations
+the broker JSON buffer. `tests/cpp_residency.cpp` verifies all four operations
 against a fake provider, including exact operation IDs, request JSON, and one
 release per returned buffer. This is API-shape and ownership evidence; it does
 not parse broker response JSON or add provider authority.

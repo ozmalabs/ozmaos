@@ -77,4 +77,15 @@ int main() {
         assert(result.as_string() == "{\"ok\":true}");
     }
     assert(state.calls == 3 && state.releases == 3);
+
+    state.expected_operation = OZMA_OPERATION_OZMAFS_RESIDENCY_RENEW;
+    state.expected_request =
+        "{\"token\":{\"id\":\"lease-1\",\"incarnation\":\"epoch-1\"},"
+        "\"ttl_ms\":20000}";
+    {
+        auto result = client.ozmafs_residency_renew("lease-1", "epoch-1", 20000, status);
+        assert(status == OZMA_STATUS_OK);
+        assert(result.as_string() == "{\"ok\":true}");
+    }
+    assert(state.calls == 4 && state.releases == 4);
 }

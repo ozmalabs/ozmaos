@@ -31,7 +31,7 @@ pub const OZMA_LOG_READ_CAPABILITY: &str = "org.ozma.log.read";
 pub const OZMA_LOG_APPEND_CAPABILITY: &str = "org.ozma.log.append";
 pub const GENERATION_MANAGEMENT_CAPABILITY: &str = "org.ozma.generation.manage";
 
-const OPERATIONS: [Operation; 37] = [
+const OPERATIONS: [Operation; 38] = [
     Operation::Health,
     Operation::StatusRead,
     Operation::WorkloadSubmit,
@@ -56,6 +56,7 @@ const OPERATIONS: [Operation; 37] = [
     Operation::OzmaFsWarm,
     Operation::OzmaFsResidencyRead,
     Operation::OzmaFsResidencyRelease,
+    Operation::OzmaFsResidencyRenew,
     Operation::OzmaFsHttpOpen,
     Operation::OzmaFsHttpSearch,
     Operation::OzmaLogAppend,
@@ -336,7 +337,8 @@ fn required_capability(operation: Operation) -> &'static str {
         | Operation::OzmaFsObserve => OZMAFS_READ_CAPABILITY,
         Operation::OzmaFsWarm
         | Operation::OzmaFsResidencyRead
-        | Operation::OzmaFsResidencyRelease => OZMAFS_READ_CAPABILITY,
+        | Operation::OzmaFsResidencyRelease
+        | Operation::OzmaFsResidencyRenew => OZMAFS_READ_CAPABILITY,
         Operation::OzmaFsHttpOpen | Operation::OzmaFsHttpSearch => OZMAFS_HTTP_READ_CAPABILITY,
         Operation::OzmaFsPut => OZMAFS_WRITE_CAPABILITY,
         Operation::OzmaLogAppend => OZMA_LOG_APPEND_CAPABILITY,

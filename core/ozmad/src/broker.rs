@@ -52,6 +52,7 @@ pub enum Operation {
     OzmaFsWarm,
     OzmaFsResidencyRead,
     OzmaFsResidencyRelease,
+    OzmaFsResidencyRenew,
     OzmaFsHttpOpen,
     OzmaFsHttpSearch,
     OzmaLogAppend,

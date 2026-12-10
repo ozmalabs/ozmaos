@@ -34,6 +34,7 @@ pub(crate) enum Operation {
     OzmaFsWarm,
     OzmaFsResidencyRead,
     OzmaFsResidencyRelease,
+    OzmaFsResidencyRenew,
     OzmaLogAppend,
     OzmaLogTail,
     OzmaLogExport,
@@ -82,6 +83,7 @@ impl Operation {
             29 => Some(Self::OzmaFsSessionObservePayloads),
             30 => Some(Self::StatusRead),
             31 => Some(Self::MappingBootstrap),
+            32 => Some(Self::OzmaFsResidencyRenew),
             _ => None,
         }
     }
@@ -529,6 +531,10 @@ mod tests {
             Operation::from_code(19),
             Some(Operation::OzmaFsResidencyRelease)
         ));
+        assert!(matches!(
+            Operation::from_code(32),
+            Some(Operation::OzmaFsResidencyRenew)
+        ));
         assert_eq!(
             serde_json::to_string(&Operation::from_code(17).unwrap()).unwrap(),
             "\"ozma_fs_warm\""
@@ -536,6 +542,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Operation::from_code(18).unwrap()).unwrap(),
             "\"ozma_fs_residency_read\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Operation::from_code(32).unwrap()).unwrap(),
+            "\"ozma_fs_residency_renew\""
         );
         assert_eq!(
             serde_json::to_string(&Operation::from_code(19).unwrap()).unwrap(),

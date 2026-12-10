@@ -1,35 +1,40 @@
 {
   "contract_version": 1,
   "abi_version": {
-    "current": 65545,
+    "current": 65546,
     "cases": [
       {
         "requested": 65536,
         "status": "ok",
-        "supported": 65545
+        "supported": 65546
       },
       {
         "requested": 65543,
         "status": "ok",
-        "supported": 65545
+        "supported": 65546
       },
       {
         "requested": 65544,
         "status": "ok",
-        "supported": 65545
+        "supported": 65546
       },
       {
         "requested": 65545,
         "status": "ok",
-        "supported": 65545
+        "supported": 65546
       },
       {
         "requested": 65546,
+        "status": "ok",
+        "supported": 65546
+      },
+      {
+        "requested": 131072,
         "status": "abi_mismatch",
         "supported": 0
       },
       {
-        "requested": 131072,
+        "requested": 65547,
         "status": "abi_mismatch",
         "supported": 0
       }
@@ -56,6 +61,7 @@
   },
   "broker_operations": {
     "status_read": 30,
-    "mapping_bootstrap": 31
+    "mapping_bootstrap": 31,
+    "ozmafs_residency_renew": 32
   }
 }

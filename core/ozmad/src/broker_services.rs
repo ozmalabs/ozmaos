@@ -249,6 +249,13 @@ struct ItemResidencyReleaseRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ItemResidencyRenewRequest {
+    token: ResidencyLeaseToken,
+    ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SessionOpenRequest {
     item: String,
     coordination: CoordinationMode,
@@ -1108,6 +1115,26 @@ where
                     .release(&body.token, &caller, &owner, residency_now_ms())
                     .map_err(map_residency_error)?;
                 Ok(serde_json::json!({"released": true}))
+            }
+            Operation::OzmaFsResidencyRenew => {
+                let body: ItemResidencyRenewRequest = parse_payload(request)?;
+                let owner = self.settings_policy.owner_for_item_store(context)?;
+                let caller = self.settings_policy.caller_for_item_store(context)?;
+                let cache = self
+                    .residency_cache
+                    .as_ref()
+                    .ok_or(BrokerFault::Unavailable)?;
+                let mut cache = cache.lock().map_err(|_| BrokerFault::Unavailable)?;
+                let deadline_ms = cache
+                    .renew(
+                        &body.token,
+                        &caller,
+                        &owner,
+                        residency_now_ms(),
+                        body.ttl_ms,
+                    )
+                    .map_err(map_residency_error)?;
+                Ok(serde_json::json!({"deadline_ms": deadline_ms}))
             }
             Operation::OzmaFsSessionOpen => {
                 let body: SessionOpenRequest = parse_payload(request)?;
@@ -2986,6 +3013,7 @@ mod tests {
                     Operation::OzmaFsWarm,
                     Operation::OzmaFsResidencyRead,
                     Operation::OzmaFsResidencyRelease,
+                    Operation::OzmaFsResidencyRenew,
                     Operation::OzmaFsSessionOpen,
                     Operation::OzmaFsSessionJoin,
                     Operation::OzmaFsSessionPropose,
@@ -3350,6 +3378,7 @@ mod tests {
                     Operation::OzmaFsWarm,
                     Operation::OzmaFsResidencyRead,
                     Operation::OzmaFsResidencyRelease,
+                    Operation::OzmaFsResidencyRenew,
                 ],
             )
             .unwrap();
@@ -3377,6 +3406,18 @@ mod tests {
             ),
         );
         assert_eq!(residency_read["Ok"]["bytes"], json!([111, 107]));
+        let residency_renew = listener_rpc(
+            &socket,
+            &request(
+                "listener-residency-renew",
+                Operation::OzmaFsResidencyRenew,
+                json!({"token":residency_token.clone(),"ttl_ms":20000}),
+            ),
+        );
+        assert!(
+            residency_renew["Ok"]["deadline_ms"].is_number(),
+            "renew response was {residency_renew}"
+        );
 
         let mut beta_cache_context = context("app.beta", "dashboard-beta");
         beta_cache_context.settings = None;
@@ -3384,7 +3425,10 @@ mod tests {
             .bind_verified(
                 current_peer(),
                 beta_cache_context,
-                vec![Operation::OzmaFsResidencyRead],
+                vec![
+                    Operation::OzmaFsResidencyRead,
+                    Operation::OzmaFsResidencyRenew,
+                ],
             )
             .unwrap();
         let cross_owner_residency = listener_rpc(
@@ -3396,6 +3440,31 @@ mod tests {
             ),
         );
         assert_eq!(cross_owner_residency["Err"], "denied");
+        let cross_owner_renewal = listener_rpc(
+            &socket,
+            &request(
+                "listener-residency-cross-owner-renew",
+                Operation::OzmaFsResidencyRenew,
+                json!({"token":residency_token.clone(),"ttl_ms":20000}),
+            ),
+        );
+        assert_eq!(cross_owner_renewal["Err"], "denied");
+        sessions
+            .bind_verified(
+                current_peer(),
+                context("app.alpha", "dashboard-alpha"),
+                vec![Operation::SettingsGet, Operation::OzmaFsResidencyRead],
+            )
+            .unwrap();
+        let renewal_without_grant = listener_rpc(
+            &socket,
+            &request(
+                "listener-residency-renew-without-grant",
+                Operation::OzmaFsResidencyRenew,
+                json!({"token":residency_token.clone(),"ttl_ms":20000}),
+            ),
+        );
+        assert_eq!(renewal_without_grant["Err"], "denied");
         sessions
             .bind_verified(
                 current_peer(),
