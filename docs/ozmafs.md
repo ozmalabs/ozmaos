@@ -645,10 +645,13 @@ global capacity, 16 MiB per owner, and up to 1,024 leases. `SessionAuthority`
 releases an app instance's residency leases before unbinding it and on disable.
 C ABI v1.4 maps operation IDs 17–19 through the Unix/macOS and Windows Named
 Pipe protocol layers. This is transport mapping only: there is no typed
-convenience API. Persistence, boot continuity, remote origin, prefetch worker,
-residency renewal route, and power-loss qualification remain absent. The cache
-and authority tests establish local process behavior; QEMU evidence is recorded
-below.
+convenience API. The in-memory cache now provides an owner/caller-scoped renew
+primitive that extends an active lease from the supplied current time without
+fetching or changing cached bytes; invalid TTLs and expired leases are denied.
+No broker or SDK renewal route exposes this primitive yet. Persistence, boot
+continuity, remote origin, prefetch worker, and power-loss qualification remain
+absent. The cache and authority tests establish local process behavior; QEMU
+evidence is recorded below.
 
 Model an open file as scoped access to a pinned revision, with a separate
 optional residency reservation for verified bytes. `ozmad` brokers acquisition,

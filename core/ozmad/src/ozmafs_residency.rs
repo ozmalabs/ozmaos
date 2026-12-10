@@ -419,6 +419,33 @@ impl LocalResidencyCache {
         Ok(())
     }
 
+    /// Extend one caller's active lease without fetching or changing cached
+    /// bytes. The authenticated caller and owner scope must match the lease.
+    pub fn renew(
+        &mut self,
+        token: &ResidencyLeaseToken,
+        caller: &str,
+        owner: &str,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<u64, ResidencyError> {
+        self.advance_time(now_ms)?;
+        validate_id(caller, "caller")?;
+        validate_id(owner, "owner")?;
+        if ttl_ms == 0 || ttl_ms > MAX_TTL_MS {
+            return Err(ResidencyError::Invalid("residency lease TTL"));
+        }
+        let deadline_ms = now_ms
+            .checked_add(ttl_ms)
+            .ok_or(ResidencyError::Invalid("residency deadline overflow"))?;
+        self.checked_lease(token, caller, owner)?;
+        self.leases
+            .get_mut(&token.id)
+            .ok_or(ResidencyError::LeaseDenied)?
+            .deadline_ms = deadline_ms;
+        Ok(deadline_ms)
+    }
+
     pub fn revoke_caller(&mut self, caller: &str) -> usize {
         let before = self.leases.len();
         self.leases.retain(|_, lease| lease.caller != caller);
@@ -842,6 +869,49 @@ mod tests {
         assert_eq!(cache.owner_used_bytes("alice"), 0);
         assert_eq!(cache.owner_used_bytes("bob"), 4);
         assert_eq!(store.get("alice", "a", None).unwrap().bytes, b"aaaa");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn renewal_checks_scope_ttl_expiry_and_extends_from_current_time() {
+        let root = root("renew");
+        let mut store = LocalItemStore::open(&root).unwrap();
+        store.put("alice", "a", "a1", 0, b"bytes").unwrap();
+        let mut cache = LocalResidencyCache::new(64, 64, 8).unwrap();
+        let token = cache
+            .warm(&store, "session-a", "alice", &[request("a")], 10, 5, 5)
+            .unwrap()
+            .token
+            .unwrap();
+        assert_eq!(
+            cache.renew(&token, "other-session", "alice", 11, 10),
+            Err(ResidencyError::LeaseDenied)
+        );
+        assert_eq!(
+            cache.renew(&token, "session-a", "bob", 12, 10),
+            Err(ResidencyError::LeaseDenied)
+        );
+        assert_eq!(
+            cache.renew(&token, "session-a", "alice", 12, 0),
+            Err(ResidencyError::Invalid("residency lease TTL"))
+        );
+        assert_eq!(
+            cache.renew(&token, "session-a", "alice", 12, 5 * 60 * 1000 + 1),
+            Err(ResidencyError::Invalid("residency lease TTL"))
+        );
+        assert_eq!(cache.renew(&token, "session-a", "alice", 12, 20), Ok(32));
+        assert_eq!(
+            cache
+                .read(&token, "session-a", "alice", "a", 31)
+                .unwrap()
+                .bytes,
+            b"bytes"
+        );
+        assert_eq!(
+            cache.renew(&token, "session-a", "alice", 32, 10),
+            Err(ResidencyError::LeaseDenied)
+        );
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

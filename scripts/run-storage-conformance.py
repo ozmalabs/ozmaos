@@ -227,6 +227,10 @@ def main() -> int:
     ]
     residency_selectors = [
         (
+            "residency renewal enforces scope, TTL and expiry",
+            "renewal_checks_scope_ttl_expiry_and_extends_from_current_time",
+        ),
+        (
             "residency validates cached hits before batch mutation",
             "cache_digest_corruption_is_preflighted_before_batch_mutation",
         ),
