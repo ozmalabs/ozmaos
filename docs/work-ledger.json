@@ -1254,7 +1254,7 @@
         "docs/ozmafs.md"
       ],
       "limitations": [
-        "NativeEditorOpen now exercises a local following lease with bounded observation polls, dirty-buffer preservation, CAS conflict retention, explicit lease renewal/close, and session-revocation denial. Four focused tests pass, including multiple one-change observation batches while preserving a dirty buffer and advancing the pending remote revision. This is a provider adapter, not a desktop UI, path/entry resolver, transport authorization mechanism, reliable external-filesystem watcher, reconnect/gap policy, or distributed fencing; concurrent mutation must be serialized around the local open cut."
+        "NativeEditorOpen now exercises a local following lease with bounded observation polls, dirty-buffer preservation, CAS conflict retention, explicit lease renewal/close, and session-revocation denial. Five focused tests pass, including multiple one-change observation batches while preserving a dirty buffer and advancing the pending remote revision, plus a save conflict before polling that learns the authoritative revision from its receipt. This is a provider adapter, not a desktop UI, path/entry resolver, transport authorization mechanism, reliable external-filesystem watcher, reconnect/gap policy, or distributed fencing; concurrent mutation must be serialized around the local open cut."
       ]
     },
     {

@@ -154,6 +154,12 @@ impl NativeEditorOpen {
                 .ok_or(StoreError::CorruptState)?,
             Err(error) => return Err(error),
         };
+        if let ReceiptOutcome::Conflict { current_revision } = &receipt.outcome {
+            self.pending_remote_revision = Some(
+                self.pending_remote_revision
+                    .map_or(*current_revision, |old| old.max(*current_revision)),
+            );
+        }
         if receipt.outcome == ReceiptOutcome::Committed {
             if let Some(revision) = receipt.revision {
                 self.base_revision = revision;
@@ -257,6 +263,30 @@ mod tests {
         );
         assert_eq!(editor.buffer(), b"local");
         assert!(editor.is_dirty());
+        editor.close(&mut leases, 3).unwrap();
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn save_conflict_without_prior_poll_records_remote_revision() {
+        let (path, mut store, mut leases) = fixture("save-conflict-without-poll");
+        store.put("owner", "doc", "seed", 0, b"A").unwrap();
+        let mut editor =
+            NativeEditorOpen::open(&mut leases, &store, "session", "owner", "doc", 1).unwrap();
+        editor.replace_buffer(b"local".to_vec());
+        store.put("owner", "doc", "remote", 1, b"remote").unwrap();
+
+        let receipt = editor.save(&mut store, "save-without-poll").unwrap();
+        assert_eq!(
+            receipt.outcome,
+            ReceiptOutcome::Conflict {
+                current_revision: 2
+            }
+        );
+        assert_eq!(editor.pending_remote_revision(), Some(2));
+        assert_eq!(editor.buffer(), b"local");
+        assert!(editor.is_dirty());
+
         editor.close(&mut leases, 3).unwrap();
         fs::remove_dir_all(path).unwrap();
     }

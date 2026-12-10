@@ -186,6 +186,8 @@ request ID per logical observation so transport retries replay the same batch.
 Focused coverage advances a dirty tab through several one-change batches and
 confirms it retains its local bytes while tracking the latest remote revision;
 save then conflicts against the authoritative head without clearing dirty state.
+A save attempted before polling also copies the conflict receipt's authoritative
+revision into the pending remote revision.
 Caller and owner values must come from trusted broker/session context. This is
 a provider adapter and model-tested lifecycle slice, not a desktop editor UI,
 path/entry resolver, transport authorization mechanism, or distributed
