@@ -242,6 +242,10 @@ mod tests {
         assert!(rebuilt_page.current_at_check);
         assert_eq!(rebuilt_page.watermark, 3);
         assert_eq!(rebuilt_page.entries.len(), 3);
+        assert!(matches!(
+            rebuilt.query(&store, "doc-", Some(&cursor), 1),
+            Err(StoreError::Invalid(_))
+        ));
 
         fs::remove_dir_all(root).unwrap();
     }

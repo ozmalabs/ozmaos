@@ -364,8 +364,9 @@ flag. Prefix queries return pages of at most 128 entries; cursors bind the
 owner, prefix, and watermark. Each query checks the authoritative feed and
 reports whether the index was current at that check. A later commit marks the
 index stale while retaining its prior complete snapshot; rebuilding advances
-the watermark. Focused tests compare rebuild results, exercise stale coverage
-and cursor rejection, and confirm another owner's matching keys affect
+the watermark and rejects continuation cursors from the old index. Focused
+tests compare rebuild results, exercise stale coverage and cursor rejection,
+and confirm another owner's matching keys affect
 neither results nor counts. The `OzmaFsIndexQuery` broker route rebuilds this
 bounded projection for each request, derives owner from trusted session
 context, and requires its own explicit grant. A continuation cursor is valid
