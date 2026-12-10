@@ -8,7 +8,7 @@
 //! update refs or provide repository-level authorization or transactions.
 
 use crate::git_graph::{compute_git_object_id, GitGraphError, GitObjectFormat, GitObjectKind};
-use crate::git_pack::{parse_git_pack, GitPackObject};
+use crate::git_pack::{parse_git_pack_with_external_bases, GitPackObject};
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -182,8 +182,17 @@ impl GitLooseObjectStore {
         let _guard = self
             .lock_writer()
             .map_err(|error| GitPackIngestError::InvalidPack(error.into()))?;
-        let (objects, _) =
-            parse_git_pack(pack, self.format).map_err(GitPackIngestError::InvalidPack)?;
+        let (objects, _) = parse_git_pack_with_external_bases(pack, self.format, |object_id| {
+            let path = self.object_path(object_id)?;
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+                Ok(_) => self
+                    .read(object_id)
+                    .map(|object| Some((object.kind, object.payload))),
+            }
+        })
+        .map_err(GitPackIngestError::InvalidPack)?;
         // Validate all pre-existing targets before publishing any new object.
         // This catches corrupt collisions without creating a partial prefix.
         let mut existed = Vec::with_capacity(objects.len());

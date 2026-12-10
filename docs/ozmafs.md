@@ -581,17 +581,21 @@ checks the decompressed bytes against that object ID. Git CLI interoperability
 tests cover loose-object reads and writes for SHA-1 and SHA-256 when the installed
 Git supports SHA-256 repositories. `git_pack` reads bounded v2/v3 packs, checks
 SHA-1/SHA-256 trailers, inflates objects, resolves OFS_DELTA and REF_DELTA
-entries, and verifies reconstructed object IDs. Git-generated pack fixtures
-cover both hash formats and both delta forms. It caps packed input at 64 MiB,
-objects at 4,096, each object at 4 MiB, expanded entry data at 64 MiB, and delta
-depth at 32. It also caps combined reconstructed payloads retained during
-delta resolution at 64 MiB, so compact deltas cannot expand repeated large
-objects past that total. A focused adversarial test exercises this limit. Thin
-packs requiring external bases are rejected. Run the pack parser suite with
+entries, and verifies reconstructed object IDs. Its default parser rejects
+thin packs; an explicit parser mode accepts a caller-supplied REF_DELTA base
+lookup and checks every returned base against its requested object ID. Loose
+pack ingestion resolves thin bases only from the same verified local object
+directory. Git-generated pack fixtures cover both hash formats and both delta
+forms. It caps packed input at 64 MiB, objects at 4,096, each object at 4 MiB,
+expanded entry data at 64 MiB, and delta depth at 32. It also caps combined
+reconstructed payloads and external bases retained during delta resolution at
+64 MiB, so compact deltas cannot expand repeated large objects past that total.
+External bases are capped at 4 MiB each. Focused adversarial tests exercise
+these limits. Run the pack parser suite with
 `cargo test -p ozmad git_pack`; it covers the aggregate expansion cap alongside
 SHA-1/SHA-256 and OFS_DELTA/REF_DELTA interoperability. The parser
-resolves in-pack REF_DELTA bases regardless of their position but does not
-resolve thin-pack bases from the object database. `GitLooseObjectStore::ingest_pack`
+resolves in-pack REF_DELTA bases regardless of their position; the explicit
+thin-pack path does not fetch from a network or update refs. `GitLooseObjectStore::ingest_pack`
 validates the entire pack before writing any objects, then publishes each
 decoded object through the loose-object atomic writer. A shared object-directory
 writer lock serializes this helper's writers with pack ingestion. On an

@@ -1,8 +1,9 @@
 //! Bounded reader for Git packfile v2/v3 streams.
 //!
 //! Pack entries are decoded and hashed before being returned. This helper is
-//! read-only: it does not update refs, persist objects, or resolve thin-pack
-//! bases supplied by a repository outside the pack.
+//! read-only: it does not update refs or persist objects. Thin-pack base lookup
+//! is an explicit caller-supplied interface and every returned object is
+//! checked against its requested object ID before it participates in a delta.
 
 use crate::git_graph::{compute_git_object_id, GitGraphError, GitObjectFormat, GitObjectKind};
 use flate2::{Decompress, FlushDecompress, Status};
@@ -60,6 +61,20 @@ pub fn parse_git_pack(
     pack: &[u8],
     format: GitObjectFormat,
 ) -> Result<(Vec<GitPackObject>, GitPackStats), GitGraphError> {
+    parse_git_pack_with_external_bases(pack, format, |_| Ok(None))
+}
+
+/// Verify and decode a complete v2/v3 pack, resolving thin REF_DELTA bases
+/// through the caller's bounded object lookup. Returned base bytes are
+/// validated and count against the parser's reconstructed-payload budget.
+pub fn parse_git_pack_with_external_bases<F>(
+    pack: &[u8],
+    format: GitObjectFormat,
+    mut lookup: F,
+) -> Result<(Vec<GitPackObject>, GitPackStats), GitGraphError>
+where
+    F: FnMut(&str) -> Result<Option<(GitObjectKind, Vec<u8>)>, GitGraphError>,
+{
     if pack.len() > MAX_PACK_BYTES {
         return Err(GitGraphError::PayloadTooLarge);
     }
@@ -138,7 +153,7 @@ pub fn parse_git_pack(
     if cursor != trailer_start {
         return Err(GitGraphError::InvalidObject);
     }
-    let objects = resolve_objects(pending, format)?;
+    let objects = resolve_objects(pending, format, &mut lookup)?;
     Ok((objects, stats))
 }
 
@@ -169,6 +184,7 @@ struct PendingObject {
 fn resolve_objects(
     pending: Vec<PendingObject>,
     format: GitObjectFormat,
+    lookup: &mut impl FnMut(&str) -> Result<Option<(GitObjectKind, Vec<u8>)>, GitGraphError>,
 ) -> Result<Vec<GitPackObject>, GitGraphError> {
     let count = pending.len();
     let offsets: HashMap<usize, usize> = pending
@@ -193,6 +209,40 @@ fn resolve_objects(
         insert_resolved(index, kind, entry.payload.clone(), 0, format, &mut state)?;
     }
 
+    let mut external = HashMap::<String, ResolvedObject>::new();
+    for entry in &pending {
+        let Some(PendingBase::Ref(object_id)) = entry.base.as_ref() else {
+            continue;
+        };
+        if state.by_id.contains_key(object_id) || external.contains_key(object_id) {
+            continue;
+        }
+        let Some((kind, payload)) = lookup(object_id)? else {
+            continue;
+        };
+        if payload.len() > MAX_OBJECT_BYTES {
+            return Err(GitGraphError::PayloadTooLarge);
+        }
+        if compute_git_object_id(kind, format, &payload)? != *object_id {
+            return Err(GitGraphError::DigestMismatch);
+        }
+        state.payload_bytes = state
+            .payload_bytes
+            .checked_add(payload.len())
+            .ok_or(GitGraphError::PayloadTooLarge)?;
+        if state.payload_bytes > MAX_RESOLVED_BYTES {
+            return Err(GitGraphError::PayloadTooLarge);
+        }
+        external.insert(
+            object_id.clone(),
+            ResolvedObject {
+                kind,
+                payload,
+                delta_depth: 0,
+            },
+        );
+    }
+
     let mut remaining = state.objects.iter().filter(|entry| entry.is_none()).count();
     while remaining != 0 {
         let mut made_progress = false;
@@ -200,23 +250,34 @@ fn resolve_objects(
             if state.objects[index].is_some() {
                 continue;
             }
-            let base_index = match entry.base.as_ref().ok_or(GitGraphError::InvalidObject)? {
-                PendingBase::Ofs(offset) => offsets.get(offset).copied(),
-                PendingBase::Ref(object_id) => state.by_id.get(object_id).copied(),
+            let base_id = match entry.base.as_ref().ok_or(GitGraphError::InvalidObject)? {
+                PendingBase::Ofs(offset) => {
+                    let Some(base_index) = offsets.get(offset).copied() else {
+                        return Err(GitGraphError::InvalidObject);
+                    };
+                    let Some(base) = state.objects[base_index].as_ref() else {
+                        continue;
+                    };
+                    let (kind, payload, depth) = apply_delta(base, &entry.payload)?;
+                    insert_resolved(index, kind, payload, depth, format, &mut state)?;
+                    made_progress = true;
+                    continue;
+                }
+                PendingBase::Ref(object_id) => object_id,
             };
-            let Some(base_index) = base_index else {
-                continue;
-            };
-            let Some(base) = state.objects[base_index].as_ref() else {
-                continue;
-            };
+            let base = state
+                .by_id
+                .get(base_id)
+                .and_then(|index| state.objects[*index].as_ref())
+                .or_else(|| external.get(base_id));
+            let Some(base) = base else { continue };
             let (kind, payload, depth) = apply_delta(base, &entry.payload)?;
             insert_resolved(index, kind, payload, depth, format, &mut state)?;
             made_progress = true;
         }
         if !made_progress {
-            // Unknown REF_DELTA OIDs are thin-pack bases or cyclic/malformed
-            // dependencies. Neither can be resolved from this pack alone.
+            // An unresolved REF_DELTA base, even after external lookup, or a
+            // cyclic/malformed dependency cannot be resolved safely.
             return Err(GitGraphError::MissingObject);
         }
         remaining = state.objects.iter().filter(|entry| entry.is_none()).count();
@@ -563,6 +624,89 @@ mod tests {
         Some(pack)
     }
 
+    fn thin_ref_delta_pack(format: GitObjectFormat) -> (Vec<u8>, String, String) {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+
+        let base = b"hello";
+        let target = b"jello";
+        let base_id = compute_git_object_id(GitObjectKind::Blob, format, base).unwrap();
+        let target_id = compute_git_object_id(GitObjectKind::Blob, format, target).unwrap();
+        let delta = [5, 5, 1, b'j', 0x91, 1, 4];
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&delta).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut pack = Vec::new();
+        pack.extend_from_slice(b"PACK");
+        pack.extend_from_slice(&2u32.to_be_bytes());
+        pack.extend_from_slice(&1u32.to_be_bytes());
+        pack.push(0x70 | delta.len() as u8); // REF_DELTA with short size.
+        let id_bytes = (0..base_id.len())
+            .step_by(2)
+            .map(|offset| u8::from_str_radix(&base_id[offset..offset + 2], 16).unwrap());
+        pack.extend(id_bytes);
+        pack.extend_from_slice(&compressed);
+        let trailer = hash_bytes(format, &pack);
+        pack.extend_from_slice(&trailer);
+        (pack, base_id, target_id)
+    }
+
+    #[test]
+    fn resolves_thin_ref_delta_bases_only_after_digest_validation() {
+        for format in [GitObjectFormat::Sha1, GitObjectFormat::Sha256] {
+            let (pack, base_id, target_id) = thin_ref_delta_pack(format);
+            let (objects, stats) = parse_git_pack_with_external_bases(&pack, format, |requested| {
+                assert_eq!(requested, base_id);
+                Ok(Some((GitObjectKind::Blob, b"hello".to_vec())))
+            })
+            .unwrap();
+            assert_eq!(stats.ref_delta_objects, 1);
+            assert_eq!(objects.len(), 1);
+            assert_eq!(objects[0].object_id, target_id);
+            assert_eq!(objects[0].payload, b"jello");
+            assert_eq!(objects[0].delta_depth, 1);
+
+            assert_eq!(
+                parse_git_pack_with_external_bases(&pack, format, |_| {
+                    Ok(Some((GitObjectKind::Blob, b"wrong".to_vec())))
+                }),
+                Err(GitGraphError::DigestMismatch)
+            );
+            assert_eq!(
+                parse_git_pack_with_external_bases(&pack, format, |_| Ok(None)),
+                Err(GitGraphError::MissingObject)
+            );
+            assert_eq!(
+                parse_git_pack_with_external_bases(&pack, format, |_| {
+                    Ok(Some((
+                        GitObjectKind::Blob,
+                        vec![b'x'; MAX_OBJECT_BYTES + 1],
+                    )))
+                }),
+                Err(GitGraphError::PayloadTooLarge)
+            );
+        }
+    }
+
+    #[test]
+    fn loose_object_ingest_resolves_thin_pack_from_verified_store_base() {
+        use crate::git_loose_object::GitLooseObjectStore;
+
+        let root = temp_dir();
+        let object_dir = root.join("objects");
+        fs::create_dir_all(&object_dir).unwrap();
+        let store = GitLooseObjectStore::new(&object_dir, GitObjectFormat::Sha1).unwrap();
+        let base_id = store.write(GitObjectKind::Blob, b"hello").unwrap();
+        let (pack, expected_base_id, target_id) = thin_ref_delta_pack(GitObjectFormat::Sha1);
+        assert_eq!(base_id, expected_base_id);
+        let installed = store.ingest_pack(&pack).unwrap();
+        assert_eq!(installed, vec![target_id.clone()]);
+        let target = store.read(&target_id).unwrap();
+        assert_eq!(target.kind, GitObjectKind::Blob);
+        assert_eq!(target.payload, b"jello");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn reads_git_generated_sha1_and_sha256_packs_with_both_delta_kinds() {
         if Command::new("git").arg("--version").output().is_err() {
@@ -634,7 +778,7 @@ mod tests {
             });
         }
         assert_eq!(
-            resolve_objects(pending, GitObjectFormat::Sha1),
+            resolve_objects(pending, GitObjectFormat::Sha1, &mut |_| Ok(None)),
             Err(GitGraphError::PayloadTooLarge)
         );
     }
