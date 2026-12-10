@@ -239,6 +239,7 @@ PY
 SERVER=$!
 fi
 touch "$OUT/http-access.jsonl"
+touch "$OUT/http-server.log"
 if [[ "$EXPECT" != server-unavailable ]]; then
 for _ in $(seq 1 50); do python3 - "$PORT" <<'PY' && break || sleep .1
 import socket, sys
