@@ -372,6 +372,12 @@ pub fn search_http_items(
     }) {
         return Err(HttpItemError::InvalidResponse);
     }
+    // `complete` marks the end of this result set. A continuation cursor on
+    // that page is contradictory and can send clients beyond the declared
+    // terminal result.
+    if page.complete && page.next_cursor.is_some() {
+        return Err(HttpItemError::InvalidResponse);
+    }
     let mut hits = Vec::with_capacity(page.hits.len());
     let mut item_ids = HashSet::<String>::with_capacity(page.hits.len());
     for hit in page.hits {
@@ -1138,6 +1144,19 @@ mod tests {
                 "https://search.test/api",
                 "q",
                 Some("page-2"),
+                None,
+                DEFAULT_HTTP_TIMEOUT,
+            ),
+            Err(HttpItemError::InvalidResponse)
+        );
+
+        transport.body = br#"{"hits":[],"next_cursor":"page-3","complete":true}"#.to_vec();
+        assert_eq!(
+            search_http_items(
+                &mut transport,
+                "https://search.test/api",
+                "q",
+                None,
                 None,
                 DEFAULT_HTTP_TIMEOUT,
             ),
