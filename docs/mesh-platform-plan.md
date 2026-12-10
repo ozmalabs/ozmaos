@@ -555,18 +555,20 @@ Image families:
    dev workloads for ordinary development, and enable Core mutation only by
    deliberate choice.
 
-Each board prefab declares boot chain, kernel/config, modules and firmware,
-device tree, storage layout, secure boot/signing status, update/rollback
-mechanism, runtime adapters, capability evidence, resource budgets, known
-limitations, and qualification tests. Produce an SBOM, build provenance, image
+Each board prefab declares boot source(s), boot chain, kernel/config, modules
+and firmware, device tree, storage layout, state stores, secure boot/signing
+status, update/rollback and anti-rollback mechanism, runtime adapters,
+capability evidence, resource budgets, known limitations, and qualification
+tests. Produce an SBOM, build provenance, image
 digest, and signed release metadata. Start with QEMU and one supported Pi/board;
 add speaker/vacuum/TV profiles only where hardware and vendor update paths are
 known.
 
 ### Native host and base
 
-OzmaOS hosts run `ozma-init` as PID 1 and `ozmad` as the Supervisor, with no
-systemd ([ozmad](ozmad.md)). Ozma owns image composition, signing, boot
+OzmaOS hosts run `ozmad` as the Supervisor with no systemd. PID 1 is standalone
+`ozma-init` or `ozmad` in init mode, which forks the Supervisor
+([ozmad](ozmad.md)). Ozma owns image composition, signing, boot
 generations, update, rollback and recovery. The base is a composition source
 (Buildroot, Yocto, or Debian/Alpine packages assembled by Ozma tooling), not a
 distribution update owner. The earlier Fedora IoT/rpm-ostree prototype choice
@@ -585,6 +587,54 @@ declare wear-aware write budgets, encryption/key recovery, update rollback
 space, and behavior when a device is absent or unhealthy. Minimal appliance
 images must not assume a disk-backed volume or advertise persistence they cannot
 provide.
+
+### Boot and installation sources
+
+Boot media is a profile capability, not a Core requirement. A build declares one
+or more sources:
+
+- **Local signed slots:** an ESP, bootloader-managed deployment or equivalent
+  local store selects a signed UKI/generation. This is the current QEMU
+  reference evidence path.
+- **UEFI HTTP(S) Boot:** firmware fetches a signed EFI image/UKI from a URL
+  supplied by DHCP or a boot option and executes it in memory. The UKI may carry
+  the kernel and initramfs; no local disk is required to boot. HTTPS protects
+  the transport where firmware supports it, but the Secure Boot signature is the
+  image-authorization anchor.
+- **Network install:** a signed installer image writes and verifies signed
+  generations on local storage when the profile provides it. Installation is
+  distinct from network boot; a diskless profile does not need an installer.
+- **Recovery:** a local signed recovery image, an HTTPS recovery URL, or both,
+  with the same signature and freshness rules.
+
+Every profile manifest declares `boot_sources`, `state_stores`,
+`anti_rollback`, and `offline_boot`. A diskless profile must declare where
+durable state lives: TPM/NVRAM-sealed identity, a remote block/file/object
+store, or explicitly ephemeral state. The absence of local storage is not
+evidence of persistence.
+
+Trust rules:
+
+- Secure Boot or an equivalent signed-chain verifier authorizes the image.
+  Do not treat TLS as the sole authorization boundary: a validly signed older
+  generation is still a rollback.
+- HTTPS CA enrollment, hostname checks, redirect handling and certificate
+  revocation vary by UEFI firmware. Record the exact firmware and CA behavior.
+  If firmware cannot enforce the required TLS policy, use a signed image over
+  HTTP and state that transport confidentiality is absent; do not claim it.
+- Anti-rollback requires a monotonic counter or trusted freshness source (TPM
+  NV, an authenticated UEFI variable, or an authoritative boot service). A
+  profile that cannot enforce it must not advertise protected update/rollback.
+- Trial state and health receipts need a declared durable store. A diskless
+  profile cannot claim durable trial/recovery semantics from memory alone.
+- Network boot depends on DHCP, DNS and the HTTPS server. Declare the offline
+  behavior: a local fallback slot, a cached signed image, recovery media, or an
+  explicit boot failure.
+
+The local-slot QEMU profile remains a development and crash-model target, not a
+requirement that every build use local storage. See
+[network boot and installation](network-boot-and-install.md) for the UEFI
+HTTP(S) flow, trust model, profile declarations, diskless state and 2N cases.
 
 ## Delivery phases and gates (normative)
 
@@ -624,6 +674,10 @@ image.
   keep dev-kernel results distinct from pinned linux-next/QUIC qualification.
 - Parse only the supported NoCloud subset. Seed data is input, not trusted
   enrollment authorization; mesh join requires separate CSR-bound authority.
+- Qualify UEFI HTTP(S) Boot and network installation as a separate profile gate
+  (2N). A signed UKI fetched over HTTPS boots under Secure Boot with no local
+  disk; firmware TLS/CA behavior, anti-rollback, durable state and offline
+  fallback are declared. Network install to local storage is a separate case.
 - Implement graph/lease/admission models with fault-injected fake devices.
   Exercise expiry, revocation, skew, partitions, stale fencing and duplicate
   allocation; model results do not establish backend fencing.
@@ -631,7 +685,9 @@ image.
   Supervisor restart/reconciliation path, and provisioning rejection cases
   pass. A pinned-key signature primitive test is software evidence only. The
   development CLI/profile are not a signing policy or bootable signed image.
-  Signed A/B update and recovery remain separate gates.
+  Signed A/B update and recovery remain separate gates. A profile advertising
+  diskless or HTTPS boot must also pass 2N; the local-slot QEMU profile does
+  not require it.
 
 ### Phase 2 — first capable-host reference build
 
@@ -678,8 +734,8 @@ Phase 4's per-capability gates below.
 - Build a QEMU reference and one embedded-board image with reproducible
   pipeline, signed updates, rollback, SBOM, and qualification report; record
   exactly which Core capabilities each profile implements.
-- Bring up `ozma-init`/`ozmad` on the QEMU reference and pass the
-  qualification list in [`ozmad.md`](ozmad.md); then compare composition
+- Bring up the declared `ozmad` PID 1/Supervisor layout on the QEMU reference
+  and pass the qualification list in [`ozmad.md`](ozmad.md); then compare composition
   sources on the selected first board. Do not freeze a production base until
   hard gates in `base-os-evaluation.md` pass.
 - Qualify separate PC-desktop and TV/media-centre builds; keep the desktop

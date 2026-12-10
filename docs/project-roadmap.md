@@ -26,9 +26,11 @@ Use `core-qemu-x86_64-dev` as the first integration target:
 - A statically linked musl `ozmad` as the initial init/Supervisor process,
   with bounded provisioning input, durable local state, and explicit simulated
   adapters where real services are not yet available.
-- A persistent virtual state disk for restart and crash-model exercises. Keep
-  process interruption, VM restart, simulated power loss, and physical power
-  loss as distinct evidence levels.
+- A persistent virtual state disk for restart and crash-model exercises. This
+  is a profile choice, not a Core requirement: a diskless profile declares
+  TPM/NVRAM, remote or explicitly ephemeral state instead. Keep process
+  interruption, VM restart, simulated power loss, and physical power loss as
+  distinct evidence levels.
 
 The profile is a development target, not a production SKU. Its signed manifest
 must label each capability `supported`, `supported_with_limits`, `unsupported`,
@@ -1094,6 +1096,11 @@ and conformance evidence.
   and are not gates on unrelated work. Kernel-path security claims require the
   exact enforcing adapter, trust profile, helper/UAPI tuple, and booted-image
   evidence.
+- **Boot source and installation:** local signed slots, UEFI HTTP(S) Boot,
+  network install, firmware TLS/CA policy, anti-rollback and diskless state.
+  A profile advertising network or diskless boot passes 2N; the local-slot
+  QEMU profile does not require it. See
+  [network boot and installation](network-boot-and-install.md).
 - **Storage and OzmaFS:** local item store and receipts, Git graph provider,
   catalog/index, backup/restore, editors, remote providers, and collaboration.
   Advance the FS gates in `ozmafs.md`; real writable failover requires a

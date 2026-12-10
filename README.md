@@ -55,6 +55,10 @@ other operating systems as VM guests.
 composition sources (Buildroot, Yocto, Debian/Alpine packages) for the
 Ozma-owned image.
 
+[`docs/network-boot-and-install.md`](docs/network-boot-and-install.md) specifies
+UEFI HTTP(S) Boot, diskless and remote state, anti-rollback and network
+installation for profiles that do not keep Core on local storage.
+
 [`docs/logging-and-retention.md`](docs/logging-and-retention.md) specifies
 bounded append-only circular logging, quotas, privacy and optional integrity
 protection.

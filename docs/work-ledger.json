@@ -658,6 +658,25 @@
       ]
     },
     {
+      "id": "ref-2n-uefi-https-boot",
+      "stage": 6,
+      "owner": "reference-build",
+      "status": "in_progress",
+      "evidence": "none",
+      "prerequisites": [
+        "ref-2a-qemu-secureboot"
+      ],
+      "evidence_paths": [
+        "docs/reference-build-tasks.md",
+        "docs/mesh-platform-plan.md",
+        "docs/ozmad.md",
+        "docs/network-boot-and-install.md"
+      ],
+      "limitations": [
+        "No UEFI HTTPS Boot or network-install evidence yet. The profile must declare boot source, firmware TLS/CA behavior, anti-rollback, durable state and offline fallback. Secure Boot signature verification authorizes the image; HTTPS is transport protection. Diskless boot does not imply persistence."
+      ]
+    },
+    {
       "id": "ref-2k-kernel-enabled-image",
       "stage": 6,
       "owner": "reference-build",

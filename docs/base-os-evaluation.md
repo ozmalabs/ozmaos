@@ -27,6 +27,12 @@ configuration and maintenance policy, including whether and how the Ozma QUIC
 module can be built, signed, updated and rolled back. A general Linux base is
 not evidence of `CONFIG_IP_QUIC` or any other specific kernel feature.
 
+Boot evaluation includes UEFI HTTP(S) Boot and network installation, not only
+local disk images. A composition source must produce the signed EFI/UKI image
+the profile boots; local storage is optional when the profile declares durable
+state elsewhere. The exact firmware TLS/CA behavior, anti-rollback source and
+offline fallback are part of the board qualification.
+
 The Core invariant is Ozma's to implement: the active Core is immutable, with a
 verified inactive generation staged for update and a known-good fallback.
 `ozma-init` and `ozmad` own boot trial, health confirmation, rollback and

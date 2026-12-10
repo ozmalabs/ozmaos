@@ -101,6 +101,27 @@ owns before starting anything, as in
 | Seats, DRM and input access | logind | `ozmad` seat broker (below). |
 | Device hotplug | udev | `ozmad` reads kernel uevents directly; standalone udev included by default for libudev users (below). |
 
+## Boot and installation sources
+
+`ozmad` owns generation selection, signature verification, trial/rollback state
+and recovery regardless of where the image came from. Supported sources include
+local signed slots, UEFI HTTP(S) Boot and a signed network installer. A diskless
+profile is valid when it declares durable state (TPM/NVRAM, a remote
+block/file/object store) or explicitly ephemeral state; an image booting over
+HTTPS does not by itself provide persistence.
+
+Secure Boot signature verification, or an equivalent signed-chain verifier,
+authorizes the image. HTTPS protects transport where firmware supports it; it is
+not a substitute for signature, freshness or anti-rollback policy. Firmware CA
+enrollment, hostname checks, redirect handling and revocation behavior vary and
+must be recorded per profile. A profile that cannot enforce the required TLS
+policy uses a signed image over HTTP and states that confidentiality is absent.
+
+Anti-rollback requires a trusted monotonic counter or freshness source (TPM NV,
+an authenticated UEFI variable, or an authoritative boot service). Trial state
+and health receipts need a declared durable store. Installation is a separate
+flow from network boot and writes only verified signed generations.
+
 ## Seats
 
 Seats are brokered by `ozmad`. A seat is a graph record binding display,

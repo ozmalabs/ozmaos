@@ -13,6 +13,14 @@ The mesh should be able to answer: what storage exists, what is it connected to,
 what can it safely provide, how fresh is that evidence, what is reserved, and
 what happens to data on failure, expiry, migration, or device removal?
 
+Boot media, local state and remote state are distinct. A profile may boot a
+signed image over UEFI HTTP(S) with no local disk and keep identity, settings,
+logs and trial state in TPM/NVRAM, a remote block/file/object store, or an
+explicitly ephemeral store. The profile must declare which state is durable and
+what happens when the network source is unavailable; a network boot does not
+make local storage or POSIX semantics mandatory, and it does not by itself
+provide persistence.
+
 The app-facing subset of this model is a versioned native SDK contract, not an
 OS-private API. See [`sdk-and-native-apps.md`](sdk-and-native-apps.md). Apps may
 query authorized capability summaries and request storage through declared

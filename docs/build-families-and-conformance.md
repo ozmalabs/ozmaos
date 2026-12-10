@@ -107,6 +107,12 @@ and its retained local report in the work ledger.
 Every build publishes a machine-readable, signed manifest containing at least:
 
 - family/profile ID, version, supported hardware/architecture/boot chain;
+- supported boot sources (local signed slot, UEFI HTTP/HTTPS, network install),
+  the exact firmware/CA/URL policy, and whether local storage is required;
+- state stores (local disk, TPM/NVRAM, remote block/file/object, ephemeral),
+  what each makes durable, and the resulting persistence/anti-rollback claims;
+- offline boot and recovery behavior, including the local fallback or the
+  explicit no-boot outcome when the network source is unavailable;
 - base OS, kernel, firmware, bootloader, image/update mechanism and recovery
   profile;
 - active-Core immutability and verified-update/rollback capability level;

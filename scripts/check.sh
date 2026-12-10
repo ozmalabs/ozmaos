@@ -239,7 +239,7 @@ entries = ledger.get("entries")
 if not isinstance(entries, list) or not entries:
     raise SystemExit("work ledger must contain entries")
 required_ids = {
-    *(f"ref-{gate}" for gate in ["0a-sdk-contract", "0b-kernel-image-trust", "0c-generation-management", "0d-mapping-bootstrap", "0e-boot-integrity-evidence", "1a-status-profile", "1b-private-settings", "1c-exclusive-volume", "1d-disk-unlock", "1e-mode-transition", "2a-qemu-secureboot", "2k-kernel-enabled-image", "2b-forced-kernel-session", "2c-windows-native-provider", "3a-trial-update-recovery", "3b-joined-reference-slice", "macos-native-provider"]),
+    *(f"ref-{gate}" for gate in ["0a-sdk-contract", "0b-kernel-image-trust", "0c-generation-management", "0d-mapping-bootstrap", "0e-boot-integrity-evidence", "1a-status-profile", "1b-private-settings", "1c-exclusive-volume", "1d-disk-unlock", "1e-mode-transition", "2a-qemu-secureboot", "2n-uefi-https-boot", "2k-kernel-enabled-image", "2b-forced-kernel-session", "2c-windows-native-provider", "3a-trial-update-recovery", "3b-joined-reference-slice", "macos-native-provider"]),
     "shared-storage-promotion",
     *(f"fs{i}-{name}" for i, name in [(0,"sdk-baseline"),(1,"local-reference"),(2,"git-graph"),(3,"views-indexing"),(4,"recoverability"),(5,"additional-providers"),(6,"access-cache-lifecycle"),(7,"concurrent-collaboration"),(8,"data-graph-portability"),(9,"http-items-search"),(10,"workspace-graph-providers"),(11,"document-ir"),(12,"media-graph-bindings"),(13,"live-relationship-continuity")]),
     "fs7a-native-editor-open",
