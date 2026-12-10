@@ -378,6 +378,9 @@ pub fn search_http_items(
     if page.complete && page.next_cursor.is_some() {
         return Err(HttpItemError::InvalidResponse);
     }
+    if !page.complete && page.next_cursor.is_none() {
+        return Err(HttpItemError::InvalidResponse);
+    }
     let mut hits = Vec::with_capacity(page.hits.len());
     let mut item_ids = HashSet::<String>::with_capacity(page.hits.len());
     for hit in page.hits {
@@ -1151,6 +1154,19 @@ mod tests {
         );
 
         transport.body = br#"{"hits":[],"next_cursor":"page-3","complete":true}"#.to_vec();
+        assert_eq!(
+            search_http_items(
+                &mut transport,
+                "https://search.test/api",
+                "q",
+                None,
+                None,
+                DEFAULT_HTTP_TIMEOUT,
+            ),
+            Err(HttpItemError::InvalidResponse)
+        );
+
+        transport.body = br#"{"hits":[],"next_cursor":null,"complete":false}"#.to_vec();
         assert_eq!(
             search_http_items(
                 &mut transport,

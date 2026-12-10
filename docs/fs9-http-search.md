@@ -38,7 +38,9 @@ Search page validation also rejects duplicate item IDs within one page and a
 duplicate locators and an obvious no-progress pagination loop. The rule is
 specific to this local response model; it does not define an SDK wire contract.
 Here, `complete: true` means the result set is terminal, so a page that also
-returns `next_cursor` is rejected as contradictory.
+returns `next_cursor` is rejected as contradictory. Conversely, an incomplete
+page (`complete: false`) must include a continuation cursor so callers can make
+progress; an incomplete page without one is rejected.
 
 ## Broker integration
 
