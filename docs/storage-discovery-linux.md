@@ -2,10 +2,15 @@
 
 `core/ozmad/src/linux_storage_discovery.rs` provides a read-only snapshot API
 over caller-selected sysfs and procfs roots. `discover_linux_storage` parses
-`sys/block`, `/proc/self/mountinfo`, and `/proc/pressure/io`. The caller supplies
-the observation timestamp, freshness interval, and optional filesystem capacity
-samples. The API has no default root and does not call `statvfs`, open block
-devices, invoke storage tools, mount filesystems, or write to the selected roots.
+`sys/block`, `/proc/self/mountinfo`, and `/proc/pressure/io`; callers may supply
+filesystem capacity samples. `ConfiguredLinuxStorageSnapshotCollector` first
+matches each root-configured pool mountpoint against exactly one mountinfo
+entry, then samples only those paths through an injected `StatvfsSampleSource`
+and includes the sysfs and pressure observations in the same snapshot. The
+runtime selects `/sys` and `/proc` explicitly and uses the read-only libc
+`statvfs` adapter. Tests use copied fixture roots and a fake statvfs source; no
+host storage paths are touched by the tests. Neither collector opens block
+devices, invokes storage tools, mounts filesystems, or writes to selected roots.
 
 The current snapshot includes:
 
@@ -51,18 +56,25 @@ Run the focused fixture tests with:
 cargo test -p ozmad linux_storage_discovery --lib
 ```
 
+The configured collector tests verify that mount preflight completes before
+the fake statvfs source is called, block and pressure records are included,
+and a missing pressure file remains explicitly unknown. Snapshot freshness
+uses the shortest configured pool TTL; each statvfs sample uses the shortest
+TTL among policies naming its mount.
+
 ## Remaining work
 
-This is a parser and snapshot scaffold, not a live system collector or a
-qualified storage graph. A caller must still provide a safe read-only statvfs
-adapter. Filesystem feature discovery, transport and failure-domain details,
-health telemetry, and diskstats/I/O attribution are not implemented. Network
-filesystem reachability has only the injected interface described below; no
-protocol backend or namespace-entry adapter is implemented. There is no persistent
-observation store, graph CLI, admission integration, host-facing API, or peer
-publication/redaction layer. Any future live adapter must make its root and
-namespace explicit and must not turn absent or stale telemetry into healthy or
-allocatable capacity.
+This is a read-only runtime collector and snapshot scaffold, not a qualified
+storage graph. Filesystem feature discovery, transport and failure-domain
+details, health telemetry, and diskstats/I/O attribution are not implemented.
+Network filesystem reachability has only the injected interface described
+below; no protocol backend or namespace-entry adapter is implemented. There is
+no persistent observation store, graph CLI, host-facing inventory API, or peer
+publication/redaction layer. Pool admission consumes only fresh statvfs values
+for exact root-configured mountpoints and remains `ObserveOnly`; it does not
+enforce quotas. Mount aliases and bind mounts are not canonicalized into
+backing-pool identity. Missing, malformed, or stale observations clear prior
+capacity samples and fail storage admission closed.
 
 ## Read-only reachability interface
 
@@ -99,9 +111,7 @@ not canonicalize bind mounts or prove distinct mountpoints have independent
 backing pools.
 
 Focused model tests cover headroom, overcommit, volume exclusivity, stale and
-unknown observations, and reservation recovery. Public workload and SDK routes
-currently pass no storage scope. The coordinator accepts a trusted
-owner/workload-to-scope resolver and binds its result into the request digest;
-without a configured resolver, storage requests fail closed. A root-owned
-resolver configuration, trusted observer, alias canonicalizer, route-level
-request/receipt integration, and capacity integration remain required.
+unknown observations, and reservation recovery. The coordinator binds the
+root-resolved owner/workload-to-scope mapping into the request digest; storage
+requests fail closed without that configuration. A canonical backing-pool
+alias resolver and filesystem quota/fencing enforcement remain unimplemented.

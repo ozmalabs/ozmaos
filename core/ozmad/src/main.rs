@@ -1312,6 +1312,7 @@ fn load_runtime_admission(
     if storage_pool_policies.is_some_and(|policies| !policies.is_empty()) {
         let collector =
             ozmad::linux_storage_discovery::ConfiguredLinuxStorageSnapshotCollector::new(
+                "/sys",
                 "/proc",
                 ozmad::linux_storage_discovery::ReadOnlyStatvfsSampleSource,
             );

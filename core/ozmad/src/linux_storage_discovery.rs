@@ -116,16 +116,22 @@ impl StatvfsSampleSource for ReadOnlyStatvfsSampleSource {
     }
 }
 
-/// Injectable complete snapshot collector. Tests can provide a fake statvfs
-/// source and a fixture procfs tree; no host paths are required.
+/// Injectable complete snapshot collector. Tests can provide fixture sysfs
+/// and procfs trees plus a fake statvfs source; no host paths are required.
 pub struct ConfiguredLinuxStorageSnapshotCollector<S> {
+    sysfs_root: PathBuf,
     procfs_root: PathBuf,
     statvfs: S,
 }
 
 impl<S: StatvfsSampleSource> ConfiguredLinuxStorageSnapshotCollector<S> {
-    pub fn new(procfs_root: impl Into<PathBuf>, statvfs: S) -> Self {
+    pub fn new(
+        sysfs_root: impl Into<PathBuf>,
+        procfs_root: impl Into<PathBuf>,
+        statvfs: S,
+    ) -> Self {
         Self {
+            sysfs_root: sysfs_root.into(),
             procfs_root: procfs_root.into(),
             statvfs,
         }
@@ -142,8 +148,8 @@ impl<S: StatvfsSampleSource> ConfiguredLinuxStorageSnapshotCollector<S> {
         let freshness_ms = policies
             .iter()
             .map(|policy| policy.max_observation_age_ms)
-            .max()
-            .unwrap_or(1);
+            .min()
+            .ok_or(DiscoveryError::InvalidRoot)?;
         let mountinfo_path = self.procfs_root.join("self/mountinfo");
         let mountinfo =
             read_bounded(&mountinfo_path).map_err(|error| io_error(&mountinfo_path, error))?;
@@ -181,13 +187,30 @@ impl<S: StatvfsSampleSource> ConfiguredLinuxStorageSnapshotCollector<S> {
                 .map_err(|error| DiscoveryError::Io(error.kind()))?;
             capacities.insert(mountpoint, capacity);
         }
+        // Mount preflight above is deliberately completed before invoking
+        // statvfs, so root policy can only sample an exact, unambiguous
+        // configured mount. Finish the snapshot through the same parsers used
+        // by fixture discovery: failed/unsupported sysfs attributes and I/O
+        // pressure remain explicit unknown observations.
+        let devices = discover_devices(
+            &self.sysfs_root.join("block"),
+            observed_at_unix_ms,
+            freshness_ms,
+        )?;
         let mounts = parse_mountinfo(&mountinfo, &capacities, observed_at_unix_ms, freshness_ms)?;
+        let pressure_path = self.procfs_root.join("pressure/io");
+        let pressure_text = read_bounded_optional(&pressure_path);
+        let io_pressure = parse_io_pressure(
+            pressure_text.as_deref().map_err(Clone::clone),
+            observed_at_unix_ms,
+            freshness_ms,
+        );
         Ok(LinuxStorageSnapshot {
             generated_at_unix_ms: observed_at_unix_ms,
             freshness_ms,
-            devices: Vec::new(),
+            devices,
             mounts,
-            io_pressure: parse_io_pressure(None, observed_at_unix_ms, freshness_ms),
+            io_pressure,
         })
     }
 }
@@ -540,8 +563,11 @@ pub fn discover_linux_storage(
     )?;
     let pressure_path = procfs_root.join("pressure/io");
     let pressure_text = read_bounded_optional(&pressure_path);
-    let io_pressure =
-        parse_io_pressure(pressure_text.as_deref(), generated_at_unix_ms, freshness_ms);
+    let io_pressure = parse_io_pressure(
+        pressure_text.as_deref().map_err(Clone::clone),
+        generated_at_unix_ms,
+        freshness_ms,
+    );
     Ok(LinuxStorageSnapshot {
         generated_at_unix_ms,
         freshness_ms,
@@ -814,15 +840,23 @@ fn parse_mountinfo(
     Ok(result)
 }
 
-fn parse_io_pressure(input: Option<&str>, observed_at: u64, freshness: u64) -> IoPressure {
-    let parsed = input.and_then(parse_pressure_lines);
+fn parse_io_pressure(
+    input: Result<&str, UnknownReason>,
+    observed_at: u64,
+    freshness: u64,
+) -> IoPressure {
+    let parsed = match input {
+        Ok(input) => parse_pressure_lines(input).ok_or(UnknownReason::Invalid),
+        Err(reason) => Err(reason),
+    };
     let get = |line: &str, field: &str| {
         parsed
             .as_ref()
+            .ok()
             .and_then(|m| m.get(&(line.to_owned(), field.to_owned())).copied())
     };
-    let pressure = |line, key, unit| match get(line, key) {
-        Some(value) => known(
+    let pressure = |line, key, unit| match (get(line, key), &parsed) {
+        (Some(value), _) => known(
             value,
             unit,
             EvidenceSource::Procfs,
@@ -830,7 +864,14 @@ fn parse_io_pressure(input: Option<&str>, observed_at: u64, freshness: u64) -> I
             freshness,
             "kernel-reported",
         ),
-        None => unknown(
+        (None, Err(reason)) => unknown(
+            reason.clone(),
+            unit,
+            EvidenceSource::Procfs,
+            observed_at,
+            freshness,
+        ),
+        (None, Ok(_)) => unknown(
             UnknownReason::NotCollected,
             unit,
             EvidenceSource::Procfs,
@@ -877,7 +918,19 @@ fn parse_pressure_lines(input: &str) -> Option<BTreeMap<(String, String), u64>> 
             } else {
                 parse_u64(value)?
             };
-            result.insert((class.to_owned(), key.to_owned()), parsed);
+            if result
+                .insert((class.to_owned(), key.to_owned()), parsed)
+                .is_some()
+            {
+                return None;
+            }
+        }
+    }
+    for class in ["some", "full"] {
+        for field in ["avg10", "avg60", "avg300", "total"] {
+            if !result.contains_key(&(class.to_owned(), field.to_owned())) {
+                return None;
+            }
         }
     }
     Some(result)
@@ -984,8 +1037,12 @@ fn read_bounded_limit(path: &Path, limit: u64) -> std::io::Result<String> {
     Ok(value)
 }
 
-fn read_bounded_optional(path: &Path) -> Option<String> {
-    read_bounded(path).ok()
+fn read_bounded_optional(path: &Path) -> Result<String, UnknownReason> {
+    read_bounded(path).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => UnknownReason::Missing,
+        std::io::ErrorKind::InvalidData => UnknownReason::Invalid,
+        _ => UnknownReason::Unreadable,
+    })
 }
 
 fn read_text(path: &Path) -> Result<String, UnknownReason> {
@@ -1237,9 +1294,9 @@ mod tests {
 
     #[test]
     fn configured_snapshot_collector_uses_fake_statvfs_after_mount_preflight() {
-        let (_sys, procfs) = fixture_roots();
+        let (sys, procfs) = fixture_roots();
         let fake = FakeStatvfsSource::default();
-        let collector = ConfiguredLinuxStorageSnapshotCollector::new(&procfs, fake.clone());
+        let collector = ConfiguredLinuxStorageSnapshotCollector::new(&sys, &procfs, fake.clone());
         let snapshot = collector
             .collect(&[pool_policy("/data with space")], 123_000)
             .unwrap();
@@ -1259,9 +1316,9 @@ mod tests {
 
     #[test]
     fn configured_snapshot_collector_never_samples_missing_or_ambiguous_mounts() {
-        let (_sys, procfs) = fixture_roots();
+        let (sys, procfs) = fixture_roots();
         let fake = FakeStatvfsSource::default();
-        let collector = ConfiguredLinuxStorageSnapshotCollector::new(&procfs, fake.clone());
+        let collector = ConfiguredLinuxStorageSnapshotCollector::new(&sys, &procfs, fake.clone());
         assert!(collector
             .collect(&[pool_policy("/not-mounted")], 123_000)
             .is_err());
@@ -1278,6 +1335,66 @@ mod tests {
             .collect(&[pool_policy("/data with space")], 123_000)
             .is_err());
         assert!(fake.0.borrow().is_empty());
+    }
+
+    #[test]
+    fn configured_snapshot_collector_includes_sysfs_and_procfs_with_unknowns_preserved() {
+        let (sys, procfs) = fixture_roots();
+        let collector = ConfiguredLinuxStorageSnapshotCollector::new(
+            &sys,
+            &procfs,
+            FakeStatvfsSource::default(),
+        );
+        let snapshot = collector
+            .collect(&[pool_policy("/data with space")], 123_000)
+            .unwrap();
+
+        assert!(!snapshot.devices.is_empty());
+        let device = snapshot
+            .devices
+            .iter()
+            .find(|device| device.name == "dm-0")
+            .expect("fixture block device is included");
+        assert_eq!(device.capacity_bytes.value, Some(80_000 * 512));
+        assert!(device.backing_topology_known);
+        assert_eq!(snapshot.io_pressure.some_avg10_percent.value, Some(125));
+
+        let pressure = procfs.join("pressure/io");
+        fs::remove_file(&pressure).unwrap();
+        let snapshot = collector
+            .collect(&[pool_policy("/data with space")], 124_000)
+            .unwrap();
+        assert_eq!(snapshot.io_pressure.some_avg10_percent.value, None);
+        assert_eq!(
+            snapshot.io_pressure.some_avg10_percent.unknown_reason,
+            Some(UnknownReason::Missing)
+        );
+
+        fs::create_dir(&pressure).unwrap();
+        let snapshot = collector
+            .collect(&[pool_policy("/data with space")], 125_000)
+            .unwrap();
+        assert_eq!(
+            snapshot.io_pressure.some_avg10_percent.unknown_reason,
+            Some(UnknownReason::Unreadable)
+        );
+        fs::remove_dir(&pressure).unwrap();
+        fs::write(&pressure, b"malformed pressure row\n").unwrap();
+        let snapshot = collector
+            .collect(&[pool_policy("/data with space")], 126_000)
+            .unwrap();
+        assert_eq!(
+            snapshot.io_pressure.some_avg10_percent.unknown_reason,
+            Some(UnknownReason::Invalid)
+        );
+        fs::write(&pressure, vec![b'x'; (MAX_TEXT_BYTES + 1) as usize]).unwrap();
+        let snapshot = collector
+            .collect(&[pool_policy("/data with space")], 127_000)
+            .unwrap();
+        assert_eq!(
+            snapshot.io_pressure.some_avg10_percent.unknown_reason,
+            Some(UnknownReason::Invalid)
+        );
     }
 
     #[test]
@@ -1543,7 +1660,7 @@ mod tests {
         assert_eq!(snapshot.io_pressure.some_avg10_percent.value, None);
         assert_eq!(
             snapshot.io_pressure.some_avg10_percent.unknown_reason,
-            Some(UnknownReason::NotCollected)
+            Some(UnknownReason::Invalid)
         );
         fs::remove_dir_all(sys.parent().unwrap()).unwrap();
     }

@@ -378,12 +378,12 @@ observable evidence, and recovery action.
 
 ### Linux discovery scaffold status
 
-The first local slice is a pure read-only parser over explicitly supplied
-sysfs/procfs roots, with checked-in fixtures and synthetic filesystem capacity
-samples. It records block and partition geometry, mount options, I/O pressure,
-provenance and freshness while leaving absent feature and health data unknown.
-It does not query the host or provide a live `statvfs` adapter. See the
-[Linux storage discovery scaffold](storage-discovery-linux.md) for its API,
+The Linux discovery scaffold has fixture-injectable sysfs/procfs roots and a
+configured collector that samples only root-policy mountpoints with read-only
+`statvfs`. Runtime snapshots include block geometry, mount options and I/O
+pressure, with provenance/freshness and explicit unknowns for missing or invalid
+fields. Fixture tests do not inspect the current host's devices or mounts. See
+the [Linux storage discovery scaffold](storage-discovery-linux.md) for its API,
 fixture command and remaining work.
 
 A second fixture-only slice provides independent, injected read-only probes for
@@ -403,11 +403,11 @@ forged scope rejection, first claim, conflicting claim denial, stopped-state
 readback, and reclaim after observed stop. The external broker reports the
 denied submit as generic `Denied`; only the trusted local admission receipt
 retains the specific `StorageVolumeBusy` reason. The guest's temporary 64 MiB
-tmpfs and read-only `statvfs` observation provide capacity input only. Storage
-claims use `ObserveOnly`: this demonstrates reservation accounting and lifecycle
-behavior, not filesystem quota enforcement. No trusted live host pool observer
-or alias canonicalizer is wired into this path, and the evidence is
-development-only (`qualification=none`).
+tmpfs and read-only `statvfs` observation provide capacity input only. Runtime
+can sample configured mountpoints, but storage claims use `ObserveOnly`: this
+demonstrates reservation accounting and lifecycle behavior, not filesystem
+quota enforcement. Mount aliases are not canonicalized to backing-pool
+identity, and the evidence is development-only (`qualification=none`).
 
 Not in first scope: automatic RAID/ZFS/LVM assembly, filesystem repair, remote
 formatting, arbitrary network filesystem support, global deduplication,
