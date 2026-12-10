@@ -21,10 +21,11 @@ import json
 import os
 
 lines = os.environ["DASHBOARD_OUTPUT"].splitlines()
-if len(lines) != 3 or lines[0] != "OzmaOS Core Dashboard (development terminal client)":
+if len(lines) != 6 or lines[0] != "OzmaOS Core Dashboard (development terminal client)":
     raise SystemExit(f"unexpected dashboard output: {lines!r}")
 status = json.loads(lines[1].removeprefix("status: "))
-settings = json.loads(lines[2].removeprefix("dashboard.view: "))
+receipt = json.loads(lines[2].removeprefix("settings-retry: "))
+settings = json.loads(lines[3].removeprefix("dashboard.view: "))
 if status != {
     "profile": "org.ozma.indicators/1",
     "generation": 4,
@@ -33,8 +34,12 @@ if status != {
     "flags": {"online": True, "muted": False, "charging": True},
 }:
     raise SystemExit(f"unexpected status payload: {status!r}")
-if settings != {"revision": 3, "value": {"density": "compact"}}:
+if receipt["revision"] != 1 or len(receipt["request_id"]) != 64:
+    raise SystemExit(f"unexpected settings receipt: {receipt!r}")
+if settings != {"revision": 1, "value": {"density": "compact"}}:
     raise SystemExit(f"unexpected setting payload: {settings!r}")
+if lines[4:] != ["log-drop-report: accepted=324 dropped=376 quota=1024", "typed-denial: denied"]:
+    raise SystemExit(f"unexpected log quota or denial output: {lines[4:]!r}")
 print("\n".join(lines))
 PY
 echo 'core-dashboard-cli fixture=passed'

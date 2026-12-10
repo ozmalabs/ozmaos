@@ -1765,12 +1765,24 @@ fn run_supervisor() -> io::Result<()> {
                     let policy = ozmad::broker_runtime::RuntimeStatusPolicy::new(
                         snapshot.profile.clone(),
                     );
-                    match ozmad::status_broker::StatusProfileBrokerService::new(
+                    #[cfg(feature = "qemu-smoke")]
+                    let configured = ozmad::status_broker::StatusProfileBrokerService::with_provider(
                         policy,
-                        snapshot,
+                        ozmad::status_broker::SimulatedStatusProvider::new(snapshot),
                         max_age_ms,
-                    ) {
-                        Ok(handler) => Some(handler),
+                    );
+                    #[cfg(not(feature = "qemu-smoke"))]
+                    let configured = ozmad::status_broker::StatusProfileBrokerService::new(
+                        policy, snapshot, max_age_ms,
+                    );
+                    match configured {
+                        Ok(handler) => {
+                            eprintln!(
+                                "ozmad-broker: status_provider_classification={}",
+                                handler.provider_classification()
+                            );
+                            Some(handler)
+                        }
                         Err(error) => {
                             eprintln!("ozmad-broker: status provider config invalid; status route unavailable: {error:?}");
                             None

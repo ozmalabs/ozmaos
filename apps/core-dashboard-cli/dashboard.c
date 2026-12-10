@@ -9,6 +9,10 @@
 static const uint8_t status_request[] =
     "{\"profile\":\"org.ozma.indicators/1\"}";
 static const uint8_t settings_request[] = "{\"key\":\"dashboard.view\"}";
+static const uint8_t settings_put_request[] =
+    "{\"key\":\"dashboard.view\",\"value\":{\"density\":\"compact\"},\"expected_revision\":0}";
+static const uint8_t denied_log_read_request[] =
+    "{\"stream\":\"dashboard\",\"after_sequence\":0,\"limit\":16}";
 
 static int print_response(
     ozma_client_t *client,
@@ -50,14 +54,90 @@ static int print_response(
 
 static int run_dashboard(ozma_client_t *client) {
     puts("OzmaOS Core Dashboard (development terminal client)");
-    const int failed =
-        print_response(client, OZMA_OPERATION_STATUS_READ,
+    if (print_response(client, OZMA_OPERATION_STATUS_READ,
                        status_request, sizeof(status_request) - 1,
-                       "status", 0) ||
-        print_response(client, OZMA_OPERATION_SETTINGS_GET,
+                       "status", 0)) return 1;
+
+    ozma_buffer_t *response = NULL;
+    ozma_status_t status = ozma_client_exchange_json(
+        client, OZMA_OPERATION_SETTINGS_PUT, settings_put_request,
+        sizeof(settings_put_request) - 1, &response);
+    if (status != OZMA_STATUS_UNAVAILABLE || response != NULL) {
+        fprintf(stderr, "first settings commit did not expose the lost reply: %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    status = ozma_client_exchange_json(
+        client, OZMA_OPERATION_SETTINGS_PUT, settings_put_request,
+        sizeof(settings_put_request) - 1, &response);
+    if (status != OZMA_STATUS_OK || response == NULL) {
+        fprintf(stderr, "exact settings retry failed with status %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    const uint8_t *receipt = ozma_buffer_data(response);
+    size_t receipt_len = ozma_buffer_len(response);
+    if (receipt == NULL || receipt_len == 0 ||
+        fwrite("settings-retry: ", 1, sizeof("settings-retry: ") - 1, stdout) !=
+            sizeof("settings-retry: ") - 1 || fwrite(receipt, 1, receipt_len, stdout) != receipt_len ||
+        putchar('\n') == EOF) {
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    ozma_buffer_destroy(response);
+
+    if (print_response(client, OZMA_OPERATION_SETTINGS_GET,
                        settings_request, sizeof(settings_request) - 1,
-                       "dashboard.view", 1);
-    return failed ? 1 : 0;
+                       "dashboard.view", 0)) return 1;
+
+    uint8_t first_log[700], second_log[700];
+    memset(first_log, 0x41, sizeof(first_log));
+    memset(second_log, 0x42, sizeof(second_log));
+    static const uint8_t stream[] = "dashboard";
+    ozma_status_t first_status = ozma_ozmalog_append(
+        client, stream, sizeof(stream) - 1, first_log, sizeof(first_log), &response);
+    if (first_status != OZMA_STATUS_OK || response == NULL) {
+        fprintf(stderr, "first bounded log append failed with status %d\n", (int)first_status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    ozma_buffer_destroy(response);
+    response = NULL;
+    ozma_status_t second_status = ozma_ozmalog_append(
+        client, stream, sizeof(stream) - 1, second_log, sizeof(second_log), &response);
+    if (second_status != OZMA_STATUS_OK || response == NULL) {
+        fprintf(stderr, "second bounded log append failed with status %d\n", (int)second_status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    const uint8_t *log_receipt = ozma_buffer_data(response);
+    size_t log_receipt_len = ozma_buffer_len(response);
+    char log_json[1024];
+    if (log_receipt == NULL || log_receipt_len >= sizeof(log_json)) {
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    memcpy(log_json, log_receipt, log_receipt_len);
+    log_json[log_receipt_len] = 0;
+    if (strstr(log_json, "\"accepted_bytes\":324") == NULL ||
+        strstr(log_json, "\"dropped_bytes\":376") == NULL) {
+        fprintf(stderr, "bounded log drop report was not enforced: %s\n", log_json);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    printf("log-drop-report: accepted=324 dropped=376 quota=1024\n");
+    ozma_buffer_destroy(response);
+
+    status = ozma_client_exchange_json(
+        client, OZMA_OPERATION_OZMALOG_EXPORT, denied_log_read_request,
+        sizeof(denied_log_read_request) - 1, &response);
+    if (status != OZMA_STATUS_DENIED || response != NULL) {
+        fprintf(stderr, "optional log-read denial was not typed: %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    puts("typed-denial: denied");
+    return 0;
 }
 
 int main(int argc, char **argv) {

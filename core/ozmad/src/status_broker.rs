@@ -27,32 +27,105 @@ pub trait StatusReadPolicy<C> {
     fn now_ms(&self, context: &C) -> Result<u64, BrokerFault>;
 }
 
+/// Supplies the current status snapshot to the broker. A provider can be backed
+/// by a real transport later; this seam deliberately does not imply one exists.
+pub trait StatusSnapshotProvider {
+    fn snapshot(&self) -> Result<&StatusSnapshot, BrokerFault>;
+    fn classification(&self) -> &'static str;
+}
+
+#[derive(Debug, Clone)]
+pub struct StaticStatusProvider(StatusSnapshot);
+
+impl StaticStatusProvider {
+    pub fn new(snapshot: StatusSnapshot) -> Self {
+        Self(snapshot)
+    }
+}
+
+impl StatusSnapshotProvider for StaticStatusProvider {
+    fn snapshot(&self) -> Result<&StatusSnapshot, BrokerFault> {
+        Ok(&self.0)
+    }
+    fn classification(&self) -> &'static str {
+        "configured-static"
+    }
+}
+
+/// Explicitly synthetic provider for development and QEMU evidence only.
+#[derive(Debug, Clone)]
+pub struct SimulatedStatusProvider(StatusSnapshot);
+
+impl SimulatedStatusProvider {
+    pub fn new(snapshot: StatusSnapshot) -> Self {
+        Self(snapshot)
+    }
+}
+
+impl StatusSnapshotProvider for SimulatedStatusProvider {
+    fn snapshot(&self) -> Result<&StatusSnapshot, BrokerFault> {
+        Ok(&self.0)
+    }
+    fn classification(&self) -> &'static str {
+        "simulated-development"
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableStatusProvider;
+
+impl StatusSnapshotProvider for UnavailableStatusProvider {
+    fn snapshot(&self) -> Result<&StatusSnapshot, BrokerFault> {
+        Err(BrokerFault::Unavailable)
+    }
+    fn classification(&self) -> &'static str {
+        "unavailable"
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StatusReadRequest {
     profile: String,
 }
 
-pub struct StatusProfileBrokerService<P> {
+pub struct StatusProfileBrokerService<P, S = StaticStatusProvider> {
     policy: P,
-    snapshot: StatusSnapshot,
+    provider: S,
     max_age_ms: u64,
 }
 
-impl<P> StatusProfileBrokerService<P> {
+impl<P> StatusProfileBrokerService<P, StaticStatusProvider> {
     pub fn new(policy: P, snapshot: StatusSnapshot, max_age_ms: u64) -> Result<Self, BrokerFault> {
-        if max_age_ms == 0 || !valid_profile(&snapshot.profile) {
-            return Err(BrokerFault::InvalidRequest);
-        }
-        Ok(Self {
-            policy,
-            snapshot,
-            max_age_ms,
-        })
+        Self::with_provider(policy, StaticStatusProvider::new(snapshot), max_age_ms)
     }
 }
 
-impl<C, P: StatusReadPolicy<C>> RequestHandler<C> for StatusProfileBrokerService<P> {
+impl<P, S: StatusSnapshotProvider> StatusProfileBrokerService<P, S> {
+    pub fn with_provider(policy: P, provider: S, max_age_ms: u64) -> Result<Self, BrokerFault> {
+        if max_age_ms == 0 {
+            return Err(BrokerFault::InvalidRequest);
+        }
+        if let Ok(snapshot) = provider.snapshot() {
+            if !valid_profile(&snapshot.profile) {
+                return Err(BrokerFault::InvalidRequest);
+            }
+        }
+        Ok(Self {
+            policy,
+            provider,
+            max_age_ms,
+        })
+    }
+
+    pub fn provider_classification(&self) -> &'static str {
+        self.provider.classification()
+    }
+}
+
+impl<C, P: StatusReadPolicy<C>, S: StatusSnapshotProvider> RequestHandler<C>
+    for StatusProfileBrokerService<P, S>
+{
     fn handle(&mut self, context: &C, request: &BrokerRequest) -> Result<Value, BrokerFault> {
         if request.operation != Operation::StatusRead {
             return Err(BrokerFault::Unsupported);
@@ -63,28 +136,27 @@ impl<C, P: StatusReadPolicy<C>> RequestHandler<C> for StatusProfileBrokerService
         if !grants.iter().any(|grant| grant == STATUS_READ_CAPABILITY) {
             return Err(BrokerFault::Denied);
         }
+        let snapshot = self.provider.snapshot()?;
         let selected = self.policy.selected_profile(context)?;
         if !valid_profile(&body.profile)
             || body.profile != selected
-            || body.profile != self.snapshot.profile
+            || body.profile != snapshot.profile
         {
             return Err(BrokerFault::Denied);
         }
-        if self.snapshot.generation == 0 || self.snapshot.sequence == 0 {
+        if snapshot.generation == 0 || snapshot.sequence == 0 {
             return Err(BrokerFault::Unavailable);
         }
         let now = self.policy.now_ms(context)?;
-        if self.snapshot.captured_at_ms > now
-            || now - self.snapshot.captured_at_ms > self.max_age_ms
-        {
+        if snapshot.captured_at_ms > now || now - snapshot.captured_at_ms > self.max_age_ms {
             return Err(BrokerFault::Unavailable);
         }
-        let flags = IndicatorFlags::decode(&self.snapshot.flags_v1).map_err(map_decode_error)?;
+        let flags = IndicatorFlags::decode(&snapshot.flags_v1).map_err(map_decode_error)?;
         Ok(json!({
-            "profile": self.snapshot.profile,
-            "generation": self.snapshot.generation,
-            "sequence": self.snapshot.sequence,
-            "captured_at_ms": self.snapshot.captured_at_ms,
+            "profile": snapshot.profile,
+            "generation": snapshot.generation,
+            "sequence": snapshot.sequence,
+            "captured_at_ms": snapshot.captured_at_ms,
             "flags": {
                 "online": flags.online,
                 "muted": flags.muted,
@@ -240,5 +312,38 @@ mod tests {
                 "captured_at_ms":900, "flags":{"online":true,"muted":false,"charging":true}
             })
         );
+    }
+
+    #[test]
+    fn unavailable_provider_denies_without_snapshot_effects() {
+        let mut service = StatusProfileBrokerService::with_provider(
+            Policy {
+                grants: vec![STATUS_READ_CAPABILITY.into()],
+                profile: "org.ozma.indicators/1".into(),
+                now: 1000,
+            },
+            UnavailableStatusProvider,
+            500,
+        )
+        .unwrap();
+        assert_eq!(service.provider_classification(), "unavailable");
+        assert_eq!(
+            service.handle(&(), &request("org.ozma.indicators/1")),
+            Err(BrokerFault::Unavailable)
+        );
+    }
+
+    #[test]
+    fn provider_classifications_are_explicit() {
+        let snapshot = snapshot(vec![0], 1000);
+        assert_eq!(
+            StaticStatusProvider::new(snapshot.clone()).classification(),
+            "configured-static"
+        );
+        assert_eq!(
+            SimulatedStatusProvider::new(snapshot).classification(),
+            "simulated-development"
+        );
+        assert_eq!(UnavailableStatusProvider.classification(), "unavailable");
     }
 }

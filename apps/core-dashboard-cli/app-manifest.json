@@ -5,7 +5,10 @@
     "org.ozma.status.read",
     "org.ozma.app.settings.private"
   ],
-  "optional_capabilities": [],
+  "optional_capabilities": [
+    "org.ozma.log.append",
+    "org.ozma.log.read"
+  ],
   "settings": {
     "namespace": "org.ozma.core-dashboard-cli.private",
     "max_value_bytes": 4096

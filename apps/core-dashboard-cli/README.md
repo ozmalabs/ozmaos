@@ -27,10 +27,22 @@ it. The Unix build instead defaults to `/run/ozma/broker.sock`.
 
 On a Windows developer shell with MSVC available, run
 `pwsh -NoProfile -File test-windows-native.ps1` to build the MSVC client and
-exercise the same fixture through native Named Pipes. The `windows-latest` CI
-job is configured for this smoke; hosted execution evidence is pending.
+exercise it through the development authenticated broker. The broker launches
+the dashboard itself, obtains the child process token SID, checks each pipe
+client PID against the retained child process handle, and compares the caller's
+token SID before serving status/settings. Its app identity and grants are
+server-owned; payload claims do not grant authority. The runner writes a JSON
+report and explicitly records contract cases that remain open.
 
-Both fixtures check protocol framing, operation names and exact payloads, but
-do not qualify broker authorization or host identity. Wine evidence is
+The authenticated fixture is a development-only process/SID binding example,
+not a production broker, isolation boundary, or complete portable-app host. It
+performs host-side required/optional capability intersection, binds settings to
+the server-owned app namespace, commits a setting to a private test file, loses
+the first reply, reopens the file and recovers the exact receipt on retry. It
+also enforces the manifest's 1,024-byte log quota with a drop count and returns
+typed denial for the unavailable optional log-read capability. The report
+records the exact backend/crash model and keeps process/storage capabilities,
+broker-restart and power-loss recovery, child-exit revocation, and compact
+transport open. A Windows run is development evidence only; Wine evidence is
 simulated and does not qualify native Windows behavior. The sample manifest
-and client do not grant permissions or establish a production signing policy.
+and client do not establish a production signing policy.

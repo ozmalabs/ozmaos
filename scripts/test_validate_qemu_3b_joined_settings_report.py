@@ -90,6 +90,16 @@ class JoinedSettingsReportTests(unittest.TestCase):
             "inputs": {
                 "settings_continuity_core_policy": {**self.record(self.policy_path), "guest_owner_uid": 0, "guest_mode": "0600"},
                 "status_profile": self.record(self.status_profile_path),
+                "status_provider": {
+                    "classification": "simulated-development",
+                    "transport": "none",
+                    "qualification": "none",
+                    "runtime_observation": {
+                        "log_artifact": "rollback.qemu.log",
+                        "marker": "ozmad-broker: status_provider_classification=",
+                        "value": "simulated-development",
+                    },
+                },
             },
             "artifacts": {},
             "phase_results": [{"result": "passed"} for _ in range(6)],
@@ -167,6 +177,7 @@ class JoinedSettingsReportTests(unittest.TestCase):
             path = self.base / name
             content = "\n".join(dict.fromkeys(markers)) + "\n3b-status-profile-refreshed-ms=123456789\n"
             if name == "rollback.qemu.log":
+                content += "ozmad-broker: status_provider_classification=simulated-development\n"
                 content += "3b-update-outcome=" + outcome_line + "\n"
                 content += CORRELATION["log_marker"] + json.dumps(sample_claim(), separators=(",", ":")) + "\n"
             path.write_text(content)

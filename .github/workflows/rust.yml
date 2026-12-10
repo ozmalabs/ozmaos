@@ -56,6 +56,11 @@ jobs:
         env:
           OZMA_DASHBOARD_WINDOWS_REPORT: ${{ runner.temp }}\ozmaos-dashboard-windows-smoke.json
         run: pwsh -NoProfile -File apps/core-dashboard-cli/test-windows-native.ps1
+      - name: Validate authenticated Windows portable-app report
+        if: matrix.os == 'windows-latest'
+        run: |
+          python scripts/validate-windows-native-report.py "${{ runner.temp }}/ozmaos-dashboard-windows-smoke.json"
+          python scripts/test_validate_windows_native_report.py
       - name: Upload Core Dashboard Windows smoke report
         if: always() && matrix.os == 'windows-latest'
         uses: actions/upload-artifact@v4

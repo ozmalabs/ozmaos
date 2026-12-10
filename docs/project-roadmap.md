@@ -57,11 +57,18 @@ Maintenance, correctness fixes, and evidence repairs remain in scope.
    validated the signed trial, fallback, recovery, settings receipt, and local
    joined app path in one repeatable run. Keep production authority and forced
    kernel transport separate.
-4. **Advance 0B and 2C next.** Use arbitrary provisional kernel/image inputs
-   for transitive scaffolding and integration. Keep the exact production
-   kernel/QUIC tuple and enforcing trust profile as explicit 0B qualification
-   work; they must not block unrelated slices. Continue the native Windows host
-   provider as the other critical path.
+4. **Advance 0B and 2C next through executable integration gates.** Use
+   arbitrary provisional kernel/image inputs for transitive scaffolding and
+   integration; exact production kernel/QUIC inputs do not block this work.
+   The 0B provider seam must be exercised by the existing QEMU/CI path and its
+   report must identify simulated, static, or unavailable data explicitly.
+   This is integration evidence only: the exact production kernel/QUIC tuple
+   and enforcing trust profile remain separate qualification work. The 2C
+   Windows broker prototype must run in hosted native Windows CI and retain a
+   report with passed and open contract cases. Its status/settings-read slice
+   does not close 2C. Continue until the named 0B and 2C development slices
+   have reproducible reports, then select the next work from remaining project
+   gates; do not resume unrelated breadth just because scaffolding exists.
 5. **Resume breadth.** Only after 2N and the bounded 3A/3B slice close, and 0B
    and 2C have named owners and concrete artifacts, may new FS, family, mesh,
    storage, or adapter work start.
@@ -102,6 +109,24 @@ The bounded 3B pass is the local joined app/status/settings/generation path with
 fallback recovery and a test-signed boot claim, in one repeatable run. Full 3B
 remains blocked until 2B forced-kernel transport and 2C native Windows provider
 pass; do not claim the full gate from the local sub-slice.
+
+### 0B and 2C execution checkpoint (2026-12-11)
+
+The status broker now has static, simulated-development, and unavailable
+snapshot providers. QEMU development evidence must select and report the
+simulated provider explicitly; this seam supplies no kernel transport or
+authenticated peer. The Windows native smoke now uses a development broker
+that launches the dashboard and binds requests to the child PID and token SID.
+Its development contract slice now includes host-side required/optional
+capability intersection (including missing-required denial before launch),
+file-backed settings commit/reopen and exact lost-reply receipt retry, a
+bounded log/drop report, and typed denial. Hosted native Windows execution is
+still required; this harness does not qualify Windows 11 or production app
+authority. Process/storage adapters, broker-restart and power-loss settings
+recovery, child-exit revocation, and compact transport remain open. These
+artifacts are integration scaffolds, not 0B or full 2C closure. Keep work on
+these two tracks focused on running and extending their CI-backed contract
+cases; do not create detached model-only variants.
 
 ## Current project status (2026-12-11)
 

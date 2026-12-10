@@ -462,6 +462,16 @@ inputs = {
     "app_manifest": file_record(out / "app-manifest.json"),
     "app_envelope": file_record(out / "app-envelope.json"),
     "status_profile": file_record(out / "status-profile.json"),
+    "status_provider": {
+        "classification": "simulated-development",
+        "transport": "none",
+        "qualification": "none",
+        "runtime_observation": {
+            "log_artifact": "rollback.qemu.log",
+            "marker": "ozmad-broker: status_provider_classification=",
+            "value": "simulated-development",
+        },
+    },
     "settings_continuity_core_policy": {**file_record(out / "settings-continuity-policy.json"), "guest_owner_uid": 0, "guest_mode": "0600"},
     "settings_continuity_disabled_policy": {**file_record(out / "settings-continuity-policy-disabled.json"), "guest_owner_uid": 0, "guest_mode": "0600"},
     "app_signer_public_key": {"value": pathlib.Path(out / "app-public-key.txt").read_text().strip(), "classification": "ephemeral-development-signer"},
@@ -483,6 +493,10 @@ artifacts = {name: file_record(out / name) for name in artifact_names}
 qemu_path = pathlib.Path(subprocess.run(["which", str(qemu)], check=True, text=True,
                                         stdout=subprocess.PIPE).stdout.strip())
 rollback_log_text = (out / "rollback.qemu.log").read_text(errors="replace")
+status_provider_marker = "ozmad-broker: status_provider_classification="
+status_provider_lines = [line[len(status_provider_marker):] for line in rollback_log_text.splitlines() if line.startswith(status_provider_marker)]
+if status_provider_lines != ["simulated-development"]:
+    raise SystemExit("fallback guest did not report exactly one simulated-development status provider")
 claim_prefix = "3b-fallback-boot-claim="
 claim_lines = [line[len(claim_prefix):] for line in rollback_log_text.splitlines() if line.startswith(claim_prefix)]
 outcome_prefix = "3b-update-outcome="

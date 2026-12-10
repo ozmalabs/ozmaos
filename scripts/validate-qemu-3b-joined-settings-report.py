@@ -75,6 +75,23 @@ def main() -> None:
     status_path = check_record(base, status_record, "synthetic status profile")
     if json.loads(status_path.read_text()).get("max_age_ms") != 300000:
         fail("synthetic status profile freshness bound changed")
+    status_provider = report.get("inputs", {}).get("status_provider")
+    if not isinstance(status_provider, dict) or any(
+        status_provider.get(key) != value
+        for key, value in {
+            "classification": "simulated-development",
+            "transport": "none",
+            "qualification": "none",
+        }.items()
+    ):
+        fail("status provider is not explicitly classified as simulated development")
+    observation = status_provider.get("runtime_observation")
+    if observation != {
+        "log_artifact": "rollback.qemu.log",
+        "marker": "ozmad-broker: status_provider_classification=",
+        "value": "simulated-development",
+    }:
+        fail("runtime status provider classification observation is missing")
     disabled_record = report.get("inputs", {}).get("settings_continuity_disabled_policy")
     if not isinstance(disabled_record, dict):
         fail("disabled Core settings continuity policy is not recorded")
@@ -168,6 +185,10 @@ def main() -> None:
     }:
         fail("fallback appraisal/claim correlation metadata differs")
     rollback_log = check_record(base, report["artifacts"]["rollback.qemu.log"], "rollback.qemu.log").read_text(errors="replace")
+    provider_marker = observation["marker"]
+    provider_lines = [line[len(provider_marker):] for line in rollback_log.splitlines() if line.startswith(provider_marker)]
+    if provider_lines != [observation["value"]]:
+        fail("fallback log status provider classification differs from the report")
     claim_lines = [line[len(correlation["log_marker"]):] for line in rollback_log.splitlines() if line.startswith(correlation["log_marker"])]
     if len(claim_lines) != 1:
         fail("fallback log must contain exactly one same-run boot claim")
