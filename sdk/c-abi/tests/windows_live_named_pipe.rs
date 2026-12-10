@@ -7,7 +7,7 @@ use ozmaos_sdk_abi::{
         ozma_windows_pipe_provider_create, ozma_windows_pipe_provider_descriptor,
         ozma_windows_pipe_provider_destroy, OzmaWindowsPipeProvider,
     },
-    OzmaClient, OzmaStatus,
+    OzmaBuffer, OzmaClient, OzmaStatus,
 };
 use serde_json::{json, Value};
 use std::ptr;
@@ -178,6 +178,94 @@ fn live_named_pipe_maps_broker_fault_to_typed_status() {
     let (status, response) = exchange_over_live_pipe(json!({"Err":"denied"}));
     assert_eq!(status, OzmaStatus::Denied);
     assert_eq!(response, None);
+}
+
+#[test]
+fn live_named_pipe_rejects_duplicate_key_response_without_buffer() {
+    let path = format!(
+        r"\\.\pipe\ozmaos-sdk-malformed-{}-{}",
+        std::process::id(),
+        NEXT_PIPE.fetch_add(1, Ordering::Relaxed)
+    );
+    let wide_path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide_path.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                64 * 1024,
+                64 * 1024,
+                0,
+                ptr::null(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let _ = ready_tx.send(Err(unsafe { GetLastError() }));
+            return;
+        }
+        ready_tx.send(Ok(())).unwrap();
+        let connected = unsafe { ConnectNamedPipe(handle, ptr::null_mut()) } != 0
+            || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+        assert!(connected, "ConnectNamedPipe failed: {}", unsafe {
+            GetLastError()
+        });
+
+        let mut request_len = [0; 4];
+        read_exact(handle, &mut request_len);
+        let request_len = u32::from_be_bytes(request_len) as usize;
+        assert!((1..=64 * 1024).contains(&request_len));
+        let mut request_bytes = vec![0; request_len];
+        read_exact(handle, &mut request_bytes);
+        let request: Value = serde_json::from_slice(&request_bytes).unwrap();
+        assert_eq!(request["protocol_version"], 1);
+        assert_eq!(request["operation"], "settings_get");
+
+        let response = br#"{"protocol_version":1,"protocol_version":1,"request_id":"duplicate","result":{"Ok":{"value":"dark"}}}"#;
+        write_all(handle, &(response.len() as u32).to_be_bytes());
+        write_all(handle, response);
+        assert_ne!(unsafe { FlushFileBuffers(handle) }, 0);
+        unsafe {
+            DisconnectNamedPipe(handle);
+            CloseHandle(handle);
+        }
+    });
+    ready_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("pipe server startup timed out")
+        .unwrap_or_else(|error| panic!("CreateNamedPipeW failed: {error}"));
+
+    let mut provider: *mut OzmaWindowsPipeProvider = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            ozma_windows_pipe_provider_create(path.as_ptr(), path.len(), 2_000, &mut provider)
+        },
+        OzmaStatus::Ok
+    );
+    let descriptor = unsafe { ozma_windows_pipe_provider_descriptor(provider) };
+    let mut client: *mut OzmaClient = ptr::null_mut();
+    assert_eq!(
+        unsafe { ozma_client_create(descriptor, &mut client) },
+        OzmaStatus::Ok
+    );
+
+    let request = br#"{"key":"theme"}"#;
+    let mut response: *mut OzmaBuffer = ptr::dangling_mut();
+    let status = unsafe {
+        ozma_client_exchange_json(client, 5, request.as_ptr(), request.len(), &mut response)
+    };
+    unsafe {
+        ozma_client_destroy(client);
+        ozma_windows_pipe_provider_destroy(provider);
+    }
+    server.join().unwrap();
+    assert_eq!(status, OzmaStatus::InvalidJson);
+    assert!(
+        response.is_null(),
+        "malformed response must not escape to caller"
+    );
 }
 
 #[test]
@@ -434,7 +522,7 @@ fn live_named_pipe_timeout_bounds_stalled_response_and_closes_pipe() {
 
 #[test]
 fn provider_constructor_rejects_invalid_pipe_configuration_and_clears_output() {
-    let mut provider = 1usize as *mut OzmaWindowsPipeProvider;
+    let mut provider = ptr::dangling_mut::<OzmaWindowsPipeProvider>();
     let valid_path = br"\\.\pipe\ozma-broker";
     let nul_path = [br"\\.\pipe\bad".as_slice(), &[0], b"name"].concat();
     let invalid_paths: [&[u8]; 3] = [b"", b"ozma-broker", &nul_path];

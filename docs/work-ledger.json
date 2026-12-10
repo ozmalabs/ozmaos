@@ -842,7 +842,8 @@
       "limitations": [
         "The Windows Named Pipe C ABI client and live local server fixture exist; Windows GNU/MSVC cross-target checks pass locally, and the native Windows job is configured. No hosted result for the current local changes is retained. Authenticated broker/app-session authority, native settings backend, and full Windows host-provider conformance remain absent.",
         "The live Windows Named Pipe fixture now covers a stalled response: a 250 ms timeout returns Unavailable, no response buffer, and bounded completion. All four fixture tests passed under Wine; report /tmp/ozmaos-windows-pipe-deadline-report.json records wine-simulated and native_windows_qualification=false. Native Windows hosted evidence and authenticated host-provider qualification remain pending.",
-        "The Core Dashboard now has a Windows Named Pipe branch using operations 30 and 5. MinGW GNU C ABI/client build and live app request/response fixture passed under Wine; local report classification is Wine-simulated. Native MSVC build/run is wired into windows-latest and hosted evidence remains pending. Neither fixture authenticates the broker or qualifies host settings authority."
+        "The Core Dashboard now has a Windows Named Pipe branch using operations 30 and 5. MinGW GNU C ABI/client build and live app request/response fixture passed under Wine; local report classification is Wine-simulated. Native MSVC build/run is wired into windows-latest and hosted evidence remains pending. Neither fixture authenticates the broker or qualifies host settings authority.",
+        "The Rust live Named Pipe fixture now sends a duplicate-key broker response over the connected pipe; strict parsing returns InvalidJson with no response buffer. All six live Windows SDK tests passed under Wine with MinGW-w64. This is wine-simulated protocol evidence only; native Windows behavior, authenticated broker authority, and host settings backend qualification remain open."
       ]
     },
     {
@@ -1961,7 +1962,8 @@
         "sdk/c-abi/tests/windows_live_named_pipe.rs",
         "scripts/windows-pipe-wine-smoke.sh",
         "docs/windows-pipe-wine-status.md",
-        "/tmp/ozmaos-windows-pipe-wine-report.json",
+        "/tmp/ozmaos-windows-pipe-wine-2026-12-11-report.json",
+        "/tmp/ozmaos-windows-pipe-wine-2026-12-11.log",
         "/tmp/ozmaos-windows-pipe-wine-report-2026-12-10.json",
         "/tmp/ozmaos-windows-pipe-wine-2026-12-10.log",
         "apps/core-dashboard-cli/dashboard.c",
@@ -1971,7 +1973,7 @@
       ],
       "limitations": [
         "The adapter boundary and cross-host conformance sequence are documented. Linux/macOS Unix-socket and Windows Named Pipe C ABI clients provide bounded transport, typed errors, and local broker fixture evidence; these are client transports, not platform capability backends. Windows/macOS storage, process, networking and device adapters, authenticated host broker policy, and full per-host session/persistence conformance remain unimplemented or unqualified",
-        "A temporary MinGW-w64 toolchain ran the Windows named-pipe round-trip and typed-denial tests under Wine after the fake server added FlushFileBuffers before disconnect; the initial error was a test harness close-before-consumption race, and the provider remains unchanged. The run is Wine-simulated only (report /tmp/ozmaos-windows-pipe-wine-report.json; test log SHA-256 8ebb5cd279f11b14adf1a7e2fa38a56891a9a1c9c697afc5ee9dde12f3db0ca7). It does not qualify native Windows semantics or deadline behavior.",
+        "A temporary MinGW-w64 toolchain ran six Windows named-pipe tests under Wine: response, typed denial, exact retry, stalled-response timeout, invalid construction, and duplicate-key response rejection. The live malformed response returns InvalidJson with a null response buffer. Report /tmp/ozmaos-windows-pipe-wine-2026-12-11-report.json SHA-256 3f5b216debbb4e6bf96c1b2a6921de56f994d48ff409d88a5ed17ed5c1296185; log SHA-256 0324facebc02eea9c192970538ef2cd1ca42da320d7bee20a9258e713cd05b8f. This is Wine-simulated only, not native Windows qualification or authenticated broker authority.",
         "A fresh run of the Windows named-pipe integration test under Wine passed 2/2 tests. Report /tmp/ozmaos-windows-pipe-wine-report-2026-12-10.json SHA-256 63c76b787e454fe691136c3b74d9b52c860d37040b36ab776022b65131ec4c09; log SHA-256 9fb331149c46589a5c0bb2313ab3b3e5dbea5d6788bf22c28c7da77f9df27ebf. The report explicitly sets native_windows_qualification=false. Wine is simulated evidence; native Windows semantics and deadline behavior remain unqualified.",
         "The shared platform-neutral Named Pipe protocol suite now covers exact request-ID reuse after a simulated lost reply, canonical key-order stability and changed-operation/body ID separation, identity-free transport envelopes, frame bounds, duplicate and unknown response fields, and all eight broker fault mappings. Focused tests pass 7/7. The Unix C fixture separately exercises a lost reply and exact broker receipt replay. Private-settings namespace scoping is covered by Core service tests, not transport fixtures; native Windows/macOS authority and host semantics remain unqualified.",
         "A live Named Pipe stalled-response test now checks deadline, typed Unavailable, null response, and server cleanup. All four fixture tests passed under Wine; report /tmp/ozmaos-windows-pipe-deadline-report.json records wine-simulated, and native Windows behavior remains unqualified.",

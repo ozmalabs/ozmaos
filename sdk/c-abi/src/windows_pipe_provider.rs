@@ -208,9 +208,8 @@ impl Pipe {
                 )
             };
             if handle != INVALID_HANDLE_VALUE {
-                let mut mode = PIPE_READMODE_BYTE;
-                if unsafe { SetNamedPipeHandleState(handle, &mut mode, ptr::null(), ptr::null()) }
-                    == 0
+                let mode = PIPE_READMODE_BYTE;
+                if unsafe { SetNamedPipeHandleState(handle, &mode, ptr::null(), ptr::null()) } == 0
                 {
                     let error = last_error();
                     unsafe { CloseHandle(handle) };
@@ -333,10 +332,6 @@ impl named_pipe_protocol::PipeIo for Pipe {
 fn last_error() -> std::io::Error {
     std::io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)
 }
-fn map_io(error: std::io::Error) -> OzmaStatus {
-    if error.kind() == std::io::ErrorKind::TimedOut {
-        OzmaStatus::Unavailable
-    } else {
-        OzmaStatus::Unavailable
-    }
+fn map_io(_: std::io::Error) -> OzmaStatus {
+    OzmaStatus::Unavailable
 }
