@@ -13,7 +13,7 @@
       "limitations": [
         "Selected Linux Unix-listener routes are tested; production identity, full OS isolation, and other broker transports are not qualified"
       ],
-      "normative_source_sha256": "f1eafd64a3eb226b3409bfec32204d87d3b28ce2c38ff0d4db4a6934307ec13b"
+      "normative_source_sha256": "ac17d49d15869bfaaaea96b35c41896264be014f94f381ab5acbe1f14b5d947e"
     },
     {
       "id": "capability-grants",
@@ -39,7 +39,7 @@
       "limitations": [
         "Interruption after completed syscalls and process reopen are tested; partial writes, power loss, and hardware durability are not"
       ],
-      "normative_source_sha256": "0529d681d48b2aa20b705d4edfe239e14facd1afd84187d96934610932ccd2f0"
+      "normative_source_sha256": "98132b2feb648e3b2d8e7c5ec52756d0856e114fac16c8ce574513a5a2d83f0f"
     },
     {
       "id": "provider-fencing",
@@ -52,7 +52,7 @@
       "limitations": [
         "No qualified provider enforces distributed writer fencing or writable relocation"
       ],
-      "normative_source_sha256": "0529d681d48b2aa20b705d4edfe239e14facd1afd84187d96934610932ccd2f0"
+      "normative_source_sha256": "98132b2feb648e3b2d8e7c5ec52756d0856e114fac16c8ce574513a5a2d83f0f"
     },
     {
       "id": "workload-containment",
@@ -65,7 +65,7 @@
       "limitations": [
         "Process-tree and cgroup behavior are local development adapters; filesystem and network isolation are not established"
       ],
-      "normative_source_sha256": "f1eafd64a3eb226b3409bfec32204d87d3b28ce2c38ff0d4db4a6934307ec13b"
+      "normative_source_sha256": "ac17d49d15869bfaaaea96b35c41896264be014f94f381ab5acbe1f14b5d947e"
     },
     {
       "id": "enrollment-revocation-freshness",
