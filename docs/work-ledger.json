@@ -1552,9 +1552,6 @@
         "scripts/test_validate_qemu_ozmad_guest_manager_report.py",
         "/tmp/ozmaos-ozmad-guest-manager-final4/qemu-ozmad-guest-manager-report.json",
         "core/ozmad/src/bin/qemu-supervisor-vm-workload-smoke.rs",
-        "/tmp/svm2-start.log",
-        "/tmp/svm2-adopt-stop.log",
-        "/tmp/svm2/vm-state/workloads-v1.json",
         "/tmp/ozmaos-supervisor-vm-live-2026-12-10/report.json"
       ],
       "limitations": [
