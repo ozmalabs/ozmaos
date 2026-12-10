@@ -10,6 +10,8 @@ use crate::update_transaction::{BootCandidate, UpdateError, UpdateTransaction};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -166,8 +168,9 @@ pub fn render_loader_conf(
     ))
 }
 
-/// Atomically replace `loader/loader.conf` beneath an already mounted ESP.
-/// The ESP and its parent directories must be owned by the calling UID.
+/// Atomically replace `loader/loader.conf` beneath an already mounted ESP and
+/// flush the containing filesystem before returning on Linux. The ESP and its
+/// parent directories must be owned by the calling UID.
 pub fn write_loader_conf(
     transaction: &UpdateTransaction,
     esp_root: impl AsRef<Path>,
@@ -204,7 +207,12 @@ pub fn write_loader_conf(
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
         fs::rename(&temporary, &target)?;
-        File::open(&loader_dir)?.sync_all()?;
+        let directory = File::open(&loader_dir)?;
+        directory.sync_all()?;
+        #[cfg(target_os = "linux")]
+        if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok::<(), io::Error>(())
     })();
     if result.is_err() {
