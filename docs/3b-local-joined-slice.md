@@ -140,3 +140,22 @@ report records the kernel as a provisional development input and
 `qualification=none`. It reproduces the guest flow; it does not change the
 production-authority, independent-appraisal, transport, or physical-durability
 limitations above.
+
+## CI status-profile freshness repair (2026-12-11)
+
+Hosted runs `48556279319`, `48557207748`, and `48559127890` failed only in the
+joined 3B QEMU step. The retained `48556279319` bundle showed that the final
+continuity-disabled boot reached `status_read` after the synthetic profile's
+five-minute freshness bound had expired during six 60-second boot windows.
+This was a fixture-timing failure before the continuity assertion. The runner
+now refreshes the synthetic profile timestamp in each guest before starting
+`ozmad`, preserves the 300,000 ms freshness bound, and requires one emitted
+refresh marker in each phase. The report validator checks that bound and all
+six refresh markers.
+
+A local six-boot run with the refresh passed and validates as development-only:
+`/tmp/ozmaos-3b-joined-status-refresh-2026-12-11/3b-joined-settings-report.json`
+(SHA-256 `851ae33be8581fca450e134d1fa8e4561a1b5127a942f9e7cdb4af635d43319d`).
+Its provisional kernel, test signer, synthetic app authority, and boot
+appraisal limitations still apply. Hosted reruns for the pushed refresh are
+pending.

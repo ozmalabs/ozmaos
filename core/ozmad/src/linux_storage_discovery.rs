@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 const MAX_ATTRIBUTE_BYTES: u64 = 4096;
@@ -47,6 +47,162 @@ pub trait StoragePoolObservationProvider {
     ) -> Result<Vec<crate::admission::StoragePoolObservation>, StoragePoolObservationError>;
 }
 
+/// Injectable read-only collector for configured filesystem capacity samples.
+pub trait StatvfsSampleSource {
+    fn sample(
+        &self,
+        mountpoint: &Path,
+        observed_at_unix_ms: u64,
+        freshness_ms: u64,
+    ) -> std::io::Result<FilesystemCapacity>;
+}
+
+pub trait LinuxStorageSnapshotCollector {
+    fn collect(
+        &self,
+        policies: &[StoragePoolPolicy],
+        observed_at_unix_ms: u64,
+    ) -> Result<LinuxStorageSnapshot, DiscoveryError>;
+}
+
+/// Production implementation. This only calls statvfs for the mountpoints
+/// selected by trusted policy; it never opens or writes a device.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReadOnlyStatvfsSampleSource;
+
+impl StatvfsSampleSource for ReadOnlyStatvfsSampleSource {
+    fn sample(
+        &self,
+        mountpoint: &Path,
+        observed_at_unix_ms: u64,
+        freshness_ms: u64,
+    ) -> std::io::Result<FilesystemCapacity> {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(mountpoint.as_os_str().as_bytes()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in mountpoint")
+        })?;
+        let mut result = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        // SAFETY: `path` is NUL terminated and `result` points to writable
+        // storage for libc's statvfs result. This call is read-only.
+        if unsafe { libc::statvfs(path.as_ptr(), result.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: statvfs returned success and initialized the result.
+        let result = unsafe { result.assume_init() };
+        let block_size = if result.f_frsize != 0 {
+            result.f_frsize
+        } else {
+            result.f_bsize
+        };
+        let convert = |value: u128| {
+            u64::try_from(value).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "statvfs value out of range",
+                )
+            })
+        };
+        Ok(FilesystemCapacity {
+            observed_at_unix_ms,
+            freshness_ms,
+            block_size_bytes: convert(block_size as u128)?,
+            total_blocks: convert(result.f_blocks as u128)?,
+            free_blocks: convert(result.f_bfree as u128)?,
+            available_blocks: convert(result.f_bavail as u128)?,
+            total_inodes: convert(result.f_files as u128)?,
+            free_inodes: convert(result.f_ffree as u128)?,
+        })
+    }
+}
+
+/// Injectable complete snapshot collector. Tests can provide a fake statvfs
+/// source and a fixture procfs tree; no host paths are required.
+pub struct ConfiguredLinuxStorageSnapshotCollector<S> {
+    procfs_root: PathBuf,
+    statvfs: S,
+}
+
+impl<S: StatvfsSampleSource> ConfiguredLinuxStorageSnapshotCollector<S> {
+    pub fn new(procfs_root: impl Into<PathBuf>, statvfs: S) -> Self {
+        Self {
+            procfs_root: procfs_root.into(),
+            statvfs,
+        }
+    }
+
+    fn collect_snapshot(
+        &self,
+        policies: &[StoragePoolPolicy],
+        observed_at_unix_ms: u64,
+    ) -> Result<LinuxStorageSnapshot, DiscoveryError> {
+        if policies.is_empty() || observed_at_unix_ms == 0 {
+            return Err(DiscoveryError::InvalidRoot);
+        }
+        let freshness_ms = policies
+            .iter()
+            .map(|policy| policy.max_observation_age_ms)
+            .max()
+            .unwrap_or(1);
+        let mountinfo_path = self.procfs_root.join("self/mountinfo");
+        let mountinfo =
+            read_bounded(&mountinfo_path).map_err(|error| io_error(&mountinfo_path, error))?;
+        let mount_table = parse_mountinfo(
+            &mountinfo,
+            &BTreeMap::new(),
+            observed_at_unix_ms,
+            freshness_ms,
+        )?;
+        let mut freshness_by_mountpoint = BTreeMap::<String, u64>::new();
+        for policy in policies {
+            if !valid_pool_id(&policy.accounting_pool_id)
+                || !valid_absolute_mountpoint(&policy.mountpoint)
+                || policy.max_observation_age_ms == 0
+            {
+                return Err(DiscoveryError::InvalidRoot);
+            }
+            let matching_mounts = mount_table
+                .iter()
+                .filter(|mount| mount.mountpoint == policy.mountpoint)
+                .count();
+            if matching_mounts != 1 {
+                return Err(DiscoveryError::InvalidRoot);
+            }
+            freshness_by_mountpoint
+                .entry(policy.mountpoint.clone())
+                .and_modify(|age| *age = (*age).min(policy.max_observation_age_ms))
+                .or_insert(policy.max_observation_age_ms);
+        }
+        let mut capacities = BTreeMap::new();
+        for (mountpoint, freshness_ms) in freshness_by_mountpoint {
+            let capacity = self
+                .statvfs
+                .sample(Path::new(&mountpoint), observed_at_unix_ms, freshness_ms)
+                .map_err(|error| DiscoveryError::Io(error.kind()))?;
+            capacities.insert(mountpoint, capacity);
+        }
+        let mounts = parse_mountinfo(&mountinfo, &capacities, observed_at_unix_ms, freshness_ms)?;
+        Ok(LinuxStorageSnapshot {
+            generated_at_unix_ms: observed_at_unix_ms,
+            freshness_ms,
+            devices: Vec::new(),
+            mounts,
+            io_pressure: parse_io_pressure(None, observed_at_unix_ms, freshness_ms),
+        })
+    }
+}
+
+impl<S: StatvfsSampleSource> LinuxStorageSnapshotCollector
+    for ConfiguredLinuxStorageSnapshotCollector<S>
+{
+    fn collect(
+        &self,
+        policies: &[StoragePoolPolicy],
+        observed_at_unix_ms: u64,
+    ) -> Result<LinuxStorageSnapshot, DiscoveryError> {
+        self.collect_snapshot(policies, observed_at_unix_ms)
+    }
+}
+
 pub struct LinuxSnapshotStoragePoolProvider<'a> {
     snapshot: &'a LinuxStorageSnapshot,
 }
@@ -64,7 +220,7 @@ impl StoragePoolObservationProvider for LinuxSnapshotStoragePoolProvider<'_> {
         now_unix_ms: u64,
         now_monotonic_ms: u64,
     ) -> Result<Vec<crate::admission::StoragePoolObservation>, StoragePoolObservationError> {
-        if now_unix_ms == 0 || now_monotonic_ms == 0 {
+        if now_unix_ms == 0 {
             return Err(StoragePoolObservationError::InvalidPolicy);
         }
         let mut seen = BTreeSet::new();
@@ -964,8 +1120,10 @@ fn io_error(path: &Path, error: std::io::Error) -> DiscoveryError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::fs;
     use std::path::PathBuf;
+    use std::rc::Rc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn copy_fixture_tree(source: &Path, destination: &Path) {
@@ -1015,6 +1173,84 @@ mod tests {
             },
         )]);
         discover_linux_storage(&sys, &proc, &capacity, observed_at_unix_ms + 1000, 5000).unwrap()
+    }
+
+    #[derive(Clone, Default)]
+    struct FakeStatvfsSource(Rc<RefCell<Vec<PathBuf>>>);
+
+    impl StatvfsSampleSource for FakeStatvfsSource {
+        fn sample(
+            &self,
+            mountpoint: &Path,
+            observed_at_unix_ms: u64,
+            freshness_ms: u64,
+        ) -> std::io::Result<FilesystemCapacity> {
+            self.0.borrow_mut().push(mountpoint.to_owned());
+            Ok(FilesystemCapacity {
+                observed_at_unix_ms,
+                freshness_ms,
+                block_size_bytes: 4096,
+                total_blocks: 1000,
+                free_blocks: 250,
+                available_blocks: 200,
+                total_inodes: 100,
+                free_inodes: 24,
+            })
+        }
+    }
+
+    fn pool_policy(mountpoint: &str) -> StoragePoolPolicy {
+        StoragePoolPolicy {
+            accounting_pool_id: "pool-data".into(),
+            mountpoint: mountpoint.into(),
+            reserved_headroom_bytes: 1024,
+            max_observation_age_ms: 2000,
+        }
+    }
+
+    #[test]
+    fn configured_snapshot_collector_uses_fake_statvfs_after_mount_preflight() {
+        let (_sys, procfs) = fixture_roots();
+        let fake = FakeStatvfsSource::default();
+        let collector = ConfiguredLinuxStorageSnapshotCollector::new(&procfs, fake.clone());
+        let snapshot = collector
+            .collect(&[pool_policy("/data with space")], 123_000)
+            .unwrap();
+        assert_eq!(
+            fake.0.borrow().as_slice(),
+            &[PathBuf::from("/data with space")]
+        );
+        let observations = LinuxSnapshotStoragePoolProvider::new(&snapshot)
+            .observe_pools(&[pool_policy("/data with space")], 123_000, 77)
+            .unwrap();
+        assert_eq!(observations[0].capacity_bytes, 4_096_000);
+        assert_eq!(
+            observations[0].reserved_headroom_bytes,
+            4_096_000 - 819_200 + 1024
+        );
+    }
+
+    #[test]
+    fn configured_snapshot_collector_never_samples_missing_or_ambiguous_mounts() {
+        let (_sys, procfs) = fixture_roots();
+        let fake = FakeStatvfsSource::default();
+        let collector = ConfiguredLinuxStorageSnapshotCollector::new(&procfs, fake.clone());
+        assert!(collector
+            .collect(&[pool_policy("/not-mounted")], 123_000)
+            .is_err());
+        assert!(fake.0.borrow().is_empty());
+
+        let mountinfo = procfs.join("self/mountinfo");
+        let contents = fs::read_to_string(&mountinfo).unwrap();
+        fs::write(
+            &mountinfo,
+            format!("{contents}23 1 0:43 / /data\\040with\\040space rw - ext4 /dev/other rw\\n"),
+        )
+        .unwrap();
+        assert!(collector
+            .collect(&[pool_policy("/data with space")], 123_000)
+            .is_err());
+        assert!(fake.0.borrow().is_empty());
     }
 
     #[test]

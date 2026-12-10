@@ -673,6 +673,29 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
         self.finish(before, result)
     }
 
+    /// Remove a pool observation after a failed refresh. Existing reservations
+    /// remain held, while new claims fail closed until fresh data is supplied.
+    pub fn forget_storage_pool(
+        &mut self,
+        expected_revision: u64,
+        accounting_pool_id: &str,
+    ) -> Result<u64, AdmissionError> {
+        let before = self.state();
+        let result = (|| {
+            self.checked_now()?;
+            self.expire_due(self.last_clock_ms)?;
+            self.check_revision(expected_revision)?;
+            if !valid_token(accounting_pool_id, MAX_WORKLOAD_ID_BYTES) {
+                return Err(AdmissionError::Invalid("storage accounting pool ID"));
+            }
+            if self.storage_pools.remove(accounting_pool_id).is_some() {
+                self.revision = self.next_revision()?;
+            }
+            Ok(self.revision)
+        })();
+        self.finish(before, result)
+    }
+
     /// Record an admission decision. Each new valid decision, including a
     /// denial, is retained as a receipt and advances the controller revision.
     /// Exact retries return their original

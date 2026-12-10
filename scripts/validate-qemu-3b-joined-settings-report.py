@@ -69,6 +69,12 @@ def main() -> None:
         fail("Core policy input does not explicitly enable continuity")
     if policy_record.get("guest_owner_uid") != 0 or policy_record.get("guest_mode") != "0600":
         fail("Core policy guest ownership/mode metadata missing")
+    status_record = report.get("inputs", {}).get("status_profile")
+    if not isinstance(status_record, dict):
+        fail("synthetic status profile is not recorded")
+    status_path = check_record(base, status_record, "synthetic status profile")
+    if json.loads(status_path.read_text()).get("max_age_ms") != 300000:
+        fail("synthetic status profile freshness bound changed")
     disabled_record = report.get("inputs", {}).get("settings_continuity_disabled_policy")
     if not isinstance(disabled_record, dict):
         fail("disabled Core settings continuity policy is not recorded")
@@ -126,6 +132,12 @@ def main() -> None:
         log = check_record(base, record, log_name).read_text(errors="replace")
         if marker not in log or "3b-app-failed=" in log or "3b-app-timeout" in log:
             fail(f"guest marker missing or failure recorded in {log_name}")
+        if sum(
+            line.startswith("3b-status-profile-refreshed-ms=")
+            for line in log.splitlines()
+            if not line.startswith("+")
+        ) != 1:
+            fail(f"synthetic status profile was not refreshed exactly once in {log_name}")
     # The seed helper initializes UpdateTransaction; on counted B fallback the
     # Supervisor applies and reopens the signed test outcome. Require these
     # markers in their actual phases so a separate selector-helper run cannot

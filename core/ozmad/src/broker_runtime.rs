@@ -22,7 +22,10 @@ use crate::broker_services::{
     BrokerServices, ContextPolicy, GenerationManagementAccessPolicy, GenerationManagementScope,
     ItemStoreAccessPolicy, LocalGenerationManagementGrant, SettingsAccessPolicy,
 };
-use crate::linux_storage_discovery::StoragePoolPolicy;
+use crate::linux_storage_discovery::{
+    LinuxSnapshotStoragePoolProvider, LinuxStorageSnapshotCollector,
+    StoragePoolObservationProvider, StoragePoolPolicy,
+};
 use crate::ozmafs::{DurableOpenLeaseManager, LocalItemStore};
 use crate::private_settings::{ManifestSettingsLimits, PrivateSettingsStore};
 use crate::workload::{
@@ -362,6 +365,55 @@ pub fn load_root_storage_pool_policies(
         }
     }
     Ok(Some(pools.into_values().collect()))
+}
+
+/// Refresh only configured storage pools. A missing policy is a no-op, so it
+/// cannot change CPU, memory, or process admission. Any collection/validation
+/// failure forgets prior observations for the configured pools while retaining
+/// reservations; the next storage claim therefore denies until a good refresh.
+pub fn refresh_storage_pool_observations<C: MonotonicClock>(
+    admission: &mut LocalAdmissionController<C>,
+    policies: Option<&[StoragePoolPolicy]>,
+    collector: &dyn LinuxStorageSnapshotCollector,
+    now_unix_ms: u64,
+    now_monotonic_ms: u64,
+) -> io::Result<()> {
+    let Some(policies) = policies.filter(|policies| !policies.is_empty()) else {
+        return Ok(());
+    };
+    let result = (|| {
+        let snapshot = collector.collect(policies, now_unix_ms).map_err(|error| {
+            io::Error::other(format!("storage snapshot collection failed: {error:?}"))
+        })?;
+        let observations = LinuxSnapshotStoragePoolProvider::new(&snapshot)
+            .observe_pools(policies, now_unix_ms, now_monotonic_ms)
+            .map_err(|error| {
+                io::Error::other(format!("storage pool observation rejected: {error:?}"))
+            })?;
+        let mut revision = admission.revision();
+        for observation in observations {
+            revision = admission
+                .update_storage_pool(revision, observation)
+                .map_err(|error| {
+                    io::Error::other(format!("storage admission observation failed: {error}"))
+                })?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let mut revision = admission.revision();
+        for policy in policies {
+            revision = admission
+                .forget_storage_pool(revision, &policy.accounting_pool_id)
+                .map_err(|clear_error| {
+                    io::Error::other(format!(
+                        "failed to clear stale storage observation after {error}: {clear_error}"
+                    ))
+                })?;
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 const MAX_SETTINGS_CONTINUITY_POLICY_BYTES: u64 = 4096;
@@ -1195,6 +1247,126 @@ mod tests {
     use crate::broker::{Operation, StrictJson, PROTOCOL_VERSION};
     use crate::status_broker::StatusReadPolicy;
 
+    #[derive(Clone)]
+    struct StorageTestClock(u64);
+    impl MonotonicClock for StorageTestClock {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    struct FakeLinuxSnapshotCollector(crate::linux_storage_discovery::LinuxStorageSnapshot);
+    impl LinuxStorageSnapshotCollector for FakeLinuxSnapshotCollector {
+        fn collect(
+            &self,
+            _: &[StoragePoolPolicy],
+            _: u64,
+        ) -> Result<
+            crate::linux_storage_discovery::LinuxStorageSnapshot,
+            crate::linux_storage_discovery::DiscoveryError,
+        > {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn fixture_pool_snapshot(
+        observed_at: u64,
+        freshness_ms: u64,
+        include_capacity: bool,
+    ) -> crate::linux_storage_discovery::LinuxStorageSnapshot {
+        use crate::linux_storage_discovery::{discover_linux_storage, FilesystemCapacity};
+        use std::collections::BTreeMap;
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/storage");
+        let capacity = if include_capacity {
+            BTreeMap::from([(
+                "/data with space".to_owned(),
+                FilesystemCapacity {
+                    observed_at_unix_ms: observed_at,
+                    freshness_ms,
+                    block_size_bytes: 4096,
+                    total_blocks: 1000,
+                    free_blocks: 250,
+                    available_blocks: 200,
+                    total_inodes: 100,
+                    free_inodes: 24,
+                },
+            )])
+        } else {
+            BTreeMap::new()
+        };
+        discover_linux_storage(
+            &fixtures.join("sys"),
+            &fixtures.join("proc"),
+            &capacity,
+            observed_at + 1,
+            freshness_ms,
+        )
+        .unwrap()
+    }
+
+    fn storage_test_admission() -> LocalAdmissionController<StorageTestClock> {
+        let mut admission = LocalAdmissionController::new(
+            StorageTestClock(10),
+            BTreeMap::from([
+                (ResourceDimension::CpuMillis, EnforcementStrength::Hard),
+                (ResourceDimension::MemoryBytes, EnforcementStrength::Hard),
+                (ResourceDimension::ProcessCount, EnforcementStrength::Hard),
+                (ResourceDimension::StorageBytes, EnforcementStrength::Hard),
+            ]),
+        );
+        admission
+            .update_observations(
+                0,
+                BTreeMap::from([
+                    (
+                        ResourceDimension::CpuMillis,
+                        CapacityObservation::Known(1000),
+                    ),
+                    (
+                        ResourceDimension::MemoryBytes,
+                        CapacityObservation::Known(1_000_000),
+                    ),
+                    (
+                        ResourceDimension::ProcessCount,
+                        CapacityObservation::Known(10),
+                    ),
+                    (
+                        ResourceDimension::StorageBytes,
+                        CapacityObservation::Unknown(
+                            crate::admission::UnknownCapacityReason::NotObserved,
+                        ),
+                    ),
+                ]),
+            )
+            .unwrap();
+        admission
+    }
+
+    fn storage_test_request(
+        id: &str,
+        revision: u64,
+        volume: &str,
+    ) -> crate::admission::LocalAdmissionRequest {
+        crate::admission::LocalAdmissionRequest {
+            request_id: id.into(),
+            workload_id: format!("workload-{id}"),
+            expected_revision: revision,
+            lease_ttl_ms: 1000,
+            claims: BTreeMap::from([(
+                ResourceDimension::StorageBytes,
+                ResourceClaim {
+                    units: 1,
+                    minimum_enforcement: MinimumEnforcement::Hard,
+                },
+            )]),
+            storage: Some(StorageReservationScope {
+                accounting_pool_id: "pool-main".into(),
+                volume_id: volume.into(),
+                exclusive: true,
+            }),
+        }
+    }
+
     fn policy_temp_path(label: &str) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let directory = std::env::temp_dir().join(format!(
@@ -1411,6 +1583,137 @@ mod tests {
         let directory = path.parent().unwrap().to_owned();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn configured_pool_refresh_reaches_admission_and_missing_config_is_a_noop() {
+        let policy = StoragePoolPolicy {
+            accounting_pool_id: "pool-main".into(),
+            mountpoint: "/data with space".into(),
+            reserved_headroom_bytes: 1024,
+            max_observation_age_ms: 2000,
+        };
+        let snapshot = fixture_pool_snapshot(123_000, 5_000, true);
+        let collector = FakeLinuxSnapshotCollector(snapshot);
+        let mut admission = storage_test_admission();
+        let initial_revision = admission.revision();
+        refresh_storage_pool_observations(&mut admission, None, &collector, 123_500, 10).unwrap();
+        assert_eq!(admission.revision(), initial_revision);
+        assert_eq!(
+            admission.snapshot().unwrap().observed[&ResourceDimension::MemoryBytes],
+            CapacityObservation::Known(1_000_000)
+        );
+
+        refresh_storage_pool_observations(
+            &mut admission,
+            Some(std::slice::from_ref(&policy)),
+            &collector,
+            123_500,
+            10,
+        )
+        .unwrap();
+        let snapshot = admission.snapshot().unwrap();
+        assert_eq!(
+            snapshot.observed[&ResourceDimension::CpuMillis],
+            CapacityObservation::Known(1000)
+        );
+        assert_eq!(
+            snapshot.observed[&ResourceDimension::MemoryBytes],
+            CapacityObservation::Known(1_000_000)
+        );
+        assert_eq!(
+            snapshot.observed[&ResourceDimension::ProcessCount],
+            CapacityObservation::Known(10)
+        );
+        let receipt = admission
+            .admit(
+                "owner",
+                storage_test_request("pool-refresh", admission.revision(), "volume-a"),
+            )
+            .unwrap();
+        assert!(matches!(
+            receipt.disposition,
+            crate::admission::AdmissionDisposition::Granted(_)
+        ));
+    }
+
+    #[test]
+    fn stale_or_unknown_pool_refresh_clears_storage_only_and_denies_new_claims() {
+        let policy = StoragePoolPolicy {
+            accounting_pool_id: "pool-main".into(),
+            mountpoint: "/data with space".into(),
+            reserved_headroom_bytes: 1024,
+            max_observation_age_ms: 1000,
+        };
+        let mut admission = storage_test_admission();
+        let fresh = FakeLinuxSnapshotCollector(fixture_pool_snapshot(123_000, 5_000, true));
+        refresh_storage_pool_observations(
+            &mut admission,
+            Some(std::slice::from_ref(&policy)),
+            &fresh,
+            123_500,
+            10,
+        )
+        .unwrap();
+        let held = admission
+            .admit(
+                "owner",
+                storage_test_request("held", admission.revision(), "volume-held"),
+            )
+            .unwrap();
+        assert!(matches!(
+            held.disposition,
+            crate::admission::AdmissionDisposition::Granted(_)
+        ));
+
+        for (id, stale_snapshot, now) in [
+            (
+                "stale-refresh",
+                fixture_pool_snapshot(120_000, 100, true),
+                123_500,
+            ),
+            (
+                "unknown-refresh",
+                fixture_pool_snapshot(123_500, 1000, false),
+                123_500,
+            ),
+        ] {
+            let collector = FakeLinuxSnapshotCollector(stale_snapshot);
+            assert!(refresh_storage_pool_observations(
+                &mut admission,
+                Some(std::slice::from_ref(&policy)),
+                &collector,
+                now,
+                10,
+            )
+            .is_err());
+            let snapshot = admission.snapshot().unwrap();
+            assert_eq!(
+                snapshot.observed[&ResourceDimension::CpuMillis],
+                CapacityObservation::Known(1000)
+            );
+            assert_eq!(
+                snapshot.observed[&ResourceDimension::MemoryBytes],
+                CapacityObservation::Known(1_000_000)
+            );
+            assert_eq!(
+                snapshot.observed[&ResourceDimension::ProcessCount],
+                CapacityObservation::Known(10)
+            );
+            assert_eq!(snapshot.reserved[&ResourceDimension::StorageBytes], 1);
+            let denied = admission
+                .admit(
+                    "other",
+                    storage_test_request(id, admission.revision(), "volume-new"),
+                )
+                .unwrap();
+            assert!(matches!(
+                denied.disposition,
+                crate::admission::AdmissionDisposition::Denied(
+                    crate::admission::AdmissionDenial::StorageObservationUnknown { .. }
+                )
+            ));
+        }
     }
 
     #[test]

@@ -1230,6 +1230,7 @@ fn read_qemu_vm_backend_config(
 
 fn load_runtime_admission(
     state_dir: &Path,
+    storage_pool_policies: Option<&[ozmad::linux_storage_discovery::StoragePoolPolicy]>,
 ) -> Option<ozmad::admission::LocalAdmissionController<ozmad::broker_runtime::RuntimeMonotonicClock>>
 {
     use ozmad::admission::{CapacityObservation, EnforcementStrength, ResourceDimension};
@@ -1263,9 +1264,10 @@ fn load_runtime_admission(
         .iter()
         .map(|(dimension, reading)| (*dimension, reading.enforcement))
         .collect::<BTreeMap<_, _>>();
+    let clock = ozmad::broker_runtime::RuntimeMonotonicClock::new();
     let mut controller = match ozmad::admission::LocalAdmissionController::open_persistent(
         state_dir.join("admission-v1.json"),
-        ozmad::broker_runtime::RuntimeMonotonicClock::new(),
+        clock.clone(),
         enforcement,
     ) {
         Ok(controller) => controller,
@@ -1296,6 +1298,27 @@ fn load_runtime_admission(
     if let Err(error) = controller.update_observations(revision, observations) {
         eprintln!("ozmad: workload observation persistence failed; app workload admission denied: {error}");
         return None;
+    }
+    if storage_pool_policies.is_some_and(|policies| !policies.is_empty()) {
+        let collector =
+            ozmad::linux_storage_discovery::ConfiguredLinuxStorageSnapshotCollector::new(
+                "/proc",
+                ozmad::linux_storage_discovery::ReadOnlyStatvfsSampleSource,
+            );
+        let now_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+            .unwrap_or(0);
+        if let Err(error) = ozmad::broker_runtime::refresh_storage_pool_observations(
+            &mut controller,
+            storage_pool_policies,
+            &collector,
+            now_unix_ms,
+            ozmad::admission::MonotonicClock::now_ms(&clock),
+        ) {
+            eprintln!("ozmad: configured storage observations unavailable; storage remains fail-closed: {error}");
+        }
     }
     controller
         .snapshot()
@@ -1566,8 +1589,22 @@ fn run_supervisor() -> io::Result<()> {
     let listener_spawn = thread::Builder::new()
         .name("ozmad-local-broker".into())
         .spawn(move || {
+            let storage_pool_policies = match
+                ozmad::broker_runtime::load_root_storage_pool_policies(
+                    Path::new(ozmad::broker_runtime::STORAGE_POOL_POLICY_CONFIG),
+                    0,
+                ) {
+                Ok(policies) => policies,
+                Err(error) => {
+                    eprintln!("ozmad-broker: storage pool policy rejected; storage observations remain unknown: {error}");
+                    None
+                }
+            };
             let mut admission = if native_backend_selected {
-                load_runtime_admission(Path::new(&state_dir_for_listener))
+                load_runtime_admission(
+                    Path::new(&state_dir_for_listener),
+                    storage_pool_policies.as_deref(),
+                )
             } else {
                 None
             };
