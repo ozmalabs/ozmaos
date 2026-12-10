@@ -271,7 +271,7 @@ def validate_report(report: Any, output: Path, verify_files: bool = True) -> dic
             or profile.get("profile_id") != report["profile_id"]
             or profile.get("classification") != CLASSIFICATION
             or profile.get("qualification") != QUALIFICATION
-            or profile.get("scope") != "generic-qemu-process-lifecycle-probe"
+            or profile.get("scope") != "generic-qemu-probe-and-ozmad-child-lifecycle-development-smoke"
         ):
             raise ValueError("hypervisor development probe profile does not match the report")
         if (

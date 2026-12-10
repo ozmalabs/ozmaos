@@ -34,7 +34,7 @@ class QemuVmLifecycleTests(unittest.TestCase):
             "profile_id": "core-hypervisor-dev-probe-x86_64",
             "classification": "development-only",
             "qualification": "none",
-            "scope": "generic-qemu-process-lifecycle-probe",
+            "scope": "generic-qemu-probe-and-ozmad-child-lifecycle-development-smoke",
         }), encoding="utf-8")
         (self.root / ARTIFACTS["capability_manifest"]).write_text(json.dumps({
             "family_id": "family-core-hypervisor",
