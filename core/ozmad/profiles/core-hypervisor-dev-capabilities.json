@@ -11,7 +11,7 @@
       "evidence": "guest-tested",
       "limitations": [
         "A development-only library manager starts, adopts, pauses, resumes, and stops one QEMU child using QMP, a local single-writer lock, and a checksummed journal",
-        "This manager is not integrated as a Supervisor workload backend and uses TCG rather than qualified hardware acceleration"
+        "No live Supervisor-owned VM workload lifecycle has been captured; this development adapter does not establish hardware acceleration or production hypervisor support"
       ]
     },
     {
@@ -30,7 +30,7 @@
       "enforcement": "unsupported",
       "evidence": "model-tested",
       "limitations": [
-        "No ozmad QEMU backend starts or adopts the guest"
+        "A development QEMU backend is selectable for system-owned records in qemu-smoke builds, but no live Supervisor-owned start/adopt cycle is recorded; app admission, guest isolation, and host resource enforcement remain unsupported"
       ]
     },
     {

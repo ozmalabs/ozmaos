@@ -106,8 +106,8 @@
       "target": "board-specific",
       "inputs": [
         "core-appliance-profile (parent family still requires its own evidence)",
-        "external QEMU process lifecycle probe uses arbitrary provisional Linux kernel and BusyBox inputs; this is not an ozmad hypervisor backend",
-        "hypervisor backend ownership, soft-node arbitration, cgroup resource enforcement, and guest device leases remain required and unimplemented",
+        "external QEMU process lifecycle probe uses arbitrary provisional Linux kernel and BusyBox inputs; it does not exercise the ozmad Supervisor VM workload backend",
+        "production hypervisor backend qualification, soft-node arbitration, cgroup resource enforcement, and guest device leases remain required and unimplemented",
         "generic guest image used by the probe; production guest-family compatibility remains unqualified"
       ],
       "required_evidence": [
