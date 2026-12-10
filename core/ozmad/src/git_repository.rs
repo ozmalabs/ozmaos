@@ -432,9 +432,7 @@ mod tests {
         };
         let commit = commit(&store, "sha256");
         assert_eq!(commit.len(), 64);
-        store
-            .update_ref("refs/heads/main", None, &commit)
-            .unwrap();
+        store.update_ref("refs/heads/main", None, &commit).unwrap();
         assert_eq!(store.resolve_ref("refs/heads/main").unwrap(), commit);
         assert_eq!(
             git(&root, &["rev-parse", "refs/heads/main"]).unwrap(),

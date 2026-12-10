@@ -722,6 +722,8 @@ mod tests {
                 .reserved[&ResourceDimension::MemoryBytes],
             40
         );
+        // Release the service's store handles before removing the directory.
+        #[allow(clippy::drop_non_drop)]
         drop(service);
         fs::remove_dir_all(dir).unwrap();
     }
