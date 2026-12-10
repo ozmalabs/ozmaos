@@ -92,6 +92,9 @@ fn record_synthetic_rejection(
     };
     outcome.sign_with_key(&key)?;
     let revision = transaction.apply_trial_outcome(outcome)?;
+    // The transaction owns the single-writer journal lock for its lifetime.
+    // Release it before reopening to verify the committed rejection receipt.
+    drop(transaction);
     let reopened = UpdateTransaction::open(journal, owner, key.verifying_key().to_bytes())?;
     let stored = reopened
         .last_trial_outcome()
