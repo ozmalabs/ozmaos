@@ -264,6 +264,12 @@ slot selection, network update, rollback, or recovery policy, and do not close
 the 2N gate.
 
 A separate EDK2 stable202611 experiment records firmware selection behavior.
+The matching development firmware can be rebuilt with
+`scripts/build-httpboot-ovmf-dev.sh`; this pins the upstream tag and commit,
+initializes its pinned submodules, applies the same HTTP Boot/TLS/Secure Boot
+defines, disables PXE, and records artifact hashes and host toolchain data in
+the user cache. It is a repeatable development build recipe, not a bit-for-bit
+reproducible build claim. The resulting firmware remains QEMU-only evidence.
 With PXE enabled, its blocked report shows that OVMF emitted PXEClient DHCP
 requests only and did not advertise or consume the HTTP Boot URI; this is a
 firmware selection observation, not a hostname-policy test. Report
@@ -384,6 +390,13 @@ QEMU or artifact evidence altered.
 
 Freeze the QEMU/EDK2 development profile and finish this matrix before adding
 more firmware variants or network-boot features:
+
+The HTTP Boot and network-install runners default to the pinned EDK2
+stable202611 CODE built by `scripts/build-httpboot-ovmf-dev.sh`, together with
+the distro SnakeOil VARS template used by the current development evidence.
+The two artifact hashes define the selected QEMU firmware profile and are
+captured in each report. `OZMA_OVMF_CODE` / `OZMA_OVMF_VARS` and the
+network-install equivalents remain available for explicit fixture selection.
 
 - signed A, B and recovery over HTTP and HTTPS with no local disk, Secure Boot,
   and the selected slot observed in the guest;

@@ -696,6 +696,7 @@
         "docs/ozmad.md",
         "docs/network-boot-and-install.md",
         "scripts/qemu-httpboot-dev.sh",
+        "scripts/build-httpboot-ovmf-dev.sh",
         "scripts/validate-qemu-httpboot-report.py",
         "scripts/httpboot-historical-provenance.json",
         "scripts/httpboot-historical-snapshots/runner-b7af9e514d68dd24c5038ea24b30523f29911aaa6c8b79f93b96f39c89e73a56.sh",

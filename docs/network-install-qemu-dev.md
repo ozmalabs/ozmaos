@@ -18,16 +18,28 @@ policy. The installed UKIs only emit slot markers; they are not a Core image.
 The probe needs QEMU, `dnsmasq`, `ip`, `sudo -n` for a temporary TAP device,
 mtools, dosfstools, systemd UKI tools, the extracted systemd-boot EFI binary,
 the local SnakeOil test key/certificate, the HTTP-Boot-enabled EDK2 Secure
-Boot OVMF build, and a readable provisional kernel. The default OVMF path is
-`/tmp/ozmaos-edk2-httpboot/Build/OvmfX64/RELEASE_GCC5/FV/OVMF_CODE.fd`;
-the TLS-enabled OVMF variant rejects plaintext HTTP. Set the kernel and, where
-necessary, the OVMF/tool paths:
+Boot OVMF build, and a readable provisional kernel. Build the pinned EDK2
+stable202611 firmware with `scripts/build-httpboot-ovmf-dev.sh`; it clones the
+upstream tag and submodules into the user cache, checks the pinned source
+revision, builds HTTP Boot, TLS and Secure Boot with PXE disabled, and writes a
+hash manifest alongside the firmware. Its default output directory is
+`~/.cache/ozmaos/edk2-stable202611-httpboot`. The runner uses the distro
+SnakeOil OVMF variable template by default; the separately built OVMF variable
+image is retained alongside the CODE image for provenance. The HTTP Boot
+runner uses this same CODE and SnakeOil VARS profile. Set the kernel and,
+where necessary, the OVMF/tool paths:
 
 ```sh
 OZMA_NETWORK_INSTALL_KERNEL=/path/to/vmlinuz \
-OZMA_NETWORK_INSTALL_OVMF_CODE=/path/to/OVMF_CODE.fd \
 scripts/qemu-network-install-dev.sh
 ```
+
+Set `OZMA_EDK2_HTTPBOOT_CACHE=/path/to/cache` to choose another firmware
+output directory, or set `OZMA_NETWORK_INSTALL_OVMF_CODE` and
+`OZMA_NETWORK_INSTALL_OVMF_VARS` to select explicit firmware artifacts. The
+runner copies the selected files into its output directory and records their
+hashes. These pinned development artifacts do not qualify production or
+physical firmware.
 
 `OZMA_NETWORK_INSTALL_PREPARE_ONLY=1` builds the A/B UKIs, installer UKI and
 target image without starting QEMU. The full run writes
