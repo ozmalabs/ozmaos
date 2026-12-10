@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+# Development-only signed app smoke for config-gated admitted native workloads.
+# The positive boot exercises Submit/Get/Stop; the negative boot omits both
+# backend and budget config and verifies the optional workload grant is denied.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ "$#" -ne 4 ]]; then
+  cat >&2 <<'USAGE'
+Usage: scripts/qemu-runtime-admitted-workload-e2e-smoke.sh PROVISIONAL_KERNEL STATIC_OZMAD STATIC_BUSYBOX OUTPUT_DIR
+
+The kernel, Supervisor, and BusyBox are provisional development inputs.
+USAGE
+  exit 2
+fi
+
+KERNEL="$(realpath "$1")"
+OZMAD="$(realpath "$2")"
+BUSYBOX="$(realpath "$3")"
+OUT="$(realpath -m "$4")"
+QEMU="${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}"
+TARGET="x86_64-unknown-linux-musl"
+BOOT_SECONDS="${OZMA_QEMU_BOOT_SECONDS:-30}"
+
+[[ "$BOOT_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo 'OZMA_QEMU_BOOT_SECONDS must be positive.' >&2; exit 2; }
+for tool in "$QEMU" cargo cpio gzip timeout sha256sum python3 install find sort touch realpath; do
+  command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
+done
+QEMU="$(command -v "$QEMU")"
+for input in "$KERNEL" "$OZMAD" "$BUSYBOX"; do
+  [[ -f "$input" && -r "$input" ]] || { echo "input is not a readable file: $input" >&2; exit 2; }
+done
+
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/ozmaos-admitted-workload-e2e.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+BUILD_TARGET_DIR="$WORK/cargo-target"
+RUSTFLAGS='-C target-feature=+crt-static' cargo build \
+  --target-dir "$BUILD_TARGET_DIR" \
+  --manifest-path "$ROOT/Cargo.toml" -p ozmad --release \
+  --target "$TARGET" --features qemu-smoke \
+  --bin qemu-runtime-admitted-workload-e2e
+APP="$BUILD_TARGET_DIR/$TARGET/release/qemu-runtime-admitted-workload-e2e"
+APP_SHA256="$(sha256sum "$APP" | cut -d ' ' -f 1)"
+"$ROOT/scripts/build-qemu-dev-initramfs.sh" "$KERNEL" "$OZMAD" "$BUSYBOX" "$OUT/base"
+
+MANIFEST="$WORK/app-manifest.json"
+KEY="$WORK/app-signing.key"
+ENVELOPE="$WORK/app-envelope.json"
+python3 - "$MANIFEST" <<'PY'
+import json
+import pathlib
+import sys
+
+pathlib.Path(sys.argv[1]).write_text(json.dumps({
+    "manifest_version": 1,
+    "app_id": "org.ozmaos.qemu-admitted-workload-e2e",
+    "required_capabilities": ["org.ozma.status.read"],
+    "optional_capabilities": [
+        "org.ozma.workload.submit",
+        "org.ozma.workload.get",
+        "org.ozma.workload.stop",
+    ],
+    "settings": None,
+    "max_log_bytes": 4096,
+}, sort_keys=True) + "\n", encoding="utf-8")
+PY
+PUBLIC_LINE="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- keygen "$KEY")"
+PUBLIC_KEY="$(sed -n 's/^public_key_hex=//p' <<<"$PUBLIC_LINE")"
+[[ "$PUBLIC_KEY" =~ ^[[:xdigit:]]{64}$ ]] || { echo 'signer CLI did not report a 32-byte public key' >&2; exit 1; }
+SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$MANIFEST" "$APP" "$KEY" "$ENVELOPE")"
+grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$SIGN_OUTPUT"
+
+run_guest() {
+  local mode="$1"
+  local rootfs="$WORK/rootfs-$mode"
+  local log="$OUT/qemu-admitted-workload-$mode.log"
+  local expected_marker
+  if [[ "$mode" == positive ]]; then
+    expected_marker='ozma-admitted-workload-e2e: submit-get-stop-passed'
+  else
+    expected_marker='ozma-admitted-workload-e2e: missing-config-submit-denied'
+  fi
+
+  mkdir -p "$rootfs"
+  gzip --decompress --stdout "$OUT/base/initramfs.cpio.gz" |
+    (cd "$rootfs" && cpio --quiet --extract --make-directories --no-absolute-filenames)
+  chmod 0755 "$rootfs"
+  mkdir -p "$rootfs/etc/ozma" "$rootfs/var/lib/ozma" "$rootfs/tmp"
+  chmod 0755 "$rootfs/etc" "$rootfs/etc/ozma"
+  chmod 0700 "$rootfs/var/lib/ozma"
+  chmod 1777 "$rootfs/tmp"
+  install -m 0555 "$APP" "$rootfs/bin/qemu-runtime-admitted-workload-e2e"
+
+  python3 - "$rootfs/etc/ozma/apps-v1.json" "$PUBLIC_KEY" "$ENVELOPE" "$mode" <<'PY'
+import json
+import pathlib
+import sys
+
+catalog_path = pathlib.Path(sys.argv[1])
+public_key = sys.argv[2]
+envelope = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
+mode = sys.argv[4]
+catalog = {
+    "format": 1,
+    "signer_public_key_hex": public_key,
+    "uid_range_start": 61000,
+    "uid_range_end": 61100,
+    "limits": {
+        "cpu_quota_us": 50000,
+        "cpu_period_us": 100000,
+        "memory_max_bytes": 67108864,
+        "pids_max": 8,
+    },
+    "replay_capacity": 32,
+    "apps": [{
+        "app_id": "org.ozmaos.qemu-admitted-workload-e2e",
+        "executable": "/bin/qemu-runtime-admitted-workload-e2e",
+        "executable_sha256": "".join(f"{byte:02x}" for byte in envelope["executable_sha256"]),
+        "arguments": ["--expect-denied"] if mode == "negative" else [],
+        "environment": {},
+        "manifest": envelope,
+        "allowed_operations": ["health", "workload_submit", "workload_get", "workload_stop"],
+        "owner": "owner:qemu-admitted-workload-e2e",
+        "app_instance": "org.ozmaos.qemu-admitted-workload-e2e.initramfs",
+        "settings": None,
+        "autostart": True,
+    }],
+}
+catalog_path.write_text(json.dumps(catalog, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+catalog_path.chmod(0o600)
+PY
+
+  if [[ "$mode" == positive ]]; then
+    python3 - "$rootfs/etc/ozma/workload-backend.json" "$APP_SHA256" <<'PY'
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+path.write_text(json.dumps({
+    "format": 1,
+    "enabled": True,
+    "uid_range": {"start": 62000, "end": 62100},
+    "limits": {
+        "cpu_quota_us": 50000,
+        "cpu_period_us": 100000,
+        "memory_max_bytes": 67108864,
+        "pids_max": 8,
+    },
+    "artifacts": [{
+        "digest": sys.argv[2],
+        "executable": "/bin/qemu-runtime-admitted-workload-e2e",
+        "arguments": ["--workload-child"],
+        "environment": {},
+    }],
+}, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+path.chmod(0o600)
+PY
+    python3 - "$rootfs/etc/ozma/resource-budget.json" <<'PY'
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+path.write_text(json.dumps({
+    "cpu_quota_us": 500000,
+    "cpu_period_us": 1000000,
+    "memory_max_bytes": 268435456,
+    "pids_max": 16,
+}, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+path.chmod(0o600)
+PY
+  fi
+
+  cat > "$rootfs/init" <<INIT
+#!/bin/sh
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /sys/fs/cgroup /var/lib/ozma
+echo 'ozmaos-admitted-workload-e2e: starting ozmad mode=$mode'
+(
+  tries=0
+  while [ "\$tries" -lt 20 ]; do
+    if [ -r /tmp/ozma-admitted-workload-result ]; then
+      if /bin/busybox grep -Fxq '$([[ "$mode" == positive ]] && echo submit-get-stop-passed || echo capability-denied)' /tmp/ozma-admitted-workload-result; then
+        echo '$expected_marker'
+        exit 0
+      fi
+      echo 'ozma-admitted-workload-e2e: app-result-failed'
+      /bin/busybox cat /tmp/ozma-admitted-workload-result
+      exit 1
+    fi
+    /bin/sleep 1
+    tries=\$((tries + 1))
+  done
+  echo 'ozma-admitted-workload-e2e: root-monitor-timeout'
+) &
+exec /bin/ozmad
+INIT
+  chmod 0755 "$rootfs/init"
+
+  find "$rootfs" -exec touch -h -d '@0' {} +
+  (
+    cd "$rootfs"
+    find . -print0 | LC_ALL=C sort -z | cpio --null --create --format=newc \
+      --reproducible --owner=0:0 > "$OUT/initramfs-admitted-workload-$mode.cpio"
+  )
+  gzip --no-name --best --stdout "$OUT/initramfs-admitted-workload-$mode.cpio" > "$OUT/initramfs-admitted-workload-$mode.cpio.gz"
+
+  set +e
+  timeout "${BOOT_SECONDS}s" "$QEMU" \
+    -machine q35,accel=tcg -m "${OZMA_QEMU_MEMORY:-1024}" -smp "${OZMA_QEMU_CPUS:-2}" \
+    -kernel "$KERNEL" -initrd "$OUT/initramfs-admitted-workload-$mode.cpio.gz" \
+    -append 'console=ttyS0 panic=-1 rdinit=/init' -nographic -no-reboot \
+    > "$log" 2>&1
+  local qemu_status=$?
+  set -e
+  if [[ "$qemu_status" -ne 124 ]]; then
+    echo "QEMU ($mode) exited with status $qemu_status (expected observation timeout)." >&2
+    cat "$log" >&2
+    return 1
+  fi
+  grep -Fq "$expected_marker" "$log" || {
+    echo "guest log missing marker: $expected_marker" >&2
+    cat "$log" >&2
+    return 1
+  }
+}
+
+run_guest positive
+run_guest negative
+
+python3 - "$OUT" "$KERNEL" "$OZMAD" "$BUSYBOX" "$APP" "$QEMU" "$BOOT_SECONDS" "$0" <<'PY'
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+
+out, kernel, ozmad, busybox, app, qemu, seconds, runner = sys.argv[1:9]
+out, kernel, ozmad, busybox, app, qemu, runner = map(pathlib.Path, (out, kernel, ozmad, busybox, app, qemu, runner))
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+qemu_version = subprocess.run([str(qemu), "--version"], check=True, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.splitlines()[0]
+reports = {}
+for mode in ("positive", "negative"):
+    log = out / f"qemu-admitted-workload-{mode}.log"
+    reports[mode] = {
+        "initramfs_sha256": digest(out / f"initramfs-admitted-workload-{mode}.cpio.gz"),
+        "guest_log_sha256": digest(log),
+        "guest_log_size_bytes": log.stat().st_size,
+    }
+report = {
+    "report_version": 1,
+    "classification": "development-only",
+    "qualification": "none",
+    "result": "passed",
+    "runner_sha256": digest(runner),
+    "app_sha256": digest(app),
+    "inputs": {
+        "kernel_sha256": digest(kernel),
+        "ozmad_sha256": digest(ozmad),
+        "busybox_sha256": digest(busybox),
+    },
+    "qemu": {"path": str(qemu), "sha256": digest(qemu), "version": qemu_version},
+    "observation_timeout_seconds_per_boot": int(seconds),
+    "app_id": "org.ozmaos.qemu-admitted-workload-e2e",
+    "artifact_digest_bound_to_signed_app": True,
+    "positive_submit_get_stop": reports["positive"],
+    "negative_missing_config_denial": reports["negative"],
+}
+report_path = out / "runtime-admitted-workload-e2e-report.json"
+report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+print(f"positive_guest_log_sha256={reports['positive']['guest_log_sha256']}")
+print(f"negative_guest_log_sha256={reports['negative']['guest_log_sha256']}")
+print(f"report_sha256={digest(report_path)}")
+print("result=passed signed admitted-workload Submit/Get/Stop QEMU smoke")
+print("negative_result=passed workload submit denied without backend and budget config")
+print("qualification=none")
+PY

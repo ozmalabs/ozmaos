@@ -1,0 +1,44 @@
+{
+  "manifest_version": 1,
+  "profile_id": "core-appliance-dev-x86_64",
+  "classification": "development-only",
+  "qualification": "none",
+  "capabilities": [
+    {
+      "id": "appliance-hardware",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "model-tested",
+      "limitations": [
+        "No board or peripheral target has been selected or tested"
+      ]
+    },
+    {
+      "id": "kernel-and-image-inputs",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "model-tested",
+      "limitations": [
+        "Inputs are unspecified transitive gates; no kernel or image artifact is represented by this profile"
+      ]
+    },
+    {
+      "id": "secure-boot-and-recovery",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "model-tested",
+      "limitations": [
+        "No appliance boot chain, signer trust, update path, or recovery path has been qualified"
+      ]
+    },
+    {
+      "id": "runtime-workloads",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "model-tested",
+      "limitations": [
+        "This family profile declares no appliance workload runtime"
+      ]
+    }
+  ]
+}

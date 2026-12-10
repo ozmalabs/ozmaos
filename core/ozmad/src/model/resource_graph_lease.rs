@@ -1,0 +1,1435 @@
+//! Provider-independent model for multi-node resource observations and leases.
+//!
+//! This is a deterministic safety model, not a mesh authority or a fencing
+//! backend. Capacity is a per-node hard budget; live workload usage and
+//! placement reservations are represented separately. A lease keeps its
+//! reservation until a matching backend fence acknowledgement confirms both a
+//! newer token and effect drain. The model cannot prove that a real backend
+//! enforces those tokens.
+
+use super::placement_model::{rank_candidates, NodeCapacity, ResourceVector};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAX_LEASE_TTL_MS: u64 = 300_000;
+const MAX_RESOURCE_LEASES: usize = 4096;
+const JOURNAL_VERSION: u32 = 1;
+const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceBudgetObservation {
+    pub node_id: String,
+    /// Capacity ceiling, not unreserved free capacity.
+    pub budget: ResourceVector,
+    pub observed_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceLeaseRequest {
+    pub request_id: String,
+    pub owner: String,
+    pub workload_digest: String,
+    pub policy_digest: String,
+    pub issuer: String,
+    pub claim: ResourceVector,
+    pub permitted_operations: BTreeSet<String>,
+    pub ttl_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeasePhase {
+    Active,
+    Fencing { required_token: u64 },
+    Released { fenced_at_token: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceLease {
+    pub lease_id: String,
+    pub request_id: String,
+    pub owner: String,
+    pub workload_digest: String,
+    pub policy_digest: String,
+    pub issuer: String,
+    pub node_id: String,
+    pub claim: ResourceVector,
+    pub permitted_operations: BTreeSet<String>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub fencing_token: u64,
+    pub phase: LeasePhase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FenceCommand {
+    pub lease_id: String,
+    pub node_id: String,
+    pub previous_token: u64,
+    pub required_token: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FenceAcknowledgement {
+    pub node_id: String,
+    pub accepted_token: u64,
+    pub outstanding_effects_drained: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceLeaseError {
+    InvalidRequest,
+    InvalidObservation,
+    ObservationSequenceRollback,
+    ClockRegression,
+    RequestIdReused,
+    TargetNodeMismatch,
+    NoEligibleNode,
+    LeaseCapacity,
+    LeaseNotFound,
+    FenceTokenExhausted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestReceipt {
+    request: ResourceLeaseRequest,
+    lease_id: String,
+}
+
+/// Bounded in-memory resource-graph and lease model for conformance fixtures.
+/// It has one modeled issuer and no persistence, signatures, remote authority,
+/// backend I/O, or distributed fencing guarantees.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceGraphLeaseModel {
+    nodes: BTreeMap<String, ResourceBudgetObservation>,
+    #[serde(default)]
+    observation_sequences: BTreeMap<String, u64>,
+    leases: BTreeMap<String, ResourceLease>,
+    requests: BTreeMap<String, RequestReceipt>,
+    next_lease_id: u64,
+    next_fencing_token: u64,
+    max_leases: usize,
+    last_now_ms: u64,
+}
+
+impl ResourceGraphLeaseModel {
+    pub fn new(max_leases: usize) -> Result<Self, ResourceLeaseError> {
+        if max_leases == 0 || max_leases > MAX_RESOURCE_LEASES {
+            return Err(ResourceLeaseError::InvalidRequest);
+        }
+        Ok(Self {
+            nodes: BTreeMap::new(),
+            observation_sequences: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            requests: BTreeMap::new(),
+            next_lease_id: 1,
+            next_fencing_token: 1,
+            max_leases,
+            last_now_ms: 0,
+        })
+    }
+
+    /// Publish one model observation. Regressing timestamps and invalid
+    /// capacity never replace a previously accepted observation.
+    pub fn observe_node(
+        &mut self,
+        observation: ResourceBudgetObservation,
+    ) -> Result<(), ResourceLeaseError> {
+        if !valid_id(&observation.node_id) || !valid_vector(observation.budget) {
+            return Err(ResourceLeaseError::InvalidObservation);
+        }
+        if self
+            .nodes
+            .get(&observation.node_id)
+            .is_some_and(|old| observation.observed_at_ms < old.observed_at_ms)
+        {
+            return Err(ResourceLeaseError::ClockRegression);
+        }
+        self.nodes.insert(observation.node_id.clone(), observation);
+        Ok(())
+    }
+
+    /// Commit a signed-source sequence and observation as one model mutation.
+    /// The caller must verify signer, membership, scope, and freshness first.
+    pub fn observe_node_sequence(
+        &mut self,
+        observation: ResourceBudgetObservation,
+        sequence: u64,
+    ) -> Result<(), ResourceLeaseError> {
+        if sequence == 0
+            || self
+                .observation_sequences
+                .get(&observation.node_id)
+                .is_some_and(|previous| sequence <= *previous)
+        {
+            return Err(ResourceLeaseError::ObservationSequenceRollback);
+        }
+        let node_id = observation.node_id.clone();
+        self.observe_node(observation)?;
+        self.observation_sequences.insert(node_id, sequence);
+        Ok(())
+    }
+
+    pub fn observation_sequence(&self, node_id: &str) -> Option<u64> {
+        self.observation_sequences.get(node_id).copied()
+    }
+
+    /// Rank fresh nodes after subtracting every unreleased reservation, then
+    /// atomically grant a lease in the single-threaded model. Exact retries
+    /// return the original lease; reusing a request ID for another body fails.
+    pub fn grant(
+        &mut self,
+        request: ResourceLeaseRequest,
+        now_ms: u64,
+        max_observation_age_ms: u64,
+    ) -> Result<ResourceLease, ResourceLeaseError> {
+        self.grant_for_node(request, None, now_ms, max_observation_age_ms)
+    }
+
+    /// Grant only on `target_node`. This is used by a local process adapter so
+    /// placement cannot reserve another node and then start work locally.
+    pub fn grant_on_node(
+        &mut self,
+        request: ResourceLeaseRequest,
+        target_node: &str,
+        now_ms: u64,
+        max_observation_age_ms: u64,
+    ) -> Result<ResourceLease, ResourceLeaseError> {
+        if !valid_id(target_node) {
+            return Err(ResourceLeaseError::InvalidRequest);
+        }
+        self.grant_for_node(request, Some(target_node), now_ms, max_observation_age_ms)
+    }
+
+    fn grant_for_node(
+        &mut self,
+        request: ResourceLeaseRequest,
+        target_node: Option<&str>,
+        now_ms: u64,
+        max_observation_age_ms: u64,
+    ) -> Result<ResourceLease, ResourceLeaseError> {
+        self.advance_clock(now_ms)?;
+        validate_request(&request, max_observation_age_ms)?;
+        if let Some(receipt) = self.requests.get(&request.request_id) {
+            if receipt.request != request {
+                return Err(ResourceLeaseError::RequestIdReused);
+            }
+            let lease = self
+                .leases
+                .get(&receipt.lease_id)
+                .cloned()
+                .ok_or(ResourceLeaseError::LeaseNotFound)?;
+            if target_node.is_some_and(|target| lease.node_id != target) {
+                return Err(ResourceLeaseError::TargetNodeMismatch);
+            }
+            return Ok(lease);
+        }
+        if self.leases.len() >= self.max_leases {
+            return Err(ResourceLeaseError::LeaseCapacity);
+        }
+        let candidates = self
+            .nodes
+            .values()
+            .map(|node| NodeCapacity {
+                node_id: node.node_id.clone(),
+                available: subtract_reservations(
+                    node,
+                    self.leases
+                        .values()
+                        .filter(|lease| lease.node_id == node.node_id),
+                ),
+                observed_at_ms: node.observed_at_ms,
+            })
+            .collect::<Vec<_>>();
+        let decision = rank_candidates(&candidates, request.claim, now_ms, max_observation_age_ms)
+            .map_err(|_| ResourceLeaseError::InvalidRequest)?;
+        let node_id = decision
+            .ranked
+            .iter()
+            .find(|candidate| target_node.is_none_or(|target| candidate.node_id == target))
+            .map(|candidate| candidate.node_id.clone())
+            .ok_or(ResourceLeaseError::NoEligibleNode)?;
+        let expires_at_ms = now_ms
+            .checked_add(request.ttl_ms)
+            .ok_or(ResourceLeaseError::InvalidRequest)?;
+        let lease_sequence = self.next_lease_id;
+        self.next_lease_id = lease_sequence
+            .checked_add(1)
+            .ok_or(ResourceLeaseError::LeaseCapacity)?;
+        let token = self.next_fencing_token;
+        self.next_fencing_token = token
+            .checked_add(1)
+            .ok_or(ResourceLeaseError::FenceTokenExhausted)?;
+        let lease_id = format!("lease-{lease_sequence}");
+        let lease = ResourceLease {
+            lease_id: lease_id.clone(),
+            request_id: request.request_id.clone(),
+            owner: request.owner.clone(),
+            workload_digest: request.workload_digest.clone(),
+            policy_digest: request.policy_digest.clone(),
+            issuer: request.issuer.clone(),
+            node_id,
+            claim: request.claim,
+            permitted_operations: request.permitted_operations.clone(),
+            issued_at_ms: now_ms,
+            expires_at_ms,
+            fencing_token: token,
+            phase: LeasePhase::Active,
+        };
+        self.leases.insert(lease_id.clone(), lease.clone());
+        self.requests.insert(
+            request.request_id.clone(),
+            RequestReceipt { request, lease_id },
+        );
+        Ok(lease)
+    }
+
+    /// Expiry denies new authorization but does not release capacity. The
+    /// caller must issue a fence and obtain a matching drain acknowledgement.
+    pub fn authorize(
+        &self,
+        lease_id: &str,
+        node_id: &str,
+        fencing_token: u64,
+        operation: &str,
+        now_ms: u64,
+    ) -> bool {
+        now_ms >= self.last_now_ms
+            && self.leases.get(lease_id).is_some_and(|lease| {
+                matches!(lease.phase, LeasePhase::Active)
+                    && now_ms >= lease.issued_at_ms
+                    && now_ms < lease.expires_at_ms
+                    && lease.node_id == node_id
+                    && lease.fencing_token == fencing_token
+                    && lease.permitted_operations.contains(operation)
+            })
+    }
+
+    /// Begin explicit revocation or fencing after lease expiry. Repeated calls
+    /// return the same command; uncertainty keeps the reservation held.
+    pub fn begin_fence(
+        &mut self,
+        lease_id: &str,
+        now_ms: u64,
+    ) -> Result<FenceCommand, ResourceLeaseError> {
+        self.advance_clock(now_ms)?;
+        let existing = self
+            .leases
+            .get(lease_id)
+            .cloned()
+            .ok_or(ResourceLeaseError::LeaseNotFound)?;
+        if let LeasePhase::Fencing { required_token } = existing.phase {
+            return Ok(FenceCommand {
+                lease_id: existing.lease_id,
+                node_id: existing.node_id,
+                previous_token: existing.fencing_token,
+                required_token,
+            });
+        }
+        if let LeasePhase::Released { fenced_at_token } = existing.phase {
+            return Ok(FenceCommand {
+                lease_id: existing.lease_id,
+                node_id: existing.node_id,
+                previous_token: existing.fencing_token,
+                required_token: fenced_at_token,
+            });
+        }
+        let required_token = self.next_fencing_token;
+        self.next_fencing_token = required_token
+            .checked_add(1)
+            .ok_or(ResourceLeaseError::FenceTokenExhausted)?;
+        let lease = self.leases.get_mut(lease_id).expect("lease checked above");
+        lease.phase = LeasePhase::Fencing { required_token };
+        Ok(FenceCommand {
+            lease_id: lease.lease_id.clone(),
+            node_id: lease.node_id.clone(),
+            previous_token: lease.fencing_token,
+            required_token,
+        })
+    }
+
+    /// Release a held reservation only after the exact node acknowledges a
+    /// strictly newer token and says outstanding effects are drained.
+    pub fn confirm_fence(
+        &mut self,
+        command: &FenceCommand,
+        acknowledgement: &FenceAcknowledgement,
+    ) -> Result<bool, ResourceLeaseError> {
+        let lease = self
+            .leases
+            .get_mut(&command.lease_id)
+            .ok_or(ResourceLeaseError::LeaseNotFound)?;
+        if lease.node_id != command.node_id
+            || lease.fencing_token != command.previous_token
+            || acknowledgement.node_id != command.node_id
+        {
+            return Ok(false);
+        }
+        let required_token = match lease.phase {
+            LeasePhase::Fencing { required_token } if required_token == command.required_token => {
+                required_token
+            }
+            LeasePhase::Released { fenced_at_token } => {
+                // Preserve retry idempotency while still validating the supplied
+                // acknowledgement. A stale or undrained duplicate must not be
+                // reported as a successful acknowledgement merely because some
+                // earlier call released the lease.
+                if acknowledgement.accepted_token < fenced_at_token
+                    || acknowledgement.accepted_token < command.required_token
+                    || acknowledgement.accepted_token <= lease.fencing_token
+                    || !acknowledgement.outstanding_effects_drained
+                {
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            LeasePhase::Active | LeasePhase::Fencing { .. } => return Ok(false),
+        };
+        if acknowledgement.accepted_token < required_token
+            || acknowledgement.accepted_token <= lease.fencing_token
+            || !acknowledgement.outstanding_effects_drained
+        {
+            return Ok(false);
+        }
+        let next_fencing_token = acknowledgement
+            .accepted_token
+            .checked_add(1)
+            .ok_or(ResourceLeaseError::FenceTokenExhausted)?;
+        lease.phase = LeasePhase::Released {
+            fenced_at_token: acknowledgement.accepted_token,
+        };
+        self.next_fencing_token = self.next_fencing_token.max(next_fencing_token);
+        Ok(true)
+    }
+
+    pub fn lease(&self, lease_id: &str) -> Option<&ResourceLease> {
+        self.leases.get(lease_id)
+    }
+
+    pub fn held_capacity(&self, node_id: &str) -> Option<ResourceVector> {
+        let observation = self.nodes.get(node_id)?;
+        Some(subtract_reservations(
+            observation,
+            self.leases
+                .values()
+                .filter(|lease| lease.node_id == node_id),
+        ))
+    }
+
+    fn advance_clock(&mut self, now_ms: u64) -> Result<(), ResourceLeaseError> {
+        if now_ms < self.last_now_ms {
+            return Err(ResourceLeaseError::ClockRegression);
+        }
+        self.last_now_ms = now_ms;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedResourceGraph {
+    version: u32,
+    sha256: String,
+    model: ResourceGraphLeaseModel,
+}
+
+#[derive(Debug)]
+pub enum ResourceGraphJournalError {
+    Io(io::Error),
+    Model(ResourceLeaseError),
+    Corrupt,
+    Unsafe,
+    ConfigurationMismatch,
+    StateUnavailable,
+}
+
+impl std::fmt::Display for ResourceGraphJournalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "resource graph journal I/O failed: {error}"),
+            Self::Model(error) => write!(f, "resource graph operation rejected: {error:?}"),
+            Self::Corrupt => write!(f, "resource graph journal is corrupt"),
+            Self::Unsafe => write!(f, "resource graph journal ownership or mode is unsafe"),
+            Self::ConfigurationMismatch => {
+                write!(
+                    f,
+                    "resource graph journal lease bound differs from configuration"
+                )
+            }
+            Self::StateUnavailable => write!(f, "resource graph journal durability is uncertain"),
+        }
+    }
+}
+
+impl std::error::Error for ResourceGraphJournalError {}
+impl From<io::Error> for ResourceGraphJournalError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+/// Single-writer crash-durable wrapper for the deterministic resource graph
+/// model. Its checksum detects accidental or uncoordinated file edits; it is
+/// not a keyed MAC and does not authenticate the local file owner.
+pub struct DurableResourceGraphLeaseModel {
+    path: PathBuf,
+    owner_uid: u32,
+    model: ResourceGraphLeaseModel,
+    poisoned: bool,
+    _lock: File,
+}
+
+impl DurableResourceGraphLeaseModel {
+    pub fn open(
+        path: impl Into<PathBuf>,
+        owner_uid: u32,
+        max_leases: usize,
+    ) -> Result<Self, ResourceGraphJournalError> {
+        let path = path.into();
+        validate_graph_parent(&path, owner_uid)?;
+        let lock = open_graph_lock(&path.with_extension("resource-graph.lock"), owner_uid)?;
+        let model = match read_graph_model(&path, owner_uid)? {
+            Some(model) if model.max_leases == max_leases => model,
+            Some(_) => return Err(ResourceGraphJournalError::ConfigurationMismatch),
+            None => ResourceGraphLeaseModel::new(max_leases)
+                .map_err(ResourceGraphJournalError::Model)?,
+        };
+        validate_graph_model(&model)?;
+        let journal = Self {
+            path,
+            owner_uid,
+            model,
+            poisoned: false,
+            _lock: lock,
+        };
+        if !journal.path.exists() {
+            journal.persist(&journal.model)?;
+        }
+        Ok(journal)
+    }
+
+    pub fn observe_node(
+        &mut self,
+        observation: ResourceBudgetObservation,
+    ) -> Result<(), ResourceGraphJournalError> {
+        let mut candidate = self.model.clone();
+        let result = candidate.observe_node(observation);
+        self.commit(candidate, result)
+    }
+
+    pub fn observe_node_sequence(
+        &mut self,
+        observation: ResourceBudgetObservation,
+        sequence: u64,
+    ) -> Result<(), ResourceGraphJournalError> {
+        let mut candidate = self.model.clone();
+        let result = candidate.observe_node_sequence(observation, sequence);
+        self.commit(candidate, result)
+    }
+
+    pub fn observation_sequence(&self, node_id: &str) -> Option<u64> {
+        (!self.poisoned)
+            .then(|| self.model.observation_sequence(node_id))
+            .flatten()
+    }
+
+    pub fn grant(
+        &mut self,
+        request: ResourceLeaseRequest,
+        now_ms: u64,
+        max_observation_age_ms: u64,
+    ) -> Result<ResourceLease, ResourceGraphJournalError> {
+        self.grant_for_node(request, None, now_ms, max_observation_age_ms)
+    }
+
+    pub fn grant_on_node(
+        &mut self,
+        request: ResourceLeaseRequest,
+        target_node: &str,
+        now_ms: u64,
+        max_observation_age_ms: u64,
+    ) -> Result<ResourceLease, ResourceGraphJournalError> {
+        self.grant_for_node(request, Some(target_node), now_ms, max_observation_age_ms)
+    }
+
+    fn grant_for_node(
+        &mut self,
+        request: ResourceLeaseRequest,
+        target_node: Option<&str>,
+        now_ms: u64,
+        max_observation_age_ms: u64,
+    ) -> Result<ResourceLease, ResourceGraphJournalError> {
+        let mut candidate = self.model.clone();
+        let result = match target_node {
+            Some(target) => {
+                candidate.grant_on_node(request, target, now_ms, max_observation_age_ms)
+            }
+            None => candidate.grant(request, now_ms, max_observation_age_ms),
+        };
+        self.commit(candidate, result)
+    }
+
+    pub fn begin_fence(
+        &mut self,
+        lease_id: &str,
+        now_ms: u64,
+    ) -> Result<FenceCommand, ResourceGraphJournalError> {
+        let mut candidate = self.model.clone();
+        let result = candidate.begin_fence(lease_id, now_ms);
+        self.commit(candidate, result)
+    }
+
+    pub fn confirm_fence(
+        &mut self,
+        command: &FenceCommand,
+        acknowledgement: &FenceAcknowledgement,
+    ) -> Result<bool, ResourceGraphJournalError> {
+        let mut candidate = self.model.clone();
+        let result = candidate.confirm_fence(command, acknowledgement);
+        self.commit(candidate, result)
+    }
+
+    pub fn authorize(
+        &self,
+        lease_id: &str,
+        node_id: &str,
+        fencing_token: u64,
+        operation: &str,
+        now_ms: u64,
+    ) -> bool {
+        !self.poisoned
+            && self
+                .model
+                .authorize(lease_id, node_id, fencing_token, operation, now_ms)
+    }
+
+    pub fn lease(&self, lease_id: &str) -> Option<&ResourceLease> {
+        (!self.poisoned)
+            .then(|| self.model.lease(lease_id))
+            .flatten()
+    }
+
+    pub fn held_capacity(&self, node_id: &str) -> Option<ResourceVector> {
+        (!self.poisoned)
+            .then(|| self.model.held_capacity(node_id))
+            .flatten()
+    }
+
+    pub fn last_now_ms(&self) -> Option<u64> {
+        (!self.poisoned).then_some(self.model.last_now_ms)
+    }
+
+    fn commit<T>(
+        &mut self,
+        candidate: ResourceGraphLeaseModel,
+        result: Result<T, ResourceLeaseError>,
+    ) -> Result<T, ResourceGraphJournalError> {
+        if self.poisoned {
+            return Err(ResourceGraphJournalError::StateUnavailable);
+        }
+        if candidate != self.model {
+            if let Err(error) = self.persist(&candidate) {
+                self.poisoned = true;
+                return Err(error);
+            }
+            self.model = candidate;
+        }
+        result.map_err(ResourceGraphJournalError::Model)
+    }
+
+    fn persist(&self, model: &ResourceGraphLeaseModel) -> Result<(), ResourceGraphJournalError> {
+        validate_graph_parent(&self.path, self.owner_uid)?;
+        validate_graph_model(model)?;
+        let model_bytes =
+            serde_json::to_vec(model).map_err(|_| ResourceGraphJournalError::Corrupt)?;
+        let state = PersistedResourceGraph {
+            version: JOURNAL_VERSION,
+            sha256: sha256_hex(&model_bytes),
+            model: model.clone(),
+        };
+        let bytes = serde_json::to_vec(&state).map_err(|_| ResourceGraphJournalError::Corrupt)?;
+        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(ResourceGraphJournalError::Corrupt);
+        }
+        let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let mut temp = self.path.as_os_str().to_os_string();
+        temp.push(format!(".tmp-{}-{sequence}", std::process::id()));
+        let temp_path = PathBuf::from(temp);
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let result = (|| -> io::Result<()> {
+            let mut file = options.open(&temp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            fs::rename(&temp_path, &self.path)?;
+            File::open(parent)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        result.map_err(ResourceGraphJournalError::Io)
+    }
+}
+
+fn validate_graph_parent(path: &Path, owner_uid: u32) -> Result<(), ResourceGraphJournalError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let metadata = fs::symlink_metadata(parent)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_dir()
+        || metadata.uid() != owner_uid
+        || metadata.mode() & 0o077 != 0
+        || metadata.mode() & 0o300 != 0o300
+    {
+        return Err(ResourceGraphJournalError::Unsafe);
+    }
+    Ok(())
+}
+
+fn open_graph_lock(path: &Path, owner_uid: u32) -> Result<File, ResourceGraphJournalError> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != owner_uid || metadata.mode() & 0o077 != 0 {
+        return Err(ResourceGraphJournalError::Unsafe);
+    }
+    // SAFETY: `file` owns a live descriptor for the duration of flock.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(ResourceGraphJournalError::Io(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another resource graph writer is active",
+            )));
+        }
+        return Err(error.into());
+    }
+    Ok(file)
+}
+
+fn read_graph_model(
+    path: &Path,
+    owner_uid: u32,
+) -> Result<Option<ResourceGraphLeaseModel>, ResourceGraphJournalError> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != owner_uid
+        || metadata.mode() & 0o077 != 0
+        || metadata.len() > MAX_JOURNAL_BYTES
+    {
+        return Err(ResourceGraphJournalError::Unsafe);
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(ResourceGraphJournalError::Corrupt);
+    }
+    let state: PersistedResourceGraph =
+        serde_json::from_slice(&bytes).map_err(|_| ResourceGraphJournalError::Corrupt)?;
+    if state.version != JOURNAL_VERSION {
+        return Err(ResourceGraphJournalError::Corrupt);
+    }
+    let model_bytes =
+        serde_json::to_vec(&state.model).map_err(|_| ResourceGraphJournalError::Corrupt)?;
+    if state.sha256 != sha256_hex(&model_bytes) {
+        return Err(ResourceGraphJournalError::Corrupt);
+    }
+    validate_graph_model(&state.model)?;
+    Ok(Some(state.model))
+}
+
+fn validate_graph_model(model: &ResourceGraphLeaseModel) -> Result<(), ResourceGraphJournalError> {
+    if model.max_leases == 0
+        || model.max_leases > MAX_RESOURCE_LEASES
+        || model.leases.len() > model.max_leases
+        || model.leases.len() != model.requests.len()
+        || model.nodes.len() > MAX_RESOURCE_LEASES
+        || model.observation_sequences.len() > model.nodes.len()
+        || model.requests.len() > MAX_RESOURCE_LEASES
+        || model.next_lease_id == 0
+        || model.next_fencing_token == 0
+    {
+        return Err(ResourceGraphJournalError::Corrupt);
+    }
+    for (node_id, node) in &model.nodes {
+        if node_id != &node.node_id || !valid_id(node_id) || !valid_vector(node.budget) {
+            return Err(ResourceGraphJournalError::Corrupt);
+        }
+    }
+    if model
+        .observation_sequences
+        .iter()
+        .any(|(node_id, sequence)| *sequence == 0 || !model.nodes.contains_key(node_id))
+    {
+        return Err(ResourceGraphJournalError::Corrupt);
+    }
+    let mut max_lease_sequence = 0;
+    let mut max_token = 0;
+    for (lease_id, lease) in &model.leases {
+        let sequence = lease_id
+            .strip_prefix("lease-")
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .ok_or(ResourceGraphJournalError::Corrupt)?;
+        max_lease_sequence = max_lease_sequence.max(sequence);
+        max_token = max_token.max(lease.fencing_token);
+        if lease_id != &lease.lease_id
+            || !valid_id(&lease.request_id)
+            || !valid_id(&lease.owner)
+            || !valid_digest(&lease.workload_digest)
+            || !valid_digest(&lease.policy_digest)
+            || !valid_id(&lease.issuer)
+            || !valid_id(&lease.node_id)
+            || !model.nodes.contains_key(&lease.node_id)
+            || !valid_vector(lease.claim)
+            || lease.permitted_operations.is_empty()
+            || lease.permitted_operations.len() > 32
+            || lease
+                .permitted_operations
+                .iter()
+                .any(|operation| !valid_id(operation))
+            || lease.expires_at_ms <= lease.issued_at_ms
+            || lease.expires_at_ms - lease.issued_at_ms > MAX_LEASE_TTL_MS
+        {
+            return Err(ResourceGraphJournalError::Corrupt);
+        }
+        match lease.phase {
+            LeasePhase::Active => {}
+            LeasePhase::Fencing { required_token } => {
+                if required_token <= lease.fencing_token {
+                    return Err(ResourceGraphJournalError::Corrupt);
+                }
+                max_token = max_token.max(required_token);
+            }
+            LeasePhase::Released { fenced_at_token } => {
+                if fenced_at_token <= lease.fencing_token {
+                    return Err(ResourceGraphJournalError::Corrupt);
+                }
+                max_token = max_token.max(fenced_at_token);
+            }
+        }
+        let receipt = model
+            .requests
+            .get(&lease.request_id)
+            .ok_or(ResourceGraphJournalError::Corrupt)?;
+        if receipt.lease_id != lease.lease_id
+            || receipt.request.request_id != lease.request_id
+            || receipt.request.owner != lease.owner
+            || receipt.request.workload_digest != lease.workload_digest
+            || receipt.request.policy_digest != lease.policy_digest
+            || receipt.request.issuer != lease.issuer
+            || receipt.request.claim != lease.claim
+            || receipt.request.permitted_operations != lease.permitted_operations
+        {
+            return Err(ResourceGraphJournalError::Corrupt);
+        }
+        validate_request(&receipt.request, 1).map_err(|_| ResourceGraphJournalError::Corrupt)?;
+    }
+    if model.next_lease_id <= max_lease_sequence || model.next_fencing_token <= max_token {
+        return Err(ResourceGraphJournalError::Corrupt);
+    }
+    if model
+        .requests
+        .iter()
+        .any(|(request_id, receipt)| request_id != &receipt.request.request_id)
+    {
+        return Err(ResourceGraphJournalError::Corrupt);
+    }
+    Ok(())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut output = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn subtract_reservations<'a>(
+    observation: &ResourceBudgetObservation,
+    leases: impl Iterator<Item = &'a ResourceLease>,
+) -> ResourceVector {
+    let mut held = ResourceVector {
+        cpu_millis: 0,
+        memory_bytes: 0,
+        process_count: 0,
+    };
+    for lease in leases.filter(|lease| !matches!(lease.phase, LeasePhase::Released { .. })) {
+        held.cpu_millis = held.cpu_millis.saturating_add(lease.claim.cpu_millis);
+        held.memory_bytes = held.memory_bytes.saturating_add(lease.claim.memory_bytes);
+        held.process_count = held.process_count.saturating_add(lease.claim.process_count);
+    }
+    ResourceVector {
+        cpu_millis: observation
+            .budget
+            .cpu_millis
+            .saturating_sub(held.cpu_millis),
+        memory_bytes: observation
+            .budget
+            .memory_bytes
+            .saturating_sub(held.memory_bytes),
+        process_count: observation
+            .budget
+            .process_count
+            .saturating_sub(held.process_count),
+    }
+}
+
+fn validate_request(
+    request: &ResourceLeaseRequest,
+    max_observation_age_ms: u64,
+) -> Result<(), ResourceLeaseError> {
+    if !valid_id(&request.request_id)
+        || !valid_id(&request.owner)
+        || !valid_id(&request.issuer)
+        || !valid_digest(&request.workload_digest)
+        || !valid_digest(&request.policy_digest)
+        || !valid_vector(request.claim)
+        || request.permitted_operations.is_empty()
+        || request.permitted_operations.len() > 32
+        || request
+            .permitted_operations
+            .iter()
+            .any(|value| !valid_id(value))
+        || request.ttl_ms == 0
+        || request.ttl_ms > MAX_LEASE_TTL_MS
+        || max_observation_age_ms == 0
+    {
+        return Err(ResourceLeaseError::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn valid_vector(vector: ResourceVector) -> bool {
+    vector.cpu_millis > 0 && vector.memory_bytes > 0 && vector.process_count > 0
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+fn valid_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DIGEST_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn vector(cpu: u64, memory: u64, process_count: u64) -> ResourceVector {
+        ResourceVector {
+            cpu_millis: cpu,
+            memory_bytes: memory,
+            process_count,
+        }
+    }
+
+    fn request(request_id: &str, claim: ResourceVector) -> ResourceLeaseRequest {
+        ResourceLeaseRequest {
+            request_id: request_id.into(),
+            owner: "tenant.app".into(),
+            workload_digest: DIGEST_A.into(),
+            policy_digest: DIGEST_B.into(),
+            issuer: "authority.test".into(),
+            claim,
+            permitted_operations: ["start".into(), "stop".into()].into(),
+            ttl_ms: 100,
+        }
+    }
+
+    fn graph() -> ResourceGraphLeaseModel {
+        let mut graph = ResourceGraphLeaseModel::new(8).unwrap();
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                budget: vector(1000, 1024, 10),
+                observed_at_ms: 10,
+            })
+            .unwrap();
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-b".into(),
+                budget: vector(2000, 2048, 20),
+                observed_at_ms: 10,
+            })
+            .unwrap();
+        graph
+    }
+
+    #[test]
+    fn grants_are_idempotent_and_capacity_is_reserved_deterministically() {
+        let mut graph = graph();
+        let first = graph
+            .grant(request("req-one", vector(750, 768, 7)), 10, 50)
+            .unwrap();
+        assert_eq!(first.node_id, "node-a");
+        assert_eq!(
+            graph.grant(request("req-one", vector(750, 768, 7)), 10, 50),
+            Ok(first.clone())
+        );
+        assert_eq!(graph.held_capacity("node-a"), Some(vector(250, 256, 3)));
+
+        let second = graph
+            .grant(request("req-two", vector(500, 512, 5)), 11, 50)
+            .unwrap();
+        assert_eq!(second.node_id, "node-b");
+        assert_eq!(
+            graph.grant(request("req-one", vector(700, 768, 7)), 11, 50),
+            Err(ResourceLeaseError::RequestIdReused)
+        );
+    }
+
+    #[test]
+    fn stale_observations_and_overcommit_are_rejected() {
+        let mut graph = graph();
+        assert_eq!(
+            graph.grant(request("too-large", vector(3000, 2048, 20)), 100, 50),
+            Err(ResourceLeaseError::NoEligibleNode)
+        );
+        assert_eq!(
+            graph.grant(request("stale", vector(100, 100, 1)), 100, 50),
+            Err(ResourceLeaseError::NoEligibleNode)
+        );
+        assert_eq!(
+            graph.observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                budget: vector(1000, 1024, 10),
+                observed_at_ms: 9,
+            }),
+            Err(ResourceLeaseError::ClockRegression)
+        );
+    }
+
+    #[test]
+    fn expiry_and_revoke_keep_capacity_until_fence_and_drain_are_confirmed() {
+        let mut graph = graph();
+        let lease = graph
+            .grant(request("req-a", vector(1000, 1024, 10)), 10, 50)
+            .unwrap();
+        assert!(!graph.authorize(&lease.lease_id, "node-a", lease.fencing_token, "start", 110));
+        assert_eq!(graph.held_capacity("node-a"), Some(vector(0, 0, 0)));
+        let command = graph.begin_fence(&lease.lease_id, 110).unwrap();
+        assert!(command.required_token > lease.fencing_token);
+        assert_eq!(graph.begin_fence(&lease.lease_id, 110), Ok(command.clone()));
+
+        assert_eq!(
+            graph.confirm_fence(
+                &command,
+                &FenceAcknowledgement {
+                    node_id: "node-a".into(),
+                    accepted_token: command.required_token,
+                    outstanding_effects_drained: false,
+                }
+            ),
+            Ok(false)
+        );
+        assert_eq!(graph.held_capacity("node-a"), Some(vector(0, 0, 0)));
+
+        let successor = graph.grant(request("req-b", vector(100, 100, 1)), 111, 50);
+        assert_eq!(successor, Err(ResourceLeaseError::NoEligibleNode));
+        let accepted_token = command.required_token + 5;
+        assert_eq!(
+            graph.confirm_fence(
+                &command,
+                &FenceAcknowledgement {
+                    node_id: "node-a".into(),
+                    accepted_token,
+                    outstanding_effects_drained: true,
+                }
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            graph.confirm_fence(
+                &command,
+                &FenceAcknowledgement {
+                    node_id: "node-a".into(),
+                    accepted_token,
+                    outstanding_effects_drained: false,
+                }
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            graph.confirm_fence(
+                &command,
+                &FenceAcknowledgement {
+                    node_id: "node-a".into(),
+                    accepted_token,
+                    outstanding_effects_drained: true,
+                }
+            ),
+            Ok(true)
+        );
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                budget: vector(1000, 1024, 10),
+                observed_at_ms: 112,
+            })
+            .unwrap();
+        let successor = graph
+            .grant(request("req-c", vector(100, 100, 1)), 112, 50)
+            .unwrap();
+        assert_eq!(successor.node_id, "node-a");
+        assert!(successor.fencing_token > accepted_token);
+    }
+
+    #[test]
+    fn mismatched_node_or_stale_fence_ack_cannot_release_reservation() {
+        let mut graph = graph();
+        let lease = graph
+            .grant(request("req-a", vector(100, 100, 1)), 10, 50)
+            .unwrap();
+        let command = graph.begin_fence(&lease.lease_id, 11).unwrap();
+        let wrong_node = FenceAcknowledgement {
+            node_id: "node-b".into(),
+            accepted_token: command.required_token,
+            outstanding_effects_drained: true,
+        };
+        assert_eq!(graph.confirm_fence(&command, &wrong_node), Ok(false));
+        let stale = FenceAcknowledgement {
+            node_id: "node-a".into(),
+            accepted_token: lease.fencing_token,
+            outstanding_effects_drained: true,
+        };
+        assert_eq!(graph.confirm_fence(&command, &stale), Ok(false));
+        assert_eq!(graph.held_capacity("node-a"), Some(vector(900, 924, 9)));
+    }
+
+    #[test]
+    fn authorization_is_scoped_to_node_token_operation_and_expiry() {
+        let mut graph = graph();
+        let lease = graph
+            .grant(request("req-a", vector(100, 100, 1)), 10, 50)
+            .unwrap();
+        assert!(graph.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            lease.fencing_token,
+            "start",
+            11
+        ));
+        assert!(!graph.authorize(&lease.lease_id, "node-b", lease.fencing_token, "start", 11));
+        assert!(!graph.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            lease.fencing_token + 1,
+            "start",
+            11
+        ));
+        assert!(!graph.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            lease.fencing_token,
+            "delete",
+            11
+        ));
+        assert!(!graph.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            lease.fencing_token,
+            "start",
+            110
+        ));
+    }
+
+    #[test]
+    fn authorization_rejects_time_older_than_the_model_clock() {
+        let mut graph = graph();
+        let lease = graph
+            .grant(request("req-a", vector(100, 100, 1)), 10, 50)
+            .unwrap();
+        graph
+            .grant(request("req-b", vector(100, 100, 1)), 20, 50)
+            .unwrap();
+
+        assert!(!graph.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            lease.fencing_token,
+            "start",
+            15
+        ));
+        assert!(graph.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            lease.fencing_token,
+            "start",
+            20
+        ));
+    }
+}
+
+#[cfg(test)]
+mod durable_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    fn open_after_fork(
+        path: &std::path::Path,
+        owner_uid: u32,
+        max_leases: usize,
+    ) -> Result<DurableResourceGraphLeaseModel, ResourceGraphJournalError> {
+        crate::test_support::retry_fork_inherited_lock(
+            || super::DurableResourceGraphLeaseModel::open(path, owner_uid, max_leases),
+            |error| matches!(error, ResourceGraphJournalError::Io(io) if io.kind() == io::ErrorKind::AddrInUse),
+        )
+    }
+
+    fn temp_dir() -> PathBuf {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ozma-resource-graph-{}-{timestamp}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn capacity(cpu: u64, memory: u64, processes: u64) -> ResourceVector {
+        ResourceVector {
+            cpu_millis: cpu,
+            memory_bytes: memory,
+            process_count: processes,
+        }
+    }
+
+    fn request(id: &str, claim: ResourceVector) -> ResourceLeaseRequest {
+        ResourceLeaseRequest {
+            request_id: id.into(),
+            owner: "tenant.app".into(),
+            workload_digest: "a".repeat(64),
+            policy_digest: "b".repeat(64),
+            issuer: "authority.test".into(),
+            claim,
+            permitted_operations: ["start".into(), "stop".into()].into(),
+            ttl_ms: 100,
+        }
+    }
+
+    fn observe(graph: &mut DurableResourceGraphLeaseModel) {
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                budget: capacity(1000, 1024, 10),
+                observed_at_ms: 10,
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn restart_preserves_idempotency_reservations_and_fence_state() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        observe(&mut graph);
+        let lease = graph
+            .grant(request("request-a", capacity(400, 512, 4)), 10, 100)
+            .unwrap();
+        drop(graph);
+
+        let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        // The receipt and reservation are one committed snapshot and survive
+        // an immediate reopen before an exact request retry.
+        assert_eq!(graph.lease(&lease.lease_id), Some(&lease));
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(600, 512, 6)));
+        assert_eq!(
+            graph
+                .grant(request("request-a", capacity(400, 512, 4)), 10, 100)
+                .unwrap(),
+            lease
+        );
+        drop(graph);
+
+        let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(600, 512, 6)));
+        let fence = graph.begin_fence(&lease.lease_id, 110).unwrap();
+        drop(graph);
+
+        let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        assert_eq!(
+            graph.lease(&lease.lease_id).unwrap().phase,
+            LeasePhase::Fencing {
+                required_token: fence.required_token
+            }
+        );
+        assert_eq!(graph.begin_fence(&lease.lease_id, 110).unwrap(), fence);
+        assert_eq!(graph.held_capacity("node-a"), Some(capacity(600, 512, 6)));
+        let accepted_token = fence.required_token + 7;
+        assert!(graph
+            .confirm_fence(
+                &fence,
+                &FenceAcknowledgement {
+                    node_id: "node-a".into(),
+                    accepted_token,
+                    outstanding_effects_drained: true,
+                },
+            )
+            .unwrap());
+        drop(graph);
+
+        let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        assert_eq!(
+            graph.lease(&lease.lease_id).unwrap().phase,
+            LeasePhase::Released {
+                fenced_at_token: accepted_token
+            }
+        );
+        assert_eq!(
+            graph.held_capacity("node-a"),
+            Some(capacity(1000, 1024, 10))
+        );
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-a".into(),
+                budget: capacity(1000, 1024, 10),
+                observed_at_ms: 111,
+            })
+            .unwrap();
+        let successor = graph
+            .grant(request("request-b", capacity(100, 128, 1)), 111, 100)
+            .unwrap();
+        assert!(successor.fencing_token > accepted_token);
+        drop(graph);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn truncated_and_incomplete_snapshots_fail_closed_on_reopen() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        drop(open_after_fork(&path, owner_uid, 8).unwrap());
+        fs::write(&path, b"{\"version\":1").unwrap();
+        assert!(matches!(
+            open_after_fork(&path, owner_uid, 8),
+            Err(ResourceGraphJournalError::Corrupt)
+        ));
+
+        fs::remove_file(&path).unwrap();
+        let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        observe(&mut graph);
+        graph
+            .grant(request("request-a", capacity(400, 512, 4)), 10, 100)
+            .unwrap();
+        drop(graph);
+
+        let mut persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        persisted["model"]["requests"] = serde_json::json!({});
+        let model_bytes = serde_json::to_vec(&persisted["model"]).unwrap();
+        persisted["sha256"] = serde_json::Value::String(sha256_hex(&model_bytes));
+        fs::write(&path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+        assert!(matches!(
+            open_after_fork(&path, owner_uid, 8),
+            Err(ResourceGraphJournalError::Corrupt)
+        ));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn denied_call_persists_clock_advance_and_restart_rejects_regression() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        observe(&mut graph);
+        assert!(matches!(
+            graph.grant(request("too-large", capacity(2000, 2048, 20)), 50, 100),
+            Err(ResourceGraphJournalError::Model(
+                ResourceLeaseError::NoEligibleNode
+            ))
+        ));
+        assert_eq!(graph.last_now_ms(), Some(50));
+        drop(graph);
+
+        let mut graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        assert_eq!(graph.last_now_ms(), Some(50));
+        assert!(matches!(
+            graph.grant(request("request-a", capacity(100, 128, 1)), 49, 100),
+            Err(ResourceGraphJournalError::Model(
+                ResourceLeaseError::ClockRegression
+            ))
+        ));
+        drop(graph);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn single_writer_lock_and_snapshot_checksum_reject_conflicts_and_tampering() {
+        let directory = temp_dir();
+        let path = directory.join("graph.json");
+        let owner_uid = unsafe { libc::geteuid() };
+        let graph = open_after_fork(&path, owner_uid, 8).unwrap();
+        assert!(matches!(
+            DurableResourceGraphLeaseModel::open(&path, owner_uid, 8),
+            Err(ResourceGraphJournalError::Io(error))
+                if error.kind() == io::ErrorKind::AddrInUse
+        ));
+        drop(graph);
+
+        let mut persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        persisted["model"]["next_lease_id"] = serde_json::Value::from(42);
+        fs::write(&path, serde_json::to_vec(&persisted).unwrap()).unwrap();
+        assert!(matches!(
+            open_after_fork(&path, owner_uid, 8),
+            Err(ResourceGraphJournalError::Corrupt)
+        ));
+        fs::remove_dir_all(directory).unwrap();
+    }
+}

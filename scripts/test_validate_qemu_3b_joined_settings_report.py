@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+import hashlib
+import json
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+VALIDATOR = ROOT / "scripts/validate-qemu-3b-joined-settings-report.py"
+POLICY = b'{"format":1,"settings_instance_continuity":true}\n'
+MARKERS = {
+    "seed.qemu.log": "3b-app-result=seeded-r1",
+    "trial1.qemu.log": "3b-app-result=trial-request-sent-reply-not-read",
+    "rollback.qemu.log": "3b-app-result=fallback-replay-read-generation-ok",
+    "recovery.qemu.log": "3b-app-result=recovery-value-ok",
+}
+UPDATE_MARKERS = {
+    "seed.qemu.log": "update-selector-trial=selected journal-revision=2 entry=ozma-B+1-0.efi",
+    "rollback.qemu.log": "ozmad-update-transaction-fallback=applied-and-reopened active=active-A",
+    "rollback.qemu.log#fallback": "3b-counted-trial-fallback-detected=yes",
+}
+CORRELATION = {
+    "log_artifact": "rollback.qemu.log",
+    "log_marker": "3b-fallback-boot-claim=",
+    "active_generation": "active-A",
+    "activation_transition": "activation-A-B-test",
+    "rollback_transition": "rollback-B-A-test",
+    "rollback_receipt": "qemu-3b-fallback-A-after-B",
+    "qualification": "test-signed-model-only",
+}
+
+
+def sample_claim():
+    evidence = {"mesh": "test-evidence", "id": "fallback-A-measurement"}
+    digest_a, digest_b = "a" * 64, "b" * 64
+    return {
+        "claim": {"status": "appraised", "mode": "protected"},
+        "appraisal": {"evidence": [evidence]},
+        "generations": [
+            {"id": "active-A", "role": "active", "digest": f"sha256:{digest_a}", "bootEvidence": [evidence]},
+            {"id": "trial-B", "role": "standby", "digest": f"sha256:{digest_b}"},
+        ],
+        "transitions": [
+            {"id": "activation-A-B-test", "kind": "activation", "from": {"generation": "active-A"}, "to": {"generation": "trial-B"}},
+            {"id": "rollback-B-A-test", "kind": "rollback", "from": {"generation": "trial-B"}, "to": {"generation": "active-A"}, "rollbackReason": "synthetic trial health rejection", "receipts": [{"id": "qemu-3b-fallback-A-after-B"}]},
+        ],
+        "limitations": ["no independent appraisal or production authority"],
+    }
+
+
+def cpio_entry(name: str, mode: int, content: bytes = b"") -> bytes:
+    fields = [1, mode, 0, 0, 1, 0, len(content), 0, 0, 0, 0, len(name) + 1, 0]
+    header = b"070701" + b"".join(f"{value:08x}".encode() for value in fields)
+    result = header + name.encode() + b"\0"
+    result += b"\0" * ((-len(result)) % 4)
+    result += content
+    result += b"\0" * ((-len(content)) % 4)
+    return result
+
+
+class JoinedSettingsReportTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="ozma-3b-report-test-")
+        self.base = pathlib.Path(self.temp.name)
+        self.policy_path = self.base / "settings-continuity-policy.json"
+        self.policy_path.write_bytes(POLICY)
+        self.runner = self.base / "runner.sh"
+        self.runner.write_text("test runner input\n")
+        initrd = b"".join(
+            [
+                cpio_entry("etc", 0o040755),
+                cpio_entry("etc/ozma", 0o040755),
+                cpio_entry("etc/ozma/settings-continuity-policy.json", 0o100600, POLICY),
+                cpio_entry("TRAILER!!!", 0),
+            ]
+        )
+        self.report = {
+            "report_version": 1,
+            "result": "passed",
+            "source": {"runner": self.record(self.runner)},
+            "inputs": {"settings_continuity_core_policy": {**self.record(self.policy_path), "guest_owner_uid": 0, "guest_mode": "0600"}},
+            "artifacts": {},
+            "phase_results": [{"result": "passed"} for _ in range(4)],
+            "fallback_boot_claim": CORRELATION,
+        }
+        self.outcome = {
+            "report_version": 1,
+            "classification": "development-only",
+            "qualification": "none",
+            "journal_revision": 3,
+            "active_generation": "active-A",
+            "active_artifact_sha256": "a" * 64,
+            "trial_outcome": {
+                "generation_id": "trial-B",
+                "artifact_sha256": "b" * 64,
+                "decision": "health_rejected",
+                "boot_attempt_id": CORRELATION["rollback_receipt"],
+            },
+        }
+        outcome_line = json.dumps(self.outcome, separators=(",", ":"))
+        self.report["update_transaction_outcome"] = {
+            "log_artifact": "rollback.qemu.log",
+            "log_marker": "3b-update-outcome=",
+            "report_sha256": hashlib.sha256(outcome_line.encode()).hexdigest(),
+            "active_generation": "active-A",
+            "active_artifact_sha256": "a" * 64,
+            "trial_generation": "trial-B",
+            "trial_artifact_sha256": "b" * 64,
+            "decision": "health_rejected",
+            "boot_attempt_id": CORRELATION["rollback_receipt"],
+            "journal_revision": 3,
+            "classification": "development-only",
+            "qualification": "none",
+        }
+        for name in ("A-active.initrd", "B-trial-write.initrd", "recovery-verify.initrd"):
+            path = self.base / name
+            path.write_bytes(initrd)
+            self.report["artifacts"][name] = self.record(path)
+        for name in ("apps-A.json", "apps-B.json", "apps-recovery.json"):
+            path = self.base / name
+            path.write_text(json.dumps({"apps": [{"settings": {"instance_continuity_authorized": True}}]}))
+            self.report["artifacts"][name] = self.record(path)
+        for name, marker in MARKERS.items():
+            path = self.base / name
+            content = marker + "\n"
+            if name in UPDATE_MARKERS:
+                content += UPDATE_MARKERS[name] + "\n"
+            if name == "rollback.qemu.log":
+                content += "3b-counted-trial-fallback-detected=yes\n"
+                content += "3b-update-outcome=" + outcome_line + "\n"
+                content += CORRELATION["log_marker"] + json.dumps(sample_claim(), separators=(",", ":")) + "\n"
+            path.write_text(content)
+            self.report["artifacts"][name] = self.record(path)
+        self.report["artifacts"]["settings-continuity-policy.json"] = self.record(self.policy_path)
+        self.report_path = self.base / "report.json"
+        self.save_report()
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    @staticmethod
+    def record(path: pathlib.Path) -> dict:
+        data = path.read_bytes()
+        return {"path": path.name, "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+    def save_report(self):
+        self.report_path.write_text(json.dumps(self.report))
+
+    def validate(self):
+        return subprocess.run(["python3", str(VALIDATOR), str(self.report_path)], text=True, capture_output=True)
+
+    def test_accepts_valid_dual_opt_in_evidence(self):
+        result = self.validate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rejects_missing_core_policy_reference(self):
+        del self.report["inputs"]["settings_continuity_core_policy"]
+        self.save_report()
+        self.assertNotEqual(self.validate().returncode, 0)
+
+    def test_rejects_tampered_core_policy(self):
+        self.policy_path.write_text('{"format":1,"settings_instance_continuity":false}\n')
+        self.assertNotEqual(self.validate().returncode, 0)
+
+    def test_rejects_missing_phase_marker(self):
+        log = self.base / "recovery.qemu.log"
+        log.write_text("guest timed out\n")
+        self.report["artifacts"][log.name] = self.record(log)
+        self.save_report()
+        self.assertNotEqual(self.validate().returncode, 0)
+
+    def test_rejects_missing_update_transaction_lifecycle_marker(self):
+        log = self.base / "seed.qemu.log"
+        log.write_text(MARKERS[log.name] + "\n")
+        self.report["artifacts"][log.name] = self.record(log)
+        self.save_report()
+        result = self.validate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("UpdateTransaction lifecycle marker", result.stderr)
+
+    def test_rejects_claim_not_bound_to_active_a(self):
+        log = self.base / "rollback.qemu.log"
+        log.write_text(MARKERS[log.name] + "\n" + CORRELATION["log_marker"] + json.dumps({**sample_claim(), "generations": [{"id": "B", "role": "active"}]}) + "\n")
+        self.report["artifacts"][log.name] = self.record(log)
+        self.save_report()
+        self.assertNotEqual(self.validate().returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

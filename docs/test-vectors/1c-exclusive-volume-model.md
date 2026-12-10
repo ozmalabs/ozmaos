@@ -1,9 +1,10 @@
 # Task 1C: exclusive-volume model vectors
 
-**Status:** model specification and bounded test vectors; not an executable
-backend or a fencing qualification. This repository remains architecture/docs
-only, so these vectors deliberately do not introduce production code or a fake
-that could be mistaken for real storage support.
+**Status:** the specification is exercised by a local synthetic Rust model
+under `core/ozmad/src/model/exclusive_volume_model.rs`, compiled only in the
+test harness. The model passes the vectors as part of `cargo test -p ozmad`;
+it is not a storage backend or fencing qualification. It is deliberately not
+wired into runtime paths and cannot be used to claim shared-storage support.
 
 These vectors map to task **1C — Model one exclusive volume** in
 [`reference-build-tasks.md`](../reference-build-tasks.md#bounded-tasks), specifically
@@ -15,6 +16,27 @@ does not replace this backend oracle. A `prepared`, `cutover`, or `released`
 receipt is not by itself proof that an old fencing epoch is rejected or that its
 effects have drained. An implementation of this model may claim only
 `model-tested`.
+
+The test harness now joins `GenerationManager::verify_transition_receipt` to the
+transfer model. Only the exact `Cutover` disposition can satisfy the receipt
+side of that join; independent epoch proof, rejection of existing and newly
+opened stale handles, and effect drain remain mandatory. Lost-reply recovery
+reopens the provider and inspects/replays the same request. `Prepared`,
+`Released`, and receipt-only `Cutover` states all leave ownership held. This is
+test-only model composition and does not create a runtime storage adapter.
+
+The library also exposes `core/ozmad/src/local_volume_fence.rs`, a bounded
+single-host file-backed epoch gate for reference-adapter experiments. It
+serializes token checks and token advancement with `flock`, publishes each
+strictly increasing epoch using file sync, rename, and parent-directory sync,
+and can run a local write callback while holding the same lock. Its focused
+tests reopen the journal and confirm an old writer is denied and its callback
+does not run after advancing epoch 7 to 8. A concurrent regression test holds
+an admitted callback open while another handle advances the epoch; advancement
+must wait for the callback to finish, after which the old token is denied.
+This is an adapter primitive only: all effects must pass through the callback,
+and it cannot revoke external handles, distributed writers, or effects outside
+the process/API boundary.
 
 ## Reference state and rules
 
@@ -67,22 +89,25 @@ expiry boundary.
 
 ## Bounded test obligations
 
-A model harness exists at
+An external model harness exists at
 [`ozmalabs/ozmaos` branch `task/deterministic-vector-harness`](https://github.com/ozmalabs/ozmaos/tree/task/deterministic-vector-harness)
 (reviewed commit `2148180`). It currently passes **21 model-only tests** for 1C
-and 1D. The 1C tests implement aliases, expiry/fence/drain, lost fence
-acknowledgement, partition, stale issuer restore, capacity accounting and
-bounded transition-order enumeration. This is synthetic model evidence only;
-the executable does not implement the SDK generation-management service receipt
-contract or qualify a backend. Extend the harness with receipt operations and
-the receipt/backend cross-check vectors above before claiming 1C receipt
-conformance.
+and 1D. This checkout now has its own test-only model and vectors. The local
+synthetic model tracks scoped request IDs, operation dispositions, and
+independent backend proof as separate inputs; it does not implement the SDK
+generation-management service receipt contract or qualify a backend. SDK
+receipt conformance still requires the shared contract vectors and a qualified
+provider.
 
-The bounded transition enumerator currently tests every sequence of lengths 0
-through 6 inclusive over seven event types (`expiry`, `fence`, `ack_loss`,
-`partition`, `reconnect`, `restore`, `drain`), checking each transition prefix.
-Keep this exact bound explicit or revise both oracle and harness together. For
-every enumerated state assert the safety invariant:
+The bounded transition enumerator tests every sequence of lengths 0 through 6
+inclusive over ten event types (`expiry`, `handoff_request`, `fence`,
+`ack_loss`, `partition`, `reconnect`, `restore`, `drain`, `backend_proof`,
+`transfer_attempt`), checking each transition prefix. This is 1,111,111 event
+sequences including the empty sequence. The order permits successful paths such
+as expiry → handoff request → fence → drain → backend proof/reconcile → transfer
+attempt, and also attempts transfer before the required evidence exists. Keep
+this exact bound and event set explicit or revise both oracle and harness
+together. For every enumerated state assert the safety invariant:
 
 ```text
 new_owner_granted => backend_rejects_old_epoch_on_existing_and_new_handles
@@ -96,4 +121,14 @@ filesystem semantics, or concurrent distributed authorities. The model also
 does not establish generation-service receipt durability, authenticated binding
 scope, or native provider conformance; those need their own shared vectors and
 host/backend evidence.
-No filesystem, device, network, QUIC, or platform implementation is in scope.
+
+The local focused composition test now joins a reopened `LocalVolumeFence` to
+the durable `GenerationManager` cutover path. It advances the local epoch,
+reopens the fence, verifies that a callback using the old token runs no effect,
+and supplies that epoch observation to the transfer model. A cutover receipt
+and epoch proof still leave the reservation held while an old effect is
+pending; only after the modeled drain does the new owner receive the epoch and
+successfully use the callback guard. This is local single-host test evidence.
+It covers only operations routed through the epoch callback and does not
+revoke arbitrary handles, prove filesystem/device enforcement, survive physical
+power loss, or establish distributed fencing or SDK receipt conformance.

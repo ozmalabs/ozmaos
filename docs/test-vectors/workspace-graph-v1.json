@@ -1,0 +1,64 @@
+{
+  "vector_version": 1,
+  "identity_key": "2d199c706d83f676b36f44d61c6d0f6a0446e531ab3903ead519e879775fdaa5",
+  "canonical_json": "{\"version\":1,\"items\":[{\"identity\":{\"provider_id\":\"m365\",\"tenant_id\":\"tenant-a\",\"library_id\":\"drive-a\",\"item_id\":\"item-42\",\"revision\":\"etag-7\"},\"capabilities\":[\"read\",\"search\",\"native_edit\",\"export_copy\"],\"display_name\":\"Quarterly Plan\"}],\"bindings\":[{\"binding_id\":\"link-editor\",\"item_key\":\"2d199c706d83f676b36f44d61c6d0f6a0446e531ab3903ead519e879775fdaa5\",\"principal_scope\":\"user-a\",\"operations\":[\"read\",\"native_edit\"]},{\"binding_id\":\"link-export\",\"item_key\":\"2d199c706d83f676b36f44d61c6d0f6a0446e531ab3903ead519e879775fdaa5\",\"principal_scope\":\"user-a\",\"operations\":[\"read\",\"export_copy\"]},{\"binding_id\":\"link-search\",\"item_key\":\"2d199c706d83f676b36f44d61c6d0f6a0446e531ab3903ead519e879775fdaa5\",\"principal_scope\":\"team-a\",\"operations\":[\"search\"]}],\"search_hits\":[{\"binding_id\":\"link-search\",\"item_key\":\"2d199c706d83f676b36f44d61c6d0f6a0446e531ab3903ead519e879775fdaa5\",\"revision\":\"etag-7\",\"title\":\"Quarterly Plan\",\"snippet\":\"Summary only\"}]}",
+  "canonical_sha256": "d060c667f7959cc9477578a6d7209f2393b40fb5cef2f8ee51764c4f324497e3",
+  "graph": {
+    "version": 1,
+    "items": [
+      {
+        "identity": {
+          "provider_id": "m365",
+          "tenant_id": "tenant-a",
+          "library_id": "drive-a",
+          "item_id": "item-42",
+          "revision": "etag-7"
+        },
+        "capabilities": [
+          "read",
+          "search",
+          "native_edit",
+          "export_copy"
+        ],
+        "display_name": "Quarterly Plan"
+      }
+    ],
+    "bindings": [
+      {
+        "binding_id": "link-editor",
+        "item_key": "2d199c706d83f676b36f44d61c6d0f6a0446e531ab3903ead519e879775fdaa5",
+        "principal_scope": "user-a",
+        "operations": [
+          "read",
+          "native_edit"
+        ]
+      },
+      {
+        "binding_id": "link-export",
+        "item_key": "2d199c706d83f676b36f44d61c6d0f6a0446e531ab3903ead519e879775fdaa5",
+        "principal_scope": "user-a",
+        "operations": [
+          "read",
+          "export_copy"
+        ]
+      },
+      {
+        "binding_id": "link-search",
+        "item_key": "2d199c706d83f676b36f44d61c6d0f6a0446e531ab3903ead519e879775fdaa5",
+        "principal_scope": "team-a",
+        "operations": [
+          "search"
+        ]
+      }
+    ],
+    "search_hits": [
+      {
+        "binding_id": "link-search",
+        "item_key": "2d199c706d83f676b36f44d61c6d0f6a0446e531ab3903ead519e879775fdaa5",
+        "revision": "etag-7",
+        "title": "Quarterly Plan",
+        "snippet": "Summary only"
+      }
+    ]
+  }
+}

@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Run storage vectors, local recoverability, and cache lifecycle checks.
+
+This development runner exercises the checked-in provider vector against the
+Python SQLite reference and Rust LocalItemStore, focused reopen/publication
+selectors, and local checkpoint-target recovery selectors when a distinct
+/dev/shm mount is available. It does not qualify production storage, hardware,
+or distributed fencing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CARGO_COUNT = re.compile(r"^running (\d+) tests?$", re.MULTILINE)
+PYTHON_COUNT = re.compile(r"^Ran (\d+) tests?(?:\s+in\b.*)?$", re.MULTILINE)
+
+
+def selected_count(kind: str, output: str) -> int:
+    """Return selected test count across cargo or unittest output."""
+    pattern = CARGO_COUNT if kind == "cargo" else PYTHON_COUNT
+    return sum(int(value) for value in pattern.findall(output))
+
+
+def run_check(
+    label: str,
+    command: list[str],
+    records: list[dict[str, object]],
+    test_kind: str | None = None,
+) -> None:
+    print(f"== {label}: {' '.join(command)} ==", flush=True)
+    environment = os.environ.copy()
+    if test_kind == "python":
+        provider_path = str(ROOT / "providers")
+        existing = environment.get("PYTHONPATH")
+        environment["PYTHONPATH"] = (
+            provider_path if not existing else provider_path + os.pathsep + existing
+        )
+    result = subprocess.run(
+        command,
+        cwd=ROOT,
+        env=environment,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    if result.stdout:
+        print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
+    if result.returncode:
+        raise SystemExit(f"{label}: command exited with {result.returncode}")
+
+    record: dict[str, object] = {
+        "label": label,
+        "command": command,
+        "exit_code": result.returncode,
+        "result": "passed",
+    }
+    if test_kind is not None:
+        count = selected_count(test_kind, result.stdout)
+        if count == 0:
+            raise SystemExit(f"{label}: selector matched zero tests")
+        record["tests_selected"] = count
+    records.append(record)
+
+
+def version(command: list[str]) -> str:
+    try:
+        result = subprocess.run(
+            command,
+            cwd=ROOT,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            check=False,
+        )
+    except OSError as error:
+        return f"unavailable: {error}"
+    return result.stdout.strip().splitlines()[0] if result.stdout.strip() else "unavailable"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report", type=Path, help="write a JSON run report to this path")
+    args = parser.parse_args()
+
+    records: list[dict[str, object]] = []
+    checks = [
+        (
+            "shared storage vector structure and semantics",
+            [sys.executable, "scripts/validate-storage-vectors.py"],
+            None,
+        ),
+        (
+            "SQLite reference consumes shared storage vector",
+            [
+                sys.executable,
+                "-m",
+                "unittest",
+                "providers.test_sqlite_reference.SqliteReferenceTests.test_shared_storage_vector_matches_sqlite_provider_observables",
+                "-v",
+            ],
+            "python",
+        ),
+        (
+            "Rust LocalItemStore consumes shared storage vector",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "ozmad",
+                "--lib",
+                "shared_storage_vector_matches_local_provider_observables",
+            ],
+            "cargo",
+        ),
+        (
+            "Rust SQLite runtime provider consumes shared storage vector",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "ozmad",
+                "--features",
+                "sqlite-provider",
+                "--lib",
+                "sqlite_provider_matches_shared_storage_vector_across_reopen",
+            ],
+            "cargo",
+        ),
+        (
+            "Rust process reopen and pinned-read behavior",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "ozmad",
+                "--lib",
+                "commits_cas_receipts_and_pinned_reads_across_reopen",
+            ],
+            "cargo",
+        ),
+        (
+            "Rust interrupted publication recovery",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "ozmad",
+                "--lib",
+                "put_publication_cut_matrix_recovers_receipt_or_allows_exact_retry",
+            ],
+            "cargo",
+        ),
+    ]
+    checkpoint_target_selectors = [
+        (
+            "checkpoint target rejects same-device writes",
+            "same_filesystem_is_rejected_before_target_writes",
+        ),
+        (
+            "checkpoint snapshots are monotonic and restore latest offline",
+            "separate_filesystem_target_keeps_monotonic_snapshots_and_restores_latest",
+        ),
+        (
+            "checkpoint target rejects stale watermarks",
+            "stale_watermark_is_rejected_without_publishing",
+        ),
+        (
+            "checkpoint target adopts verified interrupted publication on exact retry",
+            "exact_retry_adopts_verified_snapshot_left_before_receipt_commit",
+        ),
+        (
+            "checkpoint target rejects conflicting snapshots",
+            "conflicting_snapshot_at_same_watermark_is_not_adopted",
+        ),
+        (
+            "checkpoint restore refuses tampered input before publication",
+            "restore_refuses_a_modified_checkpoint_before_creating_destination",
+        ),
+        (
+            "checkpoint restore refuses symlink destinations and symlink parents",
+            "checkpoint_restore_rejects_existing_symlink_and_symlink_parent",
+        ),
+    ]
+    remote_origin_selectors = [
+        (
+            "HTTP origin fetches digest-addressed object bytes",
+            "http_origin_fetches_only_digest_addressed_identity_bytes",
+        ),
+        (
+            "HTTP origin denies missing objects, redirects, and digest mismatch",
+            "http_origin_maps_not_found_redirect_and_digest_mismatch",
+        ),
+        (
+            "HTTP origin bounds declared and streamed bodies and enforces timeout",
+            "http_origin_rejects_oversized_encoded_and_unbounded_body_responses",
+        ),
+        (
+            "HTTP origin rejects invalid base URIs and object addresses",
+            "http_origin_rejects_ambiguous_base_urls_and_digests",
+        ),
+    ]
+    http_transport_selectors = [
+        (
+            "FS9 native HTTP transport fetches public items and denies redirects",
+            "ureq_transport_fetches_public_item_with_identity_and_denies_redirects",
+        ),
+        (
+            "FS9 native HTTP transport refuses credentials and expired deadlines",
+            "ureq_public_transport_refuses_credentials_and_expired_deadlines",
+        ),
+        (
+            "FS9 native HTTP transport enforces deadline while reading body",
+            "ureq_transport_deadline_covers_body_reading",
+        ),
+    ]
+    residency_selectors = [
+        (
+            "residency eviction respects reservations held by other callers",
+            "another_callers_active_lease_protects_cache_entry_from_eviction",
+        ),
+        (
+            "scoped residency removal preserves origin and other-owner cache data",
+            "scoped_cache_removal_preserves_origin_and_other_owner_entry",
+        ),
+    ]
+    index_selectors = [
+        (
+            "metadata index isolates owner scope and reports stale snapshots",
+            "rebuild_is_owner_scoped_complete_and_reports_later_commits",
+        ),
+        (
+            "metadata index binds cursors to query and source scope",
+            "cursors_and_index_source_are_bound_and_limits_are_bounded",
+        ),
+        (
+            "metadata index rebuilds across bounded snapshot pages",
+            "rebuild_covers_multiple_bounded_snapshot_pages",
+        ),
+    ]
+    for label, selector in remote_origin_selectors:
+        checks.append(
+            (
+                label,
+                ["cargo", "test", "-p", "ozmad", "--lib", selector],
+                "cargo",
+            )
+        )
+    for label, selector in http_transport_selectors:
+        checks.append(
+            (
+                label,
+                ["cargo", "test", "-p", "ozmad", "--lib", selector],
+                "cargo",
+            )
+        )
+    for label, selector in residency_selectors:
+        checks.append(
+            (
+                label,
+                ["cargo", "test", "-p", "ozmad", "--lib", selector],
+                "cargo",
+            )
+        )
+    for label, selector in index_selectors:
+        checks.append(
+            (
+                label,
+                ["cargo", "test", "-p", "ozmad", "--lib", selector],
+                "cargo",
+            )
+        )
+    target_mount = Path("/dev/shm")
+    checkpoint_target_available = (
+        sys.platform.startswith("linux")
+        and target_mount.is_dir()
+        and os.stat("/tmp").st_dev != os.stat(target_mount).st_dev
+    )
+    if checkpoint_target_available:
+        for label, selector in checkpoint_target_selectors:
+            checks.append(
+                (
+                    label,
+                    ["cargo", "test", "-p", "ozmad", "--lib", selector],
+                    "cargo",
+                )
+            )
+    for label, command, test_kind in checks:
+        run_check(label, command, records, test_kind)
+    if not checkpoint_target_available:
+        records.append(
+            {
+                "label": "local checkpoint target selectors",
+                "result": "skipped",
+                "reason": "/dev/shm is unavailable or shares the /tmp device",
+            }
+        )
+
+    vector_path = "docs/test-vectors/storage-provider-v1.json"
+    report = {
+        "report_version": 1,
+        "classification": "development-storage-conformance",
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "environment": {
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "rustc": version(["rustc", "--version"]),
+            "cargo": version(["cargo", "--version"]),
+        },
+        "inputs": {
+            vector_path: hashlib.sha256((ROOT / vector_path).read_bytes()).hexdigest(),
+            "providers/sqlite_reference.py": hashlib.sha256(
+                (ROOT / "providers/sqlite_reference.py").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/ozmafs.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/ozmafs.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/sqlite_item_store.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/sqlite_item_store.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/ozmafs_checkpoint_target.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/ozmafs_checkpoint_target.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/ozmafs_remote_origin.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/ozmafs_remote_origin.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/ozmafs_http.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/ozmafs_http.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/ozmafs_residency.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/ozmafs_residency.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/ozmafs_index.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/ozmafs_index.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/Cargo.toml": hashlib.sha256(
+                (ROOT / "core/ozmad/Cargo.toml").read_bytes()
+            ).hexdigest(),
+            "Cargo.lock": hashlib.sha256((ROOT / "Cargo.lock").read_bytes()).hexdigest(),
+            "scripts/run-storage-conformance.py": hashlib.sha256(
+                (ROOT / "scripts/run-storage-conformance.py").read_bytes()
+            ).hexdigest(),
+        },
+        "checks": records,
+        "limitations": [
+            "The Rust SQLite provider is opt-in and uses local process-crash evidence; it is not a production or distributed provider qualification.",
+            "Rust tests exercise LocalItemStore and injected publication-cut boundaries; they do not prove power-loss durability.",
+            "This runner does not test provider discovery, distributed fencing, hardware device loss, broker authorization, or production topology behavior.",
+            "The Python SQLite reference and Rust providers retain different conflict-receipt behavior; the shared vector compares common committed/replay/conflict state, while the Rust SQLite selector additionally verifies its durable conflict receipt.",
+            "When available, /dev/shm provides a separate local mount on the same host only; its tests do not prove an independent physical failure domain or power-loss durability.",
+            "Checkpoint target journals are private but unauthenticated; remote origin authorization, Git/LFS/submodule recovery, and production backup-watermark policy remain unqualified.",
+            "HTTP-origin tests use an unauthenticated loopback fake; HTTPS system trust/hostname validation is configured but public CA, DNS, certificate rotation, proxy, and peer-identity pinning behavior are not exercised.",
+            "The HTTP adapter has no credentials, retries, cancellation API, remote receipt, mutable refs, write authority, or fencing semantics.",
+            "The FS9 native HTTP transport is tested against an unauthenticated HTTP loopback only; HTTPS certificate validation is configured but public CA/DNS behavior is unqualified. It refuses credentialed requests because no host credential resolver is integrated.",
+            "Residency lifecycle selectors use a volatile host-local cache and LocalItemStore; they do not establish offline availability, persistent cache continuity, remote fetching, or production quota isolation.",
+            "Metadata-index selectors exercise owner isolation, cursor/source binding, stale-watermark reporting, and bounded paging against a local store; they do not establish broker authorization, independent leakage resistance, persistent index behavior, or cross-provider equivalence.",
+        ],
+    }
+    serialized = json.dumps(report, indent=2) + "\n"
+    if args.report:
+        destination = args.report if args.report.is_absolute() else ROOT / args.report
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(serialized, encoding="utf-8")
+        print(f"storage conformance report written: {destination}")
+    passed_count = sum(record.get("result") == "passed" for record in records)
+    skipped_count = sum(record.get("result") == "skipped" for record in records)
+    summary = f"storage conformance passed: {passed_count} checks"
+    if skipped_count:
+        summary += f"; skipped: {skipped_count}"
+    print(summary)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

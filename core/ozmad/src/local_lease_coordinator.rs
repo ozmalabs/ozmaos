@@ -1,0 +1,533 @@
+//! Local coordinator joining durable resource leases to backend start/fence.
+//!
+//! A grant is persisted before backend start. Stop first persists a fencing
+//! command, and capacity is released only after the backend acknowledges the
+//! newer token and effect drain. This is a local integration contract: the
+//! backend must provide the actual process-tree fence and drain semantics.
+
+use crate::native_process::NativeProcessBackend;
+use crate::placement_model::ResourceVector;
+use crate::resource_graph_lease::{
+    DurableResourceGraphLeaseModel, FenceAcknowledgement, FenceCommand, ResourceGraphJournalError,
+    ResourceLease, ResourceLeaseError, ResourceLeaseRequest,
+};
+use crate::workload::{
+    effective_requirements, BackendKind, DesiredPhase, ObservedPhase, WorkloadBackend,
+    WorkloadDesired, WorkloadId, WorkloadRequirements,
+};
+
+pub trait LocalLeaseBackend {
+    /// Must be idempotent for the same durable lease ID and token. An error is
+    /// ambiguous: the start may have taken effect, so its reservation remains.
+    fn start(&mut self, lease: &ResourceLease) -> Result<(), String>;
+
+    /// Fence and drain the exact lease. `None` means state is still uncertain;
+    /// an acknowledgement is trusted only after the graph validates node and
+    /// monotonic token fields.
+    fn fence_and_drain(
+        &mut self,
+        lease: &ResourceLease,
+        command: &FenceCommand,
+    ) -> Result<Option<FenceAcknowledgement>, String>;
+}
+
+/// Adapter for the local native process backend. Starts are accepted only
+/// when that backend reports hard process-tree containment (the cgroup mode);
+/// best-effort process-group mode cannot satisfy a compute lease. Stop is
+/// acknowledged only after durable apply succeeds and inspect reports the
+/// exact stopped fence revision.
+pub struct NativeProcessLeaseBackend<'a> {
+    backend: &'a mut NativeProcessBackend,
+}
+
+impl<'a> NativeProcessLeaseBackend<'a> {
+    pub fn new(backend: &'a mut NativeProcessBackend) -> Self {
+        Self { backend }
+    }
+
+    fn desired(
+        lease: &ResourceLease,
+        revision: u64,
+        phase: DesiredPhase,
+    ) -> Result<WorkloadDesired, String> {
+        let id = WorkloadId::parse(lease.lease_id.clone()).map_err(|error| error.to_string())?;
+        let desired = WorkloadDesired {
+            id,
+            revision,
+            backend: BackendKind::NativeProcess,
+            phase,
+            artifact_digest: lease.workload_digest.clone(),
+            requirements: WorkloadRequirements::default(),
+            admission_reservation_id: Some(lease.lease_id.clone()),
+        };
+        desired.validate().map_err(|error| error.to_string())?;
+        Ok(desired)
+    }
+}
+
+impl LocalLeaseBackend for NativeProcessLeaseBackend<'_> {
+    fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {
+        let desired = Self::desired(lease, lease.fencing_token, DesiredPhase::Running)?;
+        self.backend
+            .capabilities()
+            .check_requirements(&effective_requirements(&desired))
+            .map_err(|error| error.to_string())?;
+        self.backend
+            .apply(&desired)
+            .map_err(|error| error.to_string())?;
+        let observed = self
+            .backend
+            .inspect(&desired.id)
+            .map_err(|error| error.to_string())?;
+        if observed.phase == ObservedPhase::Running
+            && observed.applied_revision == Some(desired.revision)
+        {
+            Ok(())
+        } else {
+            Err("native process start is not durably observed at the lease revision".into())
+        }
+    }
+
+    fn fence_and_drain(
+        &mut self,
+        lease: &ResourceLease,
+        command: &FenceCommand,
+    ) -> Result<Option<FenceAcknowledgement>, String> {
+        if command.lease_id != lease.lease_id
+            || command.node_id != lease.node_id
+            || command.previous_token != lease.fencing_token
+            || command.required_token <= command.previous_token
+        {
+            return Err("native process fence does not match the lease".into());
+        }
+        let desired = Self::desired(lease, command.required_token, DesiredPhase::Stopped)?;
+        // An apply error is ambiguous and must never be converted into a
+        // drain acknowledgement, even if a later in-memory inspect looks stopped.
+        self.backend
+            .apply(&desired)
+            .map_err(|error| error.to_string())?;
+        let observed = self
+            .backend
+            .inspect(&desired.id)
+            .map_err(|error| error.to_string())?;
+        if observed.phase == ObservedPhase::Stopped
+            && observed.applied_revision == Some(command.required_token)
+        {
+            Ok(Some(FenceAcknowledgement {
+                node_id: command.node_id.clone(),
+                accepted_token: command.required_token,
+                outstanding_effects_drained: true,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopDisposition {
+    Released,
+    PendingFenceOrDrain,
+}
+
+#[derive(Debug)]
+pub enum LocalLeaseCoordinatorError {
+    Journal(ResourceGraphJournalError),
+    Backend(String),
+    LeaseNotActive,
+}
+
+impl std::fmt::Display for LocalLeaseCoordinatorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Journal(error) => write!(f, "local resource lease operation failed: {error}"),
+            Self::Backend(error) => write!(f, "local lease backend operation failed: {error}"),
+            Self::LeaseNotActive => write!(f, "resource lease does not authorize start"),
+        }
+    }
+}
+
+impl std::error::Error for LocalLeaseCoordinatorError {}
+impl From<ResourceGraphJournalError> for LocalLeaseCoordinatorError {
+    fn from(value: ResourceGraphJournalError) -> Self {
+        Self::Journal(value)
+    }
+}
+
+pub struct LocalLeaseCoordinator {
+    leases: DurableResourceGraphLeaseModel,
+}
+
+impl LocalLeaseCoordinator {
+    pub fn new(leases: DurableResourceGraphLeaseModel) -> Self {
+        Self { leases }
+    }
+
+    /// Persist admission and the idempotency receipt before invoking the
+    /// backend. A backend error deliberately leaves the reservation held.
+    pub fn submit<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        request: ResourceLeaseRequest,
+        now_ms: u64,
+        max_observation_age_ms: u64,
+    ) -> Result<ResourceLease, LocalLeaseCoordinatorError> {
+        let lease = self.reserve(request, now_ms, max_observation_age_ms)?;
+        self.start_reserved(backend, &lease.lease_id, now_ms)
+    }
+
+    pub fn submit_on_node<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        request: ResourceLeaseRequest,
+        target_node: &str,
+        now_ms: u64,
+        max_observation_age_ms: u64,
+    ) -> Result<ResourceLease, LocalLeaseCoordinatorError> {
+        let lease = self.reserve_on_node(request, target_node, now_ms, max_observation_age_ms)?;
+        self.start_reserved(backend, &lease.lease_id, now_ms)
+    }
+
+    pub fn reserve(
+        &mut self,
+        request: ResourceLeaseRequest,
+        now_ms: u64,
+        max_observation_age_ms: u64,
+    ) -> Result<ResourceLease, LocalLeaseCoordinatorError> {
+        self.leases
+            .grant(request, now_ms, max_observation_age_ms)
+            .map_err(Into::into)
+    }
+
+    pub fn reserve_on_node(
+        &mut self,
+        request: ResourceLeaseRequest,
+        target_node: &str,
+        now_ms: u64,
+        max_observation_age_ms: u64,
+    ) -> Result<ResourceLease, LocalLeaseCoordinatorError> {
+        self.leases
+            .grant_on_node(request, target_node, now_ms, max_observation_age_ms)
+            .map_err(Into::into)
+    }
+
+    /// Start only an active, unexpired lease that permits `start`. The exact
+    /// durable lease is loaded internally; callers cannot substitute fields.
+    pub fn start_reserved<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        lease_id: &str,
+        now_ms: u64,
+    ) -> Result<ResourceLease, LocalLeaseCoordinatorError> {
+        let lease =
+            self.leases
+                .lease(lease_id)
+                .cloned()
+                .ok_or(LocalLeaseCoordinatorError::Journal(
+                    ResourceGraphJournalError::Model(ResourceLeaseError::LeaseNotFound),
+                ))?;
+        if !self.leases.authorize(
+            &lease.lease_id,
+            &lease.node_id,
+            lease.fencing_token,
+            "start",
+            now_ms,
+        ) {
+            return Err(LocalLeaseCoordinatorError::LeaseNotActive);
+        }
+        backend
+            .start(&lease)
+            .map_err(LocalLeaseCoordinatorError::Backend)?;
+        Ok(lease)
+    }
+
+    /// Persist fencing intent before effecting backend termination. Uncertain
+    /// backend state or an invalid acknowledgement keeps the lease reserved.
+    pub fn stop<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        lease_id: &str,
+        now_ms: u64,
+    ) -> Result<StopDisposition, LocalLeaseCoordinatorError> {
+        let command = self.leases.begin_fence(lease_id, now_ms)?;
+        let lease = self.leases.lease(lease_id).cloned().ok_or({
+            LocalLeaseCoordinatorError::Journal(ResourceGraphJournalError::Model(
+                ResourceLeaseError::LeaseNotFound,
+            ))
+        })?;
+        let Some(acknowledgement) = backend
+            .fence_and_drain(&lease, &command)
+            .map_err(LocalLeaseCoordinatorError::Backend)?
+        else {
+            return Ok(StopDisposition::PendingFenceOrDrain);
+        };
+        if self.leases.confirm_fence(&command, &acknowledgement)? {
+            Ok(StopDisposition::Released)
+        } else {
+            Ok(StopDisposition::PendingFenceOrDrain)
+        }
+    }
+
+    pub fn authorize(
+        &self,
+        lease_id: &str,
+        node_id: &str,
+        fencing_token: u64,
+        operation: &str,
+        now_ms: u64,
+    ) -> bool {
+        self.leases
+            .authorize(lease_id, node_id, fencing_token, operation, now_ms)
+    }
+
+    pub fn held_capacity(&self, node_id: &str) -> Option<ResourceVector> {
+        self.leases.held_capacity(node_id)
+    }
+
+    pub fn lease(&self, lease_id: &str) -> Option<&ResourceLease> {
+        self.leases.lease(lease_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::native_process::{ArtifactRegistry, NativeProcessBackend, RegisteredArtifact};
+    use crate::resource_graph_lease::{DurableResourceGraphLeaseModel, ResourceBudgetObservation};
+    use crate::resource_graph_lease::{LeasePhase, ResourceLease};
+    use crate::workload::{ObservedPhase, WorkloadBackend, WorkloadId};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct FakeBackend {
+        running: BTreeSet<String>,
+        uncertain_fences: usize,
+        wrong_node_ack: bool,
+        start_error_after_effect: bool,
+        fence_calls: Vec<FenceCommand>,
+    }
+
+    impl LocalLeaseBackend for FakeBackend {
+        fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {
+            self.running.insert(lease.lease_id.clone());
+            if self.start_error_after_effect {
+                self.start_error_after_effect = false;
+                return Err("start result uncertain".into());
+            }
+            Ok(())
+        }
+
+        fn fence_and_drain(
+            &mut self,
+            _lease: &ResourceLease,
+            command: &FenceCommand,
+        ) -> Result<Option<FenceAcknowledgement>, String> {
+            self.fence_calls.push(command.clone());
+            if self.uncertain_fences > 0 {
+                self.uncertain_fences -= 1;
+                return Ok(None);
+            }
+            self.running.remove(&command.lease_id);
+            Ok(Some(FenceAcknowledgement {
+                node_id: if self.wrong_node_ack {
+                    "other-node".into()
+                } else {
+                    command.node_id.clone()
+                },
+                accepted_token: command.required_token,
+                outstanding_effects_drained: true,
+            }))
+        }
+    }
+
+    fn temp_dir() -> std::path::PathBuf {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ozma-local-lease-coordinator-{}-{timestamp}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn capacity(cpu: u64, memory: u64, processes: u64) -> ResourceVector {
+        ResourceVector {
+            cpu_millis: cpu,
+            memory_bytes: memory,
+            process_count: processes,
+        }
+    }
+
+    fn request() -> ResourceLeaseRequest {
+        ResourceLeaseRequest {
+            request_id: "request-one".into(),
+            owner: "tenant.app".into(),
+            workload_digest: "a".repeat(64),
+            policy_digest: "b".repeat(64),
+            issuer: "local.authority".into(),
+            claim: capacity(400, 512, 4),
+            permitted_operations: ["start".into(), "stop".into()].into(),
+            ttl_ms: 100,
+        }
+    }
+
+    #[test]
+    fn native_process_adapter_rejects_best_effort_mode_before_start() {
+        let directory = temp_dir();
+        let executable = directory.join("safe-fixture.sh");
+        fs::write(&executable, b"#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o555)).unwrap();
+        let digest = format!("{:x}", Sha256::digest(fs::read(&executable).unwrap()));
+        let mut registry = ArtifactRegistry::new(unsafe { libc::geteuid() });
+        registry
+            .register(
+                RegisteredArtifact::new(digest.clone(), executable, vec![], Default::default())
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut backend =
+            NativeProcessBackend::open(directory.join("native-journal.json"), registry).unwrap();
+        let lease = ResourceLease {
+            lease_id: "lease-1".into(),
+            request_id: "request-one".into(),
+            owner: "tenant.app".into(),
+            workload_digest: digest,
+            policy_digest: "b".repeat(64),
+            issuer: "authority.test".into(),
+            node_id: "node-a".into(),
+            claim: capacity(100, 128, 1),
+            permitted_operations: ["start".into(), "stop".into()].into(),
+            issued_at_ms: 1,
+            expires_at_ms: 100,
+            fencing_token: 1,
+            phase: LeasePhase::Active,
+        };
+        {
+            let mut adapter = NativeProcessLeaseBackend::new(&mut backend);
+            assert!(matches!(
+                adapter.start(&lease),
+                Err(message) if message.contains("ProcessTreeContainment")
+            ));
+        }
+        let observed = backend
+            .inspect(&WorkloadId::parse("lease-1").unwrap())
+            .unwrap();
+        assert_eq!(observed.phase, ObservedPhase::Absent);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn open_graph(path: &std::path::Path) -> DurableResourceGraphLeaseModel {
+        let mut graph = crate::test_support::retry_fork_inherited_lock(
+            || DurableResourceGraphLeaseModel::open(path, unsafe { libc::geteuid() }, 8),
+            |error| matches!(error, ResourceGraphJournalError::Io(io) if io.kind() == std::io::ErrorKind::AddrInUse),
+        )
+        .unwrap();
+        if graph.held_capacity("node-a").is_none() {
+            graph
+                .observe_node(ResourceBudgetObservation {
+                    node_id: "node-a".into(),
+                    budget: capacity(1000, 1024, 10),
+                    observed_at_ms: 10,
+                })
+                .unwrap();
+        }
+        graph
+    }
+
+    #[test]
+    fn uncertain_termination_keeps_capacity_after_restart_until_drain_ack() {
+        let directory = temp_dir();
+        let journal_path = directory.join("leases.json");
+        let mut backend = FakeBackend {
+            uncertain_fences: 1,
+            ..FakeBackend::default()
+        };
+        let mut coordinator = LocalLeaseCoordinator::new(open_graph(&journal_path));
+        let lease = coordinator
+            .submit(&mut backend, request(), 10, 100)
+            .unwrap();
+        assert_eq!(
+            coordinator.held_capacity("node-a"),
+            Some(capacity(600, 512, 6))
+        );
+        assert_eq!(
+            coordinator
+                .stop(&mut backend, &lease.lease_id, 110)
+                .unwrap(),
+            StopDisposition::PendingFenceOrDrain
+        );
+        let first_command = backend.fence_calls[0].clone();
+        assert_eq!(
+            coordinator.held_capacity("node-a"),
+            Some(capacity(600, 512, 6))
+        );
+        drop(coordinator);
+
+        let mut coordinator = LocalLeaseCoordinator::new(open_graph(&journal_path));
+        assert_eq!(
+            coordinator
+                .stop(&mut backend, &lease.lease_id, 110)
+                .unwrap(),
+            StopDisposition::Released
+        );
+        assert_eq!(backend.fence_calls[1], first_command);
+        assert!(backend.running.is_empty());
+        assert_eq!(
+            coordinator.held_capacity("node-a"),
+            Some(capacity(1000, 1024, 10))
+        );
+        drop(coordinator);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_start_retry_reuses_durable_lease_and_bad_ack_never_releases() {
+        let directory = temp_dir();
+        let journal_path = directory.join("leases.json");
+        let mut backend = FakeBackend {
+            start_error_after_effect: true,
+            wrong_node_ack: true,
+            ..FakeBackend::default()
+        };
+        let mut coordinator = LocalLeaseCoordinator::new(open_graph(&journal_path));
+        assert!(matches!(
+            coordinator.submit(&mut backend, request(), 10, 100),
+            Err(LocalLeaseCoordinatorError::Backend(_))
+        ));
+        drop(coordinator);
+
+        let mut coordinator = LocalLeaseCoordinator::new(open_graph(&journal_path));
+        let lease = coordinator
+            .submit(&mut backend, request(), 10, 100)
+            .unwrap();
+        assert_eq!(lease.lease_id, "lease-1");
+        assert_eq!(backend.running, [lease.lease_id.clone()].into());
+        assert_eq!(
+            coordinator.stop(&mut backend, &lease.lease_id, 11).unwrap(),
+            StopDisposition::PendingFenceOrDrain
+        );
+        assert_eq!(
+            coordinator.held_capacity("node-a"),
+            Some(capacity(600, 512, 6))
+        );
+        backend.wrong_node_ack = false;
+        assert_eq!(
+            coordinator.stop(&mut backend, &lease.lease_id, 11).unwrap(),
+            StopDisposition::Released
+        );
+        drop(coordinator);
+        fs::remove_dir_all(directory).unwrap();
+    }
+}

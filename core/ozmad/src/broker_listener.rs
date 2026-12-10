@@ -1,0 +1,468 @@
+//! Credential-gated, serial Linux Unix-domain listener for the local broker.
+//!
+//! This module only manages transport and resource bounds. The injected
+//! authorizer must establish the peer-to-app/session binding; peer UID/PID by
+//! itself is not app identity. Requests are handled one at a time and client
+//! protocol/timeout errors do not terminate the listener.
+
+use crate::broker::{self, RequestAuthorizer, RequestHandler};
+use std::fs;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+const MAX_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const LINUX_SUN_PATH_MAX: usize = 108;
+
+pub struct BrokerListener {
+    listener: UnixListener,
+    _lock_file: File,
+    socket_path: PathBuf,
+    socket_device: u64,
+    socket_inode: u64,
+    client_timeout: Duration,
+}
+
+impl BrokerListener {
+    /// Bind a listener in an owned directory that other users can traverse
+    /// but cannot modify. The socket is connectable by local peers; the
+    /// injected authorizer must use kernel peer credentials before dispatch.
+    ///
+    /// The parent must be a real directory owned by this effective UID.
+    /// Group/other traversal is permitted, but read and write access are not.
+    /// A stale owned socket is removed; all other existing path types and
+    /// foreign-owned sockets are refused.
+    pub fn bind(path: impl AsRef<Path>, client_timeout: Duration) -> io::Result<Self> {
+        if client_timeout.is_zero() || client_timeout > MAX_CLIENT_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "client timeout must be between 1ns and 30s",
+            ));
+        }
+        let requested_path = path.as_ref();
+        let file_name = requested_path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "socket path has no filename")
+        })?;
+        let requested_parent = requested_path.parent().unwrap_or_else(|| Path::new("."));
+        let parent = fs::canonicalize(requested_parent)?;
+        let parent_metadata = fs::metadata(&parent)?;
+        validate_private_parent(&parent_metadata)?;
+        let socket_path = parent.join(file_name);
+        if socket_path.as_os_str().as_encoded_bytes().len() >= LINUX_SUN_PATH_MAX {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Unix socket path exceeds Linux sun_path limit",
+            ));
+        }
+
+        let lock_file = acquire_listener_lock(&socket_path)?;
+        remove_stale_owned_socket(&socket_path)?;
+        let listener = UnixListener::bind(&socket_path)?;
+        let identity = match socket_identity(&socket_path) {
+            Ok(identity) => identity,
+            Err(error) => {
+                drop(listener);
+                return Err(error);
+            }
+        };
+        if let Err(error) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666)) {
+            drop(listener);
+            remove_socket_if_identity(&socket_path, identity).ok();
+            return Err(error);
+        }
+        if let Err(error) = listener.set_nonblocking(true) {
+            drop(listener);
+            remove_socket_if_identity(&socket_path, identity).ok();
+            return Err(error);
+        }
+        Ok(Self {
+            listener,
+            _lock_file: lock_file,
+            socket_path,
+            socket_device: identity.device,
+            socket_inode: identity.inode,
+            client_timeout,
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Serve serially until `shutdown` is set. At most one accepted client is
+    /// read at a time; receiving and sending its complete frame share one
+    /// absolute deadline. The injected authorization and operation
+    /// implementations are reused for each accepted connection.
+    pub fn run<A, H>(
+        &self,
+        shutdown: &AtomicBool,
+        authorizer: &mut A,
+        handler: &mut H,
+    ) -> io::Result<()>
+    where
+        A: RequestAuthorizer,
+        H: RequestHandler<A::Context>,
+    {
+        while !shutdown.load(Ordering::Acquire) {
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    self.serve_client(&mut stream, authorizer, handler);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn serve_client<A, H>(&self, stream: &mut UnixStream, authorizer: &mut A, handler: &mut H)
+    where
+        A: RequestAuthorizer,
+        H: RequestHandler<A::Context>,
+    {
+        // Protocol errors and absolute client I/O deadlines are scoped to this connection.
+        // They must not let an unauthenticated peer stop the listener.
+        let _ = broker::serve_one_with_timeout(stream, self.client_timeout, authorizer, handler);
+    }
+}
+
+impl Drop for BrokerListener {
+    fn drop(&mut self) {
+        remove_socket_if_identity(
+            &self.socket_path,
+            SocketIdentity {
+                device: self.socket_device,
+                inode: self.socket_inode,
+            },
+        )
+        .ok();
+    }
+}
+
+fn validate_private_parent(metadata: &fs::Metadata) -> io::Result<()> {
+    let mode = metadata.mode();
+    if !metadata.is_dir()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || mode & 0o700 != 0o700
+        || mode & 0o066 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "broker socket parent must be owned and owner-writable; non-owners may only traverse it",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SocketIdentity {
+    device: u64,
+    inode: u64,
+}
+
+fn socket_identity(path: &Path) -> io::Result<SocketIdentity> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "broker path is not a socket owned by this effective UID",
+        ));
+    }
+    Ok(SocketIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    })
+}
+
+fn acquire_listener_lock(socket_path: &Path) -> io::Result<File> {
+    let mut lock_name = socket_path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket path has no filename"))?
+        .to_os_string();
+    lock_name.push(".lock");
+    let lock_path = socket_path.with_file_name(lock_name);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options.open(lock_path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "broker lock must be an owned private regular file",
+        ));
+    }
+    // SAFETY: `file` owns a valid descriptor; flock does not retain pointers.
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || error.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another broker listener holds the socket lock",
+            ));
+        }
+        return Err(error);
+    }
+    Ok(file)
+}
+
+fn remove_stale_owned_socket(path: &Path) -> io::Result<()> {
+    let identity = match socket_identity(path) {
+        Ok(identity) => identity,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+
+    match UnixStream::connect(path) {
+        Ok(stream) => {
+            drop(stream);
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "broker socket already has a live listener",
+            ));
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ECONNREFUSED) => {}
+        Err(error) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("broker socket liveness is unknown; refusing to unlink: {error}"),
+            ));
+        }
+    }
+
+    let current = socket_identity(path).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("broker socket changed during stale check: {error}"),
+        )
+    })?;
+    if current != identity {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "broker socket changed during stale check",
+        ));
+    }
+    remove_socket_if_identity(path, identity)
+}
+
+fn remove_socket_if_identity(path: &Path, identity: SocketIdentity) -> io::Result<()> {
+    let current = match socket_identity(path) {
+        Ok(identity) => identity,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if current != identity {
+        return Ok(());
+    }
+    fs::remove_file(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::{BrokerFault, BrokerRequest, Operation, PeerCredentials};
+    use serde_json::{json, Value};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    struct Deny;
+
+    impl RequestAuthorizer for Deny {
+        type Context = ();
+
+        fn authorize(
+            &mut self,
+            _: PeerCredentials,
+            _: &BrokerRequest,
+        ) -> Result<Self::Context, BrokerFault> {
+            Err(BrokerFault::Denied)
+        }
+    }
+
+    struct MustNotRun;
+
+    impl RequestHandler<()> for MustNotRun {
+        fn handle(&mut self, _: &(), _: &BrokerRequest) -> Result<Value, BrokerFault> {
+            panic!("denied request reached handler")
+        }
+    }
+
+    fn private_dir(label: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ozma-broker-listener-{label}-{}-{}",
+            unsafe { libc::geteuid() },
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn send_request(stream: &mut UnixStream) {
+        let request = BrokerRequest {
+            protocol_version: broker::PROTOCOL_VERSION,
+            request_id: "request-1".into(),
+            operation: Operation::SettingsPut,
+            payload: broker::StrictJson(json!({"key": "theme", "value": "x"})),
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+        stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&body).unwrap();
+    }
+
+    #[test]
+    fn binds_peer_connectable_socket_in_nonwritable_parent_and_removes_it_on_drop() {
+        let dir = private_dir("permissions");
+        let path = dir.join("broker.sock");
+        let listener = BrokerListener::bind(&path, Duration::from_millis(100)).unwrap();
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.file_type().is_socket());
+        assert_eq!(metadata.mode() & 0o777, 0o666);
+        drop(listener);
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn accepts_execute_only_parent_for_credential_gated_app_peers() {
+        let dir = private_dir("execute-parent");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o711)).unwrap();
+        let listener =
+            BrokerListener::bind(dir.join("broker.sock"), Duration::from_millis(100)).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(listener.socket_path()).unwrap().mode() & 0o777,
+            0o666
+        );
+        drop(listener);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_writable_parent() {
+        let dir = private_dir("public-parent");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o733)).unwrap();
+        assert_eq!(
+            BrokerListener::bind(dir.join("broker.sock"), Duration::from_millis(100))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_unlink_regular_file_at_socket_path() {
+        let dir = private_dir("regular-path");
+        let path = dir.join("broker.sock");
+        fs::write(&path, b"keep me").unwrap();
+        assert_eq!(
+            BrokerListener::bind(&path, Duration::from_millis(100))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"keep me");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removes_a_stale_socket_owned_by_current_user() {
+        let dir = private_dir("stale-socket");
+        let path = dir.join("broker.sock");
+        let stale = UnixListener::bind(&path).unwrap();
+        drop(stale);
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_socket());
+
+        let listener = BrokerListener::bind(&path, Duration::from_millis(100)).unwrap();
+        assert!(fs::symlink_metadata(&path).unwrap().file_type().is_socket());
+        drop(listener);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_second_bind_while_first_listener_is_active() {
+        let dir = private_dir("active-socket");
+        let path = dir.join("broker.sock");
+        let first = BrokerListener::bind(&path, Duration::from_millis(100)).unwrap();
+        let identity_before = socket_identity(&path).unwrap();
+        assert_eq!(
+            remove_stale_owned_socket(&path).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+
+        let error = BrokerListener::bind(&path, Duration::from_millis(100))
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(socket_identity(&path).unwrap(), identity_before);
+
+        drop(first);
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn serial_listener_survives_idle_timeout_denies_request_and_shuts_down() {
+        let dir = private_dir("serve");
+        let path = dir.join("broker.sock");
+        let listener = Arc::new(BrokerListener::bind(&path, Duration::from_millis(60)).unwrap());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let run_listener = Arc::clone(&listener);
+        let run_shutdown = Arc::clone(&shutdown);
+        let server = thread::spawn(move || {
+            run_listener
+                .run(&run_shutdown, &mut Deny, &mut MustNotRun)
+                .unwrap();
+        });
+
+        let mut idle = UnixStream::connect(&path).unwrap();
+        idle.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut probe = [0_u8; 1];
+        assert!(matches!(idle.read(&mut probe), Ok(0) | Err(_)));
+        drop(idle);
+
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        send_request(&mut client);
+        let mut prefix = [0_u8; 4];
+        client.read_exact(&mut prefix).unwrap();
+        let mut response = vec![0; u32::from_be_bytes(prefix) as usize];
+        client.read_exact(&mut response).unwrap();
+        let response: serde_json::Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(response["result"]["Err"], "denied");
+
+        shutdown.store(true, Ordering::Release);
+        server.join().unwrap();
+        drop(client);
+        drop(listener);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

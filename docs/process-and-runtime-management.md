@@ -185,6 +185,24 @@ Each capability has enforcement strength (`hard`, `best_effort`, `observe_only`,
 whose mandatory security or resource constraints exceed backend capabilities.
 It must not silently downgrade a hard limit to a measurement.
 
+The Linux development adapter in `core/ozmad/src/linux_resource_observer.rs`
+can read a finite CPU, memory, and process ceiling from an explicitly selected
+cgroup v2 workload root. It reports `hard` only when that controller is
+available, enabled for the subtree, and the corresponding root limit is
+finite. A root-owned, mode `0600` JSON budget may set `cpu_quota_us`,
+`cpu_period_us`, `memory_max_bytes`, and `pids_max`; the adapter verifies the
+cgroup v2 filesystem, private root and controller delegation, applies the
+values, then requires matching readback before reporting capacity. Any invalid
+config, partial write, unavailable controller, or readback mismatch returns
+unknown capacity and unsupported enforcement for all dimensions. A partial
+write may already have changed one cgroup limit, so operators must inspect or
+reapply the complete budget before enabling admission. These configured limits
+are a local policy ceiling; they do not measure hardware headroom. The
+default development image has no budget configured, so its listener remains
+deny-only. When the strict native-backend and root-owned budget configs both
+validate, the Supervisor conditionally wires this observer into the admitted
+workload handler.
+
 On Unix-like systems adapters may use service managers, process groups,
 cgroups, sandboxing and OS security modules. Windows adapters may use SCM,
 Job Objects, tokens and AppContainer where applicable. macOS adapters may use
@@ -287,6 +305,36 @@ generation, backend unavailable, timeout, and uncertain/lost state.
    device safety.
 7. Exercise cross-OS SDK conformance fixtures and wire-contract compatibility
    in CI; never infer one OS's guarantees from another OS's successful tests.
+
+## Current local broker slice
+
+`ozmad` has typed owner-scoped Submit/Get/Stop handlers over
+`LocalWorkloadStore`. Submit derives owner and policy requirements from the
+authenticated context, adds immutable artifact-verification and process-tree
+floors, and persists desired state with a bounded receipt. Exact retries replay
+the prior outcome; changed reuse conflicts; CAS conflicts are receipted. Stop
+commits desired state with replay and CAS. The admitted handler joins durable
+admission and workload journals. When given a backend, it reconciles only the
+mutated workload after the durable mutation and reports execution state. It
+releases capacity only after the exact stopped desired revision is durably
+observed; backend errors keep the reservation held.
+
+The runtime defaults all app workload operations to deny. The Supervisor only
+constructs the admitted handler when a strict root-owned native backend config
+and resource-budget config both validate. `CgroupV2ResourceObserver` applies a
+bounded root-owned policy ceiling to the workload cgroup and reports capacity
+only after controller validation and readback; the ceiling is not measured
+host headroom. The development image has no such config, so its listener stays
+deny-only. Positive and missing-config negative signed-app Submit/Get/Stop
+smokes pass in provisional QEMU.
+When wired, the broker socket is mode `0666` inside an owned mode `0711`
+directory: apps can traverse the known socket path without listing or
+modifying runtime entries. After accept, the listener checks `SO_PEERCRED` and
+preflights the durable PID/UID/process-lifetime binding before reading request
+bytes. It rechecks the binding and operation grant after parsing. Unknown peers
+are closed before they can occupy the serial request path. This is bounded
+development transport; it does not
+provide filesystem, network, syscall, or device isolation.
 
 ## Reference sources
 

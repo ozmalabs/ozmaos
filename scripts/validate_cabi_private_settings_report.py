@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Validate the closed development C ABI private-settings QEMU report."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def bundle_file(root: Path, relative: str, label: str) -> Path:
+    path = Path(relative)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"artifact escapes report directory: {label}")
+    candidate = root
+    for part in path.parts:
+        candidate = candidate / part
+        if candidate.is_symlink():
+            raise ValueError(f"symlink in bundle path: {label}")
+    resolved = candidate.resolve(strict=True)
+    try:
+        resolved.relative_to(root)
+    except ValueError as error:
+        raise ValueError(f"artifact escapes report directory: {label}") from error
+    if not resolved.is_file():
+        raise ValueError(f"artifact is missing or changed: {label}")
+    return resolved
+
+
+def validate(report_path: Path) -> None:
+    report_path = report_path.resolve()
+    root = report_path.parent
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"cannot read report: {error}") from error
+    if report.get("report_version") != 1:
+        raise ValueError("unsupported report version")
+    if report.get("classification") != "development-only" or report.get("qualification") != "none":
+        raise ValueError("report must remain development-only and unqualified")
+    if report.get("result") != "passed":
+        raise ValueError("QEMU app run did not pass")
+
+    settings = report.get("c_abi_settings", {})
+    expected = {
+        "app_id": "org.ozmaos.qemu-cabi-settings",
+        "namespace": "org.ozmaos.qemu-cabi-settings.private",
+        "put_get_readback": True,
+        "exact_receipt_replay": True,
+        "caller_namespace_override_denied": True,
+        "status_only_app_settings_denied": True,
+        "continuity_authorization": {
+            "root_policy_enabled": True,
+            "root_policy_owner_uid": 0,
+            "root_policy_mode": "0600",
+            "settings_app_catalog_opt_in": True,
+            "main_app_catalog_opt_in": False,
+            "peer_app_catalog_opt_in": False,
+            "status_app_catalog_opt_in": False,
+            "manifest_capability": "org.ozma.app.settings.private",
+        },
+    }
+    if any(settings.get(key) != value for key, value in expected.items()):
+        raise ValueError("C ABI private-settings claims are missing or changed")
+
+    artifacts = settings.get("artifacts")
+    required_artifacts = {
+        "settings_client_source", "status_client_source", "sdk_header",
+        "sdk_static_library", "settings_app", "status_app",
+        "settings_envelope", "settings_manifest", "status_envelope",
+        "status_manifest", "apps_catalog",
+        "settings_continuity_policy",
+    }
+    if not isinstance(artifacts, dict) or set(artifacts) != required_artifacts:
+        raise ValueError("C ABI report artifact set is incomplete or unexpected")
+    for name, record in artifacts.items():
+        if not isinstance(record, dict) or set(record) != {"path", "sha256"}:
+            raise ValueError(f"invalid artifact record: {name}")
+        artifact_path = bundle_file(root, record["path"], name)
+        if sha256(artifact_path) != record["sha256"]:
+            raise ValueError(f"artifact is missing or changed: {name}")
+
+    policy = json.loads((root / artifacts["settings_continuity_policy"]["path"]).read_text())
+    if policy != {"format": 1, "settings_instance_continuity": True}:
+        raise ValueError("root-owned settings continuity policy must explicitly enable continuity")
+    catalog = json.loads((root / artifacts["apps_catalog"]["path"]).read_text())
+    entries = {entry.get("app_id"): entry for entry in catalog.get("apps", [])}
+    continuity = {
+        "org.ozmaos.qemu-cabi-settings": True,
+        "org.ozmaos.qemu-broker-e2e": False,
+        "org.ozmaos.qemu-broker-e2e-peer": False,
+        "org.ozmaos.qemu-cabi-status": False,
+        "org.ozma.core-dashboard-cli": False,
+    }
+    for app_id, authorized in continuity.items():
+        entry = entries.get(app_id, {})
+        if entry.get("settings", {}).get("instance_continuity_authorized", False) is not authorized:
+            raise ValueError(f"unexpected settings continuity catalog authorization: {app_id}")
+    envelope_path = root / artifacts["settings_envelope"]["path"]
+    envelope = json.loads(envelope_path.read_text())
+    manifest = json.loads(bytes(envelope["manifest_bytes"]).decode("utf-8"))
+    required = manifest.get("required_capabilities", [])
+    binding = settings.get("signed_manifest_binding", {})
+    if (manifest.get("app_id") != "org.ozmaos.qemu-cabi-settings"
+            or "org.ozma.app.settings.private" not in required):
+        raise ValueError("signed settings manifest lacks private-settings capability")
+    if binding != {
+        "app_id": manifest["app_id"],
+        "envelope_sha256": artifacts["settings_envelope"]["sha256"],
+        "required_capabilities": required,
+    }:
+        raise ValueError("report signed manifest binding does not match retained envelope")
+
+    dashboard = report.get("dashboard_cli", {})
+    dashboard_expected = {
+        "app_id": "org.ozma.core-dashboard-cli",
+        "settings_namespace": "org.ozma.core-dashboard-cli.private",
+        "status_profile": "org.ozma.indicators/1",
+        "operations": {"status_read": 30, "settings_get": 5},
+        "max_response_bytes": 4096,
+        "missing_setting_is_optional": True,
+    }
+    if any(dashboard.get(key) != value for key, value in dashboard_expected.items()):
+        raise ValueError("dashboard CLI report must retain existing operations and bounds")
+    dashboard_artifacts = dashboard.get("artifacts")
+    required_dashboard_artifacts = {
+        "client_source", "wrapper_source", "sdk_header", "sdk_static_library",
+        "app", "manifest", "envelope", "apps_catalog",
+    }
+    if not isinstance(dashboard_artifacts, dict) or set(dashboard_artifacts) != required_dashboard_artifacts:
+        raise ValueError("dashboard CLI report artifact set is incomplete or unexpected")
+    for name, record in dashboard_artifacts.items():
+        if not isinstance(record, dict) or set(record) != {"path", "sha256"}:
+            raise ValueError(f"invalid dashboard CLI artifact record: {name}")
+        artifact_path = bundle_file(root, record["path"], f"dashboard CLI {name}")
+        if sha256(artifact_path) != record["sha256"]:
+            raise ValueError(f"dashboard CLI artifact is missing or changed: {name}")
+
+    dashboard_envelope_path = root / dashboard_artifacts["envelope"]["path"]
+    dashboard_envelope = json.loads(dashboard_envelope_path.read_text())
+    dashboard_manifest = json.loads(bytes(dashboard_envelope["manifest_bytes"]).decode("utf-8"))
+    expected_capabilities = [
+        "org.ozma.status.read",
+        "org.ozma.app.settings.private",
+    ]
+    expected_manifest = {
+        "manifest_version": 1,
+        "app_id": "org.ozma.core-dashboard-cli",
+        "required_capabilities": expected_capabilities,
+        "optional_capabilities": [],
+        "settings": {
+            "namespace": "org.ozma.core-dashboard-cli.private",
+            "max_value_bytes": 4096,
+        },
+        "max_log_bytes": 1024,
+    }
+    if dashboard_manifest != expected_manifest:
+        raise ValueError("dashboard CLI signed manifest grants unexpected capabilities or scope")
+    dashboard_manifest_path = root / dashboard_artifacts["manifest"]["path"]
+    if json.loads(dashboard_manifest_path.read_text()) != dashboard_manifest:
+        raise ValueError("dashboard CLI source manifest differs from signed manifest")
+    dashboard_binding = dashboard.get("signed_manifest_binding", {})
+    if dashboard_binding != {
+        "app_id": dashboard_manifest["app_id"],
+        "envelope_sha256": dashboard_artifacts["envelope"]["sha256"],
+        "required_capabilities": expected_capabilities,
+    }:
+        raise ValueError("dashboard CLI signed manifest binding is inconsistent")
+    dashboard_catalog = json.loads(
+        (root / dashboard_artifacts["apps_catalog"]["path"]).read_text()
+    )
+    dashboard_entry = next(
+        (entry for entry in dashboard_catalog.get("apps", [])
+         if entry.get("app_id") == "org.ozma.core-dashboard-cli"),
+        None,
+    )
+    dashboard_app = dashboard_artifacts["app"]
+    if dashboard_entry is None or dashboard_entry.get("executable") != "/bin/ozmaos-dashboard-cli":
+        raise ValueError("dashboard CLI app is absent from the signed-app catalog")
+    if dashboard_entry.get("allowed_operations") != ["health", "status_read", "settings_get"]:
+        raise ValueError("dashboard CLI catalog operations exceed status/settings read")
+    if dashboard_entry.get("manifest") != dashboard_envelope:
+        raise ValueError("dashboard CLI catalog envelope differs from retained envelope")
+    catalog_digest = dashboard_entry.get("executable_sha256")
+    if isinstance(catalog_digest, str):
+        catalog_digest_hex = catalog_digest
+    elif isinstance(catalog_digest, list) and all(
+        isinstance(byte, int) and 0 <= byte <= 255 for byte in catalog_digest
+    ):
+        catalog_digest_hex = "".join(f"{byte:02x}" for byte in catalog_digest)
+    else:
+        catalog_digest_hex = ""
+    if catalog_digest_hex != dashboard_app["sha256"]:
+        raise ValueError("dashboard CLI catalog executable digest does not match app")
+    if dashboard_entry.get("settings", {}).get("namespace") != dashboard_expected["settings_namespace"]:
+        raise ValueError("dashboard CLI catalog namespace does not match signed manifest")
+    if dashboard_entry.get("settings", {}).get("instance_continuity_authorized", False):
+        raise ValueError("dashboard CLI unexpectedly enables settings continuity")
+
+    inputs = report.get("inputs", {})
+    settings_app = artifacts["settings_app"]
+    status_app = artifacts["status_app"]
+    if inputs.get("c_abi_settings_app_sha256") != settings_app["sha256"]:
+        raise ValueError("settings app input digest does not match retained app")
+    if inputs.get("c_abi_status_app_sha256") != status_app["sha256"]:
+        raise ValueError("status app input digest does not match retained app")
+    if inputs.get("dashboard_cli_app_sha256") != dashboard_app["sha256"]:
+        raise ValueError("dashboard CLI input digest does not match retained app")
+    guest_log = report.get("guest_log", {})
+    guest_log_path = bundle_file(root, guest_log.get("path", ""), "guest_log")
+    if sha256(guest_log_path) != guest_log.get("sha256"):
+        raise ValueError("guest log is missing or changed")
+    log = guest_log_path.read_text(encoding="utf-8", errors="replace")
+    for marker in (
+        "ozmaos-cabi-settings: scoped put/get, exact receipt replay, and namespace override denial passed",
+        "ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied",
+        "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed",
+    ):
+        if marker not in log:
+            raise ValueError(f"guest log is missing marker: {marker}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("report", type=Path, help="runtime-app-broker-e2e-report.json")
+    args = parser.parse_args()
+    validate(args.report)
+    print(f"{args.report}: valid closed development C ABI settings report; qualification=none")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except ValueError as error:
+        raise SystemExit(str(error)) from error

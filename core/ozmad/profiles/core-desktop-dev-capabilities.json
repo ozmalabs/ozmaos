@@ -1,0 +1,53 @@
+{
+  "manifest_version": 1,
+  "profile_id": "core-desktop-dev",
+  "classification": "development-only",
+  "qualification": "none",
+  "capabilities": [
+    {
+      "id": "core-bootstrap",
+      "status": "supported_with_limits",
+      "enforcement": "hard",
+      "evidence": "guest-tested",
+      "limitations": [
+        "This capability reuses the generic Core development bootstrap only; it is not a desktop image or session stack"
+      ]
+    },
+    {
+      "id": "desktop-session",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "model-tested",
+      "limitations": [
+        "Local app-binding revocation and logout planning have model coverage, but no login authority, compositor, or production workload-stop adapter is integrated"
+      ]
+    },
+    {
+      "id": "display-audio-input",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "none",
+      "limitations": [
+        "No target display, audio, or input device and no device permission broker are configured"
+      ]
+    },
+    {
+      "id": "accessibility",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "none",
+      "limitations": [
+        "No accessibility tree, assistive technology integration, or conformance evidence is available"
+      ]
+    },
+    {
+      "id": "signed-update-and-recovery",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "none",
+      "limitations": [
+        "The generic provisional update path does not establish a desktop-family signed update or recovery policy"
+      ]
+    }
+  ]
+}

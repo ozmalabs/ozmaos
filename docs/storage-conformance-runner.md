@@ -1,0 +1,48 @@
+# Local storage conformance runner
+
+Run `python3 scripts/run-storage-conformance.py` to execute development checks
+around the shared `storage-provider-v1.json` vector:
+
+1. Validate the vector structure, initial state, CAS commit, exact replay,
+   stale-write conflict, and payload digests.
+2. Run the SQLite reference provider's exact shared-vector test.
+3. Run the Rust `LocalItemStore` exact shared-vector test.
+4. Verify Rust process reopen, pinned reads, and receipts.
+5. Exercise the Rust interrupted-publication cut matrix and exact-retry
+   behavior.
+6. On Linux when `/dev/shm` and `/tmp` are different devices, exercise the
+   local FS4 checkpoint target: same-device denial, monotonic snapshots,
+   offline restore, stale/conflicting watermark rejection,
+   interrupted-publication retry, tamper refusal before restore, and symlink
+   destination/parent denial.
+7. Run four FS5 HTTP-origin selectors against loopback fake origins for
+   digest-addressed reads, 404/redirect/digest-mismatch behavior, declared and
+   streamed body limits, deadline timeout, and invalid URI/address denial.
+8. Run three FS3 metadata-index selectors for owner isolation and stale
+   watermark reporting, query/source-bound cursors, and bounded multi-page
+   rebuild.
+
+The runner rejects a successful test command if its output shows that the
+selector matched zero tests. Pass `--report PATH` to write a JSON report with
+commands, tool versions, fixture/source hashes, test counts, and limitations.
+The checkpoint selectors are recorded as skipped when the separate `/dev/shm`
+mount is unavailable or is on the same device as `/tmp`.
+
+These checks establish local development conformance only. The SQLite provider
+is a portability reference; the Rust tests and injected publication cuts do
+not qualify physical power-loss durability. Provider discovery, production
+topology, device loss, distributed fencing, broker authorization, and
+cross-provider semantic equivalence remain outside this runner. The checkpoint
+target remains a separate mount on the same host, not an independent physical
+failure domain; its private journal is unauthenticated. Remote origin
+authorization and HTTPS certificate-chain validation are separate claims: the
+adapter uses platform trust/hostname validation but has no application-origin
+pin or credentials. The loopback suite does not test public CA operation,
+production DNS, proxies, certificate rotation, or object-store integration.
+Retries, cancellation, remote receipts, Git/LFS/submodule recovery, and
+production backup-watermark policy remain outside scope. Rust's terminal
+conflict receipt and SQLite's lack of one are intentional response differences;
+the shared vector compares the common observable head and bytes.
+The FS3 index checks use a local in-memory projection over `LocalItemStore`;
+they do not establish broker authorization, independent leakage resistance,
+persistent index behavior, or cross-provider equivalence.

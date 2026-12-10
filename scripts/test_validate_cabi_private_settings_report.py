@@ -1,0 +1,252 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts.validate_cabi_private_settings_report import validate
+
+
+class CAbiPrivateSettingsReportTests(unittest.TestCase):
+    def make_bundle(self, root: Path) -> Path:
+        artifact_names = {
+            "settings_client_source": "inputs/unix_settings_roundtrip_client.c",
+            "status_client_source": "inputs/unix_status_client.c",
+            "sdk_header": "inputs/ozmaos_sdk.h",
+            "sdk_static_library": "inputs/libozmaos_sdk_abi.a",
+            "settings_app": "inputs/cabi-settings-app",
+            "status_app": "inputs/cabi-status-app",
+            "settings_envelope": "metadata/cabi-settings-envelope.json",
+            "settings_manifest": "metadata/cabi-settings-manifest.json",
+            "status_envelope": "metadata/cabi-status-envelope.json",
+            "status_manifest": "metadata/cabi-status-manifest.json",
+            "apps_catalog": "metadata/apps-v1.json",
+            "settings_continuity_policy": "metadata/settings-continuity-policy.json",
+        }
+        artifacts = {}
+        for name, relative in artifact_names.items():
+            path = root / "cabi-settings" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+            artifacts[name] = {
+                "path": str(path.relative_to(root)),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+        dashboard_artifact_names = {
+            "client_source": "inputs/dashboard.c",
+            "wrapper_source": "inputs/dashboard-cli-wrapper.rs",
+            "sdk_header": "inputs/ozmaos_sdk.h",
+            "sdk_static_library": "inputs/libozmaos_sdk_abi.a",
+            "app": "inputs/ozmaos-dashboard-cli",
+            "manifest": "metadata/dashboard-cli-manifest.json",
+            "envelope": "metadata/dashboard-cli-envelope.json",
+            "apps_catalog": "metadata/apps-v1.json",
+        }
+        dashboard_artifacts = {}
+        for name, relative in dashboard_artifact_names.items():
+            path = root / "dashboard-cli" / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+            dashboard_artifacts[name] = {
+                "path": str(path.relative_to(root)),
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+        settings_manifest = {
+            "manifest_version": 1,
+            "app_id": "org.ozmaos.qemu-cabi-settings",
+            "required_capabilities": ["org.ozma.app.settings.private"],
+        }
+        dashboard_manifest = {
+            "manifest_version": 1,
+            "app_id": "org.ozma.core-dashboard-cli",
+            "required_capabilities": [
+                "org.ozma.status.read", "org.ozma.app.settings.private",
+            ],
+            "optional_capabilities": [],
+            "settings": {
+                "namespace": "org.ozma.core-dashboard-cli.private",
+                "max_value_bytes": 4096,
+            },
+            "max_log_bytes": 1024,
+        }
+        dashboard_manifest_path = root / "dashboard-cli/metadata/dashboard-cli-manifest.json"
+        dashboard_manifest_path.write_text(json.dumps(dashboard_manifest, separators=(",", ":")))
+        dashboard_app_path = root / dashboard_artifacts["app"]["path"]
+        dashboard_envelope = {
+            "manifest_bytes": list(json.dumps(dashboard_manifest, separators=(",", ":")).encode()),
+            "executable_sha256": list(hashlib.sha256(dashboard_app_path.read_bytes()).digest()),
+            "signer_public_key_hex": "01" * 32,
+            "signature_hex": "02" * 64,
+        }
+        dashboard_envelope_path = root / "dashboard-cli/metadata/dashboard-cli-envelope.json"
+        dashboard_envelope_path.write_text(json.dumps(dashboard_envelope, separators=(",", ":")))
+        dashboard_artifacts["manifest"]["sha256"] = hashlib.sha256(dashboard_manifest_path.read_bytes()).hexdigest()
+        dashboard_artifacts["envelope"]["sha256"] = hashlib.sha256(dashboard_envelope_path.read_bytes()).hexdigest()
+        envelope_path = root / "cabi-settings/metadata/cabi-settings-envelope.json"
+        envelope_path.write_text(json.dumps({"manifest_bytes": list(json.dumps(settings_manifest, separators=(",", ":")).encode())}))
+        artifacts["settings_envelope"]["sha256"] = hashlib.sha256(envelope_path.read_bytes()).hexdigest()
+        policy_path = root / "cabi-settings/metadata/settings-continuity-policy.json"
+        policy_path.write_text(json.dumps({"format": 1, "settings_instance_continuity": True}))
+        artifacts["settings_continuity_policy"]["sha256"] = hashlib.sha256(policy_path.read_bytes()).hexdigest()
+        catalog_path = root / "cabi-settings/metadata/apps-v1.json"
+        catalog_apps = [
+            {"app_id": app_id, "settings": {"instance_continuity_authorized": app_id == "org.ozmaos.qemu-cabi-settings"}}
+            for app_id in (
+                "org.ozmaos.qemu-cabi-settings", "org.ozmaos.qemu-broker-e2e",
+                "org.ozmaos.qemu-broker-e2e-peer", "org.ozmaos.qemu-cabi-status",
+            )
+        ]
+        catalog_apps.append({
+            "app_id": "org.ozma.core-dashboard-cli",
+            "executable": "/bin/ozmaos-dashboard-cli",
+            "executable_sha256": dashboard_envelope["executable_sha256"],
+            "manifest": dashboard_envelope,
+            "allowed_operations": ["health", "status_read", "settings_get"],
+            "settings": {
+                "namespace": "org.ozma.core-dashboard-cli.private",
+                "instance_continuity_authorized": False,
+            },
+        })
+        catalog_bytes = json.dumps({"apps": catalog_apps}, separators=(",", ":"))
+        catalog_path.write_text(catalog_bytes)
+        artifacts["apps_catalog"]["sha256"] = hashlib.sha256(catalog_path.read_bytes()).hexdigest()
+        dashboard_catalog_path = root / dashboard_artifacts["apps_catalog"]["path"]
+        dashboard_catalog_path.write_text(catalog_bytes)
+        dashboard_artifacts["apps_catalog"]["sha256"] = hashlib.sha256(dashboard_catalog_path.read_bytes()).hexdigest()
+        guest_log = root / "qemu-app-broker-e2e.log"
+        guest_log.write_text(
+            "ozmaos-cabi-settings: scoped put/get, exact receipt replay, and namespace override denial passed\n"
+            "ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied\n"
+            "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed\n",
+            encoding="utf-8",
+        )
+        report = {
+            "report_version": 1,
+            "classification": "development-only",
+            "qualification": "none",
+            "result": "passed",
+            "inputs": {
+                "c_abi_settings_app_sha256": artifacts["settings_app"]["sha256"],
+                "c_abi_status_app_sha256": artifacts["status_app"]["sha256"],
+                "dashboard_cli_app_sha256": dashboard_artifacts["app"]["sha256"],
+            },
+            "c_abi_settings": {
+                "app_id": "org.ozmaos.qemu-cabi-settings",
+                "namespace": "org.ozmaos.qemu-cabi-settings.private",
+                "put_get_readback": True,
+                "exact_receipt_replay": True,
+                "caller_namespace_override_denied": True,
+                "status_only_app_settings_denied": True,
+                "continuity_authorization": {
+                    "root_policy_enabled": True,
+                    "root_policy_owner_uid": 0,
+                    "root_policy_mode": "0600",
+                    "settings_app_catalog_opt_in": True,
+                    "main_app_catalog_opt_in": False,
+                    "peer_app_catalog_opt_in": False,
+                    "status_app_catalog_opt_in": False,
+                    "manifest_capability": "org.ozma.app.settings.private",
+                },
+                "signed_manifest_binding": {
+                    "app_id": "org.ozmaos.qemu-cabi-settings",
+                    "envelope_sha256": artifacts["settings_envelope"]["sha256"],
+                    "required_capabilities": ["org.ozma.app.settings.private"],
+                },
+                "artifacts": artifacts,
+            },
+            "dashboard_cli": {
+                "app_id": "org.ozma.core-dashboard-cli",
+                "settings_namespace": "org.ozma.core-dashboard-cli.private",
+                "status_profile": "org.ozma.indicators/1",
+                "operations": {"status_read": 30, "settings_get": 5},
+                "max_response_bytes": 4096,
+                "missing_setting_is_optional": True,
+                "signed_manifest_binding": {
+                    "app_id": "org.ozma.core-dashboard-cli",
+                    "envelope_sha256": dashboard_artifacts["envelope"]["sha256"],
+                    "required_capabilities": dashboard_manifest["required_capabilities"],
+                },
+                "artifacts": dashboard_artifacts,
+            },
+            "guest_log": {
+                "path": guest_log.name,
+                "sha256": hashlib.sha256(guest_log.read_bytes()).hexdigest(),
+            },
+        }
+        report_path = root / "runtime-app-broker-e2e-report.json"
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        return report_path
+
+    def test_closed_report_validates_after_bundle_relocation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "source"
+            source.mkdir()
+            report = self.make_bundle(source)
+            relocated = Path(temp) / "relocated"
+            import shutil
+
+            shutil.copytree(source, relocated)
+            validate(relocated / report.name)
+
+    def test_artifact_mutation_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report = self.make_bundle(root)
+            (root / "cabi-settings/inputs/cabi-settings-app").write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "missing or changed"):
+                validate(report)
+
+    def test_qualified_report_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report["qualification"] = "qualified"
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "development-only and unqualified"):
+                validate(report_path)
+
+    def test_dashboard_cli_cannot_add_operations(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report["dashboard_cli"]["operations"]["ozma_fs_get"] = 24
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "existing operations and bounds"):
+                validate(report_path)
+
+    def test_dashboard_catalog_accepts_hex_executable_digest(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            catalog_path = root / "dashboard-cli/metadata/apps-v1.json"
+            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            entry = next(app for app in catalog["apps"]
+                         if app["app_id"] == "org.ozma.core-dashboard-cli")
+            entry["executable_sha256"] = "".join(
+                f"{byte:02x}" for byte in entry["executable_sha256"]
+            )
+            catalog_path.write_text(json.dumps(catalog, separators=(",", ":")), encoding="utf-8")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            artifact = report["dashboard_cli"]["artifacts"]["apps_catalog"]
+            artifact["sha256"] = hashlib.sha256(catalog_path.read_bytes()).hexdigest()
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            validate(report_path)
+
+    def test_parent_directory_symlink_cannot_escape_bundle(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "bundle"
+            root.mkdir()
+            report = self.make_bundle(root)
+            outside = Path(temp) / "outside"
+            outside.mkdir()
+            (outside / "sdk_header.h").write_bytes(b"external")
+            (root / "cabi-settings/inputs").rename(root / "cabi-settings/inputs-original")
+            (root / "cabi-settings/inputs").symlink_to(outside, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "symlink in bundle path"):
+                validate(report)
+
+
+if __name__ == "__main__":
+    unittest.main()

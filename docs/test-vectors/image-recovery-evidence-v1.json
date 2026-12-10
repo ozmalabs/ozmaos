@@ -1,0 +1,93 @@
+{
+  "evidence_version": 1,
+  "classification": "development-only",
+  "secure_boot_2a": {
+    "evidence_level": "guest-tested",
+    "output_dir": "/tmp/ozmaos-secureboot-slots-final-2026-12-09",
+    "summary_log": "/tmp/ozmaos-secureboot-slots-final-2026-12-09.log",
+    "summary_log_sha256": "b7e4cdaaf94ff71afebbe738000bb49db0058e13e41999598a85cbfa8e934caf",
+    "artifacts": {
+      "A.efi": "b910cab70ebee8cae3c56febee86495030d5dcb91ab0dbdd33dc4ffc75751737",
+      "B.efi": "4d1816ecd71f4c6923d11d9752280a9545d3fc070d960e3ff5277b6997423252",
+      "recovery.efi": "9824506dfe59b32aeae202c87596628f3d6ea4d72cb00640736f61be440960d6"
+    },
+    "positive_logs": {
+      "A.qemu.log": "1cc4a4e51180855e487c5182bc917c93fb35b6b1c1d4b188861b943464f76aa7",
+      "B.qemu.log": "2cd184c19869555fd1a6949f23b8ea4be4e5686cbd49014cceab142f2ae53aae",
+      "recovery.qemu.log": "faafdf82f960bcc8cd9d943a8e47872745bd96f66baf0d79290d3ee4fe72ca72"
+    },
+    "negative_logs": {
+      "wrong-signer.qemu.log": "be44910a68ba99f64a280bd533185f7a66e505a7bce2973e078235b8cf9aef6f",
+      "tampered.qemu.log": "72c402328753aa84823414c6a827e7606d0a41267334682e894a5858a2b7e8d0"
+    }
+  },
+  "trial_rollback_3a": {
+    "evidence_level": "guest-tested",
+    "profile": "supplemental-provisional-qemu-run",
+    "output_dir": "/tmp/ozmaos-bootcount-integrated-2026-12-09-c",
+    "artifacts": {
+      "A-active.efi": "24da1eeca08f6d0d9674e65668e697a7123c23eee96d7cabea277487a99e2e93",
+      "B-trial-write.efi": "6e01ebddcac72d643dde8ad5d0ae53eb0688c12ae04ef8061430d2fa95dad93c",
+      "recovery-verify.efi": "b6c0ab9ccbf675f70a834dcc7ab480471a76c8982a47daf06b3a426507178bfe"
+    },
+    "log_hashes": {
+      "seed.qemu.log": "491af0630cbbfe27423e411f8d04f9ee21c3a953e1c2d5a24bcc3b32a45d4e1c",
+      "trial1.qemu.log": "266a36815525ab4d9d6b84997d4d5dbf1d2f3b1d8050a0fad8b3951a253f0a98",
+      "rollback.qemu.log": "08fad5f28b58e2496b8d257baba79338be98d104b3929c25b4eb0565db22bdb3",
+      "recovery.qemu.log": "c42f1b361a82e6ecd978d910467f15069c6cd3d527e8f1baf3ae3f914c26783a"
+    },
+    "markers": {
+      "seed.qemu.log": [
+        "secureboot-state=1",
+        "settings-seed=committed revision=1 value=0x05"
+      ],
+      "trial1.qemu.log": [
+        "secureboot-state=1",
+        "ozmaos-bootcount-slot=B"
+      ],
+      "rollback.qemu.log": [
+        "secureboot-state=1",
+        "ozmaos-bootcount-slot=A",
+        "settings-fallback-verified revision=2 value=0x06 receipt=trial-r2"
+      ],
+      "recovery.qemu.log": [
+        "secureboot-state=1",
+        "ozmaos-bootcount-slot=recovery",
+        "settings-recovery-verified revision=2 value=0x06 receipt=trial-r2"
+      ]
+    },
+    "metadata_markers": {
+      "loader-trial.conf": "default ozma-b+1-0.efi",
+      "loader.conf": "default ozma-A.efi",
+      "loader-recovery.conf": "default ozma-recovery.efi",
+      "after-trial1.mdir": "ozma-B+0-1.efi",
+      "after-rollback.mdir": "ozma-A.efi"
+    }
+  },
+  "model_selectors": [
+    "compatible_trial_write_with_lost_reply_recovers_for_continuous_instance",
+    "absent_continuity_preserves_uncertainty_and_blocks_retry",
+    "different_instance_cannot_read_or_recover_receipt",
+    "incompatible_trial_write_is_deferred_without_acknowledging_commit",
+    "pre_rename_publication_cuts_roll_back_and_allow_exact_retry",
+    "post_rename_sync_failure_reports_uncertain_and_keeps_published_revision",
+    "staged_slot_intent_survives_update_journal_cut_and_reopen",
+    "selects_signed_counted_trial_then_active_after_rollback_and_reopen"
+  ],
+  "limitations": [
+    "Secure Boot uses OVMF and development test keys; it does not qualify production signer policy or hardware secure boot.",
+    "The 3A guest path uses a synthetic settings provider and boot-count harness; it does not constitute full Ozma update authority or health appraisal.",
+    "The model selectors and guest logs prove their named development cases only; neither qualifies physical power loss, anti-rollback, kernel transport, production recovery, or the complete 3A persistence matrix.",
+    "The provisional 2K manifest closes over an arbitrary kernel, module payload, helper, signed UKIs, and QEMU logs. The module is not loaded; ABI, kernel transport, signer policy, and production trust remain unqualified."
+  ],
+  "self_contained_trial_rollback_3a": {
+    "evidence_level": "guest-tested",
+    "report": "/tmp/ozmaos-3a-selfcontained-2026-12-10/bootcount-trial-report.json",
+    "report_sha256": "53a6d452c14b1f28da6699324e4962960dfb673b85b018e411bac8cad16a9431"
+  },
+  "kernel_payload_2k": {
+    "evidence_level": "guest-tested",
+    "manifest": "/tmp/ozmaos-2k-closed-evidence-2026-12-10/kernel-enabled-image-manifest.json",
+    "manifest_sha256": "40f25aaf36a6d3faaea76fb2c6aed74d95e248db4952610b5b5db15b3058ef58"
+  }
+}

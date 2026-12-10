@@ -1,0 +1,9 @@
+{
+  "vector_version": 1,
+  "provider_id": "items",
+  "provider_capabilities": ["read", "search", "lease"],
+  "local_operations": ["read", "lease"],
+  "manifest_operations": ["read"],
+  "requested_operations": ["read", "search", "lease"],
+  "authorized_operations": ["read"]
+}

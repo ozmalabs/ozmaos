@@ -2,6 +2,15 @@
 
 ## Position
 
+This document describes the intended Core architecture, not the current
+implementation inventory. The repository currently contains a development
+PID 1/Supervisor prototype, durable state models, a read-only local health
+endpoint, and model or prototype adapters. It does not yet implement the full
+service manager, cgroup-owned workload tree, seat broker, live mesh authority,
+or production boot/update path. See the
+[project roadmap](project-roadmap.md) and profile capability report for
+evidence-backed status.
+
 OzmaOS is a native Ozma operating system, not a distribution with Ozma
 packaged on top. On an OzmaOS host, Ozma owns process supervision, boot
 generations, identity, admission and logging end-to-end. The host runs no

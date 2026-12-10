@@ -1,0 +1,301 @@
+{
+  "schema": "org.ozma.service-contract/1",
+  "id": "binding-generation-management",
+  "revision": "draft-1",
+  "operations": {
+    "reconcile": {
+      "description": {
+        "purpose": "Apply the selected admitted plan to the binding.",
+        "usage": "Invoke on the selected binding. requestId identifies a mutation within the authenticated caller and binding scope. planRevision selects an immutable plan admitted for this binding; a cancellation has its own requestId."
+      },
+      "pattern": "call",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "requestId",
+          "expectedGeneration",
+          "planRevision"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedGeneration": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "planRevision": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "generation",
+          "state"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "state": {
+            "enum": [
+              "prepared",
+              "cutover"
+            ]
+          }
+        }
+      },
+      "failures": {
+        "denied": {
+          "type": "null"
+        },
+        "uncertain": {
+          "type": "null"
+        },
+        "conflict": {
+          "type": "null"
+        },
+        "stale-generation": {
+          "type": "null"
+        },
+        "ineligible": {
+          "type": "null"
+        }
+      },
+      "repeatSafe": true,
+      "effects": [
+        "reconcile"
+      ],
+      "assumes": [
+        "Binding identity and caller scope have been established."
+      ],
+      "guarantees": [
+        "Check current authority before returning any receipt.",
+        "Generation and state describe the recorded disposition; release does not prove I/O settlement.",
+        "Identical replay returns the recorded disposition before checking generation; conflicting reuse fails. A new mutation requires the current generation.",
+        "A prepared receipt is not evidence of exclusive ownership. On an uncertain attempt recover its state before resuming; absence of a reply cannot authorize a second writer."
+      ]
+    },
+    "inspect": {
+      "description": {
+        "purpose": "Read the receipt for the scoped mutation ID.",
+        "usage": "Invoke on the selected binding. requestId identifies a mutation within the authenticated caller and binding scope."
+      },
+      "pattern": "read",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "requestId"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "generation",
+          "state"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "state": {
+            "enum": [
+              "prepared",
+              "cutover",
+              "released",
+              "cancelled"
+            ]
+          }
+        }
+      },
+      "failures": {
+        "denied": {
+          "type": "null"
+        },
+        "uncertain": {
+          "type": "null"
+        },
+        "not-found": {
+          "type": "null"
+        }
+      },
+      "repeatSafe": true,
+      "effects": [],
+      "assumes": [
+        "Binding identity and caller scope have been established."
+      ],
+      "guarantees": [
+        "Check current authority before returning any receipt.",
+        "Generation and state describe the recorded disposition; release does not prove I/O settlement.",
+        "Return not-found only if no such mutation is known to have been admitted and receipt coverage establishes absence. Missing history yields uncertain."
+      ]
+    },
+    "cancel": {
+      "description": {
+        "purpose": "Cancel the specified prepared plan before cutover.",
+        "usage": "Invoke on the selected binding. requestId identifies a mutation within the authenticated caller and binding scope. planRevision selects an immutable plan admitted for this binding; a cancellation has its own requestId."
+      },
+      "pattern": "call",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "requestId",
+          "expectedGeneration",
+          "planRevision"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedGeneration": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "planRevision": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "generation",
+          "state"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "state": {
+            "enum": [
+              "cancelled"
+            ]
+          }
+        }
+      },
+      "failures": {
+        "denied": {
+          "type": "null"
+        },
+        "uncertain": {
+          "type": "null"
+        },
+        "conflict": {
+          "type": "null"
+        },
+        "stale-generation": {
+          "type": "null"
+        },
+        "ineligible": {
+          "type": "null"
+        }
+      },
+      "repeatSafe": true,
+      "effects": [
+        "cancel"
+      ],
+      "assumes": [
+        "Binding identity and caller scope have been established."
+      ],
+      "guarantees": [
+        "Check current authority before returning any receipt.",
+        "Generation and state describe the recorded disposition; release does not prove I/O settlement.",
+        "Identical replay returns the recorded disposition before checking generation; conflicting reuse fails. A new mutation requires the current generation."
+      ]
+    },
+    "release": {
+      "description": {
+        "purpose": "Withdraw the selected binding generation, preserving backing data.",
+        "usage": "Invoke on the selected binding. requestId identifies a mutation within the authenticated caller and binding scope."
+      },
+      "pattern": "call",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "requestId",
+          "expectedGeneration"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "expectedGeneration": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "output": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "generation",
+          "state"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "state": {
+            "enum": [
+              "released"
+            ]
+          }
+        }
+      },
+      "failures": {
+        "denied": {
+          "type": "null"
+        },
+        "uncertain": {
+          "type": "null"
+        },
+        "conflict": {
+          "type": "null"
+        },
+        "stale-generation": {
+          "type": "null"
+        },
+        "ineligible": {
+          "type": "null"
+        }
+      },
+      "repeatSafe": true,
+      "effects": [
+        "release"
+      ],
+      "assumes": [
+        "Binding identity and caller scope have been established."
+      ],
+      "guarantees": [
+        "Check current authority before returning any receipt.",
+        "Generation and state describe the recorded disposition; release does not prove I/O settlement.",
+        "Identical replay returns the recorded disposition before checking generation; conflicting reuse fails. A new mutation requires the current generation."
+      ]
+    }
+  }
+}

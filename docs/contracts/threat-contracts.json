@@ -1,0 +1,123 @@
+{
+  "contract_set_version": 1,
+  "classification": "development-draft",
+  "contracts": [
+    {
+      "id": "broker-authentication",
+      "revision": "draft-1",
+      "normative_source": "docs/process-and-runtime-management.md",
+      "implementation_source": "core/ozmad/src/broker_services.rs",
+      "test_source": "core/ozmad/src/broker_services.rs",
+      "test_selector": "real_unix_listener_uses_session_authority_before_composed_services",
+      "status": "partial",
+      "limitations": [
+        "Selected Linux Unix-listener routes are tested; production identity, full OS isolation, and other broker transports are not qualified"
+      ],
+      "normative_source_sha256": "bfc66e67fd25b36c8e903ed5036795f37cdba2cfbd9e5abe177036944a5803c0"
+    },
+    {
+      "id": "capability-grants",
+      "revision": "draft-1",
+      "normative_source": "docs/sdk-and-native-apps.md",
+      "implementation_source": "core/ozmad/src/manifest_policy.rs",
+      "test_source": "core/ozmad/src/manifest_policy.rs",
+      "test_selector": "unmapped_manifest_capability_cannot_create_an_operation_grant",
+      "status": "partial",
+      "limitations": [
+        "Development manifest and signer policy are not production authority"
+      ],
+      "normative_source_sha256": "2519ba70638f4eafdae8ab328978793648e87d8ba6009454f01cd54d01f79067"
+    },
+    {
+      "id": "persistence-receipts",
+      "revision": "draft-1",
+      "normative_source": "docs/ozmafs.md",
+      "implementation_source": "core/ozmad/src/ozmafs.rs",
+      "test_source": "core/ozmad/src/ozmafs.rs",
+      "test_selector": "put_publication_cut_matrix_recovers_receipt_or_allows_exact_retry",
+      "status": "partial",
+      "limitations": [
+        "Interruption after completed syscalls and process reopen are tested; partial writes, power loss, and hardware durability are not"
+      ],
+      "normative_source_sha256": "ca254488cee47afea3ecddf133562193be1b3ad9805e916f2123598d84cfd5b2"
+    },
+    {
+      "id": "provider-fencing",
+      "revision": "draft-1",
+      "normative_source": "docs/ozmafs.md",
+      "implementation_source": "core/ozmad/src/ozmafs.rs",
+      "test_source": "docs/test-vectors/1c-exclusive-volume-model.md",
+      "test_selector": "",
+      "status": "specified-only",
+      "limitations": [
+        "No qualified provider enforces distributed writer fencing or writable relocation"
+      ],
+      "normative_source_sha256": "ca254488cee47afea3ecddf133562193be1b3ad9805e916f2123598d84cfd5b2"
+    },
+    {
+      "id": "workload-containment",
+      "revision": "draft-1",
+      "normative_source": "docs/process-and-runtime-management.md",
+      "implementation_source": "core/ozmad/src/native_process.rs",
+      "test_source": "core/ozmad/src/native_process.rs",
+      "test_selector": "native_backend_refuses_hard_isolation_requirement_before_start",
+      "status": "partial",
+      "limitations": [
+        "Process-tree and cgroup behavior are local development adapters; filesystem and network isolation are not established"
+      ],
+      "normative_source_sha256": "bfc66e67fd25b36c8e903ed5036795f37cdba2cfbd9e5abe177036944a5803c0"
+    },
+    {
+      "id": "enrollment-revocation-freshness",
+      "revision": "draft-1",
+      "normative_source": "docs/mesh-platform-plan.md",
+      "implementation_source": "core/ozmad/src/enrollment_runtime.rs",
+      "test_source": "core/ozmad/src/enrollment_runtime.rs",
+      "test_selector": "completion_rechecks_revocation_before_marking_identity_enrolled",
+      "status": "partial",
+      "limitations": [
+        "EnrollmentRuntime checks a durably accepted signed snapshot, exact node/key revocation, and validity interval before consuming a grant and again before marking enrollment complete. The supplied clock, live authority/feed delivery, rollback-resistant freshness anchor, certificate issuance, and distributed enforcement are absent. The source digest covers the entire shared mesh-platform-plan.md; any edit to that document requires review of this contract and deliberate digest refresh."
+      ],
+      "normative_source_sha256": "2742090f5b6b1fca25a9b040b22431fe4418807e6eed41941154d7c6fca830c0"
+    },
+    {
+      "id": "boot-evidence",
+      "revision": "draft-1",
+      "normative_source": "docs/development-mode.md",
+      "implementation_source": "core/ozmad/src/development_selector.rs",
+      "test_source": "core/ozmad/src/development_selector.rs",
+      "test_selector": "selects_signed_counted_trial_then_active_after_rollback_and_reopen",
+      "status": "partial",
+      "limitations": [
+        "QEMU development artifacts do not establish production trust, measured boot, hardware key protection, or physical security"
+      ],
+      "normative_source_sha256": "74f7e01e08b7a45ed27f84cdf7a832ec551ac3d80285d4bd0a303884e97543b4"
+    },
+    {
+      "id": "enrollment-revocation-snapshot-validity",
+      "revision": "draft-1",
+      "normative_source": "docs/mesh-platform-plan.md",
+      "implementation_source": "core/ozmad/src/enrollment_revocation_journal.rs",
+      "test_source": "core/ozmad/src/enrollment_revocation_journal.rs",
+      "test_selector": "snapshot_at_fails_closed_when_missing_future_or_expired",
+      "status": "partial",
+      "limitations": [
+        "The local journal rejects absent, future-dated, and expired signed snapshots using a caller-supplied clock. It does not prove live feed delivery, rollback-resistant time, production key provenance, or distributed revocation enforcement"
+      ],
+      "normative_source_sha256": "2742090f5b6b1fca25a9b040b22431fe4418807e6eed41941154d7c6fca830c0"
+    },
+    {
+      "id": "signed-slot-staging",
+      "revision": "draft-1",
+      "normative_source": "docs/contracts/signed-slot-staging.md",
+      "implementation_source": "core/ozmad/src/slot_stager.rs",
+      "test_source": "core/ozmad/src/slot_stager.rs",
+      "test_selector": "published_intent_is_accepted_by_update_transaction",
+      "status": "partial",
+      "limitations": [
+        "The local caller-pinned key does not establish signer authorization. Tests cover private staging and transaction integration, but EFI writing, boot metadata, anti-rollback, power-loss guarantees, production authority, and qualified boot appraisal remain open."
+      ],
+      "normative_source_sha256": "b70f2f3052ec0ed245da4d2f5086e7fe95988a98677f567e44d6c92583c1b1fe"
+    }
+  ]
+}

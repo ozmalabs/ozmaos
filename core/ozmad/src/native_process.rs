@@ -1,0 +1,1667 @@
+//! Linux native-process backend with a local immutable-artifact registry.
+//!
+//! The default mode uses process groups for best-effort stop. An explicitly
+//! configured cgroup mode adds descendant cleanup, resource limits, and a
+//! per-workload UID, but does not provide namespace, seccomp, MAC, or general
+//! filesystem/network isolation.
+//! An unresolved launch or a process found after backend restart is reported
+//! as `Lost`; this backend never signals a PID or process group it did not
+//! create and retain in the current process.
+
+use crate::cgroup_v2::{CgroupManager, Limits, WorkloadCgroup, WorkloadUidAllocator};
+use crate::workload::{
+    BackendCapabilities, BackendKind, DesiredPhase, FailureCode, ObservedPhase, WorkloadBackend,
+    WorkloadDesired, WorkloadError, WorkloadId, WorkloadObserved,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const JOURNAL_FORMAT: u32 = 1;
+const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
+const MAX_REGISTERED_ARGS: usize = 256;
+const MAX_ARGUMENT_BYTES: usize = 4096;
+const MAX_ARGUMENT_TOTAL_BYTES: usize = 32 * 1024;
+const MAX_ENVIRONMENT_BYTES: usize = 16 * 1024;
+const DEFAULT_STOP_GRACE: Duration = Duration::from_millis(300);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[derive(Debug, Clone)]
+pub struct RegisteredArtifact {
+    digest: String,
+    executable: PathBuf,
+    arguments: Vec<String>,
+    environment: BTreeMap<String, String>,
+}
+
+impl RegisteredArtifact {
+    /// Register an executable from trusted local configuration. Remote
+    /// workload requests select only the digest; they cannot supply paths,
+    /// arguments, or environment values.
+    pub fn new(
+        digest: impl Into<String>,
+        executable: impl Into<PathBuf>,
+        arguments: Vec<String>,
+        environment: BTreeMap<String, String>,
+    ) -> Result<Self, WorkloadError> {
+        let digest = digest.into().to_ascii_lowercase();
+        if !valid_digest(&digest) {
+            return Err(WorkloadError::Invalid("registered artifact digest"));
+        }
+        if arguments.len() > MAX_REGISTERED_ARGS
+            || arguments
+                .iter()
+                .any(|arg| arg.len() > MAX_ARGUMENT_BYTES || arg.contains('\0'))
+            || arguments.iter().map(String::len).sum::<usize>() > MAX_ARGUMENT_TOTAL_BYTES
+        {
+            return Err(WorkloadError::Invalid("registered arguments"));
+        }
+        let mut env_bytes = 0usize;
+        for (key, value) in &environment {
+            if !valid_env_key(key) || key.starts_with("OZMA_") || value.contains('\0') {
+                return Err(WorkloadError::Invalid("registered environment"));
+            }
+            env_bytes = env_bytes
+                .saturating_add(key.len())
+                .saturating_add(value.len());
+        }
+        if env_bytes > MAX_ENVIRONMENT_BYTES {
+            return Err(WorkloadError::Invalid("registered environment"));
+        }
+        let executable = executable.into();
+        if !executable.is_absolute() {
+            return Err(WorkloadError::Invalid("registered executable path"));
+        }
+        Ok(Self {
+            digest,
+            executable,
+            arguments,
+            environment,
+        })
+    }
+
+    /// Verify a trusted static artifact at configuration load time. Starts
+    /// still reopen and verify the file immediately before execution.
+    pub fn verify(&self, expected_owner_uid: u32) -> Result<(), WorkloadError> {
+        let executable = open_verified_executable(self, expected_owner_uid)?;
+        if executable.metadata()?.mode() & 0o001 == 0 {
+            return Err(WorkloadError::Backend(
+                "contained artifact must be executable by its assigned UID".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Immutable set of locally approved programs. The owner UID is a policy
+/// input; production callers should use the trusted image/package owner.
+#[derive(Debug)]
+pub struct ArtifactRegistry {
+    expected_owner_uid: u32,
+    artifacts: BTreeMap<String, RegisteredArtifact>,
+}
+
+impl ArtifactRegistry {
+    pub fn new(expected_owner_uid: u32) -> Self {
+        Self {
+            expected_owner_uid,
+            artifacts: BTreeMap::new(),
+        }
+    }
+
+    pub fn register(&mut self, artifact: RegisteredArtifact) -> Result<(), WorkloadError> {
+        if self.artifacts.contains_key(&artifact.digest) {
+            return Err(WorkloadError::Invalid("duplicate registered artifact"));
+        }
+        self.artifacts.insert(artifact.digest.clone(), artifact);
+        Ok(())
+    }
+
+    fn get(&self, digest: &str) -> Result<&RegisteredArtifact, WorkloadError> {
+        self.artifacts
+            .get(&digest.to_ascii_lowercase())
+            .ok_or_else(|| WorkloadError::Backend("artifact is not locally registered".into()))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum JournalState {
+    Launching,
+    Running,
+    Stopping,
+    Stopped,
+    StartFailed,
+    Exited,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JournalRecord {
+    workload_id: String,
+    revision: u64,
+    artifact_digest: String,
+    state: JournalState,
+    pid: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedJournal {
+    format: u32,
+    records: Vec<JournalRecord>,
+}
+
+struct ActiveChild {
+    child: Child,
+    revision: u64,
+    cgroup: Option<WorkloadCgroup>,
+}
+
+struct CgroupLaunchConfig {
+    manager: CgroupManager,
+    uid_allocator: WorkloadUidAllocator,
+    limits: Limits,
+}
+
+pub struct NativeProcessBackend {
+    journal_path: PathBuf,
+    registry: ArtifactRegistry,
+    records: BTreeMap<WorkloadId, JournalRecord>,
+    active: BTreeMap<WorkloadId, ActiveChild>,
+    recovered_uncertain: BTreeSet<WorkloadId>,
+    stop_grace: Duration,
+    cgroup: Option<CgroupLaunchConfig>,
+    #[cfg(test)]
+    allow_uncontained_test_launch: bool,
+}
+
+impl NativeProcessBackend {
+    pub fn open(
+        journal_path: impl Into<PathBuf>,
+        registry: ArtifactRegistry,
+    ) -> Result<Self, WorkloadError> {
+        Self::open_with_stop_grace(journal_path, registry, DEFAULT_STOP_GRACE)
+    }
+
+    fn open_with_stop_grace(
+        journal_path: impl Into<PathBuf>,
+        registry: ArtifactRegistry,
+        stop_grace: Duration,
+    ) -> Result<Self, WorkloadError> {
+        let journal_path = journal_path.into();
+        let mut records = match open_journal(&journal_path) {
+            Ok(file) => {
+                let metadata = file.metadata()?;
+                if !metadata.is_file()
+                    || metadata.mode() & 0o077 != 0
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.len() > MAX_JOURNAL_BYTES
+                {
+                    return Err(WorkloadError::CorruptState);
+                }
+                let mut bytes = Vec::with_capacity(metadata.len() as usize);
+                file.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+                    return Err(WorkloadError::CorruptState);
+                }
+                let persisted: PersistedJournal =
+                    serde_json::from_slice(&bytes).map_err(|_| WorkloadError::CorruptState)?;
+                if persisted.format != JOURNAL_FORMAT {
+                    return Err(WorkloadError::CorruptState);
+                }
+                let mut records = BTreeMap::new();
+                for record in persisted.records {
+                    validate_record(&record)?;
+                    let id = WorkloadId::parse(record.workload_id.clone())
+                        .map_err(|_| WorkloadError::CorruptState)?;
+                    if records.insert(id, record).is_some() {
+                        return Err(WorkloadError::CorruptState);
+                    }
+                }
+                records
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(error) => return Err(error.into()),
+        };
+        let recovered_uncertain = records
+            .iter_mut()
+            .filter_map(|(id, record)| match record.state {
+                JournalState::Launching | JournalState::Running | JournalState::Stopping => {
+                    record.state = JournalState::Uncertain;
+                    Some(id.clone())
+                }
+                JournalState::Uncertain => Some(id.clone()),
+                JournalState::Stopped | JournalState::StartFailed | JournalState::Exited => None,
+            })
+            .collect();
+        Ok(Self {
+            journal_path,
+            registry,
+            records,
+            active: BTreeMap::new(),
+            recovered_uncertain,
+            stop_grace,
+            cgroup: None,
+            #[cfg(test)]
+            allow_uncontained_test_launch: false,
+        })
+    }
+
+    /// Enable hard cgroup containment and per-workload identity for launches.
+    /// The caller must supply a private, delegated manager and a reserved UID
+    /// range. This mode requires root plus SETUID, SETGID, and SETPCAP.
+    pub fn open_with_cgroups(
+        journal_path: impl Into<PathBuf>,
+        registry: ArtifactRegistry,
+        manager: CgroupManager,
+        uid_allocator: WorkloadUidAllocator,
+        limits: Limits,
+    ) -> Result<Self, WorkloadError> {
+        require_cgroup_privileges()?;
+        limits.validate()?;
+        let mut backend = Self::open(journal_path, registry)?;
+        backend.cgroup = Some(CgroupLaunchConfig {
+            manager,
+            uid_allocator,
+            limits,
+        });
+        let stale: Vec<String> = backend
+            .recovered_uncertain
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+        for id in stale {
+            backend
+                .cgroup
+                .as_ref()
+                .unwrap()
+                .manager
+                .cleanup_stale(&cgroup_leaf(&id), Duration::from_secs(5))?;
+        }
+        Ok(backend)
+    }
+
+    fn persist(&self) -> Result<(), WorkloadError> {
+        let persisted = PersistedJournal {
+            format: JOURNAL_FORMAT,
+            records: self.records.values().cloned().collect(),
+        };
+        let bytes = serde_json::to_vec(&persisted).map_err(|_| WorkloadError::CorruptState)?;
+        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(WorkloadError::Invalid("native process journal size"));
+        }
+        persist_journal(&self.journal_path, &bytes).map_err(WorkloadError::Io)
+    }
+
+    fn write_record(
+        &mut self,
+        id: &WorkloadId,
+        record: JournalRecord,
+    ) -> Result<(), WorkloadError> {
+        validate_record(&record)?;
+        self.records.insert(id.clone(), record);
+        self.persist()
+    }
+
+    fn start(&mut self, desired: &WorkloadDesired) -> Result<(), WorkloadError> {
+        let digest = desired.artifact_digest.to_ascii_lowercase();
+        let artifact = self.registry.get(&digest)?.clone();
+        let executable = open_verified_executable(&artifact, self.registry.expected_owner_uid)?;
+        let contained = if let Some(config) = self.cgroup.as_mut() {
+            if executable.metadata()?.mode() & 0o001 == 0 {
+                return Err(WorkloadError::Backend(
+                    "contained artifact must be executable by its assigned UID".into(),
+                ));
+            }
+            let identity = config.uid_allocator.allocate(desired.id.as_str())?;
+            Some(identity)
+        } else {
+            None
+        };
+        let fd = executable.as_raw_fd();
+        let executable_path = format!("/proc/self/fd/{fd}");
+
+        // Persist the intent before creating a process. If the supervisor dies
+        // after this record, startup reports Lost rather than launching again.
+        self.write_record(
+            &desired.id,
+            JournalRecord {
+                workload_id: desired.id.as_str().to_owned(),
+                revision: desired.revision,
+                artifact_digest: digest,
+                state: JournalState::Launching,
+                pid: None,
+            },
+        )?;
+
+        let contained = if let Some(identity) = contained {
+            let config = self.cgroup.as_ref().expect("contained mode configured");
+            match create_clean_workload_cgroup(&config.manager, desired.id.as_str(), config.limits)
+            {
+                Ok(cgroup) => Some((identity, cgroup)),
+                Err(error) => {
+                    self.write_record(
+                        &desired.id,
+                        JournalRecord {
+                            workload_id: desired.id.as_str().to_owned(),
+                            revision: desired.revision,
+                            artifact_digest: artifact.digest,
+                            state: JournalState::StartFailed,
+                            pid: None,
+                        },
+                    )?;
+                    return Err(error.into());
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut command = Command::new(executable_path);
+        command
+            .args(&artifact.arguments)
+            .env_clear()
+            .envs(&artifact.environment)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // Keep the already-verified executable descriptor open across exec so
+        // replacing the registered path cannot swap the launched inode.
+        // SAFETY: this hook only clears FD_CLOEXEC on the descriptor opened
+        // above; the descriptor remains owned by `executable` in the parent.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = match if let Some((identity, cgroup)) = contained {
+            spawn_contained(command, fd, identity, cgroup)
+        } else {
+            command.spawn().map(|child| (child, None))
+        } {
+            Ok((child, cgroup)) => (child, cgroup),
+            Err(error) => {
+                self.write_record(
+                    &desired.id,
+                    JournalRecord {
+                        workload_id: desired.id.as_str().to_owned(),
+                        revision: desired.revision,
+                        artifact_digest: artifact.digest,
+                        state: JournalState::StartFailed,
+                        pid: None,
+                    },
+                )?;
+                return Err(WorkloadError::Backend(format!(
+                    "process spawn failed: {error}"
+                )));
+            }
+        };
+        let (child, cgroup) = child;
+        let pid = child.id();
+        self.active.insert(
+            desired.id.clone(),
+            ActiveChild {
+                child,
+                revision: desired.revision,
+                cgroup,
+            },
+        );
+        let record = JournalRecord {
+            workload_id: desired.id.as_str().to_owned(),
+            revision: desired.revision,
+            artifact_digest: artifact.digest.clone(),
+            state: JournalState::Running,
+            pid: Some(pid),
+        };
+        if let Err(error) = self.write_record(&desired.id, record) {
+            // We still own this Child handle, so terminate only its group while
+            // its leader remains unreaped. If confirmation fails, leave an
+            // uncertain journal entry and never retry automatically.
+            let stopped = self.stop_owned_child(&desired.id).unwrap_or(false);
+            if stopped {
+                let _ = self.write_record(
+                    &desired.id,
+                    JournalRecord {
+                        workload_id: desired.id.as_str().to_owned(),
+                        revision: desired.revision,
+                        artifact_digest: artifact.digest,
+                        state: JournalState::Exited,
+                        pid: None,
+                    },
+                );
+            } else {
+                self.recovered_uncertain.insert(desired.id.clone());
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn stop_owned_child(&mut self, id: &WorkloadId) -> Result<bool, WorkloadError> {
+        let Some(mut active) = self.active.remove(id) else {
+            return Ok(false);
+        };
+        if let Some(cgroup) = active.cgroup.take() {
+            let result = cgroup.kill_and_reap_timeout(&mut active.child, Duration::from_secs(5));
+            match result {
+                Ok(_) => {
+                    cgroup.remove_if_empty()?;
+                    self.mark_stopped(id, active.revision)?;
+                    return Ok(true);
+                }
+                Err(error) => {
+                    self.mark_uncertain(id, active.revision)?;
+                    return Err(WorkloadError::Backend(format!(
+                        "cgroup workload cleanup failed: {error}"
+                    )));
+                }
+            }
+        }
+        let pid = active.child.id() as libc::pid_t;
+        if active.child.try_wait()?.is_some() {
+            if process_group_exists(pid) {
+                self.mark_uncertain(id, active.revision)?;
+                return Ok(false);
+            }
+            self.mark_stopped(id, active.revision)?;
+            return Ok(true);
+        }
+        let transition_record = JournalRecord {
+            workload_id: id.as_str().to_owned(),
+            revision: active.revision,
+            artifact_digest: self
+                .records
+                .get(id)
+                .map(|record| record.artifact_digest.clone())
+                .ok_or(WorkloadError::CorruptState)?,
+            state: JournalState::Stopping,
+            pid: Some(pid as u32),
+        };
+        // Failure to update the journal must not make us discard the live
+        // Child handle without attempting a safe stop. The older durable
+        // Launching/Running record still causes Lost on the next restart.
+        let journal_transition_error = self.write_record(id, transition_record).err();
+        if let Err(error) = signal_owned_group(pid, libc::SIGTERM) {
+            self.recovered_uncertain.insert(id.clone());
+            let _ = self.mark_uncertain(id, active.revision);
+            return Err(WorkloadError::Backend(format!(
+                "cannot signal owned group: {error}"
+            )));
+        }
+        let deadline = Instant::now() + self.stop_grace;
+        loop {
+            if active.child.try_wait()?.is_some() {
+                let group_gone = !process_group_exists(pid);
+                if group_gone {
+                    self.mark_stopped(id, active.revision)?;
+                    if let Some(error) = journal_transition_error {
+                        return Err(error);
+                    }
+                    return Ok(true);
+                }
+                self.mark_uncertain(id, active.revision)?;
+                return Ok(false);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+        // While the unreaped group leader remains our child, its PID cannot be
+        // reused. If it exited during the race, do not signal the numeric PGID.
+        if active.child.try_wait()?.is_some() {
+            self.mark_uncertain(id, active.revision)?;
+            return Ok(false);
+        }
+        if let Err(error) = signal_owned_group(pid, libc::SIGKILL) {
+            self.recovered_uncertain.insert(id.clone());
+            let _ = self.mark_uncertain(id, active.revision);
+            return Err(WorkloadError::Backend(format!(
+                "cannot escalate owned group: {error}"
+            )));
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if active.child.try_wait()?.is_some() {
+                if !process_group_exists(pid) {
+                    self.mark_stopped(id, active.revision)?;
+                    return Ok(true);
+                }
+                self.mark_uncertain(id, active.revision)?;
+                return Ok(false);
+            }
+            if Instant::now() >= deadline {
+                self.mark_uncertain(id, active.revision)?;
+                return Ok(false);
+            }
+            thread::sleep(POLL_INTERVAL);
+        }
+    }
+
+    fn mark_stopped(&mut self, id: &WorkloadId, revision: u64) -> Result<(), WorkloadError> {
+        let mut record = self
+            .records
+            .get(id)
+            .cloned()
+            .ok_or(WorkloadError::CorruptState)?;
+        record.revision = revision;
+        record.state = JournalState::Stopped;
+        record.pid = None;
+        self.write_record(id, record)
+    }
+
+    fn mark_uncertain(&mut self, id: &WorkloadId, revision: u64) -> Result<(), WorkloadError> {
+        // Set the in-memory guard first. A journal I/O failure must never let
+        // this backend instance create a replacement owner after uncertainty.
+        self.recovered_uncertain.insert(id.clone());
+        let mut record = self
+            .records
+            .get(id)
+            .cloned()
+            .ok_or(WorkloadError::CorruptState)?;
+        record.revision = revision;
+        record.state = JournalState::Uncertain;
+        self.write_record(id, record)
+    }
+}
+
+impl WorkloadBackend for NativeProcessBackend {
+    fn capabilities(&self) -> BackendCapabilities {
+        // Process groups support best-effort stop, not descendant containment
+        // or hard resource and security isolation. Do not advertise hard
+        // capabilities based on local process ownership alone. The trusted
+        // artifact capability is hard because `start` reopens the locally
+        // registered executable and verifies owner, mode, and SHA-256 before
+        // creating a child.
+        let mut capabilities = BackendCapabilities::default();
+        capabilities.declare(
+            crate::workload::WorkloadCapability::TrustedArtifactVerification,
+            crate::workload::EnforcementLevel::Hard,
+        );
+        if self.cgroup.is_some() {
+            capabilities.declare(
+                crate::workload::WorkloadCapability::ProcessTreeContainment,
+                crate::workload::EnforcementLevel::Hard,
+            );
+            capabilities.declare(
+                crate::workload::WorkloadCapability::CpuMemoryLimits,
+                crate::workload::EnforcementLevel::Hard,
+            );
+        }
+        capabilities
+    }
+
+    fn inspect(&mut self, id: &WorkloadId) -> Result<WorkloadObserved, WorkloadError> {
+        if self.recovered_uncertain.contains(id) {
+            let revision = self.records.get(id).map(|record| record.revision);
+            return Ok(WorkloadObserved {
+                phase: ObservedPhase::Lost,
+                applied_revision: revision,
+                failure: Some(FailureCode::Unknown),
+            });
+        }
+        if self.active.contains_key(id) {
+            let exited = self.active.get_mut(id).unwrap().child.try_wait()?.is_some();
+            if exited {
+                let mut active = self.active.remove(id).unwrap();
+                let revision = active.revision;
+                let pid = active.child.id() as libc::pid_t;
+                if let Some(cgroup) = active.cgroup.take() {
+                    if let Err(_error) = cgroup
+                        .kill_members_and_wait(Duration::from_secs(5))
+                        .and_then(|()| cgroup.remove_if_empty())
+                    {
+                        self.mark_uncertain(id, revision)?;
+                        return Ok(WorkloadObserved {
+                            phase: ObservedPhase::Lost,
+                            applied_revision: Some(revision),
+                            failure: Some(FailureCode::Unknown),
+                        });
+                    }
+                    if let Some(record) = self.records.get_mut(id) {
+                        record.state = JournalState::Exited;
+                        record.pid = None;
+                    }
+                    self.persist()?;
+                    return Ok(WorkloadObserved {
+                        phase: ObservedPhase::Failed,
+                        applied_revision: Some(revision),
+                        failure: Some(FailureCode::ProcessExited),
+                    });
+                }
+                if process_group_exists(pid) {
+                    if let Some(record) = self.records.get_mut(id) {
+                        record.state = JournalState::Uncertain;
+                        record.pid = Some(pid as u32);
+                    }
+                    self.recovered_uncertain.insert(id.clone());
+                    self.persist()?;
+                    return Ok(WorkloadObserved {
+                        phase: ObservedPhase::Lost,
+                        applied_revision: Some(revision),
+                        failure: Some(FailureCode::Unknown),
+                    });
+                }
+                if let Some(record) = self.records.get_mut(id) {
+                    record.state = JournalState::Exited;
+                    record.pid = None;
+                }
+                self.persist()?;
+                return Ok(WorkloadObserved {
+                    phase: ObservedPhase::Failed,
+                    applied_revision: Some(revision),
+                    failure: Some(FailureCode::ProcessExited),
+                });
+            }
+            let active = self.active.get(id).ok_or(WorkloadError::CorruptState)?;
+            return Ok(WorkloadObserved {
+                phase: ObservedPhase::Running,
+                applied_revision: Some(active.revision),
+                failure: None,
+            });
+        }
+        match self.records.get(id) {
+            Some(record) if record.state == JournalState::Stopped => Ok(WorkloadObserved {
+                phase: ObservedPhase::Stopped,
+                applied_revision: Some(record.revision),
+                failure: None,
+            }),
+            Some(record) if record.state == JournalState::Exited => Ok(WorkloadObserved {
+                phase: ObservedPhase::Failed,
+                applied_revision: Some(record.revision),
+                failure: Some(FailureCode::ProcessExited),
+            }),
+            Some(record) if record.state == JournalState::StartFailed => Ok(WorkloadObserved {
+                phase: ObservedPhase::Failed,
+                applied_revision: Some(record.revision),
+                failure: Some(FailureCode::StartFailed),
+            }),
+            Some(_) => Ok(WorkloadObserved {
+                phase: ObservedPhase::Lost,
+                applied_revision: None,
+                failure: Some(FailureCode::Unknown),
+            }),
+            None => Ok(WorkloadObserved::absent()),
+        }
+    }
+
+    fn apply(&mut self, desired: &WorkloadDesired) -> Result<(), WorkloadError> {
+        desired.validate()?;
+        if desired.backend != BackendKind::NativeProcess {
+            return Err(WorkloadError::Backend(
+                "native-process backend received another backend kind".into(),
+            ));
+        }
+        if self.recovered_uncertain.contains(&desired.id) {
+            return Err(WorkloadError::Lost);
+        }
+        if desired.phase == DesiredPhase::Running {
+            #[cfg(test)]
+            let allow_test_bypass = self.allow_uncontained_test_launch;
+            #[cfg(not(test))]
+            let allow_test_bypass = false;
+            if !allow_test_bypass {
+                self.capabilities()
+                    .check_requirements(&crate::workload::effective_requirements(desired))?;
+            }
+        }
+        match desired.phase {
+            DesiredPhase::Running => {
+                if self.active.contains_key(&desired.id) {
+                    let active = self.active.get_mut(&desired.id).unwrap();
+                    if active.revision == desired.revision {
+                        if active.child.try_wait()?.is_none() {
+                            return Ok(());
+                        }
+                        let mut active = self.active.remove(&desired.id).unwrap();
+                        let pid = active.child.id() as libc::pid_t;
+                        if let Some(cgroup) = active.cgroup.take() {
+                            if cgroup
+                                .kill_members_and_wait(Duration::from_secs(5))
+                                .and_then(|()| cgroup.remove_if_empty())
+                                .is_err()
+                            {
+                                self.mark_uncertain(&desired.id, active.revision)?;
+                                return Err(WorkloadError::Lost);
+                            }
+                            if let Some(record) = self.records.get_mut(&desired.id) {
+                                record.state = JournalState::Exited;
+                                record.pid = None;
+                            }
+                            self.persist()?;
+                            return Err(WorkloadError::Backend(
+                                "process exited; restart requires a new desired revision".into(),
+                            ));
+                        }
+                        if process_group_exists(pid) {
+                            self.recovered_uncertain.insert(desired.id.clone());
+                            if let Some(record) = self.records.get_mut(&desired.id) {
+                                record.state = JournalState::Uncertain;
+                                record.pid = Some(pid as u32);
+                            }
+                            self.persist()?;
+                            return Err(WorkloadError::Lost);
+                        }
+                        if let Some(record) = self.records.get_mut(&desired.id) {
+                            record.state = JournalState::Exited;
+                            record.pid = None;
+                        }
+                        self.persist()?;
+                        return Err(WorkloadError::Backend(
+                            "process exited; restart requires a new desired revision".into(),
+                        ));
+                    }
+                    if !self.stop_owned_child(&desired.id)? {
+                        return Err(WorkloadError::Lost);
+                    }
+                }
+                if self.records.get(&desired.id).is_some_and(|record| {
+                    matches!(
+                        record.state,
+                        JournalState::Exited | JournalState::StartFailed
+                    ) && record.revision == desired.revision
+                }) {
+                    return Err(WorkloadError::Backend(
+                        "failed revision cannot be restarted without a new desired revision".into(),
+                    ));
+                }
+                self.start(desired)
+            }
+            DesiredPhase::Stopped => {
+                if self.active.contains_key(&desired.id) {
+                    if !self.stop_owned_child(&desired.id)? {
+                        return Err(WorkloadError::Lost);
+                    }
+                } else if self.records.get(&desired.id).is_some_and(|record| {
+                    matches!(
+                        record.state,
+                        JournalState::Launching
+                            | JournalState::Running
+                            | JournalState::Stopping
+                            | JournalState::Uncertain
+                    )
+                }) {
+                    return Err(WorkloadError::Lost);
+                } else {
+                    let digest = self
+                        .records
+                        .get(&desired.id)
+                        .map(|record| record.artifact_digest.clone())
+                        .unwrap_or_else(|| desired.artifact_digest.to_ascii_lowercase());
+                    self.write_record(
+                        &desired.id,
+                        JournalRecord {
+                            workload_id: desired.id.as_str().to_owned(),
+                            revision: desired.revision,
+                            artifact_digest: digest,
+                            state: JournalState::Stopped,
+                            pid: None,
+                        },
+                    )?;
+                }
+                self.mark_stopped(&desired.id, desired.revision)
+            }
+        }
+    }
+}
+
+fn spawn_contained(
+    mut command: Command,
+    executable_fd: std::os::fd::RawFd,
+    identity: crate::cgroup_v2::WorkloadIdentity,
+    cgroup: WorkloadCgroup,
+) -> io::Result<(Child, Option<WorkloadCgroup>)> {
+    let barrier = crate::cgroup_v2::ChildStartBarrier::new()?;
+    let mut pid_pipe = [-1; 2];
+    if unsafe { libc::pipe2(pid_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let (pid_read_fd, pid_write_fd) = (pid_pipe[0], pid_pipe[1]);
+    // SAFETY: this descriptor is transferred into the reader File.
+    let mut pid_reader = unsafe { File::from_raw_fd(pid_read_fd) };
+    let cap_last = fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid cap_last_cap"))?;
+    unsafe {
+        command.pre_exec(move || report_child_pid(pid_read_fd, pid_write_fd));
+    }
+    barrier.install(&mut command);
+    unsafe {
+        command.pre_exec(move || {
+            drop_privileges(identity.uid, identity.gid, cap_last)?;
+            let flags = libc::fcntl(executable_fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(executable_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let spawn_thread = std::thread::spawn(move || {
+        let result = command.spawn();
+        if result.is_err() {
+            unsafe { libc::close(pid_write_fd) };
+        }
+        result
+    });
+    let mut pid_bytes = [0u8; 4];
+    if let Err(error) = pid_reader.read_exact(&mut pid_bytes) {
+        let spawn_result = spawn_thread
+            .join()
+            .map_err(|_| io::Error::other("spawn thread panicked"))?;
+        match spawn_result {
+            Err(spawn_error) => {
+                let _ = cgroup.kill_members_and_wait(Duration::from_secs(5));
+                let _ = cgroup.remove_if_empty();
+                return Err(io::Error::other(format!(
+                    "PID handoff failed: {error}; spawn failed: {spawn_error}"
+                )));
+            }
+            Ok(mut child) => {
+                let _ = cgroup.kill_and_reap_timeout(&mut child, Duration::from_secs(5));
+                let _ = cgroup.remove_if_empty();
+                return Err(io::Error::other(format!("PID handoff failed: {error}")));
+            }
+        }
+    }
+    let child_pid = u32::from_ne_bytes(pid_bytes);
+    unsafe { libc::close(pid_write_fd) };
+    if let Err(error) = cgroup.place_pid_and_release(child_pid, barrier) {
+        let result = spawn_thread
+            .join()
+            .map_err(|_| io::Error::other("spawn thread panicked"))?;
+        if let Ok(mut child) = result {
+            let _ = cgroup.kill_and_reap_timeout(&mut child, Duration::from_secs(5));
+        } else {
+            let _ = cgroup.kill_members_and_wait(Duration::from_secs(5));
+        }
+        let _ = cgroup.remove_if_empty();
+        return Err(error);
+    }
+    let spawn_result = spawn_thread
+        .join()
+        .map_err(|_| io::Error::other("spawn thread panicked"))?;
+    let child = match spawn_result {
+        Ok(child) => child,
+        Err(error) => {
+            let _ = cgroup.kill_members_and_wait(Duration::from_secs(5));
+            let _ = cgroup.remove_if_empty();
+            return Err(error);
+        }
+    };
+    if child.id() != child_pid {
+        let mut child = child;
+        let _ = cgroup.kill_and_reap_timeout(&mut child, Duration::from_secs(5));
+        let _ = cgroup.remove_if_empty();
+        return Err(io::Error::other("pre-exec PID handoff mismatch"));
+    }
+    Ok((child, Some(cgroup)))
+}
+
+fn report_child_pid(read_fd: i32, write_fd: i32) -> io::Result<()> {
+    unsafe { libc::close(read_fd) };
+    let bytes = (unsafe { libc::getpid() } as u32).to_ne_bytes();
+    let written =
+        unsafe { libc::write(write_fd, bytes.as_ptr().cast::<libc::c_void>(), bytes.len()) };
+    unsafe { libc::close(write_fd) };
+    if written == bytes.len() as isize {
+        Ok(())
+    } else if written < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short PID handoff",
+        ))
+    }
+}
+
+fn require_cgroup_privileges() -> Result<(), WorkloadError> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(WorkloadError::Backend("cgroup launch requires root".into()));
+    }
+    let status = fs::read_to_string("/proc/self/status")?;
+    let effective = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:\t"))
+        .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())
+        .ok_or_else(|| WorkloadError::Backend("cannot read effective capabilities".into()))?;
+    let required = (1u64 << 6) | (1u64 << 7) | (1u64 << 8);
+    if effective & required != required {
+        return Err(WorkloadError::Backend(
+            "cgroup launch requires CAP_SETGID, CAP_SETUID, and CAP_SETPCAP".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn drop_privileges(uid: u32, gid: u32, cap_last: u32) -> io::Result<()> {
+    if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    const PR_CAPBSET_DROP: libc::c_int = 24;
+    for capability in 0..=cap_last {
+        if unsafe { libc::prctl(PR_CAPBSET_DROP, capability, 0, 0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    if unsafe { libc::setresgid(gid, gid, gid) } != 0
+        || unsafe { libc::setresuid(uid, uid, uid) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    clear_capabilities()?;
+    const PR_CAP_AMBIENT: libc::c_int = 47;
+    const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_ulong = 4;
+    if unsafe { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
+    if unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn clear_capabilities() -> io::Result<()> {
+    #[repr(C)]
+    struct CapHeader {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CapData {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    const VERSION: u32 = 0x2008_0522;
+    let mut header = CapHeader {
+        version: VERSION,
+        pid: 0,
+    };
+    let mut data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    if unsafe { libc::syscall(libc::SYS_capset, &mut header, data.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn cgroup_leaf(workload_id: &str) -> String {
+    let digest = Sha256::digest(workload_id.as_bytes());
+    format!("w-{}", &format!("{digest:x}")[..32])
+}
+
+/// A terminal journal record can outlive a failed cgroup launch cleanup. Clear
+/// the private, deterministic workload subtree before creating the next
+/// revision so an empty stale cgroup cannot permanently prevent a retry. Any
+/// residual processes are killed and emptiness is confirmed by the manager.
+fn create_clean_workload_cgroup(
+    manager: &CgroupManager,
+    workload_id: &str,
+    limits: Limits,
+) -> io::Result<WorkloadCgroup> {
+    let leaf = cgroup_leaf(workload_id);
+    manager.cleanup_stale(&leaf, Duration::from_secs(5))?;
+    manager.create(&leaf, limits)
+}
+
+fn open_verified_executable(
+    artifact: &RegisteredArtifact,
+    expected_owner_uid: u32,
+) -> Result<File, WorkloadError> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let mut file = options.open(&artifact.executable).map_err(|error| {
+        WorkloadError::Backend(format!("cannot open registered artifact: {error}"))
+    })?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.mode() & 0o111 == 0
+        || metadata.mode() & 0o222 != 0
+        || metadata.uid() != expected_owner_uid
+    {
+        return Err(WorkloadError::Backend(format!(
+            "registered artifact has unsafe file type, owner, or mode (file={}, uid={}, expected_uid={}, mode={:#o})",
+            metadata.is_file(), metadata.uid(), expected_owner_uid, metadata.mode()
+        )));
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    if digest != artifact.digest {
+        return Err(WorkloadError::Backend(
+            "registered artifact digest does not match executable bytes".into(),
+        ));
+    }
+    file.seek(SeekFrom::Start(0))?;
+    Ok(file)
+}
+
+fn signal_owned_group(pid: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    // Caller must still own an unreaped child with `pid` as its process-group
+    // leader. That reserves the leader PID and prevents a new group reuse.
+    let result = unsafe { libc::kill(-pid, signal) };
+    if result == 0 {
+        Ok(())
+    } else {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    }
+}
+
+fn process_group_exists(pgid: libc::pid_t) -> bool {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        match process_group_for_pid(name.as_str()) {
+            Ok(found) if found == pgid => return true,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            // A permission or parse failure means we cannot prove that the
+            // process group is empty; retain Lost instead of declaring stopped.
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+fn process_group_for_pid(pid: &str) -> io::Result<libc::pid_t> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let close = stat
+        .rfind(')')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed proc stat record"))?;
+    let mut fields = stat[close + 1..].split_whitespace();
+    let _state = fields.next();
+    let _ppid = fields.next();
+    let pgrp = fields
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing process group"))?;
+    pgrp.parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid process group"))
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn valid_env_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.bytes().enumerate().all(|(i, byte)| {
+            byte == b'_' || byte.is_ascii_uppercase() || (i > 0 && byte.is_ascii_digit())
+        })
+}
+
+fn validate_record(record: &JournalRecord) -> Result<(), WorkloadError> {
+    WorkloadId::parse(record.workload_id.clone()).map_err(|_| WorkloadError::CorruptState)?;
+    if record.revision == 0 || !valid_digest(&record.artifact_digest) {
+        return Err(WorkloadError::CorruptState);
+    }
+    let pid_valid = match record.state {
+        JournalState::Running | JournalState::Stopping => record.pid.is_some(),
+        JournalState::Uncertain => true,
+        JournalState::Launching
+        | JournalState::Stopped
+        | JournalState::StartFailed
+        | JournalState::Exited => record.pid.is_none(),
+    };
+    if !pid_valid || record.pid == Some(0) {
+        return Err(WorkloadError::CorruptState);
+    }
+    Ok(())
+}
+
+fn open_journal(path: &Path) -> io::Result<File> {
+    validate_journal_parent(path)?;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "journal file must be service-owned and private",
+        ));
+    }
+    Ok(file)
+}
+
+fn persist_journal(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    validate_journal_parent(path)?;
+    let sequence = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = parent.join(format!(
+        ".native-process-{}-{sequence}.tmp",
+        std::process::id()
+    ));
+    let result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+fn validate_journal_parent(path: &Path) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let metadata = fs::symlink_metadata(parent)?;
+    if !metadata.is_dir()
+        || metadata.file_type().is_symlink()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "journal parent must be a private real directory",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn digest_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn fixture() -> (PathBuf, PathBuf, String) {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("ozma-native-process-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let executable = dir.join("sleep");
+        fs::copy("/bin/sleep", &executable).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o555)).unwrap();
+        let digest = digest_file(&executable).unwrap();
+        (dir.join("journal.json"), executable, digest)
+    }
+
+    fn registry(path: PathBuf, digest: String) -> ArtifactRegistry {
+        let mut registry = ArtifactRegistry::new(unsafe { libc::geteuid() });
+        registry
+            .register(
+                RegisteredArtifact::new(digest, path, vec!["30".into()], BTreeMap::new()).unwrap(),
+            )
+            .unwrap();
+        registry
+    }
+
+    // These process lifecycle tests exercise the limited process-group
+    // adapter's mechanics. They deliberately bypass the production hard
+    // containment gate, which this adapter does not satisfy.
+    fn test_backend(journal: PathBuf, artifacts: ArtifactRegistry) -> NativeProcessBackend {
+        let mut backend = NativeProcessBackend::open(journal, artifacts).unwrap();
+        backend.allow_uncontained_test_launch = true;
+        backend
+    }
+
+    fn test_backend_with_stop_grace(
+        journal: PathBuf,
+        artifacts: ArtifactRegistry,
+        grace: Duration,
+    ) -> NativeProcessBackend {
+        let mut backend =
+            NativeProcessBackend::open_with_stop_grace(journal, artifacts, grace).unwrap();
+        backend.allow_uncontained_test_launch = true;
+        backend
+    }
+
+    fn desired(digest: &str, phase: DesiredPhase, revision: u64) -> WorkloadDesired {
+        WorkloadDesired {
+            id: WorkloadId::parse("test-sleep").unwrap(),
+            revision,
+            backend: BackendKind::NativeProcess,
+            phase,
+            artifact_digest: digest.to_owned(),
+            requirements: Default::default(),
+            admission_reservation_id: None,
+        }
+    }
+
+    #[test]
+    fn native_backend_refuses_hard_isolation_requirement_before_start() {
+        let (journal, executable, digest) = fixture();
+        let mut backend =
+            NativeProcessBackend::open(journal, registry(executable, digest.clone())).unwrap();
+        let mut request = desired(&digest, DesiredPhase::Running, 1);
+        request
+            .requirements
+            .require_hard
+            .insert(crate::workload::WorkloadCapability::ProcessTreeContainment);
+
+        assert!(matches!(
+            backend.apply(&request),
+            Err(WorkloadError::RequirementsUnsatisfied(
+                crate::workload::WorkloadCapability::ProcessTreeContainment
+            ))
+        ));
+        assert_eq!(
+            backend.inspect(&request.id).unwrap().phase,
+            ObservedPhase::Absent
+        );
+    }
+
+    #[test]
+    fn cgroup_launch_reclaims_stale_empty_directory_before_create() {
+        let (journal, _executable, _digest) = fixture();
+        let root = journal.parent().unwrap().join("fake-cgroup-root");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, contents) in [
+            ("cgroup.controllers", "cpu memory pids"),
+            ("cgroup.kill", ""),
+            ("cgroup.procs", ""),
+            ("cgroup.subtree_control", ""),
+        ] {
+            fs::write(root.join(name), contents).unwrap();
+        }
+        let manager = CgroupManager::open_delegated(&root, unsafe { libc::geteuid() }).unwrap();
+        let limits = Limits {
+            cpu_quota_us: 50_000,
+            cpu_period_us: 100_000,
+            memory_max_bytes: 1 << 20,
+            pids_max: 8,
+        };
+        let workload_id = "cgroup-retry";
+        let leaf = cgroup_leaf(workload_id);
+        let stale = manager.create(&leaf, limits).unwrap();
+        let stale_path = stale.path().to_path_buf();
+        fs::write(stale_path.join("cgroup.events"), "populated 0\n").unwrap();
+        drop(stale);
+
+        let new_limits = Limits {
+            cpu_quota_us: 25_000,
+            ..limits
+        };
+        let fresh = create_clean_workload_cgroup(&manager, workload_id, new_limits).unwrap();
+        assert_eq!(fresh.path(), stale_path);
+        assert_eq!(
+            fs::read_to_string(fresh.path().join("cpu.max")).unwrap(),
+            "25000 100000"
+        );
+        fs::write(fresh.path().join("cgroup.events"), "populated 0\n").unwrap();
+        fresh.remove_if_empty().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn public_open_fails_closed_for_native_process_without_containment_requirement() {
+        let (journal, executable, digest) = fixture();
+        let mut backend =
+            NativeProcessBackend::open(journal, registry(executable, digest.clone())).unwrap();
+        let request = desired(&digest, DesiredPhase::Running, 1);
+
+        assert!(matches!(
+            backend.apply(&request),
+            Err(WorkloadError::RequirementsUnsatisfied(
+                crate::workload::WorkloadCapability::ProcessTreeContainment
+            ))
+        ));
+        assert!(backend.active.is_empty());
+        assert_eq!(
+            backend.inspect(&request.id).unwrap().phase,
+            ObservedPhase::Absent
+        );
+    }
+
+    #[test]
+    fn rejects_executable_digest_mismatch() {
+        let (journal, executable, digest) = fixture();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&executable, b"changed after registration").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut backend = test_backend(journal, registry(executable, digest.clone()));
+        assert!(backend
+            .apply(&desired(&digest, DesiredPhase::Running, 1))
+            .is_err());
+        assert!(backend.active.is_empty());
+    }
+
+    #[test]
+    fn rejects_group_or_world_writable_executable() {
+        let (journal, executable, digest) = fixture();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o777)).unwrap();
+        let mut backend = test_backend(journal, registry(executable, digest.clone()));
+        assert!(backend
+            .apply(&desired(&digest, DesiredPhase::Running, 1))
+            .is_err());
+        assert!(backend.active.is_empty());
+    }
+
+    #[test]
+    fn registry_rejects_symlinked_executable() {
+        use std::os::unix::fs::symlink;
+        let (_journal, executable, digest) = fixture();
+        let link = executable.with_extension("link");
+        symlink(&executable, &link).unwrap();
+        let artifact =
+            RegisteredArtifact::new(digest, link, vec!["30".into()], BTreeMap::new()).unwrap();
+        let mut registry = ArtifactRegistry::new(unsafe { libc::geteuid() });
+        registry.register(artifact).unwrap();
+        assert!(open_verified_executable(
+            registry.artifacts.values().next().unwrap(),
+            registry.expected_owner_uid
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn duplicate_artifact_registration_preserves_original() {
+        let (_journal, executable, digest) = fixture();
+        let mut registry = registry(executable.clone(), digest.clone());
+        let duplicate = RegisteredArtifact::new(
+            digest.clone(),
+            executable.with_extension("missing"),
+            vec![],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(registry.register(duplicate).is_err());
+        assert_eq!(registry.get(&digest).unwrap().executable, executable);
+    }
+
+    #[test]
+    fn rejects_nul_in_registered_arguments() {
+        let (_journal, executable, digest) = fixture();
+        assert!(RegisteredArtifact::new(
+            digest,
+            executable,
+            vec!["bad\0arg".into()],
+            BTreeMap::new(),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn starts_idempotently_and_stops_owned_process_group() {
+        let (journal, executable, digest) = fixture();
+        let mut backend = test_backend_with_stop_grace(
+            journal,
+            registry(executable, digest.clone()),
+            Duration::from_secs(2),
+        );
+        let running = desired(&digest, DesiredPhase::Running, 1);
+        backend.apply(&running).unwrap();
+        let pid = backend.active.get(&running.id).unwrap().child.id();
+        assert_eq!(
+            unsafe { libc::getsid(pid as libc::pid_t) },
+            pid as libc::pid_t
+        );
+        backend.apply(&running).unwrap();
+        assert_eq!(backend.active.get(&running.id).unwrap().child.id(), pid);
+        assert_eq!(
+            backend.inspect(&running.id).unwrap().phase,
+            ObservedPhase::Running
+        );
+
+        backend
+            .apply(&desired(&digest, DesiredPhase::Stopped, 2))
+            .unwrap();
+        assert_eq!(
+            backend.inspect(&running.id).unwrap().phase,
+            ObservedPhase::Stopped
+        );
+        assert!(backend.active.is_empty());
+    }
+
+    #[test]
+    fn native_process_adapter_passes_shared_lifecycle_conformance() {
+        let (journal, executable, digest) = fixture();
+        // This invokes the shared behavioral checks with the existing
+        // test-only uncontained launch bypass. It does not qualify the
+        // production hard-containment requirement.
+        let mut backend = test_backend(journal, registry(executable, digest.clone()));
+        let running = desired(&digest, DesiredPhase::Running, 1);
+        let stopped = desired(&digest, DesiredPhase::Stopped, 2);
+        crate::workload::conformance::assert_basic_lifecycle(&mut backend, &running, &stopped)
+            .unwrap();
+        assert!(backend.active.is_empty());
+    }
+
+    #[test]
+    fn child_exit_is_failed_and_same_revision_is_not_restarted() {
+        let (journal, executable, digest) = fixture();
+        let mut backend = test_backend(journal, registry(executable, digest.clone()));
+        let running = desired(&digest, DesiredPhase::Running, 1);
+        let entry = backend.registry.artifacts.get_mut(&digest).unwrap();
+        entry.arguments = vec!["0.05".into()];
+        backend.apply(&running).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            backend.inspect(&running.id).unwrap().phase,
+            ObservedPhase::Failed
+        );
+        assert!(backend.apply(&running).is_err());
+    }
+
+    #[test]
+    fn restart_reports_lost_and_never_signals_recovered_group() {
+        let (journal, executable, digest) = fixture();
+        let running = desired(&digest, DesiredPhase::Running, 1);
+        let pid = {
+            let mut backend = test_backend(
+                journal.clone(),
+                registry(executable.clone(), digest.clone()),
+            );
+            backend.apply(&running).unwrap();
+            backend.active.get(&running.id).unwrap().child.id()
+        };
+        // Drop simulates a Supervisor crash: the child is still alive, and the
+        // new adapter must not issue any signal to its persisted numeric PID.
+        let mut recovered =
+            NativeProcessBackend::open(journal, registry(executable, digest.clone())).unwrap();
+        assert_eq!(
+            recovered.inspect(&running.id).unwrap().phase,
+            ObservedPhase::Lost
+        );
+        assert!(matches!(
+            recovered.apply(&running),
+            Err(WorkloadError::Lost)
+        ));
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    }
+
+    #[test]
+    fn leader_exit_with_a_background_descendant_is_lost_not_stopped() {
+        let (journal, executable, _sleep_digest) = fixture();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&executable, b"#!/bin/sh\n/bin/sleep 30 &\nexit 0\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o555)).unwrap();
+        let digest = digest_file(&executable).unwrap();
+        let mut artifacts = ArtifactRegistry::new(unsafe { libc::geteuid() });
+        artifacts
+            .register(
+                RegisteredArtifact::new(
+                    digest.clone(),
+                    executable.clone(),
+                    vec![],
+                    BTreeMap::new(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut backend = test_backend(journal.clone(), artifacts);
+        let running = desired(&digest, DesiredPhase::Running, 1);
+        backend.apply(&running).unwrap();
+        let pgid = backend.active.get(&running.id).unwrap().child.id() as libc::pid_t;
+        thread::sleep(Duration::from_millis(150));
+
+        let observation = backend.inspect(&running.id).unwrap();
+        assert_eq!(observation.phase, ObservedPhase::Lost);
+        assert!(process_group_exists(pgid));
+        assert!(matches!(
+            backend.apply(&desired(&digest, DesiredPhase::Stopped, 2)),
+            Err(WorkloadError::Lost)
+        ));
+        drop(backend);
+        let executable = executable.clone();
+        let mut restarted =
+            NativeProcessBackend::open(journal, registry(executable, digest.clone())).unwrap();
+        assert_eq!(
+            restarted.inspect(&running.id).unwrap().phase,
+            ObservedPhase::Lost
+        );
+        assert!(matches!(
+            restarted.apply(&running),
+            Err(WorkloadError::Lost)
+        ));
+
+        // Test cleanup owns the original PGID context and leaves the backend's
+        // production behavior (no signal after leader reaping) under test.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_group_exists(pgid) && Instant::now() < deadline {
+            thread::sleep(POLL_INTERVAL);
+        }
+        assert!(!process_group_exists(pgid), "test helper child leaked");
+    }
+
+    #[test]
+    fn journal_rejects_group_or_other_accessible_parent() {
+        let (journal, executable, _digest) = fixture();
+        let parent = journal.parent().unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+        let result =
+            NativeProcessBackend::open(journal, ArtifactRegistry::new(unsafe { libc::geteuid() }));
+        assert!(matches!(
+            result,
+            Err(WorkloadError::Io(ref error)) if error.kind() == io::ErrorKind::PermissionDenied
+        ));
+        let _ = fs::remove_file(executable);
+    }
+
+    #[test]
+    fn journal_failure_after_lost_exit_still_blocks_replacement_in_memory() {
+        let (journal, executable, _sleep_digest) = fixture();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&executable, b"#!/bin/sh\n/bin/sleep 30 &\nexit 0\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o555)).unwrap();
+        let digest = digest_file(&executable).unwrap();
+        let mut artifacts = ArtifactRegistry::new(unsafe { libc::geteuid() });
+        artifacts
+            .register(
+                RegisteredArtifact::new(digest.clone(), executable, vec![], BTreeMap::new())
+                    .unwrap(),
+            )
+            .unwrap();
+        let parent = journal.parent().unwrap().to_path_buf();
+        let mut backend = test_backend(journal, artifacts);
+        let running = desired(&digest, DesiredPhase::Running, 1);
+        backend.apply(&running).unwrap();
+        let pgid = backend.active.get(&running.id).unwrap().child.id() as libc::pid_t;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_persistence_error = false;
+        while Instant::now() < deadline {
+            match backend.inspect(&running.id) {
+                Err(WorkloadError::Io(error))
+                    if error.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    saw_persistence_error = true;
+                    break;
+                }
+                Ok(observation) if observation.phase == ObservedPhase::Running => {
+                    thread::sleep(POLL_INTERVAL);
+                }
+                result => panic!("unexpected backend observation: {result:?}"),
+            }
+        }
+        assert!(
+            saw_persistence_error,
+            "expected private-journal write denial"
+        );
+        assert!(matches!(backend.apply(&running), Err(WorkloadError::Lost)));
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while process_group_exists(pgid) && Instant::now() < deadline {
+            thread::sleep(POLL_INTERVAL);
+        }
+        assert!(!process_group_exists(pgid), "test helper child leaked");
+    }
+}

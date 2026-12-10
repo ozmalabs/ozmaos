@@ -1,0 +1,1575 @@
+//! Runtime composition for the local broker.
+//!
+//! The health operation is authorized by the local owner UID. All app routes
+//! require a process-lifetime binding in the durable session registry. This
+//! module does not create those bindings; the caller must use the trusted
+//! launcher and policy path before enabling app operations.
+
+use crate::admission::{
+    AdmissionSnapshot, CapacityObservation, EnforcementStrength, LocalAdmissionController,
+    MinimumEnforcement, MonotonicClock, ResourceClaim, ResourceDimension,
+};
+use crate::admitted_workload_service::{
+    AdmittedWorkloadPolicy, AdmittedWorkloadService, TrustedAdmissionPolicy,
+};
+use crate::app_session::{AppSessionContext, SessionAuthority};
+use crate::broker::{
+    BrokerFault, BrokerRequest, Operation, PeerCredentials, RequestAuthorizer, RequestHandler,
+};
+use crate::broker_services::{
+    BrokerServices, ContextPolicy, GenerationManagementAccessPolicy, GenerationManagementScope,
+    ItemStoreAccessPolicy, LocalGenerationManagementGrant, SettingsAccessPolicy,
+};
+use crate::ozmafs::{DurableOpenLeaseManager, LocalItemStore};
+use crate::private_settings::{ManifestSettingsLimits, PrivateSettingsStore};
+use crate::workload::{BackendKind, LocalWorkloadStore, WorkloadOwnerId, WorkloadRequirements};
+use crate::workload_service::WorkloadAccessPolicy;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::fs::OpenOptions;
+use std::io;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const RUNTIME_DIR: &str = "/run/ozma";
+const SOCKET_PATH: &str = "/run/ozma/broker.sock";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeContext {
+    Health,
+    App(AppSessionContext),
+}
+
+pub struct RuntimeAuthorizer {
+    owner_uid: u32,
+    sessions: SessionAuthority,
+}
+
+pub struct RuntimeListenerConfig {
+    pub generation: u64,
+    pub desired_workloads: usize,
+    pub workload_backend: &'static str,
+    pub owner_uid: u32,
+    pub sessions: SessionAuthority,
+    /// Trusted Core policy; per-app catalog grants are still required.
+    pub settings_instance_continuity: bool,
+}
+
+const MAX_SETTINGS_CONTINUITY_POLICY_BYTES: u64 = 4096;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingsContinuityPolicyConfig {
+    format: u32,
+    settings_instance_continuity: bool,
+}
+
+/// Load the root-owned Core setting that may authorize settings replay across
+/// app instances. Missing policy defaults off. Invalid or unsafe files fail
+/// closed and never enable continuity.
+pub fn load_settings_continuity_policy(path: &Path, expected_owner_uid: u32) -> io::Result<bool> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "settings continuity policy has no parent",
+        )
+    })?;
+    let parent_metadata = std::fs::symlink_metadata(parent)?;
+    if !parent_metadata.is_dir()
+        || parent_metadata.file_type().is_symlink()
+        || parent_metadata.uid() != expected_owner_uid
+        || parent_metadata.mode() & 0o022 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "settings continuity policy parent must be a trusted non-writable directory",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != expected_owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_SETTINGS_CONTINUITY_POLICY_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "settings continuity policy must be a bounded root-owned regular file not writable by group or others",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_SETTINGS_CONTINUITY_POLICY_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_SETTINGS_CONTINUITY_POLICY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "settings continuity policy too large",
+        ));
+    }
+    let config: SettingsContinuityPolicyConfig =
+        serde_json::from_slice(&bytes).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid settings continuity policy: {error}"),
+            )
+        })?;
+    if config.format != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported settings continuity policy format",
+        ));
+    }
+    Ok(config.settings_instance_continuity)
+}
+
+/// Optional local item and open-lease providers shared by the broker routes.
+pub struct RuntimeOzmaFs<'a> {
+    pub item_store: Option<&'a mut LocalItemStore>,
+    #[cfg(feature = "sqlite-provider")]
+    pub sqlite_item_store: Option<&'a mut crate::sqlite_item_store::SqliteItemStore>,
+    #[cfg(feature = "sqlite-provider")]
+    pub sqlite_open_leases: Option<Arc<Mutex<crate::sqlite_item_store::SqliteOpenLeaseManager>>>,
+    pub log_store: Option<&'a mut crate::ozma_log::LocalLogStore>,
+    pub open_leases: Option<Arc<Mutex<DurableOpenLeaseManager>>>,
+    pub residency_cache: Option<Arc<Mutex<crate::ozmafs_residency::LocalResidencyCache>>>,
+    pub collaboration_sessions:
+        Option<Arc<Mutex<crate::ozmafs_collaboration::CollaborationSessions>>>,
+    pub generation_manager: Option<&'a mut crate::generation_management::GenerationManager>,
+    pub generation_policy: Option<&'a dyn GenerationManagementAccessPolicy<RuntimeContext>>,
+    pub status_handler: Option<&'a mut dyn RequestHandler<RuntimeContext>>,
+    pub http_items_handler: Option<&'a mut dyn RequestHandler<RuntimeContext>>,
+}
+
+/// Local profile selection for the opt-in synthetic status provider. The
+/// broker authorizer has already checked the app's granted `StatusRead`
+/// operation before this policy is consulted.
+pub struct RuntimeStatusPolicy {
+    profile: String,
+    status_grant: Vec<String>,
+}
+
+/// Context adapter for the public-only HTTP routes. Origin records are
+/// supplied by the root-owned runtime configuration loader; caller and owner
+/// identifiers come only from the authenticated app session context.
+pub struct RuntimePublicHttpPolicy {
+    origins: Vec<crate::ozmafs_http::PublicHttpOrigin>,
+}
+
+impl RuntimePublicHttpPolicy {
+    pub fn new(origins: Vec<crate::ozmafs_http::PublicHttpOrigin>) -> Result<Self, BrokerFault> {
+        if origins.is_empty() || origins.len() > 64 {
+            return Err(BrokerFault::InvalidRequest);
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        if origins
+            .iter()
+            .any(|origin| !ids.insert(origin.id().to_owned()))
+        {
+            return Err(BrokerFault::InvalidRequest);
+        }
+        Ok(Self { origins })
+    }
+}
+
+impl crate::ozmafs_http::PublicHttpAccessPolicy<RuntimeContext> for RuntimePublicHttpPolicy {
+    fn grant_for_context(
+        &self,
+        context: &RuntimeContext,
+    ) -> Result<crate::ozmafs_http::PublicHttpAccessGrant, BrokerFault> {
+        let RuntimeContext::App(context) = context else {
+            return Err(BrokerFault::Denied);
+        };
+        if context.app_instance.is_empty() || context.owner.is_empty() {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(crate::ozmafs_http::PublicHttpAccessGrant {
+            caller_id: context.app_instance.clone(),
+            owner_id: context.owner.clone(),
+            // SessionAuthority enforces per-app operation grants before this
+            // handler runs. The app must also negotiate the manifest capability
+            // and appear in the root-owned catalog's allowed operation list.
+            operations: vec![Operation::OzmaFsHttpOpen, Operation::OzmaFsHttpSearch],
+            origins: self.origins.clone(),
+        })
+    }
+}
+
+impl RuntimeStatusPolicy {
+    pub fn new(profile: String) -> Self {
+        Self {
+            profile,
+            status_grant: vec![crate::manifest_policy::STATUS_READ_CAPABILITY.to_owned()],
+        }
+    }
+}
+
+impl crate::status_broker::StatusReadPolicy<RuntimeContext> for RuntimeStatusPolicy {
+    fn granted_capabilities(&self, context: &RuntimeContext) -> &[String] {
+        match context {
+            RuntimeContext::App(_) => &self.status_grant,
+            RuntimeContext::Health => &[],
+        }
+    }
+
+    fn selected_profile(&self, context: &RuntimeContext) -> Result<String, BrokerFault> {
+        match context {
+            RuntimeContext::App(_) => Ok(self.profile.clone()),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+
+    fn now_ms(&self, context: &RuntimeContext) -> Result<u64, BrokerFault> {
+        if matches!(context, RuntimeContext::Health) {
+            return Err(BrokerFault::Denied);
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+            .map_err(|_| BrokerFault::Unavailable)
+    }
+}
+
+impl RuntimeAuthorizer {
+    pub fn new(owner_uid: u32, sessions: SessionAuthority) -> Self {
+        Self {
+            owner_uid,
+            sessions,
+        }
+    }
+}
+
+impl RequestAuthorizer for RuntimeAuthorizer {
+    type Context = RuntimeContext;
+
+    fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault> {
+        if peer.uid == self.owner_uid {
+            return Ok(());
+        }
+        self.sessions.preflight(peer)
+    }
+
+    fn authorize(
+        &mut self,
+        peer: PeerCredentials,
+        request: &BrokerRequest,
+    ) -> Result<Self::Context, BrokerFault> {
+        if request.operation == Operation::Health {
+            if request.payload.0 != Value::Null {
+                return Err(BrokerFault::Denied);
+            }
+            if peer.uid == self.owner_uid {
+                return Ok(RuntimeContext::Health);
+            }
+            return self
+                .sessions
+                .authorize(peer, request)
+                .map(RuntimeContext::App);
+        }
+        self.sessions
+            .authorize(peer, request)
+            .map(RuntimeContext::App)
+    }
+}
+
+#[derive(Clone)]
+struct RuntimePolicy(ContextPolicy);
+
+#[derive(Clone)]
+pub struct RuntimeGenerationPolicy(LocalGenerationManagementGrant);
+
+impl RuntimeGenerationPolicy {
+    pub fn from_local_grant(grant: LocalGenerationManagementGrant) -> Self {
+        Self(grant)
+    }
+}
+
+impl GenerationManagementAccessPolicy<RuntimeContext> for RuntimeGenerationPolicy {
+    fn scope_for(
+        &self,
+        context: &RuntimeContext,
+        operation: Operation,
+    ) -> Result<GenerationManagementScope, BrokerFault> {
+        match context {
+            RuntimeContext::App(context) => {
+                GenerationManagementAccessPolicy::scope_for(&self.0, context, operation)
+            }
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+}
+
+impl WorkloadAccessPolicy<RuntimeContext> for RuntimePolicy {
+    fn owner_for(&self, context: &RuntimeContext) -> Result<WorkloadOwnerId, BrokerFault> {
+        match context {
+            RuntimeContext::App(context) => self.0.owner_for(context),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+
+    fn requirements_for_submit(
+        &self,
+        context: &RuntimeContext,
+        backend: crate::workload::BackendKind,
+    ) -> Result<crate::workload_service::PolicyRequirements, BrokerFault> {
+        match context {
+            RuntimeContext::App(context) => self.0.requirements_for_submit(context, backend),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+
+    fn authorize_existing(
+        &self,
+        context: &RuntimeContext,
+        stored_owner: &WorkloadOwnerId,
+        operation: crate::workload_service::WorkloadAccessOperation,
+    ) -> Result<(), BrokerFault> {
+        match context {
+            RuntimeContext::App(context) => {
+                self.0.authorize_existing(context, stored_owner, operation)
+            }
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+}
+
+impl SettingsAccessPolicy<RuntimeContext> for RuntimePolicy {
+    fn binding_for(
+        &self,
+        context: &RuntimeContext,
+    ) -> Result<crate::private_settings::HostBinding, BrokerFault> {
+        match context {
+            RuntimeContext::App(context) => self.0.binding_for(context),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+}
+
+impl ItemStoreAccessPolicy<RuntimeContext> for RuntimePolicy {
+    fn owner_for_item_store(&self, context: &RuntimeContext) -> Result<String, BrokerFault> {
+        match context {
+            RuntimeContext::App(context) => self.0.owner_for_item_store(context),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+
+    fn caller_for_item_store(&self, context: &RuntimeContext) -> Result<String, BrokerFault> {
+        match context {
+            RuntimeContext::App(context) => self.0.caller_for_item_store(context),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+}
+
+pub struct RuntimeHandler<'a> {
+    generation: u64,
+    desired_workloads: usize,
+    workload_backend: &'static str,
+    services: BrokerServices<'a, RuntimeContext, RuntimeWorkloads<'a>, RuntimePolicy>,
+}
+
+#[derive(Clone, Copy)]
+struct RuntimeHandlerMetadata {
+    generation: u64,
+    desired_workloads: usize,
+    workload_backend: &'static str,
+}
+
+/// A clock that is valid only for this Supervisor process epoch. Persistent
+/// admission journals convert prior active leases into recovery holds.
+#[derive(Clone)]
+pub struct RuntimeMonotonicClock(Instant);
+
+impl RuntimeMonotonicClock {
+    pub fn new() -> Self {
+        Self(Instant::now())
+    }
+}
+
+impl Default for RuntimeMonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MonotonicClock for RuntimeMonotonicClock {
+    fn now_ms(&self) -> u64 {
+        self.0.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+}
+
+enum RuntimeWorkloads<'a> {
+    Deny,
+    Admitted(AdmittedWorkloadService<'a, RuntimeMonotonicClock, RuntimeAdmissionPolicy>),
+}
+
+impl RequestHandler<RuntimeContext> for RuntimeWorkloads<'_> {
+    fn handle(
+        &mut self,
+        context: &RuntimeContext,
+        request: &BrokerRequest,
+    ) -> Result<Value, BrokerFault> {
+        match self {
+            Self::Deny => Err(BrokerFault::Denied),
+            Self::Admitted(service) => {
+                let reply = service.handle(context, request)?;
+                if request.operation == Operation::WorkloadSubmit
+                    && reply["admission"]["disposition"]["kind"] == "denied"
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                Ok(reply)
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RuntimeAdmissionPolicy(RuntimePolicy);
+
+impl AdmittedWorkloadPolicy<RuntimeContext> for RuntimeAdmissionPolicy {
+    fn owner(&self, context: &RuntimeContext) -> Result<WorkloadOwnerId, BrokerFault> {
+        match context {
+            RuntimeContext::App(context) => self.0 .0.owner_for(context),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+
+    fn for_submit(
+        &self,
+        context: &RuntimeContext,
+        backend: BackendKind,
+        artifact_digest: &str,
+    ) -> Result<TrustedAdmissionPolicy, BrokerFault> {
+        let app = match context {
+            RuntimeContext::App(app) => app,
+            RuntimeContext::Health => return Err(BrokerFault::Denied),
+        };
+        if !app
+            .artifact_sha256
+            .as_deref()
+            .is_some_and(|bound| bound.eq_ignore_ascii_case(artifact_digest))
+        {
+            return Err(BrokerFault::Denied);
+        }
+        let requirements = self
+            .0
+             .0
+            .requirements_for_submit(app, backend)?
+            .requirements;
+        // These claims are local policy constants. Request JSON cannot set
+        // resource quantities, minimum enforcement, owner, TTL, or requirements.
+        let claims = [
+            (ResourceDimension::CpuMillis, 100),
+            (ResourceDimension::MemoryBytes, 64 * 1024 * 1024),
+            (ResourceDimension::ProcessCount, 1),
+        ]
+        .into_iter()
+        .map(|(dimension, units)| {
+            (
+                dimension,
+                ResourceClaim {
+                    units,
+                    minimum_enforcement: MinimumEnforcement::Hard,
+                },
+            )
+        })
+        .collect();
+        Ok(TrustedAdmissionPolicy {
+            requirements,
+            expected_admission_revision: None,
+            lease_ttl_ms: 30_000,
+            claims,
+        })
+    }
+
+    fn authorize_existing(
+        &self,
+        context: &RuntimeContext,
+        owner: &WorkloadOwnerId,
+    ) -> Result<(), BrokerFault> {
+        match context {
+            RuntimeContext::App(context) => self.0 .0.authorize_existing(
+                context,
+                owner,
+                crate::workload_service::WorkloadAccessOperation::Read,
+            ),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+}
+
+impl<'a> RuntimeHandler<'a> {
+    pub fn with_status_handler(
+        mut self,
+        handler: &'a mut dyn RequestHandler<RuntimeContext>,
+    ) -> Self {
+        self.services = self.services.with_status_handler(handler);
+        self
+    }
+
+    pub fn with_http_items_handler(
+        mut self,
+        handler: &'a mut dyn RequestHandler<RuntimeContext>,
+    ) -> Self {
+        self.services = self.services.with_http_items_handler(handler);
+        self
+    }
+
+    pub fn with_item_store(mut self, store: &'a mut LocalItemStore) -> Self {
+        self.services = self.services.with_item_store(store);
+        self
+    }
+
+    #[cfg(feature = "sqlite-provider")]
+    pub fn with_sqlite_item_store(
+        mut self,
+        store: &'a mut crate::sqlite_item_store::SqliteItemStore,
+    ) -> Self {
+        self.services = self.services.with_sqlite_item_store(store);
+        self
+    }
+
+    #[cfg(feature = "sqlite-provider")]
+    pub fn with_sqlite_open_leases(
+        mut self,
+        leases: Arc<Mutex<crate::sqlite_item_store::SqliteOpenLeaseManager>>,
+    ) -> Self {
+        self.services = self.services.with_sqlite_open_leases(leases);
+        self
+    }
+
+    pub fn with_log_store(mut self, store: &'a mut crate::ozma_log::LocalLogStore) -> Self {
+        self.services = self.services.with_log_store(store);
+        self
+    }
+
+    pub fn with_open_leases(mut self, leases: Arc<Mutex<DurableOpenLeaseManager>>) -> Self {
+        self.services = self.services.with_open_leases(leases);
+        self
+    }
+
+    pub fn with_residency_cache(
+        mut self,
+        cache: Arc<Mutex<crate::ozmafs_residency::LocalResidencyCache>>,
+    ) -> Self {
+        self.services = self.services.with_residency_cache(cache);
+        self
+    }
+
+    pub fn with_collaboration_sessions(
+        mut self,
+        sessions: Arc<Mutex<crate::ozmafs_collaboration::CollaborationSessions>>,
+    ) -> Self {
+        self.services = self.services.with_collaboration_sessions(sessions);
+        self
+    }
+
+    pub fn with_generation_management(
+        mut self,
+        manager: &'a mut crate::generation_management::GenerationManager,
+        policy: &'a dyn GenerationManagementAccessPolicy<RuntimeContext>,
+    ) -> Self {
+        self.services = self.services.with_generation_management(manager, policy);
+        self
+    }
+
+    pub fn new(
+        generation: u64,
+        desired_workloads: usize,
+        workload_backend: &'static str,
+        workloads: &'a mut LocalWorkloadStore,
+        settings: &'a mut PrivateSettingsStore,
+    ) -> Self {
+        Self::new_with_settings_continuity(
+            RuntimeHandlerMetadata {
+                generation,
+                desired_workloads,
+                workload_backend,
+            },
+            workloads,
+            settings,
+            false,
+        )
+    }
+
+    fn new_with_settings_continuity(
+        metadata: RuntimeHandlerMetadata,
+        workloads: &'a mut LocalWorkloadStore,
+        settings: &'a mut PrivateSettingsStore,
+        continuity: bool,
+    ) -> Self {
+        let policy = runtime_policy(continuity);
+        let services =
+            BrokerServices::with_workload_handler(RuntimeWorkloads::Deny, settings, policy.clone());
+        let _ = workloads;
+        Self {
+            generation: metadata.generation,
+            desired_workloads: metadata.desired_workloads,
+            workload_backend: metadata.workload_backend,
+            services,
+        }
+    }
+
+    /// Build an explicitly admitted runtime handler. The caller must provide
+    /// a controller with locally sourced observations and truthful enforcement
+    /// strengths. A controller without current observations or hard
+    /// enforcement for every claimed dimension denies all workload routes.
+    pub fn with_admission(
+        generation: u64,
+        desired_workloads: usize,
+        workload_backend: &'static str,
+        workloads: &'a mut LocalWorkloadStore,
+        settings: &'a mut PrivateSettingsStore,
+        admission: &'a mut LocalAdmissionController<RuntimeMonotonicClock>,
+    ) -> Self {
+        let policy = runtime_policy(false);
+        let workload_handler = if runtime_admission_ready(admission) {
+            let admitted_policy = RuntimeAdmissionPolicy(policy.clone());
+            RuntimeWorkloads::Admitted(AdmittedWorkloadService::new(
+                Some(admission),
+                workloads,
+                admitted_policy,
+            ))
+        } else {
+            RuntimeWorkloads::Deny
+        };
+        let services = BrokerServices::with_workload_handler(workload_handler, settings, policy);
+        Self {
+            generation,
+            desired_workloads,
+            workload_backend,
+            services,
+        }
+    }
+
+    /// Build the admitted workload handler with the enforcing backend used by
+    /// one-pass mutation reconciliation. The caller must supply trusted,
+    /// locally observed capacity and a backend selected by root policy.
+    pub fn with_admission_backend(
+        generation: u64,
+        desired_workloads: usize,
+        workload_backend: &'static str,
+        workloads: &'a mut LocalWorkloadStore,
+        settings: &'a mut PrivateSettingsStore,
+        admission: &'a mut LocalAdmissionController<RuntimeMonotonicClock>,
+        backend: &'a mut dyn crate::workload::WorkloadBackend,
+    ) -> Self {
+        Self::with_admission_backend_and_settings_continuity(
+            RuntimeHandlerMetadata {
+                generation,
+                desired_workloads,
+                workload_backend,
+            },
+            workloads,
+            settings,
+            admission,
+            backend,
+            false,
+        )
+    }
+
+    fn with_admission_backend_and_settings_continuity(
+        metadata: RuntimeHandlerMetadata,
+        workloads: &'a mut LocalWorkloadStore,
+        settings: &'a mut PrivateSettingsStore,
+        admission: &'a mut LocalAdmissionController<RuntimeMonotonicClock>,
+        backend: &'a mut dyn crate::workload::WorkloadBackend,
+        continuity: bool,
+    ) -> Self {
+        let policy = runtime_policy(continuity);
+        let workload_handler = if runtime_admission_ready(admission) {
+            let admitted_policy = RuntimeAdmissionPolicy(policy.clone());
+            RuntimeWorkloads::Admitted(
+                AdmittedWorkloadService::new(Some(admission), workloads, admitted_policy)
+                    .with_backend(backend),
+            )
+        } else {
+            RuntimeWorkloads::Deny
+        };
+        let services = BrokerServices::with_workload_handler(workload_handler, settings, policy);
+        Self {
+            generation: metadata.generation,
+            desired_workloads: metadata.desired_workloads,
+            workload_backend: metadata.workload_backend,
+            services,
+        }
+    }
+}
+
+fn runtime_admission_ready(
+    admission: &mut LocalAdmissionController<RuntimeMonotonicClock>,
+) -> bool {
+    let Ok(snapshot) = admission.snapshot() else {
+        return false;
+    };
+    admission_snapshot_ready(&snapshot)
+}
+
+fn admission_snapshot_ready(snapshot: &AdmissionSnapshot) -> bool {
+    [
+        ResourceDimension::CpuMillis,
+        ResourceDimension::MemoryBytes,
+        ResourceDimension::ProcessCount,
+    ]
+    .into_iter()
+    .all(|dimension| {
+        matches!(
+            snapshot.observed.get(&dimension),
+            Some(CapacityObservation::Known(_))
+        ) && snapshot.enforcement.get(&dimension) == Some(&EnforcementStrength::Hard)
+    })
+}
+
+fn runtime_policy(settings_instance_continuity: bool) -> RuntimePolicy {
+    RuntimePolicy(ContextPolicy {
+        workload_requirements: WorkloadRequirements {
+            version: 1,
+            require_hard: [
+                crate::workload::WorkloadCapability::TrustedArtifactVerification,
+                crate::workload::WorkloadCapability::ProcessTreeContainment,
+            ]
+            .into_iter()
+            .collect(),
+        },
+        policy_revision: 1,
+        settings_limits: ManifestSettingsLimits {
+            max_value_bytes: 64 * 1024,
+            max_total_bytes: Some(1024 * 1024),
+        },
+        // A settings scope is attached only after the manifest and local
+        // catalog grants intersect in CatalogLaunchPolicy. Broker
+        // operation binding still limits each session to its granted ops.
+        settings_capability_granted: true,
+        settings_instance_continuity,
+    })
+}
+
+impl RequestHandler<RuntimeContext> for RuntimeHandler<'_> {
+    fn handle(
+        &mut self,
+        context: &RuntimeContext,
+        request: &BrokerRequest,
+    ) -> Result<Value, BrokerFault> {
+        match context {
+            RuntimeContext::Health => Ok(json!({
+                "status": "ok",
+                "supervisor_generation": self.generation,
+                "desired_workloads": self.desired_workloads,
+                "workload_backend": self.workload_backend
+            })),
+            RuntimeContext::App(_) if request.operation == Operation::Health => {
+                Ok(json!({"status":"ok"}))
+            }
+            RuntimeContext::App(_) => self.services.handle(context, request),
+        }
+    }
+}
+
+/// Serve health and the existing settings/workload service composition. App
+/// operations are denied unless a durable process-lifetime session binding
+/// exists. The registry is intentionally not populated here.
+pub fn run_local_runtime_listener(
+    shutdown: &AtomicBool,
+    config: RuntimeListenerConfig,
+    workloads: &mut LocalWorkloadStore,
+    settings: &mut PrivateSettingsStore,
+    ozmafs: RuntimeOzmaFs<'_>,
+    admission: Option<&mut LocalAdmissionController<RuntimeMonotonicClock>>,
+    backend: Option<&mut dyn crate::workload::WorkloadBackend>,
+) -> io::Result<()> {
+    crate::broker_health::ensure_runtime_directories(RUNTIME_DIR)?;
+    let listener =
+        crate::broker_listener::BrokerListener::bind(SOCKET_PATH, Duration::from_secs(2))?;
+    eprintln!(
+        "ozmad-broker: owner-UID read-only health socket ready; app access follows catalog and session policy"
+    );
+    let mut authorizer = RuntimeAuthorizer::new(config.owner_uid, config.sessions);
+    let handler = match (admission, backend) {
+        (Some(admission), Some(backend)) => {
+            RuntimeHandler::with_admission_backend_and_settings_continuity(
+                RuntimeHandlerMetadata {
+                    generation: config.generation,
+                    desired_workloads: config.desired_workloads,
+                    workload_backend: config.workload_backend,
+                },
+                workloads,
+                settings,
+                admission,
+                backend,
+                config.settings_instance_continuity,
+            )
+        }
+        _ => RuntimeHandler::new_with_settings_continuity(
+            RuntimeHandlerMetadata {
+                generation: config.generation,
+                desired_workloads: config.desired_workloads,
+                workload_backend: config.workload_backend,
+            },
+            workloads,
+            settings,
+            config.settings_instance_continuity,
+        ),
+    };
+    #[cfg(feature = "sqlite-provider")]
+    let mut handler = if let Some(store) = ozmafs.sqlite_item_store {
+        handler.with_sqlite_item_store(store)
+    } else if let Some(store) = ozmafs.item_store {
+        handler.with_item_store(store)
+    } else {
+        handler
+    };
+    #[cfg(not(feature = "sqlite-provider"))]
+    let mut handler = match ozmafs.item_store {
+        Some(store) => handler.with_item_store(store),
+        None => handler,
+    };
+    if let Some(leases) = ozmafs.open_leases {
+        handler = handler.with_open_leases(leases);
+    }
+    #[cfg(feature = "sqlite-provider")]
+    if let Some(leases) = ozmafs.sqlite_open_leases {
+        handler = handler.with_sqlite_open_leases(leases);
+    }
+    if let Some(store) = ozmafs.log_store {
+        handler = handler.with_log_store(store);
+    }
+    if let Some(cache) = ozmafs.residency_cache {
+        handler = handler.with_residency_cache(cache);
+    }
+    if let Some(collaboration) = ozmafs.collaboration_sessions {
+        handler = handler.with_collaboration_sessions(collaboration);
+    }
+    if let Some(status_handler) = ozmafs.status_handler {
+        handler = handler.with_status_handler(status_handler);
+    }
+    if let Some(http_items_handler) = ozmafs.http_items_handler {
+        handler = handler.with_http_items_handler(http_items_handler);
+    }
+    if let (Some(manager), Some(policy)) = (ozmafs.generation_manager, ozmafs.generation_policy) {
+        handler = handler.with_generation_management(manager, policy);
+    }
+    listener.run(shutdown, &mut authorizer, &mut handler)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_session::{AppSessionContext, SessionRegistry, SessionSettingsScope};
+    use crate::broker::{Operation, StrictJson, PROTOCOL_VERSION};
+    use crate::status_broker::StatusReadPolicy;
+
+    fn policy_temp_path(label: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-settings-continuity-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        directory.join("policy.json")
+    }
+
+    #[test]
+    fn continuity_policy_defaults_disabled_when_missing() {
+        let path = policy_temp_path("missing");
+        assert!(!load_settings_continuity_policy(&path, unsafe { libc::geteuid() }).unwrap());
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn continuity_policy_accepts_root_owned_opt_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = policy_temp_path("valid");
+        std::fs::write(
+            &path,
+            br#"{"format":1,"settings_instance_continuity":true}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(load_settings_continuity_policy(&path, unsafe { libc::geteuid() }).unwrap());
+        let directory = path.parent().unwrap().to_owned();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn continuity_policy_rejects_group_or_world_writable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = policy_temp_path("unsafe");
+        std::fs::write(
+            &path,
+            br#"{"format":1,"settings_instance_continuity":true}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            load_settings_continuity_policy(&path, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let directory = path.parent().unwrap().to_owned();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn continuity_policy_rejects_writable_parent_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = policy_temp_path("unsafe-parent");
+        std::fs::write(
+            &path,
+            br#"{"format":1,"settings_instance_continuity":true}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let directory = path.parent().unwrap().to_owned();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            load_settings_continuity_policy(&path, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn runtime_status_policy_is_app_scoped_and_profile_bound() {
+        let policy = RuntimeStatusPolicy::new("org.ozma.indicators/1".into());
+        let app = RuntimeContext::App(AppSessionContext {
+            app_instance: "app@status-test".into(),
+            session: "session-status-test".into(),
+            owner: "user:status-test".into(),
+            artifact_sha256: None,
+            settings: None,
+        });
+        assert_eq!(
+            policy.granted_capabilities(&app),
+            &[crate::manifest_policy::STATUS_READ_CAPABILITY.to_owned()]
+        );
+        assert_eq!(
+            policy.selected_profile(&app).unwrap(),
+            "org.ozma.indicators/1"
+        );
+        assert!(policy.now_ms(&app).is_ok());
+        assert!(policy
+            .granted_capabilities(&RuntimeContext::Health)
+            .is_empty());
+        assert_eq!(
+            policy.selected_profile(&RuntimeContext::Health),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            policy.now_ms(&RuntimeContext::Health),
+            Err(BrokerFault::Denied)
+        );
+    }
+
+    fn request(operation: Operation, payload: Value) -> BrokerRequest {
+        BrokerRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "runtime-test".into(),
+            operation,
+            payload: StrictJson(payload),
+        }
+    }
+
+    #[test]
+    fn health_remains_owner_scoped_and_other_routes_require_session_binding() {
+        let mut authorizer = RuntimeAuthorizer::new(
+            42,
+            SessionAuthority::new(crate::app_session::SessionRegistry::default()),
+        );
+        let owner = PeerCredentials {
+            pid: 1,
+            uid: 42,
+            gid: 42,
+        };
+        assert_eq!(
+            authorizer.authorize(owner, &request(Operation::Health, Value::Null)),
+            Ok(RuntimeContext::Health)
+        );
+        assert_eq!(
+            authorizer.authorize(owner, &request(Operation::SettingsGet, json!({"key":"k"}))),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            authorizer.authorize(
+                PeerCredentials { uid: 7, ..owner },
+                &request(Operation::Health, Value::Null)
+            ),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            authorizer.authorize(owner, &request(Operation::Health, json!({"extra":true}))),
+            Err(BrokerFault::Denied)
+        );
+    }
+
+    #[test]
+    fn preflight_allows_owner_or_bound_app_but_keeps_operation_check() {
+        let app_peer = PeerCredentials {
+            pid: std::process::id(),
+            uid: 7,
+            gid: 7,
+        };
+        let mut sessions = SessionRegistry::default();
+        sessions
+            .bind_verified(
+                app_peer,
+                AppSessionContext {
+                    app_instance: "org.ozma.app.instance".into(),
+                    session: "test-session".into(),
+                    owner: "user:test".into(),
+                    artifact_sha256: None,
+                    settings: None,
+                },
+                vec![Operation::SettingsGet],
+            )
+            .unwrap();
+        let mut authorizer = RuntimeAuthorizer::new(42, SessionAuthority::new(sessions));
+        let owner = PeerCredentials {
+            pid: 1,
+            uid: 42,
+            gid: 42,
+        };
+        assert_eq!(authorizer.preflight(owner), Ok(()));
+        assert_eq!(authorizer.preflight(app_peer), Ok(()));
+        assert_eq!(
+            authorizer.preflight(PeerCredentials { uid: 8, ..app_peer }),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            authorizer.authorize(
+                app_peer,
+                &request(Operation::SettingsPut, json!({"key":"k"}))
+            ),
+            Err(BrokerFault::Denied)
+        );
+    }
+
+    #[test]
+    fn app_health_grant_still_rejects_non_null_payload() {
+        let sessions = SessionAuthority::new(SessionRegistry::default());
+        let peer = PeerCredentials {
+            pid: unsafe { libc::getpid() as u32 },
+            uid: unsafe { libc::getuid() },
+            gid: unsafe { libc::getgid() },
+        };
+        let context = AppSessionContext {
+            app_instance: "app@runtime-test".into(),
+            session: "session-runtime-test".into(),
+            owner: "owner:runtime-test".into(),
+            artifact_sha256: None,
+            settings: None,
+        };
+        sessions
+            .bind_verified(peer, context.clone(), vec![Operation::Health])
+            .unwrap();
+        let mut authorizer = RuntimeAuthorizer::new(peer.uid.wrapping_add(1), sessions);
+        assert_eq!(
+            authorizer.authorize(peer, &request(Operation::Health, Value::Null)),
+            Ok(RuntimeContext::App(context))
+        );
+        assert_eq!(
+            authorizer.authorize(peer, &request(Operation::Health, json!({"extra":true}))),
+            Err(BrokerFault::Denied)
+        );
+    }
+
+    #[test]
+    fn launcher_shared_authority_binds_before_access_and_revokes_runtime_access() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-shared-session-authority-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.join("sessions.json");
+        let authority = SessionAuthority::new(
+            SessionRegistry::open_durable(&path, unsafe { libc::geteuid() }).unwrap(),
+        );
+        let mut authorizer = RuntimeAuthorizer::new(unsafe { libc::geteuid() }, authority.clone());
+        let peer = PeerCredentials {
+            pid: std::process::id(),
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+        };
+        let context = AppSessionContext {
+            app_instance: "dashboard@runtime-test".into(),
+            session: "session-runtime-test".into(),
+            owner: "user:runtime-test".into(),
+            artifact_sha256: None,
+            settings: None,
+        };
+        let request = request(Operation::WorkloadGet, json!({"workload_id":"dashboard"}));
+
+        authority
+            .bind_verified(peer, context.clone(), vec![Operation::WorkloadGet])
+            .unwrap();
+        assert_eq!(
+            authorizer.authorize(peer, &request),
+            Ok(RuntimeContext::App(context))
+        );
+
+        authority.revoke_pid(peer.pid).unwrap();
+        assert_eq!(
+            authorizer.authorize(peer, &request),
+            Err(BrokerFault::Denied)
+        );
+        drop(authorizer);
+        drop(authority);
+
+        let mut reopened =
+            SessionRegistry::open_durable(&path, unsafe { libc::geteuid() }).unwrap();
+        assert_eq!(reopened.authorize(peer, &request), Err(BrokerFault::Denied));
+        drop(reopened);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn unavailable_shared_authority_cannot_mint_bindings() {
+        let authority = SessionAuthority::unavailable();
+        let peer = PeerCredentials {
+            pid: std::process::id(),
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+        };
+        assert_eq!(
+            authority.bind_verified(
+                peer,
+                AppSessionContext {
+                    app_instance: "dashboard@runtime-test".into(),
+                    session: "session-runtime-test".into(),
+                    owner: "user:runtime-test".into(),
+                    artifact_sha256: None,
+                    settings: None,
+                },
+                vec![Operation::WorkloadGet],
+            ),
+            Err(BrokerFault::Unavailable)
+        );
+    }
+
+    #[test]
+    fn authenticated_session_dispatches_owner_scoped_workload_lifecycle() {
+        use crate::admission::{CapacityObservation, EnforcementStrength, ResourceDimension};
+        use crate::broker::{RequestAuthorizer, RequestHandler};
+        use crate::workload::{
+            BackendCapabilities, DesiredPhase, EnforcementLevel, LocalWorkloadStore,
+            WorkloadCapability, WorkloadId, WorkloadObserved,
+        };
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        #[derive(Default)]
+        struct TestBackend(BTreeMap<WorkloadId, WorkloadObserved>);
+        impl crate::workload::WorkloadBackend for TestBackend {
+            fn capabilities(&self) -> BackendCapabilities {
+                let mut capabilities = BackendCapabilities::default();
+                capabilities.declare(
+                    WorkloadCapability::TrustedArtifactVerification,
+                    EnforcementLevel::Hard,
+                );
+                capabilities.declare(
+                    WorkloadCapability::ProcessTreeContainment,
+                    EnforcementLevel::Hard,
+                );
+                capabilities
+            }
+
+            fn inspect(
+                &mut self,
+                id: &WorkloadId,
+            ) -> Result<WorkloadObserved, crate::workload::WorkloadError> {
+                Ok(self.0.get(id).cloned().unwrap_or(WorkloadObserved {
+                    phase: crate::workload::ObservedPhase::Stopped,
+                    applied_revision: None,
+                    failure: None,
+                }))
+            }
+
+            fn apply(
+                &mut self,
+                desired: &crate::workload::WorkloadDesired,
+            ) -> Result<(), crate::workload::WorkloadError> {
+                self.0.insert(
+                    desired.id.clone(),
+                    WorkloadObserved {
+                        phase: match desired.phase {
+                            DesiredPhase::Running => crate::workload::ObservedPhase::Running,
+                            DesiredPhase::Stopped => crate::workload::ObservedPhase::Stopped,
+                        },
+                        applied_revision: Some(desired.revision),
+                        failure: None,
+                    },
+                );
+                Ok(())
+            }
+        }
+
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-runtime-workload-session-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let peer = PeerCredentials {
+            pid: std::process::id(),
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+        };
+        let authority = SessionAuthority::new(SessionRegistry::default());
+        authority
+            .bind_verified(
+                peer,
+                AppSessionContext {
+                    app_instance: "dashboard.runtime-lifecycle".into(),
+                    session: "session-runtime-lifecycle".into(),
+                    owner: "user:runtime-lifecycle".into(),
+                    artifact_sha256: Some("a".repeat(64)),
+                    settings: Some(SessionSettingsScope {
+                        app_id: "org.ozma.dashboard".into(),
+                        namespace: "org.ozma.dashboard.private".into(),
+                        limits: ManifestSettingsLimits {
+                            max_value_bytes: 2048,
+                            max_total_bytes: Some(4096),
+                        },
+                        instance_continuity_authorized: false,
+                    }),
+                },
+                vec![
+                    Operation::Health,
+                    Operation::WorkloadSubmit,
+                    Operation::WorkloadGet,
+                    Operation::WorkloadStop,
+                    Operation::SettingsGet,
+                ],
+            )
+            .unwrap();
+
+        let mut authorizer = RuntimeAuthorizer::new(peer.uid.wrapping_add(1), authority.clone());
+        let mut workloads = LocalWorkloadStore::open(directory.join("workloads.json")).unwrap();
+        let mut settings = PrivateSettingsStore::open(directory.join("settings.json")).unwrap();
+        let mut backend = TestBackend::default();
+        let clock = RuntimeMonotonicClock::new();
+        let enforcement = BTreeMap::from([
+            (ResourceDimension::CpuMillis, EnforcementStrength::Hard),
+            (ResourceDimension::MemoryBytes, EnforcementStrength::Hard),
+            (ResourceDimension::ProcessCount, EnforcementStrength::Hard),
+            (ResourceDimension::StorageBytes, EnforcementStrength::Hard),
+        ]);
+        let mut admission = LocalAdmissionController::new(clock, enforcement);
+        admission
+            .update_observations(
+                0,
+                BTreeMap::from([
+                    (
+                        ResourceDimension::CpuMillis,
+                        CapacityObservation::Known(1_000),
+                    ),
+                    (
+                        ResourceDimension::MemoryBytes,
+                        CapacityObservation::Known(256 * 1024 * 1024),
+                    ),
+                    (
+                        ResourceDimension::ProcessCount,
+                        CapacityObservation::Known(64),
+                    ),
+                    (
+                        ResourceDimension::StorageBytes,
+                        CapacityObservation::Known(1024 * 1024 * 1024),
+                    ),
+                ]),
+            )
+            .unwrap();
+        let mut handler = RuntimeHandler::with_admission_backend(
+            1,
+            0,
+            "test-admitted",
+            &mut workloads,
+            &mut settings,
+            &mut admission,
+            &mut backend,
+        );
+
+        let mut app_health = request(Operation::Health, Value::Null);
+        app_health.request_id = "runtime-app-health".into();
+        let context = authorizer.authorize(peer, &app_health).unwrap();
+        assert_eq!(
+            handler.handle(&context, &app_health).unwrap(),
+            json!({"status":"ok"})
+        );
+        let mut malformed_health = request(Operation::Health, json!({"debug":true}));
+        malformed_health.request_id = "runtime-app-health-malformed".into();
+        assert_eq!(
+            authorizer.authorize(peer, &malformed_health),
+            Err(BrokerFault::Denied)
+        );
+
+        let mut submit = request(
+            Operation::WorkloadSubmit,
+            json!({
+                "workload_id": "dashboard",
+                "expected_store_revision": 0,
+                "backend": "native_process",
+                "artifact_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }),
+        );
+        submit.request_id = "runtime-submit".into();
+        let context = authorizer.authorize(peer, &submit).unwrap();
+
+        let mut mismatched_digest = submit.clone();
+        mismatched_digest.request_id = "runtime-submit-wrong-digest".into();
+        mismatched_digest.payload = crate::broker::StrictJson(json!({
+            "workload_id":"dashboard-wrong-digest",
+            "expected_store_revision":0,
+            "backend":"native_process",
+            "artifact_digest":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }));
+        assert_eq!(
+            handler.handle(&context, &mismatched_digest),
+            Err(BrokerFault::Denied)
+        );
+        let mut legacy_context = context.clone();
+        if let RuntimeContext::App(app) = &mut legacy_context {
+            app.artifact_sha256 = None;
+        }
+        assert_eq!(
+            handler.handle(&legacy_context, &submit),
+            Err(BrokerFault::Denied)
+        );
+
+        let result = handler.handle(&context, &submit).unwrap();
+        assert_eq!(result["admission"]["disposition"]["kind"], "granted");
+        assert_eq!(result["workload"]["disposition"], "desired_committed");
+        assert_eq!(result["execution"], "running");
+
+        let mut forged_policy = submit.clone();
+        forged_policy.request_id = "forged-policy".into();
+        forged_policy.payload = crate::broker::StrictJson(json!({
+            "workload_id":"dashboard-forged",
+            "expected_store_revision":1,
+            "backend":"native_process",
+            "artifact_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "owner":"user:attacker",
+            "lease_ttl_ms":1,
+            "claims":{"memory_bytes":{"units":1,"minimum_enforcement":"observe_only"}},
+            "requirements":{"version":1,"require_hard":[]}
+        }));
+        assert_eq!(
+            handler.handle(&context, &forged_policy),
+            Err(BrokerFault::InvalidRequest)
+        );
+
+        let mut get = request(Operation::WorkloadGet, json!({"workload_id": "dashboard"}));
+        get.request_id = "runtime-get".into();
+        let context = authorizer.authorize(peer, &get).unwrap();
+        let result = handler.handle(&context, &get).unwrap();
+        assert_eq!(result["desired"]["phase"], "running");
+
+        // Settings reach the provider only through the manifest/local scope
+        // carried by this authenticated process binding.
+        let mut settings_get = request(Operation::SettingsGet, json!({"key":"theme"}));
+        settings_get.request_id = "runtime-settings-get".into();
+        let settings_context = authorizer.authorize(peer, &settings_get).unwrap();
+        assert_eq!(
+            handler.handle(&settings_context, &settings_get),
+            Err(BrokerFault::NotFound)
+        );
+
+        let mut stop = request(
+            Operation::WorkloadStop,
+            json!({
+                "workload_id": "dashboard",
+                "expected_workload_revision": 1
+            }),
+        );
+        stop.request_id = "runtime-stop".into();
+        let context = authorizer.authorize(peer, &stop).unwrap();
+        let result = handler.handle(&context, &stop).unwrap();
+        assert_eq!(result["disposition"], "desired_committed");
+        assert_eq!(result["capacity"], "released");
+        drop(handler);
+        assert_eq!(
+            workloads
+                .snapshot()
+                .desired(&WorkloadId::parse("dashboard").unwrap())
+                .unwrap()
+                .phase,
+            DesiredPhase::Stopped
+        );
+
+        drop(workloads);
+        drop(settings);
+        drop(authorizer);
+        drop(authority);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn workload_routes_deny_without_admission_and_when_capacity_is_unknown() {
+        use crate::admission::{EnforcementStrength, ResourceDimension};
+        use crate::broker::RequestHandler;
+        use crate::workload::LocalWorkloadStore;
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-runtime-admission-deny-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let context = RuntimeContext::App(AppSessionContext {
+            app_instance: "dashboard.admission-deny".into(),
+            session: "session-admission-deny".into(),
+            owner: "user:admission-deny".into(),
+            artifact_sha256: None,
+            settings: None,
+        });
+        let submit = request(
+            Operation::WorkloadSubmit,
+            json!({
+                "workload_id":"dashboard",
+                "expected_store_revision":0,
+                "backend":"native_process",
+                "artifact_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }),
+        );
+
+        let mut unconfigured_store =
+            LocalWorkloadStore::open(directory.join("unconfigured.json")).unwrap();
+        let mut unconfigured_settings =
+            PrivateSettingsStore::open(directory.join("unconfigured-settings.json")).unwrap();
+        let mut unconfigured = RuntimeHandler::new(
+            1,
+            0,
+            "unconfigured",
+            &mut unconfigured_store,
+            &mut unconfigured_settings,
+        );
+        assert_eq!(
+            unconfigured.handle(&context, &submit),
+            Err(BrokerFault::Denied)
+        );
+        drop(unconfigured);
+        assert!(unconfigured_store
+            .snapshot()
+            .owner(&crate::workload::WorkloadId::parse("dashboard").unwrap())
+            .is_none());
+
+        let mut unknown_store = LocalWorkloadStore::open(directory.join("unknown.json")).unwrap();
+        let mut unknown_settings =
+            PrivateSettingsStore::open(directory.join("unknown-settings.json")).unwrap();
+        let enforcement = BTreeMap::from([
+            (ResourceDimension::CpuMillis, EnforcementStrength::Hard),
+            (ResourceDimension::MemoryBytes, EnforcementStrength::Hard),
+            (ResourceDimension::ProcessCount, EnforcementStrength::Hard),
+            (ResourceDimension::StorageBytes, EnforcementStrength::Hard),
+        ]);
+        let mut admission =
+            LocalAdmissionController::new(RuntimeMonotonicClock::new(), enforcement);
+        let mut handler = RuntimeHandler::with_admission(
+            1,
+            0,
+            "test-unknown-capacity",
+            &mut unknown_store,
+            &mut unknown_settings,
+            &mut admission,
+        );
+        assert_eq!(handler.handle(&context, &submit), Err(BrokerFault::Denied));
+
+        drop(handler);
+        assert!(unknown_store
+            .snapshot()
+            .owner(&crate::workload::WorkloadId::parse("dashboard").unwrap())
+            .is_none());
+
+        drop(unknown_store);
+        drop(unknown_settings);
+        drop(unconfigured_store);
+        drop(unconfigured_settings);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_durable_revocation_denies_through_every_authority_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-session-revoke-failure-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sessions = SessionRegistry::open_durable(directory.join("sessions.json"), unsafe {
+            libc::geteuid()
+        })
+        .unwrap();
+        let authority = SessionAuthority::new(sessions);
+        let mut authorizer = RuntimeAuthorizer::new(unsafe { libc::geteuid() }, authority.clone());
+        let peer = PeerCredentials {
+            pid: std::process::id(),
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+        };
+        authority
+            .bind_verified(
+                peer,
+                AppSessionContext {
+                    app_instance: "dashboard@revoke-failure".into(),
+                    session: "session-revoke-failure".into(),
+                    owner: "user:revoke-failure".into(),
+                    artifact_sha256: None,
+                    settings: None,
+                },
+                vec![Operation::WorkloadGet],
+            )
+            .unwrap();
+        let request = request(Operation::WorkloadGet, json!({"workload_id":"dashboard"}));
+        assert!(authorizer.authorize(peer, &request).is_ok());
+
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert_eq!(
+            authority.revoke_pid(peer.pid),
+            Err(BrokerFault::Unavailable)
+        );
+        assert!(!authority.is_available());
+        assert_eq!(
+            authorizer.authorize(peer, &request),
+            Err(BrokerFault::Denied)
+        );
+
+        drop(authorizer);
+        drop(authority);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}

@@ -1,0 +1,177 @@
+{
+  "appraisal": {
+    "appraisedAt": 11000,
+    "evidence": [
+      {
+        "id": "boot-measurement-A",
+        "mesh": "model-evidence"
+      }
+    ],
+    "limitations": [
+      "The verifier and evidence are caller supplied model inputs."
+    ],
+    "measurementSet": "synthetic-measurement-set",
+    "policy": {
+      "ref": {
+        "id": "control-3",
+        "mesh": "control-model"
+      },
+      "revision": "3"
+    },
+    "verifier": {
+      "id": "test-key-verifier",
+      "mesh": "model-only"
+    }
+  },
+  "claim": {
+    "mode": "protected",
+    "profileRevision": "boot-policy-4",
+    "status": "appraised"
+  },
+  "generations": [
+    {
+      "artifact": "os",
+      "bootEvidence": [
+        {
+          "id": "boot-measurement-A",
+          "mesh": "model-evidence"
+        }
+      ],
+      "digest": "sha256:5c86ebdcc15af13a56926be77f57a374365ee50e2f75f87760bad23cf88c89b2",
+      "id": "A",
+      "role": "active",
+      "signer": {
+        "id": "generation-key",
+        "mesh": "test-authority"
+      }
+    },
+    {
+      "artifact": "os",
+      "digest": "sha256:62e4f0291291fec1ff2107dc0b05d94bcbd21380c514324df11ae71be1ce0f91",
+      "id": "B",
+      "role": "standby",
+      "signer": {
+        "id": "generation-key",
+        "mesh": "test-authority"
+      }
+    }
+  ],
+  "limitations": [
+    "Test key and all verifier, policy, evidence, and authority references are caller supplied.",
+    "Model-only appraisal: evidence, verifier, policy, and references are caller supplied; no hardware provenance or independent authority is established."
+  ],
+  "observation": {
+    "bootId": "boot-after-rollback",
+    "incarnation": "device-1",
+    "observedAt": 10000,
+    "revocation": {
+      "checkedAt": 9500,
+      "source": {
+        "id": "revocation-list",
+        "mesh": "test-authority"
+      },
+      "state": "current"
+    },
+    "validUntil": 20000
+  },
+  "schema": "org.ozma.boot-integrity-claim/1",
+  "subject": {
+    "id": "node-1",
+    "mesh": "mesh-1"
+  },
+  "transitions": [
+    {
+      "approval": {
+        "kind": "principal",
+        "ref": {
+          "id": "update-policy",
+          "mesh": "test-authority"
+        }
+      },
+      "base": "A",
+      "decision": {
+        "id": "decision-activate-B",
+        "mesh": "control-model"
+      },
+      "duties": [],
+      "from": {
+        "generation": "A",
+        "mode": "protected"
+      },
+      "id": "activate-B",
+      "kind": "activation",
+      "policies": [
+        {
+          "ref": {
+            "id": "control-3",
+            "mesh": "control-model"
+          },
+          "revision": "3"
+        }
+      ],
+      "receipts": [
+        {
+          "id": "trial-B-selected",
+          "mesh": "boot-1"
+        }
+      ],
+      "recordedAt": 9500,
+      "requester": {
+        "id": "update-service",
+        "mesh": "mesh-1"
+      },
+      "status": "applied",
+      "to": {
+        "generation": "B",
+        "mode": "protected"
+      }
+    },
+    {
+      "approval": {
+        "kind": "principal",
+        "ref": {
+          "id": "bob",
+          "mesh": "test-authority"
+        }
+      },
+      "base": "B",
+      "decision": {
+        "id": "decision-rollback-B-A",
+        "mesh": "control-model"
+      },
+      "duties": [],
+      "from": {
+        "generation": "B",
+        "mode": "protected"
+      },
+      "id": "t1",
+      "kind": "rollback",
+      "policies": [
+        {
+          "ref": {
+            "id": "control-3",
+            "mesh": "control-model"
+          },
+          "revision": "3"
+        }
+      ],
+      "receipts": [
+        {
+          "id": "trial-attempt-B-1",
+          "mesh": "boot-1"
+        }
+      ],
+      "recordedAt": 9999,
+      "requester": {
+        "id": "alice",
+        "mesh": "node-1"
+      },
+      "rollbackReason": "synthetic trial failed",
+      "status": "verified",
+      "to": {
+        "generation": "A",
+        "mode": "protected"
+      }
+    }
+  ]
+}

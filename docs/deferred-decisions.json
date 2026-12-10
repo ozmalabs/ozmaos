@@ -1,0 +1,12 @@
+{
+  "register_version": 1,
+  "profile_id": "ozmaos-qemu-dev-x86_64",
+  "decisions": [
+    {"id":"production-boot-root","status":"deferred","decision_needed_for":["production boot trust","signed recovery promotion"],"development_assumption":"provisional kernel and development initramfs are acceptable"},
+    {"id":"mesh-contract-revisions","status":"deferred","decision_needed_for":["live mesh identity","lease authority","kernel QUIC"],"development_assumption":"local enrollment and authority models may progress without transport qualification"},
+    {"id":"workload-identity-provider","status":"deferred","decision_needed_for":["native workload hard containment"],"development_assumption":"native process launch remains fail-closed when hard containment is required"},
+    {"id":"settings-durability-provider","status":"deferred","decision_needed_for":["settings host-restart or power-loss guarantee"],"development_assumption":"local settings provider may claim process-crash behavior only"},
+    {"id":"production-update-selector","status":"deferred","decision_needed_for":["production A/B update and recovery"],"development_assumption":"model and development signing flows do not enable boot selection"},
+    {"id":"physical-build-family","status":"deferred","decision_needed_for":["board-specific capability claims"],"development_assumption":"QEMU evidence applies only to the named development profile"}
+  ]
+}

@@ -1,0 +1,133 @@
+# 3B local joined development slice
+
+`transition_model::tests::joined_local_trial_rollback_settings_receipt_and_boot_appraisal`
+joins four existing components on synthetic local inputs:
+
+1. Test-signed generation descriptors initialize the local update journal; the
+   test stages B, signs a health-rejection outcome bound to the exact trial
+   revision, generation digest, and boot-attempt ID, applies it, reopens the
+   journal, and confirms active A with no pending trial and the exact signed
+   outcome retained. The outcome's boot-attempt ID is then used as the
+   rollback receipt ID in the claim.
+2. The process-crash private-settings provider commits revisions 1 and 2,
+   reopens, recovers the original revision-2 receipt, and reads the latest
+   value.
+3. Test-key signed boot evidence binds A's descriptor digest, boot ID,
+   Control revision, revocation observation, and retained trial-outcome
+   receipt. The local
+   verifier appraises this evidence and the transition model accepts the
+   protected A rollback record.
+4. A changed-generation request for B is denied by the evidence binding; the
+   transition model also rejects protected activation of B when the available
+   appraisal is for A.
+5. The resulting `AppraisedBoot` and B-to-A rollback transition pass through
+   the model-only SDK claim adapter. It emits active A with B recorded as
+   `standby`, binds A's boot evidence to the appraisal, and preserves the
+   rollback reason and receipt. The emitted document is compared with the
+   deterministic [claim fixture](test-vectors/3b-local-boot-integrity-claim-v1.json).
+
+The ordered assertions are captured in
+[`test-vectors/3b-local-joined-slice-v1.json`](test-vectors/3b-local-joined-slice-v1.json).
+Run `python3 scripts/run-3b-local-joined-slice.py --sdk-checkout /tmp/ozmaos-sdk-pinned-5a99252 --report /tmp/ozmaos-3b-local-joined-slice.json`
+to execute exactly this Rust test and write a machine-readable report with the
+source and fixture digests, tool versions, test count, trace steps, and limits.
+When `--sdk-checkout` is provided, the runner checks the exact pinned SDK
+commit/schema/checker digests and validates the claim fixture with
+`tools/boot_integrity.py`; without it, fixture equality is still asserted by
+the Rust test, but external SDK validation is recorded as not run.
+The runner rejects zero-match or multi-test selectors so the report cannot
+silently become an empty or broader test result.
+The retained signed-outcome report is
+`/tmp/ozmaos-3b-local-signed-outcome-join.json`, SHA-256
+`a851615f4d6339c1c702c529d39bc14b98484b36a76e9a8615bcbf43617a96a7`. Its
+trace fixture SHA-256 is
+`ff21b654f5f78e01d3dd9f64ae9b39c9e561fefe95d5e797b34cf068fcbc049e`; emitted
+claim fixture SHA-256 is
+`4a6cb02ab17513eec38f7ef29ef44bf7d85b2baf7264cb96b0faa292cb7490bc`. The
+fixture passed the pinned SDK `5a99252da31e8d0be9aaa2a19b164635be9a4349`
+checker, whose schema and checker SHA-256 values are
+`f2d5e43826f9c669040794f21f1ff32cfec4e0bf651fd1180937bbe91b53edc8` and
+`91d5e7bfbea937526078e5304542097502d91855029fb84e0cb9a485e12d1e35`.
+
+The separate joined local app subpath in
+[`generation-management-local-provider.md`](generation-management-local-provider.md)
+uses one signed app/session in QEMU for `status_read`, private-settings
+put/get, and generation-manager reconcile/inspect/exact replay/release. Both
+status and generation configs are root-owned mode `0600`; a second boot omits
+only generation config and verifies status/settings still work while the
+generation route is denied. This adds a `guest-tested` component to the work
+ledger, but is not joined to `UpdateTransaction` trial/fallback/recovery or
+boot appraisal.
+
+### Separate-run evidence bundle
+
+`scripts/run-3b-evidence-join.py` checks the 3A Secure Boot rollback/recovery
+bundle, the 3B signed-app QEMU report, and a fresh run of the local model
+selector. It verifies the 3A artifact closure, 3B guest source/artifact/log
+hashes, current model source/fixture hashes, and the shared provisional kernel
+digest. It then copies the child bundles into one relocatable evidence folder.
+For the retained run:
+
+```sh
+python3 scripts/run-3b-evidence-join.py \
+  --bootcount-dir /tmp/ozmaos-3a-selfcontained-2026-12-10 \
+  --generation-app-dir /tmp/ozmaos-3b-joined-runtime-qemu-2026-12-10 \
+  --output-dir /tmp/ozmaos-3b-joined-evidence-bundle
+python3 scripts/run-3b-evidence-join.py \
+  --validate-bundle /tmp/ozmaos-3b-joined-evidence-bundle
+```
+
+The joined report is
+`/tmp/ozmaos-3b-joined-evidence-bundle/3b-evidence-join-report.json`, SHA-256
+`f6ffee2215cccd395cc2577f4bc17831285a1713bfb640c8940bdf8f9421c649`. It is a
+separate-run evidence join: the 3A and 3B guest tests do not share a boot,
+process, or application session. The guest children use the same provisional
+kernel digest; this does not join update trial/fallback to the 3B app's status
+and settings operations. The SDK claim and update/boot appraisal remain
+model-tested, and kernel transport, live authority, production trust, and
+physical recovery remain unqualified.
+
+The generation signer and boot-evidence signer are fixed test keys. The
+rollback authorization is a test boolean, settings caller binding is supplied
+directly by the test, and settings durability is process-crash only. This
+local SDK claim adapter serializes model `AppraisedBoot` values with explicit
+caller context; the checker accepts the claim's structure and consistency but
+does not authenticate its provenance. It does not supply Control or revocation
+authorities,
+authenticated dashboard/transport, 0C receipt service, hardware evidence,
+production boot selection, or power-loss qualification. The model trace and
+joined app subpath do not satisfy the full 3B end-to-end gate.
+
+
+## Same-run QEMU correlation
+
+A later four-phase QEMU run adds a test-signed/model-appraised boot-integrity
+claim to the fallback A app session after it reads revision 2 and replays the
+original receipt. The claim names active A and preserves synthetic A-to-B
+activation plus verified B-to-A rollback reason/receipt. Its retained report is
+`/tmp/ozmaos-3b-same-run-claim-rerun-2026-12-10/3b-joined-settings-report.json`
+(SHA-256 `80938741fc67726b5362c2303ef28e97a7ec377d8836da8d415f3d973f2e7874`).
+This correlates the app setting recovery and claim in one runner invocation; the
+evidence signer, appraisal source, and transition references are synthetic and
+do not establish independent appraisal, production authority, or qualified
+transport.
+
+The retained four-phase run also initializes Core `UpdateTransaction` trial
+metadata in the seed boot, writes its counted `ozma-B+1-0.efi` loader entry,
+and reopens that same journal in the recovery boot to record the synthetic
+`trial-B` rejection. The 3B report validator checks those exact lifecycle
+markers alongside the app's seed, unread trial write, fallback receipt replay,
+and recovery read. This joins the metadata helper and app path in one QEMU run;
+systemd-boot still performs counted selection/fallback, and the test-key outcome
+is synthetic. It does not establish production health authority, slot writing,
+independent boot appraisal, physical power-loss recovery, or the full 3B gate.
+
+A fresh run using the already retained provisional kernel completed all four
+phases and passed the closed report validator:
+`/tmp/ozmaos-3b-joined-resume-2026-12-10/3b-joined-settings-report.json`
+(SHA-256
+`9acb8c50a0be2d3865f0b7094394ba5ebf81094cf207025636f309fbf6fb9b05`). The
+report records the kernel as a provisional development input and
+`qualification=none`. It reproduces the guest flow; it does not change the
+production-authority, independent-appraisal, transport, or physical-durability
+limitations above.

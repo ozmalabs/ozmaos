@@ -1,0 +1,2445 @@
+//! Optional SQLite implementation of the bounded OzmaFS item-store contract.
+//!
+//! The broker can select this provider for get/put, owner-scoped snapshot/feed
+//! and index routes. Its optional process-local open-lease manager is a
+//! separate trusted composition. WAL/FULL are not a power-loss claim.
+
+use crate::ozmafs::{
+    canonical_entry_path, FeedEntry, FeedPage, ItemChange, ItemValue, ObserveBatch,
+    ObserveLeaseRequest, OpenLeaseRequest, OpenLeaseToken, OpenMode, PutReceipt, ReceiptOutcome,
+    SnapshotCursor, SnapshotEntry, SnapshotPage, StoreError,
+};
+use crate::ozmafs_index::{IndexCursor, IndexPage};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+pub use crate::ozmafs::{
+    FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor, FileEntryFeedPage,
+};
+
+const MAX_ITEM_BYTES: usize = 1024 * 1024;
+const MAX_STORE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ITEMS: u64 = 2048;
+const MAX_REVISIONS: u64 = 8192;
+const MAX_RECEIPTS: u64 = 4096;
+const MAX_INDEX_ENTRIES: u64 = 2048;
+const MAX_INDEX_PAGE: usize = 128;
+const MAX_SQLITE_OPEN_LEASES: usize = 1024;
+const MAX_SQLITE_OPEN_TTL_MS: u64 = 5 * 60 * 1000;
+const MAX_SQLITE_OBSERVE_RECEIPTS: usize = 4096;
+const MAX_SQLITE_REVOKED_CALLERS: usize = 8192;
+const MAX_FILE_ENTRIES_PER_OWNER: u64 = 16_384;
+const MAX_FILE_ENTRIES_TOTAL: u64 = 16_384;
+const MAX_FILE_ENTRY_CHANGES_PER_OWNER: u64 = 65_536;
+const MAX_FILE_ENTRY_CHANGES_TOTAL: u64 = 65_536;
+
+/// Common byte operations that can be implemented by local and SQL providers.
+/// Authorization and owner derivation remain the responsibility of the broker.
+pub trait ItemStoreProvider {
+    fn provider_get(
+        &mut self,
+        owner: &str,
+        item: &str,
+        revision: Option<u64>,
+    ) -> Result<ItemValue, StoreError>;
+
+    fn provider_put(
+        &mut self,
+        owner: &str,
+        item: &str,
+        request_id: &str,
+        expected_revision: u64,
+        bytes: &[u8],
+    ) -> Result<PutReceipt, StoreError>;
+
+    fn provider_lookup_receipt(&mut self, owner: &str, request_id: &str) -> Option<PutReceipt>;
+}
+
+/// SQLite-backed bounded item store. A SQLite transaction atomically commits
+/// immutable bytes, head movement and the original request receipt.
+pub struct SqliteItemStore {
+    connection: Connection,
+    incarnation: String,
+}
+
+#[derive(Debug, Clone)]
+struct SqliteLeaseRecord {
+    caller: String,
+    owner: String,
+    item: String,
+    store_incarnation: String,
+    mode: OpenMode,
+    pinned_revision: u64,
+    current_revision: u64,
+    position: u64,
+    deadline_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SqliteObserveReceipt {
+    caller: String,
+    owner: String,
+    token: OpenLeaseToken,
+    limit: usize,
+    batch: ObserveBatch,
+}
+
+/// Bounded, process-local lease manager for the SQLite provider. Tokens bind
+/// to both this manager and the specific opened database handle; reopening the
+/// provider invalidates prior leases even if the manager is accidentally kept.
+/// Caller and owner remain trusted-host inputs supplied by the broker.
+pub struct SqliteOpenLeaseManager {
+    incarnation: String,
+    next_lease: u64,
+    max_leases: usize,
+    last_now_ms: Option<u64>,
+    leases: BTreeMap<String, SqliteLeaseRecord>,
+    expired_leases: BTreeSet<String>,
+    revoked_callers: BTreeSet<String>,
+    observe_receipts: BTreeMap<String, SqliteObserveReceipt>,
+    clock_origin: Instant,
+}
+
+impl SqliteOpenLeaseManager {
+    pub fn new(max_leases: usize) -> Result<Self, StoreError> {
+        if max_leases == 0 || max_leases > MAX_SQLITE_OPEN_LEASES {
+            return Err(StoreError::Invalid("open lease capacity"));
+        }
+        Ok(Self {
+            incarnation: random_incarnation()?,
+            next_lease: 1,
+            max_leases,
+            last_now_ms: None,
+            leases: BTreeMap::new(),
+            expired_leases: BTreeSet::new(),
+            revoked_callers: BTreeSet::new(),
+            observe_receipts: BTreeMap::new(),
+            clock_origin: Instant::now(),
+        })
+    }
+
+    pub fn now_ms(&self) -> u64 {
+        self.clock_origin
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64
+    }
+
+    pub fn active_lease_count(&self) -> usize {
+        self.leases.len()
+    }
+
+    pub fn acquire(
+        &mut self,
+        store: &mut SqliteItemStore,
+        request: OpenLeaseRequest<'_>,
+    ) -> Result<(OpenLeaseToken, ItemValue), StoreError> {
+        let OpenLeaseRequest {
+            caller,
+            owner,
+            item,
+            mode,
+            now_ms,
+            ttl_ms,
+        } = request;
+        self.advance_time(now_ms)?;
+        self.expire_due(now_ms)?;
+        validate_id(caller)?;
+        validate_id(owner)?;
+        validate_lease_ttl(ttl_ms)?;
+        if self.revoked_callers.contains(caller) {
+            return Err(StoreError::LeaseDenied);
+        }
+        if self.leases.len() >= self.max_leases {
+            return Err(StoreError::LeaseTableFull);
+        }
+        let deadline_ms = now_ms
+            .checked_add(ttl_ms)
+            .ok_or(StoreError::Invalid("lease deadline overflow"))?;
+        let value = store.get(owner, item, None)?;
+        let position = store.watermark()?;
+        let sequence = self.next_lease;
+        self.next_lease = sequence.checked_add(1).ok_or(StoreError::CorruptState)?;
+        let lease_id = format!("{}-lease-{sequence}", self.incarnation);
+        let token = OpenLeaseToken {
+            lease_id: lease_id.clone(),
+            incarnation: self.incarnation.clone(),
+        };
+        self.leases.insert(
+            lease_id,
+            SqliteLeaseRecord {
+                caller: caller.to_owned(),
+                owner: owner.to_owned(),
+                item: item.to_owned(),
+                store_incarnation: store.incarnation.clone(),
+                mode,
+                pinned_revision: value.revision,
+                current_revision: value.revision,
+                position,
+                deadline_ms,
+            },
+        );
+        Ok((token, value))
+    }
+
+    pub fn renew(
+        &mut self,
+        store: &SqliteItemStore,
+        token: &OpenLeaseToken,
+        caller: &str,
+        owner: &str,
+        now_ms: u64,
+        ttl_ms: u64,
+    ) -> Result<u64, StoreError> {
+        self.advance_time(now_ms)?;
+        self.expire_due(now_ms)?;
+        validate_lease_ttl(ttl_ms)?;
+        self.checked_lease(token, caller, owner, Some(store.incarnation()), now_ms)?;
+        let deadline = now_ms
+            .checked_add(ttl_ms)
+            .ok_or(StoreError::Invalid("lease deadline overflow"))?;
+        self.leases
+            .get_mut(&token.lease_id)
+            .ok_or(StoreError::HandleClosed)?
+            .deadline_ms = deadline;
+        Ok(deadline)
+    }
+
+    pub fn read(
+        &mut self,
+        store: &mut SqliteItemStore,
+        token: &OpenLeaseToken,
+        caller: &str,
+        owner: &str,
+        now_ms: u64,
+    ) -> Result<ItemValue, StoreError> {
+        self.advance_time(now_ms)?;
+        self.expire_due(now_ms)?;
+        let record = self
+            .checked_lease(token, caller, owner, Some(store.incarnation()), now_ms)?
+            .clone();
+        let revision = match record.mode {
+            OpenMode::Pinned => record.pinned_revision,
+            OpenMode::Following => record.current_revision,
+        };
+        store.get(&record.owner, &record.item, Some(revision))
+    }
+
+    pub fn observe_with_receipt(
+        &mut self,
+        store: &mut SqliteItemStore,
+        token: &OpenLeaseToken,
+        request: ObserveLeaseRequest<'_>,
+    ) -> Result<ObserveBatch, StoreError> {
+        let ObserveLeaseRequest {
+            caller,
+            owner,
+            now_ms,
+            request_id,
+            limit,
+        } = request;
+        self.advance_time(now_ms)?;
+        self.expire_due(now_ms)?;
+        validate_id(request_id)?;
+        self.checked_lease(token, caller, owner, Some(store.incarnation()), now_ms)?;
+        self.prune_observe_receipts();
+        if let Some(receipt) = self.observe_receipts.get(request_id) {
+            if receipt.caller != caller
+                || receipt.owner != owner
+                || receipt.token != *token
+                || receipt.limit != limit
+            {
+                return Err(StoreError::RequestIdConflict);
+            }
+            return Ok(receipt.batch.clone());
+        }
+        if self.observe_receipts.len() >= MAX_SQLITE_OBSERVE_RECEIPTS {
+            return Err(StoreError::LeaseTableFull);
+        }
+        let batch = self.observe(store, token, caller, owner, now_ms, limit)?;
+        self.observe_receipts.insert(
+            request_id.to_owned(),
+            SqliteObserveReceipt {
+                caller: caller.to_owned(),
+                owner: owner.to_owned(),
+                token: token.clone(),
+                limit,
+                batch: batch.clone(),
+            },
+        );
+        Ok(batch)
+    }
+
+    pub fn observe(
+        &mut self,
+        store: &mut SqliteItemStore,
+        token: &OpenLeaseToken,
+        caller: &str,
+        owner: &str,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<ObserveBatch, StoreError> {
+        self.advance_time(now_ms)?;
+        self.expire_due(now_ms)?;
+        if limit == 0 || limit > 128 {
+            return Err(StoreError::Invalid("observation batch limit"));
+        }
+        let record = self
+            .checked_lease(token, caller, owner, Some(store.incarnation()), now_ms)?
+            .clone();
+        let watermark = store.watermark()?;
+        if record.position > watermark {
+            return Err(StoreError::InvalidPosition);
+        }
+        let mut changes =
+            store.changes_after(&record.owner, &record.item, record.position, limit + 1)?;
+        let has_more = changes.len() > limit;
+        changes.truncate(limit);
+        let next_position = if has_more {
+            changes
+                .last()
+                .map(|change| change.revision)
+                .unwrap_or(record.position)
+        } else {
+            watermark
+        };
+        let live = self
+            .leases
+            .get_mut(&token.lease_id)
+            .ok_or(StoreError::HandleClosed)?;
+        live.position = next_position;
+        if live.mode == OpenMode::Following {
+            if let Some(change) = changes.last() {
+                live.current_revision = change.revision;
+            }
+        }
+        Ok(ObserveBatch {
+            changes,
+            position: next_position,
+            has_more,
+        })
+    }
+
+    pub fn release(
+        &mut self,
+        store: &SqliteItemStore,
+        token: &OpenLeaseToken,
+        caller: &str,
+        owner: &str,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.advance_time(now_ms)?;
+        self.expire_due(now_ms)?;
+        self.checked_lease(token, caller, owner, Some(store.incarnation()), now_ms)?;
+        self.leases.remove(&token.lease_id);
+        self.remove_receipts_for_token(token);
+        Ok(())
+    }
+
+    /// Revoke every handle for one authenticated app instance and prevent
+    /// further acquisitions for that caller in this manager incarnation.
+    pub fn revoke_session(&mut self, caller: &str, now_ms: u64) -> Result<usize, StoreError> {
+        self.advance_time(now_ms)?;
+        self.expire_due(now_ms)?;
+        validate_id(caller)?;
+        if !self.revoked_callers.contains(caller)
+            && self.revoked_callers.len() >= MAX_SQLITE_REVOKED_CALLERS
+        {
+            return Err(StoreError::LeaseTableFull);
+        }
+        let ids = self
+            .leases
+            .iter()
+            .filter(|(_, record)| record.caller == caller)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in &ids {
+            self.leases.remove(id);
+            self.remove_receipts_for_id(id);
+        }
+        self.revoked_callers.insert(caller.to_owned());
+        Ok(ids.len())
+    }
+
+    pub fn reap_expired(&mut self, now_ms: u64) -> Result<usize, StoreError> {
+        self.advance_time(now_ms)?;
+        self.expire_due(now_ms)
+    }
+
+    fn checked_lease(
+        &self,
+        token: &OpenLeaseToken,
+        caller: &str,
+        owner: &str,
+        store_incarnation: Option<&str>,
+        now_ms: u64,
+    ) -> Result<&SqliteLeaseRecord, StoreError> {
+        if token.incarnation != self.incarnation {
+            return Err(StoreError::IncarnationMismatch);
+        }
+        let record = self.leases.get(&token.lease_id).ok_or_else(|| {
+            if self.expired_leases.contains(&token.lease_id) {
+                StoreError::LeaseExpired
+            } else {
+                StoreError::HandleClosed
+            }
+        })?;
+        if record.deadline_ms <= now_ms {
+            return Err(StoreError::LeaseExpired);
+        }
+        if record.caller != caller || record.owner != owner {
+            return Err(StoreError::LeaseDenied);
+        }
+        if store_incarnation.is_some_and(|incarnation| incarnation != record.store_incarnation) {
+            return Err(StoreError::IncarnationMismatch);
+        }
+        Ok(record)
+    }
+
+    fn advance_time(&mut self, now_ms: u64) -> Result<(), StoreError> {
+        if self.last_now_ms.is_some_and(|last| now_ms < last) {
+            return Err(StoreError::ClockRegression);
+        }
+        self.last_now_ms = Some(now_ms);
+        Ok(())
+    }
+
+    fn expire_due(&mut self, now_ms: u64) -> Result<usize, StoreError> {
+        let expired = self
+            .leases
+            .iter()
+            .filter(|(_, record)| record.deadline_ms <= now_ms)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in &expired {
+            self.leases.remove(id);
+            self.remove_receipts_for_id(id);
+            self.expired_leases.insert(id.clone());
+        }
+        while self.expired_leases.len() > MAX_SQLITE_OPEN_LEASES {
+            if let Some(oldest) = self.expired_leases.iter().next().cloned() {
+                self.expired_leases.remove(&oldest);
+            }
+        }
+        Ok(expired.len())
+    }
+
+    fn prune_observe_receipts(&mut self) {
+        let active_ids: BTreeSet<&str> = self.leases.keys().map(String::as_str).collect();
+        self.observe_receipts
+            .retain(|_, receipt| active_ids.contains(receipt.token.lease_id.as_str()));
+    }
+
+    fn remove_receipts_for_token(&mut self, token: &OpenLeaseToken) {
+        self.remove_receipts_for_id(&token.lease_id);
+    }
+
+    fn remove_receipts_for_id(&mut self, lease_id: &str) {
+        self.observe_receipts
+            .retain(|_, receipt| receipt.token.lease_id != lease_id);
+    }
+}
+
+impl SqliteItemStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = prepare_private_database_path(path.as_ref())?;
+        let incarnation = random_incarnation()?;
+        let connection = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(sql_error)?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(2))
+            .map_err(sql_error)?;
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys=ON;
+             PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=FULL;
+             CREATE TABLE IF NOT EXISTS revisions (
+               revision INTEGER PRIMARY KEY AUTOINCREMENT,
+               owner TEXT NOT NULL,
+               item TEXT NOT NULL,
+               digest TEXT NOT NULL,
+               payload BLOB NOT NULL,
+               UNIQUE(owner,item,revision)
+             );
+             CREATE TABLE IF NOT EXISTS heads (
+               owner TEXT NOT NULL,
+               item TEXT NOT NULL,
+               revision INTEGER NOT NULL,
+               PRIMARY KEY(owner,item),
+               FOREIGN KEY(owner,item,revision) REFERENCES revisions(owner,item,revision)
+             );
+             CREATE TABLE IF NOT EXISTS receipts (
+               owner TEXT NOT NULL,
+               request_id TEXT NOT NULL,
+               item TEXT NOT NULL,
+               expected_revision INTEGER NOT NULL,
+               digest TEXT NOT NULL,
+               payload_bytes INTEGER NOT NULL,
+               result_revision INTEGER,
+               current_revision INTEGER,
+               PRIMARY KEY(owner,request_id)
+             );
+             CREATE TABLE IF NOT EXISTS file_entries (
+               entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+               owner TEXT NOT NULL,
+               path TEXT NOT NULL,
+               item TEXT NOT NULL,
+               UNIQUE(owner,path),
+               UNIQUE(owner,entry_id),
+               FOREIGN KEY(owner,item) REFERENCES heads(owner,item)
+             );
+             CREATE TABLE IF NOT EXISTS file_entry_changes (
+               owner TEXT NOT NULL,
+               sequence INTEGER NOT NULL,
+               kind TEXT NOT NULL,
+               entry_id INTEGER NOT NULL,
+               old_path TEXT,
+               path TEXT NOT NULL,
+               item TEXT NOT NULL,
+               item_revision INTEGER NOT NULL,
+               replaced_entry_id INTEGER,
+               PRIMARY KEY(owner,sequence),
+               FOREIGN KEY(owner,item,item_revision) REFERENCES revisions(owner,item,revision)
+             );",
+            )
+            .map_err(sql_error)?;
+        validate_sqlite_sidecars(&path)?;
+        Ok(Self {
+            connection,
+            incarnation,
+        })
+    }
+
+    pub fn incarnation(&self) -> &str {
+        &self.incarnation
+    }
+
+    pub fn get(
+        &mut self,
+        owner: &str,
+        item: &str,
+        revision: Option<u64>,
+    ) -> Result<ItemValue, StoreError> {
+        validate_id(owner)?;
+        validate_id(item)?;
+        let selected = match revision {
+            Some(revision) => revision,
+            None => self
+                .connection
+                .query_row(
+                    "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
+                    params![owner, item],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error)?
+                .ok_or(StoreError::NotFound)?,
+        };
+        let (digest, bytes): (String, Vec<u8>) = self
+            .connection
+            .query_row(
+                "SELECT digest,payload FROM revisions WHERE owner=?1 AND item=?2 AND revision=?3",
+                params![owner, item, selected],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error)?
+            .ok_or(StoreError::NotFound)?;
+        if format!("{:x}", Sha256::digest(&bytes)) != digest || bytes.len() > MAX_ITEM_BYTES {
+            return Err(StoreError::CorruptState);
+        }
+        Ok(ItemValue {
+            revision: selected,
+            digest,
+            bytes,
+        })
+    }
+
+    pub fn put(
+        &mut self,
+        owner: &str,
+        item: &str,
+        request_id: &str,
+        expected_revision: u64,
+        bytes: &[u8],
+    ) -> Result<PutReceipt, StoreError> {
+        validate_id(owner)?;
+        validate_id(item)?;
+        validate_id(request_id)?;
+        if bytes.len() > MAX_ITEM_BYTES {
+            return Err(StoreError::Invalid("item bytes exceed limit"));
+        }
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        if let Some((old_item, old_expected, old_digest, old_bytes, result, conflict)) = transaction
+            .query_row(
+                "SELECT item,expected_revision,digest,payload_bytes,result_revision,current_revision \
+                 FROM receipts WHERE owner=?1 AND request_id=?2",
+                params![owner, request_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?,
+                    row.get::<_, String>(2)?, row.get::<_, u64>(3)?,
+                    row.get::<_, Option<u64>>(4)?, row.get::<_, Option<u64>>(5)?)),
+            )
+            .optional()
+            .map_err(sql_error)?
+        {
+            if (old_item.as_str(), old_expected, old_digest.as_str(), old_bytes)
+                != (item, expected_revision, digest.as_str(), bytes.len() as u64)
+            {
+                return Err(StoreError::RequestIdConflict);
+            }
+            transaction.commit().map_err(sql_error)?;
+            return operation_result(request_id, result, conflict);
+        }
+
+        let receipt_count: u64 = transaction
+            .query_row("SELECT count(*) FROM receipts", [], |row| row.get(0))
+            .map_err(sql_error)?;
+        if receipt_count >= MAX_RECEIPTS {
+            return Err(StoreError::QuotaExceeded);
+        }
+
+        let current: u64 = transaction
+            .query_row(
+                "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
+                params![owner, item],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?
+            .unwrap_or(0);
+        if current != expected_revision {
+            transaction
+                .execute(
+                    "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload_bytes,current_revision) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![owner, request_id, item, expected_revision, digest, bytes.len() as u64, current],
+                )
+                .map_err(sql_error)?;
+            transaction.commit().map_err(sql_error)?;
+            return Err(StoreError::Conflict {
+                current_revision: current,
+            });
+        }
+
+        let item_count: u64 = transaction
+            .query_row("SELECT count(*) FROM heads", [], |row| row.get(0))
+            .map_err(sql_error)?;
+        let revision_count: u64 = transaction
+            .query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))
+            .map_err(sql_error)?;
+        let stored_bytes: u64 = transaction
+            .query_row(
+                "SELECT coalesce(sum(length(payload)),0) FROM revisions",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM heads WHERE owner=?1 AND item=?2)",
+                params![owner, item],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if receipt_count >= MAX_RECEIPTS
+            || revision_count >= MAX_REVISIONS
+            || (!exists && item_count >= MAX_ITEMS)
+            || stored_bytes.saturating_add(bytes.len() as u64) > MAX_STORE_BYTES
+        {
+            return Err(StoreError::QuotaExceeded);
+        }
+        transaction
+            .execute(
+                "INSERT INTO revisions(owner,item,digest,payload) VALUES(?1,?2,?3,?4)",
+                params![owner, item, digest, bytes],
+            )
+            .map_err(sql_error)?;
+        let revision = transaction.last_insert_rowid() as u64;
+        transaction
+            .execute(
+                "INSERT INTO heads(owner,item,revision) VALUES(?1,?2,?3) \
+                 ON CONFLICT(owner,item) DO UPDATE SET revision=excluded.revision",
+                params![owner, item, revision],
+            )
+            .map_err(sql_error)?;
+        transaction
+            .execute(
+                "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload_bytes,result_revision) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![owner, request_id, item, expected_revision, digest, bytes.len() as u64, revision],
+            )
+            .map_err(sql_error)?;
+        transaction.commit().map_err(sql_error)?;
+        receipt(request_id, Some(revision), None)
+    }
+
+    pub fn lookup_receipt(&mut self, owner: &str, request_id: &str) -> Option<PutReceipt> {
+        let row = self.connection.query_row(
+            "SELECT result_revision,current_revision FROM receipts WHERE owner=?1 AND request_id=?2",
+            params![owner, request_id],
+            |row| Ok((row.get::<_, Option<u64>>(0)?, row.get::<_, Option<u64>>(1)?)),
+        ).optional().ok().flatten()?;
+        receipt(request_id, row.0, row.1).ok()
+    }
+
+    /// Return one stable owner-scoped view of item heads. The sequence counts
+    /// only that owner's committed revisions; later writes do not change pages
+    /// anchored to an earlier sequence.
+    pub fn snapshot(
+        &self,
+        owner: &str,
+        cursor: Option<&SnapshotCursor>,
+        limit: usize,
+    ) -> Result<SnapshotPage, StoreError> {
+        validate_id(owner)?;
+        validate_view_limit(limit)?;
+        let sequence: u64 = self
+            .connection
+            .query_row(
+                "SELECT count(*) FROM revisions WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        let snapshot_sequence = cursor.map_or(sequence, |cursor| cursor.sequence);
+        if snapshot_sequence > sequence {
+            return Err(StoreError::Invalid(
+                "snapshot cursor sequence is ahead of the owner feed",
+            ));
+        }
+        if let Some(cursor) = cursor {
+            if cursor.owner != owner {
+                return Err(StoreError::Invalid(
+                    "snapshot cursor belongs to another owner",
+                ));
+            }
+            validate_id(&cursor.after_item)?;
+        }
+        let cutoff: u64 = if snapshot_sequence == 0 {
+            0
+        } else {
+            self.connection
+                .query_row(
+                    "SELECT revision FROM revisions WHERE owner=?1 ORDER BY revision LIMIT 1 OFFSET ?2",
+                    params![owner, snapshot_sequence - 1],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error)?
+                .ok_or(StoreError::CorruptState)?
+        };
+        if let Some(cursor) = cursor {
+            let anchored: bool = self
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM revisions WHERE owner=?1 AND item=?2 AND revision<=?3)",
+                    params![owner, cursor.after_item, cutoff],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            if !anchored {
+                return Err(StoreError::Invalid(
+                    "snapshot cursor item is not in this snapshot",
+                ));
+            }
+        }
+
+        let mut statement = self.connection.prepare(
+            "SELECT r.item,r.revision,r.digest,length(r.payload) \
+             FROM revisions r \
+             WHERE r.owner=?1 AND r.revision<=?2 \
+               AND r.revision=(SELECT max(latest.revision) FROM revisions latest \
+                               WHERE latest.owner=r.owner AND latest.item=r.item AND latest.revision<=?2) \
+               AND (?3 IS NULL OR r.item>?3) \
+             ORDER BY r.item LIMIT ?4",
+        ).map_err(sql_error)?;
+        let mut rows = statement
+            .query(params![
+                owner,
+                cutoff,
+                cursor.map(|cursor| cursor.after_item.as_str()),
+                limit + 1
+            ])
+            .map_err(sql_error)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            entries.push(SnapshotEntry {
+                item: row.get(0).map_err(sql_error)?,
+                revision: row.get(1).map_err(sql_error)?,
+                digest: row.get(2).map_err(sql_error)?,
+                bytes: row.get(3).map_err(sql_error)?,
+            });
+        }
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        let next = if has_more {
+            entries.last().map(|last| SnapshotCursor {
+                owner: owner.to_owned(),
+                sequence: snapshot_sequence,
+                after_item: last.item.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(SnapshotPage {
+            sequence: snapshot_sequence,
+            entries,
+            next,
+        })
+    }
+
+    /// Read a bounded page of committed changes after an owner-local sequence.
+    /// Global revision gaps from other owners are not exposed by the sequence.
+    pub fn committed_feed(
+        &self,
+        owner: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<FeedPage, StoreError> {
+        validate_id(owner)?;
+        validate_view_limit(limit)?;
+        let count: u64 = self
+            .connection
+            .query_row(
+                "SELECT count(*) FROM revisions WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if after_sequence > count {
+            return Err(StoreError::Invalid(
+                "feed cursor is ahead of the owner feed",
+            ));
+        }
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT item,revision,digest,length(payload) FROM revisions \
+             WHERE owner=?1 ORDER BY revision LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(sql_error)?;
+        let mut rows = statement
+            .query(params![owner, limit, after_sequence])
+            .map_err(sql_error)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            entries.push(FeedEntry {
+                sequence: after_sequence + entries.len() as u64 + 1,
+                item: row.get(0).map_err(sql_error)?,
+                revision: row.get(1).map_err(sql_error)?,
+                digest: row.get(2).map_err(sql_error)?,
+                bytes: row.get(3).map_err(sql_error)?,
+            });
+        }
+        let next_sequence = after_sequence + entries.len() as u64;
+        Ok(FeedPage {
+            entries,
+            next_sequence,
+            has_more: next_sequence < count,
+        })
+    }
+
+    /// Create a logical path entry for an existing item. Replacing an occupied
+    /// path removes that entry identity and allocates a new one for this item.
+    /// Item payload bytes remain exclusively in the revision table.
+    pub fn create_file_entry(
+        &mut self,
+        owner: &str,
+        path: &str,
+        item: &str,
+        replace: bool,
+    ) -> Result<FileEntry, StoreError> {
+        validate_id(owner)?;
+        validate_id(item)?;
+        let path = canonical_entry_path(path)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let item_revision: u64 = transaction
+            .query_row(
+                "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
+                params![owner, item],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?
+            .ok_or(StoreError::NotFound)?;
+        let existing: Option<(u64, u64)> = transaction
+            .query_row(
+                "SELECT e.entry_id,h.revision FROM file_entries e \
+                 JOIN heads h ON h.owner=e.owner AND h.item=e.item \
+                 WHERE e.owner=?1 AND e.path=?2",
+                params![owner, path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        if existing.is_some() && !replace {
+            return Err(StoreError::EntryPathExists);
+        }
+        if existing.is_none() {
+            let count: u64 = transaction
+                .query_row(
+                    "SELECT count(*) FROM file_entries WHERE owner=?1",
+                    params![owner],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            let total: u64 = transaction
+                .query_row("SELECT count(*) FROM file_entries", [], |row| row.get(0))
+                .map_err(sql_error)?;
+            if count >= MAX_FILE_ENTRIES_PER_OWNER || total >= MAX_FILE_ENTRIES_TOTAL {
+                return Err(StoreError::QuotaExceeded);
+            }
+        }
+        let replaced_entry_id = existing.map(|(id, _)| id);
+        if let Some(replaced) = replaced_entry_id {
+            transaction
+                .execute(
+                    "DELETE FROM file_entries WHERE owner=?1 AND entry_id=?2",
+                    params![owner, replaced],
+                )
+                .map_err(sql_error)?;
+        }
+        transaction
+            .execute(
+                "INSERT INTO file_entries(owner,path,item) VALUES(?1,?2,?3)",
+                params![owner, path, item],
+            )
+            .map_err(sql_error)?;
+        let entry_id = transaction.last_insert_rowid() as u64;
+        let kind = if replaced_entry_id.is_some() {
+            FileEntryChangeKind::Replaced
+        } else {
+            FileEntryChangeKind::Created
+        };
+        append_file_entry_change(
+            &transaction,
+            owner,
+            EntryChangeDraft {
+                kind,
+                entry_id,
+                old_path: None,
+                path,
+                item,
+                item_revision,
+                replaced_entry_id,
+            },
+        )?;
+        transaction.commit().map_err(sql_error)?;
+        Ok(FileEntry {
+            entry_id,
+            path: path.to_owned(),
+            item: item.to_owned(),
+            item_revision,
+        })
+    }
+
+    /// Move or rename one logical path. The source identity survives the move;
+    /// when `replace` is true, any destination identity is removed atomically.
+    pub fn move_file_entry(
+        &mut self,
+        owner: &str,
+        from: &str,
+        to: &str,
+        replace: bool,
+    ) -> Result<FileEntry, StoreError> {
+        validate_id(owner)?;
+        let from = canonical_entry_path(from)?;
+        let to = canonical_entry_path(to)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let source: Option<(u64, String, u64)> = transaction
+            .query_row(
+                "SELECT e.entry_id,e.item,h.revision FROM file_entries e \
+                 JOIN heads h ON h.owner=e.owner AND h.item=e.item \
+                 WHERE e.owner=?1 AND e.path=?2",
+                params![owner, from],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        let (entry_id, item, item_revision) = source.ok_or(StoreError::EntryNotFound)?;
+        if from == to {
+            transaction.commit().map_err(sql_error)?;
+            return Ok(FileEntry {
+                entry_id,
+                path: from.to_owned(),
+                item,
+                item_revision,
+            });
+        }
+        let destination: Option<u64> = transaction
+            .query_row(
+                "SELECT entry_id FROM file_entries WHERE owner=?1 AND path=?2",
+                params![owner, to],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        if destination.is_some() && !replace {
+            return Err(StoreError::EntryPathExists);
+        }
+        if let Some(displaced) = destination {
+            transaction
+                .execute(
+                    "DELETE FROM file_entries WHERE owner=?1 AND entry_id=?2",
+                    params![owner, displaced],
+                )
+                .map_err(sql_error)?;
+        }
+        transaction
+            .execute(
+                "UPDATE file_entries SET path=?3 WHERE owner=?1 AND entry_id=?2",
+                params![owner, entry_id, to],
+            )
+            .map_err(sql_error)?;
+        append_file_entry_change(
+            &transaction,
+            owner,
+            EntryChangeDraft {
+                kind: if destination.is_some() {
+                    FileEntryChangeKind::Replaced
+                } else {
+                    FileEntryChangeKind::Moved
+                },
+                entry_id,
+                old_path: Some(from),
+                path: to,
+                item: &item,
+                item_revision,
+                replaced_entry_id: destination,
+            },
+        )?;
+        transaction.commit().map_err(sql_error)?;
+        Ok(FileEntry {
+            entry_id,
+            path: to.to_owned(),
+            item,
+            item_revision,
+        })
+    }
+
+    /// Resolve a canonical logical path within one owner and return the
+    /// referenced item's current head revision. This never opens a host path.
+    pub fn lookup_file_entry(&self, owner: &str, path: &str) -> Result<FileEntry, StoreError> {
+        validate_id(owner)?;
+        let path = canonical_entry_path(path)?;
+        self.connection
+            .query_row(
+                "SELECT e.entry_id,e.path,e.item,h.revision FROM file_entries e \
+                 JOIN heads h ON h.owner=e.owner AND h.item=e.item \
+                 WHERE e.owner=?1 AND e.path=?2",
+                params![owner, path],
+                |row| {
+                    Ok(FileEntry {
+                        entry_id: row.get(0)?,
+                        path: row.get(1)?,
+                        item: row.get(2)?,
+                        item_revision: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(sql_error)?
+            .ok_or(StoreError::EntryNotFound)
+    }
+
+    /// Read a bounded owner-local entry-change page. Cursors bind the owner and
+    /// current watermark; any later entry mutation makes the cursor stale.
+    pub fn file_entry_feed(
+        &self,
+        owner: &str,
+        cursor: Option<&FileEntryFeedCursor>,
+        limit: usize,
+    ) -> Result<FileEntryFeedPage, StoreError> {
+        validate_id(owner)?;
+        validate_view_limit(limit)?;
+        let watermark: u64 = self
+            .connection
+            .query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM file_entry_changes WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        let after = if let Some(cursor) = cursor {
+            if cursor.owner != owner || cursor.watermark != watermark {
+                return Err(StoreError::InvalidPosition);
+            }
+            if cursor.after_sequence > watermark {
+                return Err(StoreError::InvalidPosition);
+            }
+            cursor.after_sequence
+        } else {
+            0
+        };
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id \
+                 FROM file_entry_changes WHERE owner=?1 AND sequence>?2 AND sequence<=?3 \
+                 ORDER BY sequence LIMIT ?4",
+            )
+            .map_err(sql_error)?;
+        let mut rows = statement
+            .query(params![owner, after, watermark, limit + 1])
+            .map_err(sql_error)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            entries.push(FileEntryChange {
+                sequence: row.get(0).map_err(sql_error)?,
+                kind: parse_entry_change_kind(&row.get::<_, String>(1).map_err(sql_error)?)?,
+                entry_id: row.get(2).map_err(sql_error)?,
+                old_path: row.get(3).map_err(sql_error)?,
+                path: row.get(4).map_err(sql_error)?,
+                item: row.get(5).map_err(sql_error)?,
+                item_revision: row.get(6).map_err(sql_error)?,
+                replaced_entry_id: row.get(7).map_err(sql_error)?,
+            });
+        }
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        let next = if has_more {
+            entries.last().map(|entry| FileEntryFeedCursor {
+                owner: owner.to_owned(),
+                watermark,
+                after_sequence: entry.sequence,
+            })
+        } else {
+            None
+        };
+        Ok(FileEntryFeedPage {
+            watermark,
+            entries,
+            next,
+        })
+    }
+
+    /// Query current item-head metadata by prefix without returning item bytes.
+    /// Continuation cursors are bound to the current owner watermark; any
+    /// intervening owner commit makes the cursor stale and requires a new query.
+    pub fn index_query(
+        &self,
+        owner: &str,
+        prefix: &str,
+        cursor: Option<&IndexCursor>,
+        limit: usize,
+    ) -> Result<IndexPage, StoreError> {
+        validate_id(owner)?;
+        if !prefix.is_empty() {
+            validate_id(prefix)?;
+        }
+        if limit == 0 || limit > MAX_INDEX_PAGE {
+            return Err(StoreError::Invalid(
+                "index page limit is outside the supported range",
+            ));
+        }
+
+        let watermark: u64 = self
+            .connection
+            .query_row(
+                "SELECT count(*) FROM revisions WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if let Some(cursor) = cursor {
+            if cursor.owner != owner || cursor.watermark != watermark || cursor.prefix != prefix {
+                return Err(StoreError::Invalid(
+                    "index cursor belongs to another or stale query scope",
+                ));
+            }
+            validate_id(&cursor.after_item)?;
+            if !cursor.after_item.starts_with(prefix) {
+                return Err(StoreError::Invalid(
+                    "index cursor item is outside this result set",
+                ));
+            }
+        }
+
+        let cutoff: u64 = if watermark == 0 {
+            0
+        } else {
+            self.connection
+                .query_row(
+                    "SELECT revision FROM revisions WHERE owner=?1 ORDER BY revision LIMIT 1 OFFSET ?2",
+                    params![owner, watermark - 1],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error)?
+                .ok_or(StoreError::CorruptState)?
+        };
+        let head_count: u64 = self
+            .connection
+            .query_row(
+                "SELECT count(*) FROM revisions r \
+                 WHERE r.owner=?1 AND r.revision<=?2 \
+                   AND r.revision=(SELECT max(latest.revision) FROM revisions latest \
+                                   WHERE latest.owner=r.owner AND latest.item=r.item AND latest.revision<=?2)",
+                params![owner, cutoff],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if head_count > MAX_INDEX_ENTRIES {
+            return Err(StoreError::QuotaExceeded);
+        }
+
+        if let Some(cursor) = cursor {
+            let anchored: bool = self
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM revisions r \
+                     WHERE r.owner=?1 AND r.item=?2 AND r.revision<=?3 \
+                       AND r.revision=(SELECT max(latest.revision) FROM revisions latest \
+                                       WHERE latest.owner=r.owner AND latest.item=r.item AND latest.revision<=?3) \
+                       AND (?4='' OR substr(r.item,1,length(?4))=?4))",
+                    params![owner, cursor.after_item, cutoff, prefix],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            if !anchored {
+                return Err(StoreError::Invalid(
+                    "index cursor item is outside this result set",
+                ));
+            }
+        }
+
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT r.item,r.revision,r.digest,length(r.payload) \
+                 FROM revisions r \
+                 WHERE r.owner=?1 AND r.revision<=?2 \
+                   AND r.revision=(SELECT max(latest.revision) FROM revisions latest \
+                                   WHERE latest.owner=r.owner AND latest.item=r.item AND latest.revision<=?2) \
+                   AND (?3='' OR substr(r.item,1,length(?3))=?3) \
+                   AND (?4 IS NULL OR r.item>?4) \
+                 ORDER BY r.item LIMIT ?5",
+            )
+            .map_err(sql_error)?;
+        let mut rows = statement
+            .query(params![
+                owner,
+                cutoff,
+                prefix,
+                cursor.map(|cursor| cursor.after_item.as_str()),
+                limit + 1
+            ])
+            .map_err(sql_error)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            entries.push(SnapshotEntry {
+                item: row.get(0).map_err(sql_error)?,
+                revision: row.get(1).map_err(sql_error)?,
+                digest: row.get(2).map_err(sql_error)?,
+                bytes: row.get(3).map_err(sql_error)?,
+            });
+        }
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        let next = if has_more {
+            entries.last().map(|entry| IndexCursor {
+                owner: owner.to_owned(),
+                watermark,
+                prefix: prefix.to_owned(),
+                after_item: entry.item.clone(),
+            })
+        } else {
+            None
+        };
+        let current_at_check: bool = self
+            .connection
+            .query_row(
+                "SELECT count(*) FROM revisions WHERE owner=?1",
+                params![owner],
+                |row| row.get::<_, u64>(0).map(|count| count == watermark),
+            )
+            .map_err(sql_error)?;
+        Ok(IndexPage {
+            watermark,
+            coverage_complete: true,
+            current_at_check,
+            entries,
+            next,
+        })
+    }
+
+    fn watermark(&self) -> Result<u64, StoreError> {
+        self.connection
+            .query_row(
+                "SELECT coalesce(max(revision),0) FROM revisions",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)
+    }
+
+    fn changes_after(
+        &self,
+        owner: &str,
+        item: &str,
+        position: u64,
+        limit: usize,
+    ) -> Result<Vec<ItemChange>, StoreError> {
+        validate_id(owner)?;
+        validate_id(item)?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT revision,digest FROM revisions \
+                 WHERE owner=?1 AND item=?2 AND revision>?3 \
+                 ORDER BY revision LIMIT ?4",
+            )
+            .map_err(sql_error)?;
+        let mut rows = statement
+            .query(params![owner, item, position, limit as i64])
+            .map_err(sql_error)?;
+        let mut changes = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            changes.push(ItemChange {
+                revision: row.get(0).map_err(sql_error)?,
+                digest: row.get(1).map_err(sql_error)?,
+            });
+        }
+        Ok(changes)
+    }
+}
+
+/// Require a private, caller-owned parent and a private regular database file.
+/// Create the leaf with mode 0600 before SQLite opens it, then request SQLite's
+/// NOFOLLOW flag as a second check against leaf replacement. The private parent
+/// also protects SQLite's WAL and SHM sidecars.
+fn prepare_private_database_path(path: &Path) -> Result<PathBuf, StoreError> {
+    let name = path
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or(StoreError::Invalid(
+            "SQLite database path needs a file name",
+        ))?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent_metadata = fs::symlink_metadata(parent)?;
+    if !parent_metadata.file_type().is_dir()
+        || parent_metadata.file_type().is_symlink()
+        || parent_metadata.uid() != unsafe { libc::geteuid() }
+        || parent_metadata.mode() & 0o7777 != 0o700
+    {
+        return Err(StoreError::Invalid(
+            "SQLite database parent must be an owned private directory",
+        ));
+    }
+    let canonical_parent = fs::canonicalize(parent)?;
+    let canonical_metadata = fs::symlink_metadata(&canonical_parent)?;
+    if !canonical_metadata.file_type().is_dir()
+        || canonical_metadata.uid() != unsafe { libc::geteuid() }
+        || canonical_metadata.mode() & 0o7777 != 0o700
+    {
+        return Err(StoreError::Invalid(
+            "SQLite database parent must be an owned private directory",
+        ));
+    }
+    let database = canonical_parent.join(name);
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&database)
+    {
+        Ok(file) => {
+            // O_CREAT applies the process umask; set the mode through the
+            // securely created descriptor so restrictive umasks do not leave
+            // a database unreadable to its owner.
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            validate_private_database_file(&file)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(&database)?;
+            if metadata.file_type().is_symlink() {
+                return Err(StoreError::Invalid("SQLite database may not be a symlink"));
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(&database)?;
+            validate_private_database_file(&file)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    validate_sqlite_sidecars(&database)?;
+    Ok(database)
+}
+
+fn validate_private_database_file(file: &File) -> Result<(), StoreError> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o7777 != 0o600
+    {
+        return Err(StoreError::Invalid(
+            "SQLite database must be a singly-linked owned private regular file",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_sqlite_sidecars(database: &Path) -> Result<(), StoreError> {
+    let Some(name) = database.file_name() else {
+        return Err(StoreError::Invalid(
+            "SQLite database path needs a file name",
+        ));
+    };
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar_name = name.to_os_string();
+        sidecar_name.push(suffix);
+        let sidecar = database.with_file_name(sidecar_name);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(metadata)
+                if metadata.file_type().is_symlink()
+                    || !metadata.is_file()
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.nlink() != 1
+                    || metadata.mode() & 0o077 != 0 =>
+            {
+                return Err(StoreError::Invalid(
+                    "SQLite WAL sidecars must be owned private regular files",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+impl ItemStoreProvider for SqliteItemStore {
+    fn provider_get(
+        &mut self,
+        owner: &str,
+        item: &str,
+        revision: Option<u64>,
+    ) -> Result<ItemValue, StoreError> {
+        self.get(owner, item, revision)
+    }
+    fn provider_put(
+        &mut self,
+        owner: &str,
+        item: &str,
+        request_id: &str,
+        expected_revision: u64,
+        bytes: &[u8],
+    ) -> Result<PutReceipt, StoreError> {
+        self.put(owner, item, request_id, expected_revision, bytes)
+    }
+    fn provider_lookup_receipt(&mut self, owner: &str, request_id: &str) -> Option<PutReceipt> {
+        self.lookup_receipt(owner, request_id)
+    }
+}
+
+impl ItemStoreProvider for crate::ozmafs::LocalItemStore {
+    fn provider_get(
+        &mut self,
+        owner: &str,
+        item: &str,
+        revision: Option<u64>,
+    ) -> Result<ItemValue, StoreError> {
+        self.get(owner, item, revision)
+    }
+    fn provider_put(
+        &mut self,
+        owner: &str,
+        item: &str,
+        request_id: &str,
+        expected_revision: u64,
+        bytes: &[u8],
+    ) -> Result<PutReceipt, StoreError> {
+        self.put(owner, item, request_id, expected_revision, bytes)
+    }
+    fn provider_lookup_receipt(&mut self, owner: &str, request_id: &str) -> Option<PutReceipt> {
+        self.lookup_receipt(owner, request_id)
+    }
+}
+
+fn validate_view_limit(limit: usize) -> Result<(), StoreError> {
+    if !(1..=128).contains(&limit) {
+        return Err(StoreError::Invalid("view limit must be between 1 and 128"));
+    }
+    Ok(())
+}
+
+fn validate_lease_ttl(ttl_ms: u64) -> Result<(), StoreError> {
+    if ttl_ms == 0 || ttl_ms > MAX_SQLITE_OPEN_TTL_MS {
+        return Err(StoreError::Invalid("lease ttl"));
+    }
+    Ok(())
+}
+
+fn random_incarnation() -> Result<String, StoreError> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        write!(&mut encoded, "{byte:02x}").map_err(|_| StoreError::CorruptState)?;
+    }
+    Ok(encoded)
+}
+
+fn receipt(
+    request_id: &str,
+    revision: Option<u64>,
+    current: Option<u64>,
+) -> Result<PutReceipt, StoreError> {
+    Ok(PutReceipt {
+        request_id: request_id.to_owned(),
+        revision,
+        outcome: match (revision, current) {
+            (Some(_), None) => ReceiptOutcome::Committed,
+            (None, Some(current_revision)) => ReceiptOutcome::Conflict { current_revision },
+            _ => return Err(StoreError::CorruptState),
+        },
+    })
+}
+
+fn operation_result(
+    request_id: &str,
+    revision: Option<u64>,
+    current: Option<u64>,
+) -> Result<PutReceipt, StoreError> {
+    let result = receipt(request_id, revision, current)?;
+    match result.outcome {
+        ReceiptOutcome::Committed => Ok(result),
+        ReceiptOutcome::Conflict { current_revision } => {
+            Err(StoreError::Conflict { current_revision })
+        }
+        ReceiptOutcome::QuotaExceeded => Err(StoreError::QuotaExceeded),
+    }
+}
+
+fn validate_id(value: &str) -> Result<(), StoreError> {
+    if value.is_empty() || value.len() > 128 || !value.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(StoreError::Invalid(
+            "identifier must be 1..128 printable ASCII bytes",
+        ));
+    }
+    Ok(())
+}
+
+struct EntryChangeDraft<'a> {
+    kind: FileEntryChangeKind,
+    entry_id: u64,
+    old_path: Option<&'a str>,
+    path: &'a str,
+    item: &'a str,
+    item_revision: u64,
+    replaced_entry_id: Option<u64>,
+}
+
+fn append_file_entry_change(
+    transaction: &rusqlite::Transaction<'_>,
+    owner: &str,
+    change: EntryChangeDraft<'_>,
+) -> Result<(), StoreError> {
+    let next: u64 = transaction
+        .query_row(
+            "SELECT COALESCE(MAX(sequence),0)+1 FROM file_entry_changes WHERE owner=?1",
+            params![owner],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    let total: u64 = transaction
+        .query_row("SELECT count(*) FROM file_entry_changes", [], |row| {
+            row.get(0)
+        })
+        .map_err(sql_error)?;
+    if next > MAX_FILE_ENTRY_CHANGES_PER_OWNER || total >= MAX_FILE_ENTRY_CHANGES_TOTAL {
+        return Err(StoreError::QuotaExceeded);
+    }
+    transaction
+        .execute(
+            "INSERT INTO file_entry_changes(\
+               owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id\
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                owner,
+                next,
+                entry_change_kind_name(change.kind),
+                change.entry_id,
+                change.old_path,
+                change.path,
+                change.item,
+                change.item_revision,
+                change.replaced_entry_id,
+            ],
+        )
+        .map_err(sql_error)?;
+    Ok(())
+}
+
+fn entry_change_kind_name(kind: FileEntryChangeKind) -> &'static str {
+    match kind {
+        FileEntryChangeKind::Created => "created",
+        FileEntryChangeKind::Moved => "moved",
+        FileEntryChangeKind::Replaced => "replaced",
+    }
+}
+
+fn parse_entry_change_kind(kind: &str) -> Result<FileEntryChangeKind, StoreError> {
+    match kind {
+        "created" => Ok(FileEntryChangeKind::Created),
+        "moved" => Ok(FileEntryChangeKind::Moved),
+        "replaced" => Ok(FileEntryChangeKind::Replaced),
+        _ => Err(StoreError::CorruptState),
+    }
+}
+
+fn sql_error(error: rusqlite::Error) -> StoreError {
+    StoreError::Io(format!("sqlite provider: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ozmafs::ReceiptOutcome;
+    use std::fs;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    fn private_dir(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    fn path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "ozmafs-sqlite-{}-{label}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    const SQLITE_CRASH_CHILD_DB: &str = "OZMA_SQLITE_CRASH_CHILD_DB";
+
+    #[test]
+    fn sqlite_crash_child_commits_without_returning_reply() {
+        let Some(database) = std::env::var_os(SQLITE_CRASH_CHILD_DB) else {
+            return;
+        };
+        let mut store = SqliteItemStore::open(database).unwrap();
+        store
+            .put("owner", "item", "lost-reply", 0, b"committed-before-crash")
+            .unwrap();
+
+        // Simulate process termination after SQLite reports transaction commit
+        // but before the caller receives the response. Bypass Rust destructors
+        // so the WAL is recovered by the next process open.
+        unsafe { libc::_exit(73) }
+    }
+
+    #[test]
+    fn sqlite_process_crash_after_commit_preserves_receipt_and_exact_retry() {
+        let base = path("process-crash");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("sqlite_item_store::tests::sqlite_crash_child_commits_without_returning_reply")
+            .env(SQLITE_CRASH_CHILD_DB, &database)
+            .status()
+            .unwrap();
+        assert_eq!(child.code(), Some(73));
+
+        let mut reopened = SqliteItemStore::open(&database).unwrap();
+        let value = reopened.get("owner", "item", None).unwrap();
+        assert_eq!(value.bytes, b"committed-before-crash");
+        assert_eq!(value.revision, 1);
+        let original = reopened.lookup_receipt("owner", "lost-reply").unwrap();
+        assert_eq!(original.revision, Some(value.revision));
+        assert_eq!(original.outcome, ReceiptOutcome::Committed);
+
+        let replay = reopened
+            .put("owner", "item", "lost-reply", 0, b"committed-before-crash")
+            .unwrap();
+        assert_eq!(replay, original);
+        let after_replay = reopened.get("owner", "item", None).unwrap();
+        assert_eq!(after_replay.revision, value.revision);
+        assert_eq!(after_replay.bytes, value.bytes);
+
+        drop(reopened);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_and_local_provider_share_put_get_and_receipt_contract() {
+        let base = path("parity");
+        private_dir(&base);
+        let mut sql = SqliteItemStore::open(base.join("items.sqlite")).unwrap();
+        let mut local = crate::ozmafs::LocalItemStore::open(base.join("local")).unwrap();
+        let sql_first = sql
+            .provider_put("owner", "item", "first", 0, b"value")
+            .unwrap();
+        let local_first = local
+            .provider_put("owner", "item", "first", 0, b"value")
+            .unwrap();
+        assert_eq!(sql_first.outcome, ReceiptOutcome::Committed);
+        assert_eq!(local_first.outcome, ReceiptOutcome::Committed);
+        assert_eq!(
+            sql.provider_get("owner", "item", None).unwrap().bytes,
+            local.provider_get("owner", "item", None).unwrap().bytes
+        );
+        let sql_replay = sql
+            .provider_put("owner", "item", "first", 0, b"value")
+            .unwrap();
+        assert_eq!(sql_replay.revision, sql_first.revision);
+        assert_eq!(
+            sql.provider_lookup_receipt("owner", "first"),
+            Some(sql_first)
+        );
+        let sql_stale = sql.provider_put("owner", "item", "stale", 0, b"wrong");
+        let local_stale = local.provider_put("owner", "item", "stale", 0, b"wrong");
+        assert!(matches!(
+            sql_stale,
+            Err(StoreError::Conflict {
+                current_revision: 1
+            })
+        ));
+        assert!(matches!(
+            local_stale,
+            Err(StoreError::Conflict {
+                current_revision: 1
+            })
+        ));
+        let sql_stale_receipt = sql.provider_lookup_receipt("owner", "stale").unwrap();
+        assert_eq!(
+            sql_stale_receipt.outcome,
+            ReceiptOutcome::Conflict {
+                current_revision: 1
+            }
+        );
+        drop(sql);
+        let mut reopened = SqliteItemStore::open(base.join("items.sqlite")).unwrap();
+        assert_eq!(
+            reopened.provider_lookup_receipt("owner", "stale"),
+            Some(sql_stale_receipt)
+        );
+        assert!(matches!(
+            reopened.provider_put("owner", "item", "stale", 0, b"wrong"),
+            Err(StoreError::Conflict {
+                current_revision: 1
+            })
+        ));
+        assert_eq!(
+            reopened.provider_get("owner", "item", None).unwrap().bytes,
+            b"value"
+        );
+        drop(reopened);
+        drop(local);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_provider_matches_shared_storage_vector_across_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/storage-provider-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        assert_eq!(vector["process_reopen_before_replay"], true);
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let item = vector["scope"]["item"].as_str().unwrap();
+        let decode = |value: &serde_json::Value| {
+            let hex = value.as_str().unwrap();
+            assert_eq!(hex.len() % 2, 0);
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+
+        let base = path("shared-vector");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let mut store = SqliteItemStore::open(&database).unwrap();
+        assert!(matches!(
+            store.get(owner, item, None),
+            Err(StoreError::NotFound)
+        ));
+
+        let put = &vector["put"];
+        let payload = decode(&put["payload_hex"]);
+        let committed = store
+            .put(
+                owner,
+                item,
+                put["request_id"].as_str().unwrap(),
+                put["expected_revision"].as_u64().unwrap(),
+                &payload,
+            )
+            .unwrap();
+        assert_eq!(put["outcome"], "committed");
+        assert_eq!(committed.outcome, ReceiptOutcome::Committed);
+        assert_eq!(committed.revision, Some(put["revision"].as_u64().unwrap()));
+        let stored = store.get(owner, item, None).unwrap();
+        assert_eq!(stored.revision, put["revision"].as_u64().unwrap());
+        assert_eq!(stored.digest, put["sha256"].as_str().unwrap());
+        assert_eq!(stored.bytes, payload);
+        drop(store);
+
+        let replay = &vector["replay"];
+        let stale = &vector["stale_put"];
+        let mut reopened = SqliteItemStore::open(&database).unwrap();
+        assert_eq!(reopened.get(owner, item, None).unwrap().bytes, payload);
+        let replayed = reopened
+            .put(
+                owner,
+                item,
+                replay["request_id"].as_str().unwrap(),
+                replay["expected_revision"].as_u64().unwrap(),
+                &decode(&replay["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(replay["outcome"], "committed");
+        assert_eq!(replayed, committed);
+        assert_eq!(
+            reopened.lookup_receipt(owner, replay["request_id"].as_str().unwrap()),
+            Some(committed)
+        );
+
+        let stale_request = stale["request_id"].as_str().unwrap();
+        let stale_result = reopened.put(
+            owner,
+            item,
+            stale_request,
+            stale["expected_revision"].as_u64().unwrap(),
+            &decode(&stale["payload_hex"]),
+        );
+        assert_eq!(stale["outcome"], "conflict");
+        assert!(matches!(
+            stale_result,
+            Err(StoreError::Conflict { current_revision })
+                if current_revision == stale["current_revision"].as_u64().unwrap()
+        ));
+        assert_eq!(
+            reopened.lookup_receipt(owner, stale_request),
+            Some(PutReceipt {
+                request_id: stale_request.to_owned(),
+                revision: None,
+                outcome: ReceiptOutcome::Conflict {
+                    current_revision: stale["current_revision"].as_u64().unwrap(),
+                },
+            })
+        );
+        let unchanged = reopened.get(owner, item, None).unwrap();
+        assert_eq!(
+            unchanged.revision,
+            stale["current_revision"].as_u64().unwrap()
+        );
+        assert_eq!(unchanged.bytes, payload);
+        drop(reopened);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_file_entries_are_owner_scoped_revision_linked_and_replace_by_identity() {
+        let base = path("file-entries");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let mut store = SqliteItemStore::open(&database).unwrap();
+        store
+            .put("alice", "note", "note-v1", 0, b"alpha bytes")
+            .unwrap();
+        store
+            .put("alice", "other", "other-v1", 0, b"bravo bytes")
+            .unwrap();
+        store.put("bob", "note", "bob-v1", 0, b"bob bytes").unwrap();
+
+        let original = store
+            .create_file_entry("alice", "/docs/note.txt", "note", false)
+            .unwrap();
+        let bob_entry = store
+            .create_file_entry("bob", "/docs/note.txt", "note", false)
+            .unwrap();
+        assert_ne!(original.entry_id, bob_entry.entry_id);
+        assert_eq!(
+            store.lookup_file_entry("bob", "/docs/note.txt").unwrap(),
+            bob_entry
+        );
+        assert_eq!(
+            store.lookup_file_entry("alice", "/docs/note.txt").unwrap(),
+            original
+        );
+        assert!(matches!(
+            store.lookup_file_entry("bob", "/docs/missing.txt"),
+            Err(StoreError::EntryNotFound)
+        ));
+        assert!(matches!(
+            store.lookup_file_entry("bob", "/docs/../secret"),
+            Err(StoreError::Invalid(_))
+        ));
+
+        let moved = store
+            .move_file_entry("alice", "/docs/note.txt", "/archive/note.txt", false)
+            .unwrap();
+        assert_eq!(moved.entry_id, original.entry_id);
+        assert_eq!(moved.item, "note");
+        let displaced = store
+            .create_file_entry("alice", "/archive/target.txt", "other", false)
+            .unwrap();
+        assert!(matches!(
+            store.move_file_entry("alice", "/archive/note.txt", "/archive/target.txt", false,),
+            Err(StoreError::EntryPathExists)
+        ));
+        let replaced = store
+            .move_file_entry("alice", "/archive/note.txt", "/archive/target.txt", true)
+            .unwrap();
+        assert_eq!(replaced.entry_id, original.entry_id);
+        assert!(matches!(
+            store.lookup_file_entry("alice", "/archive/note.txt"),
+            Err(StoreError::EntryNotFound)
+        ));
+        assert_eq!(
+            store
+                .lookup_file_entry("alice", "/archive/target.txt")
+                .unwrap()
+                .entry_id,
+            original.entry_id
+        );
+
+        store
+            .put(
+                "alice",
+                "note",
+                "note-v2",
+                original.item_revision,
+                b"new bytes",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .lookup_file_entry("alice", "/archive/target.txt")
+                .unwrap()
+                .item_revision,
+            4
+        );
+        assert_eq!(
+            store
+                .committed_feed("alice", 0, 16)
+                .unwrap()
+                .entries
+                .last()
+                .unwrap()
+                .item,
+            "note"
+        );
+
+        let first_page = store.file_entry_feed("alice", None, 1).unwrap();
+        assert_eq!(first_page.entries[0].item_revision, original.item_revision);
+        let stale_cursor = first_page.next.unwrap();
+        store
+            .create_file_entry("alice", "/new/path.txt", "note", false)
+            .unwrap();
+        assert!(matches!(
+            store.file_entry_feed("alice", Some(&stale_cursor), 1),
+            Err(StoreError::InvalidPosition)
+        ));
+        let bob_feed = store.file_entry_feed("bob", None, 8).unwrap();
+        assert_eq!(bob_feed.watermark, 1);
+        assert_eq!(bob_feed.entries.len(), 1);
+        assert_eq!(bob_feed.entries[0].item, "note");
+
+        // The graph stores names and item references only; byte payloads stay
+        // in immutable revisions and are never duplicated into entry rows.
+        let columns = {
+            let mut statement = store
+                .connection
+                .prepare("PRAGMA table_info(file_entries)")
+                .unwrap();
+            statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert!(!columns
+            .iter()
+            .any(|name| name == "payload" || name == "bytes"));
+        drop(store);
+
+        let reopened = SqliteItemStore::open(&database).unwrap();
+        let replayed_feed = reopened.file_entry_feed("alice", None, 16).unwrap();
+        assert_eq!(replayed_feed.watermark, 5);
+        assert_eq!(replayed_feed.entries.len(), 5);
+        assert_eq!(replayed_feed.entries[1].kind, FileEntryChangeKind::Moved);
+        assert_eq!(
+            replayed_feed.entries[3].replaced_entry_id,
+            Some(displaced.entry_id)
+        );
+        assert_eq!(
+            reopened
+                .lookup_file_entry("alice", "/archive/target.txt")
+                .unwrap()
+                .item_revision,
+            4
+        );
+        drop(reopened);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_provider_bounds_inputs_and_scopes_receipts() {
+        let base = path("bounds");
+        private_dir(&base);
+        let mut store = SqliteItemStore::open(base.join("items.sqlite")).unwrap();
+        assert!(matches!(
+            store.put("owner", "item", "bad id", 0, b"x"),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(matches!(
+            store.put("owner", "item", "large", 0, &vec![0; MAX_ITEM_BYTES + 1]),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(store.lookup_receipt("other", "missing").is_none());
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_snapshot_and_feed_match_local_with_owner_scoped_sequences_and_reopen() {
+        let base = path("views");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let mut sql = SqliteItemStore::open(&database).unwrap();
+        let mut local = crate::ozmafs::LocalItemStore::open(base.join("local")).unwrap();
+
+        for (owner, item, request_id, expected, bytes) in [
+            ("alice", "z", "alice-z-1", 0, b"z1".as_slice()),
+            ("bob", "secret", "bob-1", 0, b"hidden".as_slice()),
+            ("alice", "a", "alice-a-1", 0, b"a1".as_slice()),
+            ("alice", "z", "alice-z-2", 1, b"z2".as_slice()),
+        ] {
+            sql.put(owner, item, request_id, expected, bytes).unwrap();
+            local.put(owner, item, request_id, expected, bytes).unwrap();
+        }
+
+        let first = sql.snapshot("alice", None, 1).unwrap();
+        assert_eq!(first, local.snapshot("alice", None, 1).unwrap());
+        assert_eq!(first.sequence, 3); // Bob's commit does not leak as a gap.
+        assert_eq!(first.entries[0].item, "a");
+        let cursor = first.next.clone().unwrap();
+        assert_eq!(cursor.owner, "alice");
+
+        // A later commit cannot change the snapshot anchored by the cursor.
+        sql.put("alice", "0new", "alice-later", 0, b"later")
+            .unwrap();
+        local
+            .put("alice", "0new", "alice-later", 0, b"later")
+            .unwrap();
+        let second = sql.snapshot("alice", Some(&cursor), 1).unwrap();
+        assert_eq!(second, local.snapshot("alice", Some(&cursor), 1).unwrap());
+        assert_eq!(second.sequence, 3);
+        assert_eq!(second.entries[0].item, "z");
+        assert!(second.next.is_none());
+
+        let first_feed = sql.committed_feed("alice", 0, 2).unwrap();
+        assert_eq!(first_feed, local.committed_feed("alice", 0, 2).unwrap());
+        assert_eq!(first_feed.entries[0].sequence, 1);
+        assert_eq!(first_feed.entries[0].revision, 1);
+        assert_eq!(first_feed.entries[1].sequence, 2);
+        assert!(first_feed.has_more);
+        assert_eq!(sql.snapshot("bob", None, 1).unwrap().sequence, 1);
+        assert!(matches!(
+            sql.snapshot("bob", Some(&cursor), 1),
+            Err(StoreError::Invalid(_))
+        ));
+
+        drop(sql);
+        let reopened = SqliteItemStore::open(&database).unwrap();
+        let resumed = reopened
+            .committed_feed("alice", first_feed.next_sequence, 2)
+            .unwrap();
+        assert_eq!(
+            resumed,
+            local
+                .committed_feed("alice", first_feed.next_sequence, 2)
+                .unwrap()
+        );
+        assert_eq!(resumed.entries[0].sequence, 3);
+        assert_eq!(resumed.entries[0].item, "z");
+        assert_eq!(resumed.entries[1].sequence, 4);
+        assert_eq!(resumed.entries[1].item, "0new");
+        assert!(!resumed.has_more);
+        assert!(matches!(
+            reopened.committed_feed("alice", 99, 1),
+            Err(StoreError::Invalid(_))
+        ));
+
+        drop(reopened);
+        drop(local);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_open_rejects_public_or_symlinked_database_paths() {
+        use std::os::unix::fs::symlink;
+
+        let base = path("path-security");
+        private_dir(&base);
+
+        let public_parent = base.join("public-parent");
+        fs::create_dir(&public_parent).unwrap();
+        fs::set_permissions(&public_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            SqliteItemStore::open(public_parent.join("items.sqlite")),
+            Err(StoreError::Invalid(_))
+        ));
+
+        let real_parent = base.join("real-parent");
+        private_dir(&real_parent);
+        let linked_parent = base.join("linked-parent");
+        symlink(&real_parent, &linked_parent).unwrap();
+        assert!(matches!(
+            SqliteItemStore::open(linked_parent.join("items.sqlite")),
+            Err(StoreError::Invalid(_))
+        ));
+
+        let exposed = base.join("exposed.sqlite");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&exposed)
+            .unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o640))
+            .unwrap();
+        drop(file);
+        assert!(matches!(
+            SqliteItemStore::open(&exposed),
+            Err(StoreError::Invalid(_))
+        ));
+
+        let target = base.join("target.sqlite");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&target)
+            .unwrap();
+        drop(file);
+        let linked_database = base.join("linked.sqlite");
+        symlink(&target, &linked_database).unwrap();
+        assert!(matches!(
+            SqliteItemStore::open(&linked_database),
+            Err(StoreError::Invalid(_))
+        ));
+
+        let sidecar_target = base.join("sidecar-target");
+        fs::write(&sidecar_target, b"not a database").unwrap();
+        fs::set_permissions(&sidecar_target, fs::Permissions::from_mode(0o600)).unwrap();
+        let sidecar_database = base.join("sidecar.sqlite");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&sidecar_database)
+            .unwrap();
+        drop(file);
+        symlink(&sidecar_target, base.join("sidecar.sqlite-wal")).unwrap();
+        assert!(matches!(
+            SqliteItemStore::open(&sidecar_database),
+            Err(StoreError::Invalid(_))
+        ));
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_database_and_wal_sidecars_remain_private() {
+        let base = path("file-modes");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let mut store = SqliteItemStore::open(&database).unwrap();
+        store.put("owner", "item", "write", 0, b"private").unwrap();
+
+        let db_metadata = fs::symlink_metadata(&database).unwrap();
+        assert_eq!(db_metadata.mode() & 0o777, 0o600);
+        assert_eq!(db_metadata.uid(), unsafe { libc::geteuid() });
+        assert_eq!(fs::symlink_metadata(&base).unwrap().mode() & 0o777, 0o700);
+        let wal = PathBuf::from(format!("{}-wal", database.display()));
+        assert!(
+            wal.exists(),
+            "WAL should remain while its connection is open"
+        );
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = database.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            if let Ok(metadata) = fs::symlink_metadata(sidecar) {
+                assert!(metadata.is_file());
+                assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+                assert_eq!(metadata.mode() & 0o077, 0);
+            }
+        }
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_leases_pin_follow_observe_replay_and_scope_identity() {
+        let base = path("leases");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let mut store = SqliteItemStore::open(&database).unwrap();
+        store.put("alice", "note", "seed", 0, b"one").unwrap();
+        let mut leases = SqliteOpenLeaseManager::new(8).unwrap();
+        let (pinned, initial) = leases
+            .acquire(
+                &mut store,
+                OpenLeaseRequest {
+                    caller: "app-one",
+                    owner: "alice",
+                    item: "note",
+                    mode: OpenMode::Pinned,
+                    now_ms: 0,
+                    ttl_ms: 100,
+                },
+            )
+            .unwrap();
+        assert_eq!(initial.bytes, b"one");
+        let (following, _) = leases
+            .acquire(
+                &mut store,
+                OpenLeaseRequest {
+                    caller: "app-one",
+                    owner: "alice",
+                    item: "note",
+                    mode: OpenMode::Following,
+                    now_ms: 0,
+                    ttl_ms: 100,
+                },
+            )
+            .unwrap();
+
+        store
+            .put("bob", "private", "bob-one", 0, b"secret")
+            .unwrap();
+        store.put("alice", "note", "second", 1, b"two").unwrap();
+        store.put("alice", "note", "third", 3, b"three").unwrap();
+        assert_eq!(
+            leases
+                .read(&mut store, &pinned, "app-one", "alice", 1)
+                .unwrap()
+                .bytes,
+            b"one"
+        );
+        assert!(matches!(
+            leases.read(&mut store, &following, "other-app", "alice", 1),
+            Err(StoreError::LeaseDenied)
+        ));
+        assert!(matches!(
+            leases.read(&mut store, &following, "app-one", "bob", 1),
+            Err(StoreError::LeaseDenied)
+        ));
+
+        fn observe_request<'a>(request_id: &'a str, limit: usize) -> ObserveLeaseRequest<'a> {
+            ObserveLeaseRequest {
+                caller: "app-one",
+                owner: "alice",
+                now_ms: 2,
+                request_id,
+                limit,
+            }
+        }
+        let first = leases
+            .observe_with_receipt(&mut store, &following, observe_request("observe-1", 1))
+            .unwrap();
+        assert_eq!(first.changes.len(), 1);
+        assert_eq!(first.changes[0].revision, 3);
+        assert!(first.has_more);
+        store
+            .put("bob", "private-two", "bob-two", 0, b"hidden again")
+            .unwrap();
+        assert_eq!(
+            leases
+                .observe_with_receipt(&mut store, &following, observe_request("observe-1", 1))
+                .unwrap(),
+            first
+        );
+        assert!(matches!(
+            leases.observe_with_receipt(&mut store, &following, observe_request("observe-1", 2),),
+            Err(StoreError::RequestIdConflict)
+        ));
+        assert_eq!(
+            leases
+                .read(&mut store, &following, "app-one", "alice", 2)
+                .unwrap()
+                .bytes,
+            b"two"
+        );
+        let second = leases
+            .observe_with_receipt(&mut store, &following, observe_request("observe-2", 1))
+            .unwrap();
+        assert_eq!(second.changes[0].revision, 4);
+        assert!(!second.has_more);
+        assert_eq!(second.position, 5); // Unrelated owner's commit advances watermark only.
+        assert_eq!(
+            leases
+                .read(&mut store, &following, "app-one", "alice", 2)
+                .unwrap()
+                .bytes,
+            b"three"
+        );
+
+        leases
+            .release(&store, &following, "app-one", "alice", 3)
+            .unwrap();
+        assert_eq!(leases.active_lease_count(), 1);
+        assert!(matches!(
+            leases.read(&mut store, &following, "app-one", "alice", 3),
+            Err(StoreError::HandleClosed)
+        ));
+        drop(leases);
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_leases_renew_expire_revoke_and_invalidate_after_reopen() {
+        let base = path("lease-lifecycle");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let mut store = SqliteItemStore::open(&database).unwrap();
+        store.put("alice", "note", "seed", 0, b"one").unwrap();
+        let mut leases = SqliteOpenLeaseManager::new(8).unwrap();
+        let (renewed, _) = leases
+            .acquire(
+                &mut store,
+                OpenLeaseRequest {
+                    caller: "app-renew",
+                    owner: "alice",
+                    item: "note",
+                    mode: OpenMode::Pinned,
+                    now_ms: 0,
+                    ttl_ms: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            leases
+                .renew(&store, &renewed, "app-renew", "alice", 5, 20)
+                .unwrap(),
+            25
+        );
+        assert_eq!(
+            leases
+                .read(&mut store, &renewed, "app-renew", "alice", 24)
+                .unwrap()
+                .bytes,
+            b"one"
+        );
+        assert!(matches!(
+            leases.read(&mut store, &renewed, "app-renew", "alice", 25),
+            Err(StoreError::LeaseExpired)
+        ));
+
+        let (revoked, _) = leases
+            .acquire(
+                &mut store,
+                OpenLeaseRequest {
+                    caller: "app-revoked",
+                    owner: "alice",
+                    item: "note",
+                    mode: OpenMode::Pinned,
+                    now_ms: 26,
+                    ttl_ms: 100,
+                },
+            )
+            .unwrap();
+        let (other, _) = leases
+            .acquire(
+                &mut store,
+                OpenLeaseRequest {
+                    caller: "app-other",
+                    owner: "alice",
+                    item: "note",
+                    mode: OpenMode::Pinned,
+                    now_ms: 26,
+                    ttl_ms: 100,
+                },
+            )
+            .unwrap();
+        assert_eq!(leases.revoke_session("app-revoked", 27).unwrap(), 1);
+        assert!(matches!(
+            leases.read(&mut store, &revoked, "app-revoked", "alice", 28),
+            Err(StoreError::HandleClosed)
+        ));
+        assert!(matches!(
+            leases.acquire(
+                &mut store,
+                OpenLeaseRequest {
+                    caller: "app-revoked",
+                    owner: "alice",
+                    item: "note",
+                    mode: OpenMode::Pinned,
+                    now_ms: 28,
+                    ttl_ms: 100,
+                }
+            ),
+            Err(StoreError::LeaseDenied)
+        ));
+        assert!(leases
+            .read(&mut store, &other, "app-other", "alice", 28)
+            .is_ok());
+
+        let (before_reopen, _) = leases
+            .acquire(
+                &mut store,
+                OpenLeaseRequest {
+                    caller: "app-reopen",
+                    owner: "alice",
+                    item: "note",
+                    mode: OpenMode::Pinned,
+                    now_ms: 29,
+                    ttl_ms: 100,
+                },
+            )
+            .unwrap();
+        drop(store);
+        let mut reopened = SqliteItemStore::open(&database).unwrap();
+        assert!(matches!(
+            leases.read(&mut reopened, &before_reopen, "app-reopen", "alice", 30),
+            Err(StoreError::IncarnationMismatch)
+        ));
+        drop(reopened);
+        drop(leases);
+        fs::remove_dir_all(base).unwrap();
+    }
+}

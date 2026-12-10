@@ -1,0 +1,72 @@
+{
+  "manifest_version": 1,
+  "profile_id": "core-edge-dev-x86_64",
+  "classification": "development-only",
+  "qualification": "none",
+  "capabilities": [
+    {
+      "id": "core-bootstrap",
+      "status": "supported_with_limits",
+      "enforcement": "hard",
+      "evidence": "guest-tested",
+      "limitations": [
+        "Only the generic Core appliance startup path is exercised under QEMU with provisional inputs",
+        "This does not implement or qualify an edge workload runtime"
+      ]
+    },
+    {
+      "id": "kernel-and-image-inputs",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "model-tested",
+      "limitations": [
+        "Caller-supplied kernel and generated development initramfs are transitive test inputs, not qualified edge artifacts"
+      ]
+    },
+    {
+      "id": "oci-workload-runtime",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "model-tested",
+      "limitations": [
+        "No OCI runtime is selected or configured in this scaffold"
+      ]
+    },
+    {
+      "id": "accelerator-backends",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "model-tested",
+      "limitations": [
+        "No target accelerator or device backend is selected or exercised"
+      ]
+    },
+    {
+      "id": "edge-storage-backends",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "model-tested",
+      "limitations": [
+        "No edge storage provider or independent fencing behavior is selected or exercised"
+      ]
+    },
+    {
+      "id": "board-and-peripherals",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "model-tested",
+      "limitations": [
+        "No named board revision or peripheral set is available to this QEMU base-image probe"
+      ]
+    },
+    {
+      "id": "secure-update-and-recovery",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "model-tested",
+      "limitations": [
+        "This slice does not exercise an edge update, recovery, signer-trust, or measured-boot path"
+      ]
+    }
+  ]
+}

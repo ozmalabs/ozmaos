@@ -1,6 +1,8 @@
 # OzmaOS
 
-Start implementation with the [bounded reference-build tasks](docs/reference-build-tasks.md).
+Start with the [project completion roadmap](docs/project-roadmap.md), then use
+the [bounded reference-build tasks](docs/reference-build-tasks.md) for its
+dashboard-to-recovered-Core integration slice.
 
 OzmaOS is Ozma's planned Rust-first reference implementation at the OS layer
 for heterogeneous, native Ozma mesh members. It is not one mandatory distro or
@@ -13,9 +15,11 @@ on Windows and macOS without requiring OzmaOS. OzmaOS provides the richer
 system-level Core and enforcement where deployed; it is not a prerequisite for
 the app ecosystem.
 
-Implementation is beginning with the Rust, musl-based Core init/Supervisor vertical slice.
-The current code is not yet a qualified OS image; see the plan's milestone
-status before relying on any capability. See
+Implementation currently centers on a Rust, musl-based Core init/Supervisor
+development profile, with host-tested security and storage models, broker
+integration, and provisional QEMU guest smokes. The current code is not yet a
+qualified OS image; see the plan's milestone status before relying on any
+capability. See
 [`docs/mesh-platform-plan.md`](docs/mesh-platform-plan.md) for repository scope,
 mesh membership, resource graph and lease design, workload/runtime abstractions,
 prefab image strategy, safety constraints, and phased delivery gates.
@@ -95,5 +99,8 @@ installation, separate from protected production and isolated dev workloads.
 
 ## Status
 
-Architecture planning only. No production image, runtime, lease authority, or
-hardware support is claimed yet.
+Development scaffolding is in progress: the repository has a Rust PID 1 / Core
+Supervisor prototype, local state and security models, and QEMU development
+smokes. These do not constitute a production image, qualified runtime, lease
+authority, or hardware support. Track implementation stages and capability
+evidence in the [project roadmap](docs/project-roadmap.md).

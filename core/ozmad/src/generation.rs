@@ -2,8 +2,10 @@
 //!
 //! This module verifies an artifact digest and an Ed25519 signature over a
 //! canonical, domain-separated generation statement using a caller-pinned key.
-//! Key authorization/rotation, measured boot, slot selection, trial-health
-//! commit and rollback remain platform-verifier/bootloader responsibilities.
+//! Key authorization/rotation, measured boot, actual slot selection, and
+//! trustworthy trial-health appraisal remain platform-verifier/bootloader
+//! responsibilities. The separate update transaction models signed outcome
+//! metadata but does not establish those platform guarantees.
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};

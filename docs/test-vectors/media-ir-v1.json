@@ -1,0 +1,52 @@
+{
+  "expected_canonical_sha256": "0874f2c4763d46f924ceb120fb394d5ab4ab5a28fc940aaa2dfab0ac9f9ec16f",
+  "media_ir": {
+    "version": 1,
+    "source": {
+      "provider_id": "capture-store",
+      "item_id": "capture-42",
+      "revision": "rev-7",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "privacy": {
+        "classification": "personal",
+        "owner_scope": "owner-1",
+        "disclosure_policy_id": "policy-media-v1"
+      }
+    },
+    "asset": {
+      "asset_id": "asset-42",
+      "kind": "video",
+      "tracks": [
+        {
+          "track_id": "video-main",
+          "kind": "video",
+          "region": {
+            "start_tick": 0,
+            "end_tick": 900,
+            "timebase": {
+              "ticks_per_second_numerator": 30,
+              "ticks_per_second_denominator": 1
+            }
+          }
+        }
+      ],
+      "native_metadata": {
+        "codec": "example-codec",
+        "width": "1920"
+      }
+    },
+    "derivatives": [
+      {
+        "derivative_id": "poster-1",
+        "kind": "poster_frame",
+        "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "output_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "privacy": {
+          "classification": "sensitive",
+          "owner_scope": "owner-1",
+          "disclosure_policy_id": "policy-derived-v1"
+        }
+      }
+    ]
+  }
+}

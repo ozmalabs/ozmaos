@@ -10,6 +10,17 @@ instances, admitted volumes and policy. See [storage and data management](storag
 for allocation and [reference build tasks](reference-build-tasks.md) for
 host qualification. Pin the SDK revision before running any gate below.
 
+The FS0 local contract fixture at
+[`fs0-storage-contract-v1.json`](test-vectors/fs0-storage-contract-v1.json)
+pins that profile revision and a minimal shared record shape: owner and item
+identity, provider-scoped revision, payload digest and length, and media type.
+Its capability case intersects provider support with caller request, keeps
+search separate from payload read, and fixes the current 1 MiB item and 128
+entry page limits. `scripts/validate-fs0-storage-contract.py` checks the pin,
+fixture digest, field set, limits and capability semantics in CI. This is an
+OzmaOS translation/conformance fixture, not a replacement for the SDK's
+normative schemas or a claim that every provider implements these operations.
+
 ## Inherent data graph
 
 The same logical graph represents an item, a relational row, a document or a
@@ -134,7 +145,306 @@ parallel track: the local OzmaFS reference need only qualify the storage it uses
 | Application SQL or graph engines | Can use their native transaction model on a qualified volume, or expose records/edges through a separately declared adapter. OzmaFS does not impose SQLite on providers. |
 | Remote object, file and block storage | Initially an independent backup target or read-only origin. Writable SMB/NFS/NVMe-oF bindings follow the separate `ozmad` attachment lifecycle, with measured access and fencing properties. |
 
+### Local reference provider progress
+
+`core/ozmad/src/ozmafs.rs` contains a single-writer local reference model for
+owner-scoped immutable item bytes, SHA-256 blob verification, revision CAS, and
+durable mutation receipts, including stable conflict receipts after reopen.
+Its bounded, process-local `LocalOpenSession` adds pinned and following reads,
+an initial revision/sequence position, bounded observation batches, and
+incarnation-scoped close/restart behavior. `LocalOpenLeaseManager` now wraps
+those handles with bounded caller/owner-scoped access leases, monotonic expiry,
+renewal, release, host revocation, and incarnation checks. Its caller and owner
+identifiers are supplied by trusted host code; it does not authenticate them.
+Each lease TTL is capped at five minutes. `DurableOpenLeaseManager` now journals
+bounded active lease metadata and revoked app-instance IDs using a private
+single-writer file, atomic snapshot replacement, and file/directory sync.
+The runtime attaches this journal to `SessionAuthority`; ordinary `revoke_pid`
+persists the app-instance lease revocation before removing the durable peer
+binding. Disabling the authority revokes all active app-instance leases before
+returning. The explicit `revoke_pid_with_open_leases` form is also available
+for hosts coordinating their own teardown. Reopening the manager increments
+its generation and moves prior active records to bounded
+restart-invalidation evidence. It never recreates `LocalOpenSession` handles,
+and every old token fails its incarnation check. Monotonic deadlines are not
+carried across reboot; a new process epoch starts its clock afresh. These
+operations target process-crash recovery on a local filesystem honoring file
+and directory sync. They do not qualify power-loss recovery or distributed
+fencing. Tests cover caller/owner isolation, pinned and following reads,
+renewal, expiry, release, revocation, table limits, restart invalidation, and
+clock regression.
+
+`NativeEditorOpen` is a minimal editor-facing open/follow adapter over these
+leases. It opens one following lease, retains its initial revision and bytes,
+and polls bounded observations on demand without installing a path watcher or
+holding one OS descriptor per tab. Clean buffers advance to the observed
+revision. A remote commit observed while the buffer is dirty is reported as a
+pending remote revision and never replaces the user's bytes; a save still uses
+CAS against the editor's base revision, so a concurrent publication returns a
+conflict receipt and leaves the buffer dirty. The caller supplies a stable
+request ID per logical observation so transport retries replay the same batch.
+Focused coverage advances a dirty tab through several one-change batches and
+confirms it retains its local bytes while tracking the latest remote revision;
+save then conflicts against the authoritative head without clearing dirty state.
+Caller and owner values must come from trusted broker/session context. This is
+a provider adapter and model-tested lifecycle slice, not a desktop editor UI,
+path/entry resolver, transport authorization mechanism, or distributed
+fencing guarantee.
+
+The catalog uses bounded atomic JSON state rather than the planned SQLite
+provider. `BrokerServices` exposes `OzmaFsGet`, `OzmaFsPut`, `OzmaFsOpen`,
+`OzmaFsRead`, `OzmaFsRenew`, `OzmaFsRelease`, `OzmaFsSnapshot`, and
+`OzmaFsCommittedFeed` over the runtime listener when
+the optional stores are available. The routes derive
+their storage owner key from the authenticated session context; clients cannot
+submit an owner. A session must have the explicit matching operation grant,
+and signed-manifest negotiation exposes separate `org.ozma.fs.read` and
+`org.ozma.fs.write` capabilities which still require local host grants. Each
+operation, including snapshot, feed, index query, and observation, needs its
+own explicit session operation grant; view routes do not inherit direct-get.
+View requests are typed and limited to 128 entries per page. Snapshot cursors
+are passed to the provider for owner and anchor validation; the storage owner
+always comes from authenticated session context. The
+wire payload uses typed JSON with an 8 KiB byte cap to stay within the 64 KiB
+broker frame. Put uses the broker request ID as the durable CAS/idempotency
+key and returns committed or terminal conflict/quota receipts; get may read a
+head or pinned revision. Lease requests bind opaque incarnation tokens to the
+authenticated app instance and owner. The signed-app QEMU smoke on a provisional kernel exercises snapshot/feed
+owner scope, cross-owner cursor denial, prefix index results and watermark,
+index cursor continuation and stale-cursor denial after a same-owner commit,
+lease open/read/renew/release and observation replay, released/expired token
+denial, item put/get and CAS replay. The observe run verifies exact batch replay
+after a later commit, changed-limit conflict, a read pinned to the observed
+revision, and advancement only under a new request ID. The report SHA-256 is
+`1efd6552c7d6667fac54ae0b6af446f49a63ef0ac637258165cc4e33437b23b1`; the guest
+log SHA-256 is `f3d391941d4216ca7ee90d2b290bd3ea99dcb3ee1951b260bd9f7b8e01da5ada`.
+The guest path cannot initiate host-side session teardown, so lease revocation
+there remains covered by authority tests. C ABI operation codes 7 and 8 map to
+item get/put, codes 9 through 12 to lease open/read/renew/release, and codes 13
+and 14 to snapshot/feed, 15 to metadata index query, and 16 to observation
+batches over the Unix and named-pipe client providers.
+Lease callers are derived from the authenticated app-instance context, owners
+from the trusted item-store policy, and the same durable manager is attached
+to `SessionAuthority` so ordinary session teardown revokes active leases first.
+Open returns bounded initial bytes plus an opaque incarnation-scoped token;
+read returns at most 8 KiB, renew is capped by the provider's five-minute TTL,
+and release closes the handle. Explicit operation grants are required for all
+four lease routes. `OzmaFsObserve` returns at most 128 committed item changes
+and the next observation position. For following opens, reads advance only to
+the latest revision returned by an observation batch; when `has_more` is true,
+later batches are needed to reach newer revisions. The broker request ID keys
+an exact-retry receipt bound to caller, token, owner, and limit. A retry returns
+the original batch without advancing the handle again; a changed limit returns
+conflict, while an unauthorized or invalid lease scope is denied. At most
+4,096 observation receipts are kept in memory per broker incarnation.
+Exhaustion fails new observations before
+advancing; existing receipts are not evicted. Provisional QEMU exercises exact
+replay after an intervening commit, changed-limit conflict, read position, and
+new-ID advancement. Receipts are discarded when the lease expires, is released,
+or is revoked with its session, and restart invalidates the lease tokens and
+receipts. The legacy unleased get/put routes
+remain available under their own grants. The broker API does not expose
+catalog/search or the full 1 MiB provider item limit. The server-side
+authorization runtime remains the Linux Unix broker; C ABI named-pipe support
+maps the wire operation but does not provide a Windows authorization server.
+The provider's claim is process-crash recovery on a local filesystem honoring
+file and directory sync. It can export an immutable private checkpoint by
+copying the catalog and every referenced content-addressed blob under the
+single-writer lock. A synced staging directory is published with a no-replace
+rename. The verifier checks catalog digest and structure, exact blob set,
+ownership and modes, lengths, and SHA-256 digests before an external restore
+tool consumes it. `FilesystemCheckpointTarget` adds a local target adapter in
+`core/ozmad/src/ozmafs_checkpoint_target.rs`. It requires an existing private
+target directory whose `st_dev` differs from the source store before creating
+target files. It publishes immutable snapshots named by the source's global
+revision watermark and records a source device/inode identity plus the
+checkpoint manifest digest in a private single-writer journal. It rejects
+source identity changes, stale and replayed watermarks, and conflicting
+snapshots; a retry can adopt an exact verified snapshot left before its receipt
+was committed. Earlier snapshots are retained. `restore_latest` checks the
+recorded digest and runs the normal checkpoint verifier before restore
+publication. Tests use `/dev/shm` when it has a distinct device and verify
+same-device denial before target writes, monotonic receipts, replay/stale
+rejection, prior-snapshot retention, interrupted-publication recovery, restore,
+and tamper refusal. The interrupted-publication test leaves a verified
+watermark-named snapshot without a journal receipt, closes and reopens the
+target, then verifies exact retry adopts the orphan, journals its receipt, and
+restores the bytes through a further target reopen. This demonstrates a
+different mounted filesystem on one host, not a physical failure domain. The
+journal is not cryptographically
+authenticated, source identity relies on device/inode stability, and neither
+power-loss durability nor remote fencing is qualified. The local restore
+helper verifies a checkpoint, reconstructs it in private staging, reopens it
+through the normal store validator, then publishes to a destination that must
+not already exist with one no-replace rename. These remain process-crash
+publication semantics only.
+This does not establish host power-loss durability, Git semantics, or
+multi-node fencing. FS1 and FS4 remain in progress; this scaffold is not a
+provider or recoverability qualification pass.
+
+The focused [storage conformance runner](storage-conformance-runner.md) also
+replays the local checkpoint target's separate-device check, monotonic
+publication, offline restore, stale/conflicting watermark rejection,
+interrupted-publication adoption, and tamper refusal when `/dev/shm` and `/tmp`
+are distinct devices. This remains same-host model evidence and does not
+establish an independent backup failure domain.
+
+The optional `sqlite-provider` Cargo feature adds a Rust `SqliteItemStore` and
+an `ItemStoreProvider` byte-operation seam shared with `LocalItemStore`. The
+SQLite adapter persists immutable payload revisions, owner-scoped heads, CAS
+receipts, and terminal stale-write receipts in one immediate transaction; it
+checks payload digests on reads and applies the same item, store, count, and ID
+bounds. It also provides stable snapshot pages, committed-feed pages with
+owner-local sequence numbers, and a SQL-backed metadata-only prefix index.
+Snapshot cursors bind owner, sequence and last item, so later commits do not
+change earlier pages; other owners' revisions do not expose global sequence
+gaps. The index returns item, revision, digest, and byte length without payload
+bytes. Its cursors bind owner, prefix, and current owner-local watermark; a
+later commit invalidates broker continuation and requires a fresh query.
+Focused parity tests compare put/get, replay, stale CAS, snapshot/feed paging,
+owner isolation, and reopen with the local provider. Under the feature, trusted
+`RuntimeOzmaFs` composition can select SQLite for `OzmaFsGet`, `OzmaFsPut`,
+`OzmaFsSnapshot`, `OzmaFsCommittedFeed`, and `OzmaFsIndexQuery`; the default Core
+build continues to use `LocalItemStore`.
+Owner scope still comes from authenticated session policy and the request cannot
+select a provider. With a separately composed `SqliteOpenLeaseManager`, the
+broker also supports open, pinned/following reads, observation, renewal, and
+release. Tokens bind to the authenticated app instance, owner, and provider
+incarnation; observation receipts remain in memory, session revocation removes
+the app instance's leases, and manager/database reopen invalidates prior tokens.
+Without that manager, SQLite lease routes remain unavailable. Residency,
+collaboration, and graph routes also remain unavailable until their provider
+contracts are implemented. The feature uses bundled SQLite and is not part of
+the default static Core build. It does not implement graph records/edges, a
+Parquet projection, translation reports, multi-process host policy, or
+durability qualification; `WAL` and `synchronous=FULL` are configuration only.
+The Rust adapter requires an existing effective-user-owned `0700` parent,
+creates a `0600` database, rejects exposed files and symlinked database/parent
+paths, uses SQLite's `NOFOLLOW` open flag, and verifies WAL/SHM sidecars. A
+`SqliteItemStore` is a single connection handle; it provides no writer lease,
+cross-process authority, or distributed fencing. A subprocess test commits a
+write and exits before returning the reply; reopening verifies the complete
+head and original receipt and replays the exact request. This covers termination
+after a completed SQLite commit on the tested local filesystem. It does not
+interrupt SQLite during commit, inject storage failures, or establish power-loss
+or hardware durability.
+
+The Supervisor selects SQLite only from the root-owned
+`/etc/ozma/ozmafs-provider.json` record `{"format":1,"provider":"sqlite"}`
+and only in a build with `sqlite-provider`. It stores the database at
+`<state-dir>/ozmafs-sqlite-v1/items.sqlite`, creating the directory with mode
+`0700`. Missing config retains the local file provider; malformed config, an
+unavailable provider, and an explicit SQLite selection in a feature-off build
+leave item routes unavailable without falling back. App requests cannot choose
+the provider.
+
 ## Delivery sequence and gates
+
+### FS3 local snapshot and committed-feed scaffold
+
+`LocalItemStore::snapshot` returns bounded, item-name-sorted pages of an
+owner's item heads at a stable owner-local commit sequence. The continuation
+cursor pins both owner and sequence, so later commits do not change subsequent
+pages. `committed_feed` returns bounded committed revisions after an
+owner-local sequence and can resume after provider reopen. Both APIs accept
+page sizes from 1 through 128. The owner-local sequence avoids exposing global
+revision gaps caused by another owner's writes. Snapshot and feed entries are
+metadata projections over retained authoritative revisions; they do not copy
+item bytes. Linux Unix-broker routes expose both views with distinct explicit
+grants and derive owner scope from the trusted session context.
+
+`LocalItemIndex` is a disposable, in-memory metadata projection rebuilt by
+paging one stable owner snapshot. It is capped at 2,048 item heads, stores no
+item bytes, and reports the owner-local commit watermark and complete-coverage
+flag. Prefix queries return pages of at most 128 entries; cursors bind the
+owner, prefix, and watermark. Each query checks the authoritative feed and
+reports whether the index was current at that check. A later commit marks the
+index stale while retaining its prior complete snapshot; rebuilding advances
+the watermark. Focused tests compare rebuild results, exercise stale coverage
+and cursor rejection, and confirm another owner's matching keys affect
+neither results nor counts. The `OzmaFsIndexQuery` broker route rebuilds this
+bounded projection for each request, derives owner from trusted session
+context, and requires its own explicit grant. A continuation cursor is valid
+only while the authoritative owner watermark is unchanged; a concurrent
+commit makes it stale and requires a fresh query. C ABI operation 15 carries
+the request over Unix and named-pipe client providers. The route is available
+through the Linux authorization server; Windows has no server implementation.
+No persisted index is maintained. The file-entry graph is available from both
+local providers, as described below, but broker routes and the SDK do not
+expose it. Arbitrary predicates and an independent leakage conformance suite
+are not integrated.
+Callers must authorize the owner before using the core index API.
+
+Both local providers now expose a metadata-only file-entry graph alongside
+item revisions. `LocalItemStore` persists entry metadata in its existing
+atomically published and synced catalog; catalogs written before this addition
+load with empty entry collections. `SqliteItemStore` stores entries and events
+in the same database transaction as each graph mutation. An entry has a stable
+provider-local identity, owner, canonical logical absolute path, and item
+reference; owner-scoped path lookup resolves the item's current head revision.
+Moving or renaming preserves the source entry identity. A replacement move
+atomically removes any destination identity and installs the source identity at
+that path; creating over an occupied path follows the explicit `replace` choice
+and allocates a new identity. Invalid or non-canonical paths are rejected as
+logical names. These APIs never open, canonicalize, or access host filesystem
+paths, and entry metadata contains no authoritative bytes.
+
+Entry mutations are persisted atomically with their owner-local metadata change
+feed. Feed events bind the resulting path and stable entry identity to the item
+revision current at that mutation. Entry lookup follows later content updates
+through the item head and existing item revision feed. Cursors bind owner and
+watermark, so a later entry mutation invalidates the continuation. The local
+catalog and SQLite database both preserve entries and feed history across
+reopen. Focused tests cover owner isolation, rename identity, destination
+replacement, revision following, cursor invalidation, reopen, legacy catalog
+loading, and absence of payload duplication. Each provider caps entries at
+16,384 total and per owner, and entry changes at 65,536 total and per owner;
+feed pages use the existing 1–128 view limit. The local provider also remains
+subject to its 8 MiB catalog bound. These are internal provider APIs; broker
+routes and SDK operations do not expose file-entry operations, and no host
+directory or filesystem watcher is involved.
+
+### FS5 scoped log tail and export scaffold
+
+`core/ozmad/src/ozma_log.rs` provides a bounded single-writer local log
+collection. A caller supplies the trusted owner and stream scope; exact append
+request retries return the original sequence, while changed request-ID reuse is
+rejected. Each stream has a monotonic sequence and configurable fixed
+retention of 1–256 records. The collection caps streams at 256, retained
+records at 4,096, payloads at 16 KiB, append receipts at 4,096, and serialized
+state at 8 MiB. Tail and NDJSON export pages are limited to 128 records. A
+cursor older than retained history returns `has_gap` and the oldest available
+sequence; export includes a SHA-256 digest over the exact NDJSON bytes. Tests
+cover retained-history gaps, replay after reopen, owner/stream isolation,
+changed request reuse, digest verification, changed retention policy, and
+corrupt-state denial. This is a private local process-crash model only. The
+broker routes accept explicit app events but do not collect kernel/system logs,
+provide remote acknowledgement or independent export targets, or qualify
+power-loss durability. Callers remain responsible for authorization before
+supplying an owner scope. Optional `BrokerServices` routes expose append, tail and export
+under `org.ozma.log.append` / `org.ozma.log.read`, deriving owner and app stream
+scope from authenticated context. C ABI v1.5 maps operation IDs 20–22 through
+Unix/macOS and Windows Named Pipe protocols. The Supervisor enables the provider
+only through strict root-owned opt-in configuration; see [broker route and
+QEMU evidence](ozmafs-log-broker.md).
+
+The read-only origin boundary in `core/ozmad/src/ozmafs_remote_origin.rs`
+accepts a transport supplied streaming object source, limits each object to
+16 MiB, and verifies the requested lowercase SHA-256 address before returning
+bytes for local publication. `HttpReadOnlyObjectOrigin` provides a bounded
+direct GET adapter over HTTP or HTTPS: it accepts only an origin-root URI,
+requests `/<lowercase-sha256>`, disables environment proxies and redirects,
+requests identity encoding, caps bodies at 16 MiB plus one detection byte, and
+applies a global deadline from connection setup through body reading. HTTPS
+uses the platform certificate verifier for system trust and hostname checking.
+It does not pin an application origin identity or attach credentials. Loopback
+tests cover request path, exact content, 404, redirect denial, digest mismatch,
+declared and streamed oversize bodies, invalid URIs, unsupported content
+encoding, and a stalled-body timeout. The adapter still has no retries,
+cancellation API, remote receipt, mutable ref, write authority, or fencing
+semantics. A digest proves content integrity, not origin authorization or
+failover safety; HTTPS trust-chain validation alone does not bind an OzmaOS
+peer identity.
 
 | Gate | Deliverable | Evidence required |
 |---|---|---|
@@ -227,6 +537,56 @@ the same rejection; a new attempt requires a new request ID.
 
 ### Git to runtime
 
+The current code includes a bounded Git graph model and a single-writer local
+metadata provider. It checks
+40- and 64-hex object identifier shape, tree entry names and modes, graph
+closure and acyclicity, commit-only ref resolution, ref-name syntax, and
+compare-and-swap ref updates with idempotency receipts. The local provider
+atomically replaces and syncs a bounded metadata snapshot, verifies it on
+reopen, and holds one exclusive writer lock. It stores graph metadata and
+refs, not raw Git object bytes. IDs and relationships are supplied by the
+caller; packfile parsing and object hashing are provided by separate bounded
+helpers. They do not yet join object contents to graph/ref transactions or
+authenticate callers. Its process-crash claim assumes a local filesystem that
+honors file and directory sync; it does not qualify power-loss recovery or
+serve as a native Git provider. A deterministic metadata tree diff reports
+added, removed, and changed paths using raw name bytes and supplied object IDs.
+It recursively compares tree structure and applies a caller-provided change
+limit and a fixed 128-directory nesting bound; over-deep walks fail explicitly
+before constructing unbounded raw paths. Merge preview uses the same nesting
+bound. This is a traversal resource limit; it does not inspect blob contents
+or establish semantic text changes.
+The local provider also records a bounded three-way merge preview receipt over
+pinned base/ours/theirs commits. It marks one-sided edits, convergent edits,
+divergent edits, and file/directory collisions per path, then retains that
+receipt across reopen. Preview creation does not mutate a ref or apply a
+content merge. It is a structural conflict view; text merge behavior, Git
+ancestry/base selection, and caller authorization remain provider
+responsibilities. A separate helper computes and verifies Git SHA-1 or SHA-256
+object IDs over the canonical kind, decimal payload length, NUL separator, and
+decoded payload, with a 4 MiB payload limit. `git_loose_object` reads and writes
+zlib-compressed loose objects under a caller-selected object directory and
+checks the decompressed bytes against that object ID. Git CLI interoperability
+tests cover loose-object reads and writes for SHA-1 and SHA-256 when the installed
+Git supports SHA-256 repositories. `git_pack` reads bounded v2/v3 packs, checks
+SHA-1/SHA-256 trailers, inflates objects, resolves OFS_DELTA and REF_DELTA
+entries, and verifies reconstructed object IDs. Git-generated pack fixtures
+cover both hash formats and both delta forms. It caps packed input at 64 MiB,
+objects at 4,096, each object at 4 MiB, expanded entry data at 64 MiB, and delta
+depth at 32; thin packs requiring external bases are rejected. The parser
+resolves in-pack REF_DELTA bases regardless of their position but does not
+resolve thin-pack bases from the object database. `GitLooseObjectStore::ingest_pack`
+validates the entire pack before writing any objects, then publishes each
+decoded object through the loose-object atomic writer. A shared object-directory
+writer lock serializes this helper's writers with pack ingestion. On an
+ordinary later write failure, ingestion best-effort removes objects published
+by that call in reverse order and reports IDs whose cleanup could not be
+confirmed. A process interruption or power loss can still leave unreachable
+objects; this is not an atomic pack/ref transaction. SHA-1 and SHA-256 tests
+verify installed objects with standard Git `cat-file`, and an injected later
+write error verifies cleanup of the published prefix. Neither helper provides
+ref updates or repository-level authorization or transactions.
+
 Resolve a branch to a commit once and evaluate exactly that commit. A native Git
 object retains its bytes and object format; Ozma projections retain their schema,
 interpreter revision, authority and source links. Keep merge, validation, admission,
@@ -236,6 +596,25 @@ does not establish unrelated histories. Refs and commits may move or become
 unavailable respectively; retention and independent restore are separate claims.
 
 ### File leases, prefetch and cache lifecycle
+
+`ozmad` now has a bounded development broker slice for local residency via
+`OzmaFsWarm`, `OzmaFsResidencyRead`, and `OzmaFsResidencyRelease`. It requires
+the signed app's `org.ozma.fs.read` capability plus the explicit local
+operation grant. Owner and caller identifiers come from the authenticated
+`AppSessionContext`; request JSON cannot select either scope. Warm reads only
+from the authoritative local item store, reports each item as ready or
+not-ready, and returns an opaque short-lived token for ready items. Reads
+reverify cached content digests. The broker caps one warm request at 8 KiB of
+source bytes; the cache supports at most 64 item requests and five-minute
+leases. The current daemon creates a volatile in-memory cache with 64 MiB
+global capacity, 16 MiB per owner, and up to 1,024 leases. `SessionAuthority`
+releases an app instance's residency leases before unbinding it and on disable.
+C ABI v1.4 maps operation IDs 17–19 through the Unix/macOS and Windows Named
+Pipe protocol layers. This is transport mapping only: there is no typed
+convenience API. Persistence, boot continuity, remote origin, prefetch worker,
+residency renewal route, and power-loss qualification remain absent. The cache
+and authority tests establish local process behavior; QEMU evidence is recorded
+below.
 
 Model an open file as scoped access to a pinned revision, with a separate
 optional residency reservation for verified bytes. `ozmad` brokers acquisition,
@@ -309,3 +688,133 @@ the backing provider confirms it.
 Passing the same interface suite on two providers is necessary but does not
 pass this gate. The observable result is continuity of the relationship while
 its implementation changes.
+
+The current `ozmafs_residency` module is an in-memory reference cache warmed from
+`LocalItemStore`. The local broker exposes warm, leased read and release routes;
+caller and owner derive from authenticated app context, both filesystem-read
+capability and operation grants are required, and session revocation drops the
+app instance's reservations. It scopes lookup and reads by owner and digest,
+verifies bytes on every leased read, bounds each warm request, and enforces
+global and per-owner byte quotas. A warm may return partial readiness; idle
+entries are reclaimed by LRU while active reservations prevent eviction. Leases
+expire on a monotonic clock. Focused lifecycle selectors verify that another
+caller's active lease prevents eviction under global pressure and that scoped
+cache removal leaves authoritative `LocalItemStore` bytes and another owner's
+same-digest cache entry intact. An exact-expiry selector also proves that a
+lease read is denied at its deadline, the expired reservation can be reclaimed
+for another owner, and eviction leaves the source item unchanged. The broker routes have host listener tests and
+C ABI v1.7 transport mappings for operation IDs 17–19, with typed C and C++
+request helpers. Renewal, remote fetch through the cache, speculative readahead,
+and restart continuity remain absent. QEMU verifies signed-app warm/read and
+denial of release without its operation grant, but not revocation or expiry.
+The cache is volatile and host-local; it makes no offline-availability,
+independent failure-domain, or power-loss claim.
+
+### Provisional residency QEMU evidence
+
+The signed-app broker smoke now warms the committed item through the broker,
+reads its leased revision and verifies bytes and digest, then confirms release is
+denied when the app lacks that operation grant. Report SHA-256
+`5eb38329c91d36222f67b61a9cc3e7399b59ef2fdbff23e35437a0a770a8f000`; guest-log
+SHA-256 `15915a7543ccd3e163a27c0f484920d54beadda1615e40b5dad282b319f41e7d`.
+The run uses a provisional kernel and development signer; qualification is
+`none`. It does not test cache revocation or expiry in QEMU.
+
+### Local item publication cut matrix
+
+The `put_publication_cut_matrix_recovers_receipt_or_allows_exact_retry` host
+test injects process interruption after each successful publication boundary:
+blob temporary write and file sync, blob rename and directory sync, catalog
+temporary write and file sync, and catalog rename and root-directory sync. It
+reopens the store after each cut, checks whether the catalog and receipt are
+visible, verifies unreferenced blobs and catalog temporaries are reclaimed,
+and confirms exact retry commits once before catalog publication or replays the
+receipt after rename. Injection occurs after a completed operation; it does not
+simulate partial syscalls, filesystem bugs, abrupt VM power loss, or storage
+hardware behavior. The store continues to claim process-crash recovery only on
+filesystems honoring the relevant file and directory sync operations.
+
+### FS7 local collaboration-session reference
+
+`ozmafs_collaboration` adds a volatile session reference model for direct and
+arbitrated coordination labels. Opening a session captures the item's current
+revision and its owner's feed watermark; a join receives the same immutable
+start descriptor. Trusted host-side admission supplies owner, host and
+participant identities. Each session bounds membership to 32 participants,
+retains 256 ordered events, caps edit proposals at 16 KiB, and expires within
+five minutes. Observation is participant-scoped and reports a retention gap
+explicitly. Host revocation removes participant authority immediately; session
+close and expiry deny subsequent operations. The coordinator is process-local,
+with no network transport, durable reconnect, merge algorithm, or provider
+subscription. Accepted edits retain their bounded bytes as lowercase hex in the
+volatile session event stream, alongside digest and size. Only participants
+whose membership began by the event sequence can observe that payload; a later
+join or rejoin starts at its own membership watermark. Payload exchange does not
+write a document revision. Durable publication remains a separate operation
+through the authoritative item store.
+
+After a daemon restart, `CollaborationSessions::new` creates a fresh random
+session incarnation. Old tokens fail closed with `SessionNotFound`; proposals,
+membership, and observation cursors are discarded, and a host must open a new
+session and re-admit participants through current trusted policy. A restart
+regression test verifies an old editor cannot recover proposal bytes or observe
+a new session for the same item. This deliberately provides epoch invalidation,
+not durable reconnect: no invitations or bearer tokens are persisted, and
+uncommitted proposals are lost. Durable reconnect needs an authority-backed
+session rebind and a durable publication/recovery contract.
+
+### FS7 broker session routes
+
+The local broker exposes `ozma_fs_session_open`, `ozma_fs_session_join`,
+`ozma_fs_session_propose`, `ozma_fs_session_observe`,
+`ozma_fs_session_revoke`, and `ozma_fs_session_close` (`Operation` variants
+`OzmaFsSessionOpen` through `OzmaFsSessionClose`); the C ABI operation IDs are
+23–28 in the same order. C ABI v1.6 introduced operation 29,
+`ozma_fs_session_observe_payloads`, for clients that explicitly request the
+payload-read capability. Operation 26 remains payload-free with its v1.5
+response shape. The new operation requires manifest capability
+`org.ozma.fs.collaboration.payload.read` and a separate local operation grant;
+old servers do not advertise this capability and reject launch when it is
+required. ABI 1.7 added operation 30 to the local status-profile
+read handler; it is available only when an explicit status provider is composed,
+and 1.6 callers do not know that operation. The runtime derives owner from `AppSessionContext.owner` and host
+or participant from its authenticated `app_instance`; request JSON cannot set
+those identities. The opaque session token is a bearer invitation: the host must
+share it only with intended participants. Join also requires the app's
+`org.ozma.fs.collaboration.write` capability and local join grant; the model has
+no target-specific invitation registry. The write capability plus explicit
+local operation grants are required for open, join, propose, revoke and close.
+`org.ozma.fs.collaboration.read` plus its local operation grant is required for
+observe. Cross-owner joins and non-host revocation or close are denied.
+Payload bytes are returned only by operation 29 to a currently joined
+participant. Rejoined participants cannot retrieve payloads from before their
+new join watermark.
+
+The runtime coordinator is process-local and bounded to 256 sessions; each
+session allows 32 participants, 256 retained events, proposals up to 16 KiB,
+64 KiB of retained hex payloads, observation responses up to 48 KiB (and at
+most 128 events), and a five-minute maximum TTL. The payload budget bounds the
+runtime coordinator's retained payload memory to 16 MiB before event overhead.
+`SessionAuthority`
+removes a revoked app instance from every session and closes sessions hosted by
+that instance, including when app authority is disabled. This route set has
+real Unix-listener host tests for grants, owner scoping, edit proposals that do
+not alter the item revision, exact payload observation by authorized members,
+late/rejoined member isolation, payload and page bounds, host revocation,
+app-revocation cleanup, and close.
+The signed-app QEMU smoke now starts separate host and peer app identities and
+exercises open, join, propose, observe, revoke, and close through the runtime
+broker. The peer verifies that its exact proposal bytes are returned in the
+session-only event and that the authoritative item still has revision 1 and the
+original bytes; after host revocation, further observation is denied. The smoke
+passes with the provisional kernel and development signer. Report SHA-256
+`cf48aca4607a6b976e0dde97ab60b325685d84742d860f1eabff8c53ea4ba4a6`; guest-log
+SHA-256 `9232ff865ba942269cc9d3d5668d55268efbb3de38db7cefbf25d70398f71463`.
+Report path: `/tmp/ozmaos-fs7-payload-e2e-final/runtime-app-broker-e2e-report.json`.
+Qualification is `none`. Its bearer token handoff uses a guest-only temporary
+file and is not a production invitation mechanism. C ABI 1.8 introduced the six session lifecycle operation IDs, payload-observe
+operation 29, status-read operation 30, and mapping-bootstrap operation 31.
+Operation 30 was added in ABI 1.7; operation 31 is ABI 1.8 only. ABI 1.9 adds
+typed convenience methods for log append/tail/export (operations 20–22); typed
+collaboration convenience APIs, network coordination, durable reconnect, merge
+logic, and native Windows runtime remain absent.

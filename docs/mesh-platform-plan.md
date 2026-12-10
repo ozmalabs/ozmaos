@@ -246,6 +246,97 @@ Minimum integration contracts:
 - make lifecycle events and resource accounting observable through the existing
   mesh health/diagnostic path without exposing secrets or raw command arguments.
 
+The Rust enrollment reference seam now requires a durable accepted revocation
+snapshot before it consumes an enrollment grant. It checks the snapshot's
+validity interval and matches the exact `(node_id, public_key_fingerprint)`
+pair. Missing, expired, corrupt, or signer-mismatched revocation state blocks
+authorization. This is process-local enrollment orchestration over private
+files; it does not distribute revocation updates or evict already-issued live
+credentials. The enrollment state model also rechecks the durable revocation
+head before accepting caller-supplied certificate metadata and transitioning to
+Enrolled. That metadata transition is not certificate validation or
+installation, and the bridge does not establish production signer provenance.
+`RevocationJournal::snapshot_at(now)` is the shared fail-closed read path for
+enrollment and membership lease checks: it rejects missing, future-dated, and
+expired state before returning a snapshot. Focused tests cover each boundary.
+The journal still depends on a caller-supplied clock, has no rollback-resistant
+external anchor, and establishes neither live revocation delivery nor
+production trust.
+
+`membership_credential.rs` defines a bounded signed membership credential
+model. At each use, its pinned verifier checks the signature, exact node/key
+pair, scope set, validity window, and current durable revocation snapshot.
+These credentials are not issued or installed by `ozmad`; the verifier key is
+only locally pinned test/configuration input, and no network membership
+transport consumes the result yet.
+
+`mesh_authority_simulator.rs` adds a bounded in-process conformance seam for
+authority exchanges. It verifies the existing persistent node proof before
+issuing a node/request-bound signed grant, then tests the real pinned grant
+verifier and durable grant replay journal across reopen. The same harness
+checks signed revocation snapshot sequence persistence and rollback rejection
+after reopen, plus grant expiry and proof/request tampering. Its
+`FakeAuthorityTransport` is gated to unit tests and the `qemu-smoke`
+development feature, not exported in ordinary builds. It is a simulator: no
+socket, controller discovery, mutual TLS, authority enrollment protocol,
+certificate issuance, or live membership transport is implemented. These tests
+establish model and local durability behavior only; they do not establish
+production authority key provenance or live revocation delivery.
+
+The enrollment runtime now has a joined selector across that simulated
+exchange and its durable grant and revocation journals. It obtains a
+request-bound signed grant, installs a current revocation snapshot containing
+the exact node/key identity, and verifies that grant acceptance fails before
+the replay journal consumes either marker. After accepting a newer
+non-revoking snapshot, retrying the same grant authorizes once. This proves
+local ordering and retry behavior only; it does not provide an authority
+transport, distributed replay protection, or rollback-resistant revocation
+freshness.
+
+`mesh_enrollment_protocol.rs` adds an offline compatibility and credential
+issuance model. It signs a node offer containing the request, identity key,
+sorted supported versions, sorted capabilities, and nonce; a local development
+authority negotiates the highest common version, intersects capabilities, and
+issues a signed, time-bounded credential artifact. Adversarial tests reject
+offer tampering, request/version/capability mismatch, missing version overlap,
+and expiry. Deterministic development seeds are used only for local tests. This
+does not establish external Ozma protocol compatibility, production authority
+key provenance, or a qualified certificate format or issuance path. Its local
+single-issuer journal provides durable idempotency for exact retries and rejects
+conflicting/stale offers across reopen, but does not provide distributed replay
+protection, revocation integration, or any network transport. Details
+are in [`mesh-enrollment-compatibility-model.md`](mesh-enrollment-compatibility-model.md).
+
+`membership_lease_authorizer.rs` is a model adapter for a verified membership
+credential and an in-memory resource lease. It requires `mesh.lease.<operation>`
+scope, current revocation state, the authenticated workload owner, and matching
+node/key identity plus issuer/node fields before checking the lease token and
+operation. It is not persistent or connected to the production admission or
+process backend, so it does not establish live distributed lease authority.
+
+`mesh_local_admission.rs` composes pinned membership verification, the durable
+lease wrapper, and the local workload coordinator. It takes owner and node
+identity only from trusted local context, pins placement to that local node,
+checks scope and revocation before reservation and again before start, and
+retains the reservation through uncertain stop/drain. It can be supplied a
+`NativeProcessLeaseBackend`, which refuses process-group-only mode and requires
+hard cgroup tree containment. The composition remains a local model adapter;
+it has no remote authority, controller transport, or recovery path that can
+reconcile a process reported `Lost` after backend restart. A restart regression
+test also persists a reservation, advances the signed revocation journal to
+revoke its node, reopens both journals, and confirms that the held capacity is
+retained while backend start is denied. `stop_revoked_lease` now permits an
+explicit local control caller to fence and drain an already-started lease only
+when the current signed snapshot revokes the exact identity and the lease is
+issued to that node. Missing, stale, or non-revoking snapshots fail closed;
+uncertain backend stop retains the lease. `MeshWorkloadService::stop_revoked`
+composes this check with durable desired Stopped state, revalidates the exact
+identity/owner/workload binding before the backend effect, and holds capacity
+until the matching stopped revision is observed. A fake-backend saga test covers
+unrevoked denial, pending drain, and exact retry through release. This remains a
+local control path, not automatic feed delivery, production revocation
+enforcement, or distributed fencing.
+
 Disk-unlock integration is a separate high-risk authorization surface. The
 enrolled device proves possession of a hardware-protected identity key, and an
 authorized mesh authority issues a short-lived, nonce-bound unlock authorization
@@ -319,6 +410,46 @@ Observation freshness and provenance are queryable. Graph replication is
 eventual; lease safety comes from authority, fencing, and local enforcement,
 not graph consistency assumptions.
 
+The Rust reference now has a single-writer durable wrapper for its resource
+graph lease model. It atomically snapshots observations, reservations, request
+receipts, clock head, and fence state, then revalidates their relationships on
+reopen. A SHA-256 checksum detects accidental or uncoordinated file edits; it
+is not authentication against a local file owner. The wrapper is local crash
+recovery for a model and provides no remote authority or backend-enforced
+fencing. Host tests reopen after the grant receipt/reservation, exact request
+replay, persisted fencing intent, and matching fence-and-drain acknowledgement.
+They verify that capacity stays reserved through fencing and becomes available
+only after the acknowledged release is reopened. Additional recovery tests
+deny both a truncated snapshot and a semantically incomplete model even when
+its checksum is recomputed. These are local process-restart consistency checks;
+they do not demonstrate distributed authority or enforcement by a workload
+backend.
+
+`resource_observation.rs` adds a signed observation ingestion boundary for this
+local reference: the node key signs a canonical, domain-separated capacity
+vector, timestamp, and monotonic sequence; ingestion requires a current pinned
+membership credential with `mesh.resource.publish`, checks revocation and
+freshness, and atomically persists the sequence with the capacity observation.
+The sequence survives restart and replay is rejected. This boundary does not
+provide an observation transport, remote membership authority, or mesh-wide
+trust; membership and revocation verifiers remain locally pinned inputs.
+
+`local_lease_coordinator.rs` composes that wrapper with a backend contract:
+persist the grant before start, persist fencing intent before stop, and retain
+the reservation when termination or drain is uncertain. The backend must make
+start and fence requests idempotent by lease/token and return an exact node,
+newer-token, effect-drained acknowledgement. The reference adapter does not
+itself create process namespaces, enforce a process-tree fence, or establish
+distributed lease authority.
+
+Its `NativeProcessLeaseBackend` bridge translates a lease into the native
+workload lifecycle and only emits a drain acknowledgement after a successful
+durable stopped revision is observed. It requires hard process-tree containment,
+so the default process-group-only mode is rejected before start. If the native
+backend restarts with an active process recorded, it reports `Lost` and the
+bridge keeps the reservation held; recovery requires a separate trusted
+backend reconciliation path.
+
 At mesh scope, distinguish desired workload count, placement proposal, issued
 lease, local instance state, and reported observation. The controller may
 propose placement, but local admission and execution remain node-owned. Heartbeat
@@ -332,6 +463,21 @@ operation state. Observed drift is reported separately; it does not silently
 rewrite desired state. Workload namespaces are constructed from granted
 capabilities before start. Core rollback and workload-data compatibility are
 separate, explicitly planned transactions.
+
+The local workload controller exposes reusable test-only adapter checks for
+idempotent running/stopped revisions and for retaining a `Lost` observation
+after restart uncertainty. These check lifecycle state transitions in the
+model; they do not verify host process ownership, containment, or cross-backend
+behavior unless an adapter-specific fixture supplies that evidence.
+
+The bounded [local mesh workload broker adapter](mesh-workload-broker-adapter.md)
+now exposes the local membership/lease/workload saga through typed broker
+Submit/Get/Stop operations. An adapter policy over already-authorized broker
+context supplies owner, membership, selected local node, claim, and operation
+scope; request JSON cannot select those fields. Focused tests prove this local
+composition and denial of owner/placement injection. The adapter is not wired
+to the production listener or remote controller and does not establish mesh
+transport, distributed fencing, or qualified workload isolation.
 
 Storage discovery, nested backing/presentation layers, network reachability,
 IOPS, metadata overhead, deduplication, reflinks, placement, and volume
@@ -453,6 +599,14 @@ provide.
   virtual disk plus one real target device without destructive benchmarking.
 - Gate: threat model, protocol compatibility plan, and explicit non-goals
   approved before runtime control is implemented.
+
+The current development-only reuse, issuer, enforcement, implementation, test,
+and explicit gap assignments are indexed in
+[`mesh-phase0-contract-map.json`](mesh-phase0-contract-map.json). Its validator
+checks the pinned plan digest and source/test references; it does not establish
+external protocol compatibility or run the referenced tests. Authority and
+enforcement labels identify the intended boundary, including where it is still
+unimplemented, and do not represent production authority.
 
 ### Phase 1 — Model contracts and build recoverable QEMU Core
 

@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "classification": "development-only",
+  "evidence_level": "model-tested",
+  "selection_policy": {
+    "requested_backend": "kernel_quic",
+    "userspace_fallback": "forbidden",
+    "backend_unavailable_fault": "backend_unavailable",
+    "error_status_payload": "zero",
+    "error_session_side_effects": "zero",
+    "max_channel_transcript_field_bytes": 256
+  },
+  "cases": [
+    {
+      "id": "no-kernel-backend",
+      "input": "no kernel channel token",
+      "result": "backend_unavailable",
+      "status_payload_bytes": 0,
+      "sessions_started": 0
+    },
+    {
+      "id": "userspace-token-present",
+      "input": "userspace token only while kernel is forced",
+      "result": "backend_unavailable",
+      "userspace_fallback": "not_attempted",
+      "status_payload_bytes": 0,
+      "sessions_started": 0
+    },
+    {
+      "id": "kernel-token-without-authenticated-metadata",
+      "input": "kernel token without authenticated channel metadata",
+      "result": "backend_unavailable",
+      "status_payload_bytes": 0,
+      "sessions_started": 0
+    },
+    {
+      "id": "wrong-peer-or-binding",
+      "input": "kernel metadata disagrees with selected peer, public-key pin, attachment, service, caller, profile, or mapping",
+      "result": "denied",
+      "status_payload_bytes": 0,
+      "sessions_started": 0
+    },
+    {
+      "id": "tampered-channel-transcript",
+      "input": "test-peer signature does not verify over channel metadata",
+      "result": "denied",
+      "status_payload_bytes": 0,
+      "sessions_started": 0
+    },
+    {
+      "id": "stale-revocation-or-weak-channel",
+      "input": "freshness window is exceeded or ordered/reliable/bidirectional properties are missing",
+      "result": "denied",
+      "status_payload_bytes": 0,
+      "sessions_started": 0
+    },
+    {
+      "id": "complete-channel-metadata",
+      "input": "synthetic test-peer-signed kernel channel metadata matches the request",
+      "result": "model_payload_delivered",
+      "status_payload_bytes": 1,
+      "sessions_started": 1
+    }
+  ],
+  "limitations": [
+    "the positive transcript uses a fixed test key and does not authenticate a real peer or channel",
+    "no kernel QUIC backend, trust profile, test peer, transport, or fallback implementation is provided",
+    "the positive case checks selection rules only and is not kernel-path evidence"
+  ]
+}

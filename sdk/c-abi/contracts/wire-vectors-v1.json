@@ -1,0 +1,61 @@
+{
+  "contract_version": 1,
+  "abi_version": {
+    "current": 65545,
+    "cases": [
+      {
+        "requested": 65536,
+        "status": "ok",
+        "supported": 65545
+      },
+      {
+        "requested": 65543,
+        "status": "ok",
+        "supported": 65545
+      },
+      {
+        "requested": 65544,
+        "status": "ok",
+        "supported": 65545
+      },
+      {
+        "requested": 65545,
+        "status": "ok",
+        "supported": 65545
+      },
+      {
+        "requested": 65546,
+        "status": "abi_mismatch",
+        "supported": 0
+      },
+      {
+        "requested": 131072,
+        "status": "abi_mismatch",
+        "supported": 0
+      }
+    ]
+  },
+  "broker": {
+    "protocol_version": 1,
+    "operation_code": 5,
+    "operation": "settings_get",
+    "payload_json": "{\"key\":\"theme\"}",
+    "canonical_request_id_input_json": "[\"settings_get\",{\"key\":\"theme\"}]",
+    "request_id_sha256": "9ba5a08dba9c9e39e881b717b2152dc68ff4c12f6b059ae09ef388f9beb6e755",
+    "request_json": "{\"protocol_version\":1,\"request_id\":\"9ba5a08dba9c9e39e881b717b2152dc68ff4c12f6b059ae09ef388f9beb6e755\",\"operation\":\"settings_get\",\"payload\":{\"key\":\"theme\"}}",
+    "success_response_json": "{\"protocol_version\":1,\"request_id\":\"9ba5a08dba9c9e39e881b717b2152dc68ff4c12f6b059ae09ef388f9beb6e755\",\"result\":{\"Ok\":{\"value\":\"dark\"}}}",
+    "denied_response_json": "{\"protocol_version\":1,\"request_id\":\"9ba5a08dba9c9e39e881b717b2152dc68ff4c12f6b059ae09ef388f9beb6e755\",\"result\":{\"Err\":\"denied\"}}"
+  },
+  "status_flags_v1": {
+    "profile": "org.ozma.indicators/1",
+    "generation": 4,
+    "sequence": 9,
+    "captured_at_ms": 900,
+    "payload_hex": "05",
+    "invalid_reserved_hex": "08"
+  },
+  "broker_operations": {
+    "status_read": 30,
+    "mapping_bootstrap": 31
+  }
+}

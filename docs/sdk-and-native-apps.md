@@ -134,6 +134,40 @@ required and absent optional capabilities), settings commit/reopen, bounded log
 quota/drop reporting, and typed denial. “Two hosts consume the manifest” alone
 is not a conformance result.
 
+The Core Rust crate now provides a local `PortableAppManifest` reference parser
+and capability negotiator. Version 1 rejects unknown JSON fields, duplicate or
+malformed capability names, unbound private-settings declarations, and
+unsupported log/value limits. Required capability absence is a typed failure;
+unavailable optional capabilities are returned explicitly, with host limits
+applied to log and setting values. The result is negotiation only: it does not
+authenticate an app, grant a capability, establish a settings namespace
+binding, or establish a production manifest-to-broker authority path. A local
+Linux fake-broker test manually joins signed manifest negotiation to a fixture
+session and settings service, including optional-capability denial and lost
+reply recovery. An optional durable replay journal persists consumed envelopes
+and rechecks their signatures on reopen; it detects file edits but cannot
+prevent rollback or deletion by the file owner without an external monotonic
+anchor. The local tests are contract scaffolding and do not satisfy the
+cross-host portable fixture above.
+
+For local development, `ozmad` includes a bounded v2 envelope signer:
+
+```sh
+cargo run -p ozmad --bin sign-portable-app -- keygen /secure/ozma/app-signing.key
+cargo run -p ozmad --bin sign-portable-app -- sign app-manifest.json ./my-app /secure/ozma/app-signing.key app-envelope.json
+```
+
+`keygen` creates a new owner-only 32-byte seed file without overwriting an
+existing path and prints only the public key. `sign` validates the manifest,
+hashes the executable, and writes a reusable signed envelope without
+overwriting an existing output. The printed public key and envelope can be
+placed in the root-owned runtime app catalog. Keep the seed outside the
+catalog; this CLI is development tooling and provides no production key
+custody, signer authorization, or rotation. The runtime creates a fresh
+challenge and records it in its local replay journal for each explicit
+autostart launch. The catalog schema and runtime lifecycle are documented in
+[the development app host catalog](app-host-runtime.md).
+
 Use the SDK’s exact settings receipt semantics: `accepted` means queued;
 `committed(revision)` acknowledges atomic durable replacement under the
 provider’s declared and qualified failure model. A lost reply is resolved with
@@ -158,6 +192,127 @@ applicable data-lifecycle evidence.
 4. **Optional convenience clients** — async Rust client, blocking wrapper,
    event stream and capability helpers. Convenience layers must preserve the
    core contract's errors and uncertainty rather than smoothing them away.
+
+The first C ABI transport seam now exists under `sdk/c-abi`: a versioned C
+header with same-major minor-version negotiation, opaque client/response
+handles, typed statuses and operation numbers,
+and a Rust shim that delegates IPC to an embedding provider. Linux and macOS C smoke
+uses a fake provider to check successful exchange, denial, malformed JSON,
+unknown operations, recursively duplicated JSON keys, and provider-buffer release
+on both success and validation errors. The shim uses the same duplicate-key
+rejection rule as the local broker so C callers cannot silently reinterpret an
+ambiguous request or response. The ABI cannot create an app
+identity or capability grant. This is development scaffolding, not an
+authenticated host provider or a complete application SDK. The shim now depends
+only on portable Rust/JSON crates rather than the Linux daemon crate, and
+`cargo check` succeeds for Windows GNU and macOS Apple Silicon targets. These
+are compile checks only: fake broker execution runs in Linux and macOS CI, and
+there is still no app-session authority implementation in either SDK adapter.
+On 2026-12-10, local cross-target compilation passed for
+`x86_64-pc-windows-gnu`, `x86_64-pc-windows-msvc`, and
+`aarch64-apple-darwin` with `cargo check -p ozmaos-sdk-c-abi --target TARGET`.
+The host was Linux x86_64. This verifies target compilation for the C ABI crate;
+it does not execute Windows/macOS binaries or qualify native host providers.
+The package now includes C and C++17 consumer examples and a build/ownership
+contract in [sdk/c-abi/README.md](../sdk/c-abi/README.md). The C++ wrapper is a
+move-only RAII layer over the same ABI and does not add authority. The fake
+settings providers are compiled and run by the native Unix-provider smoke.
+The C++17 client now also exposes typed residency `warm`, `read`, and `release`
+methods over the existing C helpers. A fake-provider test checks the operation
+IDs, exact wire payloads, returned buffer ownership, and release counts. This
+convenience layer keeps the broker's response JSON opaque; typed response
+decoding and authorization remain the caller/provider's responsibility.
+CI runs native Windows/macOS SDK tests separately from the compile-only
+cross-target job. `scripts/check-c-abi-cross-targets.sh` installs the Windows
+GNU, Windows MSVC, and Apple Silicon target libraries and runs
+`cargo check --all-targets` for each; CI calls this script on Ubuntu. These
+checks do not execute those target binaries or establish native runtime
+support. The ABI has Linux and macOS Unix-socket providers for the existing broker
+frame protocol. It bounds frames to 64 KiB, applies an absolute I/O deadline
+through nonblocking connect/read/write, and maps broker errors to typed status
+values. The OS supplies process peer credentials; app/session identity and
+authorization remain server policy. Request IDs are stable digests of
+operation and canonical payload, so identical payloads deliberately replay a
+receipt and clients must vary a mutation payload/CAS revision for a new write.
+The Linux and macOS smoke starts a local protocol fixture
+and runs a compiled C consumer through successful read, denied and conflict
+responses, a lost reply, and an exact retry that reuses the content-derived
+request ID. The fixture validates transport and retry framing only; it does not
+simulate production peer/session authorization. The SDK also has a
+Windows-gated Named Pipe provider using overlapped I/O and an absolute deadline
+for pipe opening and frame reads/writes. It applies the same frame bound,
+strict response checks, typed errors, and content-derived idempotency key as
+the Linux transport. CI cross-compiles all targets and has native test jobs on
+Windows and macOS. The Windows job runs both the fake-I/O protocol seam tests
+and a live local Named Pipe server/client smoke through the exported C ABI; it
+checks response decoding and typed broker-fault mapping. The hosted Windows run
+is pending, and this test does not qualify server-side app authorization.
+macOS runs the Unix-provider C fake-broker smoke; peer identity still does not
+establish app authorization.
+The shared protocol seam suite additionally checks exact retry request IDs
+after a simulated lost reply, request envelopes without a transport-minted
+caller or app identity, frame bounds, duplicate/unknown response rejection, and
+all eight typed broker faults. It runs under the Windows and macOS native SDK
+test jobs; Linux runs it as part of the workspace suite. The Linux Unix-socket
+fixture runs a compiled C consumer through a lost reply and exact receipt replay. Private-settings
+namespace scoping remains broker/session policy: Core service tests cover
+session-bound scopes, while transport fixtures do not provide or qualify that
+authority.
+The Windows server must inspect the connecting process token and bind it to an
+app session under its own policy.
+
+The shared [`broker-faults-v1.json`](../sdk/c-abi/contracts/broker-faults-v1.json)
+vector defines broker protocol version 1 and its eight stable fault-to-C-status mappings.
+`scripts/validate-sdk-abi-contract.py`, run by `scripts/check.sh`, verifies that
+the daemon, Unix and Windows protocol versions, public C status numbers, and
+the Unix and Windows provider mappings match that vector. This prevents drift among the two transport adapters and the
+consumer header; it does not establish that a remote broker implements the
+same semantic meaning or that every SDK language has a binding.
+
+The Linux C ABI client also has a signed-app QEMU slice for private settings.
+It verifies scoped put/get, exact receipt replay, rejection of a caller-supplied
+namespace, and settings denial for an app granted only status access. The
+dedicated settings app opts into instance continuity in its catalog, and the
+root-owned `settings-continuity-policy.json` enables the Core side of that
+gate; the main, peer, and status apps keep continuity disabled. The retained
+report records both policy inputs, the app catalog, and the signed manifest
+envelope/capability binding. Reproduce with
+`scripts/qemu-runtime-app-broker-e2e-smoke.sh KERNEL OZMAD BUSYBOX OUTPUT_DIR`.
+The run at `/tmp/ozmaos-cabi-settings-qemu-run8/runtime-app-broker-e2e-report.json`
+validated with report SHA-256
+`ba1d7533ee7a135af6486759f96ce65cbae344085ceb1a3f880850277c4c5fed` and guest
+log SHA-256 `d5b4557b1b842b9671ca8b8f29fc3440d5de2163137d00aefc59191d56f42c74`.
+This is development-only local QEMU evidence with provisional kernel and Core
+inputs; CI runs the same smoke and uploads its bundle, with hosted execution
+evidence pending. It does not qualify a production settings authority or host
+backend.
+
+The current Windows Named Pipe and Linux/macOS Unix socket clients are transport
+adapters only. The [native host adapter contract](native-host-adapter-contract.md)
+defines the identity, authority, retry, capability-reporting, lifecycle, and
+cross-host conformance boundaries for subsequent platform work. In particular,
+successful IPC does not establish app-session authorization or provide native
+storage, process, networking, or device backends. Keep each capability
+unavailable until its named backend passes the corresponding host sequence.
+
+C ABI 1.6 introduced operation 29, `ozma_fs_session_observe_payloads`, for explicit
+collaboration proposal-byte reads. Existing operation 26 remains payload-free
+with its v1.5 response shape. Operation 29 requires the separately negotiated
+`org.ozma.fs.collaboration.payload.read` capability and local operation grant;
+an older server omits that capability, so clients can detect that the operation
+is unavailable before relying on it. Payloads remain volatile collaboration
+events and do not publish a document revision.
+
+ABI 1.7 adds operation 30, `status_read`, for deployments that explicitly
+compose the local status-profile handler. It requires `org.ozma.status.read`;
+the default Supervisor does not attach a status provider. ABI 1.6 and 1.7 callers
+remain compatible but cannot request operation 30. ABI 1.8 adds operation 31,
+`mapping_bootstrap`, requiring `org.ozma.mapping.bootstrap`; it is available
+only through an explicitly injected local handler and does not establish a
+network carrier. C ABI 1.9 adds typed C and C++ convenience methods for the
+existing log append, tail, and export operations (20–22). The helpers validate
+stream IDs and bounds, build the broker wire payload, and return owned response
+JSON; owner/caller scope remains broker-derived.
 
 Portable application packaging should not require an OzmaOS image. Publish
 native SDK packages/runtime shims for supported host OSes and a workload bundle
@@ -307,7 +462,10 @@ backend contract explicitly provides them.
    summaries; add disposable-QEMU volume tests.
 5. Add C ABI and application-language bindings with shared conformance tests.
 6. Require every build family to declare SDK contract versions and run broker/
-   SDK conformance during image qualification.
+   SDK conformance during image qualification. The current build-family matrix
+   pins C ABI 1.9 (`development`) and OzmaFS profile 1 (`draft`, SDK revision
+   `292e4c2`); this machine-checked planning declaration is not family
+   conformance evidence.
 
 ## Non-goals
 

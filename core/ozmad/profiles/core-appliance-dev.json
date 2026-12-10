@@ -1,0 +1,21 @@
+{
+  "profile_version": 1,
+  "family_id": "family-core-appliance",
+  "profile_id": "core-appliance-dev-x86_64",
+  "classification": "development-only",
+  "qualification": "none",
+  "architecture": "x86_64",
+  "board_id": null,
+  "inputs": {
+    "kernel": {
+      "status": "unknown",
+      "sha256": null
+    },
+    "image": {
+      "status": "unknown",
+      "sha256": null
+    }
+  },
+  "capability_manifest": "core/ozmad/profiles/core-appliance-dev-capabilities.json",
+  "notes": "Development scaffold only. Kernel and image are transitive gates and may be supplied later; this profile has not built, booted, or qualified an appliance."
+}

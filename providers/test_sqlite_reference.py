@@ -1,0 +1,110 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from sqlite_reference import Conflict, RequestIdConflict, SqliteItemStore, StoreError
+
+
+class SqliteReferenceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / "items.sqlite"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_compare_and_swap_immutable_history_and_digest(self):
+        with SqliteItemStore(self.path) as store:
+            first = store.put("owner", "note", "r1", 0, b"one")
+            second = store.put("owner", "note", "r2", first.revision, b"two")
+            self.assertGreater(second.revision, first.revision)
+            self.assertEqual(store.get("owner", "note"), (second.revision, b"two", second.digest))
+            self.assertEqual(store.get("owner", "note", first.revision)[1], b"one")
+            with self.assertRaises(Conflict) as conflict:
+                store.put("owner", "note", "stale", first.revision, b"three")
+            self.assertEqual(conflict.exception.current_revision, second.revision)
+
+    def test_idempotency_survives_reopen_and_rejects_changed_body(self):
+        with SqliteItemStore(self.path) as store:
+            committed = store.put("owner", "note", "request", 0, b"payload")
+        with SqliteItemStore(self.path) as reopened:
+            replay = reopened.put("owner", "note", "request", 0, b"payload")
+            self.assertTrue(replay.replayed)
+            self.assertEqual(replay.revision, committed.revision)
+            with self.assertRaises(RequestIdConflict):
+                reopened.put("owner", "note", "request", 0, b"changed")
+
+    def test_payload_and_identifier_bounds(self):
+        with SqliteItemStore(self.path) as store:
+            with self.assertRaises(StoreError):
+                store.put("owner", "bad name", "request", 0, b"x")
+            with self.assertRaises(StoreError):
+                store.put("owner", "large", "request", 0, b"x" * (1024 * 1024 + 1))
+
+    def test_shared_storage_vector_matches_sqlite_provider_observables(self):
+        vector_path = Path(__file__).resolve().parents[1] / "docs/test-vectors/storage-provider-v1.json"
+        vector = json.loads(vector_path.read_text(encoding="utf-8"))
+        self.assertEqual(vector["vector_version"], 1)
+        owner = vector["scope"]["owner"]
+        item = vector["scope"]["item"]
+        initial = vector["initial"]
+        self.assertIs(vector["process_reopen_before_replay"], True)
+        put = vector["put"]
+        replay = vector["replay"]
+        stale = vector["stale_put"]
+
+        with SqliteItemStore(self.path) as store:
+            self.assertEqual(store.head(owner, item), initial["head_revision"])
+            with self.assertRaises(StoreError):
+                store.get(owner, item)
+
+            payload = bytes.fromhex(put["payload_hex"])
+            first = store.put(
+                owner, item, put["request_id"], put["expected_revision"], payload
+            )
+            self.assertEqual(put["outcome"], "committed")
+            self.assertEqual(first.revision, put["revision"])
+            self.assertEqual(first.digest, put["sha256"])
+            self.assertEqual(hashlib.sha256(payload).hexdigest(), put["sha256"])
+            self.assertEqual(store.head(owner, item), put["revision"])
+            self.assertEqual(store.get(owner, item), (put["revision"], payload, put["sha256"]))
+
+        # Replay and stale-CAS behavior must survive closing and reopening the
+        # independent provider process boundary.
+        with SqliteItemStore(self.path) as store:
+            self.assertEqual(store.head(owner, item), put["revision"])
+            self.assertEqual(store.get(owner, item), (put["revision"], payload, put["sha256"]))
+
+            replayed = store.put(
+                owner,
+                item,
+                replay["request_id"],
+                replay["expected_revision"],
+                bytes.fromhex(replay["payload_hex"]),
+            )
+            self.assertEqual(replay["outcome"], "committed")
+            self.assertTrue(replayed.replayed)
+            self.assertEqual(replayed.revision, replay["revision"])
+            self.assertEqual(replayed.digest, replay["sha256"])
+            self.assertEqual(replayed.revision, first.revision)
+
+            stale_payload = bytes.fromhex(stale["payload_hex"])
+            self.assertEqual(hashlib.sha256(stale_payload).hexdigest(), stale["sha256"])
+            with self.assertRaises(Conflict) as conflict:
+                store.put(
+                    owner,
+                    item,
+                    stale["request_id"],
+                    stale["expected_revision"],
+                    stale_payload,
+                )
+            self.assertEqual(stale["outcome"], "conflict")
+            self.assertEqual(conflict.exception.current_revision, stale["current_revision"])
+            self.assertEqual(store.head(owner, item), stale["current_revision"])
+            self.assertEqual(store.get(owner, item), (put["revision"], payload, put["sha256"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

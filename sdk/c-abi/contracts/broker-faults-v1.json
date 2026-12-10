@@ -1,0 +1,14 @@
+{
+  "contract_version": 1,
+  "broker_protocol_version": 1,
+  "faults": {
+    "invalid_request": "INVALID_ARGUMENT",
+    "denied": "DENIED",
+    "unsupported": "UNSUPPORTED_OPERATION",
+    "conflict": "CONFLICT",
+    "not_found": "NOT_FOUND",
+    "resource_exhausted": "RESOURCE_EXHAUSTED",
+    "unavailable": "UNAVAILABLE",
+    "uncertain": "UNCERTAIN"
+  }
+}

@@ -1,0 +1,357 @@
+{
+  "matrix_version": 1,
+  "profile_id": "ozmaos-qemu-dev-x86_64",
+  "qualification_policy": "A family declaration describes build inputs and required evidence only; it does not imply that any gate passed.",
+  "families": [
+    {
+      "id": "family-core-qemu",
+      "profile": "core-qemu-x86_64-dev",
+      "kind": "core-image",
+      "target": "x86_64-unknown-linux-musl",
+      "inputs": [
+        "provisional-kernel",
+        "development-initramfs"
+      ],
+      "required_evidence": [
+        "reproducible-build",
+        "boot-smoke",
+        "capability-manifest",
+        "image-recovery-conformance"
+      ],
+      "sdk_contracts": [
+        {
+          "id": "ozmaos-c-abi",
+          "version": "1.9",
+          "maturity": "development",
+          "source": "sdk/c-abi/include/ozmaos_sdk.h"
+        },
+        {
+          "id": "org.ozma.fs",
+          "version": "1",
+          "maturity": "draft",
+          "source": "https://github.com/ozmalabs/ozma-sdk/tree/292e4c2/spec/prose/profiles/ozmafs.md",
+          "revision": "292e4c2"
+        }
+      ]
+    },
+    {
+      "id": "family-core-appliance",
+      "profile": "core-appliance-dev-x86_64 (development scaffold)",
+      "kind": "core-image",
+      "target": "x86_64-unknown-linux-musl; board unspecified",
+      "inputs": [
+        "core-appliance-dev profile and capability declarations",
+        "kernel input unspecified (transitive gate)",
+        "image input unspecified (transitive gate)"
+      ],
+      "required_evidence": [
+        "reproducible-build",
+        "signed-update",
+        "recovery",
+        "capability-manifest",
+        "profile-hardware-conformance"
+      ],
+      "sdk_contracts": [
+        {
+          "id": "ozmaos-c-abi",
+          "version": "1.9",
+          "maturity": "development",
+          "source": "sdk/c-abi/include/ozmaos_sdk.h"
+        },
+        {
+          "id": "org.ozma.fs",
+          "version": "1",
+          "maturity": "draft",
+          "source": "https://github.com/ozmalabs/ozma-sdk/tree/292e4c2/spec/prose/profiles/ozmafs.md",
+          "revision": "292e4c2"
+        }
+      ]
+    },
+    {
+      "id": "family-core-edge",
+      "profile": "core-edge-dev-x86_64 (development scaffold)",
+      "kind": "core-image",
+      "target": "x86_64-unknown-linux-musl; board unspecified",
+      "inputs": [
+        "Core appliance development image using arbitrary provisional kernel and BusyBox helper inputs",
+        "OCI runtime (unconfigured; transitive runtime gate)",
+        "selected device backends (none configured; transitive device gate)"
+      ],
+      "required_evidence": [
+        "reproducible-build",
+        "runtime-conformance",
+        "capability-manifest",
+        "profile-hardware-conformance"
+      ],
+      "sdk_contracts": [
+        {
+          "id": "ozmaos-c-abi",
+          "version": "1.9",
+          "maturity": "development",
+          "source": "sdk/c-abi/include/ozmaos_sdk.h"
+        },
+        {
+          "id": "org.ozma.fs",
+          "version": "1",
+          "maturity": "draft",
+          "source": "https://github.com/ozmalabs/ozma-sdk/tree/292e4c2/spec/prose/profiles/ozmafs.md",
+          "revision": "292e4c2"
+        }
+      ]
+    },
+    {
+      "id": "family-core-hypervisor",
+      "profile": "core-hypervisor-dev-probe-x86_64 (external QEMU lifecycle probe; development-only)",
+      "kind": "core-image",
+      "target": "board-specific",
+      "inputs": [
+        "core-appliance-profile (parent family still requires its own evidence)",
+        "external QEMU process lifecycle probe uses arbitrary provisional Linux kernel and BusyBox inputs; this is not an ozmad hypervisor backend",
+        "hypervisor backend ownership, soft-node arbitration, cgroup resource enforcement, and guest device leases remain required and unimplemented",
+        "generic guest image used by the probe; production guest-family compatibility remains unqualified"
+      ],
+      "required_evidence": [
+        "reproducible-build",
+        "guest-lifecycle-conformance",
+        "capability-manifest",
+        "profile-hardware-conformance"
+      ],
+      "sdk_contracts": [
+        {
+          "id": "ozmaos-c-abi",
+          "version": "1.9",
+          "maturity": "development",
+          "source": "sdk/c-abi/include/ozmaos_sdk.h"
+        },
+        {
+          "id": "org.ozma.fs",
+          "version": "1",
+          "maturity": "draft",
+          "source": "https://github.com/ozmalabs/ozma-sdk/tree/292e4c2/spec/prose/profiles/ozmafs.md",
+          "revision": "292e4c2"
+        }
+      ]
+    },
+    {
+      "id": "family-core-desktop",
+      "profile": "core-desktop-*",
+      "kind": "core-image",
+      "target": "board-specific",
+      "inputs": [
+        "appliance-profile",
+        "desktop-session-stack",
+        "display-audio-input",
+        "core-desktop-dev session logout lifecycle scaffold (model only; no login authority or desktop stack)"
+      ],
+      "required_evidence": [
+        "reproducible-build",
+        "desktop-accessibility-conformance",
+        "signed-update",
+        "capability-manifest"
+      ],
+      "sdk_contracts": [
+        {
+          "id": "ozmaos-c-abi",
+          "version": "1.9",
+          "maturity": "development",
+          "source": "sdk/c-abi/include/ozmaos_sdk.h"
+        },
+        {
+          "id": "org.ozma.fs",
+          "version": "1",
+          "maturity": "draft",
+          "source": "https://github.com/ozmalabs/ozma-sdk/tree/292e4c2/spec/prose/profiles/ozmafs.md",
+          "revision": "292e4c2"
+        }
+      ]
+    },
+    {
+      "id": "family-host-windows",
+      "profile": "ozma-host-windows-*",
+      "kind": "host-sdk",
+      "target": "x86_64-pc-windows-msvc",
+      "inputs": [
+        "windows-provider",
+        "sdk-contracts"
+      ],
+      "required_evidence": [
+        "native-build",
+        "sdk-conformance",
+        "capability-manifest"
+      ],
+      "sdk_contracts": [
+        {
+          "id": "ozmaos-c-abi",
+          "version": "1.9",
+          "maturity": "development",
+          "source": "sdk/c-abi/include/ozmaos_sdk.h"
+        },
+        {
+          "id": "org.ozma.fs",
+          "version": "1",
+          "maturity": "draft",
+          "source": "https://github.com/ozmalabs/ozma-sdk/tree/292e4c2/spec/prose/profiles/ozmafs.md",
+          "revision": "292e4c2"
+        }
+      ]
+    },
+    {
+      "id": "family-host-macos",
+      "profile": "ozma-host-macos-*",
+      "kind": "host-sdk",
+      "target": "aarch64-apple-darwin",
+      "inputs": [
+        "macos-provider",
+        "sdk-contracts"
+      ],
+      "required_evidence": [
+        "native-build",
+        "sdk-conformance",
+        "capability-manifest"
+      ],
+      "sdk_contracts": [
+        {
+          "id": "ozmaos-c-abi",
+          "version": "1.9",
+          "maturity": "development",
+          "source": "sdk/c-abi/include/ozmaos_sdk.h"
+        },
+        {
+          "id": "org.ozma.fs",
+          "version": "1",
+          "maturity": "draft",
+          "source": "https://github.com/ozmalabs/ozma-sdk/tree/292e4c2/spec/prose/profiles/ozmafs.md",
+          "revision": "292e4c2"
+        }
+      ]
+    },
+    {
+      "id": "family-core-tv",
+      "profile": "core-tv-*",
+      "kind": "core-image",
+      "target": "board-specific",
+      "inputs": [
+        "appliance-profile",
+        "tv-shell",
+        "remote-input",
+        "media-pipeline",
+        "core-tv development profile (design only; no shell or provider implementation)"
+      ],
+      "required_evidence": [
+        "reproducible-build",
+        "media-input-conformance",
+        "capability-manifest",
+        "profile-hardware-conformance"
+      ],
+      "sdk_contracts": [
+        {
+          "id": "ozmaos-c-abi",
+          "version": "1.9",
+          "maturity": "development",
+          "source": "sdk/c-abi/include/ozmaos_sdk.h"
+        },
+        {
+          "id": "org.ozma.fs",
+          "version": "1",
+          "maturity": "draft",
+          "source": "https://github.com/ozmalabs/ozma-sdk/tree/292e4c2/spec/prose/profiles/ozmafs.md",
+          "revision": "292e4c2"
+        }
+      ]
+    },
+    {
+      "id": "family-core-dashboard",
+      "profile": "core-dashboard-*",
+      "kind": "core-image",
+      "target": "board-specific",
+      "inputs": [
+        "appliance-profile",
+        "dashboard-runtime",
+        "reference-app-authority"
+      ],
+      "required_evidence": [
+        "reproducible-build",
+        "joined-reference-trace",
+        "capability-manifest",
+        "profile-hardware-conformance"
+      ],
+      "sdk_contracts": [
+        {
+          "id": "ozmaos-c-abi",
+          "version": "1.9",
+          "maturity": "development",
+          "source": "sdk/c-abi/include/ozmaos_sdk.h"
+        },
+        {
+          "id": "org.ozma.fs",
+          "version": "1",
+          "maturity": "draft",
+          "source": "https://github.com/ozmalabs/ozma-sdk/tree/292e4c2/spec/prose/profiles/ozmafs.md",
+          "revision": "292e4c2"
+        }
+      ]
+    },
+    {
+      "id": "family-vendor-agent",
+      "profile": "ozma-agent-vendor-*",
+      "kind": "host-agent",
+      "target": "vendor-specific",
+      "inputs": [
+        "vendor-os-adapter",
+        "sdk-contracts",
+        "vendor OS adapter boundary and development capability profile (design only; no native adapter)"
+      ],
+      "required_evidence": [
+        "native-build",
+        "sdk-conformance",
+        "capability-manifest"
+      ],
+      "sdk_contracts": [
+        {
+          "id": "ozmaos-c-abi",
+          "version": "1.9",
+          "maturity": "development",
+          "source": "sdk/c-abi/include/ozmaos_sdk.h"
+        },
+        {
+          "id": "org.ozma.fs",
+          "version": "1",
+          "maturity": "draft",
+          "source": "https://github.com/ozmalabs/ozma-sdk/tree/292e4c2/spec/prose/profiles/ozmafs.md",
+          "revision": "292e4c2"
+        }
+      ]
+    },
+    {
+      "id": "family-core-developer",
+      "profile": "core-developer-x86_64",
+      "kind": "core-image",
+      "target": "x86_64-unknown-linux-musl",
+      "inputs": [
+        "qemu-dev-profile",
+        "developer-tools"
+      ],
+      "required_evidence": [
+        "reproducible-build",
+        "boot-smoke",
+        "diagnostic-access-policy",
+        "capability-manifest"
+      ],
+      "sdk_contracts": [
+        {
+          "id": "ozmaos-c-abi",
+          "version": "1.9",
+          "maturity": "development",
+          "source": "sdk/c-abi/include/ozmaos_sdk.h"
+        },
+        {
+          "id": "org.ozma.fs",
+          "version": "1",
+          "maturity": "draft",
+          "source": "https://github.com/ozmalabs/ozma-sdk/tree/292e4c2/spec/prose/profiles/ozmafs.md",
+          "revision": "292e4c2"
+        }
+      ]
+    }
+  ]
+}

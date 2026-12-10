@@ -1,0 +1,80 @@
+# FS11 Document IR scaffold
+
+`core/ozmad/src/document_ir.rs` defines a bounded v1 projection for headings,
+plain text paragraphs, and rectangular tables. Each block has a unique stable
+ID. The source tuple records provider, item ID, immutable revision, and the
+source item's SHA-256 so a projection cannot be mistaken for an unbound current
+document.
+
+The model caps the canonical JSON document at 1 MiB, blocks at 4,096, text at
+64 KiB per field, tables at 4,096 rows by 128 columns, and total table cells at
+65,536. Aggregate UTF-8 string bytes are capped at 128 KiB before canonical
+serialization, so validation rejects oversized structures before building a
+large encoded buffer. Unknown fields, repeated block IDs, malformed source digests, ragged
+tables, invalid heading levels, and disallowed control characters are
+rejected. V1 canonical bytes use the fixed struct and enum field order over
+only strings, arrays, and bounded integers; the resulting SHA-256 includes the
+source provenance and revision.
+
+The shared [`document-ir-v1.json`](test-vectors/document-ir-v1.json) vector
+pins one document's structure, canonical bytes, and digest. Focused Rust tests
+check the vector, malformed cases, unknown fields, and the byte bound.
+
+`core/ozmad/src/document_markdown.rs` adds a bounded deterministic codec for
+the IR v1 subset. It emits readable headings, paragraphs, and tables with
+private HTML comments carrying exact source provenance and block records.
+Decoding accepts only that canonical dialect, validates the embedded IR, and
+requires the rendered Markdown to match the metadata. Source provider, item,
+revision, SHA-256, and stable block IDs therefore survive a round trip; edits
+to the visible text cannot silently diverge from the bound projection. The
+codec caps input/output at 4 MiB and uses explicit escaping for markup, tables,
+line breaks, and empty paragraphs. Tests cover deterministic roundtrip,
+source/block identity, altered rendering, malformed metadata, unknown fields,
+and oversize input.
+
+`core/ozmad/src/document_html.rs` adds a second bounded deterministic codec
+for the same IR v1 subset. It emits heading, paragraph, and rectangular-table
+elements with private comments carrying exact source and block records. Text is
+escaped, and decoding accepts only the exact canonical output: attributes,
+scripts, malformed nesting, alternate entities, metadata/display disagreement,
+unknown fields, and oversized inputs are rejected. Four focused tests cover
+roundtrip provenance, escaping, adversarial HTML, and bounds. This is a
+restricted interchange dialect, not a general HTML parser or importer.
+
+`core/ozmad/src/document_docx.rs` adds a restricted OOXML DOCX package codec.
+Export writes a deterministic minimal three-part ZIP package containing the
+canonical IR in an ignorable Ozma namespace attribute and renders the same
+headings, paragraphs, and tables as WordprocessingML. `decode` accepts only
+that exact package dialect and preserves its embedded source/block identity.
+`import_subset` accepts a minimal three-part package with canonical content
+types and root relationships, parses the `w:` WordprocessingML namespace, and
+binds caller-supplied provider/item/revision metadata to the exact input
+SHA-256. Imported block IDs are stable positions within that immutable source
+revision. This entry point rejects Ozma-marked exports (use `decode` to retain
+their original provenance) and rejects extra package parts, styles/numbering
+support files, relationships, comments, tracked changes, fields, links, images,
+lists, custom paragraph styles, run formatting, merged/layout tables, and
+nonempty section formatting. It does not silently discard these constructs.
+Import also rejects unsupported WordprocessingML attributes and unused
+namespace declarations instead of silently dropping them; the supported
+`xml:space="preserve"` attribute on text remains accepted.
+ZIP input is capped at 8 MiB, aggregate expanded XML at 8 MiB, and each part at
+6 MiB. Five focused tests cover deterministic roundtrip, a plain external
+paragraph/heading/table import, unsupported/edit rejection, source binding,
+and bounds/invalid metadata. This is a narrow OOXML subset, not a general Word
+importer or a claim that Word preserves private metadata on save.
+
+`core/ozmad/src/document_loss.rs` compares two valid IR projections using
+canonical document and block digests. It reports sorted preserved, changed,
+missing, and added block IDs, plus whether source provenance is unchanged;
+document text is not copied into the report. This gives future provider codecs
+a stable way to surface detectable projection loss without implying native
+features were parsed or preserved.
+
+These codecs preserve only headings, plain text paragraphs, and rectangular
+tables represented by IR v1. There is still no ODT codec, workspace source
+adapter, editor integration, revision-scoped index, comment or
+tracked-change preservation, or native-format loss detection. The report only
+compares two IR values; it cannot discover features omitted before conversion.
+The vector and tests do not qualify persistence, authorization, or native
+document semantics.

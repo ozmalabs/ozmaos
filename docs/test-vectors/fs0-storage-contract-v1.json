@@ -1,0 +1,31 @@
+{
+  "vector_version": 1,
+  "sdk": {
+    "repository": "https://github.com/ozmalabs/ozma-sdk",
+    "revision": "292e4c2",
+    "profile": "prose/profiles/ozmafs.md"
+  },
+  "contract": {
+    "record": {
+      "owner_id": "tenant-a",
+      "item_id": "note-7",
+      "revision": 3,
+      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+      "media_type": "text/plain",
+      "payload_bytes": 3
+    },
+    "provider_capabilities": ["history", "read", "write_cas"],
+    "requested_capabilities": ["read", "search"],
+    "effective_capabilities": ["read"],
+    "limits": {
+      "max_payload_bytes": 1048576,
+      "max_page_items": 128
+    },
+    "guarantees": {
+      "revision_is_provider_scoped": true,
+      "digest_covers_payload_bytes": true,
+      "search_grants_payload_read": false,
+      "unsupported_guarantee_is_denied": true
+    }
+  }
+}

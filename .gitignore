@@ -1,4 +1,7 @@
 /target/
+**/target/
+apps/core-dashboard-cli/build/
+__pycache__/
 *.qcow2
 *.cpio
 *.log

@@ -1,0 +1,56 @@
+{
+  "trace_version": 1,
+  "trace_id": "ozmaos-3b-local-joined-slice-v1",
+  "classification": "development-only",
+  "evidence_level": "model-tested",
+  "test_selector": "joined_local_trial_rollback_settings_receipt_and_boot_appraisal",
+  "steps": [
+    {
+      "id": "trial-rollback-reopen",
+      "asserts": [
+        "test-signed generation A and B are loaded",
+        "B is staged and a test-signed health rejection is bound to its exact trial revision and boot attempt",
+        "reopened update metadata names A as active, has no pending trial, and retains the exact signed rejection receipt"
+      ]
+    },
+    {
+      "id": "settings-receipt-reopen",
+      "asserts": [
+        "process-crash settings provider commits revisions 1 and 2",
+        "reopen recovers the original revision-2 receipt and value"
+      ]
+    },
+    {
+      "id": "active-generation-appraisal",
+      "asserts": [
+        "test-signed boot evidence binds active A, boot ID, Control revision, revocation observation, and the retained trial-outcome receipt ID",
+        "local verifier appraisal permits the protected rollback transition for A"
+      ]
+    },
+    {
+      "id": "generation-confusion-denial",
+      "asserts": [
+        "a B request is denied when supplied evidence names A",
+        "protected activation of B is denied while only A is appraised"
+      ]
+    },
+    {
+      "id": "sdk-claim-adapter",
+      "asserts": [
+        "the model-only SDK adapter emits active generation A with B as standby",
+        "the claim preserves the applied A-to-B trial activation and verified B-to-A rollback in timestamp order, with the rollback receipt ID sourced from the retained trial outcome",
+        "A boot evidence is covered by the appraised claim and rollback reason and receipt are preserved",
+        "the deterministic claim document is accepted by the pinned structural checker when supplied"
+      ]
+    }
+  ],
+  "limitations": [
+    "test keys, rollback authorization, settings caller binding, and boot evidence are synthetic",
+    "settings reopen models process crash only",
+    "no authenticated dashboard or status carrier participates",
+    "no live Control, revocation, boot-evidence, or update authority participates",
+    "SDK claim references are caller-supplied model context; the structural checker does not authenticate evidence or authority",
+    "the trace does not qualify image boot, power-loss recovery, physical hardware, or shared storage",
+    "the trace does not satisfy the full reference-build 3B gate"
+  ]
+}

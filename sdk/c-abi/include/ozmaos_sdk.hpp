@@ -1,0 +1,153 @@
+#ifndef OZMAOS_SDK_HPP
+#define OZMAOS_SDK_HPP
+
+#include "ozmaos_sdk.h"
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace ozmaos {
+
+struct residency_item final {
+    std::string item;
+    bool has_revision = false;
+    std::uint64_t revision = 0;
+};
+
+using log_bytes = std::vector<std::uint8_t>;
+
+class response final {
+public:
+    response() = default;
+    explicit response(ozma_buffer_t *buffer) noexcept : buffer_(buffer) {}
+    ~response() { ozma_buffer_destroy(buffer_); }
+
+    response(const response &) = delete;
+    response &operator=(const response &) = delete;
+    response(response &&other) noexcept : buffer_(std::exchange(other.buffer_, nullptr)) {}
+    response &operator=(response &&other) noexcept {
+        if (this != &other) {
+            ozma_buffer_destroy(buffer_);
+            buffer_ = std::exchange(other.buffer_, nullptr);
+        }
+        return *this;
+    }
+
+    const std::uint8_t *data() const noexcept { return ozma_buffer_data(buffer_); }
+    std::size_t size() const noexcept { return ozma_buffer_len(buffer_); }
+    std::string as_string() const {
+        const auto *bytes = data();
+        return bytes == nullptr ? std::string{} : std::string(reinterpret_cast<const char *>(bytes), size());
+    }
+
+private:
+    ozma_buffer_t *buffer_ = nullptr;
+};
+
+class client final {
+public:
+    explicit client(const ozma_provider_v1_t &provider, ozma_status_t &status) noexcept {
+        status = ozma_client_create(&provider, &client_);
+    }
+    ~client() { ozma_client_destroy(client_); }
+
+    client(const client &) = delete;
+    client &operator=(const client &) = delete;
+    client(client &&other) noexcept : client_(std::exchange(other.client_, nullptr)) {}
+    client &operator=(client &&other) noexcept {
+        if (this != &other) {
+            ozma_client_destroy(client_);
+            client_ = std::exchange(other.client_, nullptr);
+        }
+        return *this;
+    }
+
+    response exchange_json(std::uint32_t operation, const std::string &request,
+                           ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_client_exchange_json(client_, operation,
+            reinterpret_cast<const std::uint8_t *>(request.data()), request.size(), &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_residency_warm(const std::vector<residency_item> &items,
+                                   std::uint64_t ttl_ms,
+                                   std::uint64_t request_byte_limit,
+                                   ozma_status_t &status) const {
+        std::vector<ozma_residency_warm_item_t> encoded;
+        encoded.reserve(items.size());
+        for (const auto &item : items) {
+            encoded.push_back({
+                reinterpret_cast<const std::uint8_t *>(item.item.data()),
+                item.item.size(),
+                item.has_revision ? 1U : 0U,
+                item.revision,
+            });
+        }
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_residency_warm(
+            client_, encoded.data(), encoded.size(), ttl_ms, request_byte_limit, &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_residency_read(const std::string &token_id,
+                                   const std::string &incarnation,
+                                   const std::string &item,
+                                   ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_residency_read(
+            client_,
+            reinterpret_cast<const std::uint8_t *>(token_id.data()), token_id.size(),
+            reinterpret_cast<const std::uint8_t *>(incarnation.data()), incarnation.size(),
+            reinterpret_cast<const std::uint8_t *>(item.data()), item.size(), &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_residency_release(const std::string &token_id,
+                                      const std::string &incarnation,
+                                      ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_residency_release(
+            client_,
+            reinterpret_cast<const std::uint8_t *>(token_id.data()), token_id.size(),
+            reinterpret_cast<const std::uint8_t *>(incarnation.data()), incarnation.size(),
+            &buffer);
+        return response(buffer);
+    }
+
+    response ozmalog_append(const std::string &stream, const log_bytes &payload,
+                            ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmalog_append(
+            client_, reinterpret_cast<const std::uint8_t *>(stream.data()), stream.size(),
+            payload.data(), payload.size(), &buffer);
+        return response(buffer);
+    }
+
+    response ozmalog_tail(const std::string &stream, std::uint64_t after_sequence,
+                          std::uint32_t limit, ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmalog_tail(
+            client_, reinterpret_cast<const std::uint8_t *>(stream.data()), stream.size(),
+            after_sequence, limit, &buffer);
+        return response(buffer);
+    }
+
+    response ozmalog_export(const std::string &stream, std::uint64_t after_sequence,
+                            std::uint32_t limit, ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmalog_export(
+            client_, reinterpret_cast<const std::uint8_t *>(stream.data()), stream.size(),
+            after_sequence, limit, &buffer);
+        return response(buffer);
+    }
+
+private:
+    ozma_client_t *client_ = nullptr;
+};
+
+} // namespace ozmaos
+
+#endif // OZMAOS_SDK_HPP

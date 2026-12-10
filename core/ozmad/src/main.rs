@@ -1,12 +1,40 @@
+pub use ozmad::{
+    admission, boot_integrity, broker, broker_health, broker_listener, enrollment, generation,
+    native_process, seed, update_transaction, workload,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::CString;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-pub mod enrollment;
-pub mod seed;
-use serde::{Deserialize, Serialize};
-pub mod generation;
+
+// Synthetic security and storage models are compiled only into the test
+// harness; production runtime paths do not instantiate these fakes.
+#[cfg(test)]
+#[path = "model/ab_update_model.rs"]
+mod ab_update_model;
+#[cfg(test)]
+#[path = "model/exclusive_volume_model.rs"]
+mod exclusive_volume_model;
+#[cfg(feature = "qemu-smoke")]
+#[path = "qemu_update_transaction.rs"]
+mod qemu_update_transaction;
+#[cfg(test)]
+#[path = "model/status_wire_model.rs"]
+mod status_wire_model;
+#[cfg(test)]
+#[path = "model/transition_model.rs"]
+mod transition_model;
+#[cfg(test)]
+#[path = "model/trial_rollback_model.rs"]
+mod trial_rollback_model;
+#[cfg(test)]
+mod unlock_model;
 
 use enrollment::{
     BeginEnrollment, EnrollmentIdentity, EnrollmentState, NodeId, PublicKeyFingerprint,
@@ -23,8 +51,24 @@ fn main() {
                 poweroff_recovery();
             }
             if let Err(error) = ensure_cgroup_root() {
-                eprintln!("ozmad-init: cgroup setup failed: {error}");
-                poweroff_recovery();
+                // cgroup v2 is a workload capability, not a prerequisite for
+                // PID1, diagnostics, or recovery startup. Backends requiring
+                // cgroup enforcement must fail closed when it is unavailable.
+                eprintln!("ozmad-init: cgroup workload capability unavailable: {error}");
+            } else {
+                match ozmad::cgroup_v2::bootstrap_pid1(
+                    "/sys/fs/cgroup",
+                    "ozma-system",
+                    "ozma-workloads",
+                ) {
+                    Ok(workloads_root) => eprintln!(
+                        "ozmad-init: cgroup v2 workload hierarchy prepared at {}",
+                        workloads_root.display()
+                    ),
+                    Err(error) => {
+                        eprintln!("ozmad-init: cgroup workload capability unavailable: {error}")
+                    }
+                }
             }
         }
         pid1_init_loop();
@@ -164,9 +208,1096 @@ fn reap_orphans() {
     }
 }
 
+const WORKLOAD_BACKEND_CONFIG: &str = "/etc/ozma/workload-backend.json";
+const WORKLOAD_BACKEND_STATE: &str = "/var/lib/ozma/native-workload";
+const RESOURCE_BUDGET_CONFIG: &str = "/etc/ozma/resource-budget.json";
+const MAX_WORKLOAD_BACKEND_CONFIG_BYTES: u64 = 1024 * 1024;
+const LOG_STORE_CONFIG: &str = "/etc/ozma/log-store.json";
+const LOG_STORE_STATE: &str = "/var/lib/ozma/local-logs-v1";
+const MAX_LOG_STORE_CONFIG_BYTES: u64 = 4096;
+const OZMAFS_PROVIDER_CONFIG: &str = "/etc/ozma/ozmafs-provider.json";
+const MAX_OZMAFS_PROVIDER_CONFIG_BYTES: u64 = 4096;
+const STATUS_PROFILE_CONFIG: &str = "/etc/ozma/status-profile.json";
+const MAX_STATUS_PROFILE_CONFIG_BYTES: u64 = 4096;
+const GENERATION_MANAGEMENT_CONFIG: &str = "/etc/ozma/generation-management.json";
+const GENERATION_MANAGEMENT_STATE: &str = "/var/lib/ozma/generation-management-v1/receipts.json";
+const MAX_GENERATION_MANAGEMENT_CONFIG_BYTES: u64 = 4096;
+const SETTINGS_CONTINUITY_POLICY_CONFIG: &str = "/etc/ozma/settings-continuity-policy.json";
+const PUBLIC_HTTP_ORIGINS_CONFIG: &str = "/etc/ozma/public-http-origins.json";
+const MAX_PUBLIC_HTTP_ORIGINS_CONFIG_BYTES: u64 = 16 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicHttpOriginsConfig {
+    format: u32,
+    origins: Vec<PublicHttpOriginConfigEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicHttpOriginConfigEntry {
+    id: String,
+    origin: String,
+    search_path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeBackendConfig {
+    format: u32,
+    enabled: bool,
+    uid_range: WorkloadUidRangeConfig,
+    limits: ozmad::cgroup_v2::Limits,
+    artifacts: Vec<StaticArtifactConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkloadUidRangeConfig {
+    start: u32,
+    end: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaticArtifactConfig {
+    digest: String,
+    executable: std::path::PathBuf,
+    #[serde(default)]
+    arguments: Vec<String>,
+    #[serde(default)]
+    environment: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogStoreConfig {
+    format: u32,
+    enabled: bool,
+    retention_per_stream: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OzmaFsProviderConfig {
+    format: u32,
+    provider: String,
+}
+
+enum ConfiguredItemStore {
+    Local(ozmad::ozmafs::LocalItemStore),
+    #[cfg(feature = "sqlite-provider")]
+    Sqlite(ozmad::sqlite_item_store::SqliteItemStore),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusProfileConfig {
+    format: u32,
+    enabled: bool,
+    profile: String,
+    generation: u64,
+    sequence: u64,
+    captured_at_ms: u64,
+    flags_v1: Vec<u8>,
+    max_age_ms: u64,
+}
+
+fn read_status_profile_config(
+    config_path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<StatusProfileConfig>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent = config_path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "status config has no parent")
+    })?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == expected_owner_uid
+                && metadata.mode() & 0o022 == 0 => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "status config directory must be owned and not group/world writable",
+            ))
+        }
+        Err(error) => return Err(error),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = match options.open(config_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != expected_owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_STATUS_PROFILE_CONFIG_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "status config must be a bounded owner-only regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_STATUS_PROFILE_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STATUS_PROFILE_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "status config too large",
+        ));
+    }
+    let config: StatusProfileConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid status profile config: {error}"),
+        )
+    })?;
+    if config.format != 1
+        || config.profile.is_empty()
+        || config.profile.len() > 128
+        || !config
+            .profile
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._/-".contains(&byte))
+        || config.generation == 0
+        || config.sequence == 0
+        || config.flags_v1.len() != 1
+        || config.max_age_ms == 0
+        || config.max_age_ms > 300_000
+        || ozmad::status_profile::IndicatorFlags::decode(&config.flags_v1).is_err()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid status profile fields or snapshot bounds",
+        ));
+    }
+    Ok(Some(config))
+}
+
+fn load_configured_status_provider(
+    config_path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<(ozmad::status_broker::StatusSnapshot, u64)>> {
+    let Some(config) = read_status_profile_config(config_path, expected_owner_uid)? else {
+        return Ok(None);
+    };
+    if !config.enabled {
+        return Ok(None);
+    }
+    if unsafe { libc::geteuid() } != expected_owner_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "status provider requires the configured owner identity",
+        ));
+    }
+    Ok(Some((
+        ozmad::status_broker::StatusSnapshot {
+            profile: config.profile,
+            generation: config.generation,
+            sequence: config.sequence,
+            captured_at_ms: config.captured_at_ms,
+            flags_v1: config.flags_v1,
+        },
+        config.max_age_ms,
+    )))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenerationManagementConfig {
+    format: u32,
+    enabled: bool,
+    owner: String,
+    app_instance: String,
+    initial_generation: u64,
+    plan_revision: String,
+    disposition: String,
+}
+
+type ConfiguredGenerationManagement = (
+    ozmad::generation_management::GenerationManager,
+    ozmad::broker_services::LocalGenerationManagementGrant,
+);
+
+fn load_configured_generation_management(
+    config_path: &Path,
+    state_path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<ConfiguredGenerationManagement>> {
+    let Some(config) = read_generation_management_config(config_path, expected_owner_uid)? else {
+        return Ok(None);
+    };
+    if !config.enabled {
+        return Ok(None);
+    }
+    let disposition = match config.disposition.as_str() {
+        "prepared" => ozmad::generation_management::EffectDisposition::Prepared,
+        "cutover" => ozmad::generation_management::EffectDisposition::Cutover,
+        "uncertain" => ozmad::generation_management::EffectDisposition::Uncertain,
+        _ => return Err(invalid_generation_config("invalid local disposition")),
+    };
+    let binding_id = ozmad::broker_services::LocalGenerationManagementGrant::binding_id(
+        &config.owner,
+        &config.app_instance,
+    );
+    let parent = state_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "generation state has no parent",
+        )
+    })?;
+    let created_state_directory = match std::fs::symlink_metadata(parent) {
+        Ok(_) => false,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir(parent)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            true
+        }
+        Err(error) => return Err(error),
+    };
+    let parent_metadata = std::fs::symlink_metadata(parent)?;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !parent_metadata.is_dir()
+        || parent_metadata.file_type().is_symlink()
+        || parent_metadata.uid() != expected_owner_uid
+        || parent_metadata.mode() & 0o077 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "generation state directory must be private and owned by configured identity",
+        ));
+    }
+    let manager = match std::fs::symlink_metadata(state_path) {
+        Ok(_) => ozmad::generation_management::GenerationManager::open_owned(
+            state_path,
+            expected_owner_uid,
+        )
+        .map_err(|error| {
+            invalid_generation_config(&format!("generation journal unavailable: {error:?}"))
+        })?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound && created_state_directory => {
+            ozmad::generation_management::GenerationManager::initialize(
+                state_path,
+                binding_id.clone(),
+                config.initial_generation,
+                config.plan_revision.clone(),
+            )
+            .map_err(|error| {
+                invalid_generation_config(&format!("generation journal unavailable: {error:?}"))
+            })?
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(invalid_generation_config(
+                "generation journal missing from existing state directory",
+            ))
+        }
+        Err(error) => return Err(error),
+    };
+    if manager.binding_id() != binding_id || manager.selected_plan() != config.plan_revision {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "generation journal binding or selected plan differs from root policy",
+        ));
+    }
+    let operations = [
+        ozmad::broker::Operation::GenerationManagementReconcile,
+        ozmad::broker::Operation::GenerationManagementInspect,
+        ozmad::broker::Operation::GenerationManagementCancel,
+        ozmad::broker::Operation::GenerationManagementRelease,
+    ];
+    let grant = ozmad::broker_services::LocalGenerationManagementGrant {
+        allowed_app_instances: vec![config.app_instance],
+        allowed_owners: vec![config.owner],
+        allowed_operations: operations.to_vec(),
+        disposition,
+    };
+    Ok(Some((manager, grant)))
+}
+
+fn read_generation_management_config(
+    config_path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<GenerationManagementConfig>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let parent = config_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "generation config has no parent",
+        )
+    })?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == expected_owner_uid
+                && metadata.mode() & 0o022 == 0 => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "generation config directory is not trusted",
+            ))
+        }
+        Err(error) => return Err(error),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = match options.open(config_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != expected_owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_GENERATION_MANAGEMENT_CONFIG_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "generation config must be a bounded owned regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_GENERATION_MANAGEMENT_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_GENERATION_MANAGEMENT_CONFIG_BYTES {
+        return Err(invalid_generation_config("generation config too large"));
+    }
+    let config: GenerationManagementConfig = serde_json::from_slice(&bytes)
+        .map_err(|_| invalid_generation_config("invalid generation config"))?;
+    if config.format != 1
+        || config.owner.is_empty()
+        || config.app_instance.is_empty()
+        || config.plan_revision.is_empty()
+    {
+        return Err(invalid_generation_config(
+            "invalid generation config fields",
+        ));
+    }
+    Ok(Some(config))
+}
+
+fn invalid_generation_config(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.to_owned())
+}
+
+/// Select the item store only from a root-owned host configuration. An absent
+/// config preserves the local file provider; invalid or unsupported explicit
+/// selections never fall back to a different provider.
+fn load_configured_item_store(
+    config_path: &Path,
+    state_dir: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<ConfiguredItemStore> {
+    let provider = read_ozmafs_provider_config(config_path, expected_owner_uid)?
+        .map(|config| config.provider)
+        .unwrap_or_else(|| "local".to_owned());
+    match provider.as_str() {
+        "local" => ozmad::ozmafs::LocalItemStore::open(state_dir.join("ozmafs-items-v1"))
+            .map(ConfiguredItemStore::Local)
+            .map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("local item store unavailable: {error:?}"),
+                )
+            }),
+        "sqlite" => {
+            #[cfg(feature = "sqlite-provider")]
+            {
+                if unsafe { libc::geteuid() } != expected_owner_uid {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "SQLite item provider requires the configured owner identity",
+                    ));
+                }
+                let sqlite_dir = state_dir.join("ozmafs-sqlite-v1");
+                ensure_private_item_store_directory(&sqlite_dir, expected_owner_uid)?;
+                ozmad::sqlite_item_store::SqliteItemStore::open(sqlite_dir.join("items.sqlite"))
+                    .map(ConfiguredItemStore::Sqlite)
+                    .map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("SQLite item store unavailable: {error:?}"),
+                        )
+                    })
+            }
+            #[cfg(not(feature = "sqlite-provider"))]
+            {
+                let _ = state_dir;
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "SQLite item provider was selected but this build lacks sqlite-provider",
+                ))
+            }
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported OzmaFS item provider",
+        )),
+    }
+}
+
+#[cfg(feature = "sqlite-provider")]
+fn ensure_private_item_store_directory(path: &Path, expected_owner_uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == expected_owner_uid
+                && metadata.mode() & 0o7777 == 0o700 =>
+        {
+            Ok(())
+        }
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SQLite item-store directory must be an owned private directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(path)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+            let metadata = std::fs::symlink_metadata(path)?;
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != expected_owner_uid
+                || metadata.mode() & 0o7777 != 0o700
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "created SQLite item-store directory is not private",
+                ));
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn read_ozmafs_provider_config(
+    config_path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<OzmaFsProviderConfig>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent = config_path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "OzmaFS config has no parent")
+    })?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == expected_owner_uid
+                && metadata.mode() & 0o022 == 0 => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "OzmaFS config directory must be owned and not group/world writable",
+            ))
+        }
+        Err(error) => return Err(error),
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = match options.open(config_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != expected_owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_OZMAFS_PROVIDER_CONFIG_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "OzmaFS config must be a bounded owned regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_OZMAFS_PROVIDER_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_OZMAFS_PROVIDER_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "OzmaFS config too large",
+        ));
+    }
+    let config: OzmaFsProviderConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid OzmaFS provider config: {error}"),
+        )
+    })?;
+    if config.format != 1 || !matches!(config.provider.as_str(), "local" | "sqlite") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported OzmaFS provider config format or provider",
+        ));
+    }
+    Ok(Some(config))
+}
+
+/// Activate the local log provider only when an explicit, root-owned config
+/// opts in. The store is opened before the listener is exposed; any config,
+/// lock, or recovery error leaves the caller without a provider.
+fn load_configured_log_store(
+    config_path: &Path,
+    state_path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<ozmad::ozma_log::LocalLogStore>> {
+    let Some(config) = read_log_store_config(config_path, expected_owner_uid)? else {
+        return Ok(None);
+    };
+    if !config.enabled {
+        return Ok(None);
+    }
+    if unsafe { libc::geteuid() } != expected_owner_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "configured local log provider requires the configured owner identity",
+        ));
+    }
+    ozmad::ozma_log::LocalLogStore::open(state_path, config.retention_per_stream)
+        .map(Some)
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("log store unavailable: {error:?}"),
+            )
+        })
+}
+
+fn read_log_store_config(
+    config_path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<LogStoreConfig>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent_path = config_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "log config has no parent"))?;
+    match std::fs::symlink_metadata(parent_path) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == expected_owner_uid
+                && metadata.mode() & 0o022 == 0 => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "log config directory must be owned and not group/world writable",
+            ))
+        }
+        Err(error) => return Err(error),
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = match options.open(config_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != expected_owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_LOG_STORE_CONFIG_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "log config must be a bounded owned regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_LOG_STORE_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_LOG_STORE_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "log config too large",
+        ));
+    }
+    let config: LogStoreConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid log config: {error}"),
+        )
+    })?;
+    if config.format != 1 || config.retention_per_stream == 0 || config.retention_per_stream > 256 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported log config format or retention limit",
+        ));
+    }
+    Ok(Some(config))
+}
+
+fn read_public_http_origins_config(
+    config_path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<Vec<ozmad::ozmafs_http::PublicHttpOrigin>>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent_path = config_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "public HTTP config has no parent",
+        )
+    })?;
+    match std::fs::symlink_metadata(parent_path) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == expected_owner_uid
+                && metadata.mode() & 0o022 == 0 => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "public HTTP config directory must be owned and not group/world writable",
+            ))
+        }
+        Err(error) => return Err(error),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = match options.open(config_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != expected_owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_PUBLIC_HTTP_ORIGINS_CONFIG_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "public HTTP config must be a bounded owned regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_PUBLIC_HTTP_ORIGINS_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PUBLIC_HTTP_ORIGINS_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "public HTTP config too large",
+        ));
+    }
+    let config: PublicHttpOriginsConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid public HTTP config: {error}"),
+        )
+    })?;
+    if config.format != 1 || config.origins.is_empty() || config.origins.len() > 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported public HTTP config format or origin count",
+        ));
+    }
+    let mut origins = Vec::with_capacity(config.origins.len());
+    for entry in config.origins {
+        let origin =
+            ozmad::ozmafs_http::PublicHttpOrigin::new(entry.id, entry.origin, entry.search_path)
+                .map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid public HTTP origin or search path",
+                    )
+                })?;
+        if origins
+            .iter()
+            .any(|prior: &ozmad::ozmafs_http::PublicHttpOrigin| prior.id() == origin.id())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "duplicate public HTTP origin id",
+            ));
+        }
+        origins.push(origin);
+    }
+    Ok(Some(origins))
+}
+
+fn load_configured_workload_backend() -> io::Result<Option<native_process::NativeProcessBackend>> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::Path;
+
+    let Some(config) = read_native_backend_config(Path::new(WORKLOAD_BACKEND_CONFIG), 0)? else {
+        return Ok(None);
+    };
+    if !config.enabled {
+        return Ok(None);
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "configured native workload backend requires root",
+        ));
+    }
+
+    let mut registry = native_process::ArtifactRegistry::new(0);
+    for artifact in config.artifacts {
+        let registered = native_process::RegisteredArtifact::new(
+            artifact.digest,
+            artifact.executable,
+            artifact.arguments,
+            artifact.environment,
+        )
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        registered
+            .verify(0)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        registry
+            .register(registered)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    }
+
+    let state_dir = Path::new(WORKLOAD_BACKEND_STATE);
+    ensure_trusted_state_directory(state_dir)?;
+    let state_metadata = std::fs::symlink_metadata(state_dir)?;
+    if !state_metadata.is_dir()
+        || state_metadata.file_type().is_symlink()
+        || state_metadata.uid() != 0
+        || state_metadata.mode() & 0o022 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "native workload state directory must be a private root-owned directory",
+        ));
+    }
+    std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700))?;
+    let uid_allocator = ozmad::cgroup_v2::WorkloadUidAllocator::open(
+        state_dir.join("uid-assignments.json"),
+        config.uid_range.start,
+        config.uid_range.end,
+        0,
+    )?;
+    let manager =
+        ozmad::cgroup_v2::CgroupManager::open_delegated("/sys/fs/cgroup/ozma-workloads", 0)?;
+    native_process::NativeProcessBackend::open_with_cgroups(
+        state_dir.join("native-journal.json"),
+        registry,
+        manager,
+        uid_allocator,
+        config.limits,
+    )
+    .map(Some)
+    .map_err(|error| io::Error::other(error.to_string()))
+}
+
+fn load_runtime_admission(
+    state_dir: &Path,
+) -> Option<ozmad::admission::LocalAdmissionController<ozmad::broker_runtime::RuntimeMonotonicClock>>
+{
+    use ozmad::admission::{CapacityObservation, EnforcementStrength, ResourceDimension};
+    use std::collections::BTreeMap;
+
+    let observer = ozmad::linux_resource_observer::CgroupV2ResourceObserver::new(
+        "/sys/fs/cgroup/ozma-workloads",
+        0,
+    );
+    // Configured budgets are bounded operator policy ceilings, not an
+    // estimate of remaining host headroom. The observer applies/readbacks
+    // them only beneath a validated delegated cgroup-v2 subtree.
+    let observed = observer.apply_budget_config(RESOURCE_BUDGET_CONFIG, 0);
+    let required = [
+        ResourceDimension::CpuMillis,
+        ResourceDimension::MemoryBytes,
+        ResourceDimension::ProcessCount,
+    ];
+    if !required.iter().all(|dimension| {
+        observed.resources.get(dimension).is_some_and(|reading| {
+            matches!(reading.capacity, CapacityObservation::Known(_))
+                && reading.enforcement == EnforcementStrength::Hard
+        })
+    }) {
+        eprintln!("ozmad: resource budget or cgroup observation unavailable; app workload admission denied");
+        return None;
+    }
+
+    let enforcement = observed
+        .resources
+        .iter()
+        .map(|(dimension, reading)| (*dimension, reading.enforcement))
+        .collect::<BTreeMap<_, _>>();
+    let mut controller = match ozmad::admission::LocalAdmissionController::open_persistent(
+        state_dir.join("admission-v1.json"),
+        ozmad::broker_runtime::RuntimeMonotonicClock::new(),
+        enforcement,
+    ) {
+        Ok(controller) => controller,
+        Err(error) => {
+            eprintln!("ozmad: durable workload admission unavailable; app workload admission denied: {error}");
+            return None;
+        }
+    };
+    let observations = [
+        ResourceDimension::CpuMillis,
+        ResourceDimension::MemoryBytes,
+        ResourceDimension::ProcessCount,
+        ResourceDimension::StorageBytes,
+    ]
+    .into_iter()
+    .map(|dimension| {
+        let capacity = observed
+            .resources
+            .get(&dimension)
+            .map(|reading| reading.capacity)
+            .unwrap_or(CapacityObservation::Unknown(
+                ozmad::admission::UnknownCapacityReason::NotObserved,
+            ));
+        (dimension, capacity)
+    })
+    .collect();
+    let revision = controller.revision();
+    if let Err(error) = controller.update_observations(revision, observations) {
+        eprintln!("ozmad: workload observation persistence failed; app workload admission denied: {error}");
+        return None;
+    }
+    controller
+        .snapshot()
+        .ok()
+        .filter(|snapshot| {
+            required.iter().all(|dimension| {
+                matches!(
+                    snapshot.observed.get(dimension),
+                    Some(CapacityObservation::Known(_))
+                ) && snapshot.enforcement.get(dimension) == Some(&EnforcementStrength::Hard)
+            })
+        })
+        .map(|_| controller)
+}
+
+fn read_native_backend_config(
+    config_path: &std::path::Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<NativeBackendConfig>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let parent_path = config_path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "config path has no parent"))?;
+    match std::fs::symlink_metadata(parent_path) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == expected_owner_uid
+                && metadata.mode() & 0o022 == 0 => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "workload config directory must be root-owned and not group/world writable",
+            ))
+        }
+        Err(error) => return Err(error),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = match options.open(config_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != expected_owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_WORKLOAD_BACKEND_CONFIG_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "workload config must be a bounded root-owned regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_WORKLOAD_BACKEND_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_WORKLOAD_BACKEND_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "workload config too large",
+        ));
+    }
+    let config: NativeBackendConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid workload config: {error}"),
+        )
+    })?;
+    if config.format != 1 || config.artifacts.is_empty() || config.artifacts.len() > 128 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported workload config format or artifact count",
+        ));
+    }
+    config
+        .limits
+        .validate()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let start = config.uid_range.start;
+    let end = config.uid_range.end;
+    if start < 10_000
+        || end < start
+        || end == u32::MAX
+        || (start..=end).contains(&65_534)
+        || end as u64 - start as u64 > 65_535
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid reserved workload UID/GID range",
+        ));
+    }
+    Ok(Some(config))
+}
+
+fn ensure_trusted_state_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Supervisor state directory must be absolute",
+        ));
+    }
+    let owner_uid = unsafe { libc::geteuid() };
+    let mut current = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => current.push(name),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Supervisor state path must not contain parent or prefix components",
+                ))
+            }
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(metadata)
+                if metadata.is_dir()
+                    && !metadata.file_type().is_symlink()
+                    && metadata.uid() == owner_uid
+                    && metadata.mode() & 0o022 == 0 => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Supervisor state path contains an untrusted directory",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.mode(0o700);
+                builder.create(&current)?;
+                let metadata = std::fs::symlink_metadata(&current)?;
+                if !metadata.is_dir()
+                    || metadata.file_type().is_symlink()
+                    || metadata.uid() != owner_uid
+                    || metadata.mode() & 0o022 != 0
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "created Supervisor state directory is unsafe",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn run_supervisor() -> io::Result<()> {
     let state_dir = env::var("OZMA_STATE_DIR").unwrap_or_else(|_| "/var/lib/ozma".into());
-    std::fs::create_dir_all(&state_dir)?;
+    ensure_trusted_state_directory(Path::new(&state_dir))?;
+    #[cfg(feature = "qemu-smoke")]
+    if let Some(report) = qemu_update_transaction::apply_fallback_outcome_from_root_policy()? {
+        eprintln!(
+            "ozmad: update transaction fallback active={} rejected_trial={} attempt={} revision={}",
+            report.active_generation,
+            report.trial_outcome.generation_id,
+            report.trial_outcome.boot_attempt_id,
+            report.journal_revision,
+        );
+    }
+    let workload_store_path = Path::new(&state_dir).join("workloads-v1.json");
+    let mut workload_store = workload::LocalWorkloadStore::open(workload_store_path)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let desired_workloads = workload_store.snapshot().iter().count();
+    // The backend is selected only by root-owned configuration. App-owned
+    // desired records are never startup-reconciled; broker admission handles
+    // targeted mutations only when a verified capacity budget is also ready.
+    let (mut workload_backend, workload_backend_name, native_backend_selected): (
+        Box<dyn workload::WorkloadBackend + Send>,
+        &'static str,
+        bool,
+    ) = match load_configured_workload_backend() {
+        Ok(Some(backend)) => (Box::new(backend), "native_process_cgroup_v2", true),
+        Ok(None) => (
+            Box::new(workload::UnavailableBackend),
+            "unconfigured",
+            false,
+        ),
+        Err(error) => {
+            eprintln!("ozmad: workload backend config rejected; launches disabled: {error}");
+            (
+                Box::new(workload::UnavailableBackend),
+                "configuration_rejected",
+                false,
+            )
+        }
+    };
+    if let Err(error) =
+        workload::reconcile_system_owned_once(&mut workload_store, &mut *workload_backend)
+    {
+        // Desired state remains durable. Until a backend advertises every
+        // hard requirement, reconciliation records a denial and performs
+        // no launch.
+        eprintln!("ozmad: workload reconcile deferred: {error}");
+    }
+    if !workload_store.snapshot().all_system_owned() {
+        eprintln!(
+            "ozmad: app-owned desired work is held for authenticated admission reconciliation"
+        );
+    }
     match seed::read_seed() {
         Ok(seed) => {
             let summary = seed::ProvisioningSummary::from(&seed);
@@ -217,16 +1348,336 @@ fn run_supervisor() -> io::Result<()> {
         );
     }
     println!(
-        "ozmad: reconcile generation={} workloads={}",
-        state.supervisor_generation,
-        state.workloads.len()
+        "ozmad: reconcile generation={} desired_workloads={} workload_backend={workload_backend_name}",
+        state.supervisor_generation, desired_workloads,
     );
     io::stdout().flush()?;
 
-    // The first vertical slice keeps the main loop alive and emits a stable
-    // health/reconcile record. Workload backends are deliberately not implied.
+    // The runtime listener composes health, settings, and workload routes with
+    // the durable session registry. A root-owned optional app catalog may
+    // populate it through the recovered launcher; missing or rejected config
+    // disables app sessions while keeping health available.
+    let listener_shutdown = Arc::new(AtomicBool::new(false));
+    let listener_thread_shutdown = Arc::clone(&listener_shutdown);
+    let (listener_status_tx, listener_status_rx) = std::sync::mpsc::channel();
+    let listener_generation = state.supervisor_generation;
+    let state_dir_for_listener = state_dir.clone();
+    let listener_spawn = thread::Builder::new()
+        .name("ozmad-local-broker".into())
+        .spawn(move || {
+            let mut admission = if native_backend_selected {
+                load_runtime_admission(Path::new(&state_dir_for_listener))
+            } else {
+                None
+            };
+            let settings_instance_continuity = match
+                ozmad::broker_runtime::load_settings_continuity_policy(
+                    Path::new(SETTINGS_CONTINUITY_POLICY_CONFIG),
+                    0,
+                ) {
+                Ok(enabled) => enabled,
+                Err(error) => {
+                    eprintln!("ozmad-broker: Core settings continuity policy rejected; keeping continuity disabled: {error}");
+                    false
+                }
+            };
+            let session_path = Path::new(&state_dir_for_listener).join("app-sessions-v1.json");
+            let sessions = match ozmad::app_session::SessionAuthority::open_durable(
+                &session_path,
+                unsafe { libc::geteuid() },
+            ) {
+                Ok(sessions) => sessions,
+                Err(error) => {
+                    eprintln!("ozmad-broker: durable app registry unavailable; app routes remain denied: {error:?}");
+                    ozmad::app_session::SessionAuthority::unavailable()
+                }
+            };
+            let settings_path = Path::new(&state_dir_for_listener).join("private-settings-v1.json");
+            let mut settings = match ozmad::private_settings::PrivateSettingsStore::open(settings_path) {
+                Ok(settings) => settings,
+                Err(error) => {
+                    eprintln!("ozmad-broker: private settings provider unavailable; retaining health-only listener: {error:?}");
+                    sessions.disable();
+                    if let Err(error) = broker_health::run_local_health_listener(
+                        &listener_thread_shutdown,
+                        listener_generation,
+                        desired_workloads,
+                        workload_backend_name,
+                    ) {
+                        let _ = listener_status_tx.send(error.to_string());
+                    }
+                    return;
+                }
+            };
+            let mut item_store = None;
+            #[cfg(feature = "sqlite-provider")]
+            let mut sqlite_item_store = None;
+            match load_configured_item_store(
+                Path::new(OZMAFS_PROVIDER_CONFIG),
+                Path::new(&state_dir_for_listener),
+                unsafe { libc::geteuid() },
+            ) {
+                Ok(ConfiguredItemStore::Local(store)) => item_store = Some(store),
+                #[cfg(feature = "sqlite-provider")]
+                Ok(ConfiguredItemStore::Sqlite(store)) => sqlite_item_store = Some(store),
+                Err(error) => {
+                    eprintln!("ozmad-broker: OzmaFS item provider unavailable; item routes remain unavailable: {error}");
+                }
+            }
+            let lease_state_path = Path::new(&state_dir_for_listener).join("ozmafs-leases-v1");
+            let durable_open_leases =
+                match ozmad::ozmafs::DurableOpenLeaseManager::open(lease_state_path, 1024) {
+                    Ok(manager) => Some(Arc::new(Mutex::new(manager))),
+                    Err(error) => {
+                        eprintln!("ozmad-broker: durable open-lease provider unavailable; lease access remains unavailable: {error:?}");
+                        None
+                    }
+                };
+            #[cfg(feature = "sqlite-provider")]
+            let sqlite_open_leases = if sqlite_item_store.is_some() {
+                match ozmad::sqlite_item_store::SqliteOpenLeaseManager::new(1024) {
+                    Ok(manager) => Some(Arc::new(Mutex::new(manager))),
+                    Err(error) => {
+                        eprintln!("ozmad-broker: SQLite open-lease manager unavailable; SQLite lease routes remain unavailable: {error:?}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let residency_cache = if item_store.is_some() {
+                match ozmad::ozmafs_residency::LocalResidencyCache::new(
+                    64 * 1024 * 1024,
+                    16 * 1024 * 1024,
+                    1024,
+                ) {
+                    Ok(cache) => Some(Arc::new(Mutex::new(cache))),
+                    Err(error) => {
+                        eprintln!("ozmad-broker: local residency cache unavailable: {error:?}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let collaboration_sessions = match ozmad::ozmafs_collaboration::CollaborationSessions::new(256) {
+                Ok(sessions) => Some(Arc::new(Mutex::new(sessions))),
+                Err(error) => {
+                    eprintln!("ozmad-broker: FS7 session provider unavailable: {error:?}");
+                    None
+                }
+            };
+            let mut collaboration_capabilities_ready =
+                item_store.is_some() && collaboration_sessions.is_some();
+            let mut log_store = match load_configured_log_store(
+                Path::new(LOG_STORE_CONFIG),
+                Path::new(LOG_STORE_STATE),
+                0,
+            ) {
+                Ok(store) => store,
+                Err(error) => {
+                    eprintln!("ozmad-broker: local log provider unavailable; log routes remain unavailable: {error}");
+                    None
+                }
+            };
+            let configured_generation = match load_configured_generation_management(
+                Path::new(GENERATION_MANAGEMENT_CONFIG),
+                Path::new(GENERATION_MANAGEMENT_STATE),
+                0,
+            ) {
+                Ok(configured) => configured,
+                Err(error) => {
+                    eprintln!("ozmad-broker: generation-management provider unavailable; routes remain unavailable: {error}");
+                    None
+                }
+            };
+            let (mut generation_manager, generation_policy) = match configured_generation {
+                Some((manager, grant)) => (Some(manager), Some(
+                    ozmad::broker_runtime::RuntimeGenerationPolicy::from_local_grant(grant),
+                )),
+                None => (None, None),
+            };
+            let mut status_handler = match load_configured_status_provider(
+                Path::new(STATUS_PROFILE_CONFIG),
+                unsafe { libc::geteuid() },
+            ) {
+                Ok(Some((snapshot, max_age_ms))) => {
+                    let policy = ozmad::broker_runtime::RuntimeStatusPolicy::new(
+                        snapshot.profile.clone(),
+                    );
+                    match ozmad::status_broker::StatusProfileBrokerService::new(
+                        policy,
+                        snapshot,
+                        max_age_ms,
+                    ) {
+                        Ok(handler) => Some(handler),
+                        Err(error) => {
+                            eprintln!("ozmad-broker: status provider config invalid; status route unavailable: {error:?}");
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("ozmad-broker: status provider unavailable: {error}");
+                    None
+                }
+            };
+            let mut public_http_handler = match read_public_http_origins_config(
+                Path::new(PUBLIC_HTTP_ORIGINS_CONFIG),
+                unsafe { libc::geteuid() },
+            ) {
+                Ok(Some(origins)) => {
+                    match ozmad::broker_runtime::RuntimePublicHttpPolicy::new(origins) {
+                        Ok(policy) => match ozmad::ozmafs_http::PublicHttpBroker::new(
+                            policy,
+                            Duration::from_secs(10),
+                        ) {
+                            Ok(handler) => Some(handler),
+                            Err(error) => {
+                                eprintln!("ozmad-broker: public HTTP provider config rejected: {error:?}");
+                                None
+                            }
+                        },
+                        Err(error) => {
+                            eprintln!("ozmad-broker: public HTTP origin policy invalid; routes unavailable: {error:?}");
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("ozmad-broker: public HTTP provider unavailable; routes remain unavailable: {error}");
+                    None
+                }
+            };
+            if let Some(manager) = durable_open_leases.as_ref() {
+                if let Err(error) = sessions.attach_durable_open_leases(Arc::clone(manager)) {
+                    eprintln!("ozmad-broker: could not attach durable open-lease revocation hook: {error:?}");
+                    sessions.disable();
+                }
+            }
+            #[cfg(feature = "sqlite-provider")]
+            if let Some(manager) = sqlite_open_leases.as_ref() {
+                if let Err(error) = sessions.attach_sqlite_open_leases(Arc::clone(manager)) {
+                    eprintln!("ozmad-broker: could not attach SQLite open-lease revocation hook: {error:?}");
+                    sessions.disable();
+                }
+            }
+            if let Some(cache) = residency_cache.as_ref() {
+                if let Err(error) = sessions.attach_residency_cache(Arc::clone(cache)) {
+                    eprintln!("ozmad-broker: could not attach residency-cache revocation hook: {error:?}");
+                    sessions.disable();
+                }
+            }
+            if let Some(collaboration) = collaboration_sessions.as_ref() {
+                if let Err(error) = sessions.attach_collaboration_sessions(Arc::clone(collaboration)) {
+                    eprintln!("ozmad-broker: could not attach FS7 session revocation hook: {error:?}");
+                    sessions.disable();
+                    collaboration_capabilities_ready = false;
+                }
+            }
+            // Startup loads a root-only catalog only after the broker's
+            // settings provider is ready, then activates explicit autostart
+            // entries. Any config/recovery/launch failure disables app
+            // sessions while leaving the health listener alive.
+            let mut app_host = match ozmad::runtime_app_host::RuntimeAppHost::<
+                ozmad::runtime_app_host::CatalogLaunchPolicy,
+            >::load_system_with_provider_capabilities_and_services(
+                sessions.clone(),
+                native_backend_selected && admission.is_some(),
+                log_store.is_some(),
+                collaboration_capabilities_ready,
+                generation_manager.is_some(),
+                status_handler.is_some(),
+                public_http_handler.is_some(),
+            )
+            {
+                Ok(host) => host,
+                Err(error) => {
+                    eprintln!("ozmad-broker: app host initialization failed; app routes disabled: {error}");
+                    sessions.disable();
+                    ozmad::runtime_app_host::RuntimeAppHost::<
+                        ozmad::runtime_app_host::CatalogLaunchPolicy,
+                    >::disabled_with_session_authority(sessions)
+                }
+            };
+            let result = ozmad::broker_runtime::run_local_runtime_listener(
+                &listener_thread_shutdown,
+                ozmad::broker_runtime::RuntimeListenerConfig {
+                    generation: listener_generation,
+                    desired_workloads,
+                    workload_backend: workload_backend_name,
+                    owner_uid: unsafe { libc::geteuid() },
+                    sessions: app_host.session_authority(),
+                    settings_instance_continuity,
+                },
+                &mut workload_store,
+                &mut settings,
+                ozmad::broker_runtime::RuntimeOzmaFs {
+                    item_store: item_store.as_mut(),
+                    #[cfg(feature = "sqlite-provider")]
+                    sqlite_item_store: sqlite_item_store.as_mut(),
+                    #[cfg(feature = "sqlite-provider")]
+                    sqlite_open_leases: sqlite_open_leases.clone(),
+                    log_store: log_store.as_mut(),
+                    open_leases: durable_open_leases.clone(),
+                    residency_cache: residency_cache.clone(),
+                    collaboration_sessions: collaboration_sessions.clone(),
+                    generation_manager: generation_manager.as_mut(),
+                    generation_policy: generation_policy.as_ref().map(|policy| {
+                        policy as &dyn ozmad::broker_services::GenerationManagementAccessPolicy<
+                            ozmad::broker_runtime::RuntimeContext,
+                        >
+                    }),
+                    status_handler: status_handler.as_mut().map(|handler| {
+                        handler as &mut dyn ozmad::broker::RequestHandler<
+                            ozmad::broker_runtime::RuntimeContext,
+                        >
+                    }),
+                    http_items_handler: public_http_handler.as_mut().map(|handler| {
+                        handler as &mut dyn ozmad::broker::RequestHandler<
+                            ozmad::broker_runtime::RuntimeContext,
+                        >
+                    }),
+                },
+                admission.as_mut(),
+                if native_backend_selected {
+                    Some(&mut *workload_backend)
+                } else {
+                    None
+                },
+            );
+            if let Err(error) = result {
+                let _ = listener_status_tx.send(error.to_string());
+            }
+            if let Err(error) = app_host.shutdown(Duration::from_secs(2)) {
+                eprintln!("ozmad-broker: app host shutdown incomplete: {error}");
+            }
+        });
+    if let Err(error) = listener_spawn {
+        eprintln!("ozmad-broker: health listener thread unavailable: {error}");
+    }
+
+    let mut listener_unavailable = false;
     loop {
         thread::sleep(Duration::from_secs(1));
+        if listener_unavailable {
+            continue;
+        }
+        match listener_status_rx.try_recv() {
+            Ok(error) => {
+                listener_shutdown.store(true, std::sync::atomic::Ordering::Release);
+                eprintln!("ozmad-broker: local listener unavailable: {error}");
+                listener_unavailable = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                listener_shutdown.store(true, std::sync::atomic::Ordering::Release);
+                eprintln!("ozmad-broker: local listener exited unexpectedly");
+                listener_unavailable = true;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
     }
 }
 
@@ -327,13 +1778,48 @@ fn mount_early_filesystems() -> io::Result<()> {
 }
 
 fn ensure_cgroup_root() -> io::Result<()> {
-    std::fs::create_dir_all("/sys/fs/cgroup")?;
-    let controllers = std::fs::read_to_string("/sys/fs/cgroup/cgroup.controllers")?;
-    if controllers.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "cgroup v2 has no available controllers",
-        ));
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    std::fs::create_dir_all(root)?;
+    let path = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in cgroup path"))?;
+    const CGROUP2_SUPER_MAGIC: libc::c_long = 0x6367_7270;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: path and stat point to valid NUL-terminated/input and writable storage.
+    if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ENOTSUP) && error.raw_os_error() != Some(libc::EINVAL)
+        {
+            return Err(error);
+        }
+    }
+    if stat.f_type as libc::c_long != CGROUP2_SUPER_MAGIC {
+        let source = CString::new("cgroup2").unwrap();
+        let fs_type = CString::new("cgroup2").unwrap();
+        // SAFETY: all C strings are NUL-terminated and mount accepts a null data pointer.
+        let mounted = unsafe {
+            libc::mount(
+                source.as_ptr(),
+                path.as_ptr(),
+                fs_type.as_ptr(),
+                (libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC) as libc::c_ulong,
+                std::ptr::null(),
+            )
+        };
+        if mounted != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Verify the mount actually exposes the v2 control interface.
+        if !root.join("cgroup.controllers").is_file()
+            || !root.join("cgroup.procs").is_file()
+            || !root.join("cgroup.subtree_control").is_file()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mounted cgroup filesystem lacks v2 control files",
+            ));
+        }
     }
     Ok(())
 }
@@ -440,6 +1926,469 @@ mod tests {
             load_state(path.to_str().unwrap()).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn write_backend_config(dir: &std::path::Path, contents: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("workload-backend.json");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    fn write_log_store_config(dir: &std::path::Path, contents: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("log-store.json");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    fn write_ozmafs_provider_config(dir: &std::path::Path, contents: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("ozmafs-provider.json");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    #[test]
+    fn ozmafs_provider_config_is_root_scoped_opt_in_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("ozmafs-provider-config");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = unsafe { libc::geteuid() };
+        let state_dir = dir.join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let missing = dir.join("missing.json");
+        assert!(matches!(
+            load_configured_item_store(&missing, &state_dir, owner).unwrap(),
+            ConfiguredItemStore::Local(_)
+        ));
+        assert!(state_dir.join("ozmafs-items-v1").is_dir());
+        assert!(!state_dir.join("ozmafs-sqlite-v1").exists());
+
+        let sqlite = write_ozmafs_provider_config(&dir, r#"{"format":1,"provider":"sqlite"}"#);
+        #[cfg(feature = "sqlite-provider")]
+        {
+            let store = load_configured_item_store(&sqlite, &state_dir, owner).unwrap();
+            assert!(matches!(store, ConfiguredItemStore::Sqlite(_)));
+            assert!(state_dir.join("ozmafs-sqlite-v1/items.sqlite").is_file());
+        }
+        #[cfg(not(feature = "sqlite-provider"))]
+        {
+            assert_eq!(
+                load_configured_item_store(&sqlite, &state_dir, owner)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::Unsupported
+            );
+            assert!(!state_dir.join("ozmafs-sqlite-v1").exists());
+        }
+
+        assert_eq!(
+            read_ozmafs_provider_config(&sqlite, owner.wrapping_add(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let malformed = write_ozmafs_provider_config(&dir, r#"{"format":1,"provider":"unknown"}"#);
+        assert_eq!(
+            load_configured_item_store(&malformed, &state_dir, owner)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let writable = write_ozmafs_provider_config(&dir, r#"{"format":1,"provider":"local"}"#);
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            read_ozmafs_provider_config(&writable, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn write_public_http_origins_config(
+        dir: &std::path::Path,
+        contents: &str,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("public-http-origins.json");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    fn write_status_profile_config(dir: &std::path::Path, contents: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("status-profile.json");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    #[test]
+    fn status_provider_config_is_opt_in_bounded_and_root_scoped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("status-profile-config");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = unsafe { libc::geteuid() };
+        let missing = dir.join("missing.json");
+        assert!(load_configured_status_provider(&missing, owner)
+            .unwrap()
+            .is_none());
+
+        let disabled = write_status_profile_config(
+            &dir,
+            r#"{"format":1,"enabled":false,"profile":"org.ozma.indicators/1","generation":4,"sequence":9,"captured_at_ms":1000,"flags_v1":[5],"max_age_ms":300000}"#,
+        );
+        assert!(load_configured_status_provider(&disabled, owner)
+            .unwrap()
+            .is_none());
+
+        let enabled = write_status_profile_config(
+            &dir,
+            r#"{"format":1,"enabled":true,"profile":"org.ozma.indicators/1","generation":4,"sequence":9,"captured_at_ms":1000,"flags_v1":[5],"max_age_ms":300000}"#,
+        );
+        let (snapshot, max_age) = load_configured_status_provider(&enabled, owner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.profile, "org.ozma.indicators/1");
+        assert_eq!((snapshot.generation, snapshot.sequence), (4, 9));
+        assert_eq!(snapshot.flags_v1, vec![5]);
+        assert_eq!(max_age, 300_000);
+        assert!(read_status_profile_config(&enabled, owner.wrapping_add(1)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn status_provider_config_rejects_reserved_flags_and_unknown_fields() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("status-profile-invalid-config");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = unsafe { libc::geteuid() };
+        let invalid_flags = write_status_profile_config(
+            &dir,
+            r#"{"format":1,"enabled":true,"profile":"org.ozma.indicators/1","generation":4,"sequence":9,"captured_at_ms":1000,"flags_v1":[13],"max_age_ms":300000}"#,
+        );
+        assert!(read_status_profile_config(&invalid_flags, owner).is_err());
+        let unknown = write_status_profile_config(
+            &dir,
+            r#"{"format":1,"enabled":true,"profile":"org.ozma.indicators/1","generation":4,"sequence":9,"captured_at_ms":1000,"flags_v1":[5],"max_age_ms":300000,"caller":"app"}"#,
+        );
+        assert!(read_status_profile_config(&unknown, owner).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn write_generation_management_config(
+        dir: &std::path::Path,
+        contents: &str,
+    ) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("generation-management.json");
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
+    #[test]
+    fn generation_management_runtime_config_is_opt_in_root_scoped_and_never_resets_lost_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("generation-management-config");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let etc = dir.join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        std::fs::set_permissions(&etc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let owner = unsafe { libc::geteuid() };
+        let owner_name = format!("owner:test-{owner}");
+        let app_instance = format!("test.app.instance-{owner}");
+        let state_dir = dir.join("var/lib/ozma");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = state_dir.join("generation-management-v1/receipts.json");
+        let missing = etc.join("missing.json");
+        assert!(
+            load_configured_generation_management(&missing, &state, owner)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!state.exists());
+
+        let config = |enabled: bool| {
+            format!(
+                r#"{{"format":1,"enabled":{enabled},"owner":"{owner_name}","app_instance":"{app_instance}","initial_generation":4,"plan_revision":"plan-1","disposition":"cutover"}}"#
+            )
+        };
+        let disabled = write_generation_management_config(&etc, &config(false));
+        assert!(
+            load_configured_generation_management(&disabled, &state, owner)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!state.exists());
+        assert_eq!(
+            read_generation_management_config(&disabled, owner.wrapping_add(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let enabled = write_generation_management_config(&etc, &config(true));
+        let (manager, grant) = load_configured_generation_management(&enabled, &state, owner)
+            .unwrap()
+            .expect("explicit root-owned config enables the local provider");
+        assert_eq!(manager.generation(), 4);
+        assert_eq!(manager.selected_plan(), "plan-1");
+        assert_eq!(
+            grant.disposition,
+            ozmad::generation_management::EffectDisposition::Cutover
+        );
+        assert!(state.is_file());
+        drop(manager);
+        std::fs::remove_file(&state).unwrap();
+        assert!(load_configured_generation_management(&enabled, &state, owner).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_log_store_config_is_explicit_strict_and_single_writer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("log-store-config");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = unsafe { libc::geteuid() };
+        let state = dir.join("state");
+
+        let missing = dir.join("missing.json");
+        assert!(load_configured_log_store(&missing, &state, owner)
+            .unwrap()
+            .is_none());
+        assert!(!state.exists());
+
+        let disabled = write_log_store_config(
+            &dir,
+            r#"{"format":1,"enabled":false,"retention_per_stream":8}"#,
+        );
+        assert!(load_configured_log_store(&disabled, &state, owner)
+            .unwrap()
+            .is_none());
+        assert!(!state.exists());
+
+        let unknown = write_log_store_config(
+            &dir,
+            r#"{"format":1,"enabled":true,"retention_per_stream":8,"fallback":true}"#,
+        );
+        assert_eq!(
+            load_configured_log_store(&unknown, &state, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            read_log_store_config(&unknown, owner.wrapping_add(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let writable = write_log_store_config(
+            &dir,
+            r#"{"format":1,"enabled":true,"retention_per_stream":8}"#,
+        );
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            load_configured_log_store(&writable, &state, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.join("log-store-link.json");
+            symlink(&writable, &link).unwrap();
+            assert!(read_log_store_config(&link, owner).is_err());
+        }
+
+        let invalid_retention = write_log_store_config(
+            &dir,
+            r#"{"format":1,"enabled":true,"retention_per_stream":257}"#,
+        );
+        assert_eq!(
+            read_log_store_config(&invalid_retention, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        write_log_store_config(
+            &dir,
+            r#"{"format":1,"enabled":true,"retention_per_stream":8}"#,
+        );
+
+        let store = load_configured_log_store(&writable, &state, owner)
+            .unwrap()
+            .expect("explicit enabled config opens the provider before serving");
+        assert!(state.join("writer.lock").is_file());
+        assert!(load_configured_log_store(&writable, &state, owner).is_err());
+        drop(store);
+        let reopened = load_configured_log_store(&writable, &state, owner).unwrap();
+        assert!(reopened.is_some());
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn public_http_origins_config_is_root_scoped_and_rejects_authority_fields() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = unique_test_dir("public-http-origins-config");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = unsafe { libc::geteuid() };
+        assert!(
+            read_public_http_origins_config(&dir.join("missing.json"), owner)
+                .unwrap()
+                .is_none()
+        );
+
+        let valid = write_public_http_origins_config(
+            &dir,
+            r#"{"format":1,"origins":[{"id":"docs","origin":"https://docs.example.test","search_path":"/search"}]}"#,
+        );
+        let origins = read_public_http_origins_config(&valid, owner)
+            .unwrap()
+            .unwrap();
+        assert_eq!(origins.len(), 1);
+        assert_eq!(origins[0].id(), "docs");
+        assert!(read_public_http_origins_config(&valid, owner.wrapping_add(1)).is_err());
+
+        let unknown = write_public_http_origins_config(
+            &dir,
+            r#"{"format":1,"origins":[{"id":"docs","origin":"https://docs.example.test","search_path":"/search","token":"secret"}]}"#,
+        );
+        assert_eq!(
+            read_public_http_origins_config(&unknown, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let duplicate = write_public_http_origins_config(
+            &dir,
+            r#"{"format":1,"origins":[{"id":"docs","origin":"https://docs.example.test","search_path":null},{"id":"docs","origin":"https://other.example.test","search_path":null}]}"#,
+        );
+        assert_eq!(
+            read_public_http_origins_config(&duplicate, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let credentials = write_public_http_origins_config(
+            &dir,
+            r#"{"format":1,"origins":[{"id":"docs","origin":"https://user:password@docs.example.test","search_path":null}]}"#,
+        );
+        assert_eq!(
+            read_public_http_origins_config(&credentials, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let writable = write_public_http_origins_config(
+            &dir,
+            r#"{"format":1,"origins":[{"id":"docs","origin":"https://docs.example.test","search_path":null}]}"#,
+        );
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            read_public_http_origins_config(&writable, owner)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("public-http-link.json");
+        symlink(&writable, &link).unwrap();
+        assert!(read_public_http_origins_config(&link, owner).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn workload_backend_config_is_optional_but_strict_when_present() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("workload-backend-config");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let missing = dir.join("missing.json");
+        assert!(
+            read_native_backend_config(&missing, unsafe { libc::geteuid() })
+                .unwrap()
+                .is_none()
+        );
+
+        let valid = r#"{"format":1,"enabled":false,"uid_range":{"start":60000,"end":60999},"limits":{"cpu_quota_us":50000,"cpu_period_us":100000,"memory_max_bytes":67108864,"pids_max":8},"artifacts":[{"digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","executable":"/bin/true"}]}"#;
+        let path = write_backend_config(&dir, valid);
+        let parsed = read_native_backend_config(&path, unsafe { libc::geteuid() })
+            .unwrap()
+            .unwrap();
+        assert!(!parsed.enabled);
+        assert_eq!(parsed.artifacts.len(), 1);
+
+        let unknown = write_backend_config(
+            &dir,
+            &valid.replace("\"enabled\":false", "\"enabled\":false,\"fallback\":true"),
+        );
+        assert_eq!(
+            read_native_backend_config(&unknown, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let invalid_range = write_backend_config(
+            &dir,
+            &valid.replace("60000", "65530").replace("60999", "65540"),
+        );
+        assert_eq!(
+            read_native_backend_config(&invalid_range, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let writable = write_backend_config(&dir, valid);
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert_eq!(
+            read_native_backend_config(&writable, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_state_directory_walk_rejects_symlinks_before_creation() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = unique_test_dir("state-path-walk");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.join("link");
+        symlink(&real, &link).unwrap();
+        assert_eq!(
+            ensure_trusted_state_directory(&link.join("new-state"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(!real.join("new-state").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

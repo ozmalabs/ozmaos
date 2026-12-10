@@ -1,0 +1,225 @@
+{
+  "manifest_version": 1,
+  "profile_id": "ozmaos-qemu-dev-x86_64",
+  "classification": "development-only",
+  "qualification": "none",
+  "capabilities": [
+    {
+      "id": "pid1-supervisor-restart",
+      "status": "supported_with_limits",
+      "enforcement": "hard",
+      "evidence": "guest-tested",
+      "limitations": [
+        "QEMU only",
+        "restart threshold is fixed",
+        "no qualified boot recovery selector"
+      ]
+    },
+    {
+      "id": "durable-supervisor-state",
+      "status": "supported_with_limits",
+      "enforcement": "hard",
+      "evidence": "guest-tested",
+      "limitations": [
+        "tested on a QEMU ext4 virtual disk",
+        "process and VM restart only",
+        "physical power-loss durability is unqualified"
+      ]
+    },
+    {
+      "id": "reproducible-development-initramfs",
+      "status": "supported_with_limits",
+      "enforcement": "observed_only",
+      "evidence": "guest-tested",
+      "limitations": [
+        "development-only static binaries",
+        "uses an externally selected provisional kernel",
+        "no signed production update or recovery pipeline"
+      ]
+    },
+    {
+      "id": "workload-catalogue",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "model-tested",
+      "limitations": [
+        "startup performs one fail-closed reconciliation pass through an unavailable backend",
+        "there is no production workload mutation route or execution backend",
+        "desired and observed persistence is local-file process-crash evidence only"
+      ]
+    },
+    {
+      "id": "app-settings-and-workload-broker",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "native-host-tested",
+      "limitations": [
+        "the launcher and broker now accept a shared durable SessionAuthority, but runtime main does not instantiate the launcher or create app bindings",
+        "runtime settings policy grants no app capability; authenticated manifest policy is not integrated",
+        "host integration tests exercise listener, SO_PEERCRED, manually bound session policy, and settings operations; runtime path is host-checked but not guest-qualified",
+        "the trusted launcher remains library-only and is not connected to runtime session binding",
+        "portable-app envelope verification is caller-pinned and development/model-only; it does not establish production app identity or grant capabilities, and filesystem/network isolation is absent"
+      ]
+    },
+    {
+      "id": "local-health-diagnostics",
+      "status": "supported_with_limits",
+      "enforcement": "best_effort",
+      "evidence": "guest-tested",
+      "limitations": [
+        "owner-UID scoped Unix socket with mode 0600 under a private runtime directory",
+        "health fields only; no app identity or user data",
+        "does not qualify workload or settings APIs",
+        "QEMU boot readiness and host-side protocol exercise are recorded",
+        "owner-UID scope is not an Ozma app or session identity"
+      ]
+    },
+    {
+      "id": "workload-execution",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "guest-tested",
+      "limitations": [
+        "Supervisor selects the unavailable backend by default; a strict root-owned config can opt into the cgroup backend for system-owned records only",
+        "app-owned desired records remain denied until authenticated admission is integrated; broker submission does not configure this backend",
+        "runs only locally registered digest-verified artifacts with a persistent per-workload UID/GID allocator",
+        "no namespace, seccomp, filesystem, or network isolation; this is not a general sandbox",
+        "Broker Stop durably commits stopped desired state with CAS/replay and backend reconciliation remains asynchronous; runtime composes the routes but no launcher binds app sessions, so app lifecycle calls deny by default"
+      ]
+    },
+    {
+      "id": "local-resource-admission",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "model-tested",
+      "limitations": [
+        "bounded one-node journal preserves receipts and holds active reservations across restart",
+        "no authenticated caller, mesh lease authority, or kernel enforcement",
+        "recovered reservations remain held until explicitly released or revoked"
+      ]
+    },
+    {
+      "id": "mesh-membership-and-control",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "model-tested",
+      "limitations": [
+        "software node identity and request proof-of-possession are local foundations only",
+        "private key file has no hardware protection",
+        "no live mesh transport, grant delivery, certificate issuance, revocation, or authority integration"
+      ]
+    },
+    {
+      "id": "app-session-peer-binding-scaffold",
+      "status": "supported_with_limits",
+      "enforcement": "simulated",
+      "evidence": "guest-tested",
+      "limitations": [
+        "TrustedAppLauncher can share a cloneable durable SessionAuthority with RuntimeAuthorizer; it binds before releasing the exec barrier and revokes on stop/exit",
+        "runtime opens the durable registry but does not instantiate the launcher or provide trusted policy, so no runtime app bindings are created",
+        "peer UID/PID lifetime binding does not establish app identity by itself"
+      ]
+    },
+    {
+      "id": "broker-settings-workload-composition",
+      "status": "supported_with_limits",
+      "enforcement": "simulated",
+      "evidence": "model-tested",
+      "limitations": [
+        "host tests wire the handler through the real Unix listener, SO_PEERCRED, and manually bound policy; guest launcher probe validates process-bound grants separately",
+        "runtime now composes health, settings, and workload handlers behind the durable registry, but app routes deny by default because no runtime launcher binds sessions",
+        "runtime settings capability grants are disabled pending authenticated manifest policy; the new runtime composition has not been guest-qualified"
+      ]
+    },
+    {
+      "id": "pinned-enrollment-grant-verifier",
+      "status": "supported_with_limits",
+      "enforcement": "simulated",
+      "evidence": "model-tested",
+      "limitations": [
+        "verifies a grant only against a caller-pinned key",
+        "key provisioning, certificate issuance, and revocation freshness are absent",
+        "not connected to live mesh enrollment or transport"
+      ]
+    },
+    {
+      "id": "enrollment-grant-replay-journal",
+      "status": "supported_with_limits",
+      "enforcement": "best_effort",
+      "evidence": "model-tested",
+      "limitations": [
+        "single-writer private local journal bound to verifier-key fingerprint",
+        "process-crash persistence is modeled; power-loss behavior is unqualified",
+        "caller must supply a correctly provisioned authority key; no live mesh enrollment integration"
+      ]
+    },
+    {
+      "id": "cgroup-v2-resource-control-adapter",
+      "status": "supported_with_limits",
+      "enforcement": "best_effort",
+      "evidence": "guest-tested",
+      "limitations": [
+        "one provisional QEMU kernel accepted CPU/memory/PID limits; pids.max denial, child placement, privilege drop, cgroup escape denial, cgroup.kill and populated=0 were exercised",
+        "CPU throttling and memory OOM enforcement were not stress-tested",
+        "PID1 mounts cgroup2 and prepares system/workload roots; integrated backend probe also exercised per-workload leaves and persistent UID/GID allocation",
+        "no filesystem, network, namespace, seccomp, or general sandbox claim; no qualification beyond the tested kernel"
+      ]
+    },
+    {
+      "id": "local-item-store-reference-model",
+      "status": "supported_with_limits",
+      "enforcement": "simulated",
+      "evidence": "model-tested",
+      "limitations": [
+        "single-writer file-backed model; not the planned SQLite provider",
+        "not connected to authenticated broker, lease, or open-handle lifecycle",
+        "process-crash recovery only on a filesystem honoring file and directory sync",
+        "no power-loss, backup/restore, Git, or multi-node fencing qualification"
+      ]
+    },
+    {
+      "id": "portable-app-manifest-negotiation",
+      "status": "supported_with_limits",
+      "enforcement": "simulated",
+      "evidence": "model-tested",
+      "limitations": [
+        "verifies a development-only Ed25519 envelope with caller-pinned key, executable digest and process-local one-shot nonce guard",
+        "nonce replay state is volatile and not production durable",
+        "validates declared capabilities and host limits only",
+        "does not authenticate app identity or grant capabilities",
+        "not connected to a running app host or broker"
+      ]
+    },
+    {
+      "id": "signed-update-transaction-metadata",
+      "status": "supported_with_limits",
+      "enforcement": "simulated",
+      "evidence": "guest-tested",
+      "limitations": [
+        "selector re-verifies signed immutable slot artifacts under EFI/Ozma/slots and separately digest-checks active or counted boot entry aliases under EFI/Linux",
+        "QEMU recovery phase creates and reopens a synthetic signed rejection receipt after systemd-boot has fallen back to A; this exercises metadata persistence only and is not a health appraisal",
+        "receipt signer key is embedded test material; it does not write slots, establish trustworthy health evidence, or enforce anti-rollback; recovery selection remains manual",
+        "caller-pinned development signer and local filesystem crash behavior are not production-qualified"
+      ]
+    },
+    {
+      "id": "kernel-quic-transport",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "model-tested",
+      "limitations": [
+        "no enforcing kernel adapter or qualified trust profile"
+      ]
+    },
+    {
+      "id": "sdk-mapping-bootstrap",
+      "status": "supported_with_limits",
+      "enforcement": "simulated",
+      "evidence": "model-tested",
+      "limitations": [
+        "Rust model implements bounded OZMB mapping-bootstrap-v1 framing, raw descriptor hash keys, peer turn/index checks, admission rechecks, and activation gating using SDK vectors",
+        "no authenticated carrier, peer/service/caller binding, actual record I/O, deadlines, resource accounting, service authorization, or payload delivery"
+      ]
+    }
+  ]
+}

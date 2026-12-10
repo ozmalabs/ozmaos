@@ -1,0 +1,17 @@
+{
+  "profile_version": 1,
+  "family_id": "family-core-edge",
+  "profile_id": "core-edge-dev-x86_64",
+  "classification": "development-only",
+  "qualification": "none",
+  "architecture": "x86_64",
+  "board_id": null,
+  "inputs": {
+    "kernel": {"status": "unknown", "sha256": null},
+    "image": {"status": "unknown", "sha256": null},
+    "oci_runtime": {"status": "unknown", "sha256": null},
+    "selected_device_backends": {"status": "unknown", "sha256": null}
+  },
+  "capability_manifest": "core/ozmad/profiles/core-edge-dev-capabilities.json",
+  "notes": "Core Edge base-image development scaffold only. The boot path reuses the Core appliance development image with caller-supplied provisional kernel and BusyBox inputs. No OCI runtime or edge device backend is configured; board, workload, storage, accelerator, update, recovery, and hardware qualification remain open."
+}

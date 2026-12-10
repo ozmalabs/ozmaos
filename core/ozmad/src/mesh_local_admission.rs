@@ -1,0 +1,2166 @@
+//! Local composition of membership verification, durable lease admission, and
+//! backend workload lifecycle.
+//!
+//! Owner and node identity come from trusted local context. Membership is
+//! checked before durable reservation and rechecked before backend start. This
+//! is local admission only; it does not establish mesh-wide authority.
+
+use crate::enrollment::EnrollmentIdentity;
+use crate::enrollment_revocation::{
+    PinnedRevocationVerifier, SignedRevocationSnapshot, VerifiedRevocationSnapshot,
+};
+use crate::enrollment_revocation_journal::{RevocationJournal, RevocationJournalError};
+use crate::local_lease_coordinator::{
+    LocalLeaseBackend, LocalLeaseCoordinator, LocalLeaseCoordinatorError, StopDisposition,
+};
+use crate::membership_credential::{
+    MembershipCredentialError, MembershipUseError, PinnedMembershipVerifier,
+    SignedMembershipCredential,
+};
+use crate::placement_model::{rank_candidates, NodeCapacity, ResourceVector};
+use crate::resource_graph_lease::{ResourceLease, ResourceLeaseRequest};
+use crate::workload::{
+    BackendKind, DesiredPhase, FailureCode, LocalWorkloadStore, MutationDisposition, ObservedPhase,
+    WorkloadError, WorkloadId, WorkloadObserved, WorkloadOwnerId, WorkloadRequirements,
+    WorkloadStopMutation, WorkloadSubmitMutation,
+};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::time::SystemTime;
+
+const START_SCOPE: &str = "mesh.lease.start";
+const STOP_SCOPE: &str = "mesh.lease.stop";
+
+#[derive(Debug, Clone)]
+pub struct TrustedMeshLeaseContext {
+    /// Stable retry ID from trusted broker/admission context.
+    pub request_id: String,
+    /// Authenticated local node identity, not a request field.
+    pub identity: EnrollmentIdentity,
+    /// Owner established from the authenticated app/workload session.
+    pub owner: WorkloadOwnerId,
+    pub workload_digest: String,
+    pub policy_digest: String,
+    pub claim: ResourceVector,
+    pub permitted_operations: BTreeSet<String>,
+    pub ttl_ms: u64,
+}
+
+pub struct TrustedMeshLeaseStopContext<'a> {
+    pub identity: &'a EnrollmentIdentity,
+    pub owner: &'a WorkloadOwnerId,
+    pub lease_id: &'a str,
+    pub now: SystemTime,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LocalAdmissionTime {
+    pub now: SystemTime,
+    pub now_ms: u64,
+    pub max_observation_age_ms: u64,
+}
+
+#[derive(Debug)]
+pub enum MeshLocalAdmissionError {
+    Membership(MembershipUseError),
+    RevocationJournal(RevocationJournalError),
+    Coordinator(LocalLeaseCoordinatorError),
+    ScopeDenied,
+    InvalidTrustedContext,
+    LeaseBindingMismatch,
+    IdentityNotRevoked,
+    InvalidPlacementRequest,
+    NoFittingPlacementTarget,
+    RemotePlacementTarget(String),
+}
+
+impl std::fmt::Display for MeshLocalAdmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "local mesh admission rejected: {self:?}")
+    }
+}
+
+impl std::error::Error for MeshLocalAdmissionError {}
+impl From<MembershipUseError> for MeshLocalAdmissionError {
+    fn from(value: MembershipUseError) -> Self {
+        Self::Membership(value)
+    }
+}
+impl From<RevocationJournalError> for MeshLocalAdmissionError {
+    fn from(value: RevocationJournalError) -> Self {
+        Self::RevocationJournal(value)
+    }
+}
+impl From<LocalLeaseCoordinatorError> for MeshLocalAdmissionError {
+    fn from(value: LocalLeaseCoordinatorError) -> Self {
+        Self::Coordinator(value)
+    }
+}
+
+/// Select the highest ranked target from fresh advertised observations. The
+/// result is advisory; a selected target must still run its own local admission
+/// check before any backend effect.
+pub fn select_placement_target(
+    nodes: &[NodeCapacity],
+    claim: ResourceVector,
+    now_ms: u64,
+    max_observation_age_ms: u64,
+) -> Result<String, MeshLocalAdmissionError> {
+    let decision = rank_candidates(nodes, claim, now_ms, max_observation_age_ms)
+        .map_err(|_| MeshLocalAdmissionError::InvalidPlacementRequest)?;
+    decision
+        .ranked
+        .first()
+        .map(|candidate| candidate.node_id.clone())
+        .ok_or(MeshLocalAdmissionError::NoFittingPlacementTarget)
+}
+
+pub struct MeshLocalAdmission {
+    membership: PinnedMembershipVerifier,
+    revocations: RevocationJournal,
+    coordinator: LocalLeaseCoordinator,
+}
+
+impl MeshLocalAdmission {
+    pub fn new(
+        membership: PinnedMembershipVerifier,
+        revocations: RevocationJournal,
+        coordinator: LocalLeaseCoordinator,
+    ) -> Self {
+        Self {
+            membership,
+            revocations,
+            coordinator,
+        }
+    }
+
+    /// Accept and durably persist a signed revocation snapshot for subsequent
+    /// membership and lease checks. The journal enforces pinned-signer
+    /// continuity and strictly increasing sequence numbers, including after
+    /// process reopen. This is an explicit local control hook; it does not
+    /// fetch or authenticate a remote revocation feed.
+    pub fn accept_revocation_snapshot(
+        &mut self,
+        verifier: &PinnedRevocationVerifier,
+        snapshot: &SignedRevocationSnapshot,
+        now: SystemTime,
+    ) -> Result<VerifiedRevocationSnapshot, MeshLocalAdmissionError> {
+        self.revocations
+            .accept(verifier, snapshot, now)
+            .map_err(Into::into)
+    }
+
+    /// Stop a previously admitted local lease after its exact node identity
+    /// appears in the current, signed revocation snapshot. This emergency
+    /// cleanup path does not use the revoked membership credential to authorize
+    /// a new workload operation; it only permits fencing and draining the
+    /// lease issued to that revoked node. A stale/missing snapshot fails closed.
+    pub fn stop_revoked_lease<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        identity: &EnrollmentIdentity,
+        lease_id: &str,
+        now: SystemTime,
+        now_ms: u64,
+    ) -> Result<StopDisposition, MeshLocalAdmissionError> {
+        self.validate_revoked_lease(identity, lease_id, now)?;
+        self.coordinator
+            .stop(backend, lease_id, now_ms)
+            .map_err(Into::into)
+    }
+
+    fn validate_revoked_lease(
+        &self,
+        identity: &EnrollmentIdentity,
+        lease_id: &str,
+        now: SystemTime,
+    ) -> Result<&ResourceLease, MeshLocalAdmissionError> {
+        let snapshot = self.revocations.snapshot_at(now)?;
+        if !snapshot.contains(identity) {
+            return Err(MeshLocalAdmissionError::IdentityNotRevoked);
+        }
+        let lease = self
+            .coordinator
+            .lease(lease_id)
+            .ok_or(MeshLocalAdmissionError::LeaseBindingMismatch)?;
+        if lease.issuer != identity.node_id.0 || lease.node_id != identity.node_id.0 {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch);
+        }
+        Ok(lease)
+    }
+
+    fn validate_revoked_workload_lease(
+        &self,
+        identity: &EnrollmentIdentity,
+        lease_id: &str,
+        owner: &WorkloadOwnerId,
+        workload_digest: &str,
+        now: SystemTime,
+    ) -> Result<(), MeshLocalAdmissionError> {
+        let lease = self.validate_revoked_lease(identity, lease_id, now)?;
+        if lease.owner != owner.as_str() || lease.workload_digest != workload_digest {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch);
+        }
+        Ok(())
+    }
+
+    /// Verify membership, persist a node-constrained lease, recheck membership,
+    /// then start through the supplied local backend. Failure after reservation
+    /// leaves that reservation held for explicit reconciliation.
+    pub fn admit_and_start<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        now: SystemTime,
+        now_ms: u64,
+        max_observation_age_ms: u64,
+    ) -> Result<ResourceLease, MeshLocalAdmissionError> {
+        validate_trusted_context(trusted)?;
+        self.verify_scope(credential, &trusted.identity, START_SCOPE, now)?;
+        if !trusted.permitted_operations.contains("start") {
+            return Err(MeshLocalAdmissionError::ScopeDenied);
+        }
+        let node_id = trusted.identity.node_id.0.as_str();
+        let request = ResourceLeaseRequest {
+            request_id: trusted.request_id.clone(),
+            owner: trusted.owner.as_str().to_owned(),
+            workload_digest: trusted.workload_digest.clone(),
+            policy_digest: trusted.policy_digest.clone(),
+            issuer: node_id.to_owned(),
+            claim: trusted.claim,
+            permitted_operations: trusted.permitted_operations.clone(),
+            ttl_ms: trusted.ttl_ms,
+        };
+        let lease =
+            self.coordinator
+                .reserve_on_node(request, node_id, now_ms, max_observation_age_ms)?;
+        if lease.owner != trusted.owner.as_str()
+            || lease.issuer != node_id
+            || lease.node_id != node_id
+            || lease.workload_digest != trusted.workload_digest
+            || lease.policy_digest != trusted.policy_digest
+        {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch);
+        }
+        // This second verification is intentional: no backend effect may
+        // follow a reservation unless credential freshness and revocation are
+        // valid at the effect boundary too.
+        self.verify_scope(credential, &trusted.identity, START_SCOPE, now)?;
+        self.coordinator
+            .start_reserved(backend, &lease.lease_id, now_ms)
+            .map_err(Into::into)
+    }
+
+    /// Admit a ranked target only when it is this node. The node identity is
+    /// taken from trusted context, and `admit_and_start` rechecks signed
+    /// membership plus the durable local resource graph before backend start.
+    /// Remote targets must receive their own admission call on that target;
+    /// this method never forwards a remote choice to the local backend.
+    pub fn admit_selected_local_target<B: LocalLeaseBackend>(
+        &mut self,
+        selected_node_id: &str,
+        backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        time: LocalAdmissionTime,
+    ) -> Result<ResourceLease, MeshLocalAdmissionError> {
+        if selected_node_id != trusted.identity.node_id.0 {
+            return Err(MeshLocalAdmissionError::RemotePlacementTarget(
+                selected_node_id.to_owned(),
+            ));
+        }
+        self.admit_and_start(
+            backend,
+            credential,
+            trusted,
+            time.now,
+            time.now_ms,
+            time.max_observation_age_ms,
+        )
+    }
+
+    /// Persist and validate a selected local lease without starting the
+    /// backend. Callers can first commit linked durable workload intent, then
+    /// use `start_reserved` at the effect boundary.
+    pub fn reserve_selected_local_target(
+        &mut self,
+        selected_node_id: &str,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        time: LocalAdmissionTime,
+    ) -> Result<ResourceLease, MeshLocalAdmissionError> {
+        validate_trusted_context(trusted)?;
+        if selected_node_id != trusted.identity.node_id.0 {
+            return Err(MeshLocalAdmissionError::RemotePlacementTarget(
+                selected_node_id.to_owned(),
+            ));
+        }
+        self.verify_scope(credential, &trusted.identity, START_SCOPE, time.now)?;
+        if !trusted.permitted_operations.contains("start") {
+            return Err(MeshLocalAdmissionError::ScopeDenied);
+        }
+        let node_id = trusted.identity.node_id.0.as_str();
+        let request = ResourceLeaseRequest {
+            request_id: trusted.request_id.clone(),
+            owner: trusted.owner.as_str().to_owned(),
+            workload_digest: trusted.workload_digest.clone(),
+            policy_digest: trusted.policy_digest.clone(),
+            issuer: node_id.to_owned(),
+            claim: trusted.claim,
+            permitted_operations: trusted.permitted_operations.clone(),
+            ttl_ms: trusted.ttl_ms,
+        };
+        let lease = self.coordinator.reserve_on_node(
+            request,
+            node_id,
+            time.now_ms,
+            time.max_observation_age_ms,
+        )?;
+        self.validate_lease_binding(&lease, trusted)?;
+        Ok(lease)
+    }
+
+    /// Start a previously reserved lease only after rechecking membership at
+    /// the backend-effect boundary. The caller is responsible for persisting
+    /// linked desired workload state before calling this method.
+    pub fn start_reserved<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        lease_id: &str,
+        now: SystemTime,
+        now_ms: u64,
+    ) -> Result<ResourceLease, MeshLocalAdmissionError> {
+        validate_trusted_context(trusted)?;
+        self.verify_scope(credential, &trusted.identity, START_SCOPE, now)?;
+        if !trusted.permitted_operations.contains("start") {
+            return Err(MeshLocalAdmissionError::ScopeDenied);
+        }
+        let lease = self
+            .coordinator
+            .lease(lease_id)
+            .ok_or(MeshLocalAdmissionError::LeaseBindingMismatch)?;
+        self.validate_lease_binding(lease, trusted)?;
+        self.coordinator
+            .start_reserved(backend, lease_id, now_ms)
+            .map_err(Into::into)
+    }
+
+    fn validate_lease_binding(
+        &self,
+        lease: &ResourceLease,
+        trusted: &TrustedMeshLeaseContext,
+    ) -> Result<(), MeshLocalAdmissionError> {
+        let node_id = trusted.identity.node_id.0.as_str();
+        if lease.owner != trusted.owner.as_str()
+            || lease.issuer != node_id
+            || lease.node_id != node_id
+            || lease.workload_digest != trusted.workload_digest
+            || lease.policy_digest != trusted.policy_digest
+        {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch);
+        }
+        Ok(())
+    }
+
+    /// Stop requires the same trusted local principal and a current stop
+    /// scope. Uncertain backend termination leaves the durable lease held.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stop<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseStopContext<'_>,
+    ) -> Result<StopDisposition, MeshLocalAdmissionError> {
+        self.verify_scope(credential, trusted.identity, STOP_SCOPE, trusted.now)?;
+        let lease = self
+            .coordinator
+            .lease(trusted.lease_id)
+            .ok_or(MeshLocalAdmissionError::LeaseBindingMismatch)?;
+        if lease.owner != trusted.owner.as_str()
+            || lease.issuer != trusted.identity.node_id.0
+            || lease.node_id != trusted.identity.node_id.0
+        {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch);
+        }
+        if !lease.permitted_operations.contains("stop") {
+            return Err(MeshLocalAdmissionError::ScopeDenied);
+        }
+        self.coordinator
+            .stop(backend, trusted.lease_id, trusted.now_ms)
+            .map_err(Into::into)
+    }
+
+    pub fn held_capacity(&self, node_id: &str) -> Option<ResourceVector> {
+        self.coordinator.held_capacity(node_id)
+    }
+
+    fn verify_scope(
+        &self,
+        credential: &SignedMembershipCredential,
+        identity: &EnrollmentIdentity,
+        scope: &str,
+        now: SystemTime,
+    ) -> Result<(), MeshLocalAdmissionError> {
+        let verified =
+            self.membership
+                .verify_for_use(credential, identity, &self.revocations, now)?;
+        if !verified.scopes().contains(scope) {
+            return Err(MeshLocalAdmissionError::ScopeDenied);
+        }
+        Ok(())
+    }
+}
+
+fn validate_trusted_context(
+    trusted: &TrustedMeshLeaseContext,
+) -> Result<(), MeshLocalAdmissionError> {
+    if trusted.request_id.is_empty()
+        || trusted.request_id.len() > 128
+        || !trusted
+            .request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+        || trusted.workload_digest.len() != 64
+        || !trusted
+            .workload_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || trusted.policy_digest.len() != 64
+        || !trusted
+            .policy_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || trusted.claim.cpu_millis == 0
+        || trusted.claim.memory_bytes == 0
+        || trusted.claim.process_count == 0
+        || trusted.permitted_operations.is_empty()
+        || trusted.permitted_operations.len() > 32
+        || trusted.ttl_ms == 0
+        || trusted.ttl_ms > 300_000
+    {
+        return Err(MeshLocalAdmissionError::InvalidTrustedContext);
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum MeshWorkloadError {
+    Admission(MeshLocalAdmissionError),
+    Workload(WorkloadError),
+    RevisionConflict,
+    UncertainBackend,
+    LeaseCleanupPending,
+}
+
+impl std::fmt::Display for MeshWorkloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "mesh workload operation failed: {self:?}")
+    }
+}
+
+impl std::error::Error for MeshWorkloadError {}
+
+impl From<MeshLocalAdmissionError> for MeshWorkloadError {
+    fn from(value: MeshLocalAdmissionError) -> Self {
+        Self::Admission(value)
+    }
+}
+
+impl From<WorkloadError> for MeshWorkloadError {
+    fn from(value: WorkloadError) -> Self {
+        Self::Workload(value)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MeshWorkloadSubmit {
+    pub selected_node_id: String,
+    pub request_id: String,
+    pub expected_store_revision: u64,
+    pub workload_id: WorkloadId,
+    pub backend: BackendKind,
+    pub artifact_digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshWorkloadSubmitReply {
+    pub lease_id: String,
+    pub disposition: MutationDisposition,
+    pub desired_revision: Option<u64>,
+    pub replayed: bool,
+    pub running: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct MeshWorkloadStop {
+    pub workload_id: WorkloadId,
+    pub request_id: String,
+    pub expected_workload_revision: u64,
+    pub time: LocalAdmissionTime,
+}
+
+/// Local control-plane cleanup request for a lease whose exact node identity
+/// appears in the current signed revocation snapshot. This is not an app or
+/// broker operation and must be created from trusted revocation handling.
+#[derive(Debug, Clone)]
+pub struct MeshRevokedWorkloadStop {
+    pub identity: EnrollmentIdentity,
+    pub workload_id: WorkloadId,
+    pub request_id: String,
+    pub expected_workload_revision: u64,
+    pub now: SystemTime,
+    pub now_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshWorkloadStopReply {
+    pub desired_revision: u64,
+    pub disposition: StopDisposition,
+    pub observed_stopped: bool,
+}
+
+#[derive(Serialize)]
+struct MeshSubmitDigest<'a> {
+    owner: &'a str,
+    request_id: &'a str,
+    expected_store_revision: u64,
+    workload_id: &'a str,
+    backend: BackendKind,
+    artifact_digest: &'a str,
+    lease_id: &'a str,
+}
+
+/// Local cross-journal saga for mesh placement and workload desired state.
+/// It reserves capacity before committing the desired record, then writes a
+/// durable uncertainty marker before calling the backend. Backend start
+/// errors therefore retain the lease and cannot trigger a blind relaunch.
+pub struct MeshWorkloadService {
+    admission: MeshLocalAdmission,
+    workloads: LocalWorkloadStore,
+}
+
+impl MeshWorkloadService {
+    pub fn new(admission: MeshLocalAdmission, workloads: LocalWorkloadStore) -> Self {
+        Self {
+            admission,
+            workloads,
+        }
+    }
+
+    pub fn workloads(&self) -> &LocalWorkloadStore {
+        &self.workloads
+    }
+
+    pub fn held_capacity(&self, node_id: &str) -> Option<ResourceVector> {
+        self.admission.held_capacity(node_id)
+    }
+
+    pub fn submit<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        request: MeshWorkloadSubmit,
+        time: LocalAdmissionTime,
+    ) -> Result<MeshWorkloadSubmitReply, MeshWorkloadError> {
+        if trusted.owner.as_str().is_empty()
+            || trusted.workload_digest != request.artifact_digest
+            || !request
+                .artifact_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(MeshLocalAdmissionError::InvalidTrustedContext.into());
+        }
+        let lease = self.admission.reserve_selected_local_target(
+            &request.selected_node_id,
+            credential,
+            trusted,
+            time,
+        )?;
+        let intent = MeshSubmitDigest {
+            owner: trusted.owner.as_str(),
+            request_id: &request.request_id,
+            expected_store_revision: request.expected_store_revision,
+            workload_id: request.workload_id.as_str(),
+            backend: request.backend,
+            artifact_digest: &request.artifact_digest,
+            lease_id: &lease.lease_id,
+        };
+        let canonical = serde_json::to_vec(&intent)
+            .map_err(|_| WorkloadError::Invalid("mesh workload intent encoding"))?;
+        let request_digest = hex(&Sha256::digest(&canonical));
+        let mutation = WorkloadSubmitMutation {
+            owner: trusted.owner.clone(),
+            request_id: request.request_id,
+            request_digest,
+            expected_store_revision: request.expected_store_revision,
+            id: request.workload_id.clone(),
+            backend: request.backend,
+            artifact_digest: request.artifact_digest,
+            requirements: WorkloadRequirements::default(),
+            admission_reservation_id: Some(lease.lease_id.clone()),
+        };
+        let reply = match self.workloads.submit_idempotent(mutation) {
+            Ok(reply) => reply,
+            Err(error) => {
+                self.release_unlinked(
+                    backend,
+                    credential,
+                    trusted,
+                    &lease.lease_id,
+                    time.now,
+                    time.now_ms,
+                )?;
+                return Err(error.into());
+            }
+        };
+        if reply.result.disposition == MutationDisposition::Conflict {
+            self.release_unlinked(
+                backend,
+                credential,
+                trusted,
+                &lease.lease_id,
+                time.now,
+                time.now_ms,
+            )?;
+            return Ok(MeshWorkloadSubmitReply {
+                lease_id: lease.lease_id,
+                disposition: MutationDisposition::Conflict,
+                desired_revision: reply.result.workload_revision,
+                replayed: reply.replayed,
+                running: false,
+            });
+        }
+        let desired = self
+            .workloads
+            .snapshot()
+            .desired(&request.workload_id)
+            .cloned()
+            .ok_or(WorkloadError::MissingWorkload)?;
+        if desired.phase != DesiredPhase::Running
+            || desired.admission_reservation_id.as_deref() != Some(lease.lease_id.as_str())
+            || self.workloads.snapshot().owner(&request.workload_id) != Some(&trusted.owner)
+        {
+            return Err(WorkloadError::AdmissionReservationRequired.into());
+        }
+
+        let observed = self.workloads.snapshot().observed(&request.workload_id);
+        if observed.is_some_and(|value| {
+            value.phase == ObservedPhase::Lost || value.phase == ObservedPhase::Failed
+        }) {
+            return Err(MeshWorkloadError::UncertainBackend);
+        }
+        let already_running = observed.is_some_and(|value| {
+            value.phase == ObservedPhase::Running
+                && value.applied_revision == Some(desired.revision)
+        });
+        if !already_running {
+            // `Lost` is persisted before effect so a crash between backend
+            // start and observed-state commit cannot be mistaken for absence.
+            self.workloads.set_observed(
+                &request.workload_id,
+                WorkloadObserved {
+                    phase: ObservedPhase::Lost,
+                    applied_revision: Some(desired.revision),
+                    failure: Some(FailureCode::Unknown),
+                },
+            )?;
+            if self
+                .admission
+                .start_reserved(
+                    backend,
+                    credential,
+                    trusted,
+                    &lease.lease_id,
+                    time.now,
+                    time.now_ms,
+                )
+                .is_err()
+            {
+                return Err(MeshWorkloadError::UncertainBackend);
+            }
+            self.workloads.set_observed(
+                &request.workload_id,
+                WorkloadObserved {
+                    phase: ObservedPhase::Running,
+                    applied_revision: Some(desired.revision),
+                    failure: None,
+                },
+            )?;
+        }
+        Ok(MeshWorkloadSubmitReply {
+            lease_id: lease.lease_id,
+            disposition: reply.result.disposition,
+            desired_revision: reply.result.workload_revision,
+            replayed: reply.replayed,
+            running: true,
+        })
+    }
+
+    pub fn stop<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        request: MeshWorkloadStop,
+    ) -> Result<MeshWorkloadStopReply, MeshWorkloadError> {
+        let MeshWorkloadStop {
+            workload_id,
+            request_id,
+            expected_workload_revision,
+            time,
+        } = request;
+        let snapshot = self.workloads.snapshot();
+        if snapshot.owner(&workload_id) != Some(&trusted.owner) {
+            return Err(WorkloadError::AccessDenied.into());
+        }
+        let desired = snapshot
+            .desired(&workload_id)
+            .cloned()
+            .ok_or(WorkloadError::MissingWorkload)?;
+        let reservation_id = desired
+            .admission_reservation_id
+            .clone()
+            .ok_or(WorkloadError::AdmissionReservationRequired)?;
+        let canonical = serde_json::to_vec(&(
+            trusted.owner.as_str(),
+            request_id.as_str(),
+            workload_id.as_str(),
+            expected_workload_revision,
+        ))
+        .map_err(|_| WorkloadError::Invalid("mesh workload stop encoding"))?;
+        let request_digest = hex(&Sha256::digest(canonical));
+        let mutation = self.workloads.stop_idempotent(WorkloadStopMutation {
+            owner: trusted.owner.clone(),
+            request_id,
+            request_digest,
+            id: workload_id.clone(),
+            expected_workload_revision,
+        })?;
+        if mutation.result.disposition == MutationDisposition::Conflict {
+            return Err(MeshWorkloadError::RevisionConflict);
+        }
+        let stopped = self
+            .workloads
+            .snapshot()
+            .desired(&workload_id)
+            .cloned()
+            .ok_or(WorkloadError::MissingWorkload)?;
+        if stopped.phase != DesiredPhase::Stopped {
+            return Err(WorkloadError::NotConverged.into());
+        }
+        let existing_observation = self.workloads.snapshot().observed(&workload_id).cloned();
+        if existing_observation.as_ref().is_some_and(|observed| {
+            observed.phase == ObservedPhase::Stopped
+                && observed.applied_revision == Some(stopped.revision)
+        }) {
+            return Ok(MeshWorkloadStopReply {
+                desired_revision: stopped.revision,
+                disposition: StopDisposition::Released,
+                observed_stopped: true,
+            });
+        }
+        let stop_context = TrustedMeshLeaseStopContext {
+            identity: &trusted.identity,
+            owner: &trusted.owner,
+            lease_id: &reservation_id,
+            now: time.now,
+            now_ms: time.now_ms,
+        };
+        let disposition = match self.admission.stop(backend, credential, &stop_context) {
+            Ok(disposition) => disposition,
+            Err(error) => {
+                self.mark_stop_uncertain(&workload_id, stopped.revision)?;
+                return Err(error.into());
+            }
+        };
+        let observed_stopped = disposition == StopDisposition::Released;
+        if observed_stopped {
+            self.workloads.set_observed(
+                &workload_id,
+                WorkloadObserved {
+                    phase: ObservedPhase::Stopped,
+                    applied_revision: Some(stopped.revision),
+                    failure: None,
+                },
+            )?;
+        } else {
+            self.mark_stop_uncertain(&workload_id, stopped.revision)?;
+        }
+        Ok(MeshWorkloadStopReply {
+            desired_revision: stopped.revision,
+            disposition,
+            observed_stopped,
+        })
+    }
+
+    /// Commit stopped intent for a revoked node's workload, then use the
+    /// narrow local revocation cleanup authority to fence its exact lease.
+    /// Membership credentials are intentionally not accepted here: revocation
+    /// makes them unusable. The signed snapshot and lease binding are checked
+    /// before the desired-state mutation and again at the backend effect.
+    pub fn stop_revoked<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        request: MeshRevokedWorkloadStop,
+    ) -> Result<MeshWorkloadStopReply, MeshWorkloadError> {
+        let snapshot = self.workloads.snapshot();
+        let owner = snapshot
+            .owner(&request.workload_id)
+            .cloned()
+            .ok_or(WorkloadError::MissingWorkload)?;
+        let desired = snapshot
+            .desired(&request.workload_id)
+            .cloned()
+            .ok_or(WorkloadError::MissingWorkload)?;
+        let reservation_id = desired
+            .admission_reservation_id
+            .clone()
+            .ok_or(WorkloadError::AdmissionReservationRequired)?;
+        self.admission.validate_revoked_workload_lease(
+            &request.identity,
+            &reservation_id,
+            &owner,
+            &desired.artifact_digest,
+            request.now,
+        )?;
+        let canonical = serde_json::to_vec(&(
+            "revoked-node-stop-v1",
+            owner.as_str(),
+            request.request_id.as_str(),
+            request.workload_id.as_str(),
+            request.expected_workload_revision,
+            request.identity.node_id.0.as_str(),
+            request.identity.public_key_fingerprint.0.as_str(),
+        ))
+        .map_err(|_| WorkloadError::Invalid("revoked mesh workload stop encoding"))?;
+        let mutation = self.workloads.stop_idempotent(WorkloadStopMutation {
+            owner,
+            request_id: request.request_id,
+            request_digest: hex(&Sha256::digest(canonical)),
+            id: request.workload_id.clone(),
+            expected_workload_revision: request.expected_workload_revision,
+        })?;
+        if mutation.result.disposition == MutationDisposition::Conflict {
+            return Err(MeshWorkloadError::RevisionConflict);
+        }
+        let stopped = self
+            .workloads
+            .snapshot()
+            .desired(&request.workload_id)
+            .cloned()
+            .ok_or(WorkloadError::MissingWorkload)?;
+        if stopped.phase != DesiredPhase::Stopped {
+            return Err(WorkloadError::NotConverged.into());
+        }
+        let current_owner = self
+            .workloads
+            .snapshot()
+            .owner(&request.workload_id)
+            .cloned()
+            .ok_or(WorkloadError::MissingWorkload)?;
+        self.admission.validate_revoked_workload_lease(
+            &request.identity,
+            &reservation_id,
+            &current_owner,
+            &stopped.artifact_digest,
+            request.now,
+        )?;
+        let existing_observation = self
+            .workloads
+            .snapshot()
+            .observed(&request.workload_id)
+            .cloned();
+        if existing_observation.as_ref().is_some_and(|observed| {
+            observed.phase == ObservedPhase::Stopped
+                && observed.applied_revision == Some(stopped.revision)
+        }) {
+            return Ok(MeshWorkloadStopReply {
+                desired_revision: stopped.revision,
+                disposition: StopDisposition::Released,
+                observed_stopped: true,
+            });
+        }
+        let disposition = match self.admission.stop_revoked_lease(
+            backend,
+            &request.identity,
+            &reservation_id,
+            request.now,
+            request.now_ms,
+        ) {
+            Ok(disposition) => disposition,
+            Err(error) => {
+                self.mark_stop_uncertain(&request.workload_id, stopped.revision)?;
+                return Err(error.into());
+            }
+        };
+        let observed_stopped = disposition == StopDisposition::Released;
+        if observed_stopped {
+            self.workloads.set_observed(
+                &request.workload_id,
+                WorkloadObserved {
+                    phase: ObservedPhase::Stopped,
+                    applied_revision: Some(stopped.revision),
+                    failure: None,
+                },
+            )?;
+        } else {
+            self.mark_stop_uncertain(&request.workload_id, stopped.revision)?;
+        }
+        Ok(MeshWorkloadStopReply {
+            desired_revision: stopped.revision,
+            disposition,
+            observed_stopped,
+        })
+    }
+
+    fn release_unlinked<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        lease_id: &str,
+        now: SystemTime,
+        now_ms: u64,
+    ) -> Result<(), MeshWorkloadError> {
+        let context = TrustedMeshLeaseStopContext {
+            identity: &trusted.identity,
+            owner: &trusted.owner,
+            lease_id,
+            now,
+            now_ms,
+        };
+        match self.admission.stop(backend, credential, &context)? {
+            StopDisposition::Released => Ok(()),
+            StopDisposition::PendingFenceOrDrain => Err(MeshWorkloadError::LeaseCleanupPending),
+        }
+    }
+
+    fn mark_stop_uncertain(
+        &mut self,
+        workload_id: &WorkloadId,
+        revision: u64,
+    ) -> Result<(), MeshWorkloadError> {
+        self.workloads.set_observed(
+            workload_id,
+            WorkloadObserved {
+                phase: ObservedPhase::Lost,
+                applied_revision: Some(revision),
+                failure: Some(FailureCode::Unknown),
+            },
+        )?;
+        Ok(())
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+impl From<MembershipCredentialError> for MeshLocalAdmissionError {
+    fn from(value: MembershipCredentialError) -> Self {
+        Self::Membership(MembershipUseError::Credential(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::broker::RequestHandler;
+    use crate::enrollment::{NodeId, PublicKeyFingerprint};
+    use crate::enrollment_revocation::{
+        PinnedRevocationVerifier, RevokedIdentity, SignedRevocationSnapshot,
+    };
+    use crate::local_lease_coordinator::{
+        LocalLeaseBackend, LocalLeaseCoordinator, StopDisposition,
+    };
+    use crate::membership_credential::SignedMembershipCredential;
+    use crate::resource_graph_lease::{
+        DurableResourceGraphLeaseModel, FenceAcknowledgement, FenceCommand,
+        ResourceBudgetObservation,
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct FakeCgroupBackend {
+        started: Vec<ResourceLease>,
+        stops_pending: usize,
+        stop_commands: Vec<FenceCommand>,
+        fail_start_after_effect_once: bool,
+    }
+
+    impl LocalLeaseBackend for FakeCgroupBackend {
+        fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {
+            self.started.push(lease.clone());
+            if self.fail_start_after_effect_once {
+                self.fail_start_after_effect_once = false;
+                return Err("simulated lost start acknowledgement".into());
+            }
+            Ok(())
+        }
+
+        fn fence_and_drain(
+            &mut self,
+            lease: &ResourceLease,
+            command: &FenceCommand,
+        ) -> Result<Option<FenceAcknowledgement>, String> {
+            self.stop_commands.push(command.clone());
+            if command.lease_id != lease.lease_id {
+                return Err("lease mismatch".into());
+            }
+            if self.stops_pending > 0 {
+                self.stops_pending -= 1;
+                return Ok(None);
+            }
+            Ok(Some(FenceAcknowledgement {
+                node_id: lease.node_id.clone(),
+                accepted_token: command.required_token,
+                outstanding_effects_drained: true,
+            }))
+        }
+    }
+
+    struct Fixtures {
+        directory: std::path::PathBuf,
+        membership_key: SigningKey,
+        revocation_key: SigningKey,
+        identity: EnrollmentIdentity,
+        now: SystemTime,
+    }
+
+    fn fixtures() -> Fixtures {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "ozma-mesh-local-admission-{}-{timestamp}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        Fixtures {
+            directory,
+            membership_key: SigningKey::from_bytes(&[101; 32]),
+            revocation_key: SigningKey::from_bytes(&[102; 32]),
+            identity: EnrollmentIdentity {
+                node_id: NodeId("node-local".into()),
+                public_key_fingerprint: PublicKeyFingerprint("sha256:node-key".into()),
+            },
+            now: UNIX_EPOCH + Duration::from_secs(1_800_000_100),
+        }
+    }
+
+    fn signed_credential(
+        key: &SigningKey,
+        identity: &EnrollmentIdentity,
+        scopes: &[&str],
+    ) -> SignedMembershipCredential {
+        let mut credential = SignedMembershipCredential {
+            credential_id: "membership-test".into(),
+            identity: identity.clone(),
+            issued_at_unix: 1_800_000_000,
+            expires_at_unix: 1_800_000_300,
+            scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
+            signature: [0; 64],
+        };
+        credential.signature = key
+            .sign(&credential.canonical_signing_bytes().unwrap())
+            .to_bytes();
+        credential
+    }
+
+    fn signed_revocations(
+        key: &SigningKey,
+        sequence: u64,
+        revoked: Vec<RevokedIdentity>,
+    ) -> SignedRevocationSnapshot {
+        let mut snapshot = SignedRevocationSnapshot {
+            sequence,
+            issued_at_unix: 1_800_000_000,
+            expires_at_unix: 1_800_000_500,
+            revoked,
+            signature: [0; 64],
+        };
+        snapshot.signature = key
+            .sign(&snapshot.canonical_signing_bytes().unwrap())
+            .to_bytes();
+        snapshot
+    }
+
+    fn context(identity: EnrollmentIdentity) -> TrustedMeshLeaseContext {
+        TrustedMeshLeaseContext {
+            request_id: "trusted-request-1".into(),
+            identity,
+            owner: WorkloadOwnerId::parse("tenant.app").unwrap(),
+            workload_digest: "a".repeat(64),
+            policy_digest: "b".repeat(64),
+            claim: ResourceVector {
+                cpu_millis: 400,
+                memory_bytes: 512,
+                process_count: 4,
+            },
+            permitted_operations: ["start".into(), "stop".into()].into(),
+            ttl_ms: 100,
+        }
+    }
+
+    fn stop_context<'a>(
+        trusted: &'a TrustedMeshLeaseContext,
+        lease_id: &'a str,
+        now: SystemTime,
+        now_ms: u64,
+    ) -> TrustedMeshLeaseStopContext<'a> {
+        TrustedMeshLeaseStopContext {
+            identity: &trusted.identity,
+            owner: &trusted.owner,
+            lease_id,
+            now,
+            now_ms,
+        }
+    }
+
+    fn graph(directory: &std::path::Path) -> DurableResourceGraphLeaseModel {
+        let mut graph = DurableResourceGraphLeaseModel::open(
+            directory.join("leases.json"),
+            unsafe { libc::geteuid() },
+            8,
+        )
+        .unwrap();
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-local".into(),
+                budget: ResourceVector {
+                    cpu_millis: 1000,
+                    memory_bytes: 1024,
+                    process_count: 10,
+                },
+                observed_at_ms: 1_800_000_100_000,
+            })
+            .unwrap();
+        // A more capacious remote candidate ensures trusted local identity
+        // constrains placement rather than silently launching elsewhere.
+        graph
+            .observe_node(ResourceBudgetObservation {
+                node_id: "node-remote".into(),
+                budget: ResourceVector {
+                    cpu_millis: 10_000,
+                    memory_bytes: 10_240,
+                    process_count: 100,
+                },
+                observed_at_ms: 1_800_000_100_000,
+            })
+            .unwrap();
+        graph
+    }
+
+    fn build_service(fixtures: &Fixtures, revoked: bool) -> MeshLocalAdmission {
+        let revocation_verifier =
+            PinnedRevocationVerifier::new(fixtures.revocation_key.verifying_key().to_bytes())
+                .unwrap();
+        let revocation_path = fixtures.directory.join("revocations.json");
+        let mut revocations = crate::test_support::retry_fork_inherited_lock(
+            || {
+                RevocationJournal::open(
+                    &revocation_path,
+                    unsafe { libc::geteuid() },
+                    &revocation_verifier,
+                )
+            },
+            |error| {
+                matches!(error, crate::enrollment_revocation_journal::RevocationJournalError::Io(io) if io.kind() == std::io::ErrorKind::AddrInUse)
+            },
+        )
+        .unwrap();
+        let entries = if revoked {
+            vec![RevokedIdentity {
+                node_id: fixtures.identity.node_id.clone(),
+                public_key_fingerprint: fixtures.identity.public_key_fingerprint.clone(),
+            }]
+        } else {
+            vec![]
+        };
+        let current_revocations = revocations.snapshot().unwrap();
+        let desired_revocations: Vec<_> = entries.iter().map(RevokedIdentity::identity).collect();
+        if current_revocations
+            .as_ref()
+            .is_none_or(|current| current.revoked != desired_revocations)
+        {
+            let sequence = revocations.sequence().checked_add(1).unwrap();
+            revocations
+                .accept(
+                    &revocation_verifier,
+                    &signed_revocations(&fixtures.revocation_key, sequence, entries),
+                    fixtures.now,
+                )
+                .unwrap();
+        }
+        let membership =
+            PinnedMembershipVerifier::new(fixtures.membership_key.verifying_key().to_bytes())
+                .unwrap();
+        let coordinator = LocalLeaseCoordinator::new(graph(&fixtures.directory));
+        MeshLocalAdmission::new(membership, revocations, coordinator)
+    }
+
+    fn build_workload_service(fixtures: &Fixtures, revoked: bool) -> MeshWorkloadService {
+        let workloads =
+            crate::workload::LocalWorkloadStore::open(fixtures.directory.join("workloads.json"))
+                .unwrap();
+        MeshWorkloadService::new(build_service(fixtures, revoked), workloads)
+    }
+
+    fn workload_submit(selected_node_id: &str) -> MeshWorkloadSubmit {
+        MeshWorkloadSubmit {
+            selected_node_id: selected_node_id.into(),
+            request_id: "workload-submit-1".into(),
+            expected_store_revision: 0,
+            workload_id: WorkloadId::parse("mesh-workload-1").unwrap(),
+            backend: crate::workload::BackendKind::Wasm,
+            artifact_digest: "a".repeat(64),
+        }
+    }
+
+    fn admission_time(now: SystemTime, now_ms: u64) -> LocalAdmissionTime {
+        LocalAdmissionTime {
+            now,
+            now_ms,
+            max_observation_age_ms: 100,
+        }
+    }
+
+    fn workload_credential(fixtures: &Fixtures) -> SignedMembershipCredential {
+        signed_credential(
+            &fixtures.membership_key,
+            &fixtures.identity,
+            &[START_SCOPE, STOP_SCOPE],
+        )
+    }
+
+    #[test]
+    fn local_entrypoint_binds_identity_and_owner_and_holds_until_stop_ack() {
+        let fixtures = fixtures();
+        let credential = signed_credential(
+            &fixtures.membership_key,
+            &fixtures.identity,
+            &[START_SCOPE, STOP_SCOPE],
+        );
+        let trusted = context(fixtures.identity.clone());
+        let mut service = build_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend {
+            stops_pending: 1,
+            ..FakeCgroupBackend::default()
+        };
+        let lease = service
+            .admit_and_start(
+                &mut backend,
+                &credential,
+                &trusted,
+                fixtures.now,
+                1_800_000_100_000,
+                100,
+            )
+            .unwrap();
+        assert_eq!(lease.owner, "tenant.app");
+        assert_eq!(lease.issuer, "node-local");
+        assert_eq!(lease.node_id, "node-local");
+        assert_eq!(backend.started.len(), 1);
+        assert_eq!(backend.started[0].lease_id, lease.lease_id);
+        assert_eq!(
+            service.held_capacity("node-local"),
+            Some(ResourceVector {
+                cpu_millis: 600,
+                memory_bytes: 512,
+                process_count: 6,
+            })
+        );
+        assert_eq!(
+            service
+                .stop(
+                    &mut backend,
+                    &credential,
+                    &stop_context(&trusted, &lease.lease_id, fixtures.now, 1_800_000_100_001,),
+                )
+                .unwrap(),
+            StopDisposition::PendingFenceOrDrain
+        );
+        assert_eq!(service.held_capacity("node-local").unwrap().cpu_millis, 600);
+        assert_eq!(
+            service
+                .stop(
+                    &mut backend,
+                    &credential,
+                    &stop_context(&trusted, &lease.lease_id, fixtures.now, 1_800_000_100_001,),
+                )
+                .unwrap(),
+            StopDisposition::Released
+        );
+        assert_eq!(
+            service.held_capacity("node-local").unwrap().cpu_millis,
+            1000
+        );
+        drop(service);
+
+        let mut service = build_service(&fixtures, false);
+        let scope_limited =
+            signed_credential(&fixtures.membership_key, &fixtures.identity, &[STOP_SCOPE]);
+        let starts_before_scope_denial = backend.started.len();
+        assert!(matches!(
+            service.admit_and_start(
+                &mut backend,
+                &scope_limited,
+                &trusted,
+                fixtures.now,
+                1_800_000_100_000,
+                100,
+            ),
+            Err(MeshLocalAdmissionError::ScopeDenied)
+        ));
+        assert_eq!(backend.started.len(), starts_before_scope_denial);
+        assert_eq!(
+            service.held_capacity("node-local").unwrap().cpu_millis,
+            1000
+        );
+        drop(service);
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn revoked_or_scope_limited_identity_cannot_reserve_a_local_lease() {
+        let fixtures = fixtures();
+        let credential =
+            signed_credential(&fixtures.membership_key, &fixtures.identity, &[START_SCOPE]);
+        let trusted = context(fixtures.identity.clone());
+        let mut service = build_service(&fixtures, true);
+        let mut backend = FakeCgroupBackend::default();
+        assert!(matches!(
+            service.admit_and_start(
+                &mut backend,
+                &credential,
+                &trusted,
+                fixtures.now,
+                1_800_000_100_000,
+                100,
+            ),
+            Err(MeshLocalAdmissionError::Membership(
+                MembershipUseError::Credential(MembershipCredentialError::IdentityRevoked)
+            ))
+        ));
+        assert!(backend.started.is_empty());
+        assert_eq!(
+            service.held_capacity("node-local").unwrap().cpu_millis,
+            1000
+        );
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn remote_top_ranked_candidate_is_never_started_by_local_backend() {
+        let fixtures = fixtures();
+        let credential =
+            signed_credential(&fixtures.membership_key, &fixtures.identity, &[START_SCOPE]);
+        let trusted = context(fixtures.identity.clone());
+        let mut service = build_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend::default();
+        let nodes = [
+            NodeCapacity {
+                node_id: "node-local".into(),
+                available: ResourceVector {
+                    cpu_millis: 2_000,
+                    memory_bytes: 2_048,
+                    process_count: 20,
+                },
+                observed_at_ms: 1_800_000_100_000,
+            },
+            NodeCapacity {
+                node_id: "node-remote".into(),
+                available: ResourceVector {
+                    cpu_millis: 800,
+                    memory_bytes: 600,
+                    process_count: 5,
+                },
+                observed_at_ms: 1_800_000_100_000,
+            },
+        ];
+        let target =
+            select_placement_target(&nodes, trusted.claim, 1_800_000_100_000, 100).unwrap();
+        assert_eq!(target, "node-remote");
+        assert!(matches!(
+            service.admit_selected_local_target(
+                &target,
+                &mut backend,
+                &credential,
+                &trusted,
+                LocalAdmissionTime {
+                    now: fixtures.now,
+                    now_ms: 1_800_000_100_000,
+                    max_observation_age_ms: 100,
+                },
+            ),
+            Err(MeshLocalAdmissionError::RemotePlacementTarget(node)) if node == "node-remote"
+        ));
+        assert!(backend.started.is_empty());
+        assert_eq!(
+            service.held_capacity("node-local").unwrap().cpu_millis,
+            1000
+        );
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn selected_local_target_rechecks_membership_before_backend_start() {
+        let fixtures = fixtures();
+        let credential =
+            signed_credential(&fixtures.membership_key, &fixtures.identity, &[START_SCOPE]);
+        let trusted = context(fixtures.identity.clone());
+        let mut service = build_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend::default();
+        let nodes = [NodeCapacity {
+            node_id: "node-local".into(),
+            available: trusted.claim,
+            observed_at_ms: 1_800_000_100_000,
+        }];
+        let target =
+            select_placement_target(&nodes, trusted.claim, 1_800_000_100_000, 100).unwrap();
+        service
+            .accept_revocation_snapshot(
+                &PinnedRevocationVerifier::new(fixtures.revocation_key.verifying_key().to_bytes())
+                    .unwrap(),
+                &signed_revocations(
+                    &fixtures.revocation_key,
+                    2,
+                    vec![RevokedIdentity {
+                        node_id: fixtures.identity.node_id.clone(),
+                        public_key_fingerprint: fixtures.identity.public_key_fingerprint.clone(),
+                    }],
+                ),
+                fixtures.now,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            service.admit_selected_local_target(
+                &target,
+                &mut backend,
+                &credential,
+                &trusted,
+                LocalAdmissionTime {
+                    now: fixtures.now,
+                    now_ms: 1_800_000_100_000,
+                    max_observation_age_ms: 100,
+                },
+            ),
+            Err(MeshLocalAdmissionError::Membership(
+                MembershipUseError::Credential(MembershipCredentialError::IdentityRevoked)
+            ))
+        ));
+        assert!(backend.started.is_empty());
+        assert_eq!(
+            service.held_capacity("node-local").unwrap().cpu_millis,
+            1000
+        );
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn persisted_revocation_after_reservation_survives_reopen_and_blocks_start() {
+        let fixtures = fixtures();
+        let credential =
+            signed_credential(&fixtures.membership_key, &fixtures.identity, &[START_SCOPE]);
+        let trusted = context(fixtures.identity.clone());
+        let mut service = build_service(&fixtures, false);
+        let time = LocalAdmissionTime {
+            now: fixtures.now,
+            now_ms: 1_800_000_100_000,
+            max_observation_age_ms: 100,
+        };
+        let lease = service
+            .reserve_selected_local_target("node-local", &credential, &trusted, time)
+            .unwrap();
+        assert_eq!(service.held_capacity("node-local").unwrap().cpu_millis, 600);
+
+        let verifier =
+            PinnedRevocationVerifier::new(fixtures.revocation_key.verifying_key().to_bytes())
+                .unwrap();
+        service
+            .accept_revocation_snapshot(
+                &verifier,
+                &signed_revocations(
+                    &fixtures.revocation_key,
+                    2,
+                    vec![RevokedIdentity {
+                        node_id: fixtures.identity.node_id.clone(),
+                        public_key_fingerprint: fixtures.identity.public_key_fingerprint.clone(),
+                    }],
+                ),
+                fixtures.now,
+            )
+            .unwrap();
+        drop(service);
+
+        // Reopen both durable authorities. The reservation remains held and
+        // the accepted revocation head is loaded before any backend effect.
+        let mut reopened = build_service(&fixtures, true);
+        let mut backend = FakeCgroupBackend::default();
+        assert!(matches!(
+            reopened.start_reserved(
+                &mut backend,
+                &credential,
+                &trusted,
+                &lease.lease_id,
+                fixtures.now,
+                time.now_ms,
+            ),
+            Err(MeshLocalAdmissionError::Membership(
+                MembershipUseError::Credential(MembershipCredentialError::IdentityRevoked)
+            ))
+        ));
+        assert!(backend.started.is_empty());
+        assert_eq!(
+            reopened.held_capacity("node-local").unwrap().cpu_millis,
+            600
+        );
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn current_signed_revocation_can_fence_an_already_started_local_lease() {
+        let fixtures = fixtures();
+        let credential =
+            signed_credential(&fixtures.membership_key, &fixtures.identity, &[START_SCOPE]);
+        let trusted = context(fixtures.identity.clone());
+        let mut admission = build_service(&fixtures, false);
+        let time = LocalAdmissionTime {
+            now: fixtures.now,
+            now_ms: 1_800_000_100_000,
+            max_observation_age_ms: 100,
+        };
+        let lease = admission
+            .reserve_selected_local_target("node-local", &credential, &trusted, time)
+            .unwrap();
+        let mut backend = FakeCgroupBackend::default();
+        admission
+            .start_reserved(
+                &mut backend,
+                &credential,
+                &trusted,
+                &lease.lease_id,
+                fixtures.now,
+                time.now_ms,
+            )
+            .unwrap();
+        assert_eq!(backend.started.len(), 1);
+
+        assert!(matches!(
+            admission.stop_revoked_lease(
+                &mut backend,
+                &fixtures.identity,
+                &lease.lease_id,
+                fixtures.now,
+                time.now_ms,
+            ),
+            Err(MeshLocalAdmissionError::IdentityNotRevoked)
+        ));
+        assert!(backend.stop_commands.is_empty());
+
+        let verifier =
+            PinnedRevocationVerifier::new(fixtures.revocation_key.verifying_key().to_bytes())
+                .unwrap();
+        admission
+            .accept_revocation_snapshot(
+                &verifier,
+                &signed_revocations(
+                    &fixtures.revocation_key,
+                    2,
+                    vec![RevokedIdentity {
+                        node_id: fixtures.identity.node_id.clone(),
+                        public_key_fingerprint: fixtures.identity.public_key_fingerprint.clone(),
+                    }],
+                ),
+                fixtures.now,
+            )
+            .unwrap();
+        assert_eq!(
+            admission
+                .stop_revoked_lease(
+                    &mut backend,
+                    &fixtures.identity,
+                    &lease.lease_id,
+                    fixtures.now,
+                    time.now_ms,
+                )
+                .unwrap(),
+            StopDisposition::Released
+        );
+        assert_eq!(backend.stop_commands.len(), 1);
+        assert_eq!(
+            admission.held_capacity("node-local").unwrap().cpu_millis,
+            1000
+        );
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn selected_local_target_rechecks_current_capacity_after_ranking() {
+        let fixtures = fixtures();
+        let credential =
+            signed_credential(&fixtures.membership_key, &fixtures.identity, &[START_SCOPE]);
+        let mut service = build_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend::default();
+        let nodes = [NodeCapacity {
+            node_id: "node-local".into(),
+            available: ResourceVector {
+                cpu_millis: 1000,
+                memory_bytes: 1024,
+                process_count: 10,
+            },
+            observed_at_ms: 1_800_000_100_000,
+        }];
+        for sequence in 1..=3 {
+            let mut trusted = context(fixtures.identity.clone());
+            trusted.request_id = format!("trusted-request-{sequence}");
+            let target =
+                select_placement_target(&nodes, trusted.claim, 1_800_000_100_000, 100).unwrap();
+            assert_eq!(target, "node-local");
+            let result = service.admit_selected_local_target(
+                &target,
+                &mut backend,
+                &credential,
+                &trusted,
+                LocalAdmissionTime {
+                    now: fixtures.now,
+                    now_ms: 1_800_000_100_000 + sequence,
+                    max_observation_age_ms: 100,
+                },
+            );
+            if sequence < 3 {
+                result.unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(MeshLocalAdmissionError::Coordinator(_))
+                ));
+            }
+        }
+        assert_eq!(backend.started.len(), 2);
+        assert_eq!(service.held_capacity("node-local").unwrap().cpu_millis, 200);
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn mesh_workload_remote_or_revoked_target_denies_before_desired_state_or_backend() {
+        let fixtures = fixtures();
+        let credential = workload_credential(&fixtures);
+        let trusted = context(fixtures.identity.clone());
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend::default();
+        assert!(matches!(
+            service.submit(
+                &mut backend,
+                &credential,
+                &trusted,
+                workload_submit("node-remote"),
+                admission_time(fixtures.now, 1_800_000_100_000),
+            ),
+            Err(MeshWorkloadError::Admission(
+                MeshLocalAdmissionError::RemotePlacementTarget(node)
+            )) if node == "node-remote"
+        ));
+        assert_eq!(service.workloads().snapshot().revision(), 0);
+        assert!(backend.started.is_empty());
+        assert_eq!(
+            service.held_capacity("node-local").unwrap().cpu_millis,
+            1000
+        );
+        drop(service);
+
+        let mut service = build_workload_service(&fixtures, true);
+        assert!(matches!(
+            service.submit(
+                &mut backend,
+                &credential,
+                &trusted,
+                workload_submit("node-local"),
+                admission_time(fixtures.now, 1_800_000_100_000),
+            ),
+            Err(MeshWorkloadError::Admission(
+                MeshLocalAdmissionError::Membership(MembershipUseError::Credential(
+                    MembershipCredentialError::IdentityRevoked
+                ))
+            ))
+        ));
+        assert_eq!(service.workloads().snapshot().revision(), 0);
+        assert!(backend.started.is_empty());
+        assert_eq!(
+            service.held_capacity("node-local").unwrap().cpu_millis,
+            1000
+        );
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn mesh_workload_persists_desired_before_start_and_exact_replay_does_not_restart() {
+        let fixtures = fixtures();
+        let credential = workload_credential(&fixtures);
+        let trusted = context(fixtures.identity.clone());
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend::default();
+        let first = service
+            .submit(
+                &mut backend,
+                &credential,
+                &trusted,
+                workload_submit("node-local"),
+                admission_time(fixtures.now, 1_800_000_100_000),
+            )
+            .unwrap();
+        assert_eq!(first.disposition, MutationDisposition::DesiredCommitted);
+        assert!(!first.replayed);
+        assert!(first.running);
+        let id = WorkloadId::parse("mesh-workload-1").unwrap();
+        let desired = service.workloads().snapshot().desired(&id).unwrap();
+        assert_eq!(desired.phase, DesiredPhase::Running);
+        assert_eq!(
+            desired.admission_reservation_id.as_deref(),
+            Some(first.lease_id.as_str())
+        );
+        let observed = service.workloads().snapshot().observed(&id).unwrap();
+        assert_eq!(observed.phase, ObservedPhase::Running);
+        assert_eq!(observed.applied_revision, Some(desired.revision));
+        assert_eq!(backend.started.len(), 1);
+
+        let replay = service
+            .submit(
+                &mut backend,
+                &credential,
+                &trusted,
+                workload_submit("node-local"),
+                admission_time(fixtures.now, 1_800_000_100_001),
+            )
+            .unwrap();
+        assert!(replay.replayed);
+        assert!(replay.running);
+        assert_eq!(replay.lease_id, first.lease_id);
+        assert_eq!(backend.started.len(), 1);
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn mesh_workload_lost_start_result_survives_reopen_without_relaunch() {
+        let fixtures = fixtures();
+        let credential = workload_credential(&fixtures);
+        let trusted = context(fixtures.identity.clone());
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend {
+            fail_start_after_effect_once: true,
+            ..FakeCgroupBackend::default()
+        };
+        assert!(matches!(
+            service.submit(
+                &mut backend,
+                &credential,
+                &trusted,
+                workload_submit("node-local"),
+                admission_time(fixtures.now, 1_800_000_100_000),
+            ),
+            Err(MeshWorkloadError::UncertainBackend)
+        ));
+        let id = WorkloadId::parse("mesh-workload-1").unwrap();
+        assert_eq!(
+            service.workloads().snapshot().observed(&id).unwrap().phase,
+            ObservedPhase::Lost
+        );
+        assert_eq!(service.held_capacity("node-local").unwrap().cpu_millis, 600);
+        drop(service);
+
+        let mut service = build_workload_service(&fixtures, false);
+        assert!(matches!(
+            service.submit(
+                &mut backend,
+                &credential,
+                &trusted,
+                workload_submit("node-local"),
+                admission_time(fixtures.now, 1_800_000_100_001),
+            ),
+            Err(MeshWorkloadError::UncertainBackend)
+        ));
+        assert_eq!(backend.started.len(), 1);
+        assert_eq!(service.held_capacity("node-local").unwrap().cpu_millis, 600);
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn mesh_workload_capacity_releases_only_after_stop_ack_and_observed_revision() {
+        let fixtures = fixtures();
+        let credential = workload_credential(&fixtures);
+        let trusted = context(fixtures.identity.clone());
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend {
+            stops_pending: 1,
+            ..FakeCgroupBackend::default()
+        };
+        let started = service
+            .submit(
+                &mut backend,
+                &credential,
+                &trusted,
+                workload_submit("node-local"),
+                admission_time(fixtures.now, 1_800_000_100_000),
+            )
+            .unwrap();
+        let id = WorkloadId::parse("mesh-workload-1").unwrap();
+        let first_stop = service
+            .stop(
+                &mut backend,
+                &credential,
+                &trusted,
+                MeshWorkloadStop {
+                    workload_id: id.clone(),
+                    request_id: "workload-stop-1".into(),
+                    expected_workload_revision: started.desired_revision.unwrap(),
+                    time: admission_time(fixtures.now, 1_800_000_100_001),
+                },
+            )
+            .unwrap();
+        assert_eq!(first_stop.disposition, StopDisposition::PendingFenceOrDrain);
+        assert!(!first_stop.observed_stopped);
+        assert_eq!(service.held_capacity("node-local").unwrap().cpu_millis, 600);
+        let desired = service.workloads().snapshot().desired(&id).unwrap();
+        let observed = service.workloads().snapshot().observed(&id).unwrap();
+        assert_eq!(desired.phase, DesiredPhase::Stopped);
+        assert_eq!(observed.phase, ObservedPhase::Lost);
+        assert_eq!(observed.applied_revision, Some(desired.revision));
+
+        let second_stop = service
+            .stop(
+                &mut backend,
+                &credential,
+                &trusted,
+                MeshWorkloadStop {
+                    workload_id: id.clone(),
+                    request_id: "workload-stop-1".into(),
+                    expected_workload_revision: started.desired_revision.unwrap(),
+                    time: admission_time(fixtures.now, 1_800_000_100_002),
+                },
+            )
+            .unwrap();
+        assert_eq!(second_stop.disposition, StopDisposition::Released);
+        assert!(second_stop.observed_stopped);
+        assert_eq!(
+            service.held_capacity("node-local").unwrap().cpu_millis,
+            1000
+        );
+        let desired = service.workloads().snapshot().desired(&id).unwrap();
+        let observed = service.workloads().snapshot().observed(&id).unwrap();
+        assert_eq!(desired.phase, DesiredPhase::Stopped);
+        assert_eq!(observed.phase, ObservedPhase::Stopped);
+        assert_eq!(observed.applied_revision, Some(desired.revision));
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn revoked_mesh_workload_persists_stop_and_retries_until_fence_drain() {
+        let fixtures = fixtures();
+        let credential = workload_credential(&fixtures);
+        let trusted = context(fixtures.identity.clone());
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend {
+            stops_pending: 1,
+            ..FakeCgroupBackend::default()
+        };
+        let started = service
+            .submit(
+                &mut backend,
+                &credential,
+                &trusted,
+                workload_submit("node-local"),
+                admission_time(fixtures.now, 1_800_000_100_000),
+            )
+            .unwrap();
+        let id = WorkloadId::parse("mesh-workload-1").unwrap();
+        let original_revision = started.desired_revision.unwrap();
+
+        let request = || MeshRevokedWorkloadStop {
+            identity: fixtures.identity.clone(),
+            workload_id: id.clone(),
+            request_id: "revocation-stop-1".into(),
+            expected_workload_revision: original_revision,
+            now: fixtures.now,
+            now_ms: 1_800_000_100_001,
+        };
+        assert!(matches!(
+            service.stop_revoked(&mut backend, request()),
+            Err(MeshWorkloadError::Admission(
+                MeshLocalAdmissionError::IdentityNotRevoked
+            ))
+        ));
+        assert_eq!(
+            service
+                .workloads()
+                .snapshot()
+                .desired(&id)
+                .unwrap()
+                .revision,
+            original_revision,
+            "an unrevoked identity must not mutate desired workload state"
+        );
+        assert!(backend.stop_commands.is_empty());
+
+        let verifier =
+            PinnedRevocationVerifier::new(fixtures.revocation_key.verifying_key().to_bytes())
+                .unwrap();
+        service
+            .admission
+            .accept_revocation_snapshot(
+                &verifier,
+                &signed_revocations(
+                    &fixtures.revocation_key,
+                    2,
+                    vec![RevokedIdentity {
+                        node_id: fixtures.identity.node_id.clone(),
+                        public_key_fingerprint: fixtures.identity.public_key_fingerprint.clone(),
+                    }],
+                ),
+                fixtures.now,
+            )
+            .unwrap();
+
+        let pending = service.stop_revoked(&mut backend, request()).unwrap();
+        assert_eq!(pending.disposition, StopDisposition::PendingFenceOrDrain);
+        assert!(!pending.observed_stopped);
+        assert_eq!(
+            service.workloads().snapshot().desired(&id).unwrap().phase,
+            DesiredPhase::Stopped
+        );
+        let observed = service.workloads().snapshot().observed(&id).unwrap();
+        assert_eq!(observed.phase, ObservedPhase::Lost);
+        assert_eq!(observed.applied_revision, Some(pending.desired_revision));
+        assert_eq!(service.held_capacity("node-local").unwrap().cpu_millis, 600);
+
+        // Reopen both journals with the same signed revocation head. The
+        // exact cleanup retry must reuse the stopped intent and fence command.
+        drop(service);
+        let mut service = build_workload_service(&fixtures, true);
+        assert_eq!(service.held_capacity("node-local").unwrap().cpu_millis, 600);
+
+        let released = service.stop_revoked(&mut backend, request()).unwrap();
+        assert!(released.observed_stopped);
+        assert_eq!(released.disposition, StopDisposition::Released);
+        assert_eq!(released.desired_revision, pending.desired_revision);
+        assert_eq!(backend.stop_commands.len(), 2);
+        assert_eq!(
+            service.held_capacity("node-local").unwrap().cpu_millis,
+            1000
+        );
+        let observed = service.workloads().snapshot().observed(&id).unwrap();
+        assert_eq!(observed.phase, ObservedPhase::Stopped);
+        assert_eq!(observed.applied_revision, Some(released.desired_revision));
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    struct TestMeshBrokerPolicy {
+        membership_key: SigningKey,
+        identity: EnrollmentIdentity,
+        owner: WorkloadOwnerId,
+        now: SystemTime,
+    }
+
+    impl crate::mesh_workload_broker::MeshWorkloadBrokerPolicy<()> for TestMeshBrokerPolicy {
+        fn authorize_submit(
+            &mut self,
+            _context: &(),
+            request_id: &str,
+            body: &crate::mesh_workload_broker::MeshSubmitRequest,
+        ) -> Result<crate::mesh_workload_broker::AuthorizedMeshWorkload, crate::broker::BrokerFault>
+        {
+            let mut trusted = context(self.identity.clone());
+            trusted.request_id = request_id.to_owned();
+            trusted.workload_digest = body.artifact_digest.clone();
+            Ok(crate::mesh_workload_broker::AuthorizedMeshWorkload {
+                identity: self.identity.clone(),
+                owner: self.owner.clone(),
+                credential: signed_credential(
+                    &self.membership_key,
+                    &self.identity,
+                    &[START_SCOPE, STOP_SCOPE],
+                ),
+                trusted,
+                selected_node_id: "node-local".into(),
+                time: admission_time(self.now, 1_800_000_100_000),
+                backend: body.backend,
+            })
+        }
+
+        fn authorize_get(
+            &mut self,
+            _context: &(),
+            _workload_id: &WorkloadId,
+        ) -> Result<WorkloadOwnerId, crate::broker::BrokerFault> {
+            Ok(self.owner.clone())
+        }
+
+        fn authorize_stop(
+            &mut self,
+            _context: &(),
+            request_id: &str,
+            _workload_id: &WorkloadId,
+        ) -> Result<crate::mesh_workload_broker::AuthorizedMeshWorkload, crate::broker::BrokerFault>
+        {
+            let mut trusted = context(self.identity.clone());
+            trusted.request_id = request_id.to_owned();
+            Ok(crate::mesh_workload_broker::AuthorizedMeshWorkload {
+                identity: self.identity.clone(),
+                owner: self.owner.clone(),
+                credential: signed_credential(
+                    &self.membership_key,
+                    &self.identity,
+                    &[START_SCOPE, STOP_SCOPE],
+                ),
+                trusted,
+                selected_node_id: "node-local".into(),
+                time: admission_time(self.now, 1_800_000_100_002),
+                backend: BackendKind::Wasm,
+            })
+        }
+    }
+
+    fn mesh_broker_request(
+        request_id: &str,
+        operation: crate::broker::Operation,
+        payload: serde_json::Value,
+    ) -> crate::broker::BrokerRequest {
+        crate::broker::BrokerRequest {
+            protocol_version: crate::broker::PROTOCOL_VERSION,
+            request_id: request_id.into(),
+            operation,
+            payload: crate::broker::StrictJson(payload),
+        }
+    }
+
+    #[test]
+    fn mesh_workload_broker_composes_submit_get_stop() {
+        let fixtures = fixtures();
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend::default();
+        let policy = TestMeshBrokerPolicy {
+            membership_key: fixtures.membership_key.clone(),
+            identity: fixtures.identity.clone(),
+            owner: WorkloadOwnerId::parse("tenant.app").unwrap(),
+            now: fixtures.now,
+        };
+        let mut handler = crate::mesh_workload_broker::MeshWorkloadBrokerService::new(
+            &mut service,
+            &mut backend,
+            policy,
+        );
+        let submit = handler
+            .handle(
+                &(),
+                &mesh_broker_request(
+                    "broker-submit-1",
+                    crate::broker::Operation::WorkloadSubmit,
+                    serde_json::json!({
+                        "expected_store_revision": 0,
+                        "workload_id": "broker-workload-1",
+                        "backend": "wasm",
+                        "artifact_digest": "a".repeat(64)
+                    }),
+                ),
+            )
+            .unwrap();
+        assert_eq!(submit["running"], true);
+        assert_eq!(submit["replayed"], false);
+
+        let get = handler
+            .handle(
+                &(),
+                &mesh_broker_request(
+                    "broker-get-1",
+                    crate::broker::Operation::WorkloadGet,
+                    serde_json::json!({ "workload_id": "broker-workload-1" }),
+                ),
+            )
+            .unwrap();
+        assert_eq!(get["desired"]["phase"], "running");
+        assert_eq!(get["observed"]["phase"], "running");
+
+        let stop = handler
+            .handle(
+                &(),
+                &mesh_broker_request(
+                    "broker-stop-1",
+                    crate::broker::Operation::WorkloadStop,
+                    serde_json::json!({
+                        "workload_id": "broker-workload-1",
+                        "expected_workload_revision": 1
+                    }),
+                ),
+            )
+            .unwrap();
+        assert_eq!(stop["disposition"], "released");
+        assert_eq!(stop["observed_stopped"], true);
+        drop(handler);
+        assert_eq!(backend.started.len(), 1);
+        assert_eq!(
+            service.held_capacity("node-local").unwrap().cpu_millis,
+            1000
+        );
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn mesh_workload_broker_rejects_client_supplied_owner_and_placement() {
+        let fixtures = fixtures();
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend::default();
+        let policy = TestMeshBrokerPolicy {
+            membership_key: fixtures.membership_key.clone(),
+            identity: fixtures.identity.clone(),
+            owner: WorkloadOwnerId::parse("tenant.app").unwrap(),
+            now: fixtures.now,
+        };
+        let mut handler = crate::mesh_workload_broker::MeshWorkloadBrokerService::new(
+            &mut service,
+            &mut backend,
+            policy,
+        );
+        let result = handler.handle(
+            &(),
+            &mesh_broker_request(
+                "broker-submit-injection",
+                crate::broker::Operation::WorkloadSubmit,
+                serde_json::json!({
+                    "expected_store_revision": 0,
+                    "workload_id": "broker-workload-1",
+                    "backend": "wasm",
+                    "artifact_digest": "a".repeat(64),
+                    "owner": "attacker.app",
+                    "selected_node_id": "node-remote"
+                }),
+            ),
+        );
+        assert_eq!(result, Err(crate::broker::BrokerFault::InvalidRequest));
+        drop(handler);
+        assert_eq!(service.workloads().snapshot().revision(), 0);
+        assert!(backend.started.is_empty());
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+}

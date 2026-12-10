@@ -6,23 +6,430 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'core/**'
+      - 'sdk/**'
+      - 'apps/**'
+      - 'providers/**'
+      - 'docs/**'
+      - 'scripts/*.sh'
+      - 'scripts/*.py'
+      - 'scripts/check.sh'
       - '.github/workflows/rust.yml'
   pull_request:
     paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'core/**'
+      - 'sdk/**'
+      - 'apps/**'
+      - 'providers/**'
+      - 'docs/**'
+      - 'scripts/*.sh'
+      - 'scripts/*.py'
+      - 'scripts/check.sh'
       - '.github/workflows/rust.yml'
 
 jobs:
+  sdk-native-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+          - name: macos
+            os: macos-latest
+    name: Native SDK tests (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: matrix.os == 'windows-latest'
+      - name: Run portable C ABI and host protocol tests
+        run: cargo test -p ozmaos-sdk-c-abi
+      - name: Run live Windows Named Pipe client/server smoke
+        if: matrix.os == 'windows-latest'
+        run: cargo test -p ozmaos-sdk-c-abi --test windows_live_named_pipe
+      - name: Run Core Dashboard Windows Named Pipe smoke
+        if: matrix.os == 'windows-latest'
+        env:
+          OZMA_DASHBOARD_WINDOWS_REPORT: ${{ runner.temp }}\ozmaos-dashboard-windows-smoke.json
+        run: pwsh -NoProfile -File apps/core-dashboard-cli/test-windows-native.ps1
+      - name: Upload Core Dashboard Windows smoke report
+        if: always() && matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-dashboard-windows-native-smoke
+          path: ${{ runner.temp }}/ozmaos-dashboard-windows-smoke.json
+      - name: Run C ABI and Unix-provider fake-broker smoke
+        if: matrix.os == 'macos-latest'
+        run: bash scripts/test-c-abi-sdk.sh
+
+  sdk-abi-cross-check:
+    runs-on: ubuntu-latest
+    name: Family SDK build conformance (partial)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile concrete family SDK and Core artifacts, record gaps
+        run: python3 scripts/run-family-sdk-conformance.py --report "$RUNNER_TEMP/ozmaos-family-sdk-build-conformance.json"
+      - name: Upload family SDK build conformance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-family-sdk-build-conformance
+          path: ${{ runner.temp }}/ozmaos-family-sdk-build-conformance.json
+
+  dashboard-windows-cross-build:
+    runs-on: ubuntu-latest
+    name: Core Dashboard Windows Named Pipe build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install MinGW C compiler
+        run: sudo apt-get update && sudo apt-get install --yes gcc-mingw-w64-x86-64
+      - name: Build Core Dashboard C ABI DLL and Windows client
+        run: apps/core-dashboard-cli/build-windows.sh
+
   core:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo build --workspace --release
+      - name: Install QEMU development build inputs
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 linux-image-generic binutils mtools dosfstools sbsigntool ovmf systemd-ukify systemd-boot-efi python3-pefile
+      - name: Install musl Rust target
+        run: rustup target add x86_64-unknown-linux-musl
+      # check.sh exercises the opt-in rusqlite feature on the host; the
+      # separate static musl Core build below remains feature-off.
+      - name: Run local checks, including optional SQLite host validation
+        env:
+          OZMA_CHECK_MUSL: '1'
+        run: scripts/check.sh
+      - name: Boot the development initramfs in QEMU
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '20'
+        run: |
+          set -euo pipefail
+          kernel="$(find /boot -maxdepth 1 -type f -name 'vmlinuz-*' -print | sort -V | tail -n 1)"
+          test -n "$kernel"
+          # Ubuntu installs kernels as root-only files; make the provisional
+          # development input readable to the unprivileged QEMU runner.
+          sudo install -m 0644 "$kernel" "$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          busybox="$(command -v busybox)"
+          qemu="$(command -v qemu-system-x86_64)"
+          mkdir -p "$RUNNER_TEMP/ozmaos-qemu-dev-initramfs"
+          echo "provisional_kernel=$kernel"
+          sha256sum "$kernel"
+          echo "busybox_static=$busybox"
+          "$qemu" --version | head -n 1
+          scripts/qemu-dev-initramfs-smoke.sh \
+            "$kernel" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$busybox" \
+            "$RUNNER_TEMP/ozmaos-qemu-dev-initramfs"
+      - name: Build and boot the Core appliance development image
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '20'
+        run: |
+          set -euo pipefail
+          kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          busybox="$(command -v busybox)"
+          mkdir -p "$RUNNER_TEMP/ozmaos-core-appliance-dev"
+          scripts/qemu-core-appliance-dev-smoke.sh \
+            "$kernel" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$busybox" \
+            "$RUNNER_TEMP/ozmaos-core-appliance-dev"
+      - name: Build and boot the Core Edge base development scaffold
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '20'
+        run: |
+          set -euo pipefail
+          kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          busybox="$(command -v busybox)"
+          scripts/qemu-core-edge-dev-smoke.sh \
+            "$kernel" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$busybox" \
+            "$RUNNER_TEMP/ozmaos-core-edge-dev"
+      - name: Exercise generic QEMU guest lifecycle
+        run: |
+          set -euo pipefail
+          kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          busybox="$(command -v busybox)"
+          qemu="$(command -v qemu-system-x86_64)"
+          output="$RUNNER_TEMP/ozmaos-qemu-vm-lifecycle"
+          mkdir -p "$output"
+          python3 scripts/run-qemu-vm-lifecycle.py \
+            "$kernel" "$busybox" "$output" --qemu "$qemu"
+      - name: Exercise ozmad-managed QEMU guest lifecycle and process adoption
+        run: |
+          set -euo pipefail
+          kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          initramfs="$RUNNER_TEMP/ozmaos-qemu-dev-initramfs/initramfs.cpio"
+          qemu="$(command -v qemu-system-x86_64)"
+          scripts/qemu-ozmad-guest-manager-smoke.sh \
+            "$qemu" "$kernel" "$initramfs" \
+            "$RUNNER_TEMP/ozmaos-ozmad-guest-manager"
+      - name: Exercise synthetic 0D/0E/2B guest paths
+        env:
+          OZMA_QEMU_KERNEL: ${{ runner.temp }}/ozmaos-provisional-vmlinuz
+          OZMA_QEMU_BOOT_SECONDS: '15'
+          OZMA_0D_0E_2B_OUT: ${{ runner.temp }}/ozmaos-0d-0e-2b-guest
+        run: scripts/qemu-0d-0e-2b-guest-smoke.sh
+      - name: Verify durable Core state across QEMU restarts
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '20'
+        run: |
+          set -euo pipefail
+          kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          mkdir -p "$RUNNER_TEMP/ozmaos-qemu-core-persistence"
+          OZMA_QEMU_KERNEL="$kernel" \
+          OZMA_QEMU_OUT="$RUNNER_TEMP/ozmaos-qemu-core-persistence" \
+          scripts/qemu-core-persistence-smoke.sh
+      - name: Exercise signed trial fallback and recovery in QEMU
+        env:
+          OZMA_QEMU_KERNEL: ${{ runner.temp }}/ozmaos-provisional-vmlinuz
+          OZMA_QEMU_BOOT_SECONDS: '60'
+          OZMA_BOOTCOUNT_OUT: ${{ runner.temp }}/ozmaos-qemu-bootcount-trial
+          OZMA_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd
+          OZMA_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd
+          OZMA_SECUREBOOT_TEST_KEY: /usr/share/ovmf/PkKek-1-snakeoil.key
+          OZMA_SECUREBOOT_TEST_CERT: /usr/share/ovmf/PkKek-1-snakeoil.pem
+          OZMA_UKIFY: /usr/bin/ukify
+          OZMA_UKI_STUB: /usr/lib/systemd/boot/efi/linuxx64.efi.stub
+          OZMA_SYSTEMD_BOOT: /usr/lib/systemd/boot/efi/systemd-bootx64.efi
+          OZMA_PEFILE_PATH: /usr/lib/python3/dist-packages
+        run: |
+          set -euo pipefail
+          test -r "$OZMA_QEMU_KERNEL"
+          test -r "$OZMA_OVMF_CODE"
+          test -r "$OZMA_OVMF_VARS"
+          test -r "$OZMA_SECUREBOOT_TEST_KEY"
+          test -r "$OZMA_SECUREBOOT_TEST_CERT"
+          test -r "$OZMA_UKIFY"
+          test -r "$OZMA_UKI_STUB"
+          test -r "$OZMA_SYSTEMD_BOOT"
+          mkdir -p "$OZMA_BOOTCOUNT_OUT"
+          scripts/qemu-bootcount-trial-dev.sh
+          python3 scripts/validate-qemu-bootcount-report.py \
+            "$OZMA_BOOTCOUNT_OUT/bootcount-trial-report.json" \
+            --verify-files
+      - name: Exercise joined 3B settings and fallback appraisal in QEMU
+        env:
+          OZMA_QEMU_KERNEL: ${{ runner.temp }}/ozmaos-provisional-vmlinuz
+          OZMA_3B_JOINED_OUT: ${{ runner.temp }}/ozmaos-qemu-3b-joined-settings
+          OZMA_QEMU_BOOT_SECONDS: '60'
+          OZMA_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd
+          OZMA_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd
+          OZMA_SECUREBOOT_TEST_KEY: /usr/share/ovmf/PkKek-1-snakeoil.key
+          OZMA_SECUREBOOT_TEST_CERT: /usr/share/ovmf/PkKek-1-snakeoil.pem
+          OZMA_UKIFY: /usr/bin/ukify
+          OZMA_UKI_STUB: /usr/lib/systemd/boot/efi/linuxx64.efi.stub
+          OZMA_SYSTEMD_BOOT: /usr/lib/systemd/boot/efi/systemd-bootx64.efi
+          OZMA_PEFILE_PATH: /usr/lib/python3/dist-packages
+        run: |
+          set -euo pipefail
+          mkdir -p "$OZMA_3B_JOINED_OUT"
+          scripts/qemu-3b-joined-settings-e2e-smoke.sh
+          python3 scripts/validate-qemu-3b-joined-settings-report.py \
+            "$OZMA_3B_JOINED_OUT/3b-joined-settings-report.json"
+      - name: Exercise provisional 2K kernel-enabled image payload in QEMU
+        env:
+          OZMA_QEMU_KERNEL: ${{ runner.temp }}/ozmaos-provisional-vmlinuz
+          OZMA_QEMU_KERNEL_MODULE: ${{ runner.temp }}/ozmaos-provisional-module
+          OZMA_SECUREBOOT_OUT: ${{ runner.temp }}/ozmaos-qemu-2k-kernel-enabled
+          OZMA_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd
+          OZMA_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd
+          OZMA_SECUREBOOT_TEST_KEY: /usr/share/ovmf/PkKek-1-snakeoil.key
+          OZMA_SECUREBOOT_TEST_CERT: /usr/share/ovmf/PkKek-1-snakeoil.pem
+          OZMA_UKIFY: /usr/bin/ukify
+          OZMA_UKI_STUB: /usr/lib/systemd/boot/efi/linuxx64.efi.stub
+          OZMA_PEFILE_PATH: /usr/lib/python3/dist-packages
+          OZMA_QEMU_BOOT_SECONDS: '15'
+        run: |
+          set -euo pipefail
+          test -r "$OZMA_QEMU_KERNEL"
+          busybox_helper="$(command -v busybox)"
+          export OZMA_QEMU_KERNEL_HELPER="$busybox_helper"
+          module_source="$(find /lib/modules -type f \( -name '*.ko' -o -name '*.ko.xz' -o -name '*.ko.zst' \) -print -quit)"
+          test -n "$module_source"
+          sudo install -m 0644 "$module_source" "$OZMA_QEMU_KERNEL_MODULE"
+          test -r "$OZMA_QEMU_KERNEL_MODULE"
+          test -r "$OZMA_QEMU_KERNEL_HELPER"
+          mkdir -p "$OZMA_SECUREBOOT_OUT"
+          echo "provisional_kernel_module_source=$module_source"
+          scripts/qemu-secureboot-slots-dev.sh
+          test -s "$OZMA_SECUREBOOT_OUT/kernel-enabled-image-manifest.json"
+      - name: Boot a signed runtime app catalog in QEMU
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '30'
+        run: |
+          set -euo pipefail
+          kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          busybox="$(command -v busybox)"
+          mkdir -p "$RUNNER_TEMP/ozmaos-qemu-runtime-app-catalog"
+          scripts/qemu-runtime-app-catalog-smoke.sh \
+            "$kernel" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$busybox" \
+            "$RUNNER_TEMP/ozmaos-qemu-runtime-app-catalog"
+      - name: Exercise runtime app settings and OzmaFS broker routes in QEMU
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '50'
+        run: |
+          set -euo pipefail
+          kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          busybox="$(command -v busybox)"
+          mkdir -p "$RUNNER_TEMP/ozmaos-qemu-runtime-app-broker"
+          scripts/qemu-runtime-app-broker-e2e-smoke.sh \
+            "$kernel" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$busybox" \
+            "$RUNNER_TEMP/ozmaos-qemu-runtime-app-broker"
+      - name: Exercise admitted app workload Submit/Get/Stop in QEMU
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '30'
+        run: |
+          set -euo pipefail
+          kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          busybox="$(command -v busybox)"
+          mkdir -p "$RUNNER_TEMP/ozmaos-qemu-runtime-admitted-workload"
+          scripts/qemu-runtime-admitted-workload-e2e-smoke.sh \
+            "$kernel" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$busybox" \
+            "$RUNNER_TEMP/ozmaos-qemu-runtime-admitted-workload"
+      - name: Probe cgroup v2 in provisional QEMU guest
+        continue-on-error: true
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '30'
+        run: |
+          set -euo pipefail
+          kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          test -r "$kernel"
+          mkdir -p "$RUNNER_TEMP/ozmaos-qemu-cgroup-v2"
+          scripts/qemu-cgroup-v2-smoke.sh \
+            "$kernel" \
+            "$RUNNER_TEMP/ozmaos-qemu-cgroup-v2"
+      - name: Upload QEMU development evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-qemu-dev-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-dev-initramfs/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload Core persistence QEMU evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-core-persistence-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-core-persistence/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload Core appliance development image evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-core-appliance-development-image-evidence
+          path: ${{ runner.temp }}/ozmaos-core-appliance-dev/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload Core Edge development family evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-core-edge-development-family-evidence
+          path: ${{ runner.temp }}/ozmaos-core-edge-dev/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload generic QEMU guest lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-qemu-vm-lifecycle-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-vm-lifecycle/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload ozmad-managed QEMU guest lifecycle evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-ozmad-guest-manager-development-evidence
+          path: ${{ runner.temp }}/ozmaos-ozmad-guest-manager/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload synthetic 0D/0E/2B guest evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-0d-0e-2b-synthetic-guest-evidence
+          path: ${{ runner.temp }}/ozmaos-0d-0e-2b-guest/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload 3A trial and recovery development evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-3a-qemu-trial-recovery-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-bootcount-trial/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload joined 3B settings and fallback claim evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-3b-joined-settings-fallback-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-3b-joined-settings/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload provisional 2K kernel-enabled image evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-2k-provisional-kernel-image-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-2k-kernel-enabled/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload cgroup v2 QEMU evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-cgroup-v2-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-cgroup-v2/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload runtime app catalog QEMU evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-runtime-app-catalog-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-runtime-app-catalog/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload runtime app broker QEMU evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-runtime-app-broker-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-runtime-app-broker/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload admitted app workload QEMU evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-runtime-admitted-workload-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-runtime-admitted-workload/
+          if-no-files-found: warn
+          retention-days: 7

@@ -1,0 +1,64 @@
+{
+  "manifest_version": 1,
+  "profile_id": "core-hypervisor-dev-probe-x86_64",
+  "classification": "development-only",
+  "qualification": "none",
+  "capabilities": [
+    {
+      "id": "ozmad-qemu-child-lifecycle-development",
+      "status": "supported_with_limits",
+      "enforcement": "observed_only",
+      "evidence": "guest-tested",
+      "limitations": [
+        "A development-only library manager starts, adopts, pauses, resumes, and stops one QEMU child using QMP, a local single-writer lock, and a checksummed journal",
+        "This manager is not integrated as a Supervisor workload backend and uses TCG rather than qualified hardware acceleration"
+      ]
+    },
+    {
+      "id": "external-qemu-guest-lifecycle-probe",
+      "status": "supported_with_limits",
+      "enforcement": "observed_only",
+      "evidence": "guest-tested",
+      "limitations": [
+        "QEMU directly launches an arbitrary Linux guest outside ozmad ownership",
+        "The test observes QMP pause/resume/quit and a local journal reopen; it does not cover manager crash adoption"
+      ]
+    },
+    {
+      "id": "ozmad-vm-workload-backend",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "model-tested",
+      "limitations": [
+        "No ozmad QEMU backend starts or adopts the guest"
+      ]
+    },
+    {
+      "id": "soft-node-and-qmp-arbitration",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "model-tested",
+      "limitations": [
+        "No soft node is provisioned and QMP client ownership is not coordinated"
+      ]
+    },
+    {
+      "id": "guest-resource-cgroup-limits",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "model-tested",
+      "limitations": [
+        "The QEMU process is not placed in an ozmad-owned workload cgroup and no guest hard limits are asserted"
+      ]
+    },
+    {
+      "id": "passthrough-device-leases",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "model-tested",
+      "limitations": [
+        "No IOMMU group, passthrough device, hot-unplug, or detach acknowledgement is exercised"
+      ]
+    }
+  ]
+}

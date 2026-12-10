@@ -1,0 +1,41 @@
+{
+  "vector_version": 1,
+  "document": {
+    "schema_version": 1,
+    "source": {
+      "provider": "ozmafs",
+      "item_id": "doc-1",
+      "revision": 7,
+      "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "blocks": [
+      {
+        "kind": "heading",
+        "id": "heading-1",
+        "level": 1,
+        "text": "Release notes"
+      },
+      {
+        "kind": "paragraph",
+        "id": "paragraph-1",
+        "text": "Stable text"
+      },
+      {
+        "kind": "table",
+        "id": "table-1",
+        "rows": [
+          [
+            "Name",
+            "Value"
+          ],
+          [
+            "mode",
+            "safe"
+          ]
+        ]
+      }
+    ]
+  },
+  "canonical_json": "{\"schema_version\":1,\"source\":{\"provider\":\"ozmafs\",\"item_id\":\"doc-1\",\"revision\":7,\"source_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"blocks\":[{\"kind\":\"heading\",\"id\":\"heading-1\",\"level\":1,\"text\":\"Release notes\"},{\"kind\":\"paragraph\",\"id\":\"paragraph-1\",\"text\":\"Stable text\"},{\"kind\":\"table\",\"id\":\"table-1\",\"rows\":[[\"Name\",\"Value\"],[\"mode\",\"safe\"]]}]}",
+  "sha256": "41ee830994e60fcfa022391d10dfeec538603e9139816ee8e209f8bd6d677cea"
+}

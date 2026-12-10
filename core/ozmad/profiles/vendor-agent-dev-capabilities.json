@@ -1,0 +1,54 @@
+{
+  "manifest_version": 1,
+  "profile_id": "ozma-agent-vendor-dev",
+  "classification": "development-only",
+  "qualification": "none",
+  "capabilities": [
+    {
+      "id": "vendor-caller-identity-provenance",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "none",
+      "limitations": [
+        "No vendor OS or authenticated session API has been selected",
+        "The adapter has no host identity implementation"
+      ]
+    },
+    {
+      "id": "vendor-host-health-observation",
+      "status": "unknown",
+      "enforcement": "observed_only",
+      "evidence": "none",
+      "limitations": [
+        "No vendor OS health API or freshness policy has been selected"
+      ]
+    },
+    {
+      "id": "vendor-workload-control",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "none",
+      "limitations": [
+        "No vendor service-manager adapter or workload ownership policy exists"
+      ]
+    },
+    {
+      "id": "vendor-settings-and-storage-authority",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "none",
+      "limitations": [
+        "No vendor settings or storage provider is implemented"
+      ]
+    },
+    {
+      "id": "vendor-device-and-secret-control",
+      "status": "unsupported",
+      "enforcement": "unsupported",
+      "evidence": "none",
+      "limitations": [
+        "No vendor device policy, safety interlock, or secret provider is implemented"
+      ]
+    }
+  ]
+}

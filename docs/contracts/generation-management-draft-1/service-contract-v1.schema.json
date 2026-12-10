@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ozma.dev/schemas/core/service-contract-v1.schema.json",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema", "id", "revision", "operations"],
+  "properties": {
+    "schema": {"const": "org.ozma.service-contract/1"},
+    "id": {"$ref": "#/$defs/text"}, "revision": {"$ref": "#/$defs/text"},
+    "operations": {"type": "object", "minProperties": 1, "propertyNames": {"$ref": "#/$defs/text"}, "additionalProperties": {"$ref": "#/$defs/operation"}}
+  },
+  "$defs": {
+    "text": {"type": "string", "minLength": 1},
+    "statements": {"type": "array", "items": {"$ref": "#/$defs/text"}},
+    "payload": {"$ref": "https://json-schema.org/draft/2020-12/schema"},
+    "profile": {"type": "object", "additionalProperties": false, "required": ["language", "artifact", "required"], "properties": {
+      "language": {"$ref": "#/$defs/text"}, "artifact": {"$ref": "#/$defs/text"}, "required": {"type": "boolean"}
+    }},
+    "operationDescription": {
+      "type": "object", "additionalProperties": false,
+      "required": ["purpose"],
+      "properties": {
+        "purpose": {"$ref": "#/$defs/text"},
+        "usage": {"$ref": "#/$defs/text"},
+        "result": {"$ref": "#/$defs/text"},
+        "recovery": {"$ref": "#/$defs/text"}
+      }
+    },
+    "outcome": {
+      "oneOf": [
+        {"type":"object", "required":["return"], "properties":{"return":{}}, "additionalProperties":false},
+        {"type":"object", "required":["fail","payload"], "properties":{"fail":{"$ref":"#/$defs/text"},"payload":{}}, "additionalProperties":false}
+      ]
+    },
+    "decision": {
+      "type":"object", "additionalProperties":false, "required":["facts","cases","otherwise"],
+      "properties": {
+        "facts":{"type":"object","propertyNames":{"$ref":"#/$defs/text"},"additionalProperties":{"$ref":"#/$defs/text"}},
+        "cases":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["when","then"],"properties":{
+          "when":{"type":"object","minProperties":1,"additionalProperties":{"type":"boolean"}},"then":{"$ref":"#/$defs/outcome"}
+        }}},
+        "otherwise":{"$ref":"#/$defs/outcome"}
+      }
+    },
+    "operation": {
+      "type": "object", "additionalProperties": false,
+      "required": ["description", "pattern", "input", "output", "failures", "assumes", "guarantees"],
+      "properties": {
+        "description": {"$ref": "#/$defs/operationDescription"},
+        "decision": {"$ref":"#/$defs/decision"},
+        "inputFrom": {
+          "type": "object", "additionalProperties": false,
+          "required": ["contract", "revision", "operation", "resultField"],
+          "properties": {
+            "contract": {"$ref": "#/$defs/text"}, "revision": {"$ref": "#/$defs/text"},
+            "operation": {"$ref": "#/$defs/text"}, "resultField": {"$ref": "#/$defs/text"}
+          }
+        },
+        "effects": {"type":"array","uniqueItems":true,"items":{"$ref":"#/$defs/text"}},
+        "repeatSafe": {"type":"boolean"},
+        "pattern": {"enum": ["read", "write", "call", "subscribe", "external"]},
+        "input": {"$ref": "#/$defs/payload"}, "output": {"$ref": "#/$defs/payload"},
+        "failures": {"type": "object", "additionalProperties": {"$ref": "#/$defs/payload"}},
+        "assumes": {"$ref": "#/$defs/statements"}, "guarantees": {"$ref": "#/$defs/statements"},
+        "profiles": {"type": "array", "items": {"$ref": "#/$defs/profile"}}
+      },
+      "if": {"properties": {"pattern": {"const": "external"}}},
+      "then": {"required": ["profiles"], "properties": {"profiles": {"contains": {"type": "object", "required": ["required"], "properties": {"required": {"const": true}}}}}}
+    }
+  }
+}

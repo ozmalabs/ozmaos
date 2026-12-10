@@ -1,0 +1,39 @@
+{
+  "report_version": 1,
+  "family_id": "family-core-edge",
+  "profile_id": "core-edge-dev-x86_64",
+  "classification": "development-only",
+  "qualification": "none",
+  "build_executed": false,
+  "boot_executed": false,
+  "board_id": null,
+  "architecture": "x86_64",
+  "inputs": {
+    "kernel": {
+      "status": "unknown",
+      "sha256": null
+    },
+    "image": {
+      "status": "unknown",
+      "sha256": null
+    },
+    "oci_runtime": {
+      "status": "unknown",
+      "sha256": null
+    },
+    "selected_device_backends": {
+      "status": "unknown",
+      "sha256": null
+    }
+  },
+  "declaration_digests": {
+    "core/ozmad/profiles/core-edge-dev.json": "1a4707779dfecec5c543f1607efbb580dad613516d9b6ba154917b35978ce4d1",
+    "core/ozmad/profiles/core-edge-dev-capabilities.json": "fd2ba2da4fb09b500ae8875c4bfb3748886ef93dc5054743e021f04f77ae2834",
+    "docs/build-families/matrix.json": "980e67c1246d65a31d08b6709d64edfc43ea467a41821af8f882d70ae1acd441"
+  },
+  "limitations": [
+    "Declaration provenance only; runtime evidence is recorded by the separate QEMU scaffold report",
+    "OCI runtime, accelerator and edge storage providers are absent or unselected",
+    "No board, firmware, signed update, recovery or hardware capability is qualified"
+  ]
+}

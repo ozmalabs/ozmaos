@@ -1,0 +1,1057 @@
+//! Development-only durable metadata transaction for signed Core generations.
+//!
+//! The journal verifies staged artifact digests and signatures against a
+//! caller-pinned key, then records trial, commit, or rollback metadata using an
+//! atomic file replacement. It does not write boot slots, select at boot,
+//! enforce anti-rollback, measure an image, or qualify power-loss behavior.
+//! If rename succeeds but parent-directory sync fails, the caller receives an
+//! explicit uncertain-commit result and must reopen/inspect before retrying.
+
+use crate::generation::{GenerationIntent, IntentError, MAX_DESCRIPTOR_BYTES};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const JOURNAL_FORMAT: u32 = 1;
+const MAX_JOURNAL_BYTES: u64 = 3 * MAX_DESCRIPTOR_BYTES as u64 + 4096;
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PersistBoundary {
+    TempWrite,
+    TempSync,
+    Rename,
+    ParentSync,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    format: u32,
+    revision: u64,
+    active: GenerationIntent,
+    trial: Option<GenerationIntent>,
+    recovery: GenerationIntent,
+    #[serde(default)]
+    last_trial_outcome: Option<TrialOutcomeAttestation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrialOutcomeDecision {
+    HealthApproved,
+    HealthRejected,
+}
+
+/// A signed report from a caller-authorized boot health policy. This proves
+/// only that the pinned signing key attested to a decision for this exact
+/// trial/revision/attempt; it does not establish trustworthy measurements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrialOutcomeAttestation {
+    pub version: u32,
+    pub based_on_revision: u64,
+    pub generation_id: String,
+    pub artifact_sha256: String,
+    pub boot_attempt_id: String,
+    pub decision: TrialOutcomeDecision,
+    pub signature_hex: String,
+}
+
+impl TrialOutcomeAttestation {
+    pub fn signing_message(&self) -> Result<Vec<u8>, UpdateError> {
+        if self.version != 1
+            || self.based_on_revision == 0
+            || !valid_token(&self.generation_id)
+            || !valid_token(&self.boot_attempt_id)
+            || self.artifact_sha256.len() != 64
+            || !self.artifact_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(UpdateError::InvalidTrialOutcome);
+        }
+        let mut out = b"OZMAOS-TRIAL-OUTCOME\0v1\0".to_vec();
+        out.extend_from_slice(&self.based_on_revision.to_be_bytes());
+        append_field(&mut out, self.generation_id.as_bytes())?;
+        append_field(
+            &mut out,
+            self.artifact_sha256.to_ascii_lowercase().as_bytes(),
+        )?;
+        append_field(&mut out, self.boot_attempt_id.as_bytes())?;
+        out.push(match self.decision {
+            TrialOutcomeDecision::HealthApproved => 1,
+            TrialOutcomeDecision::HealthRejected => 2,
+        });
+        Ok(out)
+    }
+
+    /// Test/development authority helper. Production keys must remain outside
+    /// the guest and policy must independently authenticate health evidence.
+    pub fn sign_with_key(&mut self, key: &SigningKey) -> Result<(), UpdateError> {
+        self.signature_hex = hex(&key.sign(&self.signing_message()?).to_bytes());
+        Ok(())
+    }
+
+    pub fn verify_with_pinned_key(&self, key: &[u8; 32]) -> Result<(), UpdateError> {
+        let bytes = decode_signature(&self.signature_hex)?;
+        let key = VerifyingKey::from_bytes(key).map_err(|_| UpdateError::InvalidTrialOutcome)?;
+        key.verify_strict(&self.signing_message()?, &Signature::from_bytes(&bytes))
+            .map_err(|_| UpdateError::InvalidTrialOutcome)
+    }
+
+    fn verify(&self, key: &[u8; 32]) -> Result<(), UpdateError> {
+        self.verify_with_pinned_key(key)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootCandidate {
+    Trial { generation_id: String },
+    Active { generation_id: String },
+    Recovery { generation_id: String },
+}
+
+#[derive(Debug)]
+pub enum UpdateError {
+    Io(io::Error),
+    InvalidJournal,
+    JournalTooLarge,
+    UnsafeJournal,
+    RevisionExhausted,
+    TrialAlreadyPending,
+    NoTrialPending,
+    DuplicateGeneration,
+    InvalidIntent(IntentError),
+    InvalidTrialOutcome,
+    /// The journal rename completed, but syncing its parent failed. Reopen and
+    /// inspect the revision before retrying; the replacement may be visible.
+    CommitOutcomeUnknown,
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "update journal I/O failed: {error}"),
+            Self::InvalidJournal => write!(f, "update journal is invalid"),
+            Self::JournalTooLarge => write!(f, "update journal exceeds size limit"),
+            Self::UnsafeJournal => write!(f, "update journal ownership or mode is unsafe"),
+            Self::RevisionExhausted => write!(f, "update journal revision exhausted"),
+            Self::TrialAlreadyPending => write!(f, "a trial generation is already pending"),
+            Self::NoTrialPending => write!(f, "no trial generation is pending"),
+            Self::DuplicateGeneration => write!(f, "generation ID is already active or recovery"),
+            Self::InvalidIntent(error) => write!(f, "generation intent rejected: {error}"),
+            Self::InvalidTrialOutcome => write!(f, "trial outcome attestation is invalid"),
+            Self::CommitOutcomeUnknown => write!(
+                f,
+                "update journal commit outcome is unknown; inspect the revision before retrying"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for UpdateError {}
+impl From<io::Error> for UpdateError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+/// Single-writer journal. A caller must hold an external exclusive lock if
+/// multiple processes could open the same journal. The active and recovery
+/// descriptors remain in the record while a trial is pending.
+pub struct UpdateTransaction {
+    path: PathBuf,
+    owner_uid: u32,
+    pinned_key: [u8; 32],
+    journal: Journal,
+}
+
+impl UpdateTransaction {
+    pub fn initialize(
+        path: impl Into<PathBuf>,
+        owner_uid: u32,
+        pinned_key: [u8; 32],
+        active: GenerationIntent,
+        recovery: GenerationIntent,
+    ) -> Result<Self, UpdateError> {
+        let path = path.into();
+        if fs::symlink_metadata(&path).is_ok() {
+            return Err(UpdateError::UnsafeJournal);
+        }
+        verify(&active, &pinned_key)?;
+        verify(&recovery, &pinned_key)?;
+        if active.generation_id == recovery.generation_id {
+            return Err(UpdateError::DuplicateGeneration);
+        }
+        let transaction = Self {
+            path,
+            owner_uid,
+            pinned_key,
+            journal: Journal {
+                format: JOURNAL_FORMAT,
+                revision: 1,
+                active,
+                trial: None,
+                recovery,
+                last_trial_outcome: None,
+            },
+        };
+        transaction.persist()?;
+        Ok(transaction)
+    }
+
+    pub fn open(
+        path: impl Into<PathBuf>,
+        owner_uid: u32,
+        pinned_key: [u8; 32],
+    ) -> Result<Self, UpdateError> {
+        let path = path.into();
+        let file = open_private_journal(&path, owner_uid)?;
+        let metadata = file.metadata()?;
+        if metadata.len() > MAX_JOURNAL_BYTES {
+            return Err(UpdateError::JournalTooLarge);
+        }
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(MAX_JOURNAL_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(UpdateError::JournalTooLarge);
+        }
+        let journal: Journal =
+            serde_json::from_slice(&bytes).map_err(|_| UpdateError::InvalidJournal)?;
+        if journal.format != JOURNAL_FORMAT || journal.revision == 0 {
+            return Err(UpdateError::InvalidJournal);
+        }
+        verify(&journal.active, &pinned_key)?;
+        verify(&journal.recovery, &pinned_key)?;
+        if let Some(trial) = &journal.trial {
+            verify(trial, &pinned_key)?;
+        }
+        if let Some(outcome) = &journal.last_trial_outcome {
+            outcome.verify(&pinned_key)?;
+        }
+        if journal.active.generation_id == journal.recovery.generation_id
+            || journal.trial.as_ref().is_some_and(|trial| {
+                trial.generation_id == journal.active.generation_id
+                    || trial.generation_id == journal.recovery.generation_id
+            })
+        {
+            return Err(UpdateError::InvalidJournal);
+        }
+        Ok(Self {
+            path,
+            owner_uid,
+            pinned_key,
+            journal,
+        })
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.journal.revision
+    }
+    pub fn active_generation(&self) -> &str {
+        &self.journal.active.generation_id
+    }
+    /// Return the signed active descriptor currently retained by the journal.
+    /// Consumers must independently verify the booted artifact at their trust
+    /// boundary; this accessor exposes metadata only.
+    pub fn active_intent(&self) -> &GenerationIntent {
+        &self.journal.active
+    }
+    pub fn trial_generation(&self) -> Option<&str> {
+        self.journal
+            .trial
+            .as_ref()
+            .map(|g| g.generation_id.as_str())
+    }
+
+    pub fn last_trial_outcome(&self) -> Option<&TrialOutcomeAttestation> {
+        self.journal.last_trial_outcome.as_ref()
+    }
+
+    /// Apply a signed development health decision to the exact pending trial.
+    /// The attestation is durably retained with the resulting active/trial
+    /// state. The caller remains responsible for authenticating health policy.
+    pub fn apply_trial_outcome(
+        &mut self,
+        outcome: TrialOutcomeAttestation,
+    ) -> Result<u64, UpdateError> {
+        let candidate = self
+            .journal
+            .trial
+            .clone()
+            .ok_or(UpdateError::NoTrialPending)?;
+        verify(&candidate, &self.pinned_key)?;
+        outcome.verify(&self.pinned_key)?;
+        if outcome.based_on_revision != self.journal.revision
+            || outcome.generation_id != candidate.generation_id
+            || !outcome
+                .artifact_sha256
+                .eq_ignore_ascii_case(&candidate.artifact_sha256)
+        {
+            return Err(UpdateError::InvalidTrialOutcome);
+        }
+        self.mutate(|journal| {
+            if outcome.decision == TrialOutcomeDecision::HealthApproved {
+                journal.active = candidate;
+            }
+            journal.trial = None;
+            journal.last_trial_outcome = Some(outcome);
+        })
+    }
+
+    /// Record a signed, already-staged candidate for a trial boot.
+    pub fn begin_trial(&mut self, candidate: GenerationIntent) -> Result<u64, UpdateError> {
+        if self.journal.trial.is_some() {
+            return Err(UpdateError::TrialAlreadyPending);
+        }
+        verify(&candidate, &self.pinned_key)?;
+        if candidate.generation_id == self.journal.active.generation_id
+            || candidate.generation_id == self.journal.recovery.generation_id
+        {
+            return Err(UpdateError::DuplicateGeneration);
+        }
+        self.mutate(|journal| journal.trial = Some(candidate))
+    }
+
+    /// Commit only after the caller's independent health policy approves the
+    /// running trial. This method itself does not assess system health.
+    pub fn commit_trial(&mut self, health_approved: bool) -> Result<u64, UpdateError> {
+        if !health_approved {
+            return Err(UpdateError::InvalidJournal);
+        }
+        let candidate = self
+            .journal
+            .trial
+            .clone()
+            .ok_or(UpdateError::NoTrialPending)?;
+        verify(&candidate, &self.pinned_key)?;
+        self.mutate(|journal| {
+            journal.active = candidate;
+            journal.trial = None;
+        })
+    }
+
+    /// Clear a trial while preserving the active and recovery generations.
+    /// Caller must independently establish that fallback is authorized.
+    pub fn rollback_trial(&mut self, fallback_authorized: bool) -> Result<u64, UpdateError> {
+        if !fallback_authorized {
+            return Err(UpdateError::InvalidJournal);
+        }
+        if self.journal.trial.is_none() {
+            return Err(UpdateError::NoTrialPending);
+        }
+        self.mutate(|journal| journal.trial = None)
+    }
+
+    /// Metadata-only candidate ordering. Real boot selection must be owned by
+    /// a trusted boot verifier and must re-check the exact slot artifacts.
+    pub fn development_candidate_order(&self) -> Vec<BootCandidate> {
+        let mut candidates = Vec::with_capacity(3);
+        if let Some(trial) = &self.journal.trial {
+            candidates.push(BootCandidate::Trial {
+                generation_id: trial.generation_id.clone(),
+            });
+        }
+        candidates.push(BootCandidate::Active {
+            generation_id: self.journal.active.generation_id.clone(),
+        });
+        candidates.push(BootCandidate::Recovery {
+            generation_id: self.journal.recovery.generation_id.clone(),
+        });
+        candidates
+    }
+
+    /// Return the current candidate descriptors after rechecking their signed
+    /// artifacts. This is for development selectors and diagnostics only; a
+    /// boot verifier must independently authenticate the artifact at boot.
+    pub fn development_candidate_descriptors(
+        &self,
+    ) -> Result<Vec<(BootCandidate, GenerationIntent)>, UpdateError> {
+        let mut candidates = Vec::with_capacity(3);
+        if let Some(trial) = &self.journal.trial {
+            verify(trial, &self.pinned_key)?;
+            candidates.push((
+                BootCandidate::Trial {
+                    generation_id: trial.generation_id.clone(),
+                },
+                trial.clone(),
+            ));
+        }
+        verify(&self.journal.active, &self.pinned_key)?;
+        candidates.push((
+            BootCandidate::Active {
+                generation_id: self.journal.active.generation_id.clone(),
+            },
+            self.journal.active.clone(),
+        ));
+        verify(&self.journal.recovery, &self.pinned_key)?;
+        candidates.push((
+            BootCandidate::Recovery {
+                generation_id: self.journal.recovery.generation_id.clone(),
+            },
+            self.journal.recovery.clone(),
+        ));
+        Ok(candidates)
+    }
+
+    fn mutate(&mut self, change: impl FnOnce(&mut Journal)) -> Result<u64, UpdateError> {
+        self.mutate_with(change, |transaction| transaction.persist())
+    }
+
+    fn mutate_with(
+        &mut self,
+        change: impl FnOnce(&mut Journal),
+        persist: impl FnOnce(&Self) -> Result<(), UpdateError>,
+    ) -> Result<u64, UpdateError> {
+        let revision = self
+            .journal
+            .revision
+            .checked_add(1)
+            .ok_or(UpdateError::RevisionExhausted)?;
+        let previous = self.journal.clone();
+        self.journal.revision = revision;
+        change(&mut self.journal);
+        if let Err(error) = persist(self) {
+            if !matches!(error, UpdateError::CommitOutcomeUnknown) {
+                self.journal = previous;
+            }
+            return Err(error);
+        }
+        Ok(revision)
+    }
+
+    fn persist(&self) -> Result<(), UpdateError> {
+        self.persist_with(|parent| File::open(parent)?.sync_all())
+    }
+
+    fn persist_with(
+        &self,
+        sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), UpdateError> {
+        self.persist_with_boundary_hook(|_| Ok(()), sync_parent)
+    }
+
+    fn persist_with_boundary_hook(
+        &self,
+        mut boundary_hook: impl FnMut(PersistBoundary) -> io::Result<()>,
+        sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<(), UpdateError> {
+        let bytes = serde_json::to_vec(&self.journal).map_err(|_| UpdateError::InvalidJournal)?;
+        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+            return Err(UpdateError::JournalTooLarge);
+        }
+        let parent = self.path.parent().ok_or(UpdateError::InvalidJournal)?;
+        fs::create_dir_all(parent)?;
+        let parent_metadata = fs::metadata(parent)?;
+        if !parent_metadata.is_dir()
+            || parent_metadata.uid() != self.owner_uid
+            || parent_metadata.mode() & 0o077 != 0
+        {
+            return Err(UpdateError::UnsafeJournal);
+        }
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(
+            ".ozma-update-{}-{sequence}.tmp",
+            std::process::id()
+        ));
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        let mut renamed = false;
+        let result = (|| -> Result<(), UpdateError> {
+            let mut file = options.open(&temp)?;
+            boundary_hook(PersistBoundary::TempWrite)?;
+            file.write_all(&bytes)?;
+            boundary_hook(PersistBoundary::TempSync)?;
+            file.sync_all()?;
+            boundary_hook(PersistBoundary::Rename)?;
+            fs::rename(&temp, &self.path)?;
+            renamed = true;
+            boundary_hook(PersistBoundary::ParentSync)?;
+            sync_parent(parent)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        match result {
+            Err(UpdateError::Io(_)) if renamed => Err(UpdateError::CommitOutcomeUnknown),
+            other => other,
+        }
+    }
+}
+
+fn verify(intent: &GenerationIntent, key: &[u8; 32]) -> Result<(), UpdateError> {
+    intent
+        .verify_with_pinned_key(key)
+        .map(|_| ())
+        .map_err(UpdateError::InvalidIntent)
+}
+
+fn valid_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+fn append_field(out: &mut Vec<u8>, field: &[u8]) -> Result<(), UpdateError> {
+    let len = u32::try_from(field.len()).map_err(|_| UpdateError::InvalidTrialOutcome)?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(field);
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_signature(value: &str) -> Result<[u8; 64], UpdateError> {
+    if value.len() != 128 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(UpdateError::InvalidTrialOutcome);
+    }
+    let mut signature = [0_u8; 64];
+    for (index, byte) in signature.iter_mut().enumerate() {
+        let start = index * 2;
+        *byte = u8::from_str_radix(&value[start..start + 2], 16)
+            .map_err(|_| UpdateError::InvalidTrialOutcome)?;
+    }
+    Ok(signature)
+}
+
+fn open_private_journal(path: &Path, owner_uid: u32) -> Result<File, UpdateError> {
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = options.open(path)?;
+    let md = file.metadata()?;
+    if !md.is_file() || md.uid() != owner_uid || md.mode() & 0o077 != 0 {
+        return Err(UpdateError::UnsafeJournal);
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn setup(label: &str) -> (PathBuf, PathBuf, SigningKey) {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ozma-update-txn-{}-{nonce}-{label}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let key = SigningKey::from_bytes(&[19; 32]);
+        (dir.join("journal.json"), dir, key)
+    }
+
+    fn intent(dir: &Path, id: &str, bytes: &[u8], key: &SigningKey) -> GenerationIntent {
+        let artifact = dir.join(format!("{id}.bin"));
+        fs::write(&artifact, bytes).unwrap();
+        let mut intent = GenerationIntent {
+            version: 1,
+            generation_id: id.into(),
+            artifact_path: artifact.display().to_string(),
+            artifact_sha256: format!("{:x}", Sha256::digest(bytes)),
+            signature_hex: String::new(),
+        };
+        intent.sign_with_key(key).unwrap();
+        intent
+    }
+
+    fn signed_outcome(
+        transaction: &UpdateTransaction,
+        trial: &GenerationIntent,
+        boot_attempt_id: &str,
+        decision: TrialOutcomeDecision,
+        key: &SigningKey,
+    ) -> TrialOutcomeAttestation {
+        let mut outcome = TrialOutcomeAttestation {
+            version: 1,
+            based_on_revision: transaction.revision(),
+            generation_id: trial.generation_id.clone(),
+            artifact_sha256: trial.artifact_sha256.clone(),
+            boot_attempt_id: boot_attempt_id.into(),
+            decision,
+            signature_hex: String::new(),
+        };
+        outcome.sign_with_key(key).unwrap();
+        outcome
+    }
+
+    #[test]
+    fn trial_is_durable_and_commit_or_rollback_is_explicit() {
+        let (path, dir, key) = setup("durable");
+        let active = intent(&dir, "active", b"A", &key);
+        let recovery = intent(&dir, "recovery", b"R", &key);
+        let candidate = intent(&dir, "candidate", b"B", &key);
+        let owner = unsafe { libc::geteuid() };
+        let mut transaction = UpdateTransaction::initialize(
+            &path,
+            owner,
+            key.verifying_key().to_bytes(),
+            active,
+            recovery,
+        )
+        .unwrap();
+        assert_eq!(transaction.begin_trial(candidate).unwrap(), 2);
+        drop(transaction);
+        let mut transaction =
+            UpdateTransaction::open(&path, owner, key.verifying_key().to_bytes()).unwrap();
+        assert_eq!(transaction.trial_generation(), Some("candidate"));
+        assert_eq!(transaction.active_generation(), "active");
+        assert_eq!(
+            transaction.commit_trial(false).unwrap_err().to_string(),
+            "update journal is invalid"
+        );
+        assert_eq!(transaction.commit_trial(true).unwrap(), 3);
+        assert_eq!(transaction.active_generation(), "candidate");
+        assert_eq!(transaction.trial_generation(), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pre_rename_publication_cuts_roll_back_and_allow_exact_retry() {
+        for (label, failed_boundary) in [
+            ("before-write", PersistBoundary::TempWrite),
+            ("before-file-sync", PersistBoundary::TempSync),
+            ("before-rename", PersistBoundary::Rename),
+        ] {
+            let (path, dir, key) = setup(label);
+            let active = intent(&dir, "active", b"A", &key);
+            let recovery = intent(&dir, "recovery", b"R", &key);
+            let candidate = intent(&dir, "candidate", b"B", &key);
+            let owner = unsafe { libc::geteuid() };
+            let mut transaction = UpdateTransaction::initialize(
+                &path,
+                owner,
+                key.verifying_key().to_bytes(),
+                active,
+                recovery,
+            )
+            .unwrap();
+
+            let result = transaction.mutate_with(
+                |journal| journal.trial = Some(candidate.clone()),
+                |transaction| {
+                    transaction.persist_with_boundary_hook(
+                        |boundary| {
+                            if boundary == failed_boundary {
+                                Err(io::Error::other("injected pre-rename failure"))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        |_| Ok(()),
+                    )
+                },
+            );
+            assert!(matches!(result, Err(UpdateError::Io(_))), "{label}");
+            assert_eq!(transaction.revision(), 1, "{label}");
+            assert_eq!(transaction.trial_generation(), None, "{label}");
+
+            drop(transaction);
+            let mut reopened =
+                UpdateTransaction::open(&path, owner, key.verifying_key().to_bytes()).unwrap();
+            assert_eq!(reopened.revision(), 1, "{label}");
+            assert_eq!(reopened.trial_generation(), None, "{label}");
+            assert_eq!(reopened.begin_trial(candidate).unwrap(), 2, "{label}");
+
+            let leftovers: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "{label}: {leftovers:?}");
+            drop(reopened);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn post_rename_sync_failure_reports_uncertain_and_keeps_published_revision() {
+        let (path, dir, key) = setup("uncertain-commit");
+        let active = intent(&dir, "active", b"A", &key);
+        let recovery = intent(&dir, "recovery", b"R", &key);
+        let candidate = intent(&dir, "candidate", b"B", &key);
+        let owner = unsafe { libc::geteuid() };
+        let mut transaction = UpdateTransaction::initialize(
+            &path,
+            owner,
+            key.verifying_key().to_bytes(),
+            active,
+            recovery,
+        )
+        .unwrap();
+
+        let result = transaction.mutate_with(
+            |journal| journal.trial = Some(candidate),
+            |transaction| {
+                transaction
+                    .persist_with(|_| Err(io::Error::other("injected directory sync failure")))
+            },
+        );
+        assert!(matches!(result, Err(UpdateError::CommitOutcomeUnknown)));
+        assert_eq!(transaction.revision(), 2);
+        assert_eq!(transaction.trial_generation(), Some("candidate"));
+
+        drop(transaction);
+        let reopened =
+            UpdateTransaction::open(&path, owner, key.verifying_key().to_bytes()).unwrap();
+        assert_eq!(reopened.revision(), 2);
+        assert_eq!(reopened.trial_generation(), Some("candidate"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn staged_slot_intent_survives_update_journal_cut_and_reopen() {
+        use crate::slot_stager::stage_generation;
+        use std::os::unix::fs::PermissionsExt;
+
+        for (label, failed_boundary, uncertain) in [
+            ("staged-before-rename", PersistBoundary::Rename, false),
+            ("staged-after-rename", PersistBoundary::ParentSync, true),
+        ] {
+            let (path, dir, key) = setup(label);
+            let active = intent(&dir, "active", b"A", &key);
+            let recovery = intent(&dir, "recovery", b"R", &key);
+            let source_intent = intent(&dir, "candidate", b"provisional candidate", &key);
+            let slots = dir.join("slots");
+            fs::create_dir(&slots).unwrap();
+            fs::set_permissions(&slots, fs::Permissions::from_mode(0o700)).unwrap();
+            let staged = stage_generation(
+                &source_intent,
+                &source_intent.artifact_path,
+                &slots,
+                &key.verifying_key().to_bytes(),
+            )
+            .unwrap();
+
+            let owner = unsafe { libc::geteuid() };
+            let pinned_key = key.verifying_key().to_bytes();
+            let mut transaction =
+                UpdateTransaction::initialize(&path, owner, pinned_key, active, recovery).unwrap();
+            let staged_intent = staged.intent.clone();
+            let result = transaction.mutate_with(
+                |journal| journal.trial = Some(staged_intent.clone()),
+                |transaction| {
+                    transaction.persist_with_boundary_hook(
+                        |boundary| {
+                            if boundary == failed_boundary {
+                                Err(io::Error::other("injected staged-intent journal cut"))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        |_| Ok(()),
+                    )
+                },
+            );
+            if uncertain {
+                assert!(matches!(result, Err(UpdateError::CommitOutcomeUnknown)));
+            } else {
+                assert!(matches!(result, Err(UpdateError::Io(_))));
+            }
+            drop(transaction);
+
+            let mut reopened = UpdateTransaction::open(&path, owner, pinned_key).unwrap();
+            if uncertain {
+                assert_eq!(reopened.revision(), 2);
+                assert_eq!(reopened.trial_generation(), Some("candidate"));
+                // An exact retry is resolved by inspecting the committed staged
+                // descriptor; issuing begin_trial again would duplicate it.
+                assert!(matches!(
+                    reopened.begin_trial(staged_intent.clone()),
+                    Err(UpdateError::TrialAlreadyPending)
+                ));
+            } else {
+                assert_eq!(reopened.revision(), 1);
+                assert_eq!(reopened.trial_generation(), None);
+                assert_eq!(reopened.begin_trial(staged_intent.clone()).unwrap(), 2);
+            }
+            let descriptors = reopened.development_candidate_descriptors().unwrap();
+            let trial = descriptors
+                .iter()
+                .find(|(candidate, _)| matches!(candidate, BootCandidate::Trial { .. }))
+                .map(|(_, descriptor)| descriptor)
+                .unwrap();
+            assert_eq!(trial.generation_id, staged_intent.generation_id);
+            assert_eq!(trial.artifact_sha256, staged_intent.artifact_sha256);
+            assert_eq!(trial.signature_hex, staged_intent.signature_hex);
+            assert_eq!(Path::new(&trial.artifact_path), staged.path);
+            trial.verify_with_pinned_key(&pinned_key).unwrap();
+            assert_eq!(fs::read(&staged.path).unwrap(), b"provisional candidate");
+            assert_eq!(
+                fs::metadata(&staged.path).unwrap().permissions().mode() & 0o777,
+                0o444
+            );
+
+            drop(reopened);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn signed_trial_health_approval_commits_and_survives_reopen() {
+        let (path, dir, key) = setup("signed-outcome-approve");
+        let active = intent(&dir, "active", b"A", &key);
+        let recovery = intent(&dir, "recovery", b"R", &key);
+        let candidate = intent(&dir, "candidate", b"B", &key);
+        let owner = unsafe { libc::geteuid() };
+        let mut transaction = UpdateTransaction::initialize(
+            &path,
+            owner,
+            key.verifying_key().to_bytes(),
+            active,
+            recovery,
+        )
+        .unwrap();
+        transaction.begin_trial(candidate.clone()).unwrap();
+        let outcome = signed_outcome(
+            &transaction,
+            &candidate,
+            "boot-attempt-1",
+            TrialOutcomeDecision::HealthApproved,
+            &key,
+        );
+        assert_eq!(transaction.apply_trial_outcome(outcome).unwrap(), 3);
+        assert_eq!(transaction.active_generation(), "candidate");
+        assert_eq!(transaction.trial_generation(), None);
+        assert_eq!(
+            transaction.last_trial_outcome().unwrap().decision,
+            TrialOutcomeDecision::HealthApproved
+        );
+        drop(transaction);
+
+        let reopened =
+            UpdateTransaction::open(&path, owner, key.verifying_key().to_bytes()).unwrap();
+        assert_eq!(reopened.active_generation(), "candidate");
+        assert_eq!(reopened.trial_generation(), None);
+        assert_eq!(
+            reopened.last_trial_outcome().unwrap().boot_attempt_id,
+            "boot-attempt-1"
+        );
+
+        let mut journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        journal["last_trial_outcome"]["decision"] = serde_json::json!("health_rejected");
+        fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
+        assert!(matches!(
+            UpdateTransaction::open(&path, owner, key.verifying_key().to_bytes()),
+            Err(UpdateError::InvalidTrialOutcome)
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn signed_trial_rejection_rolls_back_and_old_attempt_cannot_apply_again() {
+        let (path, dir, key) = setup("signed-outcome-reject");
+        let active = intent(&dir, "active", b"A", &key);
+        let recovery = intent(&dir, "recovery", b"R", &key);
+        let first = intent(&dir, "candidate-one", b"B", &key);
+        let second = intent(&dir, "candidate-two", b"C", &key);
+        let mut transaction = UpdateTransaction::initialize(
+            &path,
+            unsafe { libc::geteuid() },
+            key.verifying_key().to_bytes(),
+            active,
+            recovery,
+        )
+        .unwrap();
+        transaction.begin_trial(first.clone()).unwrap();
+        let stale = signed_outcome(
+            &transaction,
+            &first,
+            "boot-attempt-2",
+            TrialOutcomeDecision::HealthRejected,
+            &key,
+        );
+        assert_eq!(transaction.apply_trial_outcome(stale.clone()).unwrap(), 3);
+        assert_eq!(transaction.active_generation(), "active");
+        assert_eq!(transaction.trial_generation(), None);
+        drop(transaction);
+
+        let mut transaction = UpdateTransaction::open(
+            &path,
+            unsafe { libc::geteuid() },
+            key.verifying_key().to_bytes(),
+        )
+        .unwrap();
+        transaction.begin_trial(second.clone()).unwrap();
+        assert!(matches!(
+            transaction.apply_trial_outcome(stale),
+            Err(UpdateError::InvalidTrialOutcome)
+        ));
+        assert_eq!(transaction.trial_generation(), Some("candidate-two"));
+        let current = signed_outcome(
+            &transaction,
+            &second,
+            "boot-attempt-3",
+            TrialOutcomeDecision::HealthRejected,
+            &key,
+        );
+        assert_eq!(transaction.apply_trial_outcome(current).unwrap(), 5);
+        assert_eq!(transaction.active_generation(), "active");
+        assert_eq!(transaction.trial_generation(), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejected_trial_fallback_and_outcome_survive_reopen() {
+        let (path, dir, key) = setup("rejected-outcome-reopen");
+        let active = intent(&dir, "active", b"A", &key);
+        let recovery = intent(&dir, "recovery", b"R", &key);
+        let candidate = intent(&dir, "candidate", b"B", &key);
+        let owner = unsafe { libc::geteuid() };
+        let pinned_key = key.verifying_key().to_bytes();
+        let mut transaction =
+            UpdateTransaction::initialize(&path, owner, pinned_key, active, recovery).unwrap();
+        transaction.begin_trial(candidate.clone()).unwrap();
+
+        let outcome = signed_outcome(
+            &transaction,
+            &candidate,
+            "boot-attempt-interrupted-b",
+            TrialOutcomeDecision::HealthRejected,
+            &key,
+        );
+        assert_eq!(transaction.apply_trial_outcome(outcome.clone()).unwrap(), 3);
+        assert_eq!(transaction.active_generation(), "active");
+        assert_eq!(transaction.trial_generation(), None);
+        drop(transaction);
+
+        let reopened = UpdateTransaction::open(&path, owner, pinned_key).unwrap();
+        assert_eq!(reopened.revision(), 3);
+        assert_eq!(reopened.active_generation(), "active");
+        assert_eq!(reopened.trial_generation(), None);
+        let persisted = reopened.last_trial_outcome().unwrap();
+        assert_eq!(persisted, &outcome);
+        assert_eq!(persisted.generation_id, "candidate");
+        assert_eq!(persisted.artifact_sha256, candidate.artifact_sha256);
+        assert_eq!(persisted.boot_attempt_id, "boot-attempt-interrupted-b");
+        assert_eq!(persisted.decision, TrialOutcomeDecision::HealthRejected);
+        assert_eq!(
+            reopened.development_candidate_order(),
+            vec![
+                BootCandidate::Active {
+                    generation_id: "active".into()
+                },
+                BootCandidate::Recovery {
+                    generation_id: "recovery".into()
+                },
+            ]
+        );
+        drop(reopened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn denied_rollback_leaves_trial_and_authorized_rollback_preserves_active() {
+        let (path, dir, key) = setup("rollback");
+        let active = intent(&dir, "active", b"A", &key);
+        let recovery = intent(&dir, "recovery", b"R", &key);
+        let candidate = intent(&dir, "candidate", b"B", &key);
+        let mut transaction = UpdateTransaction::initialize(
+            &path,
+            unsafe { libc::geteuid() },
+            key.verifying_key().to_bytes(),
+            active,
+            recovery,
+        )
+        .unwrap();
+        transaction.begin_trial(candidate).unwrap();
+        assert!(transaction.rollback_trial(false).is_err());
+        assert_eq!(transaction.trial_generation(), Some("candidate"));
+        transaction.rollback_trial(true).unwrap();
+        assert_eq!(transaction.active_generation(), "active");
+        assert_eq!(transaction.trial_generation(), None);
+        assert_eq!(
+            transaction.development_candidate_order(),
+            vec![
+                BootCandidate::Active {
+                    generation_id: "active".into()
+                },
+                BootCandidate::Recovery {
+                    generation_id: "recovery".into()
+                },
+            ]
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_corruption_artifact_tampering_and_existing_initialization_target() {
+        let (path, dir, key) = setup("tamper");
+        let active = intent(&dir, "active", b"A", &key);
+        let recovery = intent(&dir, "recovery", b"R", &key);
+        let owner = unsafe { libc::geteuid() };
+        let _ = UpdateTransaction::initialize(
+            &path,
+            owner,
+            key.verifying_key().to_bytes(),
+            active,
+            recovery,
+        )
+        .unwrap();
+        assert!(matches!(
+            UpdateTransaction::initialize(
+                &path,
+                owner,
+                key.verifying_key().to_bytes(),
+                intent(&dir, "a2", b"A2", &key),
+                intent(&dir, "r2", b"R2", &key)
+            ),
+            Err(UpdateError::UnsafeJournal)
+        ));
+        fs::write(&path, b"{corrupt").unwrap();
+        assert!(matches!(
+            UpdateTransaction::open(&path, owner, key.verifying_key().to_bytes()),
+            Err(UpdateError::InvalidJournal)
+        ));
+        fs::remove_dir_all(dir).unwrap();
+
+        let (path, dir, key) = setup("artifact-tamper");
+        let active = intent(&dir, "active", b"A", &key);
+        let recovery = intent(&dir, "recovery", b"R", &key);
+        let mut transaction = UpdateTransaction::initialize(
+            &path,
+            owner,
+            key.verifying_key().to_bytes(),
+            active,
+            recovery,
+        )
+        .unwrap();
+        fs::write(dir.join("candidate.bin"), b"altered").unwrap();
+        let mut candidate = intent(&dir, "candidate2", b"B", &key);
+        candidate.artifact_path = dir.join("candidate.bin").display().to_string();
+        assert!(matches!(
+            transaction.begin_trial(candidate),
+            Err(UpdateError::InvalidIntent(_))
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

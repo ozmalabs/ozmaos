@@ -1,0 +1,18 @@
+{
+  "initialGeneration": 4,
+  "finalGeneration": 6,
+  "recordedMutations": 2,
+  "steps": [
+    {"op":"reconcile","args":{"requestId":"move","expectedGeneration":4,"planRevision":"plan-9"},"fenceVerified":false,"failure":"uncertain"},
+    {"op":"reconcile","args":{"requestId":"move","expectedGeneration":4,"planRevision":"plan-9"},"fenceVerified":true,"lostReply":true,"result":{"generation":5,"state":"cutover"}},
+    {"op":"inspect","args":{"requestId":"move"},"result":{"generation":5,"state":"cutover"}},
+    {"op":"reconcile","args":{"requestId":"move","expectedGeneration":4,"planRevision":"plan-9"},"result":{"generation":5,"state":"cutover"}},
+    {"op":"release","args":{"requestId":"late","expectedGeneration":4},"failure":"stale-generation"},
+    {"op":"reconcile","args":{"requestId":"move","expectedGeneration":5,"planRevision":"plan-10"},"failure":"conflict"},
+    {"op":"inspect","args":{"requestId":"move"},"authorized":false,"failure":"denied"},
+    {"op":"inspect","args":{"requestId":"missing"},"historyComplete":false,"failure":"uncertain"},
+    {"op":"inspect","args":{"requestId":"missing"},"historyComplete":true,"failure":"not-found"},
+    {"op":"cancel","args":{"requestId":"cancel-move","expectedGeneration":5,"planRevision":"plan-9"},"failure":"ineligible"},
+    {"op":"release","args":{"requestId":"release-current","expectedGeneration":5},"result":{"generation":6,"state":"released"}}
+  ]
+}

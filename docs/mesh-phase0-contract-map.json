@@ -1,0 +1,44 @@
+{
+  "map_version": 1,
+  "classification": "development-draft",
+  "normative_source": "docs/mesh-platform-plan.md",
+  "normative_source_sha256": "2742090f5b6b1fca25a9b040b22431fe4418807e6eed41941154d7c6fca830c0",
+  "contracts": [
+    {
+      "id": "membership-enrollment",
+      "reuse": "partial-local-reference",
+      "issuer": "pinned-enrollment-authority-input",
+      "enforcement_point": "local-enrollment-runtime",
+      "implementation_source": "core/ozmad/src/enrollment_runtime.rs",
+      "test_selector": "completion_rechecks_revocation_before_marking_identity_enrolled",
+      "gap": "No authenticated authority transport, certificate issuance, or mesh protocol compatibility negotiation"
+    },
+    {
+      "id": "revocation-freshness",
+      "reuse": "partial-signed-snapshot-reference",
+      "issuer": "pinned-revocation-signer-input",
+      "enforcement_point": "local-enrollment-runtime",
+      "implementation_source": "core/ozmad/src/enrollment_revocation.rs",
+      "test_selector": "rejects_signature_expiry_future_time_and_rollback",
+      "gap": "No live revocation feed, freshness transport, or distributed enforcement"
+    },
+    {
+      "id": "resource-observations",
+      "reuse": "local-contract-only",
+      "issuer": "observing-node-key",
+      "enforcement_point": "local-observation-ingestor",
+      "implementation_source": "core/ozmad/src/resource_observation.rs",
+      "test_selector": "stale_foreign_key_and_missing_scope_are_denied_without_capacity_mutation",
+      "gap": "No remote observation carrier or mesh-wide identity/revocation authority"
+    },
+    {
+      "id": "exclusive-resource-lease",
+      "reuse": "local-model-only",
+      "issuer": "single-authority-per-canonical-exclusive-resource (unimplemented)",
+      "enforcement_point": "resource-backend-fence-and-drain-acknowledgement",
+      "implementation_source": "core/ozmad/src/local_lease_coordinator.rs",
+      "test_selector": "uncertain_termination_keeps_capacity_after_restart_until_drain_ack",
+      "gap": "No distributed issuer, backend-enforced fence, or qualified drain acknowledgement"
+    }
+  ]
+}

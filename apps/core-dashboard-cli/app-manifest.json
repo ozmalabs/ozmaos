@@ -1,0 +1,14 @@
+{
+  "manifest_version": 1,
+  "app_id": "org.ozma.core-dashboard-cli",
+  "required_capabilities": [
+    "org.ozma.status.read",
+    "org.ozma.app.settings.private"
+  ],
+  "optional_capabilities": [],
+  "settings": {
+    "namespace": "org.ozma.core-dashboard-cli.private",
+    "max_value_bytes": 4096
+  },
+  "max_log_bytes": 1024
+}

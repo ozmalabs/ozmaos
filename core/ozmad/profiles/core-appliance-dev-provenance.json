@@ -1,0 +1,30 @@
+{
+  "report_version": 1,
+  "family_id": "family-core-appliance",
+  "profile_id": "core-appliance-dev-x86_64",
+  "classification": "development-only",
+  "qualification": "none",
+  "build_executed": false,
+  "boot_executed": false,
+  "board_id": null,
+  "architecture": "x86_64",
+  "inputs": {
+    "kernel": {
+      "status": "unknown",
+      "sha256": null
+    },
+    "image": {
+      "status": "unknown",
+      "sha256": null
+    }
+  },
+  "declaration_digests": {
+    "core/ozmad/profiles/core-appliance-dev.json": "69856a308d4dfb6108405a3077122ebd8fb422090d9828999d75e36586c08d2c",
+    "core/ozmad/profiles/core-appliance-dev-capabilities.json": "e4e90ba87c1ea3f737ccb3b3d71651775e626b69b27d283895aefee3da9909f3"
+  },
+  "limitations": [
+    "Declaration provenance only; no appliance artifact was built or booted",
+    "Kernel and image inputs are unspecified transitive gates",
+    "No board, firmware, secure boot, update, recovery, or hardware claim is qualified"
+  ]
+}
