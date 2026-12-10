@@ -37,6 +37,7 @@ pub mod generation_management;
 pub mod git_graph;
 pub mod git_loose_object;
 pub mod git_pack;
+pub mod git_repository;
 pub mod linux_resource_observer;
 pub mod local_lease_coordinator;
 pub mod local_volume_fence;

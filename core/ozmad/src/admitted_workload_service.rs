@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct TrustedAdmissionPolicy {
@@ -141,6 +143,87 @@ impl<'a, K: MonotonicClock, P> AdmittedWorkloadService<'a, K, P> {
             (_, ObservedPhase::Lost) => "uncertain",
             _ => "pending",
         }
+    }
+
+    /// Stop every workload currently owned by a trusted local session owner.
+    /// The owner is supplied by `TrustedAppLauncher`'s logout plan, never by a
+    /// broker request. Stop intents are persisted before reconciliation and
+    /// this method returns success only after the exact desired stopped
+    /// revision is durably observed. Uncertainty leaves the reservation held.
+    pub fn stop_owned_workloads_and_wait(
+        &mut self,
+        owner: &WorkloadOwnerId,
+        timeout: Duration,
+    ) -> Result<(), BrokerFault> {
+        let snapshot = self.workloads.snapshot();
+        let ids = snapshot
+            .iter()
+            .filter_map(|(id, _, _)| (snapshot.owner(id) == Some(owner)).then_some(id.clone()))
+            .collect::<Vec<_>>();
+
+        let started = Instant::now();
+        for id in ids {
+            let snapshot = self.workloads.snapshot();
+            if snapshot.owner(&id) != Some(owner) {
+                return Err(BrokerFault::Conflict);
+            }
+            let desired = snapshot
+                .desired(&id)
+                .ok_or(BrokerFault::Unavailable)?
+                .clone();
+            if desired.phase == DesiredPhase::Running {
+                let canonical = serde_json::to_vec(&(
+                    "desktop_session_logout",
+                    owner.as_str(),
+                    id.as_str(),
+                    desired.revision,
+                ))
+                .map_err(|_| BrokerFault::Unavailable)?;
+                let digest = hex(&Sha256::digest(&canonical));
+                let request_id = format!("desktop-logout-{}", &digest[..32]);
+                self.workloads
+                    .stop_idempotent(WorkloadStopMutation {
+                        owner: owner.clone(),
+                        request_id,
+                        request_digest: digest,
+                        id: id.clone(),
+                        expected_workload_revision: desired.revision,
+                    })
+                    .map_err(map_error)?;
+            }
+
+            loop {
+                self.reconcile_mutation(owner, &id)?;
+                let snapshot = self.workloads.snapshot();
+                let stopped = matches!(
+                    (snapshot.desired(&id), snapshot.observed(&id)),
+                    (Some(desired), Some(observed))
+                        if desired.phase == DesiredPhase::Stopped
+                            && observed.phase == ObservedPhase::Stopped
+                            && observed.applied_revision == Some(desired.revision)
+                );
+                if stopped {
+                    break;
+                }
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    return Err(BrokerFault::Unavailable);
+                }
+                std::thread::sleep(Duration::from_millis(10).min(timeout - elapsed));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<K: MonotonicClock, P> crate::trusted_launcher::DesktopSessionWorkloadStopper
+    for AdmittedWorkloadService<'_, K, P>
+{
+    fn stop_owned_workloads(&mut self, owner: &str, timeout: Duration) -> io::Result<()> {
+        let owner = WorkloadOwnerId::parse(owner.to_owned())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid workload owner"))?;
+        self.stop_owned_workloads_and_wait(&owner, timeout)
+            .map_err(|fault| io::Error::other(format!("desktop workload stop failed: {fault:?}")))
     }
 }
 
@@ -535,6 +618,111 @@ mod tests {
                 0
             );
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_logout_waits_for_exact_stop_and_keeps_other_owner_running() {
+        let dir = temp_dir("desktop-logout-stop");
+        let mut admission = open_admission(&dir.join("admission.json"), 100);
+        let mut store = LocalWorkloadStore::open(dir.join("workload.json")).unwrap();
+        let mut backend = FakeBackend::default();
+        let fail_stop = backend.fail_stop.clone();
+        let alice = WorkloadOwnerId::parse("app.alice").unwrap();
+        let bob = WorkloadOwnerId::parse("app.bob").unwrap();
+        let mut service = AdmittedWorkloadService::new(Some(&mut admission), &mut store, Policy)
+            .with_backend(&mut backend);
+
+        service
+            .handle(
+                &alice,
+                &request(
+                    "alice-submit",
+                    Operation::WorkloadSubmit,
+                    json!({
+                        "workload_id":"alice-work",
+                        "expected_store_revision":0,
+                        "backend":"native_process",
+                        "artifact_digest":DIGEST
+                    }),
+                ),
+            )
+            .unwrap();
+        service
+            .handle(
+                &bob,
+                &request(
+                    "bob-submit",
+                    Operation::WorkloadSubmit,
+                    json!({
+                        "workload_id":"bob-work",
+                        "expected_store_revision":1,
+                        "backend":"native_process",
+                        "artifact_digest":DIGEST
+                    }),
+                ),
+            )
+            .unwrap();
+
+        fail_stop.set(true);
+        assert_eq!(
+            service.stop_owned_workloads_and_wait(&alice, Duration::from_millis(20)),
+            Err(BrokerFault::Unavailable)
+        );
+        let alice_id = WorkloadId::parse("alice-work").unwrap();
+        let bob_id = WorkloadId::parse("bob-work").unwrap();
+        let pending = service.workloads.snapshot();
+        assert_eq!(
+            pending.desired(&alice_id).unwrap().phase,
+            DesiredPhase::Stopped
+        );
+        assert_ne!(
+            pending.observed(&alice_id).unwrap().phase,
+            ObservedPhase::Stopped
+        );
+        assert_eq!(
+            pending.desired(&bob_id).unwrap().phase,
+            DesiredPhase::Running
+        );
+        assert_eq!(
+            service
+                .admission
+                .as_deref_mut()
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .reserved[&ResourceDimension::MemoryBytes],
+            80
+        );
+
+        fail_stop.set(false);
+        crate::trusted_launcher::DesktopSessionWorkloadStopper::stop_owned_workloads(
+            &mut service,
+            alice.as_str(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let converged = service.workloads.snapshot();
+        let stopped = converged.desired(&alice_id).unwrap();
+        let observed = converged.observed(&alice_id).unwrap();
+        assert_eq!(stopped.phase, DesiredPhase::Stopped);
+        assert_eq!(observed.phase, ObservedPhase::Stopped);
+        assert_eq!(observed.applied_revision, Some(stopped.revision));
+        assert_eq!(
+            converged.desired(&bob_id).unwrap().phase,
+            DesiredPhase::Running
+        );
+        assert_eq!(
+            service
+                .admission
+                .as_deref_mut()
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .reserved[&ResourceDimension::MemoryBytes],
+            40
+        );
+        drop(service);
         fs::remove_dir_all(dir).unwrap();
     }
 

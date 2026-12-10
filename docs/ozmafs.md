@@ -587,6 +587,20 @@ verify installed objects with standard Git `cat-file`, and an injected later
 write error verifies cleanup of the published prefix. Neither helper provides
 ref updates or repository-level authorization or transactions.
 
+`git_repository::GitRepositoryStore` now joins those object helpers to a
+standard local Git directory. It reads loose refs and falls back to
+`packed-refs`; writes create Git-compatible loose refs through `<ref>.lock`,
+sync, and atomic rename. Updates require an exact expected old object ID (or
+absence), and branch refs must target an existing commit object. The adapter
+checks repository object-format configuration, rejects symbolic refs and
+unsafe ref paths, and interoperates with Git `update-ref`, `rev-parse`, and
+`pack-refs` for SHA-1 repositories; SHA-256 direct-ref coverage runs when the
+installed Git supports that format. This is a local repository API, not a
+broker route: caller authorization, reflogs, symbolic-ref traversal, worktree
+`.git` pointer handling, multi-process fencing, and a transaction across object
+publication plus ref change remain open. A process or sync failure may leave
+unreachable objects or an uncertain ref update.
+
 Resolve a branch to a commit once and evaluate exactly that commit. A native Git
 object retains its bytes and object format; Ozma projections retain their schema,
 interpreter revision, authority and source links. Keep merge, validation, admission,
