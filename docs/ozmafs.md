@@ -577,7 +577,12 @@ SHA-1/SHA-256 trailers, inflates objects, resolves OFS_DELTA and REF_DELTA
 entries, and verifies reconstructed object IDs. Git-generated pack fixtures
 cover both hash formats and both delta forms. It caps packed input at 64 MiB,
 objects at 4,096, each object at 4 MiB, expanded entry data at 64 MiB, and delta
-depth at 32; thin packs requiring external bases are rejected. The parser
+depth at 32. It also caps combined reconstructed payloads retained during
+delta resolution at 64 MiB, so compact deltas cannot expand repeated large
+objects past that total. A focused adversarial test exercises this limit. Thin
+packs requiring external bases are rejected. Run the pack parser suite with
+`cargo test -p ozmad git_pack`; it covers the aggregate expansion cap alongside
+SHA-1/SHA-256 and OFS_DELTA/REF_DELTA interoperability. The parser
 resolves in-pack REF_DELTA bases regardless of their position but does not
 resolve thin-pack bases from the object database. `GitLooseObjectStore::ingest_pack`
 validates the entire pack before writing any objects, then publishes each

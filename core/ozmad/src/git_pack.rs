@@ -14,6 +14,7 @@ const MAX_PACK_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OBJECTS: usize = 4096;
 const MAX_OBJECT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RESOLVED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DELTA_DEPTH: u8 = 32;
 const IO_CHUNK: usize = 8192;
 
@@ -41,6 +42,13 @@ struct ResolvedObject {
     kind: GitObjectKind,
     payload: Vec<u8>,
     delta_depth: u8,
+}
+
+#[derive(Debug)]
+struct ResolutionState {
+    objects: Vec<Option<ResolvedObject>>,
+    by_id: HashMap<String, usize>,
+    payload_bytes: usize,
 }
 
 /// Verify and decode every object in one complete v2/v3 packfile.
@@ -130,7 +138,7 @@ pub fn parse_git_pack(
     if cursor != trailer_start {
         return Err(GitGraphError::InvalidObject);
     }
-    let (objects, _resolved_by_id) = resolve_objects(pending, format)?;
+    let objects = resolve_objects(pending, format)?;
     Ok((objects, stats))
 }
 
@@ -161,15 +169,18 @@ struct PendingObject {
 fn resolve_objects(
     pending: Vec<PendingObject>,
     format: GitObjectFormat,
-) -> Result<(Vec<GitPackObject>, HashMap<String, usize>), GitGraphError> {
+) -> Result<Vec<GitPackObject>, GitGraphError> {
     let count = pending.len();
     let offsets: HashMap<usize, usize> = pending
         .iter()
         .enumerate()
         .map(|(index, entry)| (entry.pack_offset, index))
         .collect();
-    let mut resolved: Vec<Option<ResolvedObject>> = vec![None; count];
-    let mut by_id: HashMap<String, usize> = HashMap::with_capacity(count);
+    let mut state = ResolutionState {
+        objects: vec![None; count],
+        by_id: HashMap::with_capacity(count),
+        payload_bytes: 0,
+    };
 
     for (index, entry) in pending.iter().enumerate() {
         let kind = match entry.entry_type {
@@ -179,44 +190,28 @@ fn resolve_objects(
             EntryType::Tag => GitObjectKind::Tag,
             EntryType::OfsDelta | EntryType::RefDelta => continue,
         };
-        insert_resolved(
-            index,
-            kind,
-            entry.payload.clone(),
-            0,
-            format,
-            &mut resolved,
-            &mut by_id,
-        )?;
+        insert_resolved(index, kind, entry.payload.clone(), 0, format, &mut state)?;
     }
 
-    let mut remaining = resolved.iter().filter(|entry| entry.is_none()).count();
+    let mut remaining = state.objects.iter().filter(|entry| entry.is_none()).count();
     while remaining != 0 {
         let mut made_progress = false;
         for (index, entry) in pending.iter().enumerate() {
-            if resolved[index].is_some() {
+            if state.objects[index].is_some() {
                 continue;
             }
             let base_index = match entry.base.as_ref().ok_or(GitGraphError::InvalidObject)? {
                 PendingBase::Ofs(offset) => offsets.get(offset).copied(),
-                PendingBase::Ref(object_id) => by_id.get(object_id).copied(),
+                PendingBase::Ref(object_id) => state.by_id.get(object_id).copied(),
             };
             let Some(base_index) = base_index else {
                 continue;
             };
-            let Some(base) = resolved[base_index].as_ref() else {
+            let Some(base) = state.objects[base_index].as_ref() else {
                 continue;
             };
             let (kind, payload, depth) = apply_delta(base, &entry.payload)?;
-            insert_resolved(
-                index,
-                kind,
-                payload,
-                depth,
-                format,
-                &mut resolved,
-                &mut by_id,
-            )?;
+            insert_resolved(index, kind, payload, depth, format, &mut state)?;
             made_progress = true;
         }
         if !made_progress {
@@ -224,12 +219,14 @@ fn resolve_objects(
             // dependencies. Neither can be resolved from this pack alone.
             return Err(GitGraphError::MissingObject);
         }
-        remaining = resolved.iter().filter(|entry| entry.is_none()).count();
+        remaining = state.objects.iter().filter(|entry| entry.is_none()).count();
     }
 
     let mut objects = Vec::with_capacity(count);
     for (index, entry) in pending.into_iter().enumerate() {
-        let object = resolved[index].take().ok_or(GitGraphError::MissingObject)?;
+        let object = state.objects[index]
+            .take()
+            .ok_or(GitGraphError::MissingObject)?;
         objects.push(GitPackObject {
             object_id: object_id_for(&object, format)?,
             kind: object.kind,
@@ -238,7 +235,7 @@ fn resolve_objects(
             delta_depth: object.delta_depth,
         });
     }
-    Ok((objects, by_id))
+    Ok(objects)
 }
 
 fn insert_resolved(
@@ -247,28 +244,33 @@ fn insert_resolved(
     payload: Vec<u8>,
     delta_depth: u8,
     format: GitObjectFormat,
-    resolved: &mut [Option<ResolvedObject>],
-    by_id: &mut HashMap<String, usize>,
+    state: &mut ResolutionState,
 ) -> Result<(), GitGraphError> {
     if payload.len() > MAX_OBJECT_BYTES || delta_depth > MAX_DELTA_DEPTH {
         return Err(GitGraphError::PayloadTooLarge);
     }
+    let next_resolved_bytes = state
+        .payload_bytes
+        .checked_add(payload.len())
+        .filter(|bytes| *bytes <= MAX_RESOLVED_BYTES)
+        .ok_or(GitGraphError::PayloadTooLarge)?;
     let object_id = compute_git_object_id(kind, format, &payload)?;
-    if let Some(existing_index) = by_id.get(&object_id).copied() {
-        let existing = resolved[existing_index]
+    if let Some(existing_index) = state.by_id.get(&object_id).copied() {
+        let existing = state.objects[existing_index]
             .as_ref()
             .ok_or(GitGraphError::InvalidObject)?;
         if existing.kind != kind || existing.payload != payload {
             return Err(GitGraphError::DigestMismatch);
         }
     } else {
-        by_id.insert(object_id, index);
+        state.by_id.insert(object_id, index);
     }
-    resolved[index] = Some(ResolvedObject {
+    state.objects[index] = Some(ResolvedObject {
         kind,
         payload,
         delta_depth,
     });
+    state.payload_bytes = next_resolved_bytes;
     Ok(())
 }
 
@@ -596,6 +598,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn aggregate_resolved_payload_budget_caps_duplicate_and_delta_expansion() {
+        fn append_varint(output: &mut Vec<u8>, mut value: usize) {
+            while value >= 0x80 {
+                output.push((value as u8) | 0x80);
+                value >>= 7;
+            }
+            output.push(value as u8);
+        }
+
+        let mut delta = Vec::new();
+        append_varint(&mut delta, MAX_OBJECT_BYTES);
+        append_varint(&mut delta, MAX_OBJECT_BYTES);
+        // Git's zero copy-size encoding means 64 KiB. Repeating it recreates
+        // the full four-MiB base from a compact delta instruction stream.
+        for _ in 0..(MAX_OBJECT_BYTES / 65_536) {
+            delta.extend_from_slice(&[0x90, 0]);
+        }
+        let mut pending = Vec::with_capacity(MAX_RESOLVED_BYTES / MAX_OBJECT_BYTES + 1);
+        pending.push(PendingObject {
+            pack_offset: 12,
+            entry_type: EntryType::Blob,
+            base: None,
+            payload: vec![0x5a; MAX_OBJECT_BYTES],
+        });
+        for index in 0..(MAX_RESOLVED_BYTES / MAX_OBJECT_BYTES) {
+            pending.push(PendingObject {
+                pack_offset: 13 + index,
+                entry_type: EntryType::OfsDelta,
+                base: Some(PendingBase::Ofs(12)),
+                payload: delta.clone(),
+            });
+        }
+        assert_eq!(
+            resolve_objects(pending, GitObjectFormat::Sha1),
+            Err(GitGraphError::PayloadTooLarge)
+        );
     }
 
     #[test]
