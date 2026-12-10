@@ -13,7 +13,6 @@ const MAX_CHANNEL_TRANSCRIPT_FIELD_BYTES: usize = 256;
 const REQUIRED_TLS_VERSION: &str = "TLS1.3";
 const REQUIRED_ALPN: &str = "ozma-status/1";
 const REQUIRED_TRANSPORT: &str = "quic-bidirectional-stream";
-#[cfg(any(feature = "qemu-smoke", test))]
 const PROFILE_MAX_REVOCATION_AGE_MS: u64 = 5_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -173,6 +172,7 @@ impl ForcedKernelStatusSelector {
         };
 
         if !metadata.fields_bounded()
+            || binding.max_revocation_age_ms > PROFILE_MAX_REVOCATION_AGE_MS
             || metadata.peer_identity != binding.trusted_peer_identity
             || metadata.tls_version != REQUIRED_TLS_VERSION
             || metadata.alpn != REQUIRED_ALPN
@@ -373,6 +373,10 @@ mod tests {
             vector["selection_policy"]["max_channel_transcript_field_bytes"],
             MAX_CHANNEL_TRANSCRIPT_FIELD_BYTES
         );
+        assert_eq!(
+            vector["selection_policy"]["max_revocation_age_ms"],
+            PROFILE_MAX_REVOCATION_AGE_MS
+        );
     }
 
     #[test]
@@ -513,6 +517,22 @@ mod tests {
         assert_eq!(
             selector.read(
                 &wrong_pin,
+                Some(&BackendToken::KernelQuic(Some(Box::new(channel())))),
+                &[0x05]
+            ),
+            Err(ForcedKernelFault::Denied)
+        );
+        assert_no_effects(&selector);
+    }
+
+    #[test]
+    fn caller_cannot_weaken_pinned_revocation_freshness_limit() {
+        let mut relaxed = binding();
+        relaxed.max_revocation_age_ms = PROFILE_MAX_REVOCATION_AGE_MS + 1;
+        let mut selector = ForcedKernelStatusSelector::default();
+        assert_eq!(
+            selector.read(
+                &relaxed,
                 Some(&BackendToken::KernelQuic(Some(Box::new(channel())))),
                 &[0x05]
             ),

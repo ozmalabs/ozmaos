@@ -8,7 +8,8 @@
     "backend_unavailable_fault": "backend_unavailable",
     "error_status_payload": "zero",
     "error_session_side_effects": "zero",
-    "max_channel_transcript_field_bytes": 256
+    "max_channel_transcript_field_bytes": 256,
+    "max_revocation_age_ms": 5000
   },
   "cases": [
     {
@@ -50,6 +51,13 @@
     {
       "id": "stale-revocation-or-weak-channel",
       "input": "freshness window is exceeded or ordered/reliable/bidirectional properties are missing",
+      "result": "denied",
+      "status_payload_bytes": 0,
+      "sessions_started": 0
+    },
+    {
+      "id": "binding-relaxes-revocation-limit",
+      "input": "request binding allows a longer revocation age than the pinned trust profile's 5,000 ms maximum",
       "result": "denied",
       "status_payload_bytes": 0,
       "sessions_started": 0

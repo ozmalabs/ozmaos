@@ -31,3 +31,15 @@ protector effects, then completes a valid signed-test-appraisal request and
 returns only the abstract decision. This remains test-only model evidence; no
 unlock endpoint is wired into PID1 and no hardware protector or measured-boot
 authority is provided.
+
+The latest local rerun passed 24 zero-match-checked selectors, including a
+2B regression that denies a caller binding which relaxes the trust profile's
+5,000 ms revocation-age ceiling. Report:
+`/tmp/ozmaos-reference-gates-1a-2b.json`, SHA-256
+`800b314e3c40568290a42e0e2ad25e083aff3d292a236bc4f2cfe0321d08361f`.
+The forced-kernel model source SHA-256 is
+`927a579a6c31700795e22684f4eb8685e8edaf5744e702bf510a3273440c8233`; its
+updated selection vector SHA-256 is
+`8f67b5ae76381d19444668d1f96e4b80346982d90b92ccabbe444483502c60fe`.
+These checks remain synthetic model evidence and do not qualify kernel
+transport, peer identity, or a production revocation source.

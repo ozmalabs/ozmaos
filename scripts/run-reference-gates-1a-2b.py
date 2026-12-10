@@ -42,6 +42,7 @@ SELECTORS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("2B", "forced kernel forbids userspace fallback", ("--lib", "forced_mode_never_selects_userspace_or_kernel_token_without_channel_metadata")),
     ("2B", "forced kernel rejects identity and channel mismatches", ("--lib", "rejects_wrong_identity_binding_stale_revocation_and_channel_semantics_before_delivery")),
     ("2B", "forced kernel rejects wrong pin and tampered signature", ("--lib", "rejects_wrong_peer_pin_and_tampered_signature_before_delivery")),
+    ("2B", "forced kernel profile revocation age cannot be relaxed", ("--lib", "caller_cannot_weaken_pinned_revocation_freshness_limit")),
     ("2B", "forced kernel bounds transcript fields", ("--lib", "rejects_oversized_transcript_fields_before_signature_verification_or_effects")),
     ("2B", "forced kernel requires authenticated channel metadata", ("--lib", "authenticated_kernel_channel_metadata_is_required_before_payload_delivery")),
     ("2B", "forced kernel selection vector", ("--lib", "local_vector_pins_forced_backend_failure_and_no_fallback_contract")),
@@ -154,7 +155,7 @@ def main() -> int:
             "1C exercises a local epoch callback fence and synthetic handoff model; it does not fence arbitrary handles or distributed writers.",
             "1D uses test-signed evidence and a fake protector; it does not qualify measured boot or hardware key release.",
             "1E consumes local transition receipts and synthetic appraisal; it does not execute production cutover or Control authority.",
-            "2B forced-kernel selection now has a fail-closed model contract with typed backend_unavailable, zero payload/session effects, and no userspace fallback path. Synthetic channel metadata does not prove a kernel backend, peer authentication, or kernel-path trust.",
+            "2B forced-kernel selection has a fail-closed model contract with typed backend_unavailable, zero payload/session effects, no userspace fallback, and a pinned revocation-age ceiling. Synthetic channel metadata does not prove a kernel backend, peer authentication, or kernel-path trust.",
         ],
     }
     if args.report:

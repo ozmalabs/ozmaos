@@ -19,7 +19,9 @@ The development-only [2B status trust profile](kernel-transport-trust-profile-v1
 also pins modeled TLS 1.3, ALPN, exact server name, QUIC bidirectional stream,
 status capability, and revocation age. The selector rejects mismatched TLS,
 ALPN, server name, transport, or capability metadata before any session or
-payload effect.
+payload effect. The request binding may choose a stricter revocation age, but
+cannot relax the profile's 5,000 ms maximum; an attempted relaxation is denied
+before session or payload effects.
 
 Run the zero-match-safe 1A–2B suite with
 `python3 scripts/run-reference-gates-1a-2b.py`. It checks the typed failure,
