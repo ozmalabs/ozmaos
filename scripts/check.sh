@@ -91,8 +91,12 @@ python3 -m unittest scripts/test_run_3b_evidence_join.py -v
 
 echo '== Validate joined settings guest-report evidence =='
 python3 -m unittest scripts/test_validate_qemu_3b_joined_settings_report.py -v
-three_b_report="${OZMA_3B_JOINED_SETTINGS_REPORT:-/tmp/ozmaos-3b-joined-settings.Rvbsbp/3b-joined-settings-report.json}"
-if [[ -f "$three_b_report" ]]; then
+three_b_report="${OZMA_3B_JOINED_SETTINGS_REPORT:-}"
+if [[ -n "$three_b_report" ]]; then
+  if [[ ! -f "$three_b_report" ]]; then
+    echo "OZMA_3B_JOINED_SETTINGS_REPORT does not name a report file: $three_b_report" >&2
+    exit 1
+  fi
   python3 scripts/validate-qemu-3b-joined-settings-report.py \
     "$three_b_report"
 fi

@@ -160,6 +160,20 @@ Its provisional kernel, test signer, synthetic app authority, and boot
 appraisal limitations still apply. Hosted reruns for the pushed refresh are
 pending.
 
+A second local six-boot run with the same profile passed using a 60-second
+observation window:
+`/tmp/ozmaos-3b-joined-settings-2026-12-11-agent2/3b-joined-settings-report.json`
+(SHA-256 `be4714e4dca369c71bbe581b433ddd430d8ef1387293ec891299395d5cf56525`).
+The closed report validator passed. The report records provisional kernel
+SHA-256 `83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd`,
+development OVMF test firmware, and `qualification=none`. It binds the exact
+runner bytes and marks the worktree dirty at capture. The invocation explicitly
+set 60 seconds; the runner's local default was 25 seconds at capture, while CI
+already set 60. The local default is now aligned with CI, so the effective
+timeout matches the validated run.
+The result remains synthetic development evidence, not production authority,
+independent appraisal, or physical power-loss qualification.
+
 ## Protected status appraisal join (model-only)
 
 The opt-in `AppraisedStatusSubscription` model wraps an activated status

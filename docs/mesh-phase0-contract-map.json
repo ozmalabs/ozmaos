@@ -2,7 +2,7 @@
   "map_version": 1,
   "classification": "development-draft",
   "normative_source": "docs/mesh-platform-plan.md",
-  "normative_source_sha256": "aee988bd8b371f04fe4ad0ad6ebcc1b9d9b553fdd37791e903e2132768e1b842",
+  "normative_source_sha256": "080e1b4033cbb26934d6c39c9a310906bd3c18219ddb7d827e4d87c160f7ef1c",
   "contracts": [
     {
       "id": "membership-enrollment",

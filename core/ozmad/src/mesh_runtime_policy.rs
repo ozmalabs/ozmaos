@@ -490,6 +490,10 @@ mod tests {
             }
         }
 
+        // Keep each independent signed-input mutation explicit at the test
+        // call sites; bundling them would make the negative cases harder to
+        // audit.
+        #[allow(clippy::too_many_arguments)]
         fn write_config(
             &self,
             label: &str,

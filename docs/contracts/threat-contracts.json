@@ -78,7 +78,7 @@
       "limitations": [
         "EnrollmentRuntime checks a durably accepted signed snapshot, exact node/key revocation, and validity interval before consuming a grant and again before marking enrollment complete. The supplied clock, live authority/feed delivery, rollback-resistant freshness anchor, certificate issuance, and distributed enforcement are absent. The source digest covers the entire shared mesh-platform-plan.md; any edit to that document requires review of this contract and deliberate digest refresh."
       ],
-      "normative_source_sha256": "aee988bd8b371f04fe4ad0ad6ebcc1b9d9b553fdd37791e903e2132768e1b842"
+      "normative_source_sha256": "080e1b4033cbb26934d6c39c9a310906bd3c18219ddb7d827e4d87c160f7ef1c"
     },
     {
       "id": "boot-evidence",
@@ -104,7 +104,7 @@
       "limitations": [
         "The local journal rejects absent, future-dated, and expired signed snapshots using a caller-supplied clock. It does not prove live feed delivery, rollback-resistant time, production key provenance, or distributed revocation enforcement"
       ],
-      "normative_source_sha256": "aee988bd8b371f04fe4ad0ad6ebcc1b9d9b553fdd37791e903e2132768e1b842"
+      "normative_source_sha256": "080e1b4033cbb26934d6c39c9a310906bd3c18219ddb7d827e4d87c160f7ef1c"
     },
     {
       "id": "signed-slot-staging",
