@@ -2,10 +2,10 @@
 """Validate the retained evidence shape for the development HTTP Boot probe."""
 import hashlib
 import base64
+import argparse
 import json
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 
@@ -13,8 +13,76 @@ def fail(message: str) -> None:
     raise SystemExit(message)
 
 
-report_path = Path(sys.argv[1])
+def historical_entry_for(report_path: Path, report: dict, enabled: bool) -> dict | None:
+    if not enabled:
+        return None
+    report_sha256 = hashlib.sha256(report_path.read_bytes()).hexdigest()
+    registry_path = Path(__file__).resolve().parent / "httpboot-historical-provenance.json"
+    if not registry_path.is_file():
+        fail("historical provenance registry is missing")
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    if set(registry) != {"schema", "reports"} or registry.get("schema") != "ozmaos-httpboot-historical-provenance/1":
+        fail("historical provenance registry has an unexpected schema")
+    entries = registry.get("reports")
+    if not isinstance(entries, dict):
+        fail("historical provenance registry reports must be an object")
+    entry = entries.get(report_sha256)
+    if entry is None:
+        return None
+    if set(entry) != {"source_revision", "runner_script", "report_validator", "supplemental_artifacts"}:
+        fail("historical registry entry fields differ from the closed schema")
+    if report.get("source_revision") != entry["source_revision"]:
+        fail("historical report source_revision does not match the reviewed registry")
+    root = Path(__file__).resolve().parent.parent
+    for key in ("runner_script", "report_validator"):
+        recorded = report.get(key)
+        expected = entry[key]
+        if not isinstance(recorded, dict) or set(expected) != {
+            "path", "bytes", "sha256", "snapshot", "snapshot_commit"
+        }:
+            fail(f"historical {key} provenance fields differ from the closed registry schema")
+        if {name: recorded.get(name) for name in ("path", "bytes", "sha256")} != {
+            name: expected[name] for name in ("path", "bytes", "sha256")
+        }:
+            fail(f"historical {key} provenance tuple does not match the reviewed registry")
+        snapshot = Path(expected["snapshot"])
+        if snapshot.is_absolute() or ".." in snapshot.parts or not snapshot.parts:
+            fail(f"historical {key} snapshot path must stay inside the repository")
+        snapshot_path = root / snapshot
+        if not snapshot_path.is_file():
+            fail(f"historical {key} source snapshot is missing: {snapshot}")
+        data = snapshot_path.read_bytes()
+        if len(data) != expected["bytes"] or hashlib.sha256(data).hexdigest() != expected["sha256"]:
+            fail(f"historical {key} source snapshot does not match the recorded provenance")
+        if not re.fullmatch(r"[0-9a-f]{40}", str(expected["snapshot_commit"])):
+            fail(f"historical {key} snapshot commit is malformed")
+    supplemental = entry["supplemental_artifacts"]
+    if not isinstance(supplemental, dict):
+        fail("historical supplemental artifact fields differ from the closed schema")
+    if set(supplemental) == {"http_server_log"}:
+        server_log = supplemental["http_server_log"]
+        if not isinstance(server_log, dict) or set(server_log) != {"path", "bytes", "sha256"}:
+            fail("historical HTTP server log binding differs from the closed schema")
+        if server_log["path"] != "http-server.log" or not isinstance(server_log["bytes"], int) or server_log["bytes"] < 0:
+            fail("historical HTTP server log binding is invalid")
+        if not re.fullmatch(r"[0-9a-f]{64}", str(server_log["sha256"])):
+            fail("historical HTTP server log digest is malformed")
+    elif set(supplemental) != set() or report.get("expected_outcome") != "server-unavailable" or report.get("http_access_requests"):
+        fail("an unrecorded historical HTTP server log is allowed only for a no-server probe")
+    return entry
+
+
+argument_parser = argparse.ArgumentParser(description=__doc__)
+argument_parser.add_argument(
+    "--allow-historical",
+    action="store_true",
+    help="accept only exact report/source tuples in the checked-in historical registry",
+)
+argument_parser.add_argument("report", type=Path)
+arguments = argument_parser.parse_args()
+report_path = arguments.report
 report = json.loads(report_path.read_text(encoding="utf-8"))
+historical_entry = historical_entry_for(report_path, report, arguments.allow_historical)
 if report.get("schema") != "ozmaos-qemu-uefi-httpboot-report/1":
     fail("unexpected HTTP Boot report schema")
 result = report.get("result")
@@ -74,10 +142,20 @@ advertised_transactions = {
 derived_httpboot_client = bool(http_client_transactions)
 derived_uri_advertised = bool(advertised_transactions)
 network = report.get("network", {})
-if network.get("httpboot_client_observed") is not derived_httpboot_client:
-    fail("HTTPClient observation field does not match the retained DHCP log")
-if network.get("boot_uri_advertised") is not derived_uri_advertised:
-    fail("advertised URI field is not supported by a matching HTTPClient DHCP transaction")
+for field, observed, message in (
+    ("httpboot_client_observed", derived_httpboot_client,
+     "HTTPClient observation field does not match the retained DHCP log"),
+    ("boot_uri_advertised", derived_uri_advertised,
+     "advertised URI field is not supported by a matching HTTPClient DHCP transaction"),
+):
+    recorded = network.get(field)
+    if recorded is None:
+        if historical_entry is None:
+            fail(f"current HTTP Boot reports must record {field}")
+        if observed is not True:
+            fail(f"historical DHCP log does not prove {field}")
+    elif recorded is not observed:
+        fail(message)
 if result == "passed" and expected == "boot" and report.get("guest_markers") != ["secureboot-state=1", "ozmaos-secureboot-selected-slot=A"]:
     fail("passed reports require Secure Boot and selected-slot guest markers")
 if result == "passed" and expected in ("firmware-reject", "wrong-signer", "wrong-ca", "server-unavailable") and report.get("guest_markers"):
@@ -295,16 +373,33 @@ if expected == "wrong-ca":
     verified = subprocess.run(["openssl", "verify", "-CAfile", str(path), str(server_cert)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if verified.returncode == 0:
         fail("wrong-CA certificate unexpectedly trusts the HTTPS server certificate")
+historical_source_mismatch = False
 for key in ("runner_script", "report_validator"):
     item = report.get(key, {})
     path = Path(item.get("path", ""))
-    if not path.is_file():
-        fail(f"missing retained {key}: {path}")
-    data = path.read_bytes()
-    if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
-        fail(f"{key} digest/size mismatch")
+    matches_current = False
+    if path.is_file():
+        data = path.read_bytes()
+        matches_current = item.get("bytes") == len(data) and item.get("sha256") == hashlib.sha256(data).hexdigest()
+    if not matches_current:
+        if historical_entry is None:
+            if not path.is_file():
+                fail(f"missing retained {key}: {path}")
+            fail(f"{key} digest/size mismatch")
+        historical_source_mismatch = True
 for key in ("qemu_log", "http_access_log", "dhcp_log", "secureboot_local_log", "http_server_log"):
     item = report.get(key, {})
+    if key == "http_server_log" and not item and historical_entry is not None:
+        supplemental = historical_entry["supplemental_artifacts"]
+        if not supplemental:
+            if expected != "server-unavailable" or report.get("http_access_requests"):
+                fail("historical probe cannot omit the HTTP server log")
+            continue
+        item = supplemental["http_server_log"]
+        item = {
+            **item,
+            "path": str(Path(report.get("output_dir", "")) / item["path"]),
+        }
     path = Path(item.get("path", ""))
     if not path.is_file():
         fail(f"missing retained {key}: {path}")
@@ -325,4 +420,14 @@ if result == "blocked":
         fail("blocked report must not contain guest success markers")
     if report.get("qemu_exit_status") is None:
         fail("blocked report must retain the QEMU exit status")
+if historical_entry is not None and historical_source_mismatch:
+    commits = ", ".join(sorted({
+        historical_entry[key]["snapshot_commit"]
+        for key in ("runner_script", "report_validator")
+    }))
+    print(
+        "historical provenance accepted with --allow-historical: exact source bytes were recovered "
+        f"from commit(s) {commits}; report source_revision {report.get('source_revision')} differs "
+        "from at least one snapshot commit; current semantic and artifact checks passed"
+    )
 print(f"valid QEMU UEFI HTTP Boot report ({result})")

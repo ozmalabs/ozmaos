@@ -213,14 +213,14 @@ errors. No guest markers appeared, and the firmware gave no explicit TLS
 reason, so hostname enforcement cannot be distinguished from another HTTPS
 failure. Report
 `/tmp/ozmaos-httpboot-https-wrong-hostname-2026-12-10/httpboot-report.json`
-(SHA-256 `6eb4ccea36dfd61afb3d055eef959c0a84a53354062042a4f0140b9feebd7982`).
+(SHA-256 `9eec4a249b56cc31f60cabb22ab96a21bb9f45cb83991c9353381eea5a9f6fcd`).
 A redirect probe served a 302 response to both the initial HEAD and GET, with a
 cross-host HTTPS target whose certificate was valid for `redirect.test` and
 chained to the same CA. OVMF made no request to the target and did not start the
 guest; its log again contained NBP-size and unexpected-network errors without
 an explicit redirect-policy reason. Report
 `/tmp/ozmaos-httpboot-https-wrong-redirect-2026-12-10/httpboot-report.json`
-(SHA-256 `1c55e09a10db4ff3d99d3b7eda6218dafaa797c6c77c040132814bbb8723c968`).
+(SHA-256 `e16b73319ff705c3c9048d746c4799a0321019f62d9d9ac363b818ab116f47be`).
 These are bounded OVMF observations; they do not establish general hostname or
 redirect policy for UEFI firmware.
 The test uses a local CA and IP SAN. It establishes an HTTPS development guest
@@ -253,6 +253,37 @@ behavior for a diskless HTTP Boot attempt; it does not exercise an in-guest
 offline policy, a cached image or local fallback. Its
 report is `/tmp/ozmaos-httpboot-server-unavailable-2026-12-10/httpboot-report.json`
 (SHA-256 `7f121778cea0a7b0b48bc956a480c04729f10bf4bf06b93476f794a3a5d0d178`).
+
+### Historical report provenance
+
+Validation is strict by default: the runner and validator bytes at the paths
+recorded in a report must match its recorded sizes and hashes. Eight earlier
+HTTP Boot reports were produced from working-tree versions that are not the
+current scripts. `--allow-historical` accepts only those exact report SHA-256
+values and their recorded `source_revision` and runner/validator provenance
+tuples from [`httpboot-historical-provenance.json`](../scripts/httpboot-historical-provenance.json).
+The exact source blobs were recovered from reachable commits and retained as
+content-addressed files under `scripts/httpboot-historical-snapshots/`; the
+report's `source_revision` can differ from the commit containing its exact
+source blobs. Historical mode verifies those snapshots, then still runs the
+current semantic checks and verifies the report's retained QEMU, DHCP, UKI,
+firmware, and access-log artifacts. Where the older reports omit duplicated
+HTTPClient/URI fields, the validator derives those values from the hashed DHCP
+log. The old server-unavailable run did not create an HTTP server log; its
+no-request result is still checked against the retained access and DHCP logs.
+
+Use the opt-in form only for a registered report:
+
+```sh
+python3 scripts/validate-qemu-httpboot-report.py --allow-historical \
+  /tmp/ozmaos-httpboot-wrong-signer-http-positive-2026-12-10/httpboot-report.json
+```
+
+The stock Ubuntu OVMF PXE-E99 report is not in the registry because it does not
+show an HTTPClient DHCP transaction. The hostname and redirect reports remain
+strictly validated against the current source; their report files only received
+an updated validator provenance record after this validator changed, with no
+QEMU or artifact evidence altered.
 
 ## Non-goals
 
