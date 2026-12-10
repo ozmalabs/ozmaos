@@ -17,11 +17,12 @@ if report.get("schema") != "ozmaos-qemu-uefi-httpboot-report/1":
 result = report.get("result")
 if result not in ("passed", "blocked"):
     fail("HTTP Boot report result must be passed or blocked")
-if report.get("evidence_level") != ("guest-tested" if result == "passed" else "attempted"):
-    fail("evidence level does not match report result")
 expected = report.get("expected_outcome", "boot")
-if expected not in ("boot", "firmware-reject", "wrong-signer"):
+if expected not in ("boot", "firmware-reject", "wrong-signer", "server-unavailable"):
     fail("unexpected expected_outcome")
+expected_evidence_level = "firmware-observed" if result == "passed" and expected == "server-unavailable" else ("guest-tested" if result == "passed" else "attempted")
+if report.get("evidence_level") != expected_evidence_level:
+    fail("evidence level does not match report result and expected outcome")
 expected_rejection_kind = {"firmware-reject": "tampered", "wrong-signer": "wrong-signer"}.get(expected)
 if report.get("rejection_kind") != expected_rejection_kind:
     fail("rejection_kind does not match expected_outcome")
@@ -37,7 +38,7 @@ if report.get("network", {}).get("http_boot_client_class") != "HTTPClient":
     fail("report must identify the UEFI HTTP Boot DHCP client class")
 if result == "passed" and expected == "boot" and report.get("guest_markers") != ["secureboot-state=1", "ozmaos-secureboot-selected-slot=A"]:
     fail("passed reports require Secure Boot and selected-slot guest markers")
-if result == "passed" and expected in ("firmware-reject", "wrong-signer") and report.get("guest_markers"):
+if result == "passed" and expected in ("firmware-reject", "wrong-signer", "server-unavailable") and report.get("guest_markers"):
     fail("passed firmware-rejection reports cannot contain guest markers")
 uki_bytes = report.get("uki", {}).get("bytes")
 complete_fetch = any(
@@ -46,7 +47,7 @@ complete_fetch = any(
     and item.get("bytes") == uki_bytes
     for item in report.get("http_access_requests", [])
 )
-if result == "passed" and not complete_fetch:
+if result == "passed" and expected != "server-unavailable" and not complete_fetch:
     fail("passed reports require a complete HTTP fetch of the UKI")
 complete_head = any(
     item.get("method") == "HEAD"
@@ -55,12 +56,20 @@ complete_head = any(
     and item.get("bytes") == uki_bytes
     for item in report.get("http_access_requests", [])
 )
-if result == "passed" and not complete_head:
+if result == "passed" and expected != "server-unavailable" and not complete_head:
     fail("passed reports require a successful HTTP HEAD response before download")
 if result == "blocked" and complete_fetch:
     fail("blocked report cannot contain a complete HTTP fetch of the UKI")
 if result == "blocked" and not report.get("failure_reasons"):
     fail("blocked reports require explicit failure reasons")
+if result == "passed" and expected == "server-unavailable" and (complete_fetch or report.get("guest_markers")):
+    fail("server-unavailable reports must show no complete fetch or guest start")
+if result == "passed" and expected == "server-unavailable":
+    network = report.get("network", {})
+    if network.get("httpboot_client_observed") is not True or network.get("boot_uri_advertised") is not True:
+        fail("server-unavailable reports must prove an HTTPClient request and advertised boot URI")
+if expected == "server-unavailable" and not any(term in " ".join(report.get("limitations", [])).lower() for term in ("server unavailable", "server is unavailable")):
+    fail("server-unavailable report must limit its offline claim")
 claim = report.get("claim", "").lower()
 limits = " ".join(report.get("limitations", [])).lower()
 if scheme == "http" and ("http" not in claim or "https" not in limits):
@@ -144,7 +153,7 @@ for key in ("qemu_log", "http_access_log", "dhcp_log", "secureboot_local_log"):
     data = path.read_bytes()
     if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
         fail(f"{key} digest/size mismatch")
-    if not data and not (result == "blocked" and key == "http_access_log"):
+    if not data and not (key == "http_access_log" and (result == "blocked" or expected == "server-unavailable")):
         fail(f"empty retained {key}")
     if key == "qemu_log":
         pxe_attempted = b">>Start PXE over IPv4." in data

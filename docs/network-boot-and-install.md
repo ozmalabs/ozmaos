@@ -198,8 +198,15 @@ UKI over HEAD and GET, and received firmware `Access Denied` before guest init.
 Its report is `/tmp/ozmaos-httpboot-wrong-signer-https-tamper-2026-12-10/httpboot-report.json`
 (SHA-256 `148a02a03d3ac91f0c8dc4338062e8e5548a5235cd4addbe343022465bee3236`).
 Wrong-CA, hostname, and redirect HTTPS policy tests, B/recovery images,
-installation, anti-rollback, offline fallback, and physical firmware remain
-open.
+installation, anti-rollback, cached/local offline fallback, and physical
+firmware remain open. An independent HTTP outage probe used the HTTP Boot
+enabled EDK2 firmware, observed an `HTTPClient` DHCP request and the advertised
+option 67 URI, then kept the HTTP server unavailable. OVMF made no complete UKI
+fetch and guest init did not run. This is firmware-observed fail-closed
+behavior for a diskless HTTP Boot attempt; it does not exercise an in-guest
+offline policy, a cached image, local fallback, or network installation. Its
+report is `/tmp/ozmaos-httpboot-server-unavailable-2026-12-10/httpboot-report.json`
+(SHA-256 `7f121778cea0a7b0b48bc956a480c04729f10bf4bf06b93476f794a3a5d0d178`).
 
 ## Non-goals
 
