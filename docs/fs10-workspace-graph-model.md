@@ -29,6 +29,9 @@ The v1 graph has deterministic JSON and a shared vector at
 cover identity/revision hashing, exact canonical bytes, independent alias
 grants, search-only results, and denial when a binding exceeds provider
 capability. Additional tests cover principal-scope and missing-operation
-denials. The vector is model evidence only: it does not prove provider API
-semantics, authentication, share revocation, delta/resync behavior, exported
-content fidelity, or cross-provider portability.
+denials. A local `revoke_binding` snapshot operation removes the selected
+share binding and its search locators while retaining sibling binding grants;
+one regression proves the old immutable snapshot remains unchanged. This does
+not make remote revocation observable or implement provider delta/resync. The
+vector is model evidence only: it does not prove provider API semantics,
+authentication, exported content fidelity, or cross-provider portability.

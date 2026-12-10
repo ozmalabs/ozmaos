@@ -274,6 +274,26 @@ impl WorkspaceGraph {
         })
     }
 
+    /// Return a refreshed snapshot with one share link revoked. Search hits
+    /// produced through that link are removed with it; sibling links to the
+    /// same item retain only their own grants. This is a local projection
+    /// operation, not a remote provider revocation API.
+    pub fn revoke_binding(&self, binding_id: &str) -> Result<Self, WorkspaceGraphError> {
+        self.validate()?;
+        validate_identifier(binding_id)?;
+        let index = self
+            .bindings
+            .binary_search_by(|binding| binding.binding_id.as_str().cmp(binding_id))
+            .map_err(|_| WorkspaceGraphError::MissingBinding)?;
+        let mut refreshed = self.clone();
+        refreshed.bindings.remove(index);
+        refreshed
+            .search_hits
+            .retain(|hit| hit.binding_id != binding_id);
+        refreshed.validate()?;
+        Ok(refreshed)
+    }
+
     /// Authorize one operation through exactly one binding for the supplied
     /// trusted principal scope. Callers must derive `principal_scope` from
     /// authenticated context; this graph does not authenticate it. This

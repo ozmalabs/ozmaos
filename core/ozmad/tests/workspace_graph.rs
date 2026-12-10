@@ -93,6 +93,37 @@ fn search_locator_does_not_mint_read_authority() {
 }
 
 #[test]
+fn revoking_one_share_removes_its_search_hits_without_expanding_sibling_grants() {
+    let (_, graph) = vector_graph();
+    let old_hit = graph
+        .search_hits
+        .iter()
+        .find(|hit| hit.binding_id == "link-search")
+        .unwrap()
+        .clone();
+    assert!(graph.resolve_search_hit(&old_hit).is_ok());
+
+    let refreshed = graph.revoke_binding("link-search").unwrap();
+    assert_eq!(
+        refreshed.resolve_binding("link-search"),
+        Err(WorkspaceGraphError::MissingBinding)
+    );
+    assert_eq!(
+        refreshed.resolve_search_hit(&old_hit),
+        Err(WorkspaceGraphError::InvalidSearchHit)
+    );
+    assert!(refreshed
+        .authorize_operation("link-editor", "user-a", WorkspaceOperation::NativeEdit)
+        .is_ok());
+    assert!(refreshed
+        .authorize_operation("link-editor", "user-a", WorkspaceOperation::Read)
+        .is_ok());
+
+    // Replacing a graph snapshot does not mutate any existing snapshot.
+    assert!(graph.resolve_search_hit(&old_hit).is_ok());
+}
+
+#[test]
 fn aliases_cannot_exceed_provider_capabilities_or_rebind_search_hits() {
     let (_, mut graph) = vector_graph();
     graph.items[0]

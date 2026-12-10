@@ -1340,7 +1340,7 @@
         "docs/test-vectors/workspace-graph-v1.json"
       ],
       "limitations": [
-        "A bounded provider-neutral model binds provider/tenant/library/item/revision identity, distinct share-link effective grants, native-edit versus export-copy operations, and delegated-search locators. Five tests cover canonical identity/vector bytes, rights isolation across aliases, search-only denial, provider capability boundaries, and an explicit operation check bound to the caller's trusted principal scope. The model does not authenticate that supplied scope. No Google Workspace, Microsoft 365, or ownCloud API/client/credential integration, share revocation, delta/resync, export fidelity, or provider conformance is included."
+        "A bounded provider-neutral model binds provider/tenant/library/item/revision identity, distinct share-link effective grants, native-edit versus export-copy operations, and delegated-search locators. The local revoke_binding snapshot operation removes one share binding and its search locators while retaining sibling grants; a regression verifies the prior immutable snapshot is unchanged. Tests cover canonical identity/vector bytes, rights isolation across aliases, search-only denial, provider capability boundaries, and an explicit operation check bound to the caller's trusted principal scope. The model does not authenticate that supplied scope or apply revocation to a remote provider. No Google Workspace, Microsoft 365, or ownCloud API/client/credential integration, provider delta/resync, export fidelity, or provider conformance is included."
       ]
     },
     {
