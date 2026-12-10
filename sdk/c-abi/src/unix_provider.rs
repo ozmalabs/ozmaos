@@ -889,6 +889,40 @@ mod tests {
     }
 
     #[test]
+    fn unix_socket_rejects_duplicate_key_response_without_output_buffer() {
+        let (path, dir) = temp_socket("duplicate-response-key");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = read_frame(&mut stream);
+            let request_id = request["request_id"].as_str().unwrap();
+            let response = format!(
+                "{{\"protocol_version\":1,\"request_id\":\"{request_id}\",\"request_id\":\"{request_id}\",\"result\":{{\"Ok\":{{\"value\":\"dark\"}}}}}}"
+            );
+            stream
+                .write_all(&(response.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let provider = create(&path, 500);
+        let client = client(provider);
+        let body = br#"{"key":"theme"}"#;
+        let mut output = ptr::null_mut();
+        // SAFETY: live client, readable request, and writable output slot.
+        assert_eq!(
+            unsafe { ozma_client_exchange_json(client, 5, body.as_ptr(), body.len(), &mut output) },
+            OzmaStatus::InvalidJson
+        );
+        assert!(output.is_null());
+        unsafe {
+            ozma_client_destroy(client);
+            ozma_unix_provider_destroy(provider);
+        }
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn settings_get_namespace_override_fault_maps_to_invalid_argument() {
         let (path, dir) = temp_socket("namespace-override");
         let listener = UnixListener::bind(&path).unwrap();

@@ -838,10 +838,11 @@
         "apps/core-dashboard-cli/build-windows-native.ps1",
         "apps/core-dashboard-cli/test-windows-native.ps1",
         "apps/core-dashboard-cli/tests/fake_dashboard_pipe.c",
-        "apps/core-dashboard-cli/README.md"
+        "apps/core-dashboard-cli/README.md",
+        "sdk/c-abi/src/unix_provider.rs"
       ],
       "limitations": [
-        "The Windows Named Pipe C ABI client and live local server fixture exist; Windows GNU/MSVC cross-target checks pass locally, and the native Windows job is configured. No hosted result for the current local changes is retained. Authenticated broker/app-session authority, native settings backend, and full Windows host-provider conformance remain absent.",
+        "The Windows Named Pipe C ABI client and live local server fixture exist; Windows GNU/MSVC cross-target checks pass locally, and the native Windows job is configured. The Unix-domain socket provider also has a live-socket duplicate-key response regression which returns InvalidJson and no response buffer. These local protocol fixtures do not provide authenticated broker/app-session authority or a native settings backend. No hosted native result for the current local changes is retained, and full Windows host-provider conformance remains absent.",
         "The live Windows Named Pipe fixture now covers a stalled response: a 250 ms timeout returns Unavailable, no response buffer, and bounded completion. All four fixture tests passed under Wine; report /tmp/ozmaos-windows-pipe-deadline-report.json records wine-simulated and native_windows_qualification=false. Native Windows hosted evidence and authenticated host-provider qualification remain pending.",
         "The Core Dashboard now has a Windows Named Pipe branch using operations 30 and 5. MinGW GNU C ABI/client build and live app request/response fixture passed under Wine; local report classification is Wine-simulated. Native MSVC build/run is wired into windows-latest and hosted evidence remains pending. Neither fixture authenticates the broker or qualifies host settings authority.",
         "The Rust live Named Pipe fixture now sends a duplicate-key broker response over the connected pipe; strict parsing returns InvalidJson with no response buffer. All six live Windows SDK tests passed under Wine with MinGW-w64. This is wine-simulated protocol evidence only; native Windows behavior, authenticated broker authority, and host settings backend qualification remain open."
