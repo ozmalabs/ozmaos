@@ -14,6 +14,160 @@ const MAX_ATTRIBUTE_BYTES: u64 = 4096;
 const MAX_DEVICES: usize = 4096;
 const MAX_MOUNTS: usize = 4096;
 
+/// Root-selected accounting pool scope. `mountpoint` is matched against an
+/// explicitly supplied mountinfo/statvfs snapshot; this type never opens it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoragePoolPolicy {
+    pub accounting_pool_id: String,
+    pub mountpoint: String,
+    pub reserved_headroom_bytes: u64,
+    pub max_observation_age_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StoragePoolObservationError {
+    InvalidPolicy,
+    DuplicatePool(String),
+    MissingMount(String),
+    AmbiguousMount(String),
+    CapacityUnknown(String),
+    Stale(String),
+    OutOfRange(String),
+}
+
+/// Provider seam for translating explicitly collected Linux mount snapshots
+/// into admission observations. Production storage quota enforcement remains
+/// a separate backend requirement.
+pub trait StoragePoolObservationProvider {
+    fn observe_pools(
+        &self,
+        policies: &[StoragePoolPolicy],
+        now_unix_ms: u64,
+        now_monotonic_ms: u64,
+    ) -> Result<Vec<crate::admission::StoragePoolObservation>, StoragePoolObservationError>;
+}
+
+pub struct LinuxSnapshotStoragePoolProvider<'a> {
+    snapshot: &'a LinuxStorageSnapshot,
+}
+
+impl<'a> LinuxSnapshotStoragePoolProvider<'a> {
+    pub fn new(snapshot: &'a LinuxStorageSnapshot) -> Self {
+        Self { snapshot }
+    }
+}
+
+impl StoragePoolObservationProvider for LinuxSnapshotStoragePoolProvider<'_> {
+    fn observe_pools(
+        &self,
+        policies: &[StoragePoolPolicy],
+        now_unix_ms: u64,
+        now_monotonic_ms: u64,
+    ) -> Result<Vec<crate::admission::StoragePoolObservation>, StoragePoolObservationError> {
+        if now_unix_ms == 0 || now_monotonic_ms == 0 {
+            return Err(StoragePoolObservationError::InvalidPolicy);
+        }
+        let mut seen = BTreeSet::new();
+        let mut observations = Vec::with_capacity(policies.len());
+        for policy in policies {
+            if !valid_pool_id(&policy.accounting_pool_id)
+                || !valid_absolute_mountpoint(&policy.mountpoint)
+                || policy.max_observation_age_ms == 0
+            {
+                return Err(StoragePoolObservationError::InvalidPolicy);
+            }
+            if !seen.insert(policy.accounting_pool_id.as_str()) {
+                return Err(StoragePoolObservationError::DuplicatePool(
+                    policy.accounting_pool_id.clone(),
+                ));
+            }
+            let mut mounts = self
+                .snapshot
+                .mounts
+                .iter()
+                .filter(|mount| mount.mountpoint == policy.mountpoint);
+            let mount = mounts.next().ok_or_else(|| {
+                StoragePoolObservationError::MissingMount(policy.mountpoint.clone())
+            })?;
+            if mounts.next().is_some() {
+                return Err(StoragePoolObservationError::AmbiguousMount(
+                    policy.mountpoint.clone(),
+                ));
+            }
+            let (Some(total), Some(available)) =
+                (mount.total_bytes.value, mount.available_bytes.value)
+            else {
+                return Err(StoragePoolObservationError::CapacityUnknown(
+                    policy.mountpoint.clone(),
+                ));
+            };
+            let observation = &mount.available_bytes;
+            if observation.source != EvidenceSource::Statvfs
+                || mount.total_bytes.source != EvidenceSource::Statvfs
+            {
+                return Err(StoragePoolObservationError::CapacityUnknown(
+                    policy.mountpoint.clone(),
+                ));
+            }
+            let observed_at = observation.observed_at_unix_ms;
+            if observed_at == 0
+                || now_unix_ms < observed_at
+                || now_unix_ms.saturating_sub(observed_at) > policy.max_observation_age_ms
+                || now_unix_ms > observation.fresh_until_unix_ms
+                || mount.total_bytes.observed_at_unix_ms != observed_at
+                || mount.total_bytes.fresh_until_unix_ms < now_unix_ms
+            {
+                return Err(StoragePoolObservationError::Stale(
+                    policy.mountpoint.clone(),
+                ));
+            }
+            if total == 0 || available > total || total > (1_u64 << 50) {
+                return Err(StoragePoolObservationError::OutOfRange(
+                    policy.mountpoint.clone(),
+                ));
+            }
+            let observed_headroom = total - available;
+            let reserved_headroom_bytes = observed_headroom
+                .checked_add(policy.reserved_headroom_bytes)
+                .ok_or_else(|| {
+                    StoragePoolObservationError::OutOfRange(policy.mountpoint.clone())
+                })?;
+            if reserved_headroom_bytes >= total {
+                return Err(StoragePoolObservationError::OutOfRange(
+                    policy.mountpoint.clone(),
+                ));
+            }
+            observations.push(crate::admission::StoragePoolObservation {
+                accounting_pool_id: policy.accounting_pool_id.clone(),
+                capacity_bytes: total,
+                reserved_headroom_bytes,
+                observed_at_ms: now_monotonic_ms,
+                max_age_ms: policy.max_observation_age_ms,
+            });
+        }
+        Ok(observations)
+    }
+}
+
+fn valid_pool_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
+fn valid_absolute_mountpoint(value: &str) -> bool {
+    let path = Path::new(value);
+    path.is_absolute()
+        && path.components().all(|component| {
+            matches!(
+                component,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        })
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnknownReason {
     Missing,
@@ -843,6 +997,92 @@ mod tests {
         copy_fixture_tree(&fixture.join("sys"), &sys);
         copy_fixture_tree(&fixture.join("proc"), &proc);
         (sys, proc)
+    }
+
+    fn fixture_snapshot(observed_at_unix_ms: u64, freshness_ms: u64) -> LinuxStorageSnapshot {
+        let (sys, proc) = fixture_roots();
+        let capacity = BTreeMap::from([(
+            "/data with space".into(),
+            FilesystemCapacity {
+                observed_at_unix_ms,
+                freshness_ms,
+                block_size_bytes: 4096,
+                total_blocks: 1000,
+                free_blocks: 250,
+                available_blocks: 200,
+                total_inodes: 100,
+                free_inodes: 24,
+            },
+        )]);
+        discover_linux_storage(&sys, &proc, &capacity, observed_at_unix_ms + 1000, 5000).unwrap()
+    }
+
+    #[test]
+    fn statvfs_provider_emits_fresh_pool_capacity_from_explicit_snapshot() {
+        let snapshot = fixture_snapshot(122_000, 5_000);
+        let provider = LinuxSnapshotStoragePoolProvider::new(&snapshot);
+        let observations = provider
+            .observe_pools(
+                &[StoragePoolPolicy {
+                    accounting_pool_id: "pool-data".into(),
+                    mountpoint: "/data with space".into(),
+                    reserved_headroom_bytes: 1000,
+                    max_observation_age_ms: 2000,
+                }],
+                123_500,
+                77,
+            )
+            .unwrap();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].capacity_bytes, 4_096_000);
+        assert_eq!(
+            observations[0].reserved_headroom_bytes,
+            4_096_000 - 819_200 + 1000
+        );
+        assert_eq!(observations[0].observed_at_ms, 77);
+        assert_eq!(observations[0].max_age_ms, 2000);
+    }
+
+    #[test]
+    fn statvfs_provider_rejects_stale_unknown_or_ambiguous_pool_inputs() {
+        let policy = StoragePoolPolicy {
+            accounting_pool_id: "pool-data".into(),
+            mountpoint: "/data with space".into(),
+            reserved_headroom_bytes: 0,
+            max_observation_age_ms: 1000,
+        };
+        let stale_snapshot = fixture_snapshot(122_000, 5000);
+        assert!(matches!(
+            LinuxSnapshotStoragePoolProvider::new(&stale_snapshot).observe_pools(
+                std::slice::from_ref(&policy),
+                123_001,
+                80
+            ),
+            Err(StoragePoolObservationError::Stale(_))
+        ));
+
+        let unknown_snapshot = fixture_snapshot(122_000, 0);
+        assert!(matches!(
+            LinuxSnapshotStoragePoolProvider::new(&unknown_snapshot).observe_pools(
+                std::slice::from_ref(&policy),
+                122_500,
+                80
+            ),
+            Err(StoragePoolObservationError::CapacityUnknown(_))
+        ));
+
+        let mut ambiguous_snapshot = fixture_snapshot(122_000, 5000);
+        ambiguous_snapshot
+            .mounts
+            .push(ambiguous_snapshot.mounts[0].clone());
+        assert!(matches!(
+            LinuxSnapshotStoragePoolProvider::new(&ambiguous_snapshot).observe_pools(
+                &[policy],
+                122_500,
+                80
+            ),
+            Err(StoragePoolObservationError::AmbiguousMount(_))
+        ));
     }
 
     #[test]

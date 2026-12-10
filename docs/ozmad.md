@@ -180,26 +180,55 @@ with a container-local init); `ozmad` must not assume it works.
 
 Storage scopes for admitted workloads are configured only by the host in the
 root-owned `/etc/ozma/workload-storage-scopes.json` file. Version 1 maps
-workload IDs to canonical accounting-pool and volume IDs; clients cannot
-provide either ID. The bounded file and its parent directory must be owned by
-root and not writable by group or other. Missing, malformed, duplicate, or
-untrusted entries leave storage admission denied. This mapping does not measure
-capacity or grant storage access. A trusted fresh pool-capacity observer and a
-root policy that issues a hard storage claim are still required before a
-storage request can be admitted.
+trusted owner/workload pairs to canonical accounting-pool and volume IDs;
+clients cannot provide those identities. Each entry also sets `maximum_storage_claim_bytes`; a claim
+above that root-owned cap is denied before any admission reservation is
+created. The bounded file and its parent directory must be owned by root and
+not writable by group or other. Missing, malformed, duplicate, or untrusted
+entries leave storage admission denied. This per-workload cap does not enforce
+a filesystem quota, measure capacity, or grant storage access. A trusted fresh
+pool-capacity observer and enforceable quota backend are still required before
+storage claims can be enabled in runtime policy.
 
 ```json
 {
   "format": 1,
   "entries": [
     {
+      "owner": "user:alice",
       "workload_id": "dashboard",
       "accounting_pool_id": "pool-main",
-      "volume_id": "dashboard-data"
+      "volume_id": "dashboard-data",
+      "maximum_storage_claim_bytes": 1073741824
     }
   ]
 }
 ```
+
+The read-only capacity provider also accepts a separate root-owned
+`/etc/ozma/storage-pools.json` policy that binds a canonical accounting pool
+to one exact mountpoint, a reserved byte headroom, and a freshness bound:
+
+```json
+{
+  "format": 1,
+  "pools": [
+    {
+      "accounting_pool_id": "pool-main",
+      "mountpoint": "/srv/ozma-data",
+      "reserved_headroom_bytes": 1073741824,
+      "max_observation_age_ms": 5000
+    }
+  ]
+}
+```
+
+The provider consumes an explicitly supplied Linux mount/statvfs snapshot and
+rejects stale, unknown, ambiguous, or out-of-range samples. No host mount scan
+or device access is performed by this adapter. It translates available bytes
+into an admission observation but does not enforce a quota. Runtime hard
+storage claims remain disabled until quota enforcement and runtime integration
+are available.
 
 ## Hypervisor
 

@@ -550,6 +550,10 @@ mod tests {
                 exclusive: true,
             })
         }
+
+        fn maximum_storage_claim_bytes(&self, _: &WorkloadOwnerId, _: &WorkloadId) -> Option<u64> {
+            Some(4096)
+        }
     }
 
     #[derive(Default)]

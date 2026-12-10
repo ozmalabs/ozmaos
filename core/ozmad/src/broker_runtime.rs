@@ -22,6 +22,7 @@ use crate::broker_services::{
     BrokerServices, ContextPolicy, GenerationManagementAccessPolicy, GenerationManagementScope,
     ItemStoreAccessPolicy, LocalGenerationManagementGrant, SettingsAccessPolicy,
 };
+use crate::linux_storage_discovery::StoragePoolPolicy;
 use crate::ozmafs::{DurableOpenLeaseManager, LocalItemStore};
 use crate::private_settings::{ManifestSettingsLimits, PrivateSettingsStore};
 use crate::workload::{
@@ -43,7 +44,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const RUNTIME_DIR: &str = "/run/ozma";
 const SOCKET_PATH: &str = "/run/ozma/broker.sock";
 pub const WORKLOAD_STORAGE_SCOPE_CONFIG: &str = "/etc/ozma/workload-storage-scopes.json";
+pub const STORAGE_POOL_POLICY_CONFIG: &str = "/etc/ozma/storage-pools.json";
 const MAX_WORKLOAD_STORAGE_SCOPE_CONFIG_BYTES: u64 = 64 * 1024;
+const MAX_STORAGE_POOL_POLICY_CONFIG_BYTES: u64 = 64 * 1024;
+const MAX_STORAGE_CLAIM_BYTES: u64 = 1_u64 << 50;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeContext {
@@ -88,23 +92,54 @@ struct WorkloadStorageScopeConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkloadStorageScopeEntry {
+    owner: String,
     workload_id: String,
     accounting_pool_id: String,
     volume_id: String,
+    maximum_storage_claim_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoragePoolPolicyConfig {
+    format: u32,
+    pools: Vec<StoragePoolPolicyEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoragePoolPolicyEntry {
+    accounting_pool_id: String,
+    mountpoint: String,
+    reserved_headroom_bytes: u64,
+    max_observation_age_ms: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct RootWorkloadStorageScopeResolver {
-    scopes: BTreeMap<String, StorageReservationScope>,
+    scopes: BTreeMap<(String, String), StorageReservationScope>,
+    maximum_claims: BTreeMap<(String, String), u64>,
 }
 
 impl WorkloadStorageScopeResolver for RootWorkloadStorageScopeResolver {
     fn resolve(
         &self,
-        _owner: &WorkloadOwnerId,
+        owner: &WorkloadOwnerId,
         workload_id: &WorkloadId,
     ) -> Option<StorageReservationScope> {
-        self.scopes.get(workload_id.as_str()).cloned()
+        self.scopes
+            .get(&(owner.as_str().to_owned(), workload_id.as_str().to_owned()))
+            .cloned()
+    }
+
+    fn maximum_storage_claim_bytes(
+        &self,
+        owner: &WorkloadOwnerId,
+        workload_id: &WorkloadId,
+    ) -> Option<u64> {
+        self.maximum_claims
+            .get(&(owner.as_str().to_owned(), workload_id.as_str().to_owned()))
+            .copied()
     }
 }
 
@@ -178,14 +213,20 @@ pub fn load_root_workload_storage_scope_resolver(
         ));
     }
     let mut scopes = BTreeMap::new();
+    let mut maximum_claims = BTreeMap::new();
     for entry in config.entries {
-        WorkloadId::parse(entry.workload_id.clone())
+        let owner = WorkloadOwnerId::parse(entry.owner.clone())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let workload_id = entry.workload_id;
+        WorkloadId::parse(workload_id.clone())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if !valid_storage_scope_token(&entry.accounting_pool_id)
             || !valid_storage_scope_token(&entry.volume_id)
+            || entry.maximum_storage_claim_bytes == 0
+            || entry.maximum_storage_claim_bytes > MAX_STORAGE_CLAIM_BYTES
             || scopes
                 .insert(
-                    entry.workload_id,
+                    (owner.as_str().to_owned(), workload_id.clone()),
                     StorageReservationScope {
                         accounting_pool_id: entry.accounting_pool_id,
                         volume_id: entry.volume_id,
@@ -199,8 +240,15 @@ pub fn load_root_workload_storage_scope_resolver(
                 "invalid or duplicate storage scope entry",
             ));
         }
+        maximum_claims.insert(
+            (owner.as_str().to_owned(), workload_id),
+            entry.maximum_storage_claim_bytes,
+        );
     }
-    Ok(Some(RootWorkloadStorageScopeResolver { scopes }))
+    Ok(Some(RootWorkloadStorageScopeResolver {
+        scopes,
+        maximum_claims,
+    }))
 }
 
 fn valid_storage_scope_token(value: &str) -> bool {
@@ -209,6 +257,111 @@ fn valid_storage_scope_token(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// Load root-owned pool-to-mountpoint policy used by the read-only storage
+/// observation provider. This does not probe paths or enable storage claims.
+pub fn load_root_storage_pool_policies(
+    path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<Option<Vec<StoragePoolPolicy>>> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "storage pool policy has no parent",
+        )
+    })?;
+    let parent_metadata = match std::fs::symlink_metadata(parent) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !parent_metadata.is_dir()
+        || parent_metadata.file_type().is_symlink()
+        || parent_metadata.uid() != expected_owner_uid
+        || parent_metadata.mode() & 0o022 != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "storage pool policy parent must be a trusted non-writable directory",
+        ));
+    }
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != expected_owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_STORAGE_POOL_POLICY_CONFIG_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "storage pool policy must be a bounded trusted regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_STORAGE_POOL_POLICY_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_STORAGE_POOL_POLICY_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "storage pool policy too large",
+        ));
+    }
+    let config: StoragePoolPolicyConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid storage pool policy: {error}"),
+        )
+    })?;
+    if config.format != 1 || config.pools.is_empty() || config.pools.len() > 128 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported storage pool policy format or size",
+        ));
+    }
+    let mut pools = BTreeMap::new();
+    let mut mountpoints = std::collections::BTreeSet::new();
+    for entry in config.pools {
+        let mountpoint = Path::new(&entry.mountpoint);
+        let safe_mountpoint = mountpoint.is_absolute()
+            && mountpoint.components().all(|component| {
+                matches!(
+                    component,
+                    std::path::Component::RootDir | std::path::Component::Normal(_)
+                )
+            });
+        if !valid_storage_scope_token(&entry.accounting_pool_id)
+            || !safe_mountpoint
+            || entry.max_observation_age_ms == 0
+            || !mountpoints.insert(entry.mountpoint.clone())
+            || pools
+                .insert(
+                    entry.accounting_pool_id.clone(),
+                    StoragePoolPolicy {
+                        accounting_pool_id: entry.accounting_pool_id,
+                        mountpoint: entry.mountpoint,
+                        reserved_headroom_bytes: entry.reserved_headroom_bytes,
+                        max_observation_age_ms: entry.max_observation_age_ms,
+                    },
+                )
+                .is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid or duplicate storage pool policy",
+            ));
+        }
+    }
+    Ok(Some(pools.into_values().collect()))
 }
 
 const MAX_SETTINGS_CONTINUITY_POLICY_BYTES: u64 = 4096;
@@ -1135,7 +1288,7 @@ mod tests {
         );
         std::fs::write(
             &path,
-            br#"{"format":1,"entries":[{"workload_id":"dashboard","accounting_pool_id":"pool-main","volume_id":"dashboard-data"}]}"#,
+            br#"{"format":1,"entries":[{"owner":"user:alice","workload_id":"dashboard","accounting_pool_id":"pool-main","volume_id":"dashboard-data","maximum_storage_claim_bytes":1048576}]}"#,
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1151,10 +1304,23 @@ mod tests {
         assert_eq!(scope.accounting_pool_id, "pool-main");
         assert_eq!(scope.volume_id, "dashboard-data");
         assert!(scope.exclusive);
+        assert_eq!(
+            resolver.maximum_storage_claim_bytes(
+                &WorkloadOwnerId::parse("user:alice").unwrap(),
+                &WorkloadId::parse("dashboard").unwrap(),
+            ),
+            Some(1_048_576)
+        );
         assert!(resolver
             .resolve(
                 &WorkloadOwnerId::parse("user:alice").unwrap(),
                 &WorkloadId::parse("other").unwrap(),
+            )
+            .is_none());
+        assert!(resolver
+            .resolve(
+                &WorkloadOwnerId::parse("user:bob").unwrap(),
+                &WorkloadId::parse("dashboard").unwrap(),
             )
             .is_none());
         let directory = path.parent().unwrap().to_owned();
@@ -1168,7 +1334,7 @@ mod tests {
         let path = policy_temp_path("storage-scope-invalid");
         std::fs::write(
             &path,
-            br#"{"format":1,"entries":[{"workload_id":"dashboard","accounting_pool_id":"pool-a","volume_id":"vol-a"},{"workload_id":"dashboard","accounting_pool_id":"pool-b","volume_id":"vol-b"}]}"#,
+            br#"{"format":1,"entries":[{"owner":"user:alice","workload_id":"dashboard","accounting_pool_id":"pool-a","volume_id":"vol-a","maximum_storage_claim_bytes":10},{"owner":"user:alice","workload_id":"dashboard","accounting_pool_id":"pool-b","volume_id":"vol-b","maximum_storage_claim_bytes":10}]}"#,
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1180,7 +1346,7 @@ mod tests {
         );
         std::fs::write(
             &path,
-            br#"{"format":1,"entries":[{"workload_id":"dashboard","accounting_pool_id":"pool-a","volume_id":"vol-a","client_supplied":true}]}"#,
+            br#"{"format":1,"entries":[{"owner":"user:alice","workload_id":"dashboard","accounting_pool_id":"pool-a","volume_id":"vol-a","maximum_storage_claim_bytes":10,"client_supplied":true}]}"#,
         )
         .unwrap();
         assert_eq!(
@@ -1189,6 +1355,59 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+        std::fs::write(
+            &path,
+            br#"{"format":1,"entries":[{"owner":"user:alice","workload_id":"dashboard","accounting_pool_id":"pool-a","volume_id":"vol-a","maximum_storage_claim_bytes":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_root_workload_storage_scope_resolver(&path, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let directory = path.parent().unwrap().to_owned();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn root_storage_pool_policy_loads_only_unique_safe_mountpoints() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = policy_temp_path("storage-pools");
+        assert!(
+            load_root_storage_pool_policies(&path, unsafe { libc::geteuid() })
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(
+            &path,
+            br#"{"format":1,"pools":[{"accounting_pool_id":"pool-main","mountpoint":"/srv/ozma-data","reserved_headroom_bytes":4096,"max_observation_age_ms":5000}]}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let policies = load_root_storage_pool_policies(&path, unsafe { libc::geteuid() })
+            .unwrap()
+            .unwrap();
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0].accounting_pool_id, "pool-main");
+        assert_eq!(policies[0].mountpoint, "/srv/ozma-data");
+        assert_eq!(policies[0].reserved_headroom_bytes, 4096);
+        assert_eq!(policies[0].max_observation_age_ms, 5000);
+
+        for invalid in [
+            br#"{"format":1,"pools":[{"accounting_pool_id":"pool-main","mountpoint":"/srv/../etc","reserved_headroom_bytes":0,"max_observation_age_ms":5000}]}"#.as_slice(),
+            br#"{"format":1,"pools":[{"accounting_pool_id":"pool-main","mountpoint":"/srv/data","reserved_headroom_bytes":0,"max_observation_age_ms":0}]}"#.as_slice(),
+            br#"{"format":1,"pools":[{"accounting_pool_id":"pool-a","mountpoint":"/srv/data","reserved_headroom_bytes":0,"max_observation_age_ms":5000},{"accounting_pool_id":"pool-b","mountpoint":"/srv/data","reserved_headroom_bytes":0,"max_observation_age_ms":5000}]}"#.as_slice(),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert_eq!(
+                load_root_storage_pool_policies(&path, unsafe { libc::geteuid() })
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
         let directory = path.parent().unwrap().to_owned();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();

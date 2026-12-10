@@ -28,6 +28,7 @@ pub enum AdmittedWorkloadError {
     Workload(WorkloadError),
     ReservationMismatch,
     StorageScopeUnavailable,
+    StorageClaimExceedsPolicy,
 }
 
 impl fmt::Display for AdmittedWorkloadError {
@@ -37,6 +38,9 @@ impl fmt::Display for AdmittedWorkloadError {
             Self::Workload(error) => write!(f, "workload desired-state commit failed: {error}"),
             Self::ReservationMismatch => write!(f, "admission reservation does not match workload"),
             Self::StorageScopeUnavailable => write!(f, "trusted storage scope is unavailable"),
+            Self::StorageClaimExceedsPolicy => {
+                write!(f, "storage-byte claim exceeds root policy")
+            }
         }
     }
 }
@@ -86,6 +90,15 @@ pub trait WorkloadStorageScopeResolver {
         owner: &WorkloadOwnerId,
         workload_id: &WorkloadId,
     ) -> Option<StorageReservationScope>;
+
+    /// Maximum byte claim authorized by trusted policy for this workload.
+    /// The scope itself is only an accounting identity; this cap does not
+    /// imply that the backend enforces a filesystem quota.
+    fn maximum_storage_claim_bytes(
+        &self,
+        owner: &WorkloadOwnerId,
+        workload_id: &WorkloadId,
+    ) -> Option<u64>;
 }
 
 #[derive(Serialize)]
@@ -100,6 +113,7 @@ struct Intent<'a> {
     lease_ttl_ms: u64,
     claims: &'a BTreeMap<ResourceDimension, ResourceClaim>,
     storage_scope: Option<&'a StorageReservationScope>,
+    maximum_storage_claim_bytes: Option<u64>,
 }
 
 /// Coordinates two independent single-writer journals. The API deliberately
@@ -155,11 +169,23 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
         let has_storage_claim = request
             .claims
             .contains_key(&ResourceDimension::StorageBytes);
+        let mut storage_claim_limit = None;
         let storage_scope = if has_storage_claim {
-            self.storage_scope_resolver
-                .and_then(|resolver| resolver.resolve(&request.owner, &request.workload_id))
-                .ok_or(AdmittedWorkloadError::StorageScopeUnavailable)?
-                .into()
+            let resolver = self
+                .storage_scope_resolver
+                .ok_or(AdmittedWorkloadError::StorageScopeUnavailable)?;
+            let scope = resolver
+                .resolve(&request.owner, &request.workload_id)
+                .ok_or(AdmittedWorkloadError::StorageScopeUnavailable)?;
+            let maximum = resolver
+                .maximum_storage_claim_bytes(&request.owner, &request.workload_id)
+                .filter(|maximum| *maximum > 0)
+                .ok_or(AdmittedWorkloadError::StorageScopeUnavailable)?;
+            if request.claims[&ResourceDimension::StorageBytes].units > maximum {
+                return Err(AdmittedWorkloadError::StorageClaimExceedsPolicy);
+            }
+            storage_claim_limit = Some(maximum);
+            Some(scope)
         } else {
             None
         };
@@ -175,6 +201,7 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
             lease_ttl_ms: request.lease_ttl_ms,
             claims: &request.claims,
             storage_scope: storage_scope.as_ref(),
+            maximum_storage_claim_bytes: storage_claim_limit,
         };
         let intent_bytes = serde_json::to_vec(&intent).map_err(|_| {
             AdmittedWorkloadError::Workload(WorkloadError::Invalid("admitted submit encoding"))
@@ -488,6 +515,7 @@ mod tests {
     struct FixedStorageScope {
         pool: &'static str,
         volume: &'static str,
+        maximum_claim_bytes: u64,
     }
     impl WorkloadStorageScopeResolver for FixedStorageScope {
         fn resolve(&self, _: &WorkloadOwnerId, _: &WorkloadId) -> Option<StorageReservationScope> {
@@ -496,6 +524,10 @@ mod tests {
                 volume_id: self.volume.into(),
                 exclusive: true,
             })
+        }
+
+        fn maximum_storage_claim_bytes(&self, _: &WorkloadOwnerId, _: &WorkloadId) -> Option<u64> {
+            Some(self.maximum_claim_bytes)
         }
     }
 
@@ -946,6 +978,7 @@ mod tests {
                 .with_storage_scope_resolver(&FixedStorageScope {
                     pool: "root-pool-a",
                     volume: "volume-dashboard",
+                    maximum_claim_bytes: 20,
                 });
             coordinator
                 .submit(request.clone())
@@ -992,6 +1025,7 @@ mod tests {
             lease_ttl_ms: request.lease_ttl_ms,
             claims: &request.claims,
             storage_scope: linked.storage.as_ref(),
+            maximum_storage_claim_bytes: Some(20),
         };
         let intent_bytes = serde_json::to_vec(&intent).unwrap();
         assert_eq!(
@@ -1008,6 +1042,7 @@ mod tests {
                 .with_storage_scope_resolver(&FixedStorageScope {
                     pool: "root-pool-b",
                     volume: "volume-dashboard",
+                    maximum_claim_bytes: 20,
                 });
             assert!(matches!(
                 coordinator.submit(request.clone()),
@@ -1031,6 +1066,7 @@ mod tests {
                 .with_storage_scope_resolver(&FixedStorageScope {
                     pool: "root-pool-a",
                     volume: "volume-dashboard",
+                    maximum_claim_bytes: 20,
                 });
             assert!(!coordinator
                 .release_after_observed_stop(&owner, &workload_id)
@@ -1061,6 +1097,7 @@ mod tests {
                 .with_storage_scope_resolver(&FixedStorageScope {
                     pool: "root-pool-a",
                     volume: "volume-dashboard",
+                    maximum_claim_bytes: 20,
                 });
             let replay = coordinator.submit(request).unwrap();
             assert_eq!(
@@ -1088,6 +1125,41 @@ mod tests {
         );
         drop(admission);
         drop(workloads);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn root_storage_claim_limit_denies_before_reserving_capacity() {
+        let root = dir("storage-claim-limit");
+        let admission_dir = root.join("admission");
+        let workload_dir = root.join("workloads");
+        fs::create_dir(&admission_dir).unwrap();
+        fs::create_dir(&workload_dir).unwrap();
+        fs::set_permissions(&admission_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&workload_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let clock = Clock(Rc::new(Cell::new(10)));
+        let mut admission = open_admission(&admission_dir.join("journal.json"), clock);
+        ready_controller(&mut admission);
+        observe_storage_pool(&mut admission);
+        let mut workloads = LocalWorkloadStore::open(workload_dir.join("state.json")).unwrap();
+        let request = storage_submit_request(admission.revision());
+        {
+            let mut coordinator = AdmittedWorkloadCoordinator::new(&mut admission, &mut workloads)
+                .with_storage_scope_resolver(&FixedStorageScope {
+                    pool: "root-pool-a",
+                    volume: "volume-dashboard",
+                    maximum_claim_bytes: 19,
+                });
+            assert!(matches!(
+                coordinator.submit(request),
+                Err(AdmittedWorkloadError::StorageClaimExceedsPolicy)
+            ));
+        }
+        assert!(admission.snapshot().unwrap().reservations.is_empty());
+        assert!(workloads
+            .snapshot()
+            .desired(&WorkloadId::parse("dashboard").unwrap())
+            .is_none());
         fs::remove_dir_all(root).unwrap();
     }
 
