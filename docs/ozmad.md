@@ -223,12 +223,16 @@ to one exact mountpoint, a reserved byte headroom, and a freshness bound:
 }
 ```
 
-The provider consumes an explicitly supplied Linux mount/statvfs snapshot and
-rejects stale, unknown, ambiguous, or out-of-range samples. No host mount scan
-or device access is performed by this adapter. It translates available bytes
-into an admission observation but does not enforce a quota. Runtime hard
-storage claims remain disabled until quota enforcement and runtime integration
-are available.
+At startup, the optional runtime collector reads `/proc/self/mountinfo`,
+requires exactly one mount entry for each configured mountpoint, and then calls
+read-only `statvfs` only on those configured paths. It does not scan arbitrary
+host mounts or open devices. The injectable snapshot provider rejects stale,
+unknown, ambiguous, or out-of-range samples and translates available bytes
+into admission observations. A failed refresh removes the configured pool
+observations while preserving active reservations, so new storage claims fail
+closed. There is no periodic refresh yet. This observation is not a quota:
+runtime hard storage claims remain disabled until an enforceable quota backend
+and claim policy are wired.
 
 ## Hypervisor
 
