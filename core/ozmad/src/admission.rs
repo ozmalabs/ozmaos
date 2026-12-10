@@ -161,10 +161,6 @@ impl LocalAdmissionRequest {
             if !valid_token(&storage.accounting_pool_id, MAX_WORKLOAD_ID_BYTES)
                 || !valid_token(&storage.volume_id, MAX_WORKLOAD_ID_BYTES)
                 || storage.exclusive != self.claims.contains_key(&ResourceDimension::StorageBytes)
-                || self
-                    .claims
-                    .keys()
-                    .any(|d| *d != ResourceDimension::StorageBytes)
             {
                 return Err(AdmissionError::Invalid("storage reservation scope"));
             }
@@ -1322,10 +1318,6 @@ fn validate_persisted(
                 !valid_token(&scope.accounting_pool_id, MAX_WORKLOAD_ID_BYTES)
                     || !valid_token(&scope.volume_id, MAX_WORKLOAD_ID_BYTES)
                     || !scope.exclusive
-                    || reservation
-                        .claims
-                        .keys()
-                        .any(|d| *d != ResourceDimension::StorageBytes)
             })
             || reservations
                 .insert(reservation.reservation_id.clone(), reservation)
@@ -1528,6 +1520,44 @@ mod tests {
         )
     }
 
+    #[test]
+    fn storage_scope_can_be_admitted_with_other_resource_claims() {
+        let clock = TestClock::at(10);
+        let mut c = LocalAdmissionController::new(
+            clock,
+            BTreeMap::from([
+                (ResourceDimension::MemoryBytes, EnforcementStrength::Hard),
+                (
+                    ResourceDimension::StorageBytes,
+                    EnforcementStrength::ObserveOnly,
+                ),
+            ]),
+        );
+        let revision = c
+            .update_observations(0, all_unknown_with_memory(CapacityObservation::Known(100)))
+            .unwrap();
+        let revision = c
+            .update_storage_pool(revision, pool("pool-a", 10, 100, 10, 100))
+            .unwrap();
+        let mut request = request("mixed", revision, 40, MinimumEnforcement::Hard, 1000);
+        request.claims.insert(
+            ResourceDimension::StorageBytes,
+            ResourceClaim {
+                units: 20,
+                minimum_enforcement: MinimumEnforcement::ObserveOnly,
+            },
+        );
+        request.storage = Some(StorageReservationScope {
+            accounting_pool_id: "pool-a".into(),
+            volume_id: "volume-a".into(),
+            exclusive: true,
+        });
+        assert!(matches!(
+            c.admit("owner", request).unwrap().disposition,
+            AdmissionDisposition::Granted(_)
+        ));
+    }
+
     fn pool(id: &str, now: u64, capacity: u64, headroom: u64, age: u64) -> StoragePoolObservation {
         StoragePoolObservation {
             accounting_pool_id: id.into(),
@@ -1618,16 +1648,36 @@ mod tests {
         let dir = persistent_test_dir("storage-recovery");
         let journal = dir.join("admission.json");
         let clock = TestClock::at(10);
-        let enforcement =
-            BTreeMap::from([(ResourceDimension::StorageBytes, EnforcementStrength::Hard)]);
+        let enforcement = BTreeMap::from([
+            (ResourceDimension::MemoryBytes, EnforcementStrength::Hard),
+            (
+                ResourceDimension::StorageBytes,
+                EnforcementStrength::ObserveOnly,
+            ),
+        ]);
         let mut c =
             LocalAdmissionController::open_persistent(&journal, clock.clone(), enforcement.clone())
                 .unwrap();
-        c.update_storage_pool(0, pool("pool-a", 10, 100, 10, 100))
+        let revision = c
+            .update_observations(0, all_unknown_with_memory(CapacityObservation::Known(100)))
             .unwrap();
-        let grant = c
-            .admit("owner", storage_request("held", 1, 20, "pool-a", "vol-1"))
+        let revision = c
+            .update_storage_pool(revision, pool("pool-a", 10, 100, 10, 100))
             .unwrap();
+        let mut mixed = storage_request("held", revision, 20, "pool-a", "vol-1");
+        mixed.claims.insert(
+            ResourceDimension::MemoryBytes,
+            ResourceClaim {
+                units: 40,
+                minimum_enforcement: MinimumEnforcement::Hard,
+            },
+        );
+        mixed
+            .claims
+            .get_mut(&ResourceDimension::StorageBytes)
+            .unwrap()
+            .minimum_enforcement = MinimumEnforcement::ObserveOnly;
+        let grant = c.admit("owner", mixed).unwrap();
         assert!(matches!(
             grant.disposition,
             AdmissionDisposition::Granted(_)
@@ -1645,22 +1695,33 @@ mod tests {
             snapshot.reservations[0].storage.as_ref().unwrap().volume_id,
             "vol-1"
         );
-        let denied = recovered
-            .admit(
-                "other",
-                storage_request("collision", snapshot.revision, 1, "pool-a", "vol-1"),
-            )
-            .unwrap();
+        assert_eq!(snapshot.reservations[0].claims.len(), 2);
+        assert_eq!(
+            snapshot.reservations[0].claims[&ResourceDimension::StorageBytes].units,
+            20
+        );
+        assert_eq!(
+            snapshot.reservations[0].claims[&ResourceDimension::MemoryBytes].units,
+            40
+        );
+        let mut collision = storage_request("collision", snapshot.revision, 1, "pool-a", "vol-1");
+        collision
+            .claims
+            .get_mut(&ResourceDimension::StorageBytes)
+            .unwrap()
+            .minimum_enforcement = MinimumEnforcement::ObserveOnly;
+        let denied = recovered.admit("other", collision).unwrap();
         assert!(matches!(
             denied.disposition,
             AdmissionDisposition::Denied(AdmissionDenial::StorageVolumeBusy { .. })
         ));
-        let unknown = recovered
-            .admit(
-                "other",
-                storage_request("new-volume", denied.revision, 1, "pool-a", "vol-2"),
-            )
-            .unwrap();
+        let mut new_volume = storage_request("new-volume", denied.revision, 1, "pool-a", "vol-2");
+        new_volume
+            .claims
+            .get_mut(&ResourceDimension::StorageBytes)
+            .unwrap()
+            .minimum_enforcement = MinimumEnforcement::ObserveOnly;
+        let unknown = recovered.admit("other", new_volume).unwrap();
         assert!(matches!(
             unknown.disposition,
             AdmissionDisposition::Denied(AdmissionDenial::StorageObservationUnknown {

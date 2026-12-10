@@ -99,6 +99,16 @@ pub trait WorkloadStorageScopeResolver {
         owner: &WorkloadOwnerId,
         workload_id: &WorkloadId,
     ) -> Option<u64>;
+
+    /// Optional fixed storage claim selected by trusted policy for this
+    /// owner/workload pair. Requests cannot choose the amount or scope.
+    fn configured_storage_claim_bytes(
+        &self,
+        _owner: &WorkloadOwnerId,
+        _workload_id: &WorkloadId,
+    ) -> Option<u64> {
+        None
+    }
 }
 
 #[derive(Serialize)]

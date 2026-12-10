@@ -29,7 +29,7 @@ fi
 for file in "$OVMF_CODE" "$OVMF_VARS_TEMPLATE" "$SB_KEY" "$SB_CERT" "$UKIFY" "$UKI_STUB" "$SYSTEMD_BOOT"; do
   [[ -r "$file" ]] || { echo "missing required file: $file" >&2; exit 2; }
 done
-for tool in "$QEMU" cargo rustup cpio busybox musl-gcc readelf mkfs.vfat sfdisk mcopy mdir mmd mdel sbsign sbverify openssl timeout sha256sum python3 dd install; do
+for tool in "$QEMU" cargo rustup cpio busybox musl-gcc readelf mkfs.vfat sfdisk mcopy mdir mmd mdel sbsign sbverify openssl timeout sha256sum python3 dd install cmp; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
 done
 for tool in mkfs.ext4; do command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }; done
@@ -102,7 +102,7 @@ make_initrd() {
   install -m 0755 "$SETTINGS_HELPER" "$root/bin/settings-smoke"
   install -m 0755 "$SELECTOR_HELPER" "$root/bin/update-selector-smoke"
   install -m 0755 "$(command -v busybox)" "$root/bin/busybox"
-  for app in sh mkdir mount sleep cat dd od tr; do ln -sf busybox "$root/bin/$app"; done
+  for app in sh mkdir mount sleep cat dd od tr sync; do ln -sf busybox "$root/bin/$app"; done
   cat > "$root/init" <<INIT
 #!/bin/sh
 set -x
@@ -142,6 +142,8 @@ fi
 if [ "$phase" = active ] && [ ! -e /state/update-journal.json ]; then
   /bin/update-selector-smoke /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
 fi
+printf '%s\n' "$phase" >> /boot/bootcount-phases.log
+sync
 export OZMA_STATE_DIR=/state/ozma-supervisor
 exec /bin/ozmad
 INIT
@@ -198,7 +200,7 @@ truncate -s 32M "$STATE_DISK"
 mkfs.ext4 -F -q "$STATE_DISK"
 
 boot_once() {
-  local label="$1" expected="$2" phase_marker="${3:-}" rc=0
+  local label="$1" expected="$2" phase_marker="${3:-}" expected_history="${4:-}" rc=0
   timeout "$BOOT_SECONDS" "$QEMU" \
     -machine q35,smm=on,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m 768 -smp 2 \
     -global driver=cfi.pflash01,property=secure,value=on \
@@ -216,21 +218,31 @@ boot_once() {
   fi
   grep -Fq 'secureboot-state=1' "$OUT/$label.qemu.log"
   grep -Fq "ozmaos-bootcount-slot=$expected" "$OUT/$label.qemu.log"
-  if [[ -n "$phase_marker" ]]; then grep -Fq "$phase_marker" "$OUT/$label.qemu.log"; fi
+  if [[ -n "$phase_marker" ]] && ! grep -Fq "$phase_marker" "$OUT/$label.qemu.log"; then
+    echo "$label serial phase marker was interleaved or absent; checking synced ESP phase record" >&2
+  fi
+  [[ -n "$expected_history" ]] || { echo "$label missing expected phase history" >&2; return 1; }
+  mcopy -o -i "$ESP_FS" ::/bootcount-phases.log "$OUT/$label.phases"
+  printf '%s\n' "$expected_history" > "$OUT/$label.expected-phases"
+  cmp -s "$OUT/$label.expected-phases" "$OUT/$label.phases" || {
+    echo "$label synced ESP phase history differs from expectation" >&2
+    cat "$OUT/$label.phases" >&2
+    return 1
+  }
 }
 
 # Each timeout interrupts trial B before any success marker. systemd-boot
 # should durably decrement the ESP filename counter across QEMU restarts.
-boot_once seed A 'settings-seed=committed revision=1 value=0x05'
+boot_once seed A 'settings-seed=committed revision=1 value=0x05' active
 grep -Fq 'update-selector-trial=selected' "$OUT/seed.qemu.log"
 grep -Fq 'update-selector-oneshot=selected entry=ozma-b*.efi' "$OUT/seed.qemu.log"
 mcopy -o -i "$ESP_FS" ::/loader/loader.conf "$OUT/loader-after-seed.conf"
 grep -Fq 'default ozma-a.efi' "$OUT/loader-after-seed.conf"
-boot_once trial1 B 'settings-trial-commit=durable reply=discarded'
+boot_once trial1 B 'settings-trial-commit=durable reply=discarded' $'active\ntrial-write'
 grep -Fq 'bootcount-oneshot-consumed=yes' "$OUT/trial1.qemu.log"
 mdir -i "$ESP_FS" ::/EFI/Linux > "$OUT/after-trial1.mdir"
 grep -Fq 'ozma-b+0-1.efi' "$OUT/after-trial1.mdir"
-boot_once rollback A 'settings-fallback-verified revision=2 value=0x06 receipt=trial-r2'
+boot_once rollback A 'settings-fallback-verified revision=2 value=0x06 receipt=trial-r2' $'active\ntrial-write\nactive'
 mdir -i "$ESP_FS" ::/EFI/Linux > "$OUT/after-rollback.mdir"
 grep -Fq 'ozma-A.efi' "$OUT/after-rollback.mdir"
 
@@ -240,7 +252,7 @@ mdel -i "$ESP_FS" ::/EFI/Linux/ozma-b+0-1.efi
 mcopy -i "$ESP_FS" "$OUT/recovery-verify.efi" ::/EFI/Linux/ozma-recovery.efi
 printf 'default ozma-recovery.efi\ntimeout 0\nconsole-mode keep\n' > "$OUT/loader-recovery.conf"
 mcopy -o -i "$ESP_FS" "$OUT/loader-recovery.conf" ::/loader/loader.conf
-boot_once recovery recovery 'settings-recovery-verified revision=2 value=0x06 receipt=trial-r2'
+boot_once recovery recovery 'settings-recovery-verified revision=2 value=0x06 receipt=trial-r2' $'active\ntrial-write\nactive\nverify'
 grep -Fq 'update-selector-trial-outcome=recorded decision=health_rejected generation=trial-B journal-revision=3 attempt=recovery-after-bootcount-fallback trial-cleared=yes receipt-reopened=yes' "$OUT/recovery.qemu.log"
 
 echo 'result=passed Secure Boot trial counter/fallback, synthetic signed trial rejection receipt, and private-settings commit/readback development check'

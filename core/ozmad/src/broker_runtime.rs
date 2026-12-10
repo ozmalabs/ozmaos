@@ -100,6 +100,8 @@ struct WorkloadStorageScopeEntry {
     accounting_pool_id: String,
     volume_id: String,
     maximum_storage_claim_bytes: u64,
+    #[serde(default)]
+    storage_claim_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -122,6 +124,7 @@ struct StoragePoolPolicyEntry {
 pub struct RootWorkloadStorageScopeResolver {
     scopes: BTreeMap<(String, String), StorageReservationScope>,
     maximum_claims: BTreeMap<(String, String), u64>,
+    configured_claims: BTreeMap<(String, String), u64>,
 }
 
 impl WorkloadStorageScopeResolver for RootWorkloadStorageScopeResolver {
@@ -141,6 +144,16 @@ impl WorkloadStorageScopeResolver for RootWorkloadStorageScopeResolver {
         workload_id: &WorkloadId,
     ) -> Option<u64> {
         self.maximum_claims
+            .get(&(owner.as_str().to_owned(), workload_id.as_str().to_owned()))
+            .copied()
+    }
+
+    fn configured_storage_claim_bytes(
+        &self,
+        owner: &WorkloadOwnerId,
+        workload_id: &WorkloadId,
+    ) -> Option<u64> {
+        self.configured_claims
             .get(&(owner.as_str().to_owned(), workload_id.as_str().to_owned()))
             .copied()
     }
@@ -217,6 +230,7 @@ pub fn load_root_workload_storage_scope_resolver(
     }
     let mut scopes = BTreeMap::new();
     let mut maximum_claims = BTreeMap::new();
+    let mut configured_claims = BTreeMap::new();
     for entry in config.entries {
         let owner = WorkloadOwnerId::parse(entry.owner.clone())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -227,6 +241,9 @@ pub fn load_root_workload_storage_scope_resolver(
             || !valid_storage_scope_token(&entry.volume_id)
             || entry.maximum_storage_claim_bytes == 0
             || entry.maximum_storage_claim_bytes > MAX_STORAGE_CLAIM_BYTES
+            || entry
+                .storage_claim_bytes
+                .is_some_and(|claim| claim == 0 || claim > entry.maximum_storage_claim_bytes)
             || scopes
                 .insert(
                     (owner.as_str().to_owned(), workload_id.clone()),
@@ -244,13 +261,17 @@ pub fn load_root_workload_storage_scope_resolver(
             ));
         }
         maximum_claims.insert(
-            (owner.as_str().to_owned(), workload_id),
+            (owner.as_str().to_owned(), workload_id.clone()),
             entry.maximum_storage_claim_bytes,
         );
+        if let Some(claim) = entry.storage_claim_bytes {
+            configured_claims.insert((owner.as_str().to_owned(), workload_id), claim);
+        }
     }
     Ok(Some(RootWorkloadStorageScopeResolver {
         scopes,
         maximum_claims,
+        configured_claims,
     }))
 }
 
@@ -1452,7 +1473,7 @@ mod tests {
         );
         std::fs::write(
             &path,
-            br#"{"format":1,"entries":[{"owner":"user:alice","workload_id":"dashboard","accounting_pool_id":"pool-main","volume_id":"dashboard-data","maximum_storage_claim_bytes":1048576}]}"#,
+            br#"{"format":1,"entries":[{"owner":"user:alice","workload_id":"dashboard","accounting_pool_id":"pool-main","volume_id":"dashboard-data","maximum_storage_claim_bytes":1048576,"storage_claim_bytes":4096}]}"#,
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1474,6 +1495,13 @@ mod tests {
                 &WorkloadId::parse("dashboard").unwrap(),
             ),
             Some(1_048_576)
+        );
+        assert_eq!(
+            resolver.configured_storage_claim_bytes(
+                &WorkloadOwnerId::parse("user:alice").unwrap(),
+                &WorkloadId::parse("dashboard").unwrap(),
+            ),
+            Some(4096)
         );
         assert!(resolver
             .resolve(
@@ -1522,6 +1550,17 @@ mod tests {
         std::fs::write(
             &path,
             br#"{"format":1,"entries":[{"owner":"user:alice","workload_id":"dashboard","accounting_pool_id":"pool-a","volume_id":"vol-a","maximum_storage_claim_bytes":0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load_root_workload_storage_scope_resolver(&path, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::write(
+            &path,
+            br#"{"format":1,"entries":[{"owner":"user:alice","workload_id":"dashboard","accounting_pool_id":"pool-a","volume_id":"vol-a","maximum_storage_claim_bytes":10,"storage_claim_bytes":11}]}"#,
         )
         .unwrap();
         assert_eq!(

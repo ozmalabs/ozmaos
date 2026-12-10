@@ -279,9 +279,33 @@ impl<K: MonotonicClock, X, P: AdmittedWorkloadPolicy<X>> RequestHandler<X>
                         .authorize_existing(context, existing)
                         .map_err(mask_owner)?;
                 }
-                let trusted =
+                let mut trusted =
                     self.policy
                         .for_submit(context, body.backend, &body.artifact_digest)?;
+                if let Some(resolver) = self.storage_scope_resolver {
+                    if let Some(storage_claim_bytes) =
+                        resolver.configured_storage_claim_bytes(&owner, &id)
+                    {
+                        if resolver.resolve(&owner, &id).is_none() {
+                            return Err(BrokerFault::Denied);
+                        }
+                        let maximum = resolver
+                            .maximum_storage_claim_bytes(&owner, &id)
+                            .filter(|maximum| *maximum > 0)
+                            .ok_or(BrokerFault::Denied)?;
+                        if storage_claim_bytes == 0 || storage_claim_bytes > maximum {
+                            return Err(BrokerFault::Denied);
+                        }
+                        trusted.claims.insert(
+                            ResourceDimension::StorageBytes,
+                            ResourceClaim {
+                                units: storage_claim_bytes,
+                                minimum_enforcement:
+                                    crate::admission::MinimumEnforcement::ObserveOnly,
+                            },
+                        );
+                    }
+                }
                 let admission = self.admission.as_deref_mut().ok_or(BrokerFault::Denied)?;
                 let expected_admission_revision = match trusted.expected_admission_revision {
                     Some(revision) => revision,

@@ -392,15 +392,22 @@ target, and namespace references stay opaque/redacted; expired deadlines and
 stale observations remain bounded and explicit. This defines no network
 filesystem backend and does not mount or mutate remote state.
 
-The existing local admission journal now has a pool-scoped storage reservation
+The existing local admission journal has a pool-scoped storage reservation
 model. It applies headroom once per canonical accounting-pool ID, denies a
 duplicate exclusive volume claim, and retains reservations through restart
-recovery while discarding monotonic-time pool observations. The direct controller
-model is tested. The admitted-workload coordinator now accepts a trusted
-owner/workload-to-scope resolver and binds its result into the workload receipt;
-no broker/SDK route configures such a resolver, so storage submissions fail
-closed by default. There is no trusted pool-capacity observer or alias
-canonicalizer.
+recovery while discarding monotonic-time pool observations. The authenticated
+admitted-workload broker route now resolves storage scope and a fixed claim
+limit from root-owned owner/workload policy, binds that trusted scope into the
+receipt, and denies claims above policy. The signed-app QEMU smoke exercises
+forged scope rejection, first claim, conflicting claim denial, stopped-state
+readback, and reclaim after observed stop. The external broker reports the
+denied submit as generic `Denied`; only the trusted local admission receipt
+retains the specific `StorageVolumeBusy` reason. The guest's temporary 64 MiB
+tmpfs and read-only `statvfs` observation provide capacity input only. Storage
+claims use `ObserveOnly`: this demonstrates reservation accounting and lifecycle
+behavior, not filesystem quota enforcement. No trusted live host pool observer
+or alias canonicalizer is wired into this path, and the evidence is
+development-only (`qualification=none`).
 
 Not in first scope: automatic RAID/ZFS/LVM assembly, filesystem repair, remote
 formatting, arbitrary network filesystem support, global deduplication,

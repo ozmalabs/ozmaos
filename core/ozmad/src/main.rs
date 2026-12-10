@@ -1259,11 +1259,21 @@ fn load_runtime_admission(
         return None;
     }
 
-    let enforcement = observed
+    let mut enforcement = observed
         .resources
         .iter()
         .map(|(dimension, reading)| (*dimension, reading.enforcement))
         .collect::<BTreeMap<_, _>>();
+    if storage_pool_policies.is_some_and(|policies| !policies.is_empty()) {
+        // statvfs supplies a read-only capacity observation. The local
+        // reservation does not enforce filesystem quotas or writes, so the
+        // strongest claim this development adapter can honestly report is
+        // ObserveOnly.
+        enforcement.insert(
+            ResourceDimension::StorageBytes,
+            ozmad::admission::EnforcementStrength::ObserveOnly,
+        );
+    }
     let clock = ozmad::broker_runtime::RuntimeMonotonicClock::new();
     let mut controller = match ozmad::admission::LocalAdmissionController::open_persistent(
         state_dir.join("admission-v1.json"),

@@ -80,7 +80,7 @@ run_guest() {
   local log="$OUT/qemu-admitted-workload-$mode.log"
   local expected_marker
   if [[ "$mode" == positive ]]; then
-    expected_marker='ozma-admitted-workload-e2e: submit-get-stop-passed'
+    expected_marker='ozma-admitted-workload-e2e: storage-exclusive-conflict-stop-reclaim-passed'
   else
     expected_marker='ozma-admitted-workload-e2e: missing-config-submit-denied'
   fi
@@ -90,6 +90,9 @@ run_guest() {
     (cd "$rootfs" && cpio --quiet --extract --make-directories --no-absolute-filenames)
   chmod 0755 "$rootfs"
   mkdir -p "$rootfs/etc/ozma" "$rootfs/var/lib/ozma" "$rootfs/tmp"
+  if [[ "$mode" == positive ]]; then
+    mkdir -p "$rootfs/storage"
+  fi
   chmod 0755 "$rootfs/etc" "$rootfs/etc/ozma"
   chmod 0700 "$rootfs/var/lib/ozma"
   chmod 1777 "$rootfs/tmp"
@@ -174,6 +177,45 @@ path.write_text(json.dumps({
 }, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 path.chmod(0o600)
 PY
+    python3 - "$rootfs/etc/ozma/workload-storage-scopes.json" <<'PY'
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+owner = "owner:qemu-admitted-workload-e2e"
+entries = [
+    {
+        "owner": owner,
+        "workload_id": workload_id,
+        "accounting_pool_id": "qemu-pool",
+        "volume_id": "qemu-exclusive-volume",
+        "maximum_storage_claim_bytes": 65536,
+        "storage_claim_bytes": 4096,
+    }
+    for workload_id in ("app.workload.e2e", "app.workload.e2e.conflict")
+]
+path.write_text(json.dumps({"format": 1, "entries": entries}, sort_keys=True,
+                           separators=(",", ":")) + "\n", encoding="utf-8")
+path.chmod(0o600)
+PY
+    python3 - "$rootfs/etc/ozma/storage-pools.json" <<'PY'
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+path.write_text(json.dumps({
+    "format": 1,
+    "pools": [{
+        "accounting_pool_id": "qemu-pool",
+        "mountpoint": "/storage",
+        "reserved_headroom_bytes": 1048576,
+        "max_observation_age_ms": 600000,
+    }],
+}, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+path.chmod(0o600)
+PY
   fi
 
   cat > "$rootfs/init" <<INIT
@@ -182,12 +224,15 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /sys/fs/cgroup /var/lib/ozma
+if [ '$mode' = positive ]; then
+  mount -t tmpfs -o size=64m tmpfs /storage || exit 1
+fi
 echo 'ozmaos-admitted-workload-e2e: starting ozmad mode=$mode'
 (
   tries=0
   while [ "\$tries" -lt 20 ]; do
     if [ -r /tmp/ozma-admitted-workload-result ]; then
-      if /bin/busybox grep -Fxq '$([[ "$mode" == positive ]] && echo submit-get-stop-passed || echo capability-denied)' /tmp/ozma-admitted-workload-result; then
+      if /bin/busybox grep -Fxq '$([[ "$mode" == positive ]] && echo storage-exclusive-conflict-stop-reclaim-passed || echo capability-denied)' /tmp/ozma-admitted-workload-result; then
         echo '$expected_marker'
         exit 0
       fi
@@ -278,15 +323,19 @@ report = {
     "observation_timeout_seconds_per_boot": int(seconds),
     "app_id": "org.ozmaos.qemu-admitted-workload-e2e",
     "artifact_digest_bound_to_signed_app": True,
-    "positive_submit_get_stop": reports["positive"],
+    "positive_storage_exclusive_lifecycle": reports["positive"],
     "negative_missing_config_denial": reports["negative"],
+    "storage_claim_source": "root-owned workload storage scope config",
+    "storage_claim_enforcement": "observe_only; no filesystem quota is enforced",
+    "storage_capacity_source": "read-only statvfs of guest-local development tmpfs",
 }
 report_path = out / "runtime-admitted-workload-e2e-report.json"
 report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 print(f"positive_guest_log_sha256={reports['positive']['guest_log_sha256']}")
 print(f"negative_guest_log_sha256={reports['negative']['guest_log_sha256']}")
 print(f"report_sha256={digest(report_path)}")
-print("result=passed signed admitted-workload Submit/Get/Stop QEMU smoke")
+print("result=passed signed admitted-workload exclusive storage conflict/stop/reclaim QEMU smoke")
 print("negative_result=passed workload submit denied without backend and budget config")
+print("storage_claim_enforcement=observe_only; qualification=none")
 print("qualification=none")
 PY
