@@ -148,6 +148,7 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
             expected_revision: request.expected_admission_revision,
             lease_ttl_ms: request.lease_ttl_ms,
             claims: request.claims.clone(),
+            storage: None,
         };
 
         // A linked reservation cannot be replaced while its previous workload

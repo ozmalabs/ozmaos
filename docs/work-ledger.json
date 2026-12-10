@@ -2275,25 +2275,44 @@
         "No named production board/revision has hardware qualification evidence"
       ]
     },
-  {
-    "id": "storage-linux-discovery-slice",
-    "stage": 8,
-    "owner": "storage-runtime",
-    "status": "in_progress",
-    "evidence": "model-tested",
-    "prerequisites": [],
-    "evidence_paths": [
-      "docs/storage-and-data-plan.md",
-      "docs/storage-discovery-linux.md",
-      "core/ozmad/src/lib.rs",
-      "core/ozmad/src/linux_storage_discovery.rs",
+    {
+      "id": "storage-linux-discovery-slice",
+      "stage": 8,
+      "owner": "storage-runtime",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": [],
+      "evidence_paths": [
+        "docs/storage-and-data-plan.md",
+        "docs/storage-discovery-linux.md",
+        "core/ozmad/src/lib.rs",
+        "core/ozmad/src/linux_storage_discovery.rs",
         "core/ozmad/src/storage_reachability.rs",
-      "core/ozmad/tests/fixtures/storage"
-    ],
-    "limitations": [
+        "core/ozmad/tests/fixtures/storage"
+      ],
+      "limitations": [
         "Read-only parser scaffold over caller-supplied sysfs/procfs fixture roots covers block and partition geometry, sysfs slave relationships, mountinfo options and escapes, caller-supplied statvfs samples, I/O pressure, and per-field provenance/freshness/unknowns. Four fixture-only unit tests passed with `cargo test -p ozmad linux_storage_discovery --lib`; `cargo clippy -p ozmad --lib -- -D warnings` passed. A separate six-test fake-only reachability interface reports configured-service reachability independently from existing workload-namespace access, bounds deadlines/freshness, and redacts target, namespace, and credential references. No host `/sys`, `/proc`, mounts, network filesystem, or media were inspected. There is no live statvfs adapter, filesystem feature probe, media-health source, diskstats attribution, concrete protocol/namespace adapter, graph CLI, persistence, admission integration, or peer publication layer. This is model-tested development scaffolding, not a qualified storage observer."
-    ]
-  }
-
+      ]
+    },
+    {
+      "id": "storage-pool-exclusive-reservations",
+      "stage": 8,
+      "owner": "storage-runtime",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "storage-linux-discovery-slice"
+      ],
+      "evidence_paths": [
+        "docs/storage-and-data-plan.md",
+        "docs/storage-discovery-linux.md",
+        "core/ozmad/src/admission.rs",
+        "core/ozmad/src/admitted_workload.rs",
+        "core/ozmad/src/sdk_discovery_admission.rs"
+      ],
+      "limitations": [
+        "The existing durable LocalAdmissionController now accepts typed canonical pool/volume scopes and explicit fresh pool observations, applies configured headroom once, denies a second active/recovery/committed exclusive volume claim, and retains reservation claims while dropping monotonic-time capacity samples on journal reopen. Storage model tests and all `ozmad` tests plus Clippy pass. Workload and SDK integration routes still supply no storage scope; a trusted pool observer, alias canonicalizer, and route-level request/receipt evidence are open. No host storage was queried, no device write occurred, and this does not qualify a real storage provider."
+      ]
+    }
   ]
 }

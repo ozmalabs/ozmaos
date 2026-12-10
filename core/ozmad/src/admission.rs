@@ -114,6 +114,29 @@ pub struct LocalAdmissionRequest {
     pub expected_revision: u64,
     pub lease_ttl_ms: u64,
     pub claims: BTreeMap<ResourceDimension, ResourceClaim>,
+    #[serde(default)]
+    pub storage: Option<StorageReservationScope>,
+}
+
+/// Canonical identity for a storage reservation. `accounting_pool_id` must
+/// identify the underlying accounting budget, so mount aliases share it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageReservationScope {
+    pub accounting_pool_id: String,
+    pub volume_id: String,
+    pub exclusive: bool,
+}
+
+/// Fresh caller-supplied storage capacity. No host probing is performed here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoragePoolObservation {
+    pub accounting_pool_id: String,
+    pub capacity_bytes: u64,
+    pub reserved_headroom_bytes: u64,
+    pub observed_at_ms: u64,
+    pub max_age_ms: u64,
 }
 
 impl LocalAdmissionRequest {
@@ -133,6 +156,20 @@ impl LocalAdmissionRequest {
             if claim.units == 0 || claim.units > dimension.maximum() {
                 return Err(AdmissionError::Invalid("resource claim amount"));
             }
+        }
+        if let Some(storage) = &self.storage {
+            if !valid_token(&storage.accounting_pool_id, MAX_WORKLOAD_ID_BYTES)
+                || !valid_token(&storage.volume_id, MAX_WORKLOAD_ID_BYTES)
+                || storage.exclusive != self.claims.contains_key(&ResourceDimension::StorageBytes)
+                || self
+                    .claims
+                    .keys()
+                    .any(|d| *d != ResourceDimension::StorageBytes)
+            {
+                return Err(AdmissionError::Invalid("storage reservation scope"));
+            }
+        } else if self.claims.contains_key(&ResourceDimension::StorageBytes) {
+            return Err(AdmissionError::Invalid("storage reservation scope"));
         }
         Ok(())
     }
@@ -164,12 +201,22 @@ pub struct LocalReservation {
     pub revision: u64,
     pub expires_at_ms: u64,
     pub claims: BTreeMap<ResourceDimension, ResourceClaim>,
+    #[serde(default)]
+    pub storage: Option<StorageReservationScope>,
     pub state: ReservationState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AdmissionDenial {
+    StorageVolumeBusy {
+        accounting_pool_id: String,
+        volume_id: String,
+    },
+    StorageObservationUnknown {
+        accounting_pool_id: String,
+        reason: UnknownCapacityReason,
+    },
     CapacityUnknown {
         dimension: ResourceDimension,
         reason: UnknownCapacityReason,
@@ -315,6 +362,7 @@ pub struct LocalAdmissionController<C> {
     last_clock_ms: u64,
     revision: u64,
     observed: BTreeMap<ResourceDimension, CapacityObservation>,
+    storage_pools: BTreeMap<String, StoragePoolObservation>,
     enforcement: BTreeMap<ResourceDimension, EnforcementStrength>,
     reservations: BTreeMap<String, LocalReservation>,
     requests: BTreeMap<(String, String), RequestRecord>,
@@ -329,6 +377,8 @@ struct PersistedAdmission {
     format: u32,
     revision: u64,
     observed: Vec<(ResourceDimension, CapacityObservation)>,
+    #[serde(default)]
+    storage_pools: Vec<StoragePoolObservation>,
     enforcement: Vec<(ResourceDimension, EnforcementStrength)>,
     reservations: Vec<LocalReservation>,
     requests: Vec<((String, String), RequestRecord)>,
@@ -340,6 +390,7 @@ struct ControllerState {
     last_clock_ms: u64,
     revision: u64,
     observed: BTreeMap<ResourceDimension, CapacityObservation>,
+    storage_pools: BTreeMap<String, StoragePoolObservation>,
     enforcement: BTreeMap<ResourceDimension, EnforcementStrength>,
     reservations: BTreeMap<String, LocalReservation>,
     requests: BTreeMap<(String, String), RequestRecord>,
@@ -376,6 +427,7 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
                     )
                 })
                 .collect(),
+            storage_pools: BTreeMap::new(),
             enforcement,
             reservations: BTreeMap::new(),
             requests: BTreeMap::new(),
@@ -428,7 +480,11 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
                         recovered_active = true;
                     }
                 }
-                if recovered_active {
+                // Pool observations carry monotonic timestamps from the prior
+                // controller epoch and cannot establish freshness after reopen.
+                let had_storage_observations = !controller.storage_pools.is_empty();
+                controller.storage_pools.clear();
+                if recovered_active || had_storage_observations {
                     controller.revision = controller
                         .revision
                         .checked_add(1)
@@ -451,6 +507,7 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
             last_clock_ms: self.last_clock_ms,
             revision: self.revision,
             observed: self.observed.clone(),
+            storage_pools: self.storage_pools.clone(),
             enforcement: self.enforcement.clone(),
             reservations: self.reservations.clone(),
             requests: self.requests.clone(),
@@ -462,6 +519,7 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
         self.last_clock_ms = state.last_clock_ms;
         self.revision = state.revision;
         self.observed = state.observed;
+        self.storage_pools = state.storage_pools;
         self.enforcement = state.enforcement;
         self.reservations = state.reservations;
         self.requests = state.requests;
@@ -485,6 +543,7 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
     fn has_persistable_change(&self, before: &ControllerState) -> bool {
         self.revision != before.revision
             || self.observed != before.observed
+            || self.storage_pools != before.storage_pools
             || self.enforcement != before.enforcement
             || self.reservations != before.reservations
             || self.requests != before.requests
@@ -499,6 +558,7 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
             format: PERSISTED_FORMAT,
             revision: self.revision,
             observed: self.observed.iter().map(|(k, v)| (*k, *v)).collect(),
+            storage_pools: self.storage_pools.values().cloned().collect(),
             enforcement: self.enforcement.iter().map(|(k, v)| (*k, *v)).collect(),
             reservations: self.reservations.values().cloned().collect(),
             requests: self
@@ -523,6 +583,11 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
         validate_persisted(&persisted, self.limits)?;
         self.revision = persisted.revision;
         self.observed = persisted.observed.into_iter().collect();
+        self.storage_pools = persisted
+            .storage_pools
+            .into_iter()
+            .map(|p| (p.accounting_pool_id.clone(), p))
+            .collect();
         self.enforcement = persisted.enforcement.into_iter().collect();
         self.reservations = persisted
             .reservations
@@ -570,6 +635,38 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
             if candidate != self.observed {
                 self.revision = self.next_revision()?;
                 self.observed = candidate;
+            }
+            Ok(self.revision)
+        })();
+        self.finish(before, result)
+    }
+
+    /// Install caller-provided capacity for a canonical accounting pool.
+    /// Mount aliases must use one ID; headroom is subtracted once at admission.
+    pub fn update_storage_pool(
+        &mut self,
+        expected_revision: u64,
+        observation: StoragePoolObservation,
+    ) -> Result<u64, AdmissionError> {
+        let before = self.state();
+        let result = (|| {
+            let now = self.checked_now()?;
+            self.expire_due(now)?;
+            self.check_revision(expected_revision)?;
+            if !valid_token(&observation.accounting_pool_id, MAX_WORKLOAD_ID_BYTES)
+                || observation.capacity_bytes == 0
+                || observation.capacity_bytes > ResourceDimension::StorageBytes.maximum()
+                || observation.reserved_headroom_bytes >= observation.capacity_bytes
+                || observation.max_age_ms == 0
+                || observation.observed_at_ms > now
+                || now.saturating_sub(observation.observed_at_ms) > observation.max_age_ms
+            {
+                return Err(AdmissionError::Invalid("storage pool observation"));
+            }
+            if self.storage_pools.get(&observation.accounting_pool_id) != Some(&observation) {
+                self.storage_pools
+                    .insert(observation.accounting_pool_id.clone(), observation);
+                self.revision = self.next_revision()?;
             }
             Ok(self.revision)
         })();
@@ -789,6 +886,29 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
         now: u64,
     ) -> Result<AdmissionDisposition, AdmissionError> {
         for (dimension, claim) in &request.claims {
+            if let Some(scope) = &request.storage {
+                if scope.exclusive
+                    && self.reservations.values().any(|r| {
+                        matches!(
+                            r.state,
+                            ReservationState::Active
+                                | ReservationState::RecoveryHold
+                                | ReservationState::Committed
+                        ) && r.storage.as_ref().is_some_and(|s| {
+                            s.exclusive
+                                && s.accounting_pool_id == scope.accounting_pool_id
+                                && s.volume_id == scope.volume_id
+                        })
+                    })
+                {
+                    return Ok(AdmissionDisposition::Denied(
+                        AdmissionDenial::StorageVolumeBusy {
+                            accounting_pool_id: scope.accounting_pool_id.clone(),
+                            volume_id: scope.volume_id.clone(),
+                        },
+                    ));
+                }
+            }
             let strength = self
                 .enforcement
                 .get(dimension)
@@ -804,24 +924,65 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
                 ));
             }
             let capacity =
-                match self
-                    .observed
-                    .get(dimension)
-                    .copied()
-                    .unwrap_or(CapacityObservation::Unknown(
-                        UnknownCapacityReason::NotObserved,
-                    )) {
-                    CapacityObservation::Known(value) => value,
-                    CapacityObservation::Unknown(reason) => {
+                if *dimension == ResourceDimension::StorageBytes {
+                    let scope = request.storage.as_ref().expect("validated storage claim");
+                    let Some(pool) = self.storage_pools.get(&scope.accounting_pool_id) else {
                         return Ok(AdmissionDisposition::Denied(
-                            AdmissionDenial::CapacityUnknown {
-                                dimension: *dimension,
-                                reason,
+                            AdmissionDenial::StorageObservationUnknown {
+                                accounting_pool_id: scope.accounting_pool_id.clone(),
+                                reason: UnknownCapacityReason::NotObserved,
+                            },
+                        ));
+                    };
+                    if now.saturating_sub(pool.observed_at_ms) > pool.max_age_ms {
+                        return Ok(AdmissionDisposition::Denied(
+                            AdmissionDenial::StorageObservationUnknown {
+                                accounting_pool_id: scope.accounting_pool_id.clone(),
+                                reason: UnknownCapacityReason::Stale,
                             },
                         ));
                     }
+                    pool.capacity_bytes - pool.reserved_headroom_bytes
+                } else {
+                    match self.observed.get(dimension).copied().unwrap_or(
+                        CapacityObservation::Unknown(UnknownCapacityReason::NotObserved),
+                    ) {
+                        CapacityObservation::Known(value) => value,
+                        CapacityObservation::Unknown(reason) => {
+                            return Ok(AdmissionDisposition::Denied(
+                                AdmissionDenial::CapacityUnknown {
+                                    dimension: *dimension,
+                                    reason,
+                                },
+                            ));
+                        }
+                    }
                 };
-            let reserved = self.reserved_for(*dimension)?;
+            let reserved = if *dimension == ResourceDimension::StorageBytes {
+                self.reservations
+                    .values()
+                    .filter(|r| {
+                        matches!(
+                            r.state,
+                            ReservationState::Active
+                                | ReservationState::RecoveryHold
+                                | ReservationState::Committed
+                        )
+                    })
+                    .filter(|r| {
+                        r.storage.as_ref().is_some_and(|s| {
+                            s.accounting_pool_id
+                                == request.storage.as_ref().unwrap().accounting_pool_id
+                        })
+                    })
+                    .filter_map(|r| r.claims.get(dimension))
+                    .try_fold(0_u64, |sum, c| {
+                        sum.checked_add(c.units)
+                            .ok_or(AdmissionError::ArithmeticOverflow)
+                    })?
+            } else {
+                self.reserved_for(*dimension)?
+            };
             if reserved
                 .checked_add(claim.units)
                 .ok_or(AdmissionError::ArithmeticOverflow)?
@@ -848,6 +1009,7 @@ impl<C: MonotonicClock> LocalAdmissionController<C> {
             revision: 0,
             expires_at_ms,
             claims: request.claims.clone(),
+            storage: request.storage.clone(),
             state: ReservationState::Active,
         }))
     }
@@ -1100,6 +1262,20 @@ fn validate_persisted(
     {
         return Err(AdmissionError::Invalid("persistent observations"));
     }
+    let mut pool_ids = BTreeMap::new();
+    for pool in &persisted.storage_pools {
+        if !valid_token(&pool.accounting_pool_id, MAX_WORKLOAD_ID_BYTES)
+            || pool.capacity_bytes == 0
+            || pool.capacity_bytes > ResourceDimension::StorageBytes.maximum()
+            || pool.reserved_headroom_bytes >= pool.capacity_bytes
+            || pool.max_age_ms == 0
+            || pool_ids
+                .insert(pool.accounting_pool_id.clone(), ())
+                .is_some()
+        {
+            return Err(AdmissionError::Invalid("persistent storage pools"));
+        }
+    }
     let enforcement: BTreeMap<_, _> = persisted.enforcement.iter().copied().collect();
     if enforcement.len() != persisted.enforcement.len() {
         return Err(AdmissionError::Invalid("persistent enforcement"));
@@ -1119,6 +1295,15 @@ fn validate_persisted(
                 .claims
                 .iter()
                 .any(|(dimension, claim)| claim.units == 0 || claim.units > dimension.maximum())
+            || reservation.storage.as_ref().is_some_and(|scope| {
+                !valid_token(&scope.accounting_pool_id, MAX_WORKLOAD_ID_BYTES)
+                    || !valid_token(&scope.volume_id, MAX_WORKLOAD_ID_BYTES)
+                    || !scope.exclusive
+                    || reservation
+                        .claims
+                        .keys()
+                        .any(|d| *d != ResourceDimension::StorageBytes)
+            })
             || reservations
                 .insert(reservation.reservation_id.clone(), reservation)
                 .is_some()
@@ -1154,6 +1339,7 @@ fn validate_persisted(
                 || current.workload_id != receipt_reservation.workload_id
                 || current.revision != receipt_reservation.revision
                 || current.claims != receipt_reservation.claims
+                || current.storage != receipt_reservation.storage
                 || receipt_reservation.state != ReservationState::Active
                 || receipt_reservation.revision != record.receipt.revision
             {
@@ -1281,7 +1467,185 @@ mod tests {
                     minimum_enforcement,
                 },
             )]),
+            storage: None,
         }
+    }
+
+    fn storage_request(
+        id: &str,
+        expected_revision: u64,
+        bytes: u64,
+        pool: &str,
+        volume: &str,
+    ) -> LocalAdmissionRequest {
+        LocalAdmissionRequest {
+            request_id: id.into(),
+            workload_id: format!("workload-{id}"),
+            expected_revision,
+            lease_ttl_ms: 1_000,
+            claims: BTreeMap::from([(
+                ResourceDimension::StorageBytes,
+                ResourceClaim {
+                    units: bytes,
+                    minimum_enforcement: MinimumEnforcement::Hard,
+                },
+            )]),
+            storage: Some(StorageReservationScope {
+                accounting_pool_id: pool.into(),
+                volume_id: volume.into(),
+                exclusive: true,
+            }),
+        }
+    }
+
+    fn storage_controller(clock: TestClock) -> LocalAdmissionController<TestClock> {
+        LocalAdmissionController::new(
+            clock,
+            BTreeMap::from([(ResourceDimension::StorageBytes, EnforcementStrength::Hard)]),
+        )
+    }
+
+    fn pool(id: &str, now: u64, capacity: u64, headroom: u64, age: u64) -> StoragePoolObservation {
+        StoragePoolObservation {
+            accounting_pool_id: id.into(),
+            capacity_bytes: capacity,
+            reserved_headroom_bytes: headroom,
+            observed_at_ms: now,
+            max_age_ms: age,
+        }
+    }
+
+    #[test]
+    fn storage_pool_budget_is_headroom_adjusted_and_exclusive_by_canonical_identity() {
+        let clock = TestClock::at(10);
+        let mut c = storage_controller(clock.clone());
+        assert_eq!(
+            c.update_storage_pool(0, pool("pool-a", 10, 100, 20, 100))
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            c.admit("owner", storage_request("one", 1, 80, "pool-a", "vol-1"))
+                .unwrap()
+                .disposition,
+            AdmissionDisposition::Granted(_)
+        ));
+        let busy = c
+            .admit("other", storage_request("two", 2, 1, "pool-a", "vol-1"))
+            .unwrap();
+        assert!(matches!(
+            busy.disposition,
+            AdmissionDisposition::Denied(AdmissionDenial::StorageVolumeBusy { .. })
+        ));
+        let over = c
+            .admit("other", storage_request("three", 3, 1, "pool-a", "vol-2"))
+            .unwrap();
+        assert!(matches!(
+            over.disposition,
+            AdmissionDisposition::Denied(AdmissionDenial::CapacityExceeded {
+                capacity: 80,
+                reserved: 80,
+                ..
+            })
+        ));
+        // An alias uses the same canonical pool budget and cannot create a second capacity.
+        let alias = c
+            .admit("alias", storage_request("four", 4, 1, "pool-a", "vol-3"))
+            .unwrap();
+        assert!(matches!(
+            alias.disposition,
+            AdmissionDisposition::Denied(AdmissionDenial::CapacityExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn storage_unknown_and_stale_observations_fail_closed() {
+        let clock = TestClock::at(10);
+        let mut c = storage_controller(clock.clone());
+        let unknown = c
+            .admit("owner", storage_request("unknown", 0, 1, "pool-a", "vol"))
+            .unwrap();
+        assert!(matches!(
+            unknown.disposition,
+            AdmissionDisposition::Denied(AdmissionDenial::StorageObservationUnknown {
+                reason: UnknownCapacityReason::NotObserved,
+                ..
+            })
+        ));
+        assert_eq!(
+            c.update_storage_pool(1, pool("pool-a", 10, 100, 0, 1))
+                .unwrap(),
+            2
+        );
+        clock.set(12);
+        let stale = c
+            .admit("owner", storage_request("stale", 2, 1, "pool-a", "vol"))
+            .unwrap();
+        assert!(matches!(
+            stale.disposition,
+            AdmissionDisposition::Denied(AdmissionDenial::StorageObservationUnknown {
+                reason: UnknownCapacityReason::Stale,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn storage_reservation_and_pool_observation_recover_in_existing_journal() {
+        let dir = persistent_test_dir("storage-recovery");
+        let journal = dir.join("admission.json");
+        let clock = TestClock::at(10);
+        let enforcement =
+            BTreeMap::from([(ResourceDimension::StorageBytes, EnforcementStrength::Hard)]);
+        let mut c =
+            LocalAdmissionController::open_persistent(&journal, clock.clone(), enforcement.clone())
+                .unwrap();
+        c.update_storage_pool(0, pool("pool-a", 10, 100, 10, 100))
+            .unwrap();
+        let grant = c
+            .admit("owner", storage_request("held", 1, 20, "pool-a", "vol-1"))
+            .unwrap();
+        assert!(matches!(
+            grant.disposition,
+            AdmissionDisposition::Granted(_)
+        ));
+        drop(c);
+        let mut recovered =
+            LocalAdmissionController::open_persistent(&journal, TestClock::at(0), enforcement)
+                .unwrap();
+        let snapshot = recovered.snapshot().unwrap();
+        assert_eq!(
+            snapshot.reservations[0].state,
+            ReservationState::RecoveryHold
+        );
+        assert_eq!(
+            snapshot.reservations[0].storage.as_ref().unwrap().volume_id,
+            "vol-1"
+        );
+        let denied = recovered
+            .admit(
+                "other",
+                storage_request("collision", snapshot.revision, 1, "pool-a", "vol-1"),
+            )
+            .unwrap();
+        assert!(matches!(
+            denied.disposition,
+            AdmissionDisposition::Denied(AdmissionDenial::StorageVolumeBusy { .. })
+        ));
+        let unknown = recovered
+            .admit(
+                "other",
+                storage_request("new-volume", denied.revision, 1, "pool-a", "vol-2"),
+            )
+            .unwrap();
+        assert!(matches!(
+            unknown.disposition,
+            AdmissionDisposition::Denied(AdmissionDenial::StorageObservationUnknown {
+                reason: UnknownCapacityReason::NotObserved,
+                ..
+            })
+        ));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

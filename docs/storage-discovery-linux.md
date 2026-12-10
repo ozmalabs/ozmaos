@@ -71,3 +71,18 @@ expired deadlines, invalid references/freshness, and diagnostic redaction. No
 network filesystem backend, namespace-entry adapter, credential store, or real
 remote service probe is included. These traits are scaffolding, not evidence that
 any configured remote filesystem is reachable or usable by a real workload.
+
+## Pool-scoped reservation model
+
+`LocalAdmissionController` accepts a caller-supplied `StoragePoolObservation`
+and a reservation scope containing canonical pool and volume IDs. It subtracts
+reserved headroom once per pool, accounts reservations within that pool, denies
+duplicate active exclusive volume claims, and holds reservations across journal
+reopen until the existing recovery protocol resolves them. Monotonic pool
+observations are discarded on reopen, so storage admissions require a fresh
+observation after restart.
+
+Focused model tests cover headroom, overcommit, volume exclusivity, stale and
+unknown observations, and reservation recovery. Public workload and SDK routes
+currently pass no storage scope; a trusted observer, alias canonicalizer,
+route-level request/receipt tests, and capacity integration remain required.

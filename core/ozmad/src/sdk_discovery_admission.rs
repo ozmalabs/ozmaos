@@ -216,6 +216,7 @@ impl<C, P: SdkAdmissionPolicy<C>> SdkDiscoveryAdmission<C, P> {
                 expected_revision: request.expected_admission_revision,
                 lease_ttl_ms: request.lease_ttl_ms,
                 claims: request.claims,
+                storage: None,
             },
         )?;
         Ok(SdkLeaseResponse {

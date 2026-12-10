@@ -1263,7 +1263,16 @@ mod tests {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(
             &executable,
-            b"#!/bin/sh\nlog=\"$1\"\nshift\n{ printf 'start pid=%s ppid=%s argv=' \"$$\" \"$PPID\"; printf ' <%s>' \"$@\"; printf '\\nstart_uptime='; cat /proc/uptime; } >> \"$log\"\ntrap 'printf \"signal=TERM pid=%s uptime=\" \"$$\" >> \"$log\"; cat /proc/uptime >> \"$log\"; exit 143' TERM\ntrap 'printf \"signal=INT pid=%s uptime=\" \"$$\" >> \"$log\"; cat /proc/uptime >> \"$log\"; exit 130' INT\n/bin/sleep \"$@\" 2>> \"$log\" &\nchild=$!\nwait \"$child\"\nstatus=$?\nprintf 'child_pid=%s child_exit=%s end_uptime=' \"$child\" \"$status\" >> \"$log\"\ncat /proc/uptime >> \"$log\"\nexit \"$status\"\n",
+            br#"#!/bin/sh
+log="$1"
+shift
+IFS=' ' read -r uptime rest < /proc/uptime
+{ printf 'start pid=%s ppid=%s argv=' "$$" "$PPID"; printf ' <%s>' "$@"; printf '\nstart_uptime=%s\n' "$uptime"; } >> "$log"
+# Keep the fixture to one process in the owned group. A shell trap plus a
+# background sleep can leave an orphaned zombie in the group after TERM,
+# making the adapter correctly report uncertain ownership.
+exec /bin/sleep "$@" 2>> "$log"
+"#,
         )
         .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o555)).unwrap();

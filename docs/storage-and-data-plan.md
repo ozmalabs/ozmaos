@@ -392,6 +392,13 @@ target, and namespace references stay opaque/redacted; expired deadlines and
 stale observations remain bounded and explicit. This defines no network
 filesystem backend and does not mount or mutate remote state.
 
+The existing local admission journal now has a pool-scoped storage reservation
+model. It applies headroom once per canonical accounting-pool ID, denies a
+duplicate exclusive volume claim, and retains reservations through restart
+recovery while discarding monotonic-time pool observations. The direct controller
+model is tested, but workload/SDK routes still do not supply storage scopes and
+there is no trusted pool-capacity observer or alias canonicalizer.
+
 Not in first scope: automatic RAID/ZFS/LVM assembly, filesystem repair, remote
 formatting, arbitrary network filesystem support, global deduplication,
 cross-node concurrent writers, or promises of durability without a qualified
