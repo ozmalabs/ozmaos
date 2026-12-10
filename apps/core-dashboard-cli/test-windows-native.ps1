@@ -46,7 +46,9 @@ try {
     throw "Unexpected dashboard setting: $($Output[2])"
   }
 
-  Wait-Process -Id $Server.Id -Timeout 5
+  # Wait on the process handle rather than looking it up by PID: the fixture
+  # can exit between the dashboard's final reply and a Wait-Process PID scan.
+  if (-not $Server.WaitForExit(5000)) { throw 'Named Pipe fixture did not exit' }
   if ($Server.ExitCode -ne 0) { throw "Named Pipe fixture exited with $($Server.ExitCode)" }
   function Get-Sha256Hex([string]$Path) {
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
@@ -71,7 +73,15 @@ try {
   Write-Output "report=$Report"
 }
 finally {
-  if (-not $Server.HasExited) { Stop-Process -Id $Server.Id -Force }
+  if ($Server) {
+    $Server.Refresh()
+    if (-not $Server.HasExited) {
+      try {
+        $Server.Kill()
+        [void]$Server.WaitForExit(2000)
+      } catch { }
+    }
+  }
   Remove-Item -Force -ErrorAction SilentlyContinue $Log
   Remove-Item -Force -ErrorAction SilentlyContinue $ErrorLog
 }
