@@ -10,6 +10,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const MAX_CHANNEL_TRANSCRIPT_FIELD_BYTES: usize = 256;
+const REQUIRED_TLS_VERSION: &str = "TLS1.3";
+const REQUIRED_ALPN: &str = "ozma-status/1";
+const REQUIRED_TRANSPORT: &str = "quic-bidirectional-stream";
+#[cfg(any(feature = "qemu-smoke", test))]
+const PROFILE_MAX_REVOCATION_AGE_MS: u64 = 5_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatusBinding {
@@ -17,8 +22,10 @@ pub struct StatusBinding {
     pub service_id: String,
     pub caller_id: String,
     pub profile: String,
+    pub required_capability: String,
     pub mapping_digest: String,
     pub trusted_peer_identity: String,
+    pub trusted_server_name: String,
     pub trusted_peer_pin_sha256: String,
     pub now_ms: u64,
     pub max_revocation_age_ms: u64,
@@ -30,12 +37,17 @@ pub struct StatusBinding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedKernelChannelMetadata {
     pub peer_identity: String,
+    pub tls_version: String,
+    pub alpn: String,
+    pub server_name: String,
+    pub transport: String,
     pub peer_public_key: [u8; 32],
     pub channel_binding: String,
     pub attachment_id: String,
     pub service_id: String,
     pub caller_id: String,
     pub profile: String,
+    pub status_capability: String,
     pub mapping_digest: String,
     pub revocation_current: bool,
     pub revocation_checked_at_ms: u64,
@@ -49,11 +61,16 @@ impl AuthenticatedKernelChannelMetadata {
     fn fields_bounded(&self) -> bool {
         [
             self.peer_identity.as_str(),
+            self.tls_version.as_str(),
+            self.alpn.as_str(),
+            self.server_name.as_str(),
+            self.transport.as_str(),
             self.channel_binding.as_str(),
             self.attachment_id.as_str(),
             self.service_id.as_str(),
             self.caller_id.as_str(),
             self.profile.as_str(),
+            self.status_capability.as_str(),
             self.mapping_digest.as_str(),
         ]
         .into_iter()
@@ -64,11 +81,16 @@ impl AuthenticatedKernelChannelMetadata {
         let mut message = b"OZMAOS-FORCED-KERNEL-CHANNEL\0v1\0".to_vec();
         for value in [
             self.peer_identity.as_bytes(),
+            self.tls_version.as_bytes(),
+            self.alpn.as_bytes(),
+            self.server_name.as_bytes(),
+            self.transport.as_bytes(),
             self.channel_binding.as_bytes(),
             self.attachment_id.as_bytes(),
             self.service_id.as_bytes(),
             self.caller_id.as_bytes(),
             self.profile.as_bytes(),
+            self.status_capability.as_bytes(),
             self.mapping_digest.as_bytes(),
         ] {
             message.extend_from_slice(&(value.len() as u32).to_be_bytes());
@@ -152,12 +174,17 @@ impl ForcedKernelStatusSelector {
 
         if !metadata.fields_bounded()
             || metadata.peer_identity != binding.trusted_peer_identity
+            || metadata.tls_version != REQUIRED_TLS_VERSION
+            || metadata.alpn != REQUIRED_ALPN
+            || metadata.server_name != binding.trusted_server_name
+            || metadata.transport != REQUIRED_TRANSPORT
             || !metadata.verifies_pin(&binding.trusted_peer_pin_sha256)
             || metadata.channel_binding.is_empty()
             || metadata.attachment_id != binding.attachment_id
             || metadata.service_id != binding.service_id
             || metadata.caller_id != binding.caller_id
             || metadata.profile != binding.profile
+            || metadata.status_capability != binding.required_capability
             || !metadata
                 .mapping_digest
                 .eq_ignore_ascii_case(&binding.mapping_digest)
@@ -194,11 +221,13 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
         service_id: "status-service-1".into(),
         caller_id: "dashboard-1".into(),
         profile: "org.ozma.indicators/1".into(),
+        required_capability: "org.ozma.status.read".into(),
         mapping_digest: "a".repeat(64),
         trusted_peer_identity: "peer-1".into(),
+        trusted_server_name: "status.example.invalid".into(),
         trusted_peer_pin_sha256: pin,
         now_ms: 20_000,
-        max_revocation_age_ms: 5_000,
+        max_revocation_age_ms: PROFILE_MAX_REVOCATION_AGE_MS,
     };
 
     let mut unavailable_selector = ForcedKernelStatusSelector::default();
@@ -217,12 +246,17 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
 
     let mut wrong_binding = AuthenticatedKernelChannelMetadata {
         peer_identity: binding.trusted_peer_identity.clone(),
+        tls_version: REQUIRED_TLS_VERSION.into(),
+        alpn: REQUIRED_ALPN.into(),
+        server_name: binding.trusted_server_name.clone(),
+        transport: REQUIRED_TRANSPORT.into(),
         peer_public_key: key.verifying_key().to_bytes(),
         channel_binding: "synthetic-test-channel".into(),
         attachment_id: binding.attachment_id.clone(),
         service_id: binding.service_id.clone(),
         caller_id: "wrong-dashboard".into(),
         profile: binding.profile.clone(),
+        status_capability: binding.required_capability.clone(),
         mapping_digest: binding.mapping_digest.clone(),
         revocation_current: true,
         revocation_checked_at_ms: 19_500,
@@ -262,11 +296,13 @@ mod tests {
             service_id: "status-service-1".into(),
             caller_id: "dashboard-1".into(),
             profile: "org.ozma.indicators/1".into(),
+            required_capability: "org.ozma.status.read".into(),
             mapping_digest: "a".repeat(64),
             trusted_peer_identity: "peer-1".into(),
+            trusted_server_name: "status.example.invalid".into(),
             trusted_peer_pin_sha256: hex(&Sha256::digest(key.verifying_key().as_bytes())),
             now_ms: 20_000,
-            max_revocation_age_ms: 5_000,
+            max_revocation_age_ms: PROFILE_MAX_REVOCATION_AGE_MS,
         }
     }
 
@@ -279,12 +315,17 @@ mod tests {
         let key = test_peer_key();
         let mut metadata = AuthenticatedKernelChannelMetadata {
             peer_identity: binding.trusted_peer_identity,
+            tls_version: REQUIRED_TLS_VERSION.into(),
+            alpn: REQUIRED_ALPN.into(),
+            server_name: binding.trusted_server_name,
+            transport: REQUIRED_TRANSPORT.into(),
             peer_public_key: key.verifying_key().to_bytes(),
             channel_binding: "test-channel-binding".into(),
             attachment_id: binding.attachment_id,
             service_id: binding.service_id,
             caller_id: binding.caller_id,
             profile: binding.profile,
+            status_capability: binding.required_capability,
             mapping_digest: binding.mapping_digest,
             revocation_current: true,
             revocation_checked_at_ms: 19_500,
@@ -332,6 +373,29 @@ mod tests {
             vector["selection_policy"]["max_channel_transcript_field_bytes"],
             MAX_CHANNEL_TRANSCRIPT_FIELD_BYTES
         );
+    }
+
+    #[test]
+    fn local_trust_profile_pins_tls_and_stream_preconditions() {
+        let profile: Value = serde_json::from_str(include_str!(
+            "../../../../docs/test-vectors/2b-status-trust-profile-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(profile["classification"], "development-only");
+        assert_eq!(profile["qualification"], "none");
+        assert_eq!(profile["trust_policy"]["tls_version"], REQUIRED_TLS_VERSION);
+        assert_eq!(profile["trust_policy"]["alpn"], REQUIRED_ALPN);
+        assert_eq!(profile["trust_policy"]["transport"], REQUIRED_TRANSPORT);
+        assert_eq!(
+            profile["trust_policy"]["status_capability"],
+            "org.ozma.status.read"
+        );
+        assert_eq!(profile["trust_policy"]["stale_revocation"], "deny");
+        assert_eq!(
+            profile["trust_policy"]["max_revocation_age_ms"],
+            PROFILE_MAX_REVOCATION_AGE_MS
+        );
+        assert_eq!(profile["production_revocation_issuer"], "unresolved");
     }
 
     #[test]
@@ -393,7 +457,32 @@ mod tests {
             },
             {
                 let mut value = channel();
+                value.tls_version = "TLS1.2".into();
+                value
+            },
+            {
+                let mut value = channel();
+                value.alpn = "h3".into();
+                value
+            },
+            {
+                let mut value = channel();
+                value.server_name = "other.example.invalid".into();
+                value
+            },
+            {
+                let mut value = channel();
+                value.transport = "quic-datagram".into();
+                value
+            },
+            {
+                let mut value = channel();
                 value.mapping_digest = "c".repeat(64);
+                value
+            },
+            {
+                let mut value = channel();
+                value.status_capability = "org.ozma.status.write".into();
                 value
             },
             {

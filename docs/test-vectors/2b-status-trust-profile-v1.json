@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "profile_id": "org.ozma.kernel-status-trust/1",
+  "classification": "development-only",
+  "evidence_level": "model-tested",
+  "qualification": "none",
+  "trust_policy": {
+    "peer_identity_binding": "exact-configured-identity",
+    "server_name_binding": "exact-configured-name",
+    "pin_type": "sha256-ed25519-public-key-bytes-model-only",
+    "tls_version": "TLS1.3",
+    "alpn": "ozma-status/1",
+    "transport": "quic-bidirectional-stream",
+    "ordered": true,
+    "reliable": true,
+    "bidirectional": true,
+    "status_capability": "org.ozma.status.read",
+    "status_profile": "org.ozma.indicators/1",
+    "stale_revocation": "deny",
+    "max_revocation_age_ms": 5000,
+    "pin_rotation": "single-active-pin; replace only with separately reviewed policy"
+  },
+  "production_revocation_issuer": "unresolved",
+  "production_pin_representation": "unresolved",
+  "production_values_reviewed": false,
+  "negative_cases": [
+    "wrong-peer-identity",
+    "wrong-public-key-pin",
+    "wrong-tls-version",
+    "wrong-alpn",
+    "wrong-server-name",
+    "datagram-instead-of-bidirectional-stream",
+    "stale-or-unavailable-revocation",
+    "unauthorized-status-capability",
+    "wrong-status-profile-or-mapping"
+  ],
+  "limitations": [
+    "the public-key pin and channel transcript are synthetic model inputs, not a TLS certificate or authenticated transport",
+    "the revocation freshness bit and timestamp have no production issuer or authenticated feed",
+    "the values are not approved production policy and cannot qualify 0B or 2B"
+  ]
+}

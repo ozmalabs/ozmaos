@@ -66,5 +66,11 @@
     "the positive transcript uses a fixed test key and does not authenticate a real peer or channel",
     "no kernel QUIC backend, trust profile, test peer, transport, or fallback implementation is provided",
     "the positive case checks selection rules only and is not kernel-path evidence"
-  ]
+  ],
+  "trust_profile": {
+    "path": "kernel-transport-trust-profile-v1.md",
+    "fixture": "test-vectors/2b-status-trust-profile-v1.json",
+    "classification": "development-only",
+    "qualification": "none"
+  }
 }

@@ -45,12 +45,16 @@ SELECTORS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("2B", "forced kernel bounds transcript fields", ("--lib", "rejects_oversized_transcript_fields_before_signature_verification_or_effects")),
     ("2B", "forced kernel requires authenticated channel metadata", ("--lib", "authenticated_kernel_channel_metadata_is_required_before_payload_delivery")),
     ("2B", "forced kernel selection vector", ("--lib", "local_vector_pins_forced_backend_failure_and_no_fallback_contract")),
+    ("2B", "forced kernel trust profile is enforced", ("--lib", "local_trust_profile_pins_tls_and_stream_preconditions")),
 )
 
 SOURCES = (
     "core/ozmad/src/model/status_wire_model.rs",
     "core/ozmad/src/model/status_authorization_model.rs",
     "core/ozmad/src/model/forced_kernel_status.rs",
+    "docs/kernel-transport-trust-profile-v1.md",
+    "docs/test-vectors/2b-status-trust-profile-v1.json",
+    "docs/test-vectors/2b-forced-kernel-selection-v1.json",
     "core/ozmad/src/private_settings.rs",
     "core/ozmad/src/local_volume_fence.rs",
     "core/ozmad/src/model/exclusive_volume_model.rs",

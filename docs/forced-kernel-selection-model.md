@@ -15,6 +15,11 @@ error has no status payload, starts no status session, and the selector has no
 userspace fallback path. Mismatched or stale channel metadata returns `denied`
 before session effects. The local vector is
 [`2b-forced-kernel-selection-v1.json`](test-vectors/2b-forced-kernel-selection-v1.json).
+The development-only [2B status trust profile](kernel-transport-trust-profile-v1.md)
+also pins modeled TLS 1.3, ALPN, exact server name, QUIC bidirectional stream,
+status capability, and revocation age. The selector rejects mismatched TLS,
+ALPN, server name, transport, or capability metadata before any session or
+payload effect.
 
 Run the zero-match-safe 1A–2B suite with
 `python3 scripts/run-reference-gates-1a-2b.py`. It checks the typed failure,
@@ -24,6 +29,6 @@ key.
 
 This is `model-tested` only. The test signature does not establish real peer
 identity or channel authentication. The selector does not create a kernel QUIC
-backend, establish a trust profile, contact test peers, or prove transport
+backend, establish an approved production trust profile, contact test peers, or prove transport
 delivery. No kernel transport is present in the positive model case; it
 demonstrates transcript validation order and fail-closed selection only.
