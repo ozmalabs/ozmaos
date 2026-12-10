@@ -98,7 +98,7 @@ fallback recovery and a test-signed boot claim, in one repeatable run. Full 3B
 remains blocked until 2B forced-kernel transport and 2C native Windows provider
 pass; do not claim the full gate from the local sub-slice.
 
-## Current project status (2026-12-10)
+## Current project status (2026-12-11)
 
 The first profile and evidence vocabulary are defined. A machine-validated work
 ledger and deferred-decision register track the roadmap stages, each bounded
@@ -320,7 +320,72 @@ to graph refs, and live mesh transport, production authority, and
 distributed/backend fencing remain open.
 The work ledger records their evidence and remaining gates.
 
-### Development evidence (2026-12-10)
+### 2N closure checkpoint (2026-12-11)
+
+The pinned development firmware profile is EDK2 stable202611 RELEASE with
+HTTP Boot, TLS and Secure Boot enabled, PXE disabled, and the recorded
+SnakeOil VARS template. CODE SHA-256 is
+`95ab184fe27114b2032e0477d63762cfccbd9a6b5f8a6a5782ba5d9299a605e0`; VARS
+SHA-256 is `e25af2aa8aa3e36e387875eda74249a553bdeb8e18e360b8528f1e029b375f6b`.
+All six signed A/B/recovery HTTP/HTTPS slot boots now pass with the current
+runner against this pinned profile. Reports are under
+`/tmp/ozmaos-2n-signed-current-working-tree/`; the A/HTTP, B/HTTP,
+recovery/HTTP, A/HTTPS, B/HTTPS and recovery/HTTPS report hashes are respectively
+`f54a92ef3942a44d38c639804d1b908f19b8c7ea6bc395b0d14a03be9bea9a70`,
+`b586bac74e4d02aad0b269f57010dd6b1cbbcdea57337a283af0aab83bc04d22`,
+`fdece2c59f4c53890d5a99a6f3865d6be92b49e02f8d193dc571e94877537321`,
+`fa21ce37fd802645527fc644fcb38c08e91e7da088cd8390e2fd2e1966021429`,
+`c8431e15b726ac97b155293eba109464e9b3df20fb4113579db1710073da1b24`, and
+`8423e1da4fcb43a19c591ebcd545204c13f858428a9fa6329016aeea83a57b27`.
+They bind runner SHA-256 `214f9c5b1d55fa1d7e60802be063eac10f04faceb7724307effb7ed1d35c5613`
+and validator SHA-256 `e5b402fce55bbc1e20598b777191f315b60eb783dfddc24a09c8fc417913d0fd`.
+
+Unsigned-image rejection now passes over HTTP and HTTPS with no guest markers.
+Reports: HTTP `/tmp/ozmaos-2n-unsigned-http/httpboot-report.json` (SHA-256
+`88d72c35c33536a120d4eefcfa3a43d97730c8f500f3d085b4fc2c2af14f581c`) and HTTPS
+`/tmp/ozmaos-2n-unsigned-https/httpboot-report.json` (SHA-256
+`c7a36109f2c3e43fdc5377053c51df87ffc92b3b92e84390b5572148e3231ac1`). Both
+bind the pinned firmware hashes and current unsigned-case runner/validator.
+The server-unavailable case has now passed against the pinned profile and
+current runner: `/tmp/ozmaos-2n-current-behavior/server-unavailable-final/httpboot-report.json`
+(SHA-256 `06256e7159000af661b851cf047ff16bab0fa868ce5347a76861d6a12035429b`).
+It is an HTTP-only firmware fail-closed observation, with no guest offline
+policy or cache claim. The signed network-install writer now also passes with the pinned profile:
+`/tmp/ozmaos-2n-current-install/network-install-report.json` (SHA-256
+`7e814de8282f0452edac38e5c2012c6012739f1ea6ee6effd2b3a890b7efbf08`). It
+verified the empty target image and booted installed A; B is present and hash
+verified but was not separately booted. Wrong-signer and post-sign-tamper rejection now also pass over HTTP and HTTPS
+with the current runner and pinned profile; all four reports are under
+`/tmp/ozmaos-2n-final-signature/`. Wrong-signer HTTP/HTTPS report hashes are
+`2295362c1566ac9f2051c98f238c686942f7e8454d956fb48a1e67e09ce7c1fa` and
+`5370e3b4e3d2d358525da5d85ddf909f22e3e345a7ab6e27e66adb62a1b6eadd`; tampered
+HTTP/HTTPS hashes are
+`158e07b251862c0bc2ba89f37cdc3f7ecb474875a58ba86036bd5d96128f6fa2` and
+`13729eab09578f3ac26640586f6d2e2e87e31e91defbbfc0159af28444dff1e0`.
+Wrong-CA, hostname and cross-host redirect observations now also pass with the
+pinned profile and current runner. Reports are under
+`/tmp/ozmaos-2n-final-tls/`: wrong-CA SHA-256
+`d8dc7dc04274e995024921a00aff4c698181e312bd20450b8b100435861a317a`, hostname
+`4ff4412ac42e567a483a37b2114acc856dc101b02d6ddd97e3ff4d095cc9bd27`, and
+redirect `834cdceabf8c60072dcc96a3af37a353aa7b8b653911b3fdfd8cfedefd345bdb`.
+They record zero guest markers and the observed request/redirect behavior, with
+no specific TLS policy claim because OVMF emitted no policy reason. Malformed, truncated and oversized HTTP observations now also pass against the
+selected profile and current runner. Reports under
+`/tmp/ozmaos-2n-current-behavior/` have SHA-256 values: malformed
+`5b0a4b09ff32c940480159da8a1b87391f9ab3c16dc178c0ac9cac087f88527e`, truncated
+`29efa7592ff9169d862d67a5fc78cfcc3c68f10b59a82513a8e82b79d073e890`, oversized
+`954ddb79444bf34e02c28dfbba1992e9b2b8473944575eedd52926704676cce5`. The
+bounded 2N QEMU/EDK2 development matrix is complete at `guest-tested`, with
+`qualification=none`. Anti-rollback is unsupported without a trusted monotonic
+counter; offline fallback is unsupported without a durable trusted cache.
+Public CA policy, production firmware and install/update/rollback policy,
+durable diskless state, physical hardware, and power-loss qualification remain
+out of scope. Hosted run `48644500002` completed successfully on baseline
+`a2bf683`, including core QEMU and platform SDK jobs. It predates these runner
+changes, so refresh CI after committing them before starting the next execution
+stage.
+
+### Historical development evidence (2026-12-10)
 
 - The 2N boot-source probe now has passing signed HTTP and HTTPS cases using
   locally built EDK2 stable202502 OVMF. Both fetched the 27,026,744-byte UKI

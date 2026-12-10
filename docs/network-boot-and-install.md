@@ -440,3 +440,75 @@ This is development evidence with a provisional kernel and test signer. The
 installer writes a host-prepared raw image wholesale; it does not qualify
 partitioning, existing-disk or reinstall policy, B selection, rollback,
 anti-rollback, or physical firmware.
+
+## Pinned-profile follow-up (2026-12-11)
+
+The selected OVMF CODE is EDK2 stable202611 RELEASE
+(SHA-256 `95ab184fe27114b2032e0477d63762cfccbd9a6b5f8a6a5782ba5d9299a605e0`)
+with the pinned SnakeOil VARS template
+(SHA-256 `e25af2aa8aa3e36e387875eda74249a553bdeb8e18e360b8528f1e029b375f6b`).
+Unsigned UKIs were fetched and rejected by Secure Boot before guest init over
+both HTTP and HTTPS. Reports:
+
+- HTTP: `/tmp/ozmaos-2n-unsigned-http/httpboot-report.json` (SHA-256
+  `88d72c35c33536a120d4eefcfa3a43d97730c8f500f3d085b4fc2c2af14f581c`).
+- HTTPS: `/tmp/ozmaos-2n-unsigned-https/httpboot-report.json` (SHA-256
+  `c7a36109f2c3e43fdc5377053c51df87ffc92b3b92e84390b5572148e3231ac1`).
+
+All six signed A/B/recovery HTTP/HTTPS reports under
+`/tmp/ozmaos-2n-signed-current-working-tree/` now pass with the current runner
+and validator against the pinned CODE/VARS. The report SHA-256 values in
+A/HTTP, B/HTTP, recovery/HTTP, A/HTTPS, B/HTTPS, recovery/HTTPS order are
+`f54a92ef3942a44d38c639804d1b908f19b8c7ea6bc395b0d14a03be9bea9a70`,
+`b586bac74e4d02aad0b269f57010dd6b1cbbcdea57337a283af0aab83bc04d22`,
+`fdece2c59f4c53890d5a99a6f3865d6be92b49e02f8d193dc571e94877537321`,
+`fa21ce37fd802645527fc644fcb38c08e91e7da088cd8390e2fd2e1966021429`,
+`c8431e15b726ac97b155293eba109464e9b3df20fb4113579db1710073da1b24`, and
+`8423e1da4fcb43a19c591ebcd545204c13f858428a9fa6329016aeea83a57b27`. The
+runner SHA-256 is `214f9c5b1d55fa1d7e60802be063eac10f04faceb7724307effb7ed1d35c5613`
+and validator SHA-256 is `e5b402fce55bbc1e20598b777191f315b60eb783dfddc24a09c8fc417913d0fd`. The initial 2026-12-11 network-install report used older stable202502 CODE.
+That evidence has been superseded by a pinned-profile rerun:
+`/tmp/ozmaos-2n-current-install/network-install-report.json` (SHA-256
+`7e814de8282f0452edac38e5c2012c6012739f1ea6ee6effd2b3a890b7efbf08`). It
+verified the empty-disk A/B image and booted installed A with no NIC; B was
+present and hash verified but not separately booted. This does not establish
+update, rollback, or anti-rollback behavior. Final-profile wrong-signer and post-sign-tamper rejection now pass over HTTP
+and HTTPS. Reports are in `/tmp/ozmaos-2n-final-signature/`: wrong-signer
+HTTP/HTTPS SHA-256 `2295362c1566ac9f2051c98f238c686942f7e8454d956fb48a1e67e09ce7c1fa`
+and `5370e3b4e3d2d358525da5d85ddf909f22e3e345a7ab6e27e66adb62a1b6eadd`;
+tampered HTTP/HTTPS SHA-256
+`158e07b251862c0bc2ba89f37cdc3f7ecb474875a58ba86036bd5d96128f6fa2` and
+`13729eab09578f3ac26640586f6d2e2e87e31e91defbbfc0159af28444dff1e0`. All
+were strictly validated under the pinned CODE/VARS and current runner. Wrong-CA, hostname and cross-host redirect probes now pass against the selected
+profile and current runner. Reports are in `/tmp/ozmaos-2n-final-tls/`: wrong-CA
+SHA-256 `d8dc7dc04274e995024921a00aff4c698181e312bd20450b8b100435861a317a`,
+hostname `4ff4412ac42e567a483a37b2114acc856dc101b02d6ddd97e3ff4d095cc9bd27`,
+and redirect `834cdceabf8c60072dcc96a3af37a353aa7b8b653911b3fdfd8cfedefd345bdb`.
+They remain bounded firmware observations; OVMF gave no explicit TLS policy
+reason. Malformed, truncated and oversized HTTP observations have now passed against
+the selected profile/current runner. Reports are under
+`/tmp/ozmaos-2n-current-behavior/`: malformed SHA-256
+`5b0a4b09ff32c940480159da8a1b87391f9ab3c16dc178c0ac9cac087f88527e`, truncated
+`29efa7592ff9169d862d67a5fc78cfcc3c68f10b59a82513a8e82b79d073e890`, oversized
+`954ddb79444bf34e02c28dfbba1992e9b2b8473944575eedd52926704676cce5`. The
+first fetched a full 19-byte malformed body without guest start; the second
+received only 1 MiB of the declared 27,026,744-byte image before the transfer
+failed; the third received a 4 GiB HEAD length and no body request. The bounded
+2N QEMU/EDK2 development gate is complete as `guest-tested`, `qualification=none`.
+Anti-rollback and offline fallback are unsupported without a trusted monotonic
+counter and durable cache, respectively. Public CA policy, production firmware,
+production update/install policy, durable diskless state, and physical hardware
+remain separate gates. A current HTTP server-unavailable run passed
+with the pinned CODE/VARS and current runner:
+`/tmp/ozmaos-2n-current-behavior/server-unavailable-final/httpboot-report.json`
+(SHA-256 `06256e7159000af661b851cf047ff16bab0fa868ce5347a76861d6a12035429b`).
+It establishes only that this OVMF build did not fetch a UKI or start guest init
+when the server was unavailable; it says nothing about cached or local fallback.
+
+The bounded 2N QEMU/EDK2 development gate is complete with `guest-tested`
+evidence and `qualification=none`. Anti-rollback is unsupported without a
+trusted monotonic counter; offline fallback is unsupported without a durable
+trusted cache. Wrong-CA, hostname and redirect remain bounded firmware
+observations; OVMF emitted no explicit TLS policy reason, so no specific policy
+enforcement result is claimed. Refresh hosted CI after committing the current
+runner changes before starting the next execution stage.

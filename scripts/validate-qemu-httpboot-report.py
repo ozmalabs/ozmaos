@@ -89,12 +89,12 @@ result = report.get("result")
 if result not in ("passed", "blocked"):
     fail("HTTP Boot report result must be passed or blocked")
 expected = report.get("expected_outcome", "boot")
-if expected not in ("boot", "firmware-reject", "wrong-signer", "wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable", "malformed", "oversized", "truncated"):
+if expected not in ("boot", "firmware-reject", "wrong-signer", "unsigned", "wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable", "malformed", "oversized", "truncated"):
     fail("unexpected expected_outcome")
 expected_evidence_level = "attempted" if result != "passed" else ("guest-tested" if report.get("guest_markers") else ("firmware-observed" if expected in ("wrong-ca", "wrong-hostname", "wrong-redirect", "server-unavailable", "malformed", "oversized", "truncated") else "guest-tested"))
 if report.get("evidence_level") != expected_evidence_level:
     fail("evidence level does not match report result and expected outcome")
-expected_rejection_kind = {"firmware-reject": "tampered", "wrong-signer": "wrong-signer", "wrong-ca": "wrong-ca", "malformed": "malformed-image"}.get(expected)
+expected_rejection_kind = {"firmware-reject": "tampered", "wrong-signer": "wrong-signer", "unsigned": "unsigned", "wrong-ca": "wrong-ca", "malformed": "malformed-image"}.get(expected)
 if report.get("rejection_kind") != expected_rejection_kind:
     fail("rejection_kind does not match expected_outcome")
 if report.get("network", {}).get("local_disk_attached") is not False:
@@ -168,7 +168,7 @@ for field, observed, message in (
         fail(message)
 if result == "passed" and expected == "boot" and report.get("guest_markers") != ["secureboot-state=1", f"ozmaos-secureboot-selected-slot={selected_slot}"]:
     fail("passed reports require Secure Boot and the selected-slot guest marker")
-if result == "passed" and expected in ("firmware-reject", "wrong-signer", "wrong-ca", "server-unavailable", "malformed", "oversized", "truncated") and report.get("guest_markers"):
+if result == "passed" and expected in ("firmware-reject", "wrong-signer", "unsigned", "wrong-ca", "server-unavailable", "malformed", "oversized", "truncated") and report.get("guest_markers"):
     fail("passed firmware-rejection reports cannot contain guest markers")
 uki_bytes = report.get("uki", {}).get("bytes")
 complete_fetch = any(
@@ -302,7 +302,7 @@ for key in ("kernel", "uki"):
     data = path.read_bytes()
     if item.get("bytes") != len(data) or item.get("sha256") != hashlib.sha256(data).hexdigest():
         fail(f"{key} artifact digest/size mismatch")
-if expected in ("firmware-reject", "wrong-signer"):
+if expected in ("firmware-reject", "wrong-signer", "unsigned"):
     if not report.get("signed_uki") or report.get("secureboot_rejection_observed") is not True:
         fail("firmware-rejection report must bind a signed UKI and observed rejection")
     signed_item = report["signed_uki"]
@@ -317,6 +317,29 @@ if expected in ("firmware-reject", "wrong-signer"):
             fail("tampered-image report must bind a tamper offset")
         if signed_item.get("sha256") == report.get("uki", {}).get("sha256"):
             fail("tampered-image report must distinguish signed source from transmitted UKI")
+    elif expected == "unsigned":
+        if report.get("tamper_offset") is not None or report.get("wrong_signer_certificate"):
+            fail("unsigned-image report cannot claim tampering or a wrong signer")
+        if signed_item.get("sha256") == report.get("uki", {}).get("sha256"):
+            fail("unsigned-image report must distinguish signed source from transmitted UKI")
+        unsigned_path = Path(report.get("uki", {}).get("path", ""))
+        signature_check = subprocess.run(
+            ["sbverify", "--list", str(unsigned_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if signature_check.returncode != 0 or "No signature table present" not in signature_check.stdout:
+            fail("transmitted unsigned UKI still has a PE signature")
+        firmware_cert = Path(report.get("firmware", {}).get("test_certificate", {}).get("path", ""))
+        trusted_check = subprocess.run(
+            ["sbverify", "--cert", str(firmware_cert), str(signed_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if trusted_check.returncode != 0:
+            fail("retained source UKI does not verify with the firmware test certificate")
     else:
         if report.get("tamper_offset") is not None:
             fail("wrong-signer report cannot record a byte tamper")

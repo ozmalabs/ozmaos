@@ -30,7 +30,7 @@ for t in dnsmasq ip sudo; do command -v "$t" >/dev/null || { echo "missing tool 
 [[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1024 && PORT <= 65535 )) || { echo 'invalid OZMA_HTTPBOOT_PORT' >&2; exit 2; }
 [[ "$SCHEME" == http || "$SCHEME" == https ]] || { echo 'OZMA_HTTPBOOT_SCHEME must be http or https' >&2; exit 2; }
 [[ "$SLOT" == A || "$SLOT" == B || "$SLOT" == recovery ]] || { echo 'OZMA_HTTPBOOT_SLOT must be A, B, or recovery' >&2; exit 2; }
-[[ "$EXPECT" == boot || "$EXPECT" == firmware-reject || "$EXPECT" == wrong-signer || "$EXPECT" == wrong-ca || "$EXPECT" == wrong-hostname || "$EXPECT" == wrong-redirect || "$EXPECT" == server-unavailable || "$EXPECT" == malformed || "$EXPECT" == oversized || "$EXPECT" == truncated ]] || { echo 'invalid OZMA_HTTPBOOT_EXPECT' >&2; exit 2; }
+[[ "$EXPECT" == boot || "$EXPECT" == firmware-reject || "$EXPECT" == wrong-signer || "$EXPECT" == unsigned || "$EXPECT" == wrong-ca || "$EXPECT" == wrong-hostname || "$EXPECT" == wrong-redirect || "$EXPECT" == server-unavailable || "$EXPECT" == malformed || "$EXPECT" == oversized || "$EXPECT" == truncated ]] || { echo 'invalid OZMA_HTTPBOOT_EXPECT' >&2; exit 2; }
 if [[ "$EXPECT" == firmware-reject ]]; then
   [[ "$TAMPER_OFFSET" =~ ^[0-9]+$ ]] || { echo 'firmware-reject mode requires numeric OZMA_HTTPBOOT_TAMPER_OFFSET' >&2; exit 2; }
 fi
@@ -96,6 +96,10 @@ if [[ "$EXPECT" == wrong-hostname || "$EXPECT" == wrong-redirect ]]; then
 fi
 UKI="${OZMA_HTTPBOOT_UKI:-}"
 SLOT_ARTIFACTS="${OZMA_HTTPBOOT_SLOT_ARTIFACTS:-}"
+if [[ "$EXPECT" == unsigned && -n "$SLOT_ARTIFACTS" ]]; then
+  echo 'unsigned mode requires a single OZMA_HTTPBOOT_UKI so the signed slot-set digest is not reused' >&2
+  exit 2
+fi
 UKI_SOURCE=generated
 if [[ -n "$UKI" ]]; then
   UKI_SOURCE=supplied
@@ -153,6 +157,18 @@ elif [[ "$EXPECT" == wrong-signer ]]; then
   cp "$WRONG_UKI" "$ART/$SLOT.efi"
   UKI="$ART/$SLOT.efi"
   SIGNED_COPY="$WRONG_UKI"
+elif [[ "$EXPECT" == unsigned ]]; then
+  command -v sbattach >/dev/null || { echo 'unsigned mode requires sbattach' >&2; exit 2; }
+  UNSIGNED="$OUT/A.unsigned.efi"
+  cp "$SIGNED_COPY" "$UNSIGNED"
+  sbattach --remove "$UNSIGNED" >"$OUT/unsigned-strip.log" 2>&1
+  sbverify --list "$UNSIGNED" >"$OUT/unsigned-verify.log" 2>&1
+  grep -Fq 'No signature table present' "$OUT/unsigned-verify.log" || {
+    echo 'unsigned UKI unexpectedly retains a PE signature' >&2
+    exit 1
+  }
+  cp "$UNSIGNED" "$ART/$SLOT.efi"
+  UKI="$ART/$SLOT.efi"
 fi
 if [[ "$EXPECT" == malformed ]]; then
   # Preserve the signed source separately; send a small non-PE image over HTTP.
@@ -324,7 +340,7 @@ head=any(x.get('method')=='HEAD' and x.get('path','').split('?',1)[0]==route and
 expected_marker=f'ozmaos-secureboot-selected-slot={slot}'
 markers=[m for m in ['secureboot-state=1',expected_marker] if m in qemu_log]
 secureboot_rejection=any(m in qemu_log for m in ['Security Violation','Access Denied'])
-rejection_case=expected in ('firmware-reject','wrong-signer')
+rejection_case=expected in ('firmware-reject','wrong-signer','unsigned')
 malformed_case=expected=='malformed'
 oversized_case=expected=='oversized'
 truncated_case=expected=='truncated'
@@ -377,6 +393,10 @@ if truncated_case: limitations.insert(0,'The HTTP server declared the signed UKI
 if scheme == 'http': limitations.insert(0,'HTTP only; no HTTPS/TLS confidentiality or CA, hostname, or redirect enforcement claim.')
 else: limitations.insert(0,'HTTPS was tested with a local test CA and IP SubjectAltName; this does not qualify public CA policy or physical firmware.')
 r={'schema':'ozmaos-qemu-uefi-httpboot-report/1','result':'passed' if passed else 'blocked','evidence_level':('guest-tested' if passed and len(markers)==2 else ('firmware-observed' if passed and (offline_case or wrong_ca_case or hostname_case or redirect_case) else ('guest-tested' if passed else 'attempted'))),'expected_outcome':expected,'rejection_kind':('tampered' if expected=='firmware-reject' else ('wrong-signer' if expected=='wrong-signer' else ('wrong-ca' if wrong_ca_case else None))),'secureboot_rejection_observed':secureboot_rejection,'tamper_offset':int(tamper_offset) if tamper_offset else None,'claim':(f'OVMF received the HTTPS Boot URI for the signed UKI but made no HTTP request or guest start while the supplied firmware CA database did not trust the server certificate.' if wrong_ca_case and passed else (f'OVMF received the HTTPS Boot URI for the signed UKI with a CA-valid certificate whose IP SAN did not match the URI; server requests={len(rows)}, guest markers={markers}.' if hostname_case and passed else (f'OVMF received an HTTPS Boot URI and the server returned a cross-host 302 redirect to redirect.test; target requests={len(redirect_rows)}, target UKI fetched={redirect_fetch}, guest markers={markers}.' if redirect_case and passed else (f'OVMF issued an HTTPClient DHCP request and received the advertised URI over {scheme.upper()} Boot; with the HTTP server unavailable it did not fetch a UKI or start guest init.' if offline_case and passed else (f'OVMF fetched a test-signed UKI over {scheme.upper()} with no local disk attached; Secure Boot was enabled and guest init was observed.' if passed and not rejection_case else ((f'OVMF fetched a post-sign-tampered UKI over {scheme.upper()} and rejected it under Secure Boot before guest init.' if expected=='firmware-reject' else f'OVMF fetched a UKI signed by a fresh untrusted certificate over {scheme.upper()} and rejected it under Secure Boot before guest init.') if passed else f'No {scheme.upper()} Boot success claim: this run records the firmware/network behavior and why the guest did not boot.')))))),'failure_reasons':failures,'limitations':limitations,'source_revision':subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip(),'host':platform.platform(),'qemu_version':version([str(qemu),'--version']),'firmware':{'code':file(code),'vars_template':file(vars_),'test_certificate':file(cert)},'kernel':file(kernel),'uki':file(uki),'signed_uki':file(signed_copy),'runner_script':file(root/'scripts/qemu-httpboot-dev.sh'),'report_validator':file(root/'scripts/validate-qemu-httpboot-report.py'),'selected_slot':slot,'uki_source':os.environ['OZMA_HTTPBOOT_UKI_SOURCE'],'slot_input_artifacts':({name:file(Path(os.environ['OZMA_HTTPBOOT_SLOT_ARTIFACTS'])/(name+'.efi')) for name in ('A','B','recovery')} if os.environ['OZMA_HTTPBOOT_SLOT_ARTIFACTS'] else None),'network':{'mode':f'qemu-tap-dnsmasq-{scheme}','boot_url':f'{scheme}://192.0.2.1:{port}{route}','selected_slot':slot,'uki_route':route,'fetched_uki_sha256':next((x.get('sha256') for x in rows if x.get('method')=='GET' and x.get('path','').split('?',1)[0]==route and x.get('status')==200 and x.get('bytes')==size),None),'dhcp_option':'67 Bootfile-Name carrying a URI','http_boot_client_class':'HTTPClient','httpboot_client_observed':httpboot_client,'boot_uri_advertised':uri_advertised,'local_disk_attached':False,'pxe_boot_attempted':('>>Start PXE over IPv4.' in qemu_log),'tls_policy_probe':expected if hostname_case or redirect_case else None,'hostname_probe_server_requests_absent':hostname_case and not rows,'redirect_response_observed':redirect_response if redirect_case else None,'redirect_target_uri':f'https://redirect.test:{port}/redirected.efi' if redirect_case else None,'redirect_target_requested':bool(redirect_rows) if redirect_case else None},'guest_markers':markers,'qemu_exit_status':rc,'http_access_requests':rows,'redirect_target_requests':redirect_rows,'redirect_target_fetched':redirect_fetch,'qemu_log':file(out/'httpboot.qemu.log'),'http_access_log':file(out/'http-access.jsonl'),'dhcp_log':file(out/'dnsmasq.log'),'secureboot_local_log':file(out/'secureboot-local.log'),'http_server_log':file(out/'http-server.log'),'output_dir':str(out)}
+if expected == 'unsigned':
+    r['rejection_kind'] = 'unsigned'
+    if passed:
+        r['claim'] = f'OVMF fetched an unsigned UKI over {scheme.upper()} Boot and rejected it under Secure Boot before guest init.'
 if wire_case:
     selected_rows=[x for x in rows if x.get('path','').split('?',1)[0]==route]
     selected_head=[x for x in selected_rows if x.get('method')=='HEAD']
