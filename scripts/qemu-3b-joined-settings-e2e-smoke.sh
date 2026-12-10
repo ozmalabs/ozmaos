@@ -350,6 +350,7 @@ boot_once() {
   fi
   grep -Fq 'secureboot-state=1' "$OUT/$label.qemu.log"
   grep -Fq "ozmaos-bootcount-slot=$expected" "$OUT/$label.qemu.log"
+  grep -Eq '3b-status-profile-refreshed-ms=[0-9]+' "$OUT/$label.qemu.log"
   if [[ -n "$phase_marker" ]]; then grep -Fq "$phase_marker" "$OUT/$label.qemu.log"; fi
 }
 
