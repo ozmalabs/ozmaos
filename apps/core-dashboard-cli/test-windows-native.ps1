@@ -24,14 +24,11 @@ $BadManifestObject = Get-Content -Raw -LiteralPath $Manifest | ConvertFrom-Json
 $BadManifestObject.required_capabilities += 'org.ozma.capability.unavailable'
 $BadManifestObject | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $InvalidManifest -Encoding utf8
 $BadPipe = "\\.\pipe\ozmaos-dashboard-deny-$([guid]::NewGuid().ToString('N'))"
-$BadLog = Join-Path $env:TEMP "ozmaos-dashboard-deny-$([guid]::NewGuid().ToString('N')).log"
-$BadErrorLog = "$BadLog.err"
-$DeniedLaunch = Start-Process -FilePath $AuthenticatedBroker -ArgumentList @(
-  $BadPipe, "`"$Dashboard`"", "`"$InvalidManifest`"", "`"$SettingsFile`"") -PassThru `
-  -NoNewWindow -RedirectStandardOutput $BadLog -RedirectStandardError $BadErrorLog
-if (-not $DeniedLaunch.WaitForExit(5000) -or $DeniedLaunch.ExitCode -ne 3 -or
-    -not (Get-Content -Raw $BadErrorLog -ErrorAction SilentlyContinue).Contains('missing required capability') -or
-    (Get-Content -Raw $BadLog -ErrorAction SilentlyContinue).Contains('child-launched')) {
+$DeniedOutput = @(& $AuthenticatedBroker $BadPipe $Dashboard $InvalidManifest $SettingsFile 2>&1)
+$DeniedExitCode = $LASTEXITCODE
+if ($DeniedExitCode -ne 3 -or
+    -not (($DeniedOutput -join "`n").Contains('missing required capability')) -or
+    (($DeniedOutput -join "`n").Contains('child-launched'))) {
   throw 'Missing required capability did not deny launch before app execution'
 }
 
@@ -185,8 +182,6 @@ finally {
   }
   Remove-Item -Force -ErrorAction SilentlyContinue $Log
   Remove-Item -Force -ErrorAction SilentlyContinue $ErrorLog
-  Remove-Item -Force -ErrorAction SilentlyContinue $BadLog
-  Remove-Item -Force -ErrorAction SilentlyContinue $BadErrorLog
   Remove-Item -Force -ErrorAction SilentlyContinue $InvalidManifest
   Remove-Item -Force -ErrorAction SilentlyContinue $SettingsFile
 }
