@@ -108,6 +108,7 @@ pub enum ProviderError {
     Io(String),
     InvalidJournal,
     InvalidRequest,
+    WriterLocked,
 }
 
 impl std::fmt::Display for ProviderError {
@@ -116,6 +117,7 @@ impl std::fmt::Display for ProviderError {
             Self::Io(error) => write!(f, "generation receipt journal I/O failed: {error}"),
             Self::InvalidJournal => write!(f, "generation receipt journal is invalid"),
             Self::InvalidRequest => write!(f, "generation mutation is invalid"),
+            Self::WriterLocked => write!(f, "generation receipt journal already has a writer"),
         }
     }
 }
@@ -150,6 +152,7 @@ struct Journal {
 
 pub struct GenerationManager {
     path: PathBuf,
+    _writer_lock: WriterLock,
     journal: Journal,
     availability_uncertain: bool,
 }
@@ -165,11 +168,13 @@ impl GenerationManager {
             return Err(ProviderError::InvalidRequest);
         }
         let path = path.into();
+        let writer_lock = WriterLock::acquire(&path, unsafe { libc::geteuid() })?;
         if fs::symlink_metadata(&path).is_ok() {
             return Err(ProviderError::InvalidJournal);
         }
         let manager = Self {
             path,
+            _writer_lock: writer_lock,
             journal: Journal {
                 format: FORMAT,
                 binding_id,
@@ -195,6 +200,7 @@ impl GenerationManager {
         expected_owner_uid: u32,
     ) -> Result<Self, ProviderError> {
         let path = path.into();
+        let writer_lock = WriterLock::acquire(&path, expected_owner_uid)?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
@@ -217,6 +223,7 @@ impl GenerationManager {
         validate_journal(&journal)?;
         Ok(Self {
             path,
+            _writer_lock: writer_lock,
             journal,
             availability_uncertain: false,
         })
@@ -549,6 +556,49 @@ impl GenerationManager {
     }
 }
 
+struct WriterLock {
+    _file: File,
+}
+
+impl WriterLock {
+    fn acquire(journal: &Path, expected_owner_uid: u32) -> Result<Self, ProviderError> {
+        let mut lock_path = journal.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let lock_path = PathBuf::from(lock_path);
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(lock_path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != expected_owner_uid
+            || metadata.mode() & 0o777 != 0o600
+            || metadata.nlink() != 1
+        {
+            return Err(ProviderError::InvalidJournal);
+        }
+        // SAFETY: flock operates on the live descriptor owned by `file`.
+        if unsafe {
+            libc::flock(
+                std::os::fd::AsRawFd::as_raw_fd(&file),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+        } == 0
+        {
+            return Ok(Self { _file: file });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            Err(ProviderError::WriterLocked)
+        } else {
+            Err(ProviderError::Io(error.to_string()))
+        }
+    }
+}
+
 fn validate_journal(journal: &Journal) -> Result<(), ProviderError> {
     if journal.format != FORMAT || !token(&journal.binding_id) || !token(&journal.selected_plan) {
         return Err(ProviderError::InvalidJournal);
@@ -596,6 +646,63 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn journal_rejects_a_second_writer_until_the_current_handle_is_dropped() {
+        let path = path();
+        let first =
+            GenerationManager::initialize(&path, "binding-1".into(), 4, "plan-9".into()).unwrap();
+        assert_eq!(
+            GenerationManager::open(&path).err(),
+            Some(ProviderError::WriterLocked)
+        );
+        drop(first);
+        let reopened = GenerationManager::open(&path).unwrap();
+        assert_eq!(reopened.generation(), 4);
+        drop(reopened);
+        let _ = fs::remove_file(&path);
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let _ = fs::remove_file(PathBuf::from(lock_path));
+    }
+
+    #[test]
+    fn initialize_rejects_unsafe_preexisting_lock_metadata() {
+        let journal = path();
+        let lock = PathBuf::from(format!("{}.lock", journal.display()));
+        fs::write(&lock, b"").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            GenerationManager::initialize(&journal, "binding-1".into(), 4, "plan-9".into()).err(),
+            Some(ProviderError::InvalidJournal)
+        );
+        fs::remove_file(&lock).unwrap();
+
+        fs::write(&lock, b"").unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+        let actual_uid = unsafe { libc::geteuid() };
+        let wrong_uid = if actual_uid == u32::MAX {
+            0
+        } else {
+            actual_uid + 1
+        };
+        assert_eq!(
+            GenerationManager::open_owned(&journal, wrong_uid).err(),
+            Some(ProviderError::InvalidJournal)
+        );
+        fs::remove_file(&lock).unwrap();
+
+        let link_source = path();
+        fs::write(&link_source, b"").unwrap();
+        fs::hard_link(&link_source, &lock).unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            GenerationManager::initialize(&journal, "binding-1".into(), 4, "plan-9".into()).err(),
+            Some(ProviderError::InvalidJournal)
+        );
+        fs::remove_file(&lock).unwrap();
+        fs::remove_file(link_source).unwrap();
     }
 
     #[test]

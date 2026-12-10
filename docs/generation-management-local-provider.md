@@ -19,9 +19,13 @@ transition check; the number is a provider counter, not an image identity.
 uncertain record blocks new mutations until `resolve_uncertain` records the
 inspected disposition. Prepared/cutover/released/cancelled receipts record
 provider disposition only; release does not prove that I/O settled, and
-cutover does not prove that a backend rejects stale writers. The provider does
-not perform the effect, verify hardware fencing, authenticate the boolean
-authority input, or support multiple concurrent writers. Its caller IDs,
+cutover does not prove that a backend rejects stale writers. The provider
+serializes `initialize` and `open` handles with a nonblocking per-journal
+`flock`; the lock must be a regular file with the expected UID, mode `0600`,
+and one hard link. A second writable handle receives `WriterLocked` until the
+active handle closes. This advisory lock coordinates callers using this
+adapter but cannot stop an external writer that bypasses it. The provider does not perform
+the effect, verify hardware fencing, or authenticate the boolean authority input. Its caller IDs,
 binding ID, selected plan, and effect-inspection decisions must come from a
 trusted host. Evidence is process-crash local-model evidence only.
 
