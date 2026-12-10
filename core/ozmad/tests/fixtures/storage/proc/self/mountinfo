@@ -1,0 +1,2 @@
+21 1 0:42 / /data\040with\040space rw,nosuid,nodev - ext4 /dev/mapper/data rw,errors=remount-ro
+22 1 0:5 / /run ro,nosuid,nodev - tmpfs tmpfs rw,size=1024k

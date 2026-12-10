@@ -426,7 +426,7 @@ echo 'ozmaos-dev-initramfs: starting ozmad (development image)'
        /bin/busybox test -f /tmp/ozmaos-cabi-settings-passed && \
        /bin/busybox test -f /tmp/ozmaos-dashboard-cli-passed; then
       echo 'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
-      echo 'ozmaos-cabi-settings: scoped put/get, exact receipt replay, and namespace override denial passed'
+      echo 'ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed'
       echo 'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
       echo 'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/read and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
       exit 0
@@ -486,7 +486,7 @@ markers=(
   'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozmaos.qemu-cabi-settings'
   'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozma.core-dashboard-cli'
   'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
-  'ozmaos-cabi-settings: scoped put/get, exact receipt replay, and namespace override denial passed'
+  'ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed'
   'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
   'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/read and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
 )
@@ -572,6 +572,12 @@ report = {
         "namespace": "org.ozmaos.qemu-cabi-settings.private",
         "put_get_readback": True,
         "exact_receipt_replay": True,
+        "lost_reply_replay": {
+            "request_id": "303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5",
+            "first_reply_deliberately_unread": True,
+            "replay_receipt_revision": 1,
+            "readback_unchanged": True,
+        },
         "caller_namespace_override_denied": True,
         "status_only_app_settings_denied": True,
         "signed_manifest_binding": {

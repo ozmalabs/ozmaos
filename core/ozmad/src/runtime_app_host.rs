@@ -197,12 +197,14 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
     ) -> io::Result<RuntimeAppHost<CatalogLaunchPolicy>> {
         Self::load_system_with_provider_capabilities_and_services_mode(
             sessions,
-            workload_capabilities_enabled,
-            log_capabilities_enabled,
-            collaboration_capabilities_enabled,
-            generation_management_capabilities_enabled,
-            status_capabilities_enabled,
-            public_http_capabilities_enabled,
+            ProviderCapabilities {
+                workload: workload_capabilities_enabled,
+                log: log_capabilities_enabled,
+                collaboration: collaboration_capabilities_enabled,
+                generation_management: generation_management_capabilities_enabled,
+                status: status_capabilities_enabled,
+                public_http: public_http_capabilities_enabled,
+            },
             true,
         )
     }
@@ -221,37 +223,25 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
     ) -> io::Result<RuntimeAppHost<CatalogLaunchPolicy>> {
         Self::load_system_with_provider_capabilities_and_services_mode(
             sessions,
-            workload_capabilities_enabled,
-            log_capabilities_enabled,
-            collaboration_capabilities_enabled,
-            generation_management_capabilities_enabled,
-            status_capabilities_enabled,
-            public_http_capabilities_enabled,
+            ProviderCapabilities {
+                workload: workload_capabilities_enabled,
+                log: log_capabilities_enabled,
+                collaboration: collaboration_capabilities_enabled,
+                generation_management: generation_management_capabilities_enabled,
+                status: status_capabilities_enabled,
+                public_http: public_http_capabilities_enabled,
+            },
             false,
         )
     }
 
     fn load_system_with_provider_capabilities_and_services_mode(
         sessions: SessionAuthority,
-        workload_capabilities_enabled: bool,
-        log_capabilities_enabled: bool,
-        collaboration_capabilities_enabled: bool,
-        generation_management_capabilities_enabled: bool,
-        status_capabilities_enabled: bool,
-        public_http_capabilities_enabled: bool,
+        provider_capabilities: ProviderCapabilities,
         launch_autostart: bool,
     ) -> io::Result<RuntimeAppHost<CatalogLaunchPolicy>> {
         let shared_sessions = sessions.clone();
-        let result = Self::load_system_inner(
-            sessions,
-            workload_capabilities_enabled,
-            log_capabilities_enabled,
-            collaboration_capabilities_enabled,
-            generation_management_capabilities_enabled,
-            status_capabilities_enabled,
-            public_http_capabilities_enabled,
-            launch_autostart,
-        );
+        let result = Self::load_system_inner(sessions, provider_capabilities, launch_autostart);
         if result.is_err() {
             shared_sessions.disable();
         }
@@ -260,12 +250,7 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
 
     fn load_system_inner(
         sessions: SessionAuthority,
-        workload_capabilities_enabled: bool,
-        log_capabilities_enabled: bool,
-        collaboration_capabilities_enabled: bool,
-        generation_management_capabilities_enabled: bool,
-        status_capabilities_enabled: bool,
-        public_http_capabilities_enabled: bool,
+        provider_capabilities: ProviderCapabilities,
         launch_autostart: bool,
     ) -> io::Result<RuntimeAppHost<CatalogLaunchPolicy>> {
         let owner_uid = unsafe { libc::geteuid() };
@@ -299,14 +284,7 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
             catalog,
             root_key,
             replay_guard,
-            ProviderCapabilities {
-                workload: workload_capabilities_enabled,
-                log: log_capabilities_enabled,
-                collaboration: collaboration_capabilities_enabled,
-                generation_management: generation_management_capabilities_enabled,
-                status: status_capabilities_enabled,
-                public_http: public_http_capabilities_enabled,
-            },
+            provider_capabilities,
         );
         let specs = launch_policy.trusted_specs()?;
         let autostart = launch_policy.autostart_ids();

@@ -1848,9 +1848,10 @@ fn run_supervisor() -> io::Result<()> {
                     sessions: app_sessions,
                     settings_instance_continuity,
                 },
-                &mut workload_store,
-                &mut settings,
-                ozmad::broker_runtime::RuntimeOzmaFs {
+                ozmad::broker_runtime::RuntimeListenerServices {
+                    workloads: &mut workload_store,
+                    settings: &mut settings,
+                    ozmafs: ozmad::broker_runtime::RuntimeOzmaFs {
                     item_store: item_store.as_mut(),
                     #[cfg(feature = "sqlite-provider")]
                     sqlite_item_store: sqlite_item_store.as_mut(),
@@ -1877,13 +1878,14 @@ fn run_supervisor() -> io::Result<()> {
                         >
                     }),
                 },
-                admission.as_mut(),
-                if native_backend_selected {
-                    Some(&mut *workload_backend)
-                } else {
-                    None
+                    admission: admission.as_mut(),
+                    backend: if native_backend_selected {
+                        Some(&mut *workload_backend)
+                    } else {
+                        None
+                    },
+                    ready_tx: broker_ready_tx,
                 },
-                broker_ready_tx,
             );
             if let Err(error) = result {
                 listener_thread_shutdown.store(true, std::sync::atomic::Ordering::Release);

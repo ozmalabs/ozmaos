@@ -56,6 +56,12 @@ def validate(report_path: Path) -> None:
         "namespace": "org.ozmaos.qemu-cabi-settings.private",
         "put_get_readback": True,
         "exact_receipt_replay": True,
+        "lost_reply_replay": {
+            "request_id": "303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5",
+            "first_reply_deliberately_unread": True,
+            "replay_receipt_revision": 1,
+            "readback_unchanged": True,
+        },
         "caller_namespace_override_denied": True,
         "status_only_app_settings_denied": True,
         "continuity_authorization": {
@@ -221,7 +227,7 @@ def validate(report_path: Path) -> None:
         raise ValueError("guest log is missing or changed")
     log = guest_log_path.read_text(encoding="utf-8", errors="replace")
     for marker in (
-        "ozmaos-cabi-settings: scoped put/get, exact receipt replay, and namespace override denial passed",
+        "ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed",
         "ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied",
         "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed",
     ):

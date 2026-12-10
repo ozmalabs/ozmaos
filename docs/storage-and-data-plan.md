@@ -376,6 +376,16 @@ observable evidence, and recovery action.
 7. One real embedded-board profile only after selecting the board and measuring
    its actual flash/eMMC/SD behavior and recovery/update path.
 
+### Linux discovery scaffold status
+
+The first local slice is a pure read-only parser over explicitly supplied
+sysfs/procfs roots, with checked-in fixtures and synthetic filesystem capacity
+samples. It records block and partition geometry, mount options, I/O pressure,
+provenance and freshness while leaving absent feature and health data unknown.
+It does not query the host or provide a live `statvfs` adapter. See the
+[Linux storage discovery scaffold](storage-discovery-linux.md) for its API,
+fixture command and remaining work.
+
 Not in first scope: automatic RAID/ZFS/LVM assembly, filesystem repair, remote
 formatting, arbitrary network filesystem support, global deduplication,
 cross-node concurrent writers, or promises of durability without a qualified

@@ -115,7 +115,7 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
         dashboard_artifacts["apps_catalog"]["sha256"] = hashlib.sha256(dashboard_catalog_path.read_bytes()).hexdigest()
         guest_log = root / "qemu-app-broker-e2e.log"
         guest_log.write_text(
-            "ozmaos-cabi-settings: scoped put/get, exact receipt replay, and namespace override denial passed\n"
+            "ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed\n"
             "ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied\n"
             "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed\n",
             encoding="utf-8",
@@ -135,6 +135,12 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
                 "namespace": "org.ozmaos.qemu-cabi-settings.private",
                 "put_get_readback": True,
                 "exact_receipt_replay": True,
+                "lost_reply_replay": {
+                    "request_id": "303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5",
+                    "first_reply_deliberately_unread": True,
+                    "replay_receipt_revision": 1,
+                    "readback_unchanged": True,
+                },
                 "caller_namespace_override_denied": True,
                 "status_only_app_settings_denied": True,
                 "continuity_authorization": {
@@ -204,6 +210,16 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
             report["qualification"] = "qualified"
             report_path.write_text(json.dumps(report), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "development-only and unqualified"):
+                validate(report_path)
+
+    def test_missing_lost_reply_evidence_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report["c_abi_settings"]["lost_reply_replay"]["first_reply_deliberately_unread"] = False
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "claims are missing or changed"):
                 validate(report_path)
 
     def test_dashboard_cli_cannot_add_operations(self):

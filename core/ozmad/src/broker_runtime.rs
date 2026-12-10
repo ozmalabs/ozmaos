@@ -59,6 +59,15 @@ pub struct RuntimeListenerConfig {
     pub settings_instance_continuity: bool,
 }
 
+pub struct RuntimeListenerServices<'a> {
+    pub workloads: &'a mut LocalWorkloadStore,
+    pub settings: &'a mut PrivateSettingsStore,
+    pub ozmafs: RuntimeOzmaFs<'a>,
+    pub admission: Option<&'a mut LocalAdmissionController<RuntimeMonotonicClock>>,
+    pub backend: Option<&'a mut dyn crate::workload::WorkloadBackend>,
+    pub ready_tx: std::sync::mpsc::SyncSender<()>,
+}
+
 const MAX_SETTINGS_CONTINUITY_POLICY_BYTES: u64 = 4096;
 
 #[derive(Debug, Deserialize)]
@@ -784,13 +793,16 @@ impl RequestHandler<RuntimeContext> for RuntimeHandler<'_> {
 pub fn run_local_runtime_listener(
     shutdown: &AtomicBool,
     config: RuntimeListenerConfig,
-    workloads: &mut LocalWorkloadStore,
-    settings: &mut PrivateSettingsStore,
-    ozmafs: RuntimeOzmaFs<'_>,
-    admission: Option<&mut LocalAdmissionController<RuntimeMonotonicClock>>,
-    backend: Option<&mut dyn crate::workload::WorkloadBackend>,
-    ready_tx: std::sync::mpsc::SyncSender<()>,
+    services: RuntimeListenerServices<'_>,
 ) -> io::Result<()> {
+    let RuntimeListenerServices {
+        workloads,
+        settings,
+        ozmafs,
+        admission,
+        backend,
+        ready_tx,
+    } = services;
     crate::broker_health::ensure_runtime_directories(RUNTIME_DIR)?;
     let listener =
         crate::broker_listener::BrokerListener::bind(SOCKET_PATH, Duration::from_secs(2))?;
