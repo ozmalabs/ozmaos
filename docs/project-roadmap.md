@@ -249,11 +249,11 @@ operations 20–22, collaboration lifecycle operations 23–28, and separately
 granted collaboration payload observation at operation 29, plus status read operation 30 (ABI 1.7) and mapping bootstrap operation 31 (ABI 1.8). The status
 handler is only an explicit composition seam and is not enabled in the default
 Supervisor. C/C++ examples and bounded framing/deadlines cover transport
-contracts. The workflow configures a macOS job that runs the Unix-provider C
-fake-broker smoke and a Windows job that runs a live Named Pipe client/server
-smoke; hosted execution evidence is not recorded here. Neither client test nor
-the SDK creates server authority. The server still must bind peer credentials
-to app/session policy. Pack ingestion is not joined
+contracts. Hosted run `48586321326` passed the macOS Unix-provider C
+fake-broker smoke, Windows live Named Pipe client/server fixture, Core Dashboard
+Windows smoke, and family SDK build conformance. These fixtures do not create
+server authority or qualify settings/storage backends. The server still must
+bind peer credentials to app/session policy. Pack ingestion is not joined
 to graph refs, and live mesh transport, production authority, and
 distributed/backend fencing remain open.
 The work ledger records their evidence and remaining gates.
