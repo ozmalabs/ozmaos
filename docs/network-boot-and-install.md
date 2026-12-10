@@ -196,13 +196,23 @@ complete 27,026,744-byte UKI over HTTPS, and the guest emitted
 report is `/tmp/ozmaos-httpboot-wrong-signer-https-positive-2026-12-10/httpboot-report.json`
 (SHA-256
 `09847b982dc1f3b437734f0c0d9e07e9c76261f7a7f265d12a0880984adc393e`).
+For a wrong-CA negative case, the valid signed UKI remained unchanged while
+OVMF received the HTTPS Boot URI with a firmware CA database containing an
+unrelated self-signed CA. OVMF logged `Could not retrieve NBP file size` and
+`Unexpected network error`; the HTTPS server received no request and no guest
+markers appeared. The retained report is
+`/tmp/ozmaos-httpboot-https-wrong-ca-2026-12-10/run2/httpboot-report.json`
+(SHA-256 `f07a9f0766ff77b93aa76147c8f3bb74c639ca8b66ca6cb2b0c886e0f62e45f6`).
+The server certificate was verified not to chain to the supplied CA. OVMF did
+not print an explicit TLS policy reason, so the observation is consistent with
+CA rejection but does not distinguish it from other firmware HTTPS failures.
 The test uses a local CA and IP SAN. It establishes an HTTPS development guest
 case, not CA policy qualification or the full 2N matrix. A separate HTTPS
 post-sign-tamper case used the same TLS-enabled OVMF and CA, fetched the full
 UKI over HEAD and GET, and received firmware `Access Denied` before guest init.
 Its report is `/tmp/ozmaos-httpboot-wrong-signer-https-tamper-2026-12-10/httpboot-report.json`
 (SHA-256 `148a02a03d3ac91f0c8dc4338062e8e5548a5235cd4addbe343022465bee3236`).
-Wrong-CA, hostname, and redirect HTTPS policy tests, B/recovery images,
+Hostname and redirect HTTPS policy tests, B/recovery images,
 installation, anti-rollback, cached/local offline fallback, and physical
 firmware remain open. An independent HTTP outage probe used the HTTP Boot
 enabled EDK2 firmware, observed an `HTTPClient` DHCP request and the advertised
