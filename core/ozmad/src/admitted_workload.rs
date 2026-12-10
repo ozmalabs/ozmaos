@@ -10,6 +10,7 @@
 use crate::admission::{
     AdmissionDisposition, AdmissionError, AdmissionReceipt, LocalAdmissionController,
     LocalAdmissionRequest, MonotonicClock, ResourceClaim, ResourceDimension,
+    StorageReservationScope,
 };
 use crate::workload::{
     BackendKind, DesiredPhase, LocalWorkloadStore, MutationDisposition, ObservedPhase,
@@ -26,6 +27,7 @@ pub enum AdmittedWorkloadError {
     Admission(AdmissionError),
     Workload(WorkloadError),
     ReservationMismatch,
+    StorageScopeUnavailable,
 }
 
 impl fmt::Display for AdmittedWorkloadError {
@@ -34,6 +36,7 @@ impl fmt::Display for AdmittedWorkloadError {
             Self::Admission(error) => write!(f, "workload admission failed: {error}"),
             Self::Workload(error) => write!(f, "workload desired-state commit failed: {error}"),
             Self::ReservationMismatch => write!(f, "admission reservation does not match workload"),
+            Self::StorageScopeUnavailable => write!(f, "trusted storage scope is unavailable"),
         }
     }
 }
@@ -75,6 +78,16 @@ pub struct AdmittedWorkloadReply {
     pub workload: Option<WorkloadMutationReply>,
 }
 
+/// Trusted server-side mapping from a workload request to its canonical local
+/// storage accounting identity. Client request fields are never passed through.
+pub trait WorkloadStorageScopeResolver {
+    fn resolve(
+        &self,
+        owner: &WorkloadOwnerId,
+        workload_id: &WorkloadId,
+    ) -> Option<StorageReservationScope>;
+}
+
 #[derive(Serialize)]
 struct Intent<'a> {
     owner: &'a str,
@@ -86,6 +99,7 @@ struct Intent<'a> {
     requirements: &'a WorkloadRequirements,
     lease_ttl_ms: u64,
     claims: &'a BTreeMap<ResourceDimension, ResourceClaim>,
+    storage_scope: Option<&'a StorageReservationScope>,
 }
 
 /// Coordinates two independent single-writer journals. The API deliberately
@@ -94,6 +108,7 @@ struct Intent<'a> {
 pub struct AdmittedWorkloadCoordinator<'a, C> {
     admission: &'a mut LocalAdmissionController<C>,
     workloads: &'a mut LocalWorkloadStore,
+    storage_scope_resolver: Option<&'a dyn WorkloadStorageScopeResolver>,
 }
 
 impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
@@ -104,7 +119,18 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
         Self {
             admission,
             workloads,
+            storage_scope_resolver: None,
         }
+    }
+
+    /// Attach a trusted root-owned resolver. Without it, storage claims fail
+    /// closed and callers cannot provide pool or volume IDs themselves.
+    pub fn with_storage_scope_resolver(
+        mut self,
+        resolver: &'a dyn WorkloadStorageScopeResolver,
+    ) -> Self {
+        self.storage_scope_resolver = Some(resolver);
+        self
     }
 
     /// Reserve, persist a non-expiring hold, then commit desired state with the
@@ -126,6 +152,17 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
                 .insert(WorkloadCapability::ProcessTreeContainment);
         }
         validate_submit(&request)?;
+        let has_storage_claim = request
+            .claims
+            .contains_key(&ResourceDimension::StorageBytes);
+        let storage_scope = if has_storage_claim {
+            self.storage_scope_resolver
+                .and_then(|resolver| resolver.resolve(&request.owner, &request.workload_id))
+                .ok_or(AdmittedWorkloadError::StorageScopeUnavailable)?
+                .into()
+        } else {
+            None
+        };
         let caller_id = caller_id(&request.owner);
         let intent = Intent {
             owner: request.owner.as_str(),
@@ -137,6 +174,7 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
             requirements: &request.requirements,
             lease_ttl_ms: request.lease_ttl_ms,
             claims: &request.claims,
+            storage_scope: storage_scope.as_ref(),
         };
         let intent_bytes = serde_json::to_vec(&intent).map_err(|_| {
             AdmittedWorkloadError::Workload(WorkloadError::Invalid("admitted submit encoding"))
@@ -148,7 +186,7 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
             expected_revision: request.expected_admission_revision,
             lease_ttl_ms: request.lease_ttl_ms,
             claims: request.claims.clone(),
-            storage: None,
+            storage: storage_scope.clone(),
         };
 
         // A linked reservation cannot be replaced while its previous workload
@@ -206,6 +244,7 @@ impl<'a, C: MonotonicClock> AdmittedWorkloadCoordinator<'a, C> {
         if reservation.caller_id != caller_id
             || reservation.workload_id != request.workload_id.as_str()
             || reservation.request_id != hex(&Sha256::digest(&intent_bytes))
+            || reservation.storage != storage_scope
             || exact_replay_reservation
                 .as_deref()
                 .is_some_and(|expected| expected != reservation.reservation_id)
@@ -350,7 +389,8 @@ mod tests {
     use super::*;
     use crate::admission::{
         CapacityObservation, EnforcementStrength, MinimumEnforcement, ReservationState,
-        ResourceClaim, ResourceDimension, UnknownCapacityReason,
+        ResourceClaim, ResourceDimension, StoragePoolObservation, StorageReservationScope,
+        UnknownCapacityReason,
     };
     use crate::workload::{
         reconcile_once, BackendCapabilities, EnforcementLevel, WorkloadBackend, WorkloadObserved,
@@ -385,7 +425,10 @@ mod tests {
     }
 
     fn enforcement() -> BTreeMap<ResourceDimension, EnforcementStrength> {
-        BTreeMap::from([(ResourceDimension::MemoryBytes, EnforcementStrength::Hard)])
+        BTreeMap::from([
+            (ResourceDimension::MemoryBytes, EnforcementStrength::Hard),
+            (ResourceDimension::StorageBytes, EnforcementStrength::Hard),
+        ])
     }
 
     fn observations() -> BTreeMap<ResourceDimension, CapacityObservation> {
@@ -428,6 +471,47 @@ mod tests {
                 },
             )]),
         }
+    }
+
+    fn storage_submit_request(expected_admission_revision: u64) -> AdmittedWorkloadSubmit {
+        let mut request = submit_request(expected_admission_revision);
+        request.claims = BTreeMap::from([(
+            ResourceDimension::StorageBytes,
+            ResourceClaim {
+                units: 20,
+                minimum_enforcement: MinimumEnforcement::Hard,
+            },
+        )]);
+        request
+    }
+
+    struct FixedStorageScope {
+        pool: &'static str,
+        volume: &'static str,
+    }
+    impl WorkloadStorageScopeResolver for FixedStorageScope {
+        fn resolve(&self, _: &WorkloadOwnerId, _: &WorkloadId) -> Option<StorageReservationScope> {
+            Some(StorageReservationScope {
+                accounting_pool_id: self.pool.into(),
+                volume_id: self.volume.into(),
+                exclusive: true,
+            })
+        }
+    }
+
+    fn observe_storage_pool(admission: &mut LocalAdmissionController<Clock>) {
+        admission
+            .update_storage_pool(
+                admission.revision(),
+                StoragePoolObservation {
+                    accounting_pool_id: "root-pool-a".into(),
+                    capacity_bytes: 1_000,
+                    reserved_headroom_bytes: 100,
+                    observed_at_ms: 10,
+                    max_age_ms: 10_000,
+                },
+            )
+            .unwrap();
     }
 
     fn open_admission(path: &PathBuf, clock: Clock) -> LocalAdmissionController<Clock> {
@@ -820,6 +904,187 @@ mod tests {
                 .unwrap()
                 .state,
             ReservationState::Released
+        );
+        drop(admission);
+        drop(workloads);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trusted_storage_scope_is_receipt_bound_and_held_across_replay_and_stop_uncertainty() {
+        let root = dir("storage-scope-lifecycle");
+        let admission_dir = root.join("admission");
+        let workload_dir = root.join("workloads");
+        fs::create_dir(&admission_dir).unwrap();
+        fs::create_dir(&workload_dir).unwrap();
+        fs::set_permissions(&admission_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&workload_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let admission_path = admission_dir.join("journal.json");
+        let workload_path = workload_dir.join("state.json");
+        let clock = Clock(Rc::new(Cell::new(10)));
+        let mut admission = open_admission(&admission_path, clock.clone());
+        ready_controller(&mut admission);
+        observe_storage_pool(&mut admission);
+        let mut workloads = LocalWorkloadStore::open(&workload_path).unwrap();
+        let request = storage_submit_request(admission.revision());
+        let owner = request.owner.clone();
+        let workload_id = request.workload_id.clone();
+
+        // The unchanged client path cannot nominate storage identities and
+        // fails closed until trusted server configuration provides a resolver.
+        {
+            let mut coordinator = AdmittedWorkloadCoordinator::new(&mut admission, &mut workloads);
+            assert!(matches!(
+                coordinator.submit(request.clone()),
+                Err(AdmittedWorkloadError::StorageScopeUnavailable)
+            ));
+        }
+        assert!(admission.snapshot().unwrap().reservations.is_empty());
+
+        let reservation_id = {
+            let mut coordinator = AdmittedWorkloadCoordinator::new(&mut admission, &mut workloads)
+                .with_storage_scope_resolver(&FixedStorageScope {
+                    pool: "root-pool-a",
+                    volume: "volume-dashboard",
+                });
+            coordinator
+                .submit(request.clone())
+                .unwrap()
+                .reservation_id
+                .unwrap()
+        };
+        let desired = workloads.snapshot().desired(&workload_id).unwrap().clone();
+        assert_eq!(
+            desired.admission_reservation_id.as_deref(),
+            Some(reservation_id.as_str())
+        );
+        let linked = admission
+            .snapshot()
+            .unwrap()
+            .reservations
+            .into_iter()
+            .find(|r| r.reservation_id == reservation_id)
+            .unwrap();
+        assert_eq!(
+            linked.storage,
+            Some(StorageReservationScope {
+                accounting_pool_id: "root-pool-a".into(),
+                volume_id: "volume-dashboard".into(),
+                exclusive: true,
+            })
+        );
+        assert_eq!(linked.workload_id, workload_id.as_str());
+        let mut intent_requirements = request.requirements.clone();
+        intent_requirements
+            .require_hard
+            .insert(WorkloadCapability::TrustedArtifactVerification);
+        intent_requirements
+            .require_hard
+            .insert(WorkloadCapability::ProcessTreeContainment);
+        let intent = Intent {
+            owner: owner.as_str(),
+            request_id: &request.request_id,
+            expected_store_revision: request.expected_store_revision,
+            workload_id: workload_id.as_str(),
+            backend: request.backend,
+            artifact_digest: &request.artifact_digest,
+            requirements: &intent_requirements,
+            lease_ttl_ms: request.lease_ttl_ms,
+            claims: &request.claims,
+            storage_scope: linked.storage.as_ref(),
+        };
+        let intent_bytes = serde_json::to_vec(&intent).unwrap();
+        assert_eq!(
+            workloads
+                .snapshot()
+                .mutation_receipt_digest(&owner, &request.request_id),
+            Some(submit_digest(&intent_bytes, &reservation_id).as_str())
+        );
+
+        // A changed trusted mapping changes the intent digest; it cannot replay
+        // the receipt or replace the live reservation.
+        {
+            let mut coordinator = AdmittedWorkloadCoordinator::new(&mut admission, &mut workloads)
+                .with_storage_scope_resolver(&FixedStorageScope {
+                    pool: "root-pool-b",
+                    volume: "volume-dashboard",
+                });
+            assert!(matches!(
+                coordinator.submit(request.clone()),
+                Err(AdmittedWorkloadError::Workload(
+                    WorkloadError::AdmissionReservationRequired
+                ))
+            ));
+        }
+
+        workloads
+            .stop_idempotent(crate::workload::WorkloadStopMutation {
+                owner: owner.clone(),
+                request_id: "storage-stop".into(),
+                request_digest: "e".repeat(64),
+                id: workload_id.clone(),
+                expected_workload_revision: 1,
+            })
+            .unwrap();
+        {
+            let mut coordinator = AdmittedWorkloadCoordinator::new(&mut admission, &mut workloads)
+                .with_storage_scope_resolver(&FixedStorageScope {
+                    pool: "root-pool-a",
+                    volume: "volume-dashboard",
+                });
+            assert!(!coordinator
+                .release_after_observed_stop(&owner, &workload_id)
+                .unwrap());
+        }
+        drop(admission);
+        drop(workloads);
+
+        // Reopen recovers the committed claim and retains its scope. Replay
+        // links to that exact reservation; desired stop without exact observed
+        // stop acknowledgement still cannot release the hold.
+        clock.0.set(100);
+        let mut admission = open_admission(&admission_path, clock);
+        let mut workloads = LocalWorkloadStore::open(&workload_path).unwrap();
+        let recovered = admission.snapshot().unwrap();
+        let recovered_reservation = recovered
+            .reservations
+            .iter()
+            .find(|r| r.reservation_id == reservation_id)
+            .unwrap();
+        assert_eq!(recovered_reservation.state, ReservationState::Committed);
+        assert_eq!(
+            recovered_reservation.storage.as_ref().unwrap().volume_id,
+            "volume-dashboard"
+        );
+        {
+            let mut coordinator = AdmittedWorkloadCoordinator::new(&mut admission, &mut workloads)
+                .with_storage_scope_resolver(&FixedStorageScope {
+                    pool: "root-pool-a",
+                    volume: "volume-dashboard",
+                });
+            let replay = coordinator.submit(request).unwrap();
+            assert_eq!(
+                replay.reservation_id.as_deref(),
+                Some(reservation_id.as_str())
+            );
+            assert!(replay.workload.unwrap().replayed);
+            assert!(!coordinator
+                .release_after_observed_stop(&owner, &workload_id)
+                .unwrap());
+        }
+        let final_snapshot = admission.snapshot().unwrap();
+        assert_eq!(
+            final_snapshot.reserved[&ResourceDimension::StorageBytes],
+            20
+        );
+        assert_eq!(
+            final_snapshot
+                .reservations
+                .iter()
+                .find(|r| r.reservation_id == reservation_id)
+                .unwrap()
+                .state,
+            ReservationState::Committed
         );
         drop(admission);
         drop(workloads);

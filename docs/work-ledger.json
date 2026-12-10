@@ -2311,7 +2311,7 @@
         "core/ozmad/src/sdk_discovery_admission.rs"
       ],
       "limitations": [
-        "The existing durable LocalAdmissionController now accepts typed canonical pool/volume scopes and explicit fresh pool observations, applies configured headroom once, denies a second active/recovery/committed exclusive volume claim, and retains reservation claims while dropping monotonic-time capacity samples on journal reopen. Storage model tests and all `ozmad` tests plus Clippy pass. Workload and SDK integration routes still supply no storage scope; a trusted pool observer, alias canonicalizer, and route-level request/receipt evidence are open. No host storage was queried, no device write occurred, and this does not qualify a real storage provider."
+        "The existing durable LocalAdmissionController now accepts typed canonical pool/volume scopes and explicit fresh pool observations, applies configured headroom once, denies a second active/recovery/committed exclusive volume claim, and retains reservation claims while dropping monotonic-time capacity samples on journal reopen. The admitted-workload coordinator accepts a trusted owner/workload-to-scope resolver, binds the scope into its receipt digest, fails closed without the resolver, and tests replay/reopen/stop-uncertainty behavior. Storage model tests and all `ozmad` tests plus Clippy pass. No broker/SDK route configures a root-owned resolver yet; a trusted pool observer, alias canonicalizer, and route-level request/receipt integration remain open. No host storage was queried, no device write occurred, and this does not qualify a real storage provider."
       ]
     }
   ]

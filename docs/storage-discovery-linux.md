@@ -84,5 +84,8 @@ observation after restart.
 
 Focused model tests cover headroom, overcommit, volume exclusivity, stale and
 unknown observations, and reservation recovery. Public workload and SDK routes
-currently pass no storage scope; a trusted observer, alias canonicalizer,
-route-level request/receipt tests, and capacity integration remain required.
+currently pass no storage scope. The coordinator accepts a trusted
+owner/workload-to-scope resolver and binds its result into the request digest;
+without a configured resolver, storage requests fail closed. A root-owned
+resolver configuration, trusted observer, alias canonicalizer, route-level
+request/receipt integration, and capacity integration remain required.

@@ -396,8 +396,11 @@ The existing local admission journal now has a pool-scoped storage reservation
 model. It applies headroom once per canonical accounting-pool ID, denies a
 duplicate exclusive volume claim, and retains reservations through restart
 recovery while discarding monotonic-time pool observations. The direct controller
-model is tested, but workload/SDK routes still do not supply storage scopes and
-there is no trusted pool-capacity observer or alias canonicalizer.
+model is tested. The admitted-workload coordinator now accepts a trusted
+owner/workload-to-scope resolver and binds its result into the workload receipt;
+no broker/SDK route configures such a resolver, so storage submissions fail
+closed by default. There is no trusted pool-capacity observer or alias
+canonicalizer.
 
 Not in first scope: automatic RAID/ZFS/LVM assembly, filesystem repair, remote
 formatting, arbitrary network filesystem support, global deduplication,
