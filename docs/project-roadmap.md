@@ -58,14 +58,14 @@ work, and keep each development result distinct from qualification.
    the provisional QUIC-to-UKI report is `/tmp/ozmaos-0b-quic-uki-payload-2026-12-12-rerun/kernel-quic-uki-link-report.json`
    (SHA-256 `e2fda14422bc52e5883e6d02a5e84f053990d96407d8e886282c3f3dcfba9077`).
    Feature-gated 2B Clippy and focused mapping tests also passed. Hosted run
-   `48806760174` is the current run for this checkpoint. Its family SDK
-   conformance and Core Dashboard Windows build jobs passed; its native Windows
-   host-boundary test step failed, the macOS SDK job passed, and the Core job
-   was still running at the latest poll. The Windows failure log is unavailable
-   until the run completes. Record the final Core result, inspect and repair
-   the Windows failure, and rerun before calling this a green hosted baseline.
-   Earlier run IDs below are historical pipeline evidence, not the current
-   run.
+   `48810390086` was queued for pushed commit `bd45edd`. The preceding run
+   `48806760174` on `a82e75d` had passed family SDK conformance, Core Dashboard
+   Windows build, and macOS SDK; its native Windows host-boundary test failed
+   while its Core job was still running at the latest poll. The Windows failure
+   log is unavailable until that run completes. Record its final Core result,
+   inspect and repair the Windows failure, and retain the new run's results
+   before calling this a green hosted baseline. Earlier run IDs below are
+   historical pipeline evidence, not the current run.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
    app valid status, pin/revocation/staleness denials, unauthorized profile and
    subscription denials, forced-kernel-unavailable mode, and cross-app/service
