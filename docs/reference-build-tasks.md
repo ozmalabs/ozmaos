@@ -320,9 +320,11 @@ transitive development; keep qualification evidence separate.
    response over that socket under an explicit root-owned policy and test
    revocation fixture. Runtime adapters bridge `AppSessionContext` to
    `RuntimeContext` and deny Health, but `main` does not instantiate them. A
-   static-musl link attempt with `kernel-quic-helper` fails with
-   `cannot find -lquic`, so the helper cannot ship in the Core image yet. The
-   source uses client role with one IPv4 endpoint. A final pre-delivery hook rechecks the lease and
+   standalone static-musl development probe now links a binary referencing
+   `kernel-quic-helper` successfully and contains the authenticated-handshake,
+   send, and receive symbols. This is linkage evidence only, not runtime-image
+   integration or hosted `StatusRead` execution; the helper is not yet wired
+   into the Core image. The source uses client role with one IPv4 endpoint. A final pre-delivery hook rechecks the lease and
    fixture revocation with a refreshed Unix clock and rejects clock rollback;
    the candidate UAPI confirms the stream/datagram flag values. A residual
    revocation race remains after the fixture check because there are no

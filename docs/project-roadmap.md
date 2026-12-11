@@ -135,9 +135,12 @@ remain in scope.
    same socket, and reads a bounded `StatusRead` response through it under an
    explicit root-owned development policy with a test revocation fixture.
    Runtime adapters now bridge app-session policy/source to `RuntimeContext`
-   and deny Health access, but `main` does not instantiate them. A static-musl
-   link attempt with `kernel-quic-helper` fails with `cannot find -lquic`, so
-   the helper still cannot ship in the Core image. The source uses one IPv4
+   and deny Health access, but `main` does not instantiate them. A standalone
+   static-musl development probe now links a binary referencing
+   `kernel-quic-helper` successfully; the resulting static PIE contains the
+   authenticated-handshake, send, and receive symbols. This proves toolchain
+   linkage only: it is not runtime image integration or hosted `StatusRead`
+   execution, and the helper is not yet wired into the Core image. The source uses one IPv4
    endpoint and client role only. A final pre-delivery hook now rechecks the
    socket lease and fixture revocation with a refreshed Unix clock, rejecting
    clock rollback. The candidate UAPI confirms the stream/datagram flags. A
