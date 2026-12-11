@@ -246,6 +246,7 @@ mod development {
         socket: QuicClientSocket,
         lease: KernelQuicConnectionLease,
         token: crate::kernel_quic_lease::KernelQuicStatusToken,
+        permit: crate::kernel_quic_lease::KernelQuicRevocationPermit,
     }
 
     impl DevelopmentKernelQuicStatusSource {
@@ -331,10 +332,16 @@ mod development {
                 &mut self.connector,
             )?;
             let token = lease.status_token(&socket.file, app, &current_binding, now_ms)?;
+            let permit = self.connector.acquire_peer_permit(
+                &lease.peer_spki_sha256(),
+                &current_binding,
+                now_ms,
+            )?;
             self.pending = Some(PendingStatusConnection {
                 socket,
                 lease,
                 token: token.clone(),
+                permit,
             });
             Ok(Some(token))
         }
@@ -366,6 +373,9 @@ mod development {
                 return Err(BrokerFault::BackendUnavailable);
             }
             pending.lease.ensure_live_at(now_ms)?;
+            pending
+                .permit
+                .validate(&pending.lease.peer_spki_sha256(), &current_binding, now_ms)?;
             let snapshot = pending.socket.request_status(&current_binding)?;
             let after_io_ms = Self::trusted_now_ms(&mut self.last_clock_ms, now_ms)?;
             let mut after_io_binding = binding.clone();
@@ -387,6 +397,9 @@ mod development {
             {
                 return Err(BrokerFault::BackendUnavailable);
             }
+            pending
+                .permit
+                .validate(&peer, &after_io_binding, after_io_ms)?;
             Ok(snapshot)
         }
 
@@ -425,12 +438,10 @@ mod development {
                 now_ms,
             )?;
             let peer = pending.lease.peer_spki_sha256();
-            let checked = self
+            let permit = self
                 .connector
-                .check_peer_revocation(&peer, &current_binding, now_ms)?;
-            if checked > now_ms || now_ms.saturating_sub(checked) > binding.max_revocation_age_ms {
-                return Err(BrokerFault::BackendUnavailable);
-            }
+                .acquire_peer_permit(&peer, &current_binding, now_ms)?;
+            permit.validate(&peer, &current_binding, now_ms)?;
             Ok(())
         }
 

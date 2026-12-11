@@ -156,8 +156,8 @@ remain in scope.
    endpoint and client role only. A final pre-delivery hook now rechecks the
    socket lease and fixture revocation with a refreshed Unix clock, rejecting
    clock rollback. The candidate UAPI confirms the stream/datagram flags. A
-   residual revocation race remains between the final fixture check and
-   delivery because the fixture provides no lock or permit semantics. Live
+   a typed root-owned revocation permit is now checked before final delivery;
+   the development fixture's permit is still not a live authority lock. Live
    revocation authority, authenticated server-role handling, robust authority
    synchronization, helper linkage in the runtime image, and runtime
    integration remain open; keep the default broker fail-closed. Hosted run `48695794265` on commit

@@ -63,6 +63,59 @@ pub(crate) trait KernelQuicRevocationAuthority {
         binding: &StatusBinding,
         now_ms: u64,
     ) -> Result<u64, BrokerFault>;
+
+    /// Issue a scoped permit that must be held through final delivery. A
+    /// production authority should back this with a revocation lock or
+    /// generation permit; the default adapter derives a bounded fixture token
+    /// only so callers have an explicit seam and still recheck freshness.
+    fn acquire_permit(
+        &mut self,
+        peer_spki_sha256: &[u8; 32],
+        binding: &StatusBinding,
+        now_ms: u64,
+    ) -> Result<KernelQuicRevocationPermit, BrokerFault> {
+        let checked_at_ms = self.checked_at_ms(peer_spki_sha256, binding, now_ms)?;
+        Ok(KernelQuicRevocationPermit {
+            peer_spki_sha256: *peer_spki_sha256,
+            attachment_id: binding.attachment_id.clone(),
+            service_id: binding.service_id.clone(),
+            caller_id: binding.caller_id.clone(),
+            checked_at_ms,
+        })
+    }
+}
+
+/// Scoped authority evidence that remains bound to the peer and app/status
+/// binding until the source's final delivery check.
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // Used by the optional development source final-delivery path.
+pub(crate) struct KernelQuicRevocationPermit {
+    peer_spki_sha256: [u8; 32],
+    attachment_id: String,
+    service_id: String,
+    caller_id: String,
+    checked_at_ms: u64,
+}
+
+impl KernelQuicRevocationPermit {
+    #[allow(dead_code)] // Used by the optional development source final-delivery path.
+    pub(crate) fn validate(
+        &self,
+        peer_spki_sha256: &[u8; 32],
+        binding: &StatusBinding,
+        now_ms: u64,
+    ) -> Result<(), BrokerFault> {
+        if &self.peer_spki_sha256 != peer_spki_sha256
+            || self.attachment_id != binding.attachment_id
+            || self.service_id != binding.service_id
+            || self.caller_id != binding.caller_id
+            || self.checked_at_ms > now_ms
+            || now_ms.saturating_sub(self.checked_at_ms) > binding.max_revocation_age_ms
+        {
+            return Err(BrokerFault::BackendUnavailable);
+        }
+        Ok(())
+    }
 }
 
 /// Fail-closed revocation authority until a signed/current feed is composed.
@@ -106,6 +159,19 @@ impl<R> LibquicAuthenticatedKernelConnector<R> {
     {
         self.revocation
             .checked_at_ms(peer_spki_sha256, binding, now_ms)
+    }
+
+    pub(crate) fn acquire_peer_permit(
+        &mut self,
+        peer_spki_sha256: &[u8; 32],
+        binding: &StatusBinding,
+        now_ms: u64,
+    ) -> Result<KernelQuicRevocationPermit, BrokerFault>
+    where
+        R: KernelQuicRevocationAuthority,
+    {
+        self.revocation
+            .acquire_permit(peer_spki_sha256, binding, now_ms)
     }
 }
 
