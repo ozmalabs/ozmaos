@@ -165,6 +165,18 @@ def main() -> int:
             "cargo",
         ),
         (
+            "exclusive storage volume reservation survives owner-process exit",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "ozmad",
+                "--lib",
+                "exclusive_storage_reservation_blocks_cross_process_retry_after_owner_exit",
+            ],
+            "cargo",
+        ),
+        (
             "Rust interrupted publication recovery",
             [
                 "cargo",
@@ -376,6 +388,9 @@ def main() -> int:
             ).hexdigest(),
             "core/ozmad/src/ozmafs_index.rs": hashlib.sha256(
                 (ROOT / "core/ozmad/src/ozmafs_index.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/admission.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/admission.rs").read_bytes()
             ).hexdigest(),
             "core/ozmad/Cargo.toml": hashlib.sha256(
                 (ROOT / "core/ozmad/Cargo.toml").read_bytes()

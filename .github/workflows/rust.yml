@@ -83,6 +83,9 @@ jobs:
       - name: Run C ABI and Unix-provider fake-broker smoke
         if: matrix.os == 'macos-latest'
         run: bash scripts/test-c-abi-sdk.sh
+      - name: Run native Unix peer-credential checks
+        if: matrix.os == 'macos-latest'
+        run: cargo test -p ozmaos-unix-peer-credentials
 
   sdk-abi-cross-check:
     runs-on: ubuntu-latest

@@ -1,4 +1,4 @@
-//! Bounded local broker framing and Linux peer-credential boundary.
+//! Bounded local broker framing and Unix peer-credential boundary.
 //!
 //! This is transport scaffolding only. It does not create a socket, map Unix
 //! accounts to app identities, or authorize any operation by itself. Callers
@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::unix::net::UnixStream;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant};
 
 pub use ozmaos_broker_contracts::{
@@ -29,13 +29,13 @@ struct BrokerResponse {
     result: Result<Value, BrokerFault>,
 }
 
-/// Serve one request on an already accepted Linux Unix-domain stream.
+/// Serve one request on an already accepted Linux or macOS Unix-domain stream.
 ///
 /// Socket creation, filesystem permissions, client deadlines, concurrency
 /// bounds and the mapping from peer credentials to app/session authority are
 /// the listener owner's responsibility. This function guarantees that the
 /// handler is never called before the authorizer accepts the request.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn serve_one<S, A, H>(stream: &mut S, authorizer: &mut A, handler: &mut H) -> io::Result<()>
 where
     S: Read + Write + AsRawFd,
@@ -70,7 +70,7 @@ where
 /// byte just before each timeout. Time spent in the authorization and handler
 /// callbacks is bounded by those callbacks and is not included in this I/O
 /// deadline.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn serve_one_with_timeout<A, H>(
     stream: &mut UnixStream,
     timeout: Duration,
@@ -114,43 +114,9 @@ where
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn peer_credentials(fd: std::os::fd::RawFd) -> io::Result<PeerCredentials> {
-    let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
-    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `credentials` is writable for the supplied length and `fd` is
-    // borrowed from the accepted Unix stream for the duration of this call.
-    let result = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            credentials.as_mut_ptr().cast(),
-            &mut length,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if length as usize != std::mem::size_of::<libc::ucred>() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unexpected SO_PEERCRED size",
-        ));
-    }
-    // SAFETY: getsockopt succeeded and returned the exact `ucred` size.
-    let credentials = unsafe { credentials.assume_init() };
-    if credentials.pid <= 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid peer pid",
-        ));
-    }
-    Ok(PeerCredentials {
-        pid: credentials.pid as u32,
-        uid: credentials.uid,
-        gid: credentials.gid,
-    })
+    ozmaos_unix_peer_credentials::peer_credentials(fd)
 }
 
 fn read_request(stream: &mut impl Read) -> io::Result<BrokerRequest> {
@@ -169,7 +135,7 @@ fn read_request(stream: &mut impl Read) -> io::Result<BrokerRequest> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid broker request"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_request_until(stream: &mut UnixStream, deadline: Instant) -> io::Result<BrokerRequest> {
     let mut prefix = [0_u8; 4];
     read_exact_until(stream, &mut prefix, deadline)?;
@@ -186,7 +152,7 @@ fn read_request_until(stream: &mut UnixStream, deadline: Instant) -> io::Result<
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid broker request"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_exact_until(
     stream: &mut UnixStream,
     bytes: &mut [u8],
@@ -205,7 +171,7 @@ fn read_exact_until(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn write_response_until(
     stream: &mut UnixStream,
     response: &BrokerResponse,
@@ -226,7 +192,7 @@ fn write_response_until(
     stream.flush()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn write_all_until(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> io::Result<()> {
     let mut offset = 0;
     while offset < bytes.len() {
@@ -241,7 +207,7 @@ fn write_all_until(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> 
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn remaining(deadline: Instant) -> io::Result<Duration> {
     let duration = deadline.saturating_duration_since(Instant::now());
     if duration.is_zero() {
@@ -313,7 +279,7 @@ mod tests {
         assert!(serde_json::from_slice::<BrokerRequest>(encoded).is_err());
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn handler_is_not_called_when_peer_is_denied() {
         use std::os::unix::net::UnixStream;
@@ -360,7 +326,7 @@ mod tests {
         assert_eq!(response.request_id, "denied-1");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn preflight_rejects_peer_before_waiting_for_request_frame() {
         use std::cell::Cell;
@@ -403,12 +369,15 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(started.elapsed() < Duration::from_millis(500));
-        let peer = authorizer.0.get().expect("preflight sees SO_PEERCRED");
+        let peer = authorizer
+            .0
+            .get()
+            .expect("preflight sees kernel peer credentials");
         assert_eq!(peer.pid, std::process::id());
         assert_eq!(peer.uid, unsafe { libc::geteuid() });
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn authorizer_receives_kernel_peer_credentials_before_dispatch() {
         use std::os::unix::net::UnixStream;
@@ -461,7 +430,7 @@ mod tests {
         assert_eq!(result["gid"], unsafe { libc::getegid() });
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn absolute_deadline_stops_slowloris_byte_drips() {
         use std::os::unix::net::UnixStream;

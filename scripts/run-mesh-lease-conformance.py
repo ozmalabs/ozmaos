@@ -25,7 +25,7 @@ SUITES: dict[str, list[tuple[str, str]]] = {
     "mesh": [
         ("enrollment compatibility and durable offer replay", "mesh_enrollment_protocol"),
         ("simulated authority binds node nonce, expiry, and replay", "mock_exchange_binds_node_nonce_expiry_and_replay_across_reopen"),
-        ("revocation blocks grant consumption across simulated authority exchange", "revoked_identity_does_not_consume_grant_before_simulated_authority_retry"),
+        ("anchor rollback blocks grant consumption before authority use", "revocation_anchor_rollback_is_denied_before_grant_consumption"),
         ("simulated transport rejects proof tampering", "proof_tampering_is_rejected_by_simulated_transport"),
         ("revocation sequence persists and rejects rollback", "signed_revocation_sequence_survives_reopen_and_rejects_rollback"),
         ("observation sequence persists and rejects replay", "sequence_and_capacity_survive_restart_and_reject_replay"),

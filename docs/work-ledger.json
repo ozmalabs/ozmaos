@@ -44,14 +44,18 @@
         "core/ozmad/profiles/qemu-dev-capabilities.json",
         "/tmp/ozmaos-goal-core-qemu-abi18/boot-report.json",
         "scripts/qemu-core-persistence-smoke.sh",
-        "/tmp/ozmaos-core-persistence-agent-final/persistence-report.json"
+        "/tmp/ozmaos-core-persistence-agent-final/persistence-report.json",
+        "scripts/validate-dev-elf-architecture.py",
+        "scripts/test_validate_dev_elf_architecture.py",
+        "/tmp/ozmaos-dev-elf-architecture-2026-12-12/boot-report.json"
       ],
       "limitations": [
         "Kernel input is provisional Ubuntu 6.8.0-155-generic (SHA-256 83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd); a 10-second QEMU 8.2.2 TCG boot of the current local runtime passed all four startup markers with static musl Core SHA-256 fdf60591330a6d19d411134eb34c44f973e9ea270056e9b2e6c65c0199d9ba39. Retained report /tmp/ozmaos-goal-core-qemu-abi18/boot-report.json (SHA-256 1867b80a46deffba468f09abd078bd9857db52ed79545fc4e7c0e744920fc9da). This is development-only and does not qualify kernel/image trust or production recovery.",
         "Hosted CI refresh on 2026-12-11: run 48623608274 (073f239) succeeded. Runs 48630255430 (22b2739) and 48631340111 (eeb5acc) both failed in the core `scripts/check.sh` step after QEMU input installation; QEMU stages were skipped. Public logs expose the failed step but not its output. A local reproduction on eeb5acc found stale digests for the updated mesh plan; after refreshing those pins, removing the stale absolute /tmp report default, and fixing one Clippy warning, the full `scripts/check.sh` passed locally. This is a reproduced local repair, not yet hosted verification; SDK/Dashboard/Native SDK jobs passed on run 48631340111.",
         "No production update or recovery selector",
         "A deterministic development-only report renderer validates and reproduces the checked-in manifest; it does not derive live capabilities from runtime or qualify other profiles",
-        "A local two-boot QEMU persistence run passed: the mounted persistent state disk advanced the Supervisor generation from 2 to 3 after VM restart. Report /tmp/ozmaos-core-persistence-agent-final/persistence-report.json SHA-256 64cd7af6cf68c0a2881d3deddc06fa7f51f08e57cab5bbd7667d3b108be7623c. CI now runs this smoke with provisional kernel inputs and uploads its report, boot logs, initramfs and state disk; hosted execution is pending. This remains QEMU process-restart evidence, not physical power-loss or production recovery qualification."
+        "A local two-boot QEMU persistence run passed: the mounted persistent state disk advanced the Supervisor generation from 2 to 3 after VM restart. Report /tmp/ozmaos-core-persistence-agent-final/persistence-report.json SHA-256 64cd7af6cf68c0a2881d3deddc06fa7f51f08e57cab5bbd7667d3b108be7623c. CI now runs this smoke with provisional kernel inputs and uploads its report, boot logs, initramfs and state disk; hosted execution is pending. This remains QEMU process-restart evidence, not physical power-loss or production recovery qualification.",
+        "The initramfs builder now verifies ELF class, byte order, and machine ID for static ozmad and BusyBox against the selected QEMU profile before assembly. Five focused validator tests passed; a local QEMU 8.2.2 TCG boot passed all four startup markers using provisional kernel input at /tmp/ozmaos-dev-elf-architecture-2026-12-12/boot-report.json (SHA-256 9cedd4f428c6605a5da00cc312d5c3fc6835952c53a47b8790e3cfdf7ce3f834). This architecture gate does not qualify the kernel or image."
       ]
     },
     {
@@ -1131,10 +1135,13 @@
         "sdk/c-abi/examples/unix_provider_e2e.c",
         "sdk/c-abi/examples/fake_unix_broker.rs",
         "scripts/test-c-abi-sdk.sh",
-        ".github/workflows/rust.yml"
+        ".github/workflows/rust.yml",
+        "platform/unix-peer-credentials/Cargo.toml",
+        "platform/unix-peer-credentials/src/lib.rs",
+        "core/ozmad/src/broker.rs"
       ],
       "limitations": [
-        "The C ABI Unix-domain socket transport is implemented for macOS and includes macOS-specific sockaddr length handling. The workflow configures a native macOS job that runs the compiled C client against a local fake broker for response handling, typed denial/conflict, lost reply, and exact retry. No hosted result is retained in this ledger; the local Apple Silicon all-target cargo check passed but was cross-compilation on Linux. The fake broker does not establish authenticated app-session authority, a native settings backend, crash recovery, or full macOS host-provider qualification."
+        "The C ABI Unix-domain socket transport is implemented for macOS and includes macOS-specific sockaddr length handling. The Core broker now has a focused Unix peer-credential helper: macOS reads UID/GID with getpeereid and PID with LOCAL_PEERPID; Linux continues to use SO_PEERCRED. The helper checks PID/UID/GID against a live local socket peer, and the Core broker routes its Unix serve path through the helper. Linux tests pass and Apple-target cross-check passes; the native macOS CI test is configured but no hosted result is retained. Existing client smoke does not establish full native Core listener execution, app-session authority, native settings, crash recovery, or full macOS host-provider qualification."
       ]
     },
     {
@@ -1721,10 +1728,13 @@
       ],
       "evidence_paths": [
         "docs/build-families-and-conformance.md",
-        "core/ozmad/profiles/qemu-dev.json"
+        "core/ozmad/profiles/qemu-dev.json",
+        "scripts/validate-dev-elf-architecture.py",
+        "scripts/test_validate_dev_elf_architecture.py",
+        "/tmp/ozmaos-dev-elf-architecture-2026-12-12/boot-report.json"
       ],
       "limitations": [
-        "Development QEMU profile only; no full manifest-driven conformance or production recovery"
+        "Development QEMU profile only; no full manifest-driven conformance or production recovery; the builder checks ELF class, byte order, and machine ID for static binaries against the profile before packaging"
       ]
     },
     {
@@ -2051,12 +2061,16 @@
         "core/ozmad/src/native_process.rs",
         "core/ozmad/src/model/placement_model.rs",
         "scripts/run-mesh-placement-conformance.py",
-        "/tmp/ozmaos-mesh-placement-dispatch.json"
+        "/tmp/ozmaos-mesh-placement-dispatch.json",
+        "core/ozmad/src/mesh_runtime_policy.rs",
+        "core/ozmad/src/enrollment_revocation_anchor.rs",
+        "docs/mesh-phase0-contract-map.json"
       ],
       "limitations": [
         "The provider-independent model covers fresh node budgets, deterministic placement after reservations, scoped idempotent grants, freshness and clock checks, and fence/drain release protocol. A private single-writer snapshot wrapper persists model state locally, and LocalLeaseCoordinator durably grants before backend start and holds capacity through uncertain stop/fence/drain until backend acknowledgement. NativeProcessLeaseBackend requires hard cgroup process-tree containment and acknowledges only a durably observed stopped fence revision; a recovered Lost process remains held. MeshLocalAdmission rechecks pinned membership scope/revocation before reservation and start, derives owner/issuer/local node from trusted context, and constrains placement to the local node. SignedResourceObservation binds a canonical timestamped capacity vector and monotonic sequence to the persistent node key; ResourceObservationIngestor checks the pinned membership credential, revocation, publish scope, and freshness before atomically persisting the sequence with capacity. These remain local model/adapters: no observation transport, remote authority, or distributed fencing is provided",
         "The 12-selector placement report /tmp/ozmaos-mesh-placement-dispatch.json SHA-256 3bde3043149f1d18c3e5124304d343fd221f18464c7c joins deterministic ranking to local-only dispatch. Remote top-ranked targets do not start locally; selected local targets recheck signed membership and current durable local capacity before backend start, including revocation and stale advertised capacity. Fake-backend model evidence only; no remote dispatch, authenticated coordinator, distributed fencing, or production workload isolation.",
-        "A process-reopen regression reserves capacity under a clear signed revocation snapshot, durably accepts a newer snapshot revoking the local node, reopens both lease and revocation journals, and confirms capacity remains held while the backend start is denied. A new local control primitive can fence/drain an already-started lease only after the current signed snapshot revokes the exact identity and the lease issuer/node match; a focused fake-backend test proves it denies before revocation and releases after the revocation is accepted. This is not automatic revocation-feed delivery or production enforcement; provider fencing, workload-level revocation orchestration, external rollback resistance, authority transport, and production enforcement remain absent."
+        "A process-reopen regression reserves capacity under a clear signed revocation snapshot, durably accepts a newer snapshot revoking the local node, reopens both lease and revocation journals, and confirms capacity remains held while the backend start is denied. A new local control primitive can fence/drain an already-started lease only after the current signed snapshot revokes the exact identity and the lease issuer/node match; a focused fake-backend test proves it denies before revocation and releases after the revocation is accepted. This is not automatic revocation-feed delivery or production enforcement; provider fencing, workload-level revocation orchestration, external rollback resistance, authority transport, and production enforcement remain absent.",
+        "MeshLocalAdmission now requires an injected RevocationSequenceAnchor before resource observations or lease/backend effects. RootPinnedMeshRuntime opens an owner-private FileRevocationAnchor, anchors the bundled snapshot before journal persistence, and rejects a stale journal head at reload. Focused tests cover missing-anchor denial before capacity reservation/backend start and runtime reopen against an ahead anchor. This adapter is file-backed development evidence in the same rollback domain; it is not enabled in default production main and provides no live revocation feed or authority."
       ]
     },
     {
@@ -2111,10 +2125,12 @@
         "docs/dev-image-sbom.md",
         "scripts/build-qemu-dev-initramfs.sh",
         "scripts/render-dev-image-sbom.py",
-        "scripts/test_render_dev_image_sbom.py"
+        "scripts/test_render_dev_image_sbom.py",
+        "scripts/validate-dev-elf-architecture.py",
+        "scripts/test_validate_dev_elf_architecture.py"
       ],
       "limitations": [
-        "The reproducible development initramfs now emits an SPDX 2.3 companion inventory with observed hashes for provisional kernel, static ozmad, BusyBox, archives, provenance, and 18 external build tools. The renderer rehashes every referenced input/tool/archive, normalizes its timestamp from SOURCE_DATE_EPOCH, and has four focused tests plus a repeated real-build equality check. The SPDX file is unsigned and only inventories known inputs; no production prefab/base image, signed selector, complete dependency SBOM, physical recovery, or qualification exists."
+        "The reproducible development initramfs now emits an SPDX 2.3 companion inventory with observed hashes for provisional kernel, static ozmad, BusyBox, archives, provenance, and 18 external build tools. The renderer rehashes every referenced input/tool/archive, normalizes its timestamp from SOURCE_DATE_EPOCH, and has four focused tests plus a repeated real-build equality check. The SPDX file is unsigned and only inventories known inputs; no production prefab/base image, signed selector, complete dependency SBOM, physical recovery, or qualification exists. The builder also checks static executable ELF architecture against the QEMU profile before packaging; five focused validator tests and a local development QEMU boot passed. This does not qualify provisional kernel/image inputs."
       ]
     },
     {
@@ -2188,7 +2204,10 @@
         "apps/core-dashboard-cli/dashboard.c",
         "apps/core-dashboard-cli/build-windows-native.ps1",
         "apps/core-dashboard-cli/test-windows-native.ps1",
-        "apps/core-dashboard-cli/tests/fake_dashboard_pipe.c"
+        "apps/core-dashboard-cli/tests/fake_dashboard_pipe.c",
+        "platform/unix-peer-credentials/src/lib.rs",
+        "core/ozmad/src/broker.rs",
+        ".github/workflows/rust.yml"
       ],
       "limitations": [
         "The adapter boundary and cross-host conformance sequence are documented. Linux/macOS Unix-socket and Windows Named Pipe C ABI clients provide bounded transport, typed errors, and local broker fixture evidence; these are client transports, not platform capability backends. Windows/macOS storage, process, networking and device adapters, authenticated host broker policy, and full per-host session/persistence conformance remain unimplemented or unqualified",
@@ -2197,7 +2216,8 @@
         "The shared platform-neutral Named Pipe protocol suite now covers exact request-ID reuse after a simulated lost reply, canonical key-order stability and changed-operation/body ID separation, identity-free transport envelopes, frame bounds, duplicate and unknown response fields, and all eight broker fault mappings. Focused tests pass 7/7. The Unix C fixture separately exercises a lost reply and exact broker receipt replay. Private-settings namespace scoping is covered by Core service tests, not transport fixtures; native Windows/macOS authority and host semantics remain unqualified.",
         "A live Named Pipe stalled-response test now checks deadline, typed Unavailable, null response, and server cleanup. All four fixture tests passed under Wine; report /tmp/ozmaos-windows-pipe-deadline-report.json records wine-simulated, and native Windows behavior remains unqualified.",
         "Core Dashboard Windows integration now builds the C ABI DLL and app for GNU, runs a fake Named Pipe exchange under Wine, and configures an MSVC live Named Pipe app smoke in windows-latest with a closed report. GNU/Wine passed locally; native Windows result is pending. Successful IPC still does not establish host peer/session authority.",
-        "A live Named Pipe integration case now covers a settings_put whose first committed reply is lost, requiring exact request-ID replay to recover the original receipt. The Windows GNU test target compiles; this does not establish native Windows execution or host authority."
+        "A live Named Pipe integration case now covers a settings_put whose first committed reply is lost, requiring exact request-ID replay to recover the original receipt. The Windows GNU test target compiles; this does not establish native Windows execution or host authority.",
+        "The Core broker now routes Linux and macOS Unix requests through an OS-specific peer-credential helper. macOS reads UID/GID with getpeereid and PID with LOCAL_PEERPID; Linux retains SO_PEERCRED. Linux tests and Apple-target cross-check pass. A focused native macOS socket peer test is configured in CI but has no retained hosted run result. This proves process credentials only, not app-session authorization or full Core macOS listener qualification."
       ]
     },
     {
@@ -2426,13 +2446,14 @@
         "core/ozmad/src/ozmafs_index.rs",
         "/tmp/ozmaos-storage-conformance-fs3.json",
         "/tmp/ozmaos-storage-conformance-fs3-cursor-rebuild.json",
-        "/tmp/ozmaos-storage-conformance-fs4-symlink.json"
+        "/tmp/ozmaos-storage-conformance-fs4-symlink.json",
+        "/tmp/ozmaos-storage-conformance-exclusive-recovery.json"
       ],
       "limitations": [
         "One shared process-level vector exercises absent item/head, CAS commit, exact retry, digest verification, and stale-write conflict against Rust LocalItemStore and Python SQLite reference. Stale writes leave authoritative head/bytes unchanged; Rust put returns Conflict with a persisted terminal receipt available through lookup_receipt, while SQLite raises Conflict without a terminal receipt. This does not cover provider topology, leases, authorization, power loss, device loss, destructive operations, distributed fencing, or broad semantic equivalence.",
         "The reusable local storage runner passed 20 checks, including three FS3 metadata-index selectors for owner isolation/staleness, cursor/source binding, and bounded multi-page rebuild. Report /tmp/ozmaos-storage-conformance-fs3.json SHA-256 b06c6cf3f51065fed94cdae4810927bc93efebf59fa11496dca41e7afc99e3ca. These remain in-memory local-store tests and do not prove independent leakage resistance, broker authorization, persistence, provider equivalence, physical power-loss durability, device loss, or distributed fencing.",
         "A fresh rebuild regression verifies that a continuation cursor from the old index watermark is denied by an index rebuilt after a same-owner commit. The shared runner passed 25 checks including this test; report /tmp/ozmaos-storage-conformance-fs3-cursor-rebuild.json SHA-256 b2c2d8b81e384a3bdb0f3c6be5d0114939cba9c2b71d164e2acbc9e81a9c4474. The check remains a local in-memory index model and does not establish broker authorization, persistent index behavior, provider equivalence, or independent leakage resistance.",
-        "The refreshed shared runner passed 21 checks, including FS4 denial of a symlink restore destination and symlink parent without following/modifying the linked target. Report /tmp/ozmaos-storage-conformance-fs4-symlink.json SHA-256 048e49f645704ce24ca26bdb8acdfb0ab109205b2ed116609e2defe5b058d2f3. This is local filesystem containment evidence only; it does not qualify same-UID races, hostile mounts, power loss, or physical failure domains."
+        "The shared runner now includes a cross-process exclusive-storage reservation recovery selector. The second process reopens the reservation as RecoveryHold and blocks a same-volume retry. The refreshed runner passed all 31 checks; report /tmp/ozmaos-storage-conformance-exclusive-recovery.json SHA-256 2f325f1d6cdad802989b0b01ef7767921af1f5a7d0e120b678df9aae7be68a36. Evidence is local development-only and does not qualify backend fencing, physical durability, or provider equivalence."
       ]
     },
     {
@@ -2574,10 +2595,11 @@
         "scripts/qemu-runtime-admitted-workload-e2e-smoke.sh",
         "/tmp/ozmaos-storage-pool-exclusive-qemu-20261211-final-rerun/runtime-admitted-workload-e2e-report.json",
         "/tmp/ozmaos-storage-pool-exclusive-qemu-20261211-final-rerun/qemu-admitted-workload-positive.log",
-        "/tmp/ozmaos-storage-pool-exclusive-qemu-20261211-final-rerun/qemu-admitted-workload-negative.log"
+        "/tmp/ozmaos-storage-pool-exclusive-qemu-20261211-final-rerun/qemu-admitted-workload-negative.log",
+        "/tmp/ozmaos-storage-conformance-exclusive-recovery.json"
       ],
       "limitations": [
-        "A signed-app QEMU 8.2.2 TCG smoke exercises root-configured owner/workload storage scope and fixed claim bounds, rejects forged scope fields, grants the first exclusive claim, denies a conflicting claim without creating the second workload, observes the first workload stopped, and then grants/reclaims the pool. The broker exposes generic Denied for the rejected submit; only the trusted local admission receipt has the specific StorageVolumeBusy reason. Report /tmp/ozmaos-storage-pool-exclusive-qemu-20261211-final-rerun/runtime-admitted-workload-e2e-report.json SHA-256 55b839920bb234b44895301e722cc9cd101ba3ff4eb9331cf262046740a13ee5; positive/negative guest log SHA-256 998128aeb06e37b4b637b73c93079eeb7a22d3501e2e0446e03efc881cdfaadc and f27488705ee6057144e5b9c423e6db55da55642f4d06bb8c641b285d46642b15. A read-only runtime collector samples root-configured mountpoints via statvfs and includes sysfs/procfs evidence, but the QEMU guest still uses a temporary tmpfs and supplies capacity observation only; enforcement is ObserveOnly with no filesystem quota. Inputs and evidence are provisional/development-only (qualification=none); host-specific pool characterization in the retained evidence, alias canonicalization, provider qualification, and production authority remain open."
+        "A cross-process regression persists an active exclusive pool/volume reservation in one admission-controller process, exits that process, and reopens the journal in a second. The second observes RecoveryHold and denies a same-volume retry as StorageVolumeBusy even though pool observations were cleared on reopen. Focused Rust test `cargo test -p ozmad --lib exclusive_storage_reservation_blocks_cross_process_retry_after_owner_exit -- --nocapture` passed and is wired into the shared runner. The 31-check runner passed; report /tmp/ozmaos-storage-conformance-exclusive-recovery.json SHA-256 2f325f1d6cdad802989b0b01ef7767921af1f5a7d0e120b678df9aae7be68a36. This is local process-restart evidence only, not backend fencing or production storage enforcement."
       ]
     }
   ]

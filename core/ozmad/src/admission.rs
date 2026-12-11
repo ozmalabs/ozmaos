@@ -1378,6 +1378,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
     use std::rc::Rc;
 
     #[derive(Clone, Default)]
@@ -1609,6 +1610,85 @@ mod tests {
             alias.disposition,
             AdmissionDisposition::Denied(AdmissionDenial::CapacityExceeded { .. })
         ));
+    }
+
+    const STORAGE_EXCLUSIVE_REOPEN_JOURNAL: &str = "OZMA_STORAGE_EXCLUSIVE_REOPEN_JOURNAL";
+
+    #[test]
+    fn storage_exclusive_reopen_child_probe() {
+        let Ok(path) = std::env::var(STORAGE_EXCLUSIVE_REOPEN_JOURNAL) else {
+            return;
+        };
+        let enforcement =
+            BTreeMap::from([(ResourceDimension::StorageBytes, EnforcementStrength::Hard)]);
+        let mut controller =
+            LocalAdmissionController::open_persistent(path, TestClock::at(20), enforcement)
+                .unwrap();
+        let snapshot = controller.snapshot().unwrap();
+        assert_eq!(snapshot.reservations.len(), 1);
+        assert_eq!(
+            snapshot.reservations[0].state,
+            ReservationState::RecoveryHold
+        );
+
+        let collision = controller
+            .admit(
+                "bob",
+                storage_request(
+                    "cross-process-collision",
+                    snapshot.revision,
+                    1,
+                    "pool-a",
+                    "vol-1",
+                ),
+            )
+            .unwrap();
+        assert!(matches!(
+            collision.disposition,
+            AdmissionDisposition::Denied(AdmissionDenial::StorageVolumeBusy {
+                ref accounting_pool_id,
+                ref volume_id,
+            }) if accounting_pool_id == "pool-a" && volume_id == "vol-1"
+        ));
+    }
+
+    #[test]
+    fn exclusive_storage_reservation_blocks_cross_process_retry_after_owner_exit() {
+        let dir = persistent_test_dir("exclusive-cross-process");
+        let journal = dir.join("admission-v1.json");
+        let enforcement =
+            BTreeMap::from([(ResourceDimension::StorageBytes, EnforcementStrength::Hard)]);
+        let mut controller =
+            LocalAdmissionController::open_persistent(&journal, TestClock::at(10), enforcement)
+                .unwrap();
+        controller
+            .update_storage_pool(0, pool("pool-a", 10, 100, 0, 100))
+            .unwrap();
+        let reservation = controller
+            .admit(
+                "alice",
+                storage_request("first-exclusive", 1, 10, "pool-a", "vol-1"),
+            )
+            .unwrap();
+        assert!(matches!(
+            reservation.disposition,
+            AdmissionDisposition::Granted(_)
+        ));
+        assert_eq!(
+            controller.snapshot().unwrap().reservations[0].state,
+            ReservationState::Active
+        );
+        drop(controller);
+
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("admission::tests::storage_exclusive_reopen_child_probe")
+            .arg("--nocapture")
+            .env(STORAGE_EXCLUSIVE_REOPEN_JOURNAL, &journal)
+            .status()
+            .unwrap();
+        assert!(child.success(), "storage reservation child failed: {child}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

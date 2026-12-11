@@ -62,7 +62,7 @@ not pass identity, grant, persistence, process containment, or backend steps.
 | Host | Transport adapter | Present evidence | Not established |
 |---|---|---|---|
 | Linux | Unix socket C ABI provider | Native fake-broker C smoke, deadline and retry tests | Production peer/session authorization or non-Linux capability backends |
-| macOS | Unix socket C ABI provider | Native CI tests and C fake-broker smoke; Apple Silicon cross-target compile | Native settings/keychain, process, network, or device provider qualification |
+| macOS | Unix socket C ABI provider; Core broker peer-credential helper | Native CI C fake-broker smoke is configured; a focused kernel-credential test now checks PID/UID/GID collection using macOS `getpeereid` and `LOCAL_PEERPID`, but no hosted result is retained | Full Core listener execution, app-session authorization, native settings/keychain, process, network, or device provider qualification |
 | Windows | Named Pipe C ABI provider | Hosted run `48681172159` passed the development broker smoke and report validator. Report artifact SHA-256 `c9d6e4401dc522ec8c177a356d2393bd7c4c7ebe119162ac9cfc65172b08e545` covers child PID/SID binding, host-side capability negotiation, settings lost-reply retry/reopen, bounded logs, typed denial, post-exit reconnect denial from a distinct process, and server-owned read-only `workload_get`. Evidence is `native-host-tested`, not `host-qualified`. | Production app-session authority; `host-qualified` Windows 11 settings persistence; workload mutation, process-tree containment, storage beyond the private settings fixture, broker-restart/power-loss recovery, compact transport, network, and device providers |
 
 The Windows development broker's `workload_get` increment is scoped to the

@@ -521,6 +521,7 @@ dependencies = [
  "ozmaos-broker-contracts",
  "ozmaos-core-settings-broker",
  "ozmaos-session-contracts",
+ "ozmaos-unix-peer-credentials",
  "quick-xml",
  "rusqlite",
  "rustls",
@@ -567,6 +568,14 @@ name = "ozmaos-session-contracts"
 version = "0.1.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "ozmaos-unix-peer-credentials"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "ozmaos-broker-contracts",
 ]
 
 [[package]]

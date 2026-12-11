@@ -119,6 +119,7 @@ fi
 
 echo '== Check deterministic development-image SPDX renderer =='
 python3 scripts/test_render_dev_image_sbom.py
+python3 scripts/test_validate_dev_elf_architecture.py
 
 echo '== Validate QEMU development profile =='
 python3 - core/ozmad/profiles/qemu-dev.json <<'PY'

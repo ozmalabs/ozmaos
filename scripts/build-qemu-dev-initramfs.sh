@@ -39,6 +39,8 @@ for binary in "$OZMAD" "$BUSYBOX"; do
     exit 2
   fi
 done
+python3 "$ROOT/scripts/validate-dev-elf-architecture.py" \
+  "$ROOT/core/ozmad/profiles/qemu-dev.json" "$OZMAD" "$BUSYBOX"
 
 mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
@@ -110,6 +112,7 @@ source_paths = [root / "Cargo.toml", root / "Cargo.lock", root / "core/ozmad/Car
                 root / "core/ozmad/profiles/qemu-dev.json",
                 root / "core/ozmad/profiles/qemu-dev-capabilities.json",
                 root / "scripts/build-qemu-dev-initramfs.sh",
+                root / "scripts/validate-dev-elf-architecture.py",
                 root / "scripts/qemu-dev-initramfs-smoke.sh",
                 root / "scripts/render-dev-image-sbom.py"]
 source_paths.extend(sorted((root / "core/ozmad/src").rglob("*.rs")))

@@ -8,6 +8,12 @@ BusyBox, the uncompressed and gzip initramfs archives, the provenance file,
 and each host build tool recorded by the manifest. It does not infer package
 versions when none were observed.
 
+Before assembly, the builder checks the ELF class, byte order, and machine ID
+of static `ozmad` and BusyBox against the `architecture` in the QEMU development
+profile. This catches a mismatched executable architecture before creating an
+archive that could only fail when booted. It validates these two inputs for
+this profile; it does not qualify the provisional kernel or image.
+
 Before writing the SPDX document, the renderer reopens every input and tool
 path and checks its bytes against the recorded digest. It checks both archive
 outputs and sizes against the provenance manifest. Input paths are omitted from

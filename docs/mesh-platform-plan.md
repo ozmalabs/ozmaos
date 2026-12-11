@@ -395,6 +395,18 @@ feed or activate the mesh broker route. It establishes neither remote
 coordination nor production membership authority, cgroup fencing, or workload
 isolation.
 
+`MeshLocalAdmission` now receives an explicit `RevocationSequenceAnchor` and
+fails closed when none is installed. It binds the current signed journal head
+before resource observation commits, membership-scoped lease reservation or
+start, and revoked-lease cleanup. `RootPinnedMeshRuntime` opens a sibling
+owner-private file anchor, advances it before seeding the journal, and checks
+the journal head against it before accepting the runtime configuration. Tests
+cover missing-anchor denial before reservation/backend effects and stale-head
+denial on runtime reopen. The runtime uses a development file provider that can
+be rolled back with its filesystem; `main.rs` does not install the mesh runtime
+provider in the default profile. This is local fail-closed integration, not
+rollback-resistant revocation, live feed, or production authority.
+
 Disk-unlock integration is a separate high-risk authorization surface. The
 enrolled device proves possession of a hardware-protected identity key, and an
 authorized mesh authority issues a short-lived, nonce-bound unlock authorization

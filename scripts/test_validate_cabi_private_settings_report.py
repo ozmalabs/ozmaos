@@ -406,7 +406,7 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
             log = root / report["guest_log"]["path"]
             log.write_text(
                 log.read_text(encoding="utf-8")
-                + "ozmaos-app-e2e: settings, OzmaFS, FS7 collaboration and denial checks passed\n"
+                + "ozmaos-app-e2e: mapping READY and StatusRead, settings, OzmaFS and FS7 checks passed\n"
                 + f"ozmaos-2b-mapping-protocol descriptor_sha256={descriptor_digest} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true\n"
                 + "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=delivered carrier_negotiation=none\n"
                 + "ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19\n"
@@ -461,7 +461,7 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
 
             report["forced_kernel_status"]["mapping_bootstrap"]["carrier_negotiation"] = False
             log.write_text(
-                "ozmaos-app-e2e: settings, OzmaFS, FS7 collaboration and denial checks passed\n"
+                "ozmaos-app-e2e: mapping READY and StatusRead, settings, OzmaFS and FS7 checks passed\n"
                 + "ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19\n"
                 + "ozmaos-2b-mapping-protocol descriptor_sha256="
                 + descriptor_digest

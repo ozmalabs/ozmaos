@@ -290,7 +290,7 @@ impl From<RevocationJournalError> for AnchoredRevocationError {
 /// Bind the journal's already verified, current signed head to the injected
 /// anchor. Callers should check current validity before using the head to
 /// authorize an operation. This helper does not reread or fetch a feed.
-pub fn anchor_current_revocation_head<A: RevocationSequenceAnchor>(
+pub fn anchor_current_revocation_head<A: RevocationSequenceAnchor + ?Sized>(
     journal: &RevocationJournal,
     anchor: &mut A,
 ) -> Result<(), AnchoredRevocationError> {
@@ -313,7 +313,7 @@ pub fn anchor_current_revocation_head<A: RevocationSequenceAnchor>(
 /// Verify and time-bound a snapshot, advance the external anchor, then persist
 /// the local journal. If the local write fails after anchor advancement, an
 /// identical-head retry can safely complete the journal write.
-pub fn accept_revocation_with_anchor<A: RevocationSequenceAnchor>(
+pub fn accept_revocation_with_anchor<A: RevocationSequenceAnchor + ?Sized>(
     journal: &mut RevocationJournal,
     verifier: &PinnedRevocationVerifier,
     anchor: &mut A,

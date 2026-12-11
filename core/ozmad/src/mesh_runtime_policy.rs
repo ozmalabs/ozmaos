@@ -8,6 +8,10 @@ use crate::enrollment::{EnrollmentIdentity, NodeId, PublicKeyFingerprint};
 use crate::enrollment_revocation::{
     PinnedRevocationVerifier, RevokedIdentity, SignedRevocationSnapshot,
 };
+use crate::enrollment_revocation_anchor::{
+    accept_revocation_with_anchor, anchor_current_revocation_head, AnchoredRevocationError,
+    FileRevocationAnchor, RevocationAnchorError,
+};
 use crate::enrollment_revocation_journal::{RevocationJournal, RevocationJournalError};
 use crate::membership_credential::{PinnedMembershipVerifier, SignedMembershipCredential};
 use crate::mesh_local_admission::{LocalAdmissionTime, TrustedMeshLeaseContext};
@@ -88,6 +92,7 @@ struct ClaimConfig {
 pub struct RootPinnedMeshRuntime {
     membership_verifier: PinnedMembershipVerifier,
     revocations: RevocationJournal,
+    revocation_anchor: FileRevocationAnchor,
     policy: RootPinnedMeshWorkloadPolicy,
 }
 
@@ -149,6 +154,9 @@ impl RootPinnedMeshRuntime {
         let mut revocations =
             RevocationJournal::open(journal_path, expected_owner_uid, &revocation_verifier)
                 .map_err(map_journal_error)?;
+        let mut revocation_anchor =
+            FileRevocationAnchor::open(journal_path.with_extension("anchor"), expected_owner_uid)
+                .map_err(map_anchor_error)?;
         if revocations.snapshot().map_err(map_journal_error)?.is_none() {
             let snapshot = decode_revocation_snapshot(config.revocations.ok_or_else(|| {
                 io::Error::new(
@@ -156,10 +164,18 @@ impl RootPinnedMeshRuntime {
                     "no accepted mesh revocation snapshot",
                 )
             })?)?;
-            revocations
-                .accept(&revocation_verifier, &snapshot, now)
-                .map_err(map_journal_error)?;
+            accept_revocation_with_anchor(
+                &mut revocations,
+                &revocation_verifier,
+                &mut revocation_anchor,
+                &snapshot,
+                now,
+            )
+            .map_err(map_anchored_revocation_error)?;
         }
+        revocations.snapshot_at(now).map_err(map_journal_error)?;
+        anchor_current_revocation_head(&revocations, &mut revocation_anchor)
+            .map_err(map_anchored_revocation_error)?;
         membership_verifier
             .verify_for_use(&credential, &identity, &revocations, now)
             .map_err(|error| {
@@ -194,6 +210,7 @@ impl RootPinnedMeshRuntime {
         Ok(Self {
             membership_verifier,
             revocations,
+            revocation_anchor,
             policy,
         })
     }
@@ -209,10 +226,11 @@ impl RootPinnedMeshRuntime {
         crate::mesh_local_admission::MeshWorkloadService,
         RootPinnedMeshWorkloadPolicy,
     ) {
-        let admission = crate::mesh_local_admission::MeshLocalAdmission::new(
+        let admission = crate::mesh_local_admission::MeshLocalAdmission::new_with_anchor(
             self.membership_verifier,
             self.revocations,
             coordinator,
+            self.revocation_anchor,
         );
         (
             crate::mesh_local_admission::MeshWorkloadService::new(admission, workloads),
@@ -447,11 +465,32 @@ fn map_journal_error(error: RevocationJournalError) -> io::Error {
     )
 }
 
+fn map_anchor_error(error: RevocationAnchorError) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("mesh revocation anchor unavailable: {error:?}"),
+    )
+}
+
+fn map_anchored_revocation_error(error: AnchoredRevocationError) -> io::Error {
+    match error {
+        AnchoredRevocationError::Journal(error) => map_journal_error(error),
+        AnchoredRevocationError::Anchor(error) => map_anchor_error(error),
+        AnchoredRevocationError::Verify(error) => io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("mesh revocation snapshot rejected: {error:?}"),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::enrollment::NodeId;
-    use crate::enrollment_revocation::SignedRevocationSnapshot;
+    use crate::enrollment_revocation::{PinnedRevocationVerifier, SignedRevocationSnapshot};
+    use crate::enrollment_revocation_anchor::{
+        canonical_signed_snapshot_digest, FileRevocationAnchor, RevocationSequenceAnchor,
+    };
     use ed25519_dalek::{Signer, SigningKey};
     use serde_json::json;
     use std::fs;
@@ -713,6 +752,54 @@ mod tests {
                 "case {label} must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn root_runtime_anchors_initial_snapshot_and_rejects_a_stale_journal_head() {
+        let fixture = Fixture::new("anchor-runtime");
+        let config = fixture.write_config(
+            "mesh",
+            false,
+            1_800_000_100,
+            false,
+            false,
+            1_800_000_100,
+            false,
+        );
+        let journal_path = fixture.root.join("revocations.journal");
+        let anchor_path = journal_path.with_extension("anchor");
+        drop(fixture.load(&config).unwrap());
+        assert!(anchor_path.is_file());
+
+        let verifier =
+            PinnedRevocationVerifier::new(fixture.revocation_key.verifying_key().to_bytes())
+                .unwrap();
+        let mut ahead = SignedRevocationSnapshot {
+            sequence: 2,
+            issued_at_unix: 1_799_999_990,
+            expires_at_unix: 1_800_000_100,
+            revoked: vec![],
+            signature: [0; 64],
+        };
+        ahead.signature = fixture
+            .revocation_key
+            .sign(&ahead.canonical_signing_bytes().unwrap())
+            .to_bytes();
+        let mut anchor =
+            FileRevocationAnchor::open(&anchor_path, unsafe { libc::geteuid() }).unwrap();
+        anchor
+            .check_and_advance(
+                verifier.key_fingerprint(),
+                ahead.sequence,
+                canonical_signed_snapshot_digest(&ahead).unwrap(),
+            )
+            .unwrap();
+        drop(anchor);
+
+        assert_eq!(
+            load_error(&fixture, &config),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]

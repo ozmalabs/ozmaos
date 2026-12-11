@@ -9,6 +9,10 @@ use crate::enrollment::EnrollmentIdentity;
 use crate::enrollment_revocation::{
     PinnedRevocationVerifier, SignedRevocationSnapshot, VerifiedRevocationSnapshot,
 };
+use crate::enrollment_revocation_anchor::{
+    accept_revocation_with_anchor, anchor_current_revocation_head, AnchoredRevocationError,
+    RevocationSequenceAnchor,
+};
 use crate::enrollment_revocation_journal::{RevocationJournal, RevocationJournalError};
 use crate::local_lease_coordinator::{
     LocalLeaseBackend, LocalLeaseCoordinator, LocalLeaseCoordinatorError, StopDisposition,
@@ -66,6 +70,8 @@ pub struct LocalAdmissionTime {
 pub enum MeshLocalAdmissionError {
     Membership(MembershipUseError),
     RevocationJournal(RevocationJournalError),
+    AnchoredRevocation(AnchoredRevocationError),
+    RevocationAnchorUnavailable,
     ResourceObservation(crate::resource_observation::ResourceObservationError),
     Coordinator(LocalLeaseCoordinatorError),
     ScopeDenied,
@@ -127,6 +133,7 @@ pub struct MeshLocalAdmission {
     membership: PinnedMembershipVerifier,
     revocations: RevocationJournal,
     coordinator: LocalLeaseCoordinator,
+    anchor: Option<Box<dyn RevocationSequenceAnchor>>,
 }
 
 impl MeshLocalAdmission {
@@ -139,7 +146,34 @@ impl MeshLocalAdmission {
             membership,
             revocations,
             coordinator,
+            anchor: None,
         }
+    }
+
+    /// Compose local admission with an explicitly injected revocation anchor.
+    /// Callers without an anchor may still construct the model object, but all
+    /// effects requiring current membership or revocation state fail closed.
+    pub fn new_with_anchor<A: RevocationSequenceAnchor + 'static>(
+        membership: PinnedMembershipVerifier,
+        revocations: RevocationJournal,
+        coordinator: LocalLeaseCoordinator,
+        anchor: A,
+    ) -> Self {
+        Self {
+            membership,
+            revocations,
+            coordinator,
+            anchor: Some(Box::new(anchor)),
+        }
+    }
+
+    fn anchor_current_head(&mut self) -> Result<(), MeshLocalAdmissionError> {
+        let anchor = self
+            .anchor
+            .as_deref_mut()
+            .ok_or(MeshLocalAdmissionError::RevocationAnchorUnavailable)?;
+        anchor_current_revocation_head(&self.revocations, anchor)
+            .map_err(MeshLocalAdmissionError::AnchoredRevocation)
     }
 
     /// Verify and commit a signed capacity observation through this
@@ -161,6 +195,7 @@ impl MeshLocalAdmission {
             now,
             max_age_ms,
         )?;
+        self.anchor_current_head()?;
         self.coordinator
             .observe_node_sequence(verified.observation, verified.sequence)
             .map_err(Into::into)
@@ -177,9 +212,12 @@ impl MeshLocalAdmission {
         snapshot: &SignedRevocationSnapshot,
         now: SystemTime,
     ) -> Result<VerifiedRevocationSnapshot, MeshLocalAdmissionError> {
-        self.revocations
-            .accept(verifier, snapshot, now)
-            .map_err(Into::into)
+        let anchor = self
+            .anchor
+            .as_deref_mut()
+            .ok_or(MeshLocalAdmissionError::RevocationAnchorUnavailable)?;
+        accept_revocation_with_anchor(&mut self.revocations, verifier, anchor, snapshot, now)
+            .map_err(MeshLocalAdmissionError::AnchoredRevocation)
     }
 
     /// Stop a previously admitted local lease after its exact node identity
@@ -202,7 +240,7 @@ impl MeshLocalAdmission {
     }
 
     fn validate_revoked_lease(
-        &self,
+        &mut self,
         identity: &EnrollmentIdentity,
         lease_id: &str,
         now: SystemTime,
@@ -211,6 +249,7 @@ impl MeshLocalAdmission {
         if !snapshot.contains(identity) {
             return Err(MeshLocalAdmissionError::IdentityNotRevoked);
         }
+        self.anchor_current_head()?;
         let lease = self
             .coordinator
             .lease(lease_id)
@@ -222,7 +261,7 @@ impl MeshLocalAdmission {
     }
 
     fn validate_revoked_workload_lease(
-        &self,
+        &mut self,
         identity: &EnrollmentIdentity,
         lease_id: &str,
         owner: &WorkloadOwnerId,
@@ -430,7 +469,7 @@ impl MeshLocalAdmission {
     }
 
     fn verify_scope(
-        &self,
+        &mut self,
         credential: &SignedMembershipCredential,
         identity: &EnrollmentIdentity,
         scope: &str,
@@ -442,7 +481,7 @@ impl MeshLocalAdmission {
         if !verified.scopes().contains(scope) {
             return Err(MeshLocalAdmissionError::ScopeDenied);
         }
-        Ok(())
+        self.anchor_current_head()
     }
 }
 
@@ -1027,6 +1066,7 @@ mod tests {
     use crate::enrollment_revocation::{
         PinnedRevocationVerifier, RevokedIdentity, SignedRevocationSnapshot,
     };
+    use crate::enrollment_revocation_anchor::RevocationAnchorError;
     use crate::local_lease_coordinator::{
         LocalLeaseBackend, LocalLeaseCoordinator, StopDisposition,
     };
@@ -1037,12 +1077,42 @@ mod tests {
     };
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Default)]
+    struct TestRevocationAnchor {
+        heads: BTreeMap<[u8; 32], (u64, [u8; 32])>,
+    }
+
+    impl RevocationSequenceAnchor for TestRevocationAnchor {
+        fn check_and_advance(
+            &mut self,
+            signer: [u8; 32],
+            sequence: u64,
+            digest: [u8; 32],
+        ) -> Result<(), RevocationAnchorError> {
+            match self.heads.get(&signer).copied() {
+                Some((head, _)) if sequence < head => Err(RevocationAnchorError::SequenceRollback),
+                Some((head, current_digest)) if sequence == head => {
+                    if current_digest == digest {
+                        Ok(())
+                    } else {
+                        Err(RevocationAnchorError::ConflictingHead)
+                    }
+                }
+                _ => {
+                    self.heads.insert(signer, (sequence, digest));
+                    Ok(())
+                }
+            }
+        }
+    }
 
     #[derive(Default)]
     struct FakeCgroupBackend {
@@ -1263,7 +1333,12 @@ mod tests {
             PinnedMembershipVerifier::new(fixtures.membership_key.verifying_key().to_bytes())
                 .unwrap();
         let coordinator = LocalLeaseCoordinator::new(graph(&fixtures.directory));
-        MeshLocalAdmission::new(membership, revocations, coordinator)
+        MeshLocalAdmission::new_with_anchor(
+            membership,
+            revocations,
+            coordinator,
+            TestRevocationAnchor::default(),
+        )
     }
 
     fn build_workload_service(fixtures: &Fixtures, revoked: bool) -> MeshWorkloadService {
@@ -1303,7 +1378,12 @@ mod tests {
         )
         .unwrap();
         let coordinator = LocalLeaseCoordinator::new(graph);
-        let admission = MeshLocalAdmission::new(membership, revocations, coordinator);
+        let admission = MeshLocalAdmission::new_with_anchor(
+            membership,
+            revocations,
+            coordinator,
+            TestRevocationAnchor::default(),
+        );
         let workloads = crate::workload::LocalWorkloadStore::open(
             fixtures.directory.join("observation-workloads.json"),
         )
@@ -1468,6 +1548,25 @@ mod tests {
         );
         drop(service);
         drop(fixtures);
+    }
+
+    #[test]
+    fn missing_revocation_anchor_denies_before_lease_or_backend_effects() {
+        let fixtures = fixtures();
+        let mut service = build_service(&fixtures, false);
+        service.anchor = None;
+        let credential =
+            signed_credential(&fixtures.membership_key, &fixtures.identity, &[START_SCOPE]);
+        let trusted = context(fixtures.identity.clone());
+        let mut backend = FakeCgroupBackend::default();
+        let capacity_before = service.held_capacity("node-local");
+
+        assert!(matches!(
+            service.admit_and_start(&mut backend, &credential, &trusted, fixtures.now, 10, 5000,),
+            Err(MeshLocalAdmissionError::RevocationAnchorUnavailable)
+        ));
+        assert!(backend.started.is_empty());
+        assert_eq!(service.held_capacity("node-local"), capacity_before);
     }
 
     fn admission_time(now: SystemTime, now_ms: u64) -> LocalAdmissionTime {

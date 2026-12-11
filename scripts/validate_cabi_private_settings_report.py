@@ -257,7 +257,7 @@ def validate(report_path: Path) -> None:
         if sha256(descriptor_path) != descriptor["sha256"]:
             raise ValueError("retained SDK status mapping descriptor digest changed")
         markers.extend((
-            "ozmaos-app-e2e: settings, OzmaFS, FS7 collaboration and denial checks passed",
+            "ozmaos-app-e2e: mapping READY and StatusRead, settings, OzmaFS and FS7 checks passed",
             f"ozmaos-2b-mapping-protocol descriptor_sha256={descriptor['sha256']} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true",
             "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=delivered carrier_negotiation=none",
             "ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19",

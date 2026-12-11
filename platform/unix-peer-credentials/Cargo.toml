@@ -1,0 +1,10 @@
+[package]
+name = "ozmaos-unix-peer-credentials"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Kernel-derived peer credentials for OzmaOS Unix broker sockets"
+
+[dependencies]
+libc = "0.2"
+ozmaos-broker-contracts = { path = "../../contracts/broker" }

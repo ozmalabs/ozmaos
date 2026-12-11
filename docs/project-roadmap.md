@@ -47,38 +47,36 @@ Continue using provisional kernel and image inputs for transitive development.
 Do not let a missing production kernel, image, or authority block unrelated
 work, and keep each development result distinct from qualification.
 
-The active pipeline run `48865080583` is testing commit `faceb5b` and has
-passed local checks, the QEMU lifecycle/recovery and provisional kernel stages,
-mapping authorization, independent QUIC peers, forced-kernel runtime
-StatusRead, and the Windows/macOS/family SDK jobs. The signed-app forced-kernel
-StatusRead step and denial cases for wrong pin, mismatched identity, revoked
-pin, and stale policy have passed; unauthorized-profile denial is running.
-Subscription, unavailable-source, no-common-profile, and mapping
-READY-to-StatusRead cases are still pending. Keep those distinct and do not
-treat this run as evidence for local changes made after `faceb5b`.
+Hosted run `48865080583` on `faceb5b` completed with failure at the mapping-ready
+report check. The guest reached READY, delivered StatusRead, emitted the
+expected mapping markers, and produced the report; the validator still required
+an obsolete generic success marker. The validator and fixtures now require
+the mapping-specific marker, and its focused suite passes 11/11. Runs
+`48872104787` (`edde6b1`) and `48873176862` (`098aea4`) also failed their Core
+local-check step, respectively on stale SDK/OzmaFS threat-contract digests and
+a mesh selector that matched no test. Both defects are corrected locally.
 
-Three independent development increments are in progress locally. C ABI 1.14
-adds typed C and C++17 clients for the existing OzmaFS file-entry lookup/feed
-operations 35–36, with compatibility coverage for ABI 1.12 and 1.13 providers.
-The Windows Named Pipe server path now recognizes those operations, requires
-both the operation grant and `org.ozma.fs.read`, and forwards the unchanged
-request and owner-bound cursor through `CanonicalRuntimeBridge`. A live pipe
-fixture exercises that boundary with a fake Core bridge. It does not install
-the concrete Windows `BrokerServices` or storage backend: `ozmad` still has
-Unix-only runtime modules. `EnrollmentRuntime` now checks an injected
-revocation sequence anchor before journal acceptance, grant replay consumption,
-and enrollment completion. Its file-backed adapter remains rollbackable and
-development-only. Integrate and validate these increments, then continue the
-broader open roadmap tracks, including concrete cross-platform Core/provider
-composition. Delegated audits should also identify executable gaps across
-storage, mesh, workload/runtime, and family delivery. A passing 2B run is a
+The current full `scripts/check.sh` passes, including workspace tests and
+Clippy, release and provisional musl builds, threat and mesh contract selectors,
+storage conformance (31 checks), and feature-gated QEMU helpers. It includes
+the regenerated Core Edge provenance after the ABI matrix change. New local
+development work adds: ABI 1.14 C/C++ file-entry helpers and authorized Windows
+Named Pipe forwarding; injected revocation-anchor checks at enrollment,
+resource observation, and lease effects; a cross-process exclusive-storage
+recovery regression; a profile-checked ELF class/endianness/machine gate for
+the development initramfs; ABI wire-version validation that rejects booleans
+and floats; and a shared Unix peer-credential provider using Linux
+`SO_PEERCRED` and macOS `getpeereid`/`LOCAL_PEERPID`. The macOS helper
+cross-compiles and its native CI test is queued; full Core macOS runtime
+integration remains open.
+
+These increments remain development evidence. File anchors are rollbackable,
+Windows has no concrete Core `BrokerServices`/storage composition, and native
+macOS execution plus broader cross-platform provider behavior remain open. Push
+the reviewed changes and use the next hosted run to verify the repaired mapping
+report, selectors, regenerated provenance, and new SDK/provider slices. Keep
+the complete project objective active after those gates; a passing 2B run is a
 reference-path milestone, not project completion.
-
-The shared SDK wire-vector validator now requires ABI version fields to be
-JSON integers, rejecting booleans and floating-point values that Python would
-otherwise treat as integer-compatible. Focused tests cover malformed current
-and requested versions; broader canonicalization and schema coverage remain
-open.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
