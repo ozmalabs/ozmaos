@@ -12,8 +12,9 @@ token SID and rechecks that the pipe PID and process handle are still live.
 correlate PID plus process creation time with a trusted launch record and
 verify the app catalog and policy. `UnavailableCatalogSessionAuthority`
 rejects every request; the crate has no positive default, synthetic catalog,
-signed-catalog verifier, production listener, app launcher, or settings
-backend. It provides a one-shot local named-pipe create/connect/authorize
+production catalog lifecycle, app launcher, or settings backend. An opt-in
+signed-catalog verifier exists for development. It provides a one-shot local
+named-pipe create/connect/authorize
 primitive using the service-selected security descriptor.
 
 The peer token query is scoped so `RevertToSelf` runs before authority dispatch.
