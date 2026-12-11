@@ -4,8 +4,9 @@
 //! This crate gathers OS identity from an already-connected pipe and delegates
 //! app/catalog authorization to an injected authority. It never derives an app
 //! identity from a PID, executable path, or user SID by itself. The default
-//! authority denies every session. No listener, frame parser, app launcher,
-//! signed-catalog verifier, or settings backend is provided yet.
+//! authority denies every session. A one-shot accept primitive is provided;
+//! no persistent listener loop, frame parser/dispatcher, app launcher,
+//! signed-catalog verifier, or settings backend exists yet.
 
 use ozmaos_session_contracts::AppSessionContext;
 use std::collections::BTreeSet;
@@ -13,12 +14,22 @@ use std::ffi::OsString;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_TIMEOUT};
-use windows_sys::Win32::Security::{
-    CopySid, GetLengthSid, GetTokenInformation, RevertToSelf, TokenUser, TOKEN_QUERY, TOKEN_USER,
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
-use windows_sys::Win32::System::Pipes::{GetNamedPipeClientProcessId, ImpersonateNamedPipeClient};
+use windows_sys::Win32::Security::{
+    CopySid, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl,
+    IsValidSecurityDescriptor, RevertToSelf, TokenUser, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
+    TOKEN_QUERY, TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SYNCHRONIZE,
+};
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
+};
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetProcessTimes, OpenProcess, OpenProcessToken, OpenThreadToken,
     QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -106,6 +117,10 @@ pub struct AuthorityDenied;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostBoundaryError {
+    InvalidPipeName,
+    InvalidServiceSecurityDescriptor,
+    PipeCreationFailed,
+    PipeConnectFailed,
     InvalidPipeHandle,
     PeerPidUnavailable,
     PeerProcessUnavailable,
@@ -113,6 +128,125 @@ pub enum HostBoundaryError {
     PeerIdentityUnavailable,
     ImpersonationUnavailable,
     AuthorityRejected,
+}
+
+/// Validated caller-selected absolute security descriptor for one pipe
+/// creation. The descriptor and its ACL storage must remain valid and
+/// unchanged through the `CreateNamedPipeW` call.
+pub struct ServicePipeSecurity<'a> {
+    descriptor: &'a mut SECURITY_DESCRIPTOR,
+}
+
+impl<'a> ServicePipeSecurity<'a> {
+    /// Validate an explicit, non-null DACL from service policy.
+    ///
+    /// # Safety
+    /// `descriptor` and any pointers it contains must refer to valid writable
+    /// security descriptor/ACL storage for `'a`; the caller must not mutate or
+    /// free that storage while this wrapper is live. The DACL must be the
+    /// service's intentionally selected policy.
+    pub unsafe fn from_raw_descriptor(
+        descriptor: &'a mut SECURITY_DESCRIPTOR,
+    ) -> Result<Self, HostBoundaryError> {
+        if unsafe { IsValidSecurityDescriptor((descriptor as *mut SECURITY_DESCRIPTOR).cast()) }
+            == 0
+        {
+            return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
+        }
+        let mut present = 0;
+        let mut dacl = null_mut();
+        let mut defaulted = 0;
+        if unsafe {
+            GetSecurityDescriptorDacl(
+                (descriptor as *mut SECURITY_DESCRIPTOR).cast(),
+                &mut present,
+                &mut dacl,
+                &mut defaulted,
+            )
+        } == 0
+            || present == 0
+            || dacl.is_null()
+            || unsafe { IsValidAcl(dacl) } == 0
+        {
+            return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
+        }
+        Ok(Self { descriptor })
+    }
+}
+
+/// A connected pipe whose client has already been authenticated by the
+/// injected authority. The caller may read request frames only after receiving
+/// this value. Dropping it disconnects and closes the pipe instance.
+pub struct AuthorizedPipeConnection {
+    pipe: OwnedPipeHandle,
+    pub session: AuthorizedWindowsSession,
+}
+
+impl AuthorizedPipeConnection {
+    pub fn handle(&self) -> HANDLE {
+        self.pipe.0
+    }
+}
+
+/// Create a local named-pipe instance using an explicit service-selected DACL,
+/// accept one client, and authorize it before returning the handle.
+///
+/// The helper rejects remote clients, requires the first instance, and does
+/// not read pipe data. It never falls back to a default or permissive ACL.
+pub fn create_and_accept_authorized_pipe<A: VerifiedCatalogSessionAuthority>(
+    pipe_name: &str,
+    security: &mut ServicePipeSecurity<'_>,
+    authority: &A,
+) -> Result<AuthorizedPipeConnection, HostBoundaryError> {
+    let wide_name = local_pipe_name(pipe_name)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: (security.descriptor as *mut SECURITY_DESCRIPTOR).cast(),
+        bInheritHandle: 0,
+    };
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            wide_name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            MAX_PIPE_FRAME_BYTES,
+            MAX_PIPE_FRAME_BYTES,
+            0,
+            &attributes,
+        )
+    };
+    if pipe.is_null() || pipe as isize == -1 {
+        return Err(HostBoundaryError::PipeCreationFailed);
+    }
+    let pipe = OwnedPipeHandle(pipe);
+
+    let connected = unsafe { ConnectNamedPipe(pipe.0, null_mut()) } != 0;
+    if !connected && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
+        return Err(HostBoundaryError::PipeConnectFailed);
+    }
+
+    let session = authorize_connected_pipe(pipe.0, authority)?;
+    Ok(AuthorizedPipeConnection { pipe, session })
+}
+
+const MAX_PIPE_FRAME_BYTES: u32 = 64 * 1024;
+
+fn local_pipe_name(name: &str) -> Result<Vec<u16>, HostBoundaryError> {
+    const PREFIX: &str = r"\\.\pipe\";
+    let Some(component) = name.strip_prefix(PREFIX) else {
+        return Err(HostBoundaryError::InvalidPipeName);
+    };
+    if component.is_empty()
+        || component.len() > 240
+        || component.contains(['\\', '/', ':'])
+        || name.contains('\0')
+    {
+        return Err(HostBoundaryError::InvalidPipeName);
+    }
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    wide.push(0);
+    Ok(wide)
 }
 
 /// Obtain the connected pipe client's OS identity, revert impersonation, and
@@ -123,7 +257,7 @@ pub enum HostBoundaryError {
 /// The authority must correlate the process ID and creation time with a
 /// trusted host-owned launch record; the executable path and user SID are not
 /// sufficient proof of app identity.
-pub fn authorize_connected_pipe<A: VerifiedCatalogSessionAuthority>(
+fn authorize_connected_pipe<A: VerifiedCatalogSessionAuthority>(
     pipe: HANDLE,
     authority: &A,
 ) -> Result<AuthorizedWindowsSession, HostBoundaryError> {
@@ -137,14 +271,6 @@ pub fn authorize_connected_pipe<A: VerifiedCatalogSessionAuthority>(
         .map_err(|_| HostBoundaryError::AuthorityRejected)?;
     session.validate()?;
     Ok(session)
-}
-
-/// Fail-closed entry point for hosts that have not installed a verified
-/// catalog/session authority.
-pub fn authorize_connected_pipe_unconfigured(
-    pipe: HANDLE,
-) -> Result<AuthorizedWindowsSession, HostBoundaryError> {
-    authorize_connected_pipe(pipe, &UnavailableCatalogSessionAuthority)
 }
 
 fn peer_identity(pipe: HANDLE) -> Result<WindowsPeerIdentity, HostBoundaryError> {
@@ -313,6 +439,19 @@ impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+struct OwnedPipeHandle(HANDLE);
+
+impl Drop for OwnedPipeHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 as isize != -1 {
+            unsafe {
+                DisconnectNamedPipe(self.0);
+                CloseHandle(self.0);
+            }
         }
     }
 }
