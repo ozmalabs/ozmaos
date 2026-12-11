@@ -31,6 +31,7 @@ pub mod enrollment;
 pub mod enrollment_authority;
 pub mod enrollment_journal;
 pub mod enrollment_revocation;
+pub mod enrollment_revocation_anchor;
 pub mod enrollment_revocation_journal;
 pub mod enrollment_runtime;
 #[path = "model/forced_kernel_status.rs"]

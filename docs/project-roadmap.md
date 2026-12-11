@@ -163,9 +163,15 @@ work, and keep each development result distinct from qualification.
    `48843674070` on `c6047b7`, the Native SDK Windows job passed the native host
    boundary tests, live Named Pipe client/server smoke, Core Dashboard Named
    Pipe smoke, and report validation; the overall run is still in progress.
-   This verifies the impersonation regression on native Windows. The wider 2C
-   Core handler composition remains open. Product ACL checks remain
-   fail-closed. Runs `48834673865`,
+   This verifies the impersonation regression on native Windows. The
+   Windows-to-Core-to-SQLite development route is now composed and covered by
+   focused tests (broker contracts 4/4, Core broker-service 14/14, settings
+   handler 1/1, Windows GNU/Wine 30/30); run `48843674070` predates that full
+   composition, while `48849740590` includes it; its Windows host boundary,
+   live Named Pipe smoke and Windows SDK jobs passed. The development route is
+   complete; production catalog authority, general provider conformance, and
+   qualification remain open. Product ACL checks remain fail-closed. Runs
+   `48834673865`,
    `48835781525`, `48836743256`, and `48836999404` predate the final directory-
    right classifier and `USERPROFILE` selection. The earlier Windows
    failure on `3adbc43` cannot verify this change either.
@@ -187,7 +193,15 @@ work, and keep each development result distinct from qualification.
    root change. Run `48834673865` includes the mapping fix but not that fixture
    root change; `48835781525` includes the ACL diagnostics but still used
    `USERPROFILE`. A subsequent run is required to verify native Windows and
-   the full pipeline with both current fixes.
+   the full pipeline with both current fixes. The latest run, `48849740590` on
+   `f8a2402`, includes the reviewed Windows/Core composition; Windows jobs
+   passed, Core remains in progress, and macOS is queued. Keep this pipeline
+   evidence task separate from the 2B positive READY-to-StatusRead gate, which
+   is the next critical reference-path integration item. The current-schema
+   unavailable-kernel denial report is valid local development evidence, but
+   hosted confirmation and the positive guest report remain open. Continue
+   independent mesh and filesystem work while those gates run; provisional
+   kernel and image inputs are allowed for transitive work.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
    app valid status, pin/revocation/staleness denials, unauthorized profile and
    subscription denials, forced-kernel-unavailable mode, and cross-app/service
@@ -848,7 +862,10 @@ pinned-key verifier for bounded signed revocation snapshots with canonical
 ordering, expiry, sequence rollback checks, and node/key matching. These
 increments improve local recovery and model coverage; they do not qualify
 power-loss behavior, runtime app launching, persistent revocation sequence
-state, or live mesh transport.
+state, or live mesh transport. An opt-in revocation-anchor seam now requires an
+external monotonic store keyed to the pinned signer and exact canonical signed
+snapshot digest; only an in-memory fake exists, so filesystem rollback
+resistance and production revocation authority remain open.
 
 These are foundations, not a completed reference Core. The development runtime
 catalog can populate the durable process-lifetime session registry and has

@@ -139,6 +139,11 @@ impl RevocationJournal {
         self.state.sequence
     }
 
+    /// Exact verifier key bound to this durable journal.
+    pub fn verifier_key_fingerprint(&self) -> [u8; 32] {
+        self.key_fingerprint
+    }
+
     /// Verify a newer snapshot and persist it atomically before exposing the
     /// verified state. A write error leaves both the journal and in-memory
     /// sequence unchanged.

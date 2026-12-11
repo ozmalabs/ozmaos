@@ -2002,17 +2002,21 @@
       ],
       "evidence_paths": [
         "docs/mesh-platform-plan.md",
+        "docs/mesh-phase0-contract-map.json",
         "docs/mesh-enrollment-compatibility-model.md",
         "core/ozmad/src/enrollment.rs",
         "core/ozmad/src/enrollment_authority.rs",
         "core/ozmad/src/mesh_authority_simulator.rs",
         "core/ozmad/src/mesh_enrollment_protocol.rs",
+        "core/ozmad/src/enrollment_revocation_anchor.rs",
+        "core/ozmad/src/enrollment_revocation_journal.rs",
         "core/ozmad/src/lib.rs",
         "/tmp/ozmaos-mesh-revocation-ordering.json"
       ],
       "limitations": [
         "In-process FakeAuthorityTransport, gated to unit tests and the qemu-smoke development feature, verifies persistent node proofs and supplies test-signed grants to the real pinned verifier and durable replay journal; tests cover request/proof tampering, expiry, replay across reopen, signed revocation sequence persistence and rollback rejection. A separate offline development compatibility model signs offers with bounded validity, negotiates the highest common version and capability intersection, and issues a bounded signed credential artifact. Its single-writer private-filesystem journal is scoped to the development issuer and (node_id, request_id), returns the original signed credential for an exact retry, rejects changed-body conflicts and stale requests, and survives reopen using atomic replacement and directory sync. Adversarial tests cover commit/reopen/caller-loss, orphan pre-rename temp, changed-body conflict, stale request, and issuer mismatch. This is local model/durability evidence only; the credential artifact is not a qualified certificate. No network/controller discovery, mutual TLS, production authority key provenance, distributed replay coordination, filesystem rollback resistance, live revocation push, or membership transport is implemented.",
-        "A revoked test grant is rejected before replay-state mutation and can be retried after a newer non-revoking snapshot; report /tmp/ozmaos-mesh-revocation-ordering.json SHA-256 59d851841a81497636f2d5993024f8c90d9003b31c5cafa2771a533ad49aff5. Local simulator/journal evidence only; no live membership transport, production authority, or distributed replay coordination."
+        "A revoked test grant is rejected before replay-state mutation and can be retried after a newer non-revoking snapshot; report /tmp/ozmaos-mesh-revocation-ordering.json SHA-256 59d851841a81497636f2d5993024f8c90d9003b31c5cafa2771a533ad49aff5. Local simulator/journal evidence only; no live membership transport, production authority, or distributed replay coordination.",
+        "An opt-in revocation-anchor adapter seam binds each accepted head to the exact pinned signer fingerprint and SHA-256 of canonical signed snapshot bytes plus signature. The caller verifies signature/validity, atomically advances the anchor, then persists the local journal; an identical-head retry recovers a local commit failure. Three focused tests cover monotonic/identical/conflicting heads, invalid snapshot and anchor-error fail-closed ordering, and recovery after local journal persistence failure. `cargo test -p ozmad enrollment_revocation_anchor --lib` passed 3/3. The refreshed Phase 0 contract map pins the adapter source and retry selector; `scripts/run-mesh-phase0-contract-tests.py` passed 6/6 selectors. Only an in-memory fake exists: no external enforcing implementation, hardware/remote anchor, filesystem rollback resistance, production authority, or wire protocol is provided."
       ]
     },
     {

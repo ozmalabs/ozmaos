@@ -2,8 +2,17 @@
   "map_version": 1,
   "classification": "development-draft",
   "normative_source": "docs/mesh-platform-plan.md",
-  "normative_source_sha256": "07abd000e4cb68630d025741c2ceae2404733f05f4395b928b8dbcfda2d843a4",
+  "normative_source_sha256": "7165a780a4e4b5ba0d5339cfd2315d1699aab5c6bf1eb9dea4b8820b6f79cb33",
   "contracts": [
+    {
+      "id": "revocation-rollback-anchor",
+      "reuse": "local-model-only",
+      "issuer": "external monotonic anchor keyed by the exact pinned revocation signer (adapter not implemented)",
+      "enforcement_point": "RevocationSequenceAnchor::check_and_advance",
+      "implementation_source": "core/ozmad/src/enrollment_revocation_anchor.rs",
+      "test_selector": "identical_head_retry_recovers_when_local_journal_commit_fails",
+      "gap": "Only an in-memory test anchor exists; no external rollback-resistant store or production adapter enforces this contract"
+    },
     {
       "id": "membership-enrollment",
       "reuse": "partial-local-reference",

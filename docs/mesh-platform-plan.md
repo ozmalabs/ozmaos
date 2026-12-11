@@ -263,6 +263,18 @@ The journal still depends on a caller-supplied clock, has no rollback-resistant
 external anchor, and establishes neither live revocation delivery nor
 production trust.
 
+`enrollment_revocation_anchor.rs` now defines an opt-in adapter seam for a
+monotonic external head keyed by the exact pinned signer fingerprint. It binds
+the sequence to SHA-256 over the canonical signed snapshot bytes and signature;
+the anchor must atomically advance, reject lower sequences, and accept an equal
+sequence only for the identical digest. The helper verifies signature and
+validity before touching the anchor, then persists the local journal. A retry
+test proves that an anchor advance followed by local journal failure can recover
+with the identical signed head. Only an in-memory fake is implemented. No
+hardware, remote, rollback-resistant, or production anchor exists, and no live
+revocation feed is connected. The gate remains open until an external adapter
+with the stated atomic semantics is implemented and qualified.
+
 `membership_credential.rs` defines a bounded signed membership credential
 model. At each use, its pinned verifier checks the signature, exact node/key
 pair, scope set, validity window, and current durable revocation snapshot.
