@@ -52,10 +52,13 @@ remain in scope.
 1. **Keep the pipeline green.** The last fully recorded green baseline is hosted
    run `48681172159` on `414a8e8`. Newer run `48699955566` on `1720c3e` passed.
    Run `48702220931` on `166229e` passed. Run `48704925423` on `e8e9185`
-   failed: the Windows/macOS ABI test retained the old 1.11 rejection,
-   and Core rejected stale normative digests after SDK/OzmaFS documentation
-   changed. The expectation and reviewed source hashes are corrected in the
-   current worktree; hosted rerun is pending. Do not claim the branch green.
+   failed on the stale Windows/macOS ABI expectation and normative digests;
+   those were fixed and committed in `2dbce6b`. Run `48706310757` on
+   `2dbce6b` passed the Windows/macOS SDK jobs and family builds but failed in
+   Core because the wire-vector validator still expected only operations
+   30–32. The validator now recognizes canonical ABI 1.11 operations 32–34
+   and regenerates their header projections; direct validation passes.
+   Hosted rerun is pending. Do not claim the branch green.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
@@ -105,7 +108,10 @@ remain in scope.
    `70f50c0` passed the Core lane and uploaded the closed candidate report
    (SHA-256 `640c8096f956478abba03670d496346199ad536eb0451787c4bcfa69b153b06c`,
    `qualification=none`). Keep peer trust, production provenance, and
-   qualification open while advancing with provisional inputs.
+   qualification open while advancing with provisional inputs. A repeatable
+   two-QEMU, two-way quic-go interop lane is wired into Core CI; its first
+   hosted execution and evidence review remain pending. It uses a generated
+   diagnostic trust anchor and remains development-only.
    Model-only selection is not a 2B pass.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
    and adapter work may proceed with provisional or simulated dependencies. Keep

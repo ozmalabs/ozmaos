@@ -12,6 +12,9 @@ on:
       - 'docs/**'
       - 'scripts/*.sh'
       - 'scripts/*.py'
+      - 'scripts/quic-independent-peer/**'
+      - 'scripts/qemu-kernel-quic-independent-peer.sh'
+      - 'scripts/qemu_kernel_quic_independent_peer_report.py'
       - 'scripts/check.sh'
       - '.github/workflows/rust.yml'
   pull_request:
@@ -25,6 +28,9 @@ on:
       - 'docs/**'
       - 'scripts/*.sh'
       - 'scripts/*.py'
+      - 'scripts/quic-independent-peer/**'
+      - 'scripts/qemu-kernel-quic-independent-peer.sh'
+      - 'scripts/qemu_kernel_quic_independent_peer_report.py'
       - 'scripts/check.sh'
       - '.github/workflows/rust.yml'
 
@@ -343,6 +349,18 @@ jobs:
             "$headers" \
             "$(command -v busybox)" \
             "$RUNNER_TEMP/ozmaos-quic-candidate"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.2'
+      - name: Exercise bidirectional kernel and independent quic-go peers in QEMU
+        env:
+          OZMA_QUIC_INTEROP_QEMU_SECONDS: '75'
+          OZMA_QEMU_CPU: max
+        run: |
+          set -euo pipefail
+          scripts/qemu-kernel-quic-independent-peer.sh \
+            "$RUNNER_TEMP/ozmaos-quic-candidate" \
+            "$RUNNER_TEMP/ozmaos-quic-independent-peer"
       - name: Boot a signed runtime app catalog in QEMU
         env:
           OZMA_QEMU_BOOT_SECONDS: '30'
@@ -488,6 +506,14 @@ jobs:
         with:
           name: ozmaos-kernel-quic-candidate-loopback-development-evidence
           path: ${{ runner.temp }}/ozmaos-quic-candidate/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload bidirectional independent QUIC peer evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-kernel-quic-independent-peer-development-evidence
+          path: ${{ runner.temp }}/ozmaos-quic-independent-peer/
           if-no-files-found: warn
           retention-days: 7
       - name: Upload cgroup v2 QEMU evidence

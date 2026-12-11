@@ -77,9 +77,11 @@ Format 1 accepts 1–64 unique origins with no unknown fields, for example:
 Each origin is validated as an origin URL without user information, path,
 query, or fragment. Search paths must be safe absolute paths. Missing
 configuration leaves the routes unavailable; malformed configuration fails
-closed. These routes currently exist as Rust broker operations only: no C ABI
-operation numbers or wire vectors have been assigned, so existing C ABI clients
-cannot call them.
+closed. ABI 1.11 maps these routes as operation 33 (`ozma_fs_http_open`) and
+operation 34 (`ozma_fs_http_search`) through the Unix and Windows Named Pipe
+transports. The shared wire vectors pin both numbers. This exposes the existing
+broker routes to C ABI clients; the host still needs the matching route and
+grant.
 
 This integration does not qualify public HTTPS trust, DNS/egress policy, or
 peer identity; platform trust and hostname verification are configured but
