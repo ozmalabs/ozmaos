@@ -1032,8 +1032,12 @@ synthetic appraisal/authority and physical durability remain unqualified.
   remain open.
 - FS11 now has a bounded Document IR v1 with source revision/digest provenance,
   stable heading, paragraph and rectangular-table blocks, canonical JSON, and
-  a shared digest vector. Three focused tests pass. Format codecs, editor/index
-  integration, and round-trip preservation remain open.
+  a shared digest vector. Restricted Markdown, HTML, ODT and DOCX codecs plus
+  bounded external import adapters are implemented. `NativeEditorOpen` can
+  project the exact persisted revision captured by its authorized lease,
+  follows clean revisions, and rejects dirty buffers. Broker projection
+  access, workspace sources, revision-scoped indexing, broader Office
+  preservation, and round-trip fidelity remain open.
 - FS12 now has a bounded Media IR v1 for typed assets, tracks, time regions,
   source/derivative digests, and explicit privacy metadata. Five focused tests
   cover canonical form, source binding, and non-weakening labels. The labels

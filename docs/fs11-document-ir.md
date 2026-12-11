@@ -104,9 +104,16 @@ not yet expose a document projection route, so runtime clients cannot request
 this adapter through the broker yet. A future SDK-owned operation/contract can
 compose it after the ordinary read authorization gate.
 
+`NativeEditorOpen::document_projection` composes this adapter with an existing
+editor tab. It projects the exact bytes and revision retained by the authorized
+open lease, including after a clean follow to a newer revision, and refuses to
+label an unsaved dirty buffer as persisted source content. The caller supplies
+the trusted provider identifier. This gives an in-process editor integration
+point; it does not expose a broker operation or add read authority.
+
 These codecs preserve only headings, plain text paragraphs, and rectangular
-tables represented by IR v1. There is still no workspace source adapter, editor
-integration, revision-scoped index, comment or
+tables represented by IR v1. There is still no workspace source adapter,
+broker projection route, revision-scoped index, comment or
 tracked-change preservation, or native-format loss detection. The report only
 compares two IR values; it cannot discover features omitted before conversion.
 The vector and tests do not qualify persistence, authorization, or native

@@ -1511,13 +1511,18 @@
         "core/ozmad/src/document_html.rs",
         "core/ozmad/src/document_loss.rs",
         "core/ozmad/src/document_docx.rs",
+        "core/ozmad/src/document_odt.rs",
+        "core/ozmad/src/document_import.rs",
+        "core/ozmad/src/native_editor_open.rs",
+        "core/ozmad/tests/document_import.rs",
         "core/ozmad/Cargo.toml",
         "Cargo.lock"
       ],
       "limitations": [
         "The bounded v1 IR binds source provider/item/revision/digest provenance and stable heading/paragraph/table block IDs. Deterministic Markdown and restricted HTML codecs preserve that metadata, enforce 4 MiB input/output caps, and reject visible edits or noncanonical markup. A restricted DOCX codec exports a deterministic minimal OOXML package and supports `import_subset` for minimal packages with canonical package metadata and plain headings/paragraphs/tables, binding trusted provider/item/revision context to the exact input SHA-256. ZIP parts/expanded data are bounded; extra parts, relationships, unsupported OOXML constructs, and Ozma-export provenance passed to the wrong importer are rejected. Five DOCX tests cover exact roundtrip, external subset import, provenance, unsupported content, and bounds. A content-free IR comparison reports preserved/changed/missing/added block IDs, source provenance, and whether shared blocks retain relative order while ignoring insertions/removals; five tests cover preservation/loss, reordering, and invalid input. Native features omitted before IR conversion remain undetectable.",
-        "This remains a narrow codec subset: ordinary Word packages with styles, numbering, themes, relationships, comments, tracked changes, fields, links, images, lists, formatting beyond IR v1, or merged/layout tables are rejected. ODT codecs, workspace/provider adapters, editor integration, revision-scoped indexing, and native-format fidelity detection remain absent. Local model/interchange evidence does not qualify Office interoperability, persistence, or authorization.",
-        "Restricted external DOCX import now fails closed on unsupported WordprocessingML attributes and unused namespace declarations while retaining the supported xml:space=preserve case. Focused positive and negative tests passed. This is still a narrow codec subset, not general Office interoperability."
+        "This remains a narrow codec subset: ordinary Word packages with styles, numbering, themes, relationships, comments, tracked changes, fields, links, images, lists, formatting beyond IR v1, or merged/layout tables are rejected. Workspace source adapters, broker projection routes, revision-scoped indexing, and native-format fidelity detection remain absent. Local model/interchange evidence does not qualify Office interoperability, persistence, or authorization.",
+        "Restricted external DOCX import now fails closed on unsupported WordprocessingML attributes and unused namespace declarations while retaining the supported xml:space=preserve case. Focused positive and negative tests passed. This is still a narrow codec subset, not general Office interoperability.",
+        "NativeEditorOpen::document_projection now provides an in-process editor integration over the exact bytes and revision captured by its authorized lease, including a clean follow to a newer revision; it rejects dirty buffers before projection. `cargo test -p ozmad native_editor_open --lib` passed 6 tests and `cargo test -p ozmad --test document_import` passed 2. This adds no broker operation or read authority; the caller supplies trusted provider identity."
       ]
     },
     {
