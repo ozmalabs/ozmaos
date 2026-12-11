@@ -149,8 +149,10 @@ remain in scope.
    userspace status provider and does not install the source. A typed development
    policy/source component factory now binds the root-owned policy to the
    authenticated app session and caps revocation freshness; it remains an
-   uninstalled seam until runtime authority, listener composition, and hosted
-   StatusRead execution are available. The source uses one IPv4
+   installed only when the helper feature and policy/source validation both
+   succeed; otherwise the route remains unavailable. This is development-only
+   runtime composition and does not establish production authority or hosted
+   qualification. The source uses one IPv4
    endpoint and client role only. A final pre-delivery hook now rechecks the
    socket lease and fixture revocation with a refreshed Unix clock, rejecting
    clock rollback. The candidate UAPI confirms the stream/datagram flags. A

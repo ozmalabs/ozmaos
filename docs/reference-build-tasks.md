@@ -331,8 +331,9 @@ transitive development; keep qualification evidence separate.
    development policy path when the helper feature is present, but selection
    still leaves the source uninstalled and disables userspace fallback. A typed
    development policy/source factory now validates app-session binding fields
-   and caps revocation freshness, but it is not installed in BrokerServices.
-   The source uses client role with one IPv4 endpoint. A final pre-delivery hook rechecks the lease and
+   and caps revocation freshness. The boxed handler is installed only when the
+   helper feature and both policy/source validations succeed; otherwise forced
+   mode remains unavailable with no userspace fallback. The source uses client role with one IPv4 endpoint. A final pre-delivery hook rechecks the lease and
    fixture revocation with a refreshed Unix clock and rejects clock rollback;
    the candidate UAPI confirms the stream/datagram flag values. A residual
    revocation race remains after the fixture check because there are no

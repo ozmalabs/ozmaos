@@ -1865,7 +1865,9 @@ fn run_supervisor() -> io::Result<()> {
                 )),
                 None => (None, None),
             };
-            let mut status_handler = match load_configured_status_provider(
+            let mut status_handler: Option<
+                Box<dyn ozmad::broker::RequestHandler<ozmad::broker_runtime::RuntimeContext>>,
+            > = match load_configured_status_provider(
                 Path::new(STATUS_PROFILE_CONFIG),
                 unsafe { libc::geteuid() },
             ) {
@@ -1889,7 +1891,7 @@ fn run_supervisor() -> io::Result<()> {
                                 "ozmad-broker: status_provider_classification={}",
                                 handler.provider_classification()
                             );
-                            Some(handler)
+                            Some(Box::new(handler))
                         }
                         Err(error) => {
                             eprintln!("ozmad-broker: status provider config invalid; status route unavailable: {error:?}");
@@ -1918,27 +1920,35 @@ fn run_supervisor() -> io::Result<()> {
                 }
             };
             if let ForcedKernelStatusMode::Kernel { policy_path } = forced_status_mode {
+                // Never retain the ordinary provider while forced mode is
+                // selected; only a successfully composed kernel handler may
+                // replace this fail-closed state.
+                status_handler = None;
                 #[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
-                match ozmad::broker_runtime::load_development_kernel_status_source(
+                match ozmad::broker_runtime::load_development_kernel_status_components(
                     policy_path,
                     unsafe { libc::geteuid() },
-                ) {
-                    Ok(_) => eprintln!(
-                        "ozmad-broker: development kernel status source validated but runtime composition is disabled"
-                    ),
+                )
+                .and_then(|(policy, source)| {
+                    ozmad::forced_kernel_status_broker::ForcedKernelStatusBrokerService::with_source(
+                        policy, source, 300_000,
+                    )
+                }) {
+                    Ok(handler) => {
+                        eprintln!(
+                            "ozmad-broker: forced kernel status handler installed (development-only)"
+                        );
+                        status_handler = Some(Box::new(handler));
+                    }
                     Err(error) => eprintln!(
-                        "ozmad-broker: development kernel status source unavailable: {error:?}"
+                        "ozmad-broker: forced kernel status handler unavailable: {error:?}"
                     ),
                 }
                 #[cfg(not(all(feature = "kernel-quic-helper", target_os = "linux")))]
                 let _ = policy_path;
-                // The runtime source is not composed yet. Selecting kernel
-                // mode therefore disables the ordinary provider and fails
-                // closed instead of silently falling back to userspace.
                 eprintln!(
-                    "ozmad-broker: forced kernel status selected; no authenticated runtime source is composed, denying StatusRead"
+                    "ozmad-broker: forced kernel status selected; userspace fallback is disabled"
                 );
-                status_handler = None;
             }
             let mut public_http_handler = match read_public_http_origins_config(
                 Path::new(PUBLIC_HTTP_ORIGINS_CONFIG),
@@ -2084,7 +2094,7 @@ fn run_supervisor() -> io::Result<()> {
                         >
                     }),
                     status_handler: status_handler.as_mut().map(|handler| {
-                        handler as &mut dyn ozmad::broker::RequestHandler<
+                        handler.as_mut() as &mut dyn ozmad::broker::RequestHandler<
                             ozmad::broker_runtime::RuntimeContext,
                         >
                     }),
