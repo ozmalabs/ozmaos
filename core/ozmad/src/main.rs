@@ -222,6 +222,105 @@ const OZMAFS_PROVIDER_CONFIG: &str = "/etc/ozma/ozmafs-provider.json";
 const MAX_OZMAFS_PROVIDER_CONFIG_BYTES: u64 = 4096;
 const STATUS_PROFILE_CONFIG: &str = "/etc/ozma/status-profile.json";
 const MAX_STATUS_PROFILE_CONFIG_BYTES: u64 = 4096;
+const FORCED_KERNEL_STATUS_CONFIG: &str = "/etc/ozma/forced-kernel-status.json";
+const MAX_FORCED_KERNEL_STATUS_CONFIG_BYTES: u64 = 4096;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForcedKernelStatusConfig {
+    format: u32,
+    mode: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForcedKernelStatusMode {
+    Unavailable,
+    Kernel,
+}
+
+fn read_forced_kernel_status_mode(
+    config_path: &Path,
+    expected_owner_uid: u32,
+) -> io::Result<ForcedKernelStatusMode> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let parent = config_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "forced status config has no parent",
+        )
+    })?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && metadata.uid() == expected_owner_uid
+                && metadata.mode() & 0o022 == 0 => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ForcedKernelStatusMode::Unavailable)
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "forced status config directory is unsafe",
+            ))
+        }
+        Err(error) => return Err(error),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let file = match options.open(config_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ForcedKernelStatusMode::Unavailable)
+        }
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != expected_owner_uid
+        || metadata.mode() & 0o022 != 0
+        || metadata.nlink() != 1
+        || metadata.len() > MAX_FORCED_KERNEL_STATUS_CONFIG_BYTES
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "forced status config must be a bounded owner-only regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_FORCED_KERNEL_STATUS_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FORCED_KERNEL_STATUS_CONFIG_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "forced status config too large",
+        ));
+    }
+    let config: ForcedKernelStatusConfig = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid forced status config: {error}"),
+        )
+    })?;
+    if config.format != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported forced status config format",
+        ));
+    }
+    match config.mode.as_str() {
+        "unavailable" => Ok(ForcedKernelStatusMode::Unavailable),
+        // Selection is intentionally fail-closed until an authenticated
+        // runtime source is composed. It must never fall back to userspace.
+        "kernel" => Ok(ForcedKernelStatusMode::Kernel),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "forced status mode must be unavailable or kernel",
+        )),
+    }
+}
 const GENERATION_MANAGEMENT_CONFIG: &str = "/etc/ozma/generation-management.json";
 const GENERATION_MANAGEMENT_STATE: &str = "/var/lib/ozma/generation-management-v1/receipts.json";
 const MAX_GENERATION_MANAGEMENT_CONFIG_BYTES: u64 = 4096;
@@ -1795,6 +1894,27 @@ fn run_supervisor() -> io::Result<()> {
                     None
                 }
             };
+            let forced_status_mode = match read_forced_kernel_status_mode(
+                Path::new(FORCED_KERNEL_STATUS_CONFIG),
+                unsafe { libc::geteuid() },
+            ) {
+                Ok(mode) => mode,
+                Err(error) => {
+                    eprintln!(
+                        "ozmad-broker: forced status selection rejected; status route unavailable: {error}"
+                    );
+                    ForcedKernelStatusMode::Kernel
+                }
+            };
+            if forced_status_mode == ForcedKernelStatusMode::Kernel {
+                // The runtime source is not composed yet. Selecting kernel
+                // mode therefore disables the ordinary provider and fails
+                // closed instead of silently falling back to userspace.
+                eprintln!(
+                    "ozmad-broker: forced kernel status selected; no authenticated runtime source is composed, denying StatusRead"
+                );
+                status_handler = None;
+            }
             let mut public_http_handler = match read_public_http_origins_config(
                 Path::new(PUBLIC_HTTP_ORIGINS_CONFIG),
                 unsafe { libc::geteuid() },
