@@ -191,6 +191,8 @@ mod development {
         connector: LibquicAuthenticatedKernelConnector<DevelopmentFixtureRevocationAuthority>,
         pending: Option<PendingStatusConnection>,
         last_clock_ms: u64,
+        #[cfg(test)]
+        status_request_attempts: u64,
     }
 
     /// Development-only policy derived from the same root-owned file as the
@@ -298,6 +300,8 @@ mod development {
                 connector,
                 pending: None,
                 last_clock_ms: 0,
+                #[cfg(test)]
+                status_request_attempts: 0,
             })
         }
 
@@ -416,6 +420,10 @@ mod development {
             pending
                 .permit
                 .validate(&pending.lease.peer_spki_sha256(), &current_binding, now_ms)?;
+            #[cfg(test)]
+            {
+                self.status_request_attempts = self.status_request_attempts.saturating_add(1);
+            }
             let snapshot = pending
                 .socket
                 .request_status(&current_binding)
@@ -795,6 +803,14 @@ mod development {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::kernel_quic_lease::{
+            AuthenticatedHandshakeEvidence, AuthenticatedKernelQuicConnector,
+            KernelQuicConnectionLease, KernelQuicRevocationAuthority,
+        };
+        use std::fs::File;
+        use std::net::UdpSocket;
+        use std::os::fd::OwnedFd;
+        use std::time::Duration;
 
         fn source() -> DevelopmentKernelQuicStatusSource {
             let policy = DevelopmentPolicy {
@@ -826,6 +842,7 @@ mod development {
                 ),
                 pending: None,
                 last_clock_ms: 0,
+                status_request_attempts: 0,
             }
         }
 
@@ -845,6 +862,50 @@ mod development {
             }
         }
 
+        fn app(instance: &str, session: &str) -> AppSessionContext {
+            AppSessionContext {
+                app_instance: instance.into(),
+                session: session.into(),
+                owner: format!("owner:{instance}"),
+                artifact_sha256: None,
+                settings: None,
+            }
+        }
+
+        struct TestConnector(AuthenticatedHandshakeEvidence);
+
+        impl AuthenticatedKernelQuicConnector for TestConnector {
+            fn authenticate_socket(
+                &mut self,
+                _: libc::c_int,
+                _: &StatusBinding,
+            ) -> Result<AuthenticatedHandshakeEvidence, BrokerFault> {
+                Ok(self.0.clone())
+            }
+
+            fn check_revocation(
+                &mut self,
+                _: &AuthenticatedHandshakeEvidence,
+                _: &StatusBinding,
+                now_ms: u64,
+            ) -> Result<u64, BrokerFault> {
+                Ok(now_ms)
+            }
+        }
+
+        struct FreshAuthority;
+
+        impl KernelQuicRevocationAuthority for FreshAuthority {
+            fn checked_at_ms(
+                &mut self,
+                _: &[u8; 32],
+                _: &StatusBinding,
+                now_ms: u64,
+            ) -> Result<u64, BrokerFault> {
+                Ok(now_ms)
+            }
+        }
+
         #[test]
         fn mapping_digest_mismatch_is_denied_before_socket_use() {
             let source = source();
@@ -855,6 +916,127 @@ mod development {
             assert_eq!(
                 source.validate_binding(&binding(&"b".repeat(64))),
                 Err(BrokerFault::Denied)
+            );
+        }
+
+        #[test]
+        fn composed_source_rejects_app_and_service_binding_replay_before_status_request() {
+            let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+            peer.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            client.connect(peer.local_addr().unwrap()).unwrap();
+
+            let app_a = app("app-A", "session-A");
+            let peer_spki_sha256 = [0x42; 32];
+            let identity = format!(
+                "spki-sha256:{}",
+                peer_spki_sha256
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            );
+            let pin = identity.strip_prefix("spki-sha256:").unwrap().to_owned();
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            let mut binding_a = binding(DEVELOPMENT_MAPPING_DIGEST);
+            binding_a.attachment_id = app_a.session.clone();
+            binding_a.service_id = "status-service-A".into();
+            binding_a.caller_id = app_a.app_instance.clone();
+            binding_a.trusted_peer_identity = identity.clone();
+            binding_a.trusted_peer_pin_sha256 = pin.clone();
+            binding_a.now_ms = now_ms;
+
+            let evidence = AuthenticatedHandshakeEvidence::test_fixture(
+                peer_spki_sha256,
+                [0x24; 32],
+                "TLS1.3",
+                "ozma-status/1",
+                "server.test",
+            );
+            let mut connector = TestConnector(evidence);
+            let lease = KernelQuicConnectionLease::issue_from_connector(
+                &client,
+                &app_a,
+                &binding_a,
+                now_ms,
+                &mut connector,
+            )
+            .unwrap();
+            let token_a = lease
+                .status_token(&client, &app_a, &binding_a, now_ms)
+                .unwrap();
+            let mut authority = FreshAuthority;
+            let permit = authority
+                .acquire_permit(&peer_spki_sha256, &binding_a, now_ms)
+                .unwrap();
+
+            let mut source = source();
+            source.policy.service_id = binding_a.service_id.clone();
+            source.policy.trusted_peer_identity = identity;
+            source.policy.trusted_peer_pin_sha256 = pin;
+            source.pending = Some(PendingStatusConnection {
+                socket: QuicClientSocket {
+                    file: File::from(OwnedFd::from(client)),
+                    stream_id: 0,
+                },
+                lease,
+                token: token_a.clone(),
+                permit,
+            });
+
+            let app_b = app("app-B", "session-B");
+            let mut binding_b = binding_a.clone();
+            binding_b.attachment_id = app_b.session.clone();
+            binding_b.caller_id = app_b.app_instance.clone();
+            let pending = source.pending.as_ref().unwrap();
+            assert_eq!(
+                pending.lease.authorizes_status_read(
+                    &pending.socket.file,
+                    &app_b,
+                    &binding_b,
+                    now_ms,
+                ),
+                Err(BrokerFault::Denied),
+                "the app A lease must reject app B independently"
+            );
+            assert_eq!(
+                source.snapshot_for(&app_b, &binding_b, Some(&token_a)),
+                Err(BrokerFault::Denied),
+                "app B must not use app A's authenticated lease/token"
+            );
+            assert_eq!(source.status_request_attempts, 0);
+
+            let mut changed_service = binding_a.clone();
+            changed_service.service_id = "status-service-B".into();
+            let pending = source.pending.as_ref().unwrap();
+            assert_eq!(
+                pending.lease.authorizes_status_read(
+                    &pending.socket.file,
+                    &app_a,
+                    &changed_service,
+                    now_ms,
+                ),
+                Err(BrokerFault::Denied),
+                "the app A lease must reject a changed service binding independently"
+            );
+            assert_eq!(
+                source.snapshot_for(&app_a, &changed_service, Some(&token_a)),
+                Err(BrokerFault::Denied),
+                "a changed service binding must fail before StatusRead"
+            );
+            assert_eq!(source.status_request_attempts, 0);
+
+            let mut packet = [0_u8; 256];
+            assert!(
+                matches!(
+                    peer.recv_from(&mut packet),
+                    Err(error)
+                        if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+                ),
+                "no StatusRead datagram may reach the peer after either denial"
             );
         }
     }

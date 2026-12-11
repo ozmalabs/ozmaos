@@ -32,6 +32,25 @@ pub(crate) struct AuthenticatedHandshakeEvidence {
     server_name: String,
 }
 
+#[cfg(test)]
+impl AuthenticatedHandshakeEvidence {
+    pub(crate) fn test_fixture(
+        peer_spki_sha256: [u8; 32],
+        tls_exporter: [u8; 32],
+        tls_version: &str,
+        alpn: &str,
+        server_name: &str,
+    ) -> Self {
+        Self {
+            peer_spki_sha256,
+            tls_exporter,
+            tls_version: tls_version.to_owned(),
+            alpn: alpn.to_owned(),
+            server_name: server_name.to_owned(),
+        }
+    }
+}
+
 /// Trusted connector boundary. Implementations must invoke the patched libquic
 /// handshake with the supplied descriptor itself, then validate revocation
 /// against the returned peer evidence and current root-owned policy. This trait
@@ -433,8 +452,7 @@ impl KernelQuicConnectionLease {
         binding: &StatusBinding,
         now_ms: u64,
     ) -> Result<(), BrokerFault> {
-        if socket_cookie(socket)? != self.socket_cookie
-            || self.attachment_id != app.session
+        if self.attachment_id != app.session
             || self.caller_id != app.app_instance
             || self.owner_id != app.owner
             || self.artifact_sha256 != app.artifact_sha256
@@ -453,6 +471,10 @@ impl KernelQuicConnectionLease {
             || self.alpn != REQUIRED_ALPN
             || self.peer_spki_sha256 == [0; 32]
             || self.tls_exporter == [0; 32]
+        {
+            return Err(BrokerFault::Denied);
+        }
+        if socket_cookie(socket)? != self.socket_cookie
             || self.revocation_checked_at_ms > now_ms
             || now_ms.saturating_sub(self.revocation_checked_at_ms) > binding.max_revocation_age_ms
             || binding.max_revocation_age_ms == 0
@@ -514,8 +536,10 @@ impl KernelQuicStatusToken {
                 &self.peer_spki_sha256,
                 &decode_sha256_pin(&binding.trusted_peer_pin_sha256)?,
             )
-            || now_ms >= self.expires_at_ms
         {
+            return Err(BrokerFault::Denied);
+        }
+        if now_ms >= self.expires_at_ms {
             return Err(BrokerFault::BackendUnavailable);
         }
         Ok(())

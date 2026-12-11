@@ -59,11 +59,12 @@ work, and keep each development result distinct from qualification.
    profile, and independent unauthorized-subscription cases have executable
    development evidence. The latest subscription denial returns typed
    `denied` before peer connection, with zero payload and no fallback. Next,
-   add/finish a composed-source service/caller binding regression, exercise
-   mapping/profile negotiation mismatch and unavailable-kernel denial through
-   the signed app, and diagnose wrong-identity denial only when the run reaches
-   authenticated handshake. Keep the current wrong-identity attempt classified
-   as inconclusive because it failed before a QUIC handshake. Preserve
+   a composed-source regression now proves that app A's lease and token reject
+   app B and a changed service ID before any peer request. Next, exercise
+   mapping/profile mismatch and unavailable-kernel denial through the signed
+   app, and diagnose wrong-identity denial only when the run reaches
+   authenticated handshake. Keep prior wrong-identity attempts classified as
+   inconclusive because they failed before a QUIC handshake. Preserve
    `qualification=none` until production trust/revocation authority,
    authenticated app launch, ordinary image helper integration, and enforcing
    transport provenance exist.
@@ -292,9 +293,10 @@ remain in scope.
    and unauthorized profile `4c0df5928d8ce8347ade02384cc8e8ce50dfe2c250035c713d902d0569f10824`.
    A development mapping sentinel now rejects mutation before socket use, but
    no SDK descriptor negotiation is exercised. The independent
-   unauthorized-subscription case has since been added and locally validated.
-   Continue with composed service/caller binding, negotiated mapping/profile
-   mismatch, and unavailable-kernel denial through the signed app. Production
+   unauthorized-subscription case and composed service/caller binding
+   regression have since been locally validated. Continue with negotiated
+   mapping/profile mismatch and unavailable-kernel denial through the signed
+   app. Production
    authority, live revocation, ordinary image integration, production
    provenance, and 2B qualification remain open.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
