@@ -31,7 +31,7 @@ if [[ -n "$NEGATIVE_CASE" && -z "$CANDIDATE" ]]; then
   echo '2B negative status cases require the candidate bundle' >&2
   exit 2
 fi
-if [[ -n "$NEGATIVE_CASE" && ! "$NEGATIVE_CASE" =~ ^(wrong-pin|wrong-identity|revoked-pin|stale-policy|unauthorized-profile|unauthorized-subscription)$ ]]; then
+if [[ -n "$NEGATIVE_CASE" && ! "$NEGATIVE_CASE" =~ ^(wrong-pin|wrong-identity|revoked-pin|stale-policy|unauthorized-profile|unauthorized-subscription|unavailable-kernel)$ ]]; then
   echo "unsupported OZMA_2B_APP_STATUS_CASE: $NEGATIVE_CASE" >&2
   exit 2
 fi
@@ -216,8 +216,10 @@ if [[ -n "$CANDIDATE" ]]; then
       ;;
   esac
   mkdir -p "$ROOTFS/etc/ozma" "$ROOTFS/lib/modules"
-  cat > "$ROOTFS/etc/ozma/forced-kernel-status.json" <<'CONFIG'
-{"format":1,"mode":"kernel","policy_path":"/etc/ozma/kernel-quic-status.json"}
+  forced_mode=kernel
+  if [[ "$NEGATIVE_CASE" == unavailable-kernel ]]; then forced_mode=kernel-unavailable; fi
+  cat > "$ROOTFS/etc/ozma/forced-kernel-status.json" <<CONFIG
+{"format":1,"mode":"$forced_mode","policy_path":"/etc/ozma/kernel-quic-status.json"}
 CONFIG
   cat > "$ROOTFS/etc/ozma/kernel-quic-status.json" <<POLICY
 {"format":1,"classification":"development-only","qualification":"none","mode":"development-kernel-quic-status","endpoint_ipv4":"192.168.77.2","endpoint_port":4444,"profile":"org.ozma.indicators/1","service_id":"status-peer-development","trusted_peer_identity":"$POLICY_IDENTITY","trusted_server_name":"server.test","trusted_peer_pin_sha256":"$POLICY_PIN","revocation":{"mode":"development-test-fixture","valid_from_ms":$VALID_FROM_MS,"valid_until_ms":$VALID_UNTIL_MS,"revoked_peer_pins_sha256":$REVOKED_PINS}}
@@ -260,7 +262,7 @@ echo status_peer_network_configured=passed
 if [ -f /negative-case ]; then NEGATIVE_CASE="$(/bin/busybox cat /negative-case)"; else NEGATIVE_CASE=""; fi
 case "$NEGATIVE_CASE" in
   wrong-pin|wrong-identity|revoked-pin|stale-policy) OZMA_STATUS_EXPECT_NO_REQUEST=1 /status-server ;;
-  unauthorized-profile|unauthorized-subscription) OZMA_STATUS_EXPECT_NO_CONNECTION=1 /status-server ;;
+  unauthorized-profile|unauthorized-subscription|unavailable-kernel) OZMA_STATUS_EXPECT_NO_CONNECTION=1 /status-server ;;
   *) OZMA_STATUS_MAX_REQUESTS=3 OZMA_STATUS_FLAGS_V1=5 /status-server ;;
 esac
 rc=$?
@@ -738,7 +740,11 @@ if [[ -n "$CANDIDATE" ]]; then
     expected_fault=backend_unavailable
     case "$NEGATIVE_CASE" in unauthorized-profile|unauthorized-subscription|wrong-identity) expected_fault=denied ;; esac
     grep -Fq "ozmaos-2b-app-status-denied case=$NEGATIVE_CASE fault=$expected_fault payload=none" "$QEMU_LOG" || { echo 'catalog-authorized app did not observe the expected empty denial' >&2; cat "$QEMU_LOG" >&2; exit 1; }
-    grep -Fq 'ozmad-broker: forced kernel status handler installed (development-only)' "$QEMU_LOG" || { echo 'forced kernel route was not installed' >&2; exit 1; }
+    if [[ "$NEGATIVE_CASE" == unavailable-kernel ]]; then
+      grep -Fq 'ozmad-broker: forced kernel unavailable-source handler installed (development-only)' "$QEMU_LOG" || { echo 'forced unavailable-source route was not installed' >&2; exit 1; }
+    else
+      grep -Fq 'ozmad-broker: forced kernel status handler installed (development-only)' "$QEMU_LOG" || { echo 'forced kernel route was not installed' >&2; exit 1; }
+    fi
     grep -Fq 'ozmad-broker: forced kernel status selected; userspace fallback is disabled' "$QEMU_LOG" || { echo 'forced mode did not report fallback disabled' >&2; exit 1; }
     if grep -Fq 'ozmad-broker: simulated status provider snapshot accessed by StatusRead request' "$QEMU_LOG"; then
       echo 'userspace status provider was accessed in forced mode' >&2; exit 1
@@ -752,6 +758,10 @@ if [[ -n "$CANDIDATE" ]]; then
         ;;
       unauthorized-subscription)
         grep -Fq 'status_peer_no_connection=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'unauthorized subscription reached the peer' >&2; exit 1; }
+        ;;
+      unavailable-kernel)
+        grep -Fq 'status_peer_no_connection=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'unavailable source sent a peer StatusRead request' >&2; exit 1; }
+        grep -Fq 'ozmad-broker: forced kernel unavailable-source handler installed (development-only)' "$QEMU_LOG" || { echo 'unavailable kernel source was not explicitly composed' >&2; exit 1; }
         ;;
       revoked-pin)
         grep -Fq 'status_peer_handshake=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'revocation case did not authenticate the peer before denial' >&2; exit 1; }
@@ -773,7 +783,11 @@ if [[ -n "$CANDIDATE" ]]; then
         ;;
     esac
   fi
-  grep -Fq 'forced kernel status handler installed (development-only)' "$QEMU_LOG" || { echo 'runtime rejected or did not install root-owned forced status policy' >&2; cat "$QEMU_LOG" >&2; exit 1; }
+  if [[ "$NEGATIVE_CASE" == unavailable-kernel ]]; then
+    grep -Fq 'forced kernel unavailable-source handler installed (development-only)' "$QEMU_LOG" || { echo 'runtime rejected or did not install root-owned unavailable-source policy' >&2; cat "$QEMU_LOG" >&2; exit 1; }
+  else
+    grep -Fq 'forced kernel status handler installed (development-only)' "$QEMU_LOG" || { echo 'runtime rejected or did not install root-owned forced status policy' >&2; cat "$QEMU_LOG" >&2; exit 1; }
+  fi
   python3 - "$ROOTFS/etc/ozma/forced-kernel-status.json" "$ROOTFS/etc/ozma/kernel-quic-status.json" <<'PY'
 import json, os, pathlib, sys
 for item in sys.argv[1:]:
@@ -926,7 +940,11 @@ if candidate is not None:
         "qualification": "none",
         "passed_gate": False,
         "runtime_session": "signed root-catalog-authorized app launched by ozmad; app-session context derived by broker",
-        "runtime_path": "app Unix broker request -> catalog/session authorization -> ForcedKernelStatusBrokerService -> DevelopmentKernelQuicStatusSource -> candidate QUIC peer",
+        "runtime_path": (
+            "app Unix broker request -> catalog/session authorization -> ForcedKernelStatusBrokerService -> UnavailableKernelQuicStatusSource"
+            if negative_case == "unavailable-kernel" else
+            "app Unix broker request -> catalog/session authorization -> ForcedKernelStatusBrokerService -> DevelopmentKernelQuicStatusSource -> candidate QUIC peer"
+        ),
         "candidate_report_sha256": digest(candidate / "kernel-quic-candidate-report.json"),
         "candidate_bundle_validation": os.environ.get("OZMA_2B_CANDIDATE_VALIDATION", "not-validated-by-runner"),
         "peer_log_sha256": digest(out / "2b-status-peer-qemu.log"),
@@ -939,6 +957,7 @@ if candidate is not None:
         peer_expectation = {
             "unauthorized-profile": "no_connection",
             "unauthorized-subscription": "no_connection",
+            "unavailable-kernel": "no_connection",
             "wrong-pin": "connection_attempted_no_status_stream",
             "wrong-identity": "authenticated_handshake_no_status_stream",
             "revoked-pin": "authenticated_handshake_no_status_stream",
@@ -950,6 +969,7 @@ if candidate is not None:
             "failure_stage": {
                 "unauthorized-profile": "broker_profile_authorization",
                 "unauthorized-subscription": "session_capability_authorization",
+                "unavailable-kernel": "authenticated_source_unavailable",
                 "wrong-pin": "authenticated_lease",
                 "wrong-identity": "authenticated_lease",
                 "revoked-pin": "authenticated_lease",
@@ -979,6 +999,10 @@ if candidate is not None:
             "development revocation fixture is not a live authority",
             "negative-case evidence does not establish production authority, provenance, or 2B qualification",
         ]
+        if negative_case == "unavailable-kernel":
+            forced_status["limitations"].append(
+                "authenticated status source was deliberately composed as unavailable for this case"
+            )
     else:
         forced_status["status_sample"] = {"profile": "org.ozma.indicators/1", "generation": 7, "sequence": 19}
         forced_status["limitations"] = [

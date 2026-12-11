@@ -60,10 +60,11 @@ work, and keep each development result distinct from qualification.
    development evidence. The latest subscription denial returns typed
    `denied` before peer connection, with zero payload and no fallback. Next,
    a composed-source regression now proves that app A's lease and token reject
-   app B and a changed service ID before any peer request. Next, exercise
-   mapping/profile mismatch and unavailable-kernel denial through the signed
-   app, and diagnose wrong-identity denial only when the run reaches
-   authenticated handshake. Keep prior wrong-identity attempts classified as
+   app B and a changed service ID before any peer request. A distinct signed-app
+   `unavailable-kernel` mode is implemented and wired to CI; await its retained
+   guest report before counting it as evidence. Then exercise mapping/profile
+   negotiation mismatch and diagnose wrong-identity denial only when the run
+   reaches authenticated handshake. Keep prior wrong-identity attempts classified as
    inconclusive because they failed before a QUIC handshake. Preserve
    `qualification=none` until production trust/revocation authority,
    authenticated app launch, ordinary image helper integration, and enforcing
@@ -294,9 +295,8 @@ remain in scope.
    A development mapping sentinel now rejects mutation before socket use, but
    no SDK descriptor negotiation is exercised. The independent
    unauthorized-subscription case and composed service/caller binding
-   regression have since been locally validated. Continue with negotiated
-   mapping/profile mismatch and unavailable-kernel denial through the signed
-   app. Production
+   regression have since been locally validated. A signed-app unavailable-kernel mode is now wired to CI; its guest report is
+   pending. Continue with negotiated mapping/profile mismatch. Production
    authority, live revocation, ordinary image integration, production
    provenance, and 2B qualification remain open.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,

@@ -59,6 +59,7 @@ fn run() -> io::Result<()> {
             "wrong-pin"
                 | "wrong-identity"
                 | "unauthorized-subscription"
+                | "unavailable-kernel"
                 | "revoked-pin"
                 | "stale-policy"
                 | "unauthorized-profile"

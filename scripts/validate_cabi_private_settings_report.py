@@ -242,6 +242,7 @@ def validate(report_path: Path) -> None:
         expected_cases = {
             "unauthorized-profile": ("denied", "no_connection", "broker_profile_authorization"),
             "unauthorized-subscription": ("denied", "no_connection", "session_capability_authorization"),
+            "unavailable-kernel": ("backend_unavailable", "no_connection", "authenticated_source_unavailable"),
             "wrong-pin": ("backend_unavailable", "connection_attempted_no_status_stream", "authenticated_lease"),
             "wrong-identity": ("denied", "authenticated_handshake_no_status_stream", "authenticated_lease"),
             "revoked-pin": ("backend_unavailable", "authenticated_handshake_no_status_stream", "authenticated_lease"),
@@ -258,6 +259,16 @@ def validate(report_path: Path) -> None:
                 or negative.get("fallback_provider_accessed") is not False):
             raise ValueError("negative forced-kernel status evidence is incomplete")
         markers.append(f"ozmaos-2b-app-status-denied case={case} fault={fault} payload=none")
+        if case == "unavailable-kernel":
+            if forced_status.get("runtime_path") != (
+                "app Unix broker request -> catalog/session authorization -> "
+                "ForcedKernelStatusBrokerService -> UnavailableKernelQuicStatusSource"
+            ):
+                raise ValueError("unavailable-kernel report did not select the unavailable forced source")
+            peer_log_path = bundle_file(root, "2b-status-peer-qemu.log", "peer_log")
+            if (sha256(peer_log_path) != forced_status.get("peer_log_sha256")
+                    or "status_peer_no_connection=passed" not in peer_log_path.read_text(encoding="utf-8", errors="replace")):
+                raise ValueError("unavailable-kernel peer observed a connection or its log changed")
         if case == "unauthorized-subscription":
             if negative.get("requested_profile") != "org.ozma.indicators/1":
                 raise ValueError("unauthorized-subscription must request the authorized profile")

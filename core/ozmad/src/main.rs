@@ -238,6 +238,7 @@ struct ForcedKernelStatusConfig {
 enum ForcedKernelStatusMode {
     Unavailable,
     Kernel { policy_path: std::path::PathBuf },
+    KernelUnavailable { policy_path: std::path::PathBuf },
 }
 
 fn read_forced_kernel_status_mode(
@@ -324,9 +325,17 @@ fn read_forced_kernel_status_mode(
                 )
             })?,
         }),
+        "kernel-unavailable" => Ok(ForcedKernelStatusMode::KernelUnavailable {
+            policy_path: config.policy_path.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "kernel-unavailable mode requires a root-owned policy_path",
+                )
+            })?,
+        }),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "forced status mode must be unavailable or kernel",
+            "forced status mode must be unavailable, kernel, or kernel-unavailable",
         )),
     }
 }
@@ -1942,6 +1951,33 @@ fn run_supervisor() -> io::Result<()> {
                     }
                     Err(error) => eprintln!(
                         "ozmad-broker: forced kernel status handler unavailable: {error:?}"
+                    ),
+                }
+                #[cfg(not(all(feature = "kernel-quic-helper", target_os = "linux")))]
+                let _ = policy_path;
+                eprintln!(
+                    "ozmad-broker: forced kernel status selected; userspace fallback is disabled"
+                );
+            } else if let ForcedKernelStatusMode::KernelUnavailable { policy_path } =
+                forced_status_mode
+            {
+                status_handler = None;
+                #[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+                match ozmad::broker_runtime::load_unavailable_kernel_status_components(
+                    policy_path,
+                    unsafe { libc::geteuid() },
+                )
+                .and_then(|(policy, source)| {
+                    ozmad::forced_kernel_status_broker::ForcedKernelStatusBrokerService::with_source(
+                        policy, source, 300_000,
+                    )
+                }) {
+                    Ok(handler) => {
+                        eprintln!("ozmad-broker: forced kernel unavailable-source handler installed (development-only)");
+                        status_handler = Some(Box::new(handler));
+                    }
+                    Err(error) => eprintln!(
+                        "ozmad-broker: forced kernel unavailable-source handler unavailable: {error:?}"
                     ),
                 }
                 #[cfg(not(all(feature = "kernel-quic-helper", target_os = "linux")))]
