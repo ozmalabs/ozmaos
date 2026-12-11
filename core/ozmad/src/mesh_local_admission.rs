@@ -66,6 +66,7 @@ pub struct LocalAdmissionTime {
 pub enum MeshLocalAdmissionError {
     Membership(MembershipUseError),
     RevocationJournal(RevocationJournalError),
+    ResourceObservation(crate::resource_observation::ResourceObservationError),
     Coordinator(LocalLeaseCoordinatorError),
     ScopeDenied,
     InvalidTrustedContext,
@@ -96,6 +97,11 @@ impl From<RevocationJournalError> for MeshLocalAdmissionError {
 impl From<LocalLeaseCoordinatorError> for MeshLocalAdmissionError {
     fn from(value: LocalLeaseCoordinatorError) -> Self {
         Self::Coordinator(value)
+    }
+}
+impl From<crate::resource_observation::ResourceObservationError> for MeshLocalAdmissionError {
+    fn from(value: crate::resource_observation::ResourceObservationError) -> Self {
+        Self::ResourceObservation(value)
     }
 }
 
@@ -134,6 +140,30 @@ impl MeshLocalAdmission {
             revocations,
             coordinator,
         }
+    }
+
+    /// Verify and commit a signed capacity observation through this
+    /// admission service's lease coordinator. This keeps observation sequence
+    /// and capacity data in the same durable resource graph used by placement;
+    /// callers must still provide the node credential from a trusted source.
+    pub fn ingest_resource_observation(
+        &mut self,
+        credential: &SignedMembershipCredential,
+        observation: &crate::resource_observation::SignedResourceObservation,
+        now: SystemTime,
+        max_age_ms: u64,
+    ) -> Result<(), MeshLocalAdmissionError> {
+        let verified = crate::resource_observation::verify_signed_observation(
+            &self.membership,
+            &self.revocations,
+            credential,
+            observation,
+            now,
+            max_age_ms,
+        )?;
+        self.coordinator
+            .observe_node_sequence(verified.observation, verified.sequence)
+            .map_err(Into::into)
     }
 
     /// Accept and durably persist a signed revocation snapshot for subsequent
@@ -558,6 +588,20 @@ impl MeshWorkloadService {
 
     pub fn held_capacity(&self, node_id: &str) -> Option<ResourceVector> {
         self.admission.held_capacity(node_id)
+    }
+
+    /// Publish a signed local resource observation into the same durable graph
+    /// that its subsequent Submit operations consult for capacity admission.
+    pub fn ingest_resource_observation(
+        &mut self,
+        credential: &SignedMembershipCredential,
+        observation: &crate::resource_observation::SignedResourceObservation,
+        now: SystemTime,
+        max_age_ms: u64,
+    ) -> Result<(), MeshWorkloadError> {
+        self.admission
+            .ingest_resource_observation(credential, observation, now, max_age_ms)?;
+        Ok(())
     }
 
     pub fn submit<B: LocalLeaseBackend>(
@@ -992,6 +1036,7 @@ mod tests {
         ResourceBudgetObservation,
     };
     use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1228,6 +1273,44 @@ mod tests {
         MeshWorkloadService::new(build_service(fixtures, revoked), workloads)
     }
 
+    fn build_observation_workload_service(fixtures: &Fixtures) -> MeshWorkloadService {
+        let revocation_verifier =
+            PinnedRevocationVerifier::new(fixtures.revocation_key.verifying_key().to_bytes())
+                .unwrap();
+        let revocation_path = fixtures.directory.join("observation-revocations.json");
+        let mut revocations = RevocationJournal::open(
+            &revocation_path,
+            unsafe { libc::geteuid() },
+            &revocation_verifier,
+        )
+        .unwrap();
+        if revocations.sequence() == 0 {
+            revocations
+                .accept(
+                    &revocation_verifier,
+                    &signed_revocations(&fixtures.revocation_key, 1, vec![]),
+                    fixtures.now,
+                )
+                .unwrap();
+        }
+        let membership =
+            PinnedMembershipVerifier::new(fixtures.membership_key.verifying_key().to_bytes())
+                .unwrap();
+        let graph = DurableResourceGraphLeaseModel::open(
+            fixtures.directory.join("observation-workload-graph.json"),
+            unsafe { libc::geteuid() },
+            8,
+        )
+        .unwrap();
+        let coordinator = LocalLeaseCoordinator::new(graph);
+        let admission = MeshLocalAdmission::new(membership, revocations, coordinator);
+        let workloads = crate::workload::LocalWorkloadStore::open(
+            fixtures.directory.join("observation-workloads.json"),
+        )
+        .unwrap();
+        MeshWorkloadService::new(admission, workloads)
+    }
+
     fn workload_submit(selected_node_id: &str) -> MeshWorkloadSubmit {
         MeshWorkloadSubmit {
             selected_node_id: selected_node_id.into(),
@@ -1237,6 +1320,154 @@ mod tests {
             backend: crate::workload::BackendKind::Wasm,
             artifact_digest: "a".repeat(64),
         }
+    }
+
+    #[test]
+    fn signed_resource_observation_drives_same_graph_workload_admission_after_reopen() {
+        let fixtures = fixtures();
+        let node_key = SigningKey::from_bytes(&[103; 32]);
+        let identity = EnrollmentIdentity {
+            node_id: NodeId("node-local".into()),
+            public_key_fingerprint: PublicKeyFingerprint(format!(
+                "sha256:{:x}",
+                Sha256::digest(node_key.verifying_key().to_bytes())
+            )),
+        };
+        let now_ms = fixtures.now.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let credential = signed_credential(
+            &fixtures.membership_key,
+            &identity,
+            &[
+                "mesh.resource.publish",
+                "mesh.lease.start",
+                "mesh.lease.stop",
+            ],
+        );
+        let denied_credential = signed_credential(
+            &fixtures.membership_key,
+            &identity,
+            &["mesh.lease.start", "mesh.lease.stop"],
+        );
+        let mut service = build_observation_workload_service(&fixtures);
+        let denied_observation = crate::resource_observation::sign_observation(
+            &node_key,
+            identity.clone(),
+            1,
+            now_ms,
+            ResourceVector {
+                cpu_millis: 100,
+                memory_bytes: 1024,
+                process_count: 8,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            service.ingest_resource_observation(
+                &denied_credential,
+                &denied_observation,
+                fixtures.now,
+                5000,
+            ),
+            Err(MeshWorkloadError::Admission(
+                MeshLocalAdmissionError::ResourceObservation(
+                    crate::resource_observation::ResourceObservationError::ScopeDenied
+                )
+            ))
+        ));
+        service
+            .ingest_resource_observation(&credential, &denied_observation, fixtures.now, 5000)
+            .unwrap();
+        assert_eq!(
+            service.held_capacity("node-local"),
+            Some(ResourceVector {
+                cpu_millis: 100,
+                memory_bytes: 1024,
+                process_count: 8,
+            })
+        );
+        drop(service);
+
+        // Reopen the workload service: signed observation and lease admission
+        // must resolve through one graph journal and retain the same capacity.
+        let mut service = build_observation_workload_service(&fixtures);
+        assert_eq!(
+            service.held_capacity("node-local"),
+            Some(ResourceVector {
+                cpu_millis: 100,
+                memory_bytes: 1024,
+                process_count: 8,
+            })
+        );
+        let mut trusted = context(identity.clone());
+        trusted.request_id = "observation-submit-1".into();
+        let request = MeshWorkloadSubmit {
+            selected_node_id: "node-local".into(),
+            request_id: trusted.request_id.clone(),
+            expected_store_revision: 0,
+            workload_id: WorkloadId::parse("observation-workload-1").unwrap(),
+            backend: crate::workload::BackendKind::Wasm,
+            artifact_digest: "a".repeat(64),
+        };
+        let time = LocalAdmissionTime {
+            now: fixtures.now,
+            now_ms,
+            max_observation_age_ms: 5000,
+        };
+        let mut backend = FakeCgroupBackend::default();
+        assert!(service
+            .submit(&mut backend, &credential, &trusted, request.clone(), time,)
+            .is_err());
+        assert!(backend.started.is_empty());
+
+        let adequate_observation = crate::resource_observation::sign_observation(
+            &node_key,
+            identity,
+            2,
+            now_ms,
+            ResourceVector {
+                cpu_millis: 1000,
+                memory_bytes: 2048,
+                process_count: 16,
+            },
+        )
+        .unwrap();
+        service
+            .ingest_resource_observation(&credential, &adequate_observation, fixtures.now, 5000)
+            .unwrap();
+        let started = service
+            .submit(&mut backend, &credential, &trusted, request.clone(), time)
+            .unwrap();
+        assert!(started.running);
+        assert_eq!(backend.started.len(), 1);
+        let replay = service
+            .submit(&mut backend, &credential, &trusted, request, time)
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(backend.started.len(), 1);
+        let stopped = service
+            .stop(
+                &mut backend,
+                &credential,
+                &trusted,
+                MeshWorkloadStop {
+                    workload_id: WorkloadId::parse("observation-workload-1").unwrap(),
+                    request_id: "observation-stop-1".into(),
+                    expected_workload_revision: started.desired_revision.unwrap(),
+                    time,
+                },
+            )
+            .unwrap();
+        assert!(stopped.observed_stopped);
+        assert_eq!(
+            service.held_capacity("node-local"),
+            Some(ResourceVector {
+                cpu_millis: 1000,
+                memory_bytes: 2048,
+                process_count: 16,
+            })
+        );
+        drop(service);
+        drop(fixtures);
     }
 
     fn admission_time(now: SystemTime, now_ms: u64) -> LocalAdmissionTime {

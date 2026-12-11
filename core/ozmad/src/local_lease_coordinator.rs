@@ -8,8 +8,8 @@
 use crate::native_process::NativeProcessBackend;
 use crate::placement_model::ResourceVector;
 use crate::resource_graph_lease::{
-    DurableResourceGraphLeaseModel, FenceAcknowledgement, FenceCommand, ResourceGraphJournalError,
-    ResourceLease, ResourceLeaseError, ResourceLeaseRequest,
+    DurableResourceGraphLeaseModel, FenceAcknowledgement, FenceCommand, ResourceBudgetObservation,
+    ResourceGraphJournalError, ResourceLease, ResourceLeaseError, ResourceLeaseRequest,
 };
 use crate::workload::{
     effective_requirements, BackendKind, DesiredPhase, ObservedPhase, WorkloadBackend,
@@ -161,6 +161,18 @@ pub struct LocalLeaseCoordinator {
 impl LocalLeaseCoordinator {
     pub fn new(leases: DurableResourceGraphLeaseModel) -> Self {
         Self { leases }
+    }
+
+    /// Commit a verified signed capacity observation through the same durable
+    /// graph that owns placement reservations and fencing state.
+    pub fn observe_node_sequence(
+        &mut self,
+        observation: ResourceBudgetObservation,
+        sequence: u64,
+    ) -> Result<(), LocalLeaseCoordinatorError> {
+        self.leases
+            .observe_node_sequence(observation, sequence)
+            .map_err(Into::into)
     }
 
     /// Persist admission and the idempotency receipt before invoking the

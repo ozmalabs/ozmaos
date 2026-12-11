@@ -10,6 +10,7 @@
 //! development seam, not a production policy or settings backend.
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ozmaos_broker_contracts::{BrokerRequest, Operation, StrictJson, PROTOCOL_VERSION};
 use ozmaos_session_contracts::AppSessionContext;
 use rusqlite::limits::Limit as SqliteLimit;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
@@ -468,19 +469,7 @@ impl AuthorizedPipeConnection {
 }
 
 /// Typed broker faults emitted by the platform-neutral Windows wire adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PipeBrokerFault {
-    InvalidRequest,
-    Denied,
-    Unsupported,
-    Conflict,
-    NotFound,
-    ResourceExhausted,
-    Unavailable,
-    BackendUnavailable,
-    Uncertain,
-}
+pub type PipeBrokerFault = ozmaos_broker_contracts::BrokerFault;
 
 const PRIVATE_SETTINGS_CAPABILITY: &str = "org.ozma.app.settings.private";
 const MAX_SETTINGS_KEY_BYTES: usize = 256;
@@ -2505,6 +2494,159 @@ pub struct PipeRequestFrame {
     pub request_id: String,
     pub operation: u32,
     pub payload: Value,
+}
+
+impl PipeRequestFrame {
+    /// Convert a validated Windows ABI frame into Core's shared broker
+    /// request contract while retaining the authorized session boundary.
+    pub fn canonical_request(
+        &self,
+        session: &AuthorizedWindowsSession,
+    ) -> Result<BrokerRequest, PipeBrokerFault> {
+        session.validate().map_err(|_| PipeBrokerFault::Denied)?;
+        let operation =
+            operation_from_pipe_code(self.operation).ok_or(PipeBrokerFault::Unsupported)?;
+        if !session.allowed_operations.contains(&self.operation)
+            || (matches!(operation, Operation::SettingsGet | Operation::SettingsPut)
+                && !session
+                    .granted_capabilities
+                    .contains(PRIVATE_SETTINGS_CAPABILITY))
+        {
+            return Err(PipeBrokerFault::Denied);
+        }
+        let request = BrokerRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: self.request_id.clone(),
+            operation,
+            payload: StrictJson(self.payload.clone()),
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
+fn operation_from_pipe_code(code: u32) -> Option<Operation> {
+    Some(match code {
+        1 => Operation::Health,
+        2 => Operation::WorkloadSubmit,
+        3 => Operation::WorkloadGet,
+        4 => Operation::WorkloadStop,
+        5 => Operation::SettingsGet,
+        6 => Operation::SettingsPut,
+        7 => Operation::OzmaFsGet,
+        8 => Operation::OzmaFsPut,
+        9 => Operation::OzmaFsOpen,
+        10 => Operation::OzmaFsRead,
+        11 => Operation::OzmaFsRenew,
+        12 => Operation::OzmaFsRelease,
+        13 => Operation::OzmaFsSnapshot,
+        14 => Operation::OzmaFsCommittedFeed,
+        15 => Operation::OzmaFsIndexQuery,
+        16 => Operation::OzmaFsObserve,
+        17 => Operation::OzmaFsWarm,
+        18 => Operation::OzmaFsResidencyRead,
+        19 => Operation::OzmaFsResidencyRelease,
+        20 => Operation::OzmaLogAppend,
+        21 => Operation::OzmaLogTail,
+        22 => Operation::OzmaLogExport,
+        23 => Operation::OzmaFsSessionOpen,
+        24 => Operation::OzmaFsSessionJoin,
+        25 => Operation::OzmaFsSessionPropose,
+        26 => Operation::OzmaFsSessionObserve,
+        27 => Operation::OzmaFsSessionRevoke,
+        28 => Operation::OzmaFsSessionClose,
+        29 => Operation::OzmaFsSessionObservePayloads,
+        30 => Operation::StatusRead,
+        31 => Operation::MappingBootstrap,
+        32 => Operation::OzmaFsResidencyRenew,
+        33 => Operation::OzmaFsHttpOpen,
+        34 => Operation::OzmaFsHttpSearch,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod broker_contract_bridge_tests {
+    use super::*;
+    use ozmaos_session_contracts::{ManifestSettingsLimits, SessionSettingsScope};
+    use serde_json::json;
+
+    fn authorized(capability: bool, operations: &[u32]) -> AuthorizedWindowsSession {
+        AuthorizedWindowsSession {
+            context: AppSessionContext {
+                app_instance: "app-instance-wire".into(),
+                session: "session-wire".into(),
+                owner: "owner-wire".into(),
+                artifact_sha256: None,
+                settings: Some(SessionSettingsScope {
+                    app_id: "org.ozma.wire-app".into(),
+                    namespace: "org.ozma.wire-app.private".into(),
+                    limits: ManifestSettingsLimits {
+                        max_value_bytes: 64,
+                        max_total_bytes: Some(256),
+                    },
+                    instance_continuity_authorized: false,
+                }),
+            },
+            granted_capabilities: if capability {
+                BTreeSet::from([PRIVATE_SETTINGS_CAPABILITY.to_owned()])
+            } else {
+                BTreeSet::new()
+            },
+            allowed_operations: operations.iter().copied().collect(),
+        }
+    }
+
+    #[test]
+    fn named_pipe_settings_frame_becomes_shared_core_request_with_grants_intact() {
+        let session = authorized(true, &[5]);
+        let frame = PipeRequestFrame {
+            request_id: "a".repeat(64),
+            operation: 5,
+            payload: json!({"key":"theme"}),
+        };
+        let request = frame.canonical_request(&session).unwrap();
+        assert_eq!(request.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(request.operation, Operation::SettingsGet);
+        assert_eq!(request.payload, StrictJson(json!({"key":"theme"})));
+    }
+
+    #[test]
+    fn canonical_request_conversion_denies_missing_operation_or_capability() {
+        let frame = PipeRequestFrame {
+            request_id: "b".repeat(64),
+            operation: 5,
+            payload: json!({"key":"theme"}),
+        };
+        assert_eq!(
+            frame.canonical_request(&authorized(true, &[])),
+            Err(PipeBrokerFault::Denied)
+        );
+        assert_eq!(
+            frame.canonical_request(&authorized(false, &[5])),
+            Err(PipeBrokerFault::Denied)
+        );
+    }
+
+    #[test]
+    fn canonical_request_conversion_maps_other_core_operation_and_rejects_unknown_code() {
+        let session = authorized(false, &[31]);
+        let frame = PipeRequestFrame {
+            request_id: "c".repeat(64),
+            operation: 31,
+            payload: json!({"descriptor":true}),
+        };
+        assert_eq!(
+            frame.canonical_request(&session).unwrap().operation,
+            Operation::MappingBootstrap
+        );
+        let mut unknown = frame;
+        unknown.operation = 99;
+        assert_eq!(
+            unknown.canonical_request(&session),
+            Err(PipeBrokerFault::Unsupported)
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]

@@ -53,6 +53,12 @@ class KernelQuicImageLinkReportTests(unittest.TestCase):
         for name, contents in output_data.items():
             (candidate / name).write_text(contents)
 
+        runtime_helper = candidate / "root/libquic/libquic.so.1.0.0"
+        runtime_helper.parent.mkdir(parents=True)
+        runtime_helper.write_bytes(data["libquic.so.1.0.0"])
+        (runtime_helper.parent / "libquic.so.1").symlink_to("libquic.so.1.0.0")
+        (runtime_helper.parent / "libquic.so").symlink_to("libquic.so.1.0.0")
+
         provenance = {
             "candidate_commit": CANDIDATE_COMMIT,
             "kernel_release": "6.8.0-provisional",

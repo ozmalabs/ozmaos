@@ -13,6 +13,7 @@ RUST = ROOT / "sdk/c-abi/src/lib.rs"
 UNIX = ROOT / "sdk/c-abi/src/unix_provider.rs"
 WINDOWS = ROOT / "sdk/c-abi/src/named_pipe_protocol.rs"
 BROKER = ROOT / "core/ozmad/src/broker.rs"
+BROKER_CONTRACTS = ROOT / "contracts/broker/src/lib.rs"
 
 
 def fail(message: str) -> None:
@@ -22,11 +23,17 @@ def fail(message: str) -> None:
 contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
 if contract.get("contract_version") != 1 or contract.get("broker_protocol_version") != 1:
     fail("unsupported contract version")
-for source in (BROKER, UNIX, WINDOWS):
+for source in (BROKER_CONTRACTS, UNIX, WINDOWS):
     text = source.read_text(encoding="utf-8")
     match = re.search(r"(?:pub\(crate\)\s+)?const PROTOCOL_VERSION: u16 = (\d+);", text)
     if not match or int(match.group(1)) != contract["broker_protocol_version"]:
         fail(f"{source.relative_to(ROOT)} protocol version differs from shared vector")
+broker_text = BROKER.read_text(encoding="utf-8")
+if not re.search(
+    r"pub const PROTOCOL_VERSION: u16 = ozmaos_broker_contracts::PROTOCOL_VERSION;",
+    broker_text,
+):
+    fail("Core broker protocol version no longer re-exports the shared broker contract")
 faults = contract.get("faults")
 if not isinstance(faults, dict) or not faults:
     fail("faults must be a non-empty object")

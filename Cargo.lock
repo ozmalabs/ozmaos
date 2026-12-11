@@ -518,6 +518,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "libc",
+ "ozmaos-broker-contracts",
  "ozmaos-session-contracts",
  "quick-xml",
  "rusqlite",
@@ -529,6 +530,14 @@ dependencies = [
  "ureq",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "ozmaos-broker-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -554,6 +563,7 @@ name = "ozmaos-windows-host"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
+ "ozmaos-broker-contracts",
  "ozmaos-session-contracts",
  "rusqlite",
  "serde",

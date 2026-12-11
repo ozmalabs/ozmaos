@@ -37,12 +37,18 @@ SELECTORS = (
     ("fake workload backend lifecycle convergence", "fake_adapter_passes_reusable_lifecycle_conformance"),
     ("mesh broker Submit/Get/Stop composition", "mesh_workload_broker_composes_submit_get_stop"),
     ("mesh broker rejects caller owner and placement", "mesh_workload_broker_rejects_client_supplied_owner_and_placement"),
+    (
+        "signed resource observation feeds shared workload admission graph after reopen",
+        "signed_resource_observation_drives_same_graph_workload_admission_after_reopen",
+    ),
 )
 
 SOURCES = (
     "core/ozmad/src/model/placement_model.rs",
     "core/ozmad/src/mesh_local_admission.rs",
     "core/ozmad/src/mesh_workload_broker.rs",
+    "core/ozmad/src/resource_observation.rs",
+    "core/ozmad/src/local_lease_coordinator.rs",
     "core/ozmad/src/model/resource_graph_lease.rs",
     "core/ozmad/src/workload.rs",
     "core/ozmad/src/workload_service.rs",
@@ -51,6 +57,7 @@ SOURCES = (
 LIMITATIONS = [
     "A local selector now connects deterministic ranking to local-only admission and rechecks membership plus durable local capacity. This is a model/fake-backend seam, not production launch integration or remote target dispatch.",
     "A typed broker RequestHandler adapter composes mesh Submit/Get/Stop with the local membership/lease/workload saga; its policy consumes an already-authorized context, and fake-backend tests reject client-supplied owner/placement. It is not wired to the production listener or remote controller.",
+    "A signed resource observation is now verified and committed through the same LocalLeaseCoordinator graph used by MeshWorkloadService admission. Local fixture evidence covers publish-scope denial, graph reopen, insufficient-capacity denial before backend start, updated signed capacity, exact Submit replay, and Stop release. The source and backend remain local fixtures; this does not wire a production observation source or activate the mesh broker route.",
     "There is no remote placement coordinator, authenticated transport, distributed lease issuer, or backend-enforced fencing.",
     "Workload lifecycle cases use fake/local backends and do not qualify production cgroup, OCI, VM, WASM, or cross-platform isolation.",
 ]

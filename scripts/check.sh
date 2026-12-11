@@ -58,6 +58,7 @@ python3 -m unittest scripts/test_kernel_module_probe_report.py -v
 echo '== Validate provisional 2K image/module report linkage =='
 python3 -m unittest discover -s scripts -p 'test_kernel_image_module_link_report.py' -v
 echo '== Validate provisional QUIC module linkage into signed UKI payloads =='
+python3 -m unittest discover -s scripts -p 'test_qemu_kernel_quic_candidate_report.py' -v
 python3 -m unittest discover -s scripts -p 'test_kernel_quic_image_link_report.py' -v
 
 echo '== Validate pinned generation-management contract and handoff vector =='

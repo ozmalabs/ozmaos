@@ -5,8 +5,8 @@
 //! must provide an authorizer that binds peer credentials to current policy
 //! before a handler can observe a request.
 
-use serde::{de, Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Number, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
@@ -14,190 +14,12 @@ use std::os::unix::net::UnixStream;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
-pub const PROTOCOL_VERSION: u16 = 1;
-pub const MAX_FRAME_BYTES: usize = 64 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PeerCredentials {
-    pub pid: u32,
-    pub uid: u32,
-    pub gid: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Operation {
-    Health,
-    StatusRead,
-    MappingBootstrap,
-    WorkloadSubmit,
-    WorkloadGet,
-    WorkloadStop,
-    MeshWorkloadSubmit,
-    MeshWorkloadGet,
-    MeshWorkloadStop,
-    SettingsGet,
-    SettingsPut,
-    GenerationManagementReconcile,
-    GenerationManagementInspect,
-    GenerationManagementCancel,
-    GenerationManagementRelease,
-    OzmaFsGet,
-    OzmaFsPut,
-    OzmaFsOpen,
-    OzmaFsRead,
-    OzmaFsRenew,
-    OzmaFsRelease,
-    OzmaFsSnapshot,
-    OzmaFsCommittedFeed,
-    OzmaFsIndexQuery,
-    OzmaFsObserve,
-    OzmaFsWarm,
-    OzmaFsResidencyRead,
-    OzmaFsResidencyRelease,
-    OzmaFsResidencyRenew,
-    OzmaFsHttpOpen,
-    OzmaFsHttpSearch,
-    OzmaFsEntryLookup,
-    OzmaFsEntryFeed,
-    OzmaLogAppend,
-    OzmaLogTail,
-    OzmaLogExport,
-    OzmaFsSessionOpen,
-    OzmaFsSessionJoin,
-    OzmaFsSessionPropose,
-    OzmaFsSessionObserve,
-    OzmaFsSessionObservePayloads,
-    OzmaFsSessionRevoke,
-    OzmaFsSessionClose,
-}
-
-/// JSON payload that rejects duplicate object keys at every depth. Request
-/// handlers still validate operation-specific shape and size constraints.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct StrictJson(pub Value);
-
-impl<'de> Deserialize<'de> for StrictJson {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct StrictJsonVisitor;
-
-        impl<'de> de::Visitor<'de> for StrictJsonVisitor {
-            type Value = StrictJson;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("JSON without duplicate object keys")
-            }
-
-            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::Bool(value)))
-            }
-
-            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::Number(Number::from(value))))
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::Number(Number::from(value))))
-            }
-
-            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                Number::from_f64(value)
-                    .map(Value::Number)
-                    .map(StrictJson)
-                    .ok_or_else(|| E::custom("invalid JSON number"))
-            }
-
-            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::String(value.to_owned())))
-            }
-
-            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::String(value)))
-            }
-
-            fn visit_none<E>(self) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::Null))
-            }
-
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(StrictJson(Value::Null))
-            }
-
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: de::SeqAccess<'de>,
-            {
-                let mut values = Vec::new();
-                while let Some(value) = sequence.next_element::<StrictJson>()? {
-                    values.push(value.0);
-                }
-                Ok(StrictJson(Value::Array(values)))
-            }
-
-            fn visit_map<A>(self, mut object: A) -> Result<Self::Value, A::Error>
-            where
-                A: de::MapAccess<'de>,
-            {
-                let mut values = Map::new();
-                while let Some((key, value)) = object.next_entry::<String, StrictJson>()? {
-                    if values.contains_key(&key) {
-                        return Err(de::Error::custom("duplicate JSON object key"));
-                    }
-                    values.insert(key, value.0);
-                }
-                Ok(StrictJson(Value::Object(values)))
-            }
-        }
-
-        deserializer.deserialize_any(StrictJsonVisitor)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BrokerRequest {
-    pub protocol_version: u16,
-    pub request_id: String,
-    pub operation: Operation,
-    pub payload: StrictJson,
-}
-
-impl BrokerRequest {
-    pub fn validate(&self) -> Result<(), BrokerFault> {
-        if self.protocol_version != PROTOCOL_VERSION
-            || self.request_id.is_empty()
-            || self.request_id.len() > 128
-            || !self
-                .request_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        {
-            return Err(BrokerFault::InvalidRequest);
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BrokerFault {
-    InvalidRequest,
-    Denied,
-    Unsupported,
-    Conflict,
-    NotFound,
-    ResourceExhausted,
-    Unavailable,
-    BackendUnavailable,
-    Uncertain,
-}
+pub use ozmaos_broker_contracts::{
+    BrokerFault, BrokerRequest, Operation, PeerCredentials, RequestAuthorizer, RequestHandler,
+    StrictJson,
+};
+pub const PROTOCOL_VERSION: u16 = ozmaos_broker_contracts::PROTOCOL_VERSION;
+pub const MAX_FRAME_BYTES: usize = ozmaos_broker_contracts::MAX_FRAME_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -205,30 +27,6 @@ struct BrokerResponse {
     protocol_version: u16,
     request_id: String,
     result: Result<Value, BrokerFault>,
-}
-
-/// Authority supplied by a policy component after examining the kernel peer
-/// credentials and request. Keep app/session identity out of request payloads.
-pub trait RequestAuthorizer {
-    type Context;
-
-    /// Check whether this kernel peer is eligible to use the broker before
-    /// reading a request frame. Implementations with peer-bound sessions
-    /// should reject unknown UID/PID bindings here. This does not authorize an
-    /// operation; `authorize` must still check the request after parsing it.
-    fn preflight(&mut self, _peer: PeerCredentials) -> Result<(), BrokerFault> {
-        Ok(())
-    }
-
-    fn authorize(
-        &mut self,
-        peer: PeerCredentials,
-        request: &BrokerRequest,
-    ) -> Result<Self::Context, BrokerFault>;
-}
-
-pub trait RequestHandler<C> {
-    fn handle(&mut self, context: &C, request: &BrokerRequest) -> Result<Value, BrokerFault>;
 }
 
 /// Serve one request on an already accepted Linux Unix-domain stream.

@@ -2,7 +2,7 @@
   "map_version": 1,
   "classification": "development-draft",
   "normative_source": "docs/mesh-platform-plan.md",
-  "normative_source_sha256": "080e1b4033cbb26934d6c39c9a310906bd3c18219ddb7d827e4d87c160f7ef1c",
+  "normative_source_sha256": "6ca72bae965d3322154fc23d21cc694c6bfa4784a4b788fccffb1ad31a8ea41f",
   "contracts": [
     {
       "id": "membership-enrollment",
@@ -24,12 +24,12 @@
     },
     {
       "id": "resource-observations",
-      "reuse": "local-contract-only",
-      "issuer": "observing-node-key",
-      "enforcement_point": "local-observation-ingestor",
-      "implementation_source": "core/ozmad/src/resource_observation.rs",
-      "test_selector": "stale_foreign_key_and_missing_scope_are_denied_without_capacity_mutation",
-      "gap": "No remote observation carrier or mesh-wide identity/revocation authority"
+      "reuse": "partial-local-reference",
+      "issuer": "node-signing-key bound to a pinned membership credential and accepted revocation head",
+      "enforcement_point": "MeshWorkloadService::ingest_resource_observation and its shared LocalLeaseCoordinator graph",
+      "implementation_source": "core/ozmad/src/mesh_local_admission.rs",
+      "test_selector": "signed_resource_observation_drives_same_graph_workload_admission_after_reopen",
+      "gap": "No production observation feed/source, mesh-wide identity authority, remote transport, or distributed capacity admission; the runtime route remains disabled"
     },
     {
       "id": "exclusive-resource-lease",

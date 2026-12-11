@@ -47,25 +47,33 @@ Continue using provisional kernel and image inputs for transitive development.
 Do not let a missing production kernel, image, or authority block unrelated
 work, and keep each development result distinct from qualification.
 
-1. **Finish and record current pipeline runs.** At `a82e75d`, local
-   `scripts/check.sh` passed, including 562 Core library tests, workspace
-   tests and Clippy, focused report/conformance checks, and provisional musl
-   builds. Since that checkpoint, the provisional 0B/2K signed-UKI linkage
-   report and fixture-only Linux storage discovery suite were added; the full
-   `scripts/check.sh` passed again with both sets of checks included. The
-   storage report is `/tmp/ozmaos-storage-discovery-2026-12-12.json` (SHA-256
-   `a69e7ab33bcdf4e7735409cdd56eb8de0500b89536bab5952b142f1581d96e70`), and
-   the provisional QUIC-to-UKI report is `/tmp/ozmaos-0b-quic-uki-payload-2026-12-12-rerun/kernel-quic-uki-link-report.json`
+1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
+   with the target-neutral broker crate, mesh observation-to-admission path,
+   closed QUIC library-alias checks, signed-UKI link report tests, and fixture
+   storage suite included. The storage report is
+   `/tmp/ozmaos-storage-discovery-2026-12-12.json` (SHA-256
+   `a69e7ab33bcdf4e7735409cdd56eb8de0500b89536bab5952b142f1581d96e70`); the
+   mesh report is `/tmp/ozmaos-mesh-placement-conformance-2026-12-12.json`
+   (SHA-256 `ae3b5485d3d8f7f0dc91b1a8b201993ec380eaba8615b5e7cf00463bbfcb2984`);
+   and the provisional QUIC-to-UKI report is
+   `/tmp/ozmaos-0b-quic-uki-payload-2026-12-12-rerun/kernel-quic-uki-link-report.json`
    (SHA-256 `e2fda14422bc52e5883e6d02a5e84f053990d96407d8e886282c3f3dcfba9077`).
-   Feature-gated 2B Clippy and focused mapping tests also passed. Hosted run
-   `48810390086` was queued for pushed commit `bd45edd`. The preceding run
-   `48806760174` on `a82e75d` had passed family SDK conformance, Core Dashboard
-   Windows build, and macOS SDK; its native Windows host-boundary test failed
-   while its Core job was still running at the latest poll. The Windows failure
-   log is unavailable until that run completes. Record its final Core result,
-   inspect and repair the Windows failure, and retain the new run's results
-   before calling this a green hosted baseline. Earlier run IDs below are
-   historical pipeline evidence, not the current run.
+   The full local check, including workspace tests/Clippy, feature-gated
+   provisional builds, and all focused conformance steps, passed.
+
+   Hosted run `48806760174` on `a82e75d` remains in progress. Family SDK, Core
+   Dashboard Windows build, and macOS jobs passed; native Windows host-boundary
+   tests failed. Its 2B feature-gated mapping test also failed before the
+   no-common-profile guest step now running. Exact logs remain unavailable
+   until the run ends. Local reproduction found the test linker could not find
+   `-lquic`: the candidate root had only the versioned SONAME. The candidate
+   builder now creates and validates an unversioned `libquic.so` symlink, and
+   the closed candidate report records both aliases. The three CI selectors
+   pass locally with the alias; this fix is not in the two already-started runs.
+   Runs `48810390086` (`bd45edd`) and `48810564361` (`9a54b11`) are also active;
+   both repeat the earlier native Windows failure. Retrieve the completed
+   failure logs, confirm the alias repair in a new hosted run, and retain final
+   Core and guest-report outcomes before calling the hosted baseline green.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
    app valid status, pin/revocation/staleness denials, unauthorized profile and
    subscription denials, forced-kernel-unavailable mode, and cross-app/service
@@ -77,11 +85,12 @@ work, and keep each development result distinct from qualification.
    `RuntimeAuthorizer` and `SessionRegistry` enforce the per-app operation grant
    before handler dispatch. Unit cases cover full mapping READY, no-common
    profile without activation, disabled/enabled host mapping capability, and a
-   session granted MappingBootstrap but denied StatusRead. The new signed-app
-   `mapping-no-common-profile` QEMU case exercises a synthetic protocol
-   response through the real broker session and requires `StatusRead` denial
-   before the status peer; it does not claim carrier negotiation. Retain its
-   hosted report. A positive signed-app QEMU path is now wired to complete
+   session granted MappingBootstrap but denied StatusRead. The signed-app
+   `mapping-no-common-profile` QEMU case is running in hosted run `48806760174`;
+   retain and validate its report when the job finishes. It exercises a
+   synthetic protocol response through the real broker session and requires
+   `StatusRead` denial before the status peer; it does not claim carrier
+   negotiation. A positive signed-app QEMU path is now wired to complete
    OFFER/SELECT/CONFIRM/READY and then read status through the same session;
    its report validator requires the SDK descriptor digest, peer delivery, and
    explicit synthetic responder/no-carrier-negotiation limits. Hosted guest
@@ -111,9 +120,17 @@ work, and keep each development result distinct from qualification.
    entries, so native Windows execution remains required. SQLite still reopens
    by path, leaving a replacement race between validation and open; a
    handle-relative VFS or stronger service-owned path lifecycle remains open.
-   Trusted catalog/service configuration lifecycle, process/storage adapters,
-   and physical power-loss qualification also remain open. WAL and Wine tests
-   do not establish power-loss durability.
+   Core and the Windows host now share a target-neutral broker-contract crate,
+   and Windows pipe frames convert to canonical requests only after preserving
+   the authorized session's operation/settings grants. Twenty-one Windows
+   host tests passed under Wine. The conversion stops before Core handler
+   dispatch: `ozmad` still has 426 Unix-platform build errors for a Windows
+   target, Core services use concrete `PrivateSettingsStore`, and Core runtime
+   context lacks the Windows grants. Next, factor an authorized shared request
+   context and settings provider/route, then exercise a native Windows pipe to
+   Core SQLite roundtrip. Trusted catalog/service configuration lifecycle,
+   process/storage adapters, and physical power-loss qualification also remain
+   open. WAL and Wine tests do not establish power-loss durability.
 4. **Progress 0B/2K as transitive development work.** Local QEMU now links the
    experimental candidate QUIC module's runtime evidence to its exact kernel
    and module bytes packaged in Secure Boot A/B/recovery UKIs. The closed report
@@ -124,11 +141,16 @@ work, and keep each development result distinct from qualification.
    image guests, and the runtime peer remains a same-guest PSK fixture. Continue
    with reproducible provisional inputs; do not wait for a production kernel
    tuple or treat module load as transport qualification.
-5. **Run independent project tracks concurrently.** Continue OzmaFS/storage,
-   build-family and SDK conformance, workload lifecycle, mesh/placement, and
-   adapter work against local or simulated boundaries where needed. For each
-   slice, implement an executable vertical path, retain a report, update its
-   owning plan and ledger, and state unresolved provider/authority limits.
+5. **Run independent project tracks concurrently.** The Linux storage slice
+   now runs 16 fixture selectors, including two-sample device-rate derivation;
+   it inspects no host storage and does not claim quota or production observer
+   behavior. Mesh workload observation ingest now verifies signed capacity and
+   commits through the same durable graph used by Submit. A 15-selector reopen
+   report covers scope denial, low-capacity denial before backend effects,
+   capacity update, exact replay, and Stop release. This uses test credentials
+   and a fake local backend; main still leaves mesh runtime admission disabled.
+   Continue SDK/provider adapters, multi-node mesh, workload backends, and other
+   unblocked project tracks with explicit local/simulated limits.
 6. **Promote only with named qualification evidence.** After development
    integration, close production boot/update authority, provider semantics,
    transport trust/revocation, platform adapters, and physical-profile gates
@@ -383,7 +405,7 @@ fallback recovery and a test-signed boot claim, in one repeatable run. Full 3B
 remains blocked until 2B forced-kernel transport and 2C native Windows provider
 pass; do not claim the full gate from the local sub-slice.
 
-### 0B and 2C execution checkpoint (2026-12-11)
+### 0B and 2C execution checkpoint (2026-12-12)
 
 The status broker now has static, simulated-development, and unavailable
 snapshot providers. QEMU development evidence must select and report the
@@ -419,10 +441,22 @@ buffers. Dispatch receives the request ID and deadline; synchronous authority
 and dispatch callbacks cannot be preempted, and the exchange sends no late
 response. The listener polls accepts until shutdown or a caller deadline,
 reuses the injected authority, and continues after connection-level denials or
-timeouts. Windows GNU/MSVC compile checks and GNU Clippy pass locally. There is
-still no Core runtime bridge, production catalog authority, catalog lifecycle,
-or settings backend. The opt-in signed development catalog verifier does not
-establish production key provisioning or 2C conformance.
+timeouts. Windows GNU/MSVC compile checks and GNU Clippy pass locally. The new
+`ozmaos-broker-contracts` crate is shared by Core and the Windows host: Core's
+existing broker module re-exports its target-neutral operation, request, strict
+JSON, fault, credential, authorizer, and handler contracts. The Windows pipe
+frame now converts to a canonical request only after checking the authorized
+session's operation and settings grants. Three contract tests, 20 Core broker
+tests, Windows GNU target checks and test-executable build, and three conversion
+tests under Wine pass. This does not yet call Core's handler. The attempted
+Windows `ozmad` library build still encounters 426 Unix-platform errors; Core's
+`BrokerServices` still depends on concrete `PrivateSettingsStore`, and its
+runtime context does not preserve Windows grants. Next, introduce a shared
+authorized request context and settings provider interface, then route a
+Windows-originated settings request through Core and SQLite without dropping
+any session grant. The Windows app host also lacks production catalog
+authority/lifecycle; this contract extraction does not establish production
+key provisioning or 2C conformance.
 
 ## Current project status (2026-12-11)
 
@@ -1010,16 +1044,18 @@ synthetic appraisal/authority and physical durability remain unqualified.
   `MeshLocalAdmission` for use-time checks. Host tests cover route isolation,
   config safety, signature/identity/expiry/revocation failures, and the existing
   submit/get/stop saga. Production `main` still supplies no mesh handler because
-  it lacks a mesh lease coordinator and trusted runtime observation source.
-  Signed observation verification and persistence exist in
-  `ResourceObservationIngestor`, but runtime integration needs one ownership
-  path for the durable resource graph: the ingestor and `LocalLeaseCoordinator`
-  currently own separate graph handles, so adding a second live writer risks
-  journal contention and inconsistent placement state. Make graph ownership
-  shareable or add one coordinator that serializes observation ingest and lease
-  operations before wiring a development source. Until then mesh workload
-  runtime stays unavailable. The local pins do not establish authority
-  provenance or revocation-feed transport.
+  it lacks a root-owned mesh observation source. `MeshWorkloadService` can now
+  verify signed resource capacity and persist its sequence through the same
+  `LocalLeaseCoordinator` graph used by Submit, eliminating the separate-writer
+  seam. A focused reopen path covers publish-scope denial, insufficient
+  capacity before backend effects, updated capacity, exact Submit replay, and
+  Stop release. The 15-selector local report is
+  `/tmp/ozmaos-mesh-placement-conformance-2026-12-12.json` (SHA-256
+  `ae3b5485d3d8f7f0dc91b1a8b201993ec380eaba8615b5e7cf00463bbfcb2984`). It
+  uses test credentials and a fake backend. Production `main` still supplies no
+  mesh handler or observation source; local pins do not establish authority
+  provenance, revocation-feed delivery, remote coordination, distributed
+  fencing, or workload isolation.
 - The 3B settings-continuity QEMU slice now runs a signed app through status
   read, seeded private settings, a trial-B write whose reply is left unread,
   fallback-A read and exact receipt replay, and a recovery read. Continuity

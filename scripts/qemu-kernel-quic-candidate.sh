@@ -163,6 +163,10 @@ ln -s busybox "$OUT/root/bin/sh"
 install -m 0755 "$OUT/inputs/func_test" "$OUT/root/bin/func_test"
 install -m 0644 "$OUT/inputs/libquic.so.1.0.0" "$OUT/root/libquic/libquic.so.1.0.0"
 ln -s libquic.so.1.0.0 "$OUT/root/libquic/libquic.so.1"
+# Rust's native `-lquic` linker lookup requires the unversioned development
+# alias, while the runtime loader uses the SONAME link above.
+ln -s libquic.so.1.0.0 "$OUT/root/libquic/libquic.so"
+test "$(readlink "$OUT/root/libquic/libquic.so")" = libquic.so.1.0.0
 install -m 0644 "$OUT/inputs/udp_tunnel.ko" "$OUT/root/udp_tunnel.ko"
 install -m 0644 "$OUT/inputs/ip6_udp_tunnel.ko" "$OUT/root/ip6_udp_tunnel.ko"
 install -m 0644 "$OUT/inputs/quic.ko" "$OUT/root/quic.ko"

@@ -99,6 +99,51 @@ pub struct ResourceObservationIngestor {
     graph: DurableResourceGraphLeaseModel,
 }
 
+/// Verified observation data ready to commit into the same durable resource
+/// graph that performs placement and lease admission.
+pub(crate) struct VerifiedResourceBudgetObservation {
+    pub observation: ResourceBudgetObservation,
+    pub sequence: u64,
+}
+
+/// Verify signed node capacity without selecting a separate journal. Runtime
+/// admission can use this result to commit through its existing lease
+/// coordinator, keeping observations and reservations under one graph owner.
+pub(crate) fn verify_signed_observation(
+    membership_verifier: &PinnedMembershipVerifier,
+    revocations: &RevocationJournal,
+    membership: &SignedMembershipCredential,
+    observation: &SignedResourceObservation,
+    now: SystemTime,
+    max_age_ms: u64,
+) -> Result<VerifiedResourceBudgetObservation, ResourceObservationError> {
+    if max_age_ms == 0 || max_age_ms > MAX_FRESHNESS_WINDOW_MS {
+        return Err(ResourceObservationError::Malformed);
+    }
+    observation.verify_node_signature()?;
+    let verified = membership_verifier
+        .verify_for_use(membership, &observation.identity, revocations, now)
+        .map_err(ResourceObservationError::Membership)?;
+    if !verified.scopes().contains(PUBLISH_SCOPE) {
+        return Err(ResourceObservationError::ScopeDenied);
+    }
+    let now_ms = unix_millis(now)?;
+    if observation.observed_at_unix_ms > now_ms {
+        return Err(ResourceObservationError::FutureObservation);
+    }
+    if now_ms - observation.observed_at_unix_ms > max_age_ms {
+        return Err(ResourceObservationError::StaleObservation);
+    }
+    Ok(VerifiedResourceBudgetObservation {
+        observation: ResourceBudgetObservation {
+            node_id: observation.identity.node_id.0.clone(),
+            budget: observation.budget,
+            observed_at_ms: observation.observed_at_unix_ms,
+        },
+        sequence: observation.sequence,
+    })
+}
+
 impl ResourceObservationIngestor {
     pub fn new(
         membership: PinnedMembershipVerifier,
@@ -121,33 +166,16 @@ impl ResourceObservationIngestor {
         now: SystemTime,
         max_age_ms: u64,
     ) -> Result<(), ResourceObservationError> {
-        if max_age_ms == 0 || max_age_ms > MAX_FRESHNESS_WINDOW_MS {
-            return Err(ResourceObservationError::Malformed);
-        }
-        observation.verify_node_signature()?;
-        let verified = self
-            .membership
-            .verify_for_use(membership, &observation.identity, &self.revocations, now)
-            .map_err(ResourceObservationError::Membership)?;
-        if !verified.scopes().contains(PUBLISH_SCOPE) {
-            return Err(ResourceObservationError::ScopeDenied);
-        }
-        let now_ms = unix_millis(now)?;
-        if observation.observed_at_unix_ms > now_ms {
-            return Err(ResourceObservationError::FutureObservation);
-        }
-        if now_ms - observation.observed_at_unix_ms > max_age_ms {
-            return Err(ResourceObservationError::StaleObservation);
-        }
+        let verified = verify_signed_observation(
+            &self.membership,
+            &self.revocations,
+            membership,
+            observation,
+            now,
+            max_age_ms,
+        )?;
         self.graph
-            .observe_node_sequence(
-                ResourceBudgetObservation {
-                    node_id: observation.identity.node_id.0.clone(),
-                    budget: observation.budget,
-                    observed_at_ms: observation.observed_at_unix_ms,
-                },
-                observation.sequence,
-            )
+            .observe_node_sequence(verified.observation, verified.sequence)
             .map_err(ResourceObservationError::Graph)
     }
 

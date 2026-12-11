@@ -12,7 +12,7 @@ from typing import Any
 
 
 REPORT_NAME = "kernel-quic-candidate-report.json"
-REPORT_VERSION = 2
+REPORT_VERSION = 3
 CLASSIFICATION = "development-only"
 QUALIFICATION = "none"
 CANDIDATE_URL = "https://github.com/lxin/quic.git"
@@ -51,6 +51,16 @@ REQUIRED_OUTPUTS = {
     "qemu-invocation.txt",
     "qemu.log",
 }
+RUNTIME_HELPER_OUTPUTS = {
+    "root/libquic/libquic.so.1.0.0",
+    "root/libquic/libquic.so.1",
+    "root/libquic/libquic.so",
+}
+RUNTIME_HELPER = "root/libquic/libquic.so.1.0.0"
+RUNTIME_HELPER_ALIASES = {
+    "root/libquic/libquic.so.1": "libquic.so.1.0.0",
+    "root/libquic/libquic.so": "libquic.so.1.0.0",
+}
 
 
 def sha256(path: Path) -> str:
@@ -61,13 +71,14 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def expected_artifact_paths(output: Path) -> set[str]:
+def expected_artifact_paths(output: Path, report_version: int = REPORT_VERSION) -> set[str]:
     input_paths = {
         path.relative_to(output).as_posix()
         for path in (output / "inputs").rglob("*")
         if path.is_file()
     }
-    return input_paths | REQUIRED_OUTPUTS
+    runtime_helper_paths = RUNTIME_HELPER_OUTPUTS if report_version >= 3 else set()
+    return input_paths | REQUIRED_OUTPUTS | runtime_helper_paths
 
 
 def artifact_manifest(output: Path) -> dict[str, dict[str, Any]]:
@@ -78,6 +89,19 @@ def artifact_manifest(output: Path) -> dict[str, dict[str, Any]]:
         }
         for relative in sorted(expected_artifact_paths(output))
     }
+
+
+def validate_runtime_helper_aliases(output: Path) -> None:
+    """Require the guest runtime helper and both loader/linker aliases."""
+    helper = output / RUNTIME_HELPER
+    if not helper.is_file() or helper.is_symlink():
+        raise ValueError("runtime libquic helper is missing or not a regular file")
+    for relative, target in RUNTIME_HELPER_ALIASES.items():
+        alias = output / relative
+        if not alias.is_symlink() or alias.readlink().as_posix() != target:
+            raise ValueError(f"runtime libquic alias is missing or unexpected: {relative}")
+        if not alias.is_file() or sha256(alias) != sha256(helper):
+            raise ValueError(f"runtime libquic alias target is missing or changed: {relative}")
 
 
 def render_report(output: Path, kernel_release: str, qemu_version: str, cpu_model: str) -> dict[str, Any]:
@@ -112,7 +136,7 @@ def validate_report(report: Any, output: Path, verify_files: bool) -> dict[str, 
     }
     if not isinstance(report, dict) or set(report) != expected_fields:
         raise ValueError("report fields differ from the closed candidate schema")
-    if report["report_version"] not in (1, REPORT_VERSION):
+    if report["report_version"] not in (1, 2, REPORT_VERSION):
         raise ValueError("unsupported candidate report version")
     if report["classification"] != CLASSIFICATION or report["qualification"] != QUALIFICATION:
         raise ValueError("candidate evidence must remain development-only and unqualified")
@@ -125,14 +149,17 @@ def validate_report(report: Any, output: Path, verify_files: bool) -> dict[str, 
             raise ValueError(f"{field} is missing")
     if report["peer_mode"] != "same-guest-loopback":
         raise ValueError("peer mode must state the same-guest loopback limit")
-    expected_limitations = LIMITATIONS if report["report_version"] == REPORT_VERSION else LEGACY_LIMITATIONS
+    expected_limitations = LIMITATIONS if report["report_version"] >= 2 else LEGACY_LIMITATIONS
     if report["guest_markers"] != GUEST_MARKERS or report["limitations"] != expected_limitations:
         raise ValueError("candidate markers or limitations differ from the pinned contract")
-    if report["report_version"] == REPORT_VERSION and "inputs/authenticated-client-handshake.patch" not in expected_artifact_paths(output):
+    expected_paths = expected_artifact_paths(output, report["report_version"])
+    if report["report_version"] >= 2 and "inputs/authenticated-client-handshake.patch" not in expected_paths:
         raise ValueError("authenticated handshake patch is missing from the candidate bundle")
     artifacts = report["artifacts"]
-    if not isinstance(artifacts, dict) or set(artifacts) != expected_artifact_paths(output):
+    if not isinstance(artifacts, dict) or set(artifacts) != expected_paths:
         raise ValueError("artifact set differs from the closed input/output set")
+    if report["report_version"] >= 3:
+        validate_runtime_helper_aliases(output)
     for relative, entry in artifacts.items():
         if not isinstance(entry, dict) or set(entry) != {"sha256", "size_bytes"}:
             raise ValueError(f"invalid artifact metadata for {relative}")
@@ -165,7 +192,7 @@ def validate_report(report: Any, output: Path, verify_files: bool) -> dict[str, 
             raise ValueError("configure patch does not bind the selected header path")
         if provenance.get("configure_patch_sha256") != artifacts["inputs/configure-ac.patch"]["sha256"]:
             raise ValueError("configure patch digest differs from build provenance")
-        if report["report_version"] == REPORT_VERSION:
+        if report["report_version"] >= 2:
             auth_patch = output / "inputs/authenticated-client-handshake.patch"
             if not auth_patch.is_file() or b"quic_client_authenticated_handshake" not in auth_patch.read_bytes():
                 raise ValueError("authenticated client API patch is missing or unexpected")

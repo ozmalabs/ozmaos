@@ -337,6 +337,21 @@ unrevoked denial, pending drain, and exact retry through release. This remains a
 local control path, not automatic feed delivery, production revocation
 enforcement, or distributed fencing.
 
+`MeshWorkloadService::ingest_resource_observation` now verifies a node-signed
+capacity record against the same pinned membership verifier and durable
+revocation journal used by local admission, then commits its monotonic sequence
+and budget through the same `LocalLeaseCoordinator` resource graph used by
+Submit. The shared verifier helper also backs the standalone
+`ResourceObservationIngestor`, avoiding a second graph writer in the workload
+path. A focused restart test denies a credential without `mesh.resource.publish`,
+persists a low-capacity signed observation, reopens the service, denies Submit
+before backend effects, then accepts a newer sufficient observation and
+completes Submit replay and Stop through a fake backend. This is an injectable
+local API with a test-signed source; `main.rs` still does not wire an observation
+feed or activate the mesh broker route. It establishes neither remote
+coordination nor production membership authority, cgroup fencing, or workload
+isolation.
+
 Disk-unlock integration is a separate high-risk authorization surface. The
 enrolled device proves possession of a hardware-protected identity key, and an
 authorized mesh authority issues a short-lived, nonce-bound unlock authorization

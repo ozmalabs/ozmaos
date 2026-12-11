@@ -165,7 +165,7 @@ def create_bundle(candidate_dir: Path, image_dir: Path) -> Path:
         source = candidate_dir / relative_path
         target = bundled_candidate / relative_path
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
+        shutil.copyfile(source, target, follow_symlinks=False)
 
     report = render(image_dir, bundled_candidate)
     output_path = image_dir / REPORT_NAME
