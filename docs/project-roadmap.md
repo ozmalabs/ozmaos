@@ -134,13 +134,26 @@ session and its captured PID, creation time, SID, and image path, which it
 revalidates before returning. Windows GNU compilation and 40/40 Windows-host
 tests under Wine pass; target-neutral runtime-services tests pass 22/22. The
 in-memory file-entry provider makes no durability claim, and the workload
-fixture is not a production store or process manager. Run `48883812145`
-completed successfully on an earlier commit. In hosted run `48890849836` on
-`3b990c2`, the native Windows job passed the host tests for operations 35–37,
+fixture is not a production store or process manager. Hosted runs
+`48890849836` (`3b990c2`), `48890983585` (`f4b9bc9`), `48891073052`
+(`536b1d4`), and `48892024917` (`aa105fe`) all completed successfully. The
+first run passed the native Windows host tests for operations 35–37,
 target-neutral runtime-services tests, live Named Pipe and Dashboard pipe
-smokes, and report validation. WorkloadGet is not included in that run. The
-overall workflow remains in progress in its Core QEMU job. These are bounded
+smokes, and report validation; the later runs also passed their Core QEMU
+sequences and evidence uploads. None includes the WorkloadGet change at
+`71e88fd`, so hosted evidence for that route remains pending. These are bounded
 development results, not full 2C qualification or production authority.
+
+The next 2C implementation slice is WorkloadSubmit/Stop through a target-neutral
+provider interface and a Windows host-owned process adapter using verified
+launch records. Requests must not choose an executable path, command, or PID;
+the route must authorize operation and capability before effects, bind workload
+records to the authorized owner/session, and mask foreign or unknown IDs. Keep
+the route unavailable by default. Focused signed-catalog Named Pipe tests must
+cover submit/get/stop, denial before process effects, mismatched launch records,
+child exit, and process-tree termination, with native Windows hosted evidence
+on the exact code commit. Persistent storage and native production authority
+remain separate open 2C requirements.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
