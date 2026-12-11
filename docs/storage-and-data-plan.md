@@ -400,6 +400,15 @@ the retained report is `/tmp/ozmaos-storage-discovery-2026-12-12.json` (SHA-256
 selectors passed). This adds repeatable development evidence, not host inventory
 or production qualification.
 
+The local `summarize_storage_capabilities` API exposes a redacted, ObserveOnly
+diagnostic view of root-configured pool capacity and freshness. Consumers must
+not use its values for admission or claim enforcement. It omits mount and device
+identities and clears capacity across the entire configured set if any
+observation is stale, missing, partial, invalid, or duplicated. This is only an
+in-process summary; it adds no host inventory API, broker/SDK operation, peer
+publication, or quota enforcement. Focused fixture tests cover fresh redaction,
+stale clearing, and missing-pool fail-closed behavior.
+
 A second fixture-only slice provides independent, injected read-only probes for
 configured service reachability and workload-namespace access. Credential,
 target, and namespace references stay opaque/redacted; expired deadlines and

@@ -52,6 +52,102 @@ pub trait StoragePoolObservationProvider {
     ) -> Result<Vec<crate::admission::StoragePoolObservation>, StoragePoolObservationError>;
 }
 
+/// Redacted, read-only observation summary for local diagnostics. Pool IDs are
+/// root-configured accounting labels; mount paths and device identities are
+/// intentionally omitted. Consumers must not use these values for admission
+/// or claim enforcement: this API never implies hard quota enforcement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageCapabilitySummary {
+    pub generated_at_unix_ms: u64,
+    pub enforcement: StorageCapabilityEnforcement,
+    pub pools: Vec<StorageCapabilityPool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageCapabilityEnforcement {
+    ObserveOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageCapabilityPool {
+    pub accounting_pool_id: String,
+    pub state: StorageCapabilityPoolState,
+    /// Present only when the complete configured pool set is fresh.
+    pub capacity_bytes: Option<u64>,
+    /// Statvfs available bytes less configured headroom; diagnostic only and
+    /// never an admission or claim-enforcement input.
+    pub reported_available_bytes: Option<u64>,
+    pub observed_at_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageCapabilityPoolState {
+    Fresh,
+    Unknown,
+    Stale,
+}
+
+/// Produce a redacted summary only when every configured pool yields a fresh
+/// observation. Any missing, stale, partial, invalid, or duplicate observation
+/// clears capacity from every pool so a partial set cannot look authoritative.
+pub fn summarize_storage_capabilities(
+    snapshot: &LinuxStorageSnapshot,
+    policies: &[StoragePoolPolicy],
+    now_unix_ms: u64,
+    now_monotonic_ms: u64,
+) -> StorageCapabilitySummary {
+    let provider = LinuxSnapshotStoragePoolProvider::new(snapshot);
+    let result = provider.observe_pools(policies, now_unix_ms, now_monotonic_ms);
+    let stale = matches!(result, Err(StoragePoolObservationError::Stale(_)));
+    let complete = !policies.is_empty()
+        && result
+            .as_ref()
+            .is_ok_and(|observations| observations.len() == policies.len());
+    let pools = policies
+        .iter()
+        .enumerate()
+        .map(|(index, policy)| {
+            let values = if complete {
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(|observations| observations.get(index))
+            } else {
+                None
+            };
+            let sample_time = if values.is_some() {
+                snapshot
+                    .mounts
+                    .iter()
+                    .find(|mount| mount.mountpoint == policy.mountpoint)
+                    .map(|mount| mount.available_bytes.observed_at_unix_ms)
+            } else {
+                None
+            };
+            StorageCapabilityPool {
+                accounting_pool_id: policy.accounting_pool_id.clone(),
+                state: if values.is_some() {
+                    StorageCapabilityPoolState::Fresh
+                } else if stale {
+                    StorageCapabilityPoolState::Stale
+                } else {
+                    StorageCapabilityPoolState::Unknown
+                },
+                capacity_bytes: values.map(|observation| observation.capacity_bytes),
+                reported_available_bytes: values.map(|observation| {
+                    observation.capacity_bytes - observation.reserved_headroom_bytes
+                }),
+                observed_at_unix_ms: sample_time,
+            }
+        })
+        .collect();
+    StorageCapabilitySummary {
+        generated_at_unix_ms: now_unix_ms,
+        enforcement: StorageCapabilityEnforcement::ObserveOnly,
+        pools,
+    }
+}
+
 /// Injectable read-only collector for configured filesystem capacity samples.
 pub trait StatvfsSampleSource {
     fn sample(
@@ -1655,18 +1751,15 @@ mod tests {
     #[test]
     fn statvfs_provider_emits_fresh_pool_capacity_from_explicit_snapshot() {
         let snapshot = fixture_snapshot(122_000, 5_000);
+        let policy = StoragePoolPolicy {
+            accounting_pool_id: "pool-data".into(),
+            mountpoint: "/data with space".into(),
+            reserved_headroom_bytes: 1000,
+            max_observation_age_ms: 2000,
+        };
         let provider = LinuxSnapshotStoragePoolProvider::new(&snapshot);
         let observations = provider
-            .observe_pools(
-                &[StoragePoolPolicy {
-                    accounting_pool_id: "pool-data".into(),
-                    mountpoint: "/data with space".into(),
-                    reserved_headroom_bytes: 1000,
-                    max_observation_age_ms: 2000,
-                }],
-                123_500,
-                77,
-            )
+            .observe_pools(&[policy.clone()], 123_500, 77)
             .unwrap();
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].capacity_bytes, 4_096_000);
@@ -1676,6 +1769,46 @@ mod tests {
         );
         assert_eq!(observations[0].observed_at_ms, 77);
         assert_eq!(observations[0].max_age_ms, 2000);
+
+        let summary = summarize_storage_capabilities(&snapshot, &[policy.clone()], 123_500, 77);
+        assert_eq!(
+            summary.enforcement,
+            StorageCapabilityEnforcement::ObserveOnly
+        );
+        assert_eq!(summary.pools[0].state, StorageCapabilityPoolState::Fresh);
+        assert_eq!(summary.pools[0].capacity_bytes, Some(4_096_000));
+        assert_eq!(summary.pools[0].reported_available_bytes, Some(818_200));
+        assert_eq!(summary.pools[0].observed_at_unix_ms, Some(122_000));
+        let rendered = format!("{summary:?}");
+        assert!(!rendered.contains("/data with space"));
+        assert!(!rendered.contains("259:0"));
+
+        let stale = summarize_storage_capabilities(&snapshot, &[policy], 128_000, 77);
+        assert_eq!(stale.pools[0].state, StorageCapabilityPoolState::Stale);
+        assert_eq!(stale.pools[0].capacity_bytes, None);
+        assert_eq!(stale.pools[0].reported_available_bytes, None);
+        assert_eq!(stale.pools[0].observed_at_unix_ms, None);
+    }
+
+    #[test]
+    fn storage_capability_summary_clears_every_pool_on_partial_or_missing_data() {
+        let snapshot = fixture_snapshot(122_000, 5_000);
+        let configured = [
+            pool_policy("/data with space"),
+            StoragePoolPolicy {
+                accounting_pool_id: "pool-missing".into(),
+                mountpoint: "/not-present".into(),
+                reserved_headroom_bytes: 0,
+                max_observation_age_ms: 2000,
+            },
+        ];
+        let summary = summarize_storage_capabilities(&snapshot, &configured, 123_000, 77);
+        assert!(summary
+            .pools
+            .iter()
+            .all(|pool| pool.state == StorageCapabilityPoolState::Unknown
+                && pool.capacity_bytes.is_none()
+                && pool.reported_available_bytes.is_none()));
     }
 
     #[test]

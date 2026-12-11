@@ -12,6 +12,17 @@ runtime selects `/sys` and `/proc` explicitly and uses the read-only libc
 host storage paths are touched by the tests. Neither collector opens block
 devices, invokes storage tools, mounts filesystems, or writes to selected roots.
 
+`summarize_storage_capabilities` provides a local redacted observation summary
+for root-configured accounting pools. It includes only the configured pool label,
+capacity, informational available bytes after configured headroom, and sample
+time; it omits mount paths, device identities, and raw diagnostics. The summary
+is `ObserveOnly` and for diagnostics only: consumers must not use its values
+for admission or claim enforcement. It emits capacity only when every
+configured pool has a fresh valid observation; a stale, missing, partial,
+invalid, or duplicate set clears
+capacity for every pool and reports only `Stale` or `Unknown` state. This is an
+in-process display seam, not a host-facing inventory API or broker/SDK route.
+
 The current snapshot includes:
 
 - block device major/minor, size converted from the kernel's 512-byte sector
@@ -98,8 +109,9 @@ implemented.
 Network filesystem reachability has only the injected interface described
 below; no protocol backend or namespace-entry adapter is implemented. There is
 no persistent observation store, graph CLI, host-facing inventory API, or peer
-publication/redaction layer. Pool admission consumes only fresh statvfs values
-for exact root-configured mountpoints and remains `ObserveOnly`; it does not
+publication layer. The local summary is not peer publication, authenticated
+inventory, or durable observation storage. Pool admission consumes only fresh
+statvfs values for exact root-configured mountpoints and remains `ObserveOnly`; it does not
 enforce quotas. A conservative duplicate guard rejects distinct mount paths
 with the same major/minor and filesystem type, but does not resolve arbitrary
 backing-pool aliases or prove that different device IDs have independent

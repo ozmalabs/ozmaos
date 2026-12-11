@@ -327,7 +327,13 @@ work, and keep each development result distinct from qualification.
 5. **Run independent project tracks concurrently.** The Linux storage slice
    now runs 16 fixture selectors, including two-sample device-rate derivation;
    it inspects no host storage and does not claim quota or production observer
-   behavior. Mesh workload observation ingest now verifies signed capacity and
+   behavior. A redacted local capability summary now reports fresh
+   diagnostic capacity observations only for a complete fresh set; stale,
+   missing, partial, invalid, or duplicate inputs clear all capacity. Consumers
+   must not use these values for admission or claim enforcement. The summary
+   omits mount/device identities, adds no broker/SDK route, and remains
+   ObserveOnly.
+   Mesh workload observation ingest now verifies signed capacity and
    commits through the same durable graph used by Submit. The development-only
    enrollment-to-membership bridge verifies the separate offline enrollment
    artifact, maps capabilities only through an explicit allowlist, and issues
