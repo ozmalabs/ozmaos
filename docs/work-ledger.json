@@ -1427,6 +1427,7 @@
         "providers/sqlite_reference.py",
         "providers/test_sqlite_reference.py",
         "docs/fs8-sqlite-reference.md",
+        "docs/storage-conformance-runner.md",
         "docs/test-vectors/storage-provider-v1.json",
         "scripts/validate-storage-vectors.py",
         "core/ozmad/src/ozmafs.rs",
@@ -1439,14 +1440,15 @@
         "scripts/check.sh",
         ".github/workflows/rust.yml",
         "core/ozmad/src/app_session.rs",
-        "scripts/run-storage-conformance.py"
+        "scripts/run-storage-conformance.py",
+        "/tmp/ozmaos-fs8-sqlite-writer-lock.json"
       ],
       "limitations": [
         "The standalone Python SQLite reference and Rust SqliteItemStore now consume the shared storage vector: commit, close/reopen, exact request replay, stale-CAS receipt, and unchanged head/data. The storage runner exercises all three providers. This proves only the covered local item-provider semantics; graph/edge APIs, authority and durability promotion remain separate.",
         "The opt-in Rust SQLite provider is selected only through trusted root-owned daemon configuration and currently supports get/put, stable owner-scoped snapshot/feed, metadata-only prefix index queries, and process-local open leases/reads/observation/renewal/release. Lease records and observation receipts are memory-only and all leases are invalidated after provider/process reopen. Residency, collaboration, graph/edge APIs, Parquet projection, and broad second-provider interchange remain incomplete.",
-        "SQLite files require an effective-user-owned private parent, a singly-linked 0600 database, NOFOLLOW, and private WAL/SHM sidecars. SqliteItemStore now acquires and retains a private 0600 nonblocking flock sidecar for the handle lifetime, making cooperating daemon processes fail closed on a second open. `cargo check --manifest-path core/ozmad/Cargo.toml --lib --features sqlite-provider` passes. No contention runtime test was run. The existing subprocess check covers termination after a completed commit before the reply, followed by reopen and exact receipt replay on the tested local filesystem. The advisory lock does not authorize noncooperating writers or defend against hostile same-UID replacement; it does not establish power-loss, hardware durability, or distributed fencing.",
+        "SQLite files require an effective-user-owned private parent, a singly-linked 0600 database, NOFOLLOW, and private WAL/SHM sidecars. SqliteItemStore retains a private 0600 nonblocking flock sidecar for the handle lifetime. A focused subprocess test proves a second cooperating provider process fails with the existing-writer open error while the first handle is live, then opens successfully after it closes; this selector is part of the storage conformance runner. The updated 30-check runner passed; report /tmp/ozmaos-fs8-sqlite-writer-lock.json SHA-256 4dbb6fc32cb59c7d816c182c5bdfdeea100a8476c6a1d18ab7fb7085b3fcbbc1. The existing subprocess check covers termination after a completed commit before the reply, followed by reopen and exact receipt replay on the tested local filesystem. The advisory lock does not authorize noncooperating writers or defend against hostile same-UID replacement; it does not establish power-loss, hardware durability, or distributed fencing.",
         "The shared local check now exercises the sqlite-provider feature, broker/runtime config routes, Clippy, and binary compilation; hosted CI evidence is pending.",
-        "The direct Rust SQLite parity selector and shared storage runner passed locally; the report is /tmp/ozmaos-fs8-rust-sqlite-parity.json. This is process-level local provider evidence, not power-loss or multi-process writer qualification."
+        "The direct Rust SQLite parity selector and shared storage runner passed locally; the report is /tmp/ozmaos-fs8-rust-sqlite-parity.json. This is process-level local provider evidence, not power-loss durability, multi-process data-write coordination, or distributed fencing qualification."
       ]
     },
     {

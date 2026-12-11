@@ -7,21 +7,23 @@ around the shared `storage-provider-v1.json` vector:
    stale-write conflict, and payload digests.
 2. Run the SQLite reference provider's exact shared-vector test.
 3. Run the Rust `LocalItemStore` exact shared-vector test.
-4. Verify Rust process reopen, pinned reads, and receipts.
-5. Exercise the Rust interrupted-publication cut matrix and exact-retry
+4. Verify the Rust SQLite lifetime writer lock rejects a second process and
+   permits a fresh open after the first provider closes.
+5. Verify Rust process reopen, pinned reads, and receipts.
+6. Exercise the Rust interrupted-publication cut matrix and exact-retry
    behavior.
-6. On Linux when `/dev/shm` and `/tmp` are different devices, exercise the
+7. On Linux when `/dev/shm` and `/tmp` are different devices, exercise the
    local FS4 checkpoint target: same-device denial, monotonic snapshots,
    offline restore, stale/conflicting watermark rejection,
    interrupted-publication retry, tamper refusal before restore, and symlink
    destination/parent denial.
-7. Run four FS5 HTTP-origin selectors against loopback fake origins for
+8. Run four FS5 HTTP-origin selectors against loopback fake origins for
    digest-addressed reads, 404/redirect/digest-mismatch behavior, declared and
    streamed body limits, deadline timeout, and invalid URI/address denial.
-8. Run three FS3 metadata-index selectors for owner isolation and stale
+9. Run three FS3 metadata-index selectors for owner isolation and stale
    watermark reporting, query/source-bound cursors, and bounded multi-page
    rebuild.
-9. Run six FS6 residency selectors for broker renewal authorization, renewal
+10. Run six FS6 residency selectors for broker renewal authorization, renewal
    scope/TTL/expiry, cached-digest preflight, counter-exhaustion preflight,
    cross-caller reservations under eviction pressure, and scoped cache removal.
 

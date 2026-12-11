@@ -85,10 +85,13 @@ private ownership and regular-file type. The private directory contains SQLite
 sidecars even if their mode handling differs. Callers must provision this
 directory before opening the provider.
 
-`SqliteItemStore` is one connection handle. SQLite transaction locking and
-`busy_timeout` serialize database writes, but the adapter does not establish a
-single-writer lease, cross-process authority, or distributed fencing. A
-subprocess test commits a put receipt and terminates with `_exit` before
+`SqliteItemStore` is one connection handle. The provider now retains a private
+nonblocking flock sidecar for its lifetime. A subprocess test opens the same
+database while the first handle is active and verifies fail-closed contention,
+then verifies a new process can open after the first handle closes. This tests
+cooperating local provider processes only; it does not authorize noncooperating
+writers or establish distributed fencing. A separate subprocess test commits a
+put receipt and terminates with `_exit` before
 returning the reply; the parent reopens the database, verifies the complete
 head and original receipt, and exact-retries without a second mutation. This
 covers process termination after a completed SQLite commit on the tested local

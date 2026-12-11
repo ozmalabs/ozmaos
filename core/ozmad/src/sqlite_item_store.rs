@@ -1707,6 +1707,51 @@ mod tests {
     }
 
     const SQLITE_CRASH_CHILD_DB: &str = "OZMA_SQLITE_CRASH_CHILD_DB";
+    const SQLITE_LOCK_CHILD_DB: &str = "OZMA_SQLITE_LOCK_CHILD_DB";
+    const SQLITE_LOCK_CHILD_MODE: &str = "OZMA_SQLITE_LOCK_CHILD_MODE";
+
+    #[test]
+    fn sqlite_writer_lock_child_probe() {
+        let Some(database) = std::env::var_os(SQLITE_LOCK_CHILD_DB) else {
+            return;
+        };
+        let mode = std::env::var(SQLITE_LOCK_CHILD_MODE).unwrap();
+        let status = match SqliteItemStore::open(database) {
+            Ok(store) if mode == "available" => {
+                drop(store);
+                73
+            }
+            Err(StoreError::Invalid("SQLite provider already has a writer"))
+                if mode == "locked" =>
+            {
+                71
+            }
+            _ => 72,
+        };
+        unsafe { libc::_exit(status) }
+    }
+
+    #[test]
+    fn sqlite_writer_lock_rejects_second_process_and_releases_on_close() {
+        let base = path("writer-lock-process");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let store = SqliteItemStore::open(&database).unwrap();
+
+        let probe = |mode: &str| {
+            Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("sqlite_item_store::tests::sqlite_writer_lock_child_probe")
+                .env(SQLITE_LOCK_CHILD_DB, &database)
+                .env(SQLITE_LOCK_CHILD_MODE, mode)
+                .status()
+                .unwrap()
+        };
+        assert_eq!(probe("locked").code(), Some(71));
+        drop(store);
+        assert_eq!(probe("available").code(), Some(73));
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn sqlite_crash_child_commits_without_returning_reply() {

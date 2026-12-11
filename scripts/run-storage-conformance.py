@@ -139,6 +139,20 @@ def main() -> int:
             "cargo",
         ),
         (
+            "Rust SQLite writer lock excludes a second process and releases on close",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "ozmad",
+                "--features",
+                "sqlite-provider",
+                "--lib",
+                "sqlite_writer_lock_rejects_second_process_and_releases_on_close",
+            ],
+            "cargo",
+        ),
+        (
             "Rust process reopen and pinned-read behavior",
             [
                 "cargo",
