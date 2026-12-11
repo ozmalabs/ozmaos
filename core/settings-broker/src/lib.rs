@@ -128,47 +128,63 @@ impl<P: SettingsProvider> RequestHandler<AuthorizedRequestContext<AppSessionCont
             self.host_limits.as_ref(),
             self.settings_instance_continuity,
         )?;
-        match request.operation {
-            Operation::SettingsGet => {
-                let body: GetRequest = parse_payload(request)?;
-                validate_key(&body.key)?;
-                let setting = self.provider.get(&binding, &body.key)?;
-                let bytes =
-                    serde_json::to_vec(&setting.value).map_err(|_| BrokerFault::Unavailable)?;
-                if bytes.len() > binding.limits.max_value_bytes {
-                    return Err(BrokerFault::ResourceExhausted);
-                }
-                serde_json::to_value(setting).map_err(|_| BrokerFault::Unavailable)
+        handle_settings_request(&mut self.provider, &binding, request)
+    }
+}
+
+/// Apply shared settings request parsing, key/value bounds, and response
+/// mapping using a binding minted by an upstream session policy.
+pub fn handle_settings_request<P: SettingsProvider>(
+    provider: &mut P,
+    binding: &SettingsBinding,
+    request: &BrokerRequest,
+) -> Result<Value, BrokerFault> {
+    request.validate()?;
+    if !binding
+        .capability_grants
+        .iter()
+        .any(|grant| grant == PRIVATE_SETTINGS_CAPABILITY)
+    {
+        return Err(BrokerFault::Denied);
+    }
+    match request.operation {
+        Operation::SettingsGet => {
+            let body: GetRequest = parse_payload(request)?;
+            validate_key(&body.key)?;
+            let setting = provider.get(binding, &body.key)?;
+            let bytes = serde_json::to_vec(&setting.value).map_err(|_| BrokerFault::Unavailable)?;
+            if bytes.len() > binding.limits.max_value_bytes {
+                return Err(BrokerFault::ResourceExhausted);
             }
-            Operation::SettingsPut => {
-                let body: PutRequest = parse_payload(request)?;
-                validate_key(&body.key)?;
-                let bytes =
-                    serde_json::to_vec(&body.value).map_err(|_| BrokerFault::InvalidRequest)?;
-                let total = body
-                    .key
-                    .len()
-                    .checked_add(bytes.len())
-                    .ok_or(BrokerFault::ResourceExhausted)?;
-                if bytes.len() > binding.limits.max_value_bytes || total > binding.total_limit() {
-                    return Err(BrokerFault::ResourceExhausted);
-                }
-                let receipt = self.provider.put(
-                    &binding,
-                    &SettingsPut {
-                        request_id: request.request_id.clone(),
-                        key: body.key,
-                        value: body.value,
-                        expected_revision: body.expected_revision,
-                    },
-                )?;
-                if receipt.request_id != request.request_id || receipt.revision == 0 {
-                    return Err(BrokerFault::Conflict);
-                }
-                serde_json::to_value(receipt).map_err(|_| BrokerFault::Unavailable)
-            }
-            _ => Err(BrokerFault::Unsupported),
+            serde_json::to_value(setting).map_err(|_| BrokerFault::Unavailable)
         }
+        Operation::SettingsPut => {
+            let body: PutRequest = parse_payload(request)?;
+            validate_key(&body.key)?;
+            let bytes = serde_json::to_vec(&body.value).map_err(|_| BrokerFault::InvalidRequest)?;
+            let total = body
+                .key
+                .len()
+                .checked_add(bytes.len())
+                .ok_or(BrokerFault::ResourceExhausted)?;
+            if bytes.len() > binding.limits.max_value_bytes || total > binding.total_limit() {
+                return Err(BrokerFault::ResourceExhausted);
+            }
+            let receipt = provider.put(
+                binding,
+                &SettingsPut {
+                    request_id: request.request_id.clone(),
+                    key: body.key,
+                    value: body.value,
+                    expected_revision: body.expected_revision,
+                },
+            )?;
+            if receipt.request_id != request.request_id || receipt.revision == 0 {
+                return Err(BrokerFault::Conflict);
+            }
+            serde_json::to_value(receipt).map_err(|_| BrokerFault::Unavailable)
+        }
+        _ => Err(BrokerFault::Unsupported),
     }
 }
 

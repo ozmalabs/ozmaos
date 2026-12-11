@@ -57,6 +57,8 @@ pub mod membership_credential;
 pub mod membership_lease_authorizer;
 #[cfg(any(test, feature = "qemu-smoke"))]
 pub mod mesh_authority_simulator;
+#[cfg(any(test, feature = "qemu-smoke"))]
+pub mod mesh_enrollment_membership;
 pub mod mesh_enrollment_protocol;
 pub mod mesh_local_admission;
 pub mod mesh_runtime_policy;

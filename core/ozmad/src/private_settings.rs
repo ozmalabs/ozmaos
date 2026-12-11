@@ -83,6 +83,30 @@ impl HostBinding {
             instance_continuity_authorized,
         })
     }
+
+    pub fn app_id(&self) -> &str {
+        &self.app_id
+    }
+
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
+    pub fn limits(&self) -> &ManifestSettingsLimits {
+        &self.limits
+    }
+
+    pub fn settings_capability_authorized(&self) -> bool {
+        self.settings_capability_authorized
+    }
+
+    pub fn instance_continuity_authorized(&self) -> bool {
+        self.instance_continuity_authorized
+    }
 }
 
 /// `value` is already parsed by the trusted SDK envelope boundary. That parser

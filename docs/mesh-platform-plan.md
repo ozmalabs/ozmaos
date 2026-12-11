@@ -307,6 +307,19 @@ conflicting/stale offers across reopen, but does not provide distributed replay
 protection, revocation integration, or any network transport. Details
 are in [`mesh-enrollment-compatibility-model.md`](mesh-enrollment-compatibility-model.md).
 
+`mesh_enrollment_membership.rs` is a development-only bridge gated to unit
+tests and the `qemu-smoke` feature. It verifies the offline enrollment offer
+and credential with the pinned development authority key, then applies an
+explicit capability-to-membership-scope map and issues a new bounded
+membership credential under a separate signer. It refuses to reuse either
+the enrollment authority key or the enrolled node key, and requires the current
+durable revocation snapshot before issuance and membership use. Six focused
+tests cover mapped scopes, unmapped capability denial, identity and signer
+binding, expiry, missing/stale/revoked snapshots, and journal reopen. This is a
+local composition of two development models, not certificate-format
+interoperability, authority equivalence, live enrollment, production trust, or
+qualification.
+
 `membership_lease_authorizer.rs` is a model adapter for a verified membership
 credential and an in-memory resource lease. It requires `mesh.lease.<operation>`
 scope, current revocation state, the authenticated workload owner, and matching

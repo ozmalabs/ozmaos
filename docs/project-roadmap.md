@@ -49,9 +49,9 @@ work, and keep each development result distinct from qualification.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
-   observation-to-admission path, bounded ODT/DOCX import adapter, closed QUIC
-   library-alias checks, signed-UKI link report tests, and fixture storage
-   suite included. The storage report is
+   observation-to-admission path and enrollment-to-membership bridge, bounded
+   ODT/DOCX import adapter, closed QUIC library-alias checks, signed-UKI link
+   report tests, and fixture storage suite included. The storage report is
    `/tmp/ozmaos-storage-discovery-2026-12-12.json` (SHA-256
    `a69e7ab33bcdf4e7735409cdd56eb8de0500b89536bab5952b142f1581d96e70`); the
    mesh report is `/tmp/ozmaos-mesh-placement-conformance-2026-12-12.json`
@@ -98,9 +98,18 @@ work, and keep each development result distinct from qualification.
    The Windows dashboard build and family
    SDK job passed, macOS SDK tests passed, and native Windows SDK tests failed
    at `Run native Windows host boundary tests`; inspect that job's retained
-   output after the run completes. The new mapping guest checks have not run
-   yet. Treat downstream steps as pending until the run completes, then update
-   the hosted baseline from its artifacts rather than its partial status.
+   output after the run completes. Signed-app positive StatusRead, wrong-pin,
+   mismatched-identity, revoked-pin, stale-policy, and unauthorized-profile
+   guest steps passed; unauthorized-subscription denial was in progress at the
+   latest check. Remaining mapping guest cases and final artifacts are pending.
+   Update the
+   hosted baseline from retained artifacts after the run completes.
+   The reviewed broker/importer changes were pushed as `09610fe` and hosted run
+   `48826577062` is now executing against that commit, including the native
+   Windows host tests. Its Windows job has failed at the host-boundary test
+   step; GitHub is withholding logs until the overall run completes, so the
+   cause and effect on the new roundtrip are not yet known. The earlier Windows
+   failure on `3adbc43` cannot verify this change either.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
    app valid status, pin/revocation/staleness denials, unauthorized profile and
    subscription denials, forced-kernel-unavailable mode, and cross-app/service
@@ -133,8 +142,11 @@ work, and keep each development result distinct from qualification.
    its report validator requires the SDK descriptor digest, peer delivery, and
    explicit synthetic responder/no-carrier-negotiation limits. Hosted guest
    evidence remains pending. Hosted run `48820373688` passed the
-   feature-gated mapping/READY authorization step; the forced-kernel peer and
-   signed-app guest mapping cases are still downstream and pending. The
+   feature-gated mapping/READY authorization step, independent QUIC peer path,
+   forced-kernel runtime StatusRead, and signed-app positive StatusRead passed.
+   Signed-app wrong-pin, mismatched-identity, revoked-pin, stale-policy, and
+   unauthorized-profile denials passed; unauthorized-subscription denial was
+   in progress and later denial/READY cases remain pending. The
    `unavailable-kernel` CI case also needs a
    retained guest report. Existing mapping sentinels and
    test-carrier relay remain supporting evidence only. Diagnose wrong-identity
@@ -178,16 +190,20 @@ work, and keep each development result distinct from qualification.
    The earlier contract-only checkpoint converted Windows pipe frames to
    canonical requests but stopped before Core handler dispatch. The current
    worktree adds a target-neutral Core settings provider/route and routes the
-   Windows pipe session through its authorized request context. The focused Windows-host
-   suite now passes 23/23 under Wine, including a real Named Pipe to shared
-   handler to SQLite put, provider reopen/get, and non-settings Core dispatch.
-   The Unix `BrokerServices` settings branch still uses its earlier direct
-   route, and the full `ozmad` Windows build remains blocked by Unix-platform
-   runtime dependencies. The server keeps the one-shot connection open until
+   Windows pipe session through its authorized request context. Unix
+   `BrokerServices` now delegates settings requests to the same target-neutral
+   request helper, preserving its outer session authorizer and `HostBinding`
+   capability check. Focused Core tests pass (14 BrokerServices, 1 settings
+   handler). The focused Windows-host suite passes 23/23 under Wine, including
+   a real Named Pipe to shared handler to SQLite put, provider reopen/get, and
+   non-settings Core dispatch.
+   The full `ozmad` Windows build remains blocked by 426 Unix-platform runtime
+   errors. The server keeps the one-shot connection open until
    the client consumes the response and closes. This proves the development
    roundtrip under Wine, not
-   native Windows behavior. Native Windows verification and the overall hosted
-   run remain pending. Trusted catalog/service configuration lifecycle,
+   native Windows behavior. Hosted run `48826577062` failed its native
+   host-boundary test step; inspect its logs after the run completes before
+   claiming native verification. Trusted catalog/service configuration lifecycle,
    process/storage adapters, and physical power-loss qualification also remain
    open. WAL and Wine tests do not establish power-loss durability.
 4. **Progress 0B/2K as transitive development work.** Local QEMU now links the
@@ -205,7 +221,14 @@ work, and keep each development result distinct from qualification.
    now runs 16 fixture selectors, including two-sample device-rate derivation;
    it inspects no host storage and does not claim quota or production observer
    behavior. Mesh workload observation ingest now verifies signed capacity and
-   commits through the same durable graph used by Submit. A 15-selector reopen
+   commits through the same durable graph used by Submit. The development-only
+   enrollment-to-membership bridge verifies the separate offline enrollment
+   artifact, maps capabilities only through an explicit allowlist, and issues
+   a bounded membership credential under a distinct signer after checking the
+   durable revocation snapshot. Six focused tests cover scope mapping, signer
+   separation, expiry, revocation, missing/stale snapshots, and journal reopen;
+   this does not imply certificate interoperability or production authority.
+   A 15-selector reopen
    report covers scope denial, low-capacity denial before backend effects,
    capacity update, exact replay, and Stop release. This uses test credentials
    and a fake local backend; main still leaves mesh runtime admission disabled.

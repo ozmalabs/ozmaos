@@ -3,9 +3,23 @@
 use crate::private_settings::{HostBinding, PrivateSettingsStore, PutRequest, SettingsError};
 use ozmaos_broker_contracts::BrokerFault;
 pub use ozmaos_core_settings_broker::{
-    CoreSettingsHandler, SettingValue, SettingsBinding, SettingsProvider, SettingsPut,
-    SettingsReceipt,
+    handle_settings_request, CoreSettingsHandler, SettingValue, SettingsBinding, SettingsProvider,
+    SettingsPut, SettingsReceipt, PRIVATE_SETTINGS_CAPABILITY,
 };
+
+pub fn settings_binding_from_host(binding: HostBinding) -> Result<SettingsBinding, BrokerFault> {
+    if !binding.settings_capability_authorized() {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(SettingsBinding {
+        app_id: binding.app_id().to_owned(),
+        namespace: binding.namespace().to_owned(),
+        app_instance: binding.instance_id().to_owned(),
+        limits: binding.limits().clone(),
+        instance_continuity_authorized: binding.instance_continuity_authorized(),
+        capability_grants: vec![PRIVATE_SETTINGS_CAPABILITY.to_owned()],
+    })
+}
 
 impl SettingsProvider for PrivateSettingsStore {
     fn get(&mut self, binding: &SettingsBinding, key: &str) -> Result<SettingValue, BrokerFault> {
@@ -54,7 +68,7 @@ fn core_host_binding(binding: &SettingsBinding) -> Result<HostBinding, BrokerFau
     .map_err(|_| BrokerFault::Denied)
 }
 
-fn map_settings_error(error: SettingsError) -> BrokerFault {
+pub fn map_settings_error(error: SettingsError) -> BrokerFault {
     match error {
         SettingsError::Unauthorized => BrokerFault::Denied,
         SettingsError::InvalidRequest => BrokerFault::InvalidRequest,

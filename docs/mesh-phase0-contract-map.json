@@ -2,7 +2,7 @@
   "map_version": 1,
   "classification": "development-draft",
   "normative_source": "docs/mesh-platform-plan.md",
-  "normative_source_sha256": "6ca72bae965d3322154fc23d21cc694c6bfa4784a4b788fccffb1ad31a8ea41f",
+  "normative_source_sha256": "07abd000e4cb68630d025741c2ceae2404733f05f4395b928b8dbcfda2d843a4",
   "contracts": [
     {
       "id": "membership-enrollment",
@@ -12,6 +12,15 @@
       "implementation_source": "core/ozmad/src/enrollment_runtime.rs",
       "test_selector": "completion_rechecks_revocation_before_marking_identity_enrolled",
       "gap": "No authenticated authority transport, certificate issuance, or mesh protocol compatibility negotiation"
+    },
+    {
+      "id": "offline-enrollment-membership-bridge",
+      "reuse": "local-contract-only",
+      "issuer": "pinned development enrollment signer and separate local membership signer",
+      "enforcement_point": "DevelopmentEnrollmentMembershipBridge::issue_for_local_use",
+      "implementation_source": "core/ozmad/src/mesh_enrollment_membership.rs",
+      "test_selector": "issues_only_explicitly_mapped_scopes_and_survives_revocation_journal_reopen",
+      "gap": "Explicit local capability-to-scope mapping only; no certificate interoperability, authority equivalence, live transport, or production trust"
     },
     {
       "id": "revocation-freshness",

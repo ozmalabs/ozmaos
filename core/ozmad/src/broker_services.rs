@@ -8,6 +8,9 @@
 
 use crate::app_session::AppSessionContext;
 use crate::broker::{BrokerFault, BrokerRequest, Operation, RequestHandler};
+use crate::broker_settings::{
+    handle_settings_request, settings_binding_from_host, PRIVATE_SETTINGS_CAPABILITY,
+};
 use crate::generation_management::{
     EffectDisposition, Failure as GenerationFailure, GenerationManager,
     Mutation as GenerationMutation,
@@ -26,9 +29,7 @@ use crate::ozmafs_residency::{
     LocalResidencyCache, ResidencyError, ResidencyItemValue, ResidencyLeaseToken, WarmBatch,
     WarmItemRequest,
 };
-use crate::private_settings::{
-    HostBinding, ManifestSettingsLimits, PrivateSettingsStore, PutRequest, SettingsError,
-};
+use crate::private_settings::{HostBinding, ManifestSettingsLimits, PrivateSettingsStore};
 use crate::workload::{LocalWorkloadStore, WorkloadOwnerId, WorkloadRequirements};
 use crate::workload_service::{
     PolicyRequirements, WorkloadAccessOperation, WorkloadAccessPolicy, WorkloadService,
@@ -50,7 +51,7 @@ const MAX_BROKER_SESSION_EDIT_BYTES: usize = 16 * 1024;
 const MAX_BROKER_SESSION_PAGE: usize = 128;
 
 pub trait SettingsAccessPolicy<C> {
-    /// Return a binding created from trusted app manifest and host policy.
+    /// Return a storage binding created from trusted app manifest and policy.
     fn binding_for(&self, context: &C) -> Result<HostBinding, BrokerFault>;
 }
 
@@ -59,20 +60,6 @@ pub trait ItemStoreAccessPolicy<C> {
     fn owner_for_item_store(&self, context: &C) -> Result<String, BrokerFault>;
     /// Derive lease caller identity from the trusted app-instance context.
     fn caller_for_item_store(&self, context: &C) -> Result<String, BrokerFault>;
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SettingsGetRequest {
-    key: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SettingsPutRequest {
-    key: String,
-    value: Value,
-    expected_revision: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -645,30 +632,14 @@ where
             | Operation::MeshWorkloadGet
             | Operation::MeshWorkloadStop => Err(BrokerFault::Unsupported),
             Operation::SettingsGet => {
-                let body: SettingsGetRequest = parse_payload(request)?;
-                let binding = self.settings_policy.binding_for(context)?;
-                let setting = self
-                    .settings
-                    .get(&binding, &body.key)
-                    .map_err(map_settings_error)?;
-                serde_json::to_value(setting).map_err(|_| BrokerFault::Unavailable)
+                let host_binding = self.settings_policy.binding_for(context)?;
+                let binding = settings_binding_from_host(host_binding)?;
+                handle_settings_request(&mut *self.settings, &binding, request)
             }
             Operation::SettingsPut => {
-                let body: SettingsPutRequest = parse_payload(request)?;
-                let binding = self.settings_policy.binding_for(context)?;
-                let receipt = self
-                    .settings
-                    .put(
-                        &binding,
-                        &PutRequest {
-                            request_id: request.request_id.clone(),
-                            key: body.key,
-                            value: body.value,
-                            expected_revision: body.expected_revision,
-                        },
-                    )
-                    .map_err(map_settings_error)?;
-                serde_json::to_value(receipt).map_err(|_| BrokerFault::Unavailable)
+                let host_binding = self.settings_policy.binding_for(context)?;
+                let binding = settings_binding_from_host(host_binding)?;
+                handle_settings_request(&mut *self.settings, &binding, request)
             }
             Operation::OzmaFsGet => {
                 let body: ItemGetRequest = parse_payload(request)?;
@@ -1610,19 +1581,6 @@ fn parse_payload<T: for<'de> Deserialize<'de>>(request: &BrokerRequest) -> Resul
     serde_json::from_value(request.payload.0.clone()).map_err(|_| BrokerFault::InvalidRequest)
 }
 
-fn map_settings_error(error: SettingsError) -> BrokerFault {
-    match error {
-        SettingsError::Unauthorized => BrokerFault::Denied,
-        SettingsError::InvalidRequest => BrokerFault::InvalidRequest,
-        SettingsError::Conflict => BrokerFault::Conflict,
-        SettingsError::ResourceExhausted => BrokerFault::ResourceExhausted,
-        SettingsError::NotFound => BrokerFault::NotFound,
-        SettingsError::OutcomeUncertain => BrokerFault::Uncertain,
-        SettingsError::BackendUnavailable => BrokerFault::Unavailable,
-        SettingsError::CorruptState => BrokerFault::Unavailable,
-    }
-}
-
 fn map_generation_outcome<T: Serialize>(
     outcome: Result<T, GenerationFailure>,
 ) -> Result<Value, BrokerFault> {
@@ -1697,7 +1655,7 @@ impl SettingsAccessPolicy<AppSessionContext> for ContextPolicy {
                 self.settings_limits.max_total_bytes,
             ),
         };
-        let granted = vec!["org.ozma.app.settings.private".to_owned()];
+        let granted = vec![PRIVATE_SETTINGS_CAPABILITY.to_owned()];
         HostBinding::from_trusted_host(
             &scope.app_id,
             &scope.namespace,
@@ -1744,8 +1702,10 @@ mod tests {
     use crate::broker::{
         serve_one, PeerCredentials, RequestAuthorizer, StrictJson, PROTOCOL_VERSION,
     };
+    use crate::broker_settings::SettingsBinding;
     use crate::mapping_bootstrap::{ChannelContext, ProfileKey, Responder};
     use crate::mapping_bootstrap_broker::{MappingBootstrapBrokerService, MappingBootstrapPolicy};
+    use crate::private_settings::SettingsError;
     use crate::status_broker::{StatusProfileBrokerService, StatusReadPolicy, StatusSnapshot};
     use crate::workload::{WorkloadCapability, WorkloadId};
     use serde_json::json;
@@ -1765,11 +1725,11 @@ mod tests {
     #[test]
     fn private_settings_uncertain_outcome_keeps_its_wire_fault() {
         assert_eq!(
-            map_settings_error(SettingsError::OutcomeUncertain),
+            crate::broker_settings::map_settings_error(SettingsError::OutcomeUncertain),
             BrokerFault::Uncertain
         );
         assert_eq!(
-            map_settings_error(SettingsError::BackendUnavailable),
+            crate::broker_settings::map_settings_error(SettingsError::BackendUnavailable),
             BrokerFault::Unavailable
         );
     }
@@ -2650,15 +2610,40 @@ mod tests {
 
     #[test]
     fn settings_get_rejects_caller_namespace_as_invalid_request() {
-        let request = request(
+        let dir = temp_dir();
+        let mut settings = PrivateSettingsStore::open(dir.join("settings.json")).unwrap();
+        let binding = SettingsBinding {
+            app_id: "org.ozma.test".into(),
+            namespace: "org.ozma.test.private".into(),
+            app_instance: "app-instance-test".into(),
+            limits: ManifestSettingsLimits {
+                max_value_bytes: 4096,
+                max_total_bytes: Some(16384),
+            },
+            instance_continuity_authorized: true,
+            capability_grants: vec![PRIVATE_SETTINGS_CAPABILITY.to_owned()],
+        };
+        let forged_request = request(
             "forged-namespace",
             Operation::SettingsGet,
             json!({"key":"shared-key","namespace":"forged.namespace"}),
         );
-        assert!(matches!(
-            parse_payload::<SettingsGetRequest>(&request),
+        assert_eq!(
+            handle_settings_request(&mut settings, &binding, &forged_request),
             Err(BrokerFault::InvalidRequest)
-        ));
+        );
+        let request = request(
+            "missing-settings-capability",
+            Operation::SettingsGet,
+            json!({"key":"shared-key"}),
+        );
+        let mut ungranted = binding;
+        ungranted.capability_grants.clear();
+        assert_eq!(
+            handle_settings_request(&mut settings, &ungranted, &request),
+            Err(BrokerFault::Denied)
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
