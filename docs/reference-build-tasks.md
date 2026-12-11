@@ -773,7 +773,10 @@ and both peer exit checks. Its closed report is
 `/tmp/ozmaos-quic-candidate-lane-final-review/kernel-quic-candidate-report.json`
 (SHA-256 `8aee6dc88223f324131a4fbab92e016828b42536ce9f2370fa3ad9dbfa5e19f7`)
 and binds 31 artifacts. The report marks `classification=development-only` and
-`qualification=none`. Hosted CI execution is pending.
+`qualification=none`. Hosted run `48695794265` on commit `70f50c0` passed the
+Core job and uploaded its 21-artifact report (SHA-256
+`640c8096f956478abba03670d496346199ad536eb0451787c4bcfa69b153b06c`). The
+hosted report validates after download.
 
 The current 2B intermediate evidence includes a test-only synthetic carrier
 model and a provisional QEMU guest probe. Separately, the external experimental

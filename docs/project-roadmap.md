@@ -78,9 +78,10 @@ remain in scope.
    Production kernel provenance, pin and revocation authorities, and enforced
    trust policy remain qualification requirements, not prerequisites for
    development integration. A local QEMU loopback run now passes the candidate
-   handshake and stream/datagram suite. A separate repeatable QEMU runner now
-   builds the pinned candidate and Core CI uploads its closed report; the hosted
-   result is pending. Next exercise separate endpoints and role swap, then bind
+   handshake and stream/datagram suite. Hosted run `48695794265` on commit
+   `70f50c0` passed the Core lane and uploaded the closed candidate report
+   (SHA-256 `640c8096f956478abba03670d496346199ad536eb0451787c4bcfa69b153b06c`,
+   `qualification=none`). Next exercise separate endpoints and role swap, then bind
    the kernel backend to the broker StatusRead connection path.
    Model-only selection is not a 2B pass.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
