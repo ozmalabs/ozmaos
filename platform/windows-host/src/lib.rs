@@ -1830,15 +1830,26 @@ mod sqlite_private_settings_tests {
 
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 
+    fn test_fixture_directory(prefix: &str) -> PathBuf {
+        let profile = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .expect("Windows test account must provide USERPROFILE for protected fixtures");
+        assert!(
+            profile.is_absolute(),
+            "USERPROFILE must be an absolute path: {}",
+            profile.display()
+        );
+        let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+        profile.join(format!("{prefix}-{}-{sequence}", std::process::id()))
+    }
+
     struct TestDatabase(PathBuf);
 
     impl TestDatabase {
         fn new() -> Self {
-            let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
-            Self(std::env::temp_dir().join(format!(
-                "ozmaos-private-settings-{}-{sequence}.sqlite",
-                std::process::id()
-            )))
+            let directory = test_fixture_directory(".ozmaos-private-settings-test");
+            fs::create_dir(&directory).expect("create private settings fixture under USERPROFILE");
+            Self(directory.join("settings.sqlite"))
         }
 
         fn path(&self) -> &Path {
@@ -1850,12 +1861,8 @@ mod sqlite_private_settings_tests {
 
     impl TestDirectory {
         fn new() -> Self {
-            let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "ozmaos-private-settings-dir-{}-{sequence}",
-                std::process::id()
-            ));
-            fs::create_dir(&path).unwrap();
+            let path = test_fixture_directory(".ozmaos-private-settings-dir-test");
+            fs::create_dir(&path).expect("create private settings fixture under USERPROFILE");
             Self(path)
         }
 
@@ -2000,6 +2007,9 @@ mod sqlite_private_settings_tests {
             let mut shm = self.0.as_os_str().to_os_string();
             shm.push("-shm");
             let _ = fs::remove_file(shm);
+            if let Some(parent) = self.0.parent() {
+                let _ = fs::remove_dir_all(parent);
+            }
         }
     }
 
@@ -2433,7 +2443,8 @@ mod sqlite_private_settings_tests {
         let database = TestDatabase::new();
         assert_eq!(
             validate_settings_database_path(database.path(), true),
-            Ok(())
+            Ok(()),
+            "USERPROFILE fixture ancestors should satisfy the same ACL policy as service data"
         );
     }
 

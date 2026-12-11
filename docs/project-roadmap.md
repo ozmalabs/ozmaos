@@ -88,7 +88,7 @@ work, and keep each development result distinct from qualification.
    still reports the pre-alias `-lquic` linker error, native Windows SQLite
    failures, and the two mapping guest-report failures. Run `48810564361` on
    `9a54b11` remains active and also predates the latest candidate report fix.
-   Hosted run `48820373688` on `3adbc43` is now exercising the repaired
+   Hosted run `48820373688` on `3adbc43` completed with failure. It exercised the repaired
    workflow. Core checks, initramfs/appliance/edge boots, lifecycle, synthetic
    guest paths, durable-state restarts, signed-trial fallback/recovery, and
    joined 3B settings/fallback appraisal, provisional QUIC candidate peer,
@@ -100,16 +100,48 @@ work, and keep each development result distinct from qualification.
    at `Run native Windows host boundary tests`; inspect that job's retained
    output after the run completes. Signed-app positive StatusRead, wrong-pin,
    mismatched-identity, revoked-pin, stale-policy, and unauthorized-profile
-   guest steps passed; unauthorized-subscription denial was in progress at the
-   latest check. Remaining mapping guest cases and final artifacts are pending.
-   Update the
-   hosted baseline from retained artifacts after the run completes.
+   guest steps passed; unauthorized-subscription denial and unavailable-kernel
+   passed. Retained artifacts now corroborate the no-common-profile denial.
+   The positive mapping case completed READY, then received `backend_unavailable`
+   from StatusRead before emitting its guest report. The source returned this
+   fault from `DevelopmentKernelQuicStatusSource::snapshot_for` while making
+   the QUIC request. The peer log records a handshake, validated request, and
+   response at request index 1, then exits nonzero because its smoke expects
+   request index 3. Diagnose stream/datagram framing and peer request sequence /
+   connection lifetime; this is a runtime source/peer integration failure, not
+   a reporting-only defect. Update the hosted baseline from retained artifacts.
+   Run `48826577062` on `09610fe` remains in progress and may provide another
+   observation of these signed-app paths. It predates the current Windows
+   fixture and mesh-plan digest fixes, so it cannot verify the updated full
+   pipeline. Run `48829611408` did not reach these guest gates. Continue this
+   2B diagnosis independently of the full-pipeline rerun.
    The reviewed broker/importer changes were pushed as `09610fe` and hosted run
    `48826577062` is now executing against that commit, including the native
-   Windows host tests. Its Windows job has failed at the host-boundary test
-   step; GitHub is withholding logs until the overall run completes, so the
-   cause and effect on the new roundtrip are not yet known. The earlier Windows
+   Windows host tests. Its native Windows job failed 9 of 23 SQLite host tests;
+   the failed calls all opened `TestDatabase` fixtures under the general temp
+   directory and received `Denied` during path preflight. The same fixture
+   issue broke the Named Pipe test before its server started. The worktree now
+   puts fixtures under unique `USERPROFILE` directories without weakening
+   product ACL checks; all 23 Windows GNU tests pass under Wine. Native
+   roundtrip verification remains pending. The earlier Windows
    failure on `3adbc43` cannot verify this change either.
+   Follow-up run `48829611408` on `58e24f8` completed with failure. Dashboard and
+   family SDK jobs passed; the native Windows host-boundary step failed again
+   with the same 9 SQLite fixture denials, confirmed through the Jobs API. Core
+   had reached candidate-peer evidence
+   checks but then failed at `Run local checks, including optional SQLite host
+   validation`, before later QEMU gates. The Core log was retrieved through
+   the Jobs API: its check failure was a stale normative SHA-256 pin for
+   `docs/mesh-platform-plan.md` after adding the enrollment bridge. Both
+   affected threat-contract pins were reviewed and refreshed to the current
+   source digest; the validator and all eight contract selectors pass locally,
+   and a full `scripts/check.sh` rerun passed. The Windows test fixtures were
+   moved under protected `USERPROFILE` directories and their Windows GNU test
+   suite passes 23/23 under Wine. Do not count candidate peer evidence from
+   this run. Run `48826577062` on `09610fe` remains in progress, so its final
+   Core and Windows results remain pending; it predates both current worktree
+   fixes. A new run after both fixes is required to verify native Windows and
+   the full pipeline.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
    app valid status, pin/revocation/staleness denials, unauthorized profile and
    subscription denials, forced-kernel-unavailable mode, and cross-app/service
@@ -128,25 +160,37 @@ work, and keep each development result distinct from qualification.
    show a typed denial with no payload, and the peer log shows no connection;
    the app did not emit its expected descriptor digest and peer-response
    evidence. Both reporting defects are now fixed locally: the guest init emits
-   the app's detailed no-common-profile evidence, and the READY evidence is
+   the app's detailed no-common-profile evidence, and READY evidence is
    rewritten after validated StatusRead with `status_read=delivered`. Formatting,
-   shell syntax, and the feature-gated binary check pass; hosted guest rerun is
-   pending. Run `48815393976` predates these changes and cannot validate them.
+   shell syntax, and the feature-gated binary check pass. Run `48815393976`
+   predates these changes and cannot validate them.
    A separate local QEMU attempt could not complete its network readiness check
    (`network_ping_readiness=not_observed`, QEMU exit 124); its development report
-   is rejected and is not guest evidence. Keep both cases open until a hosted
-   run passes their guest checks. These paths
-   exercise a synthetic responder through the real broker session and do not
+   is rejected and is not guest evidence. Hosted evidence corroborates
+   no-common-profile denial; the positive guest remains open pending a
+   successful StatusRead response. These paths exercise a synthetic responder
+   through the real broker session and do not
    claim carrier negotiation. A positive signed-app QEMU path is now wired to complete
    OFFER/SELECT/CONFIRM/READY and then read status through the same session;
    its report validator requires the SDK descriptor digest, peer delivery, and
-   explicit synthetic responder/no-carrier-negotiation limits. Hosted guest
-   evidence remains pending. Hosted run `48820373688` passed the
+   explicit synthetic responder/no-carrier-negotiation limits. The positive
+   signed-app StatusRead report remains pending; prior denial cases have the
+   retained evidence listed below. Hosted run
+   `48820373688` passed the
    feature-gated mapping/READY authorization step, independent QUIC peer path,
-   forced-kernel runtime StatusRead, and signed-app positive StatusRead passed.
+   and forced-kernel runtime StatusRead. The signed-app positive mapping case
+   completed READY, then failed at the StatusRead exchange with
+   `backend_unavailable`; its guest report was never emitted. The fault occurs
+   in `DevelopmentKernelQuicStatusSource::snapshot_for` during the QUIC request
+   path after binding and lease checks. The peer log records a handshake,
+   validated request, and response at index 1, then exits nonzero because the
+   harness expects request index 3. Diagnose request framing and peer
+   sequence/connection lifetime before changing assertions or expected
+   outcomes.
    Signed-app wrong-pin, mismatched-identity, revoked-pin, stale-policy, and
-   unauthorized-profile denials passed; unauthorized-subscription denial was
-   in progress and later denial/READY cases remain pending. The
+   unauthorized-profile, unauthorized-subscription, and unavailable-kernel
+   cases passed. The no-common-profile case is corroborated by its retained
+   guest and peer logs, including denial before source access. The
    `unavailable-kernel` CI case also needs a
    retained guest report. Existing mapping sentinels and
    test-carrier relay remain supporting evidence only. Diagnose wrong-identity
@@ -201,9 +245,12 @@ work, and keep each development result distinct from qualification.
    errors. The server keeps the one-shot connection open until
    the client consumes the response and closes. This proves the development
    roundtrip under Wine, not
-   native Windows behavior. Hosted run `48826577062` failed its native
-   host-boundary test step; inspect its logs after the run completes before
-   claiming native verification. Trusted catalog/service configuration lifecycle,
+   native Windows behavior. Hosted runs `48826577062` and `48829611408` failed
+   native SQLite tests because their fixtures used the general temp directory,
+   which the security preflight correctly rejects. Fixtures now use unique
+   per-user directories; all 23 Windows GNU tests pass under Wine. Native
+   provider verification remains pending.
+   Trusted catalog/service configuration lifecycle,
    process/storage adapters, and physical power-loss qualification also remain
    open. WAL and Wine tests do not establish power-loss durability.
 4. **Progress 0B/2K as transitive development work.** Local QEMU now links the
