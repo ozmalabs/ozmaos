@@ -78,10 +78,10 @@ remain in scope.
    Production kernel provenance, pin and revocation authorities, and enforced
    trust policy remain qualification requirements, not prerequisites for
    development integration. A local QEMU loopback run now passes the candidate
-   handshake and stream/datagram suite (details and digest in the [2B task
-   evidence](reference-build-tasks.md)); next
-   bind those inputs and results into the repeatable QEMU/CI lane, then exercise
-   separate endpoints and role swap.
+   handshake and stream/datagram suite. A separate repeatable QEMU runner now
+   builds the pinned candidate and Core CI uploads its closed report; the hosted
+   result is pending. Next exercise separate endpoints and role swap, then bind
+   the kernel backend to the broker StatusRead connection path.
    Model-only selection is not a 2B pass.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
    and adapter work may proceed with provisional or simulated dependencies. Keep

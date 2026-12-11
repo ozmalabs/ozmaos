@@ -111,7 +111,7 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install QEMU development build inputs
-        run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 linux-image-generic linux-headers-generic linux-headers-aws binutils mtools dosfstools sbsigntool ovmf systemd-ukify systemd-boot-efi python3-pefile
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 linux-image-generic linux-headers-generic linux-headers-aws binutils mtools dosfstools sbsigntool ovmf systemd-ukify systemd-boot-efi python3-pefile build-essential autoconf automake libtool libgnutls28-dev zstd kmod
       - name: Install musl Rust target
         run: rustup target add x86_64-unknown-linux-musl
       # check.sh exercises the opt-in rusqlite feature on the host; the
@@ -326,6 +326,23 @@ jobs:
             "$build_out/matching.ko" "$build_out/mismatched.ko" \
             "$(command -v busybox)" "$build_out/module-build-provenance.json" \
             "$OZMA_KERNEL_MODULE_PROBE_OUT"
+      - name: Exercise pinned provisional kernel QUIC candidate peer path in QEMU
+        env:
+          OZMA_QUIC_QEMU_SECONDS: '120'
+          OZMA_QEMU_CPU: max
+          OZMA_QUIC_BUILD_JOBS: '2'
+        run: |
+          set -euo pipefail
+          release="$OZMA_PROVISIONAL_KERNEL_RELEASE"
+          headers="/usr/src/linux-headers-$release"
+          test -r "$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          test -f "$headers/Module.symvers"
+          scripts/qemu-kernel-quic-candidate.sh \
+            "$RUNNER_TEMP/ozmaos-provisional-vmlinuz" \
+            "$release" \
+            "$headers" \
+            "$(command -v busybox)" \
+            "$RUNNER_TEMP/ozmaos-quic-candidate"
       - name: Boot a signed runtime app catalog in QEMU
         env:
           OZMA_QEMU_BOOT_SECONDS: '30'
@@ -463,6 +480,14 @@ jobs:
         with:
           name: ozmaos-2k-module-loader-development-evidence
           path: ${{ runner.temp }}/ozmaos-qemu-2k-module-loader/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload provisional kernel QUIC candidate peer evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-kernel-quic-candidate-loopback-development-evidence
+          path: ${{ runner.temp }}/ozmaos-quic-candidate/
           if-no-files-found: warn
           retention-days: 7
       - name: Upload cgroup v2 QEMU evidence
