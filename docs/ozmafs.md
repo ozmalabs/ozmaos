@@ -457,6 +457,20 @@ semantics. A digest proves content integrity, not origin authorization or
 failover safety; HTTPS trust-chain validation alone does not bind an OzmaOS
 peer identity.
 
+The public broker routes are callable by C ABI 1.11 applications through
+operation 33 (`ozmafs_http_open`) and operation 34
+(`ozmafs_http_search`). Item-open requests use
+`{"origin_id":"...","path":"...","expected_sha256":null}`; search
+requests use `{"origin_id":"...","query":"...","cursor":null}`.
+`origin_id` resolves only through the root-owned host allowlist. The broker
+derives caller and owner from authenticated app-session context, checks the
+manifest capability and local operation grant, and rejects search hits outside
+configured origins. Applications cannot supply URLs, credentials, owners, or
+caller IDs. The C ABI 1.11 maps these operation numbers through Unix/macOS and
+Windows Named Pipe transports; this exposes the broker API and does not add
+host authorization or public-origin qualification. The residency mapping
+paragraph below refers to its separate operation family.
+
 | Gate | Deliverable | Evidence required |
 |---|---|---|
 | FS0 — SDK baseline | Pin shared storage references and the item, catalog, open and Git graph drafts. Select capability scopes and payload limits. | Contract validation and native Git vectors. Mark this contract-tested only. |
@@ -643,7 +657,7 @@ source bytes; the cache supports at most 64 item requests and five-minute
 leases. The current daemon creates a volatile in-memory cache with 64 MiB
 global capacity, 16 MiB per owner, and up to 1,024 leases. `SessionAuthority`
 releases an app instance's residency leases before unbinding it and on disable.
-C ABI v1.10 maps residency operations 17–19 and renewal operation 32 through
+C ABI v1.11 maps residency operations 17–19 and renewal operation 32 through
 the Unix/macOS and Windows Named Pipe protocol layers, with typed C/C++ renewal
 helpers. The broker binds renewal to authenticated caller and owner context and
 requires the same read capability plus explicit operation grant as other
@@ -744,7 +758,7 @@ leased-read sequence counters are checked before cache mutation, so counter
 exhaustion does not partially evict, insert, or retouch cached entries. The
 warm preflights the digests of requested cached hits before mutating any batch
 entry, so corruption in a later hit cannot leave earlier batch items inserted.
-The broker routes have host listener tests and C ABI v1.10 transport mappings
+The broker routes have host listener tests and C ABI v1.11 transport mappings
 for operation IDs 17–19 and 32, with typed C and C++ request helpers. Renewal
 checks the active lease's authenticated caller/owner binding and TTL and
 returns its new deadline. Remote fetch through the cache, speculative
@@ -869,6 +883,10 @@ file and is not a production invitation mechanism. C ABI 1.8 introduced the six 
 operation 29, status-read operation 30, and mapping-bootstrap operation 31.
 Operation 30 was added in ABI 1.7; operation 31 is ABI 1.8 only. ABI 1.9 adds
 typed convenience methods for log append/tail/export (operations 20–22); ABI
+1.11 maps public HTTP item open and delegated search as operations 33–34.
+The requests use configured origin IDs, never a caller-supplied URL; host policy
+derives app scope and requires explicit operation grants. The C ABI returns
+broker JSON and does not make the public HTTP route an authenticated provider.
 1.10 adds residency renewal operation 32 and typed C/C++ helpers. Typed
 collaboration convenience APIs, network coordination, durable reconnect, merge
 logic, and native Windows runtime remain absent.

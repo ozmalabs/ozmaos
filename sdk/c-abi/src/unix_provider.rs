@@ -68,6 +68,8 @@ enum Operation {
     MappingBootstrap,
     OzmaFsSessionRevoke,
     OzmaFsSessionClose,
+    OzmaFsHttpOpen,
+    OzmaFsHttpSearch,
 }
 
 #[derive(Serialize)]
@@ -488,6 +490,8 @@ fn operation_from_code(code: u32) -> Option<Operation> {
         30 => Some(Operation::StatusRead),
         31 => Some(Operation::MappingBootstrap),
         32 => Some(Operation::OzmaFsResidencyRenew),
+        33 => Some(Operation::OzmaFsHttpOpen),
+        34 => Some(Operation::OzmaFsHttpSearch),
         _ => None,
     }
 }

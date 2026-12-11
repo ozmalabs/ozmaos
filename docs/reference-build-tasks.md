@@ -267,9 +267,10 @@ models, and adapters in parallel. A blocked gate blocks only work and claims
 that depend on it. Use reproducible provisional kernel/image inputs for
 transitive development; keep qualification evidence separate.
 
-1. Hosted run `48699955566` on `1720c3e` is the current pipeline check; it was
-   still in progress at the last status query, with completed jobs succeeding.
-   Do not claim the branch green until the run concludes.
+1. Hosted run `48699955566` on `1720c3e` passed. Current check `48702220931`
+   on pushed commit `166229e` remains in progress: completed platform SDK and
+   Windows build jobs passed, while Core is exercising joined 3B. Do not claim
+   the current branch green until the run concludes.
 2. The bounded [2N QEMU/EDK2 development profile](project-roadmap.md#2n-closure-boundary)
    is now passed as `guest-tested`, `qualification=none`. Anti-rollback and
    offline fallback are explicitly unsupported without trusted persistent
@@ -284,12 +285,23 @@ transitive development; keep qualification evidence separate.
 5. Advance 2B using provisional inputs. Two separate QEMU guests have passed
    Ethernet reachability and candidate `func_test` in both role assignments;
    both endpoints used the provisional kernel candidate and both peer processes
-   exited 0. This is development evidence (`qualification=none`), not an
-   independent-peer or 2B pass. The next code boundary is a transport adapter
-   that binds authenticated connection identity to the broker session and
-   supplies acquired connection evidence to `StatusRead`. No runtime QUIC
-   adapter currently exists; define its ownership, identity source, and lease
-   lifecycle before wiring it into the broker. Preserve typed
+   exited 0. This is development evidence (`qualification=none`), not 2B
+   closure. The kernel client also completed handshake, stream and datagram
+   checks against independent quic-go v0.48.2 server software with a test-only
+   local trust anchor. Reverse direction also passed: a quic-go v0.48.2 client
+   completed handshake, bidirectional stream, and datagram checks against the
+   kernel server; both peer processes exited 0. These results are development
+   evidence only and do not establish production peer trust. Logs are under
+   `/tmp/ozmaos-quic-user-peer/socket-peer/`. The pinned-candidate GnuTLS
+   helper now builds an authenticated client API that returns peer SPKI and
+   exporter evidence after chain, hostname, TLS 1.3,
+   ALPN, and root-supplied pin checks. The PSK QEMU lane does not exercise that
+   API. `core/ozmad/src/kernel_quic_lease.rs` now contains an uncomposed
+   fail-closed lease scaffold binding app/session scope, status profile, helper
+   evidence, Linux socket cookie and revocation freshness. The default source
+   returns no lease. Next implement trusted helper-to-Core handoff, revocation
+   authority, authenticated server-role handling and `StatusRead` composition.
+   Preserve typed
    `backend_unavailable`, zero status payload, and no userspace fallback when
    the enforcing path is unavailable. Production kernel/QUIC provenance, pin,
    revocation authority, and trust profile remain qualification work.
@@ -834,9 +846,10 @@ session effects, and zero provider/fallback calls. Report
 explicitly says `qualification=none`. This uses a synthetic authorizer and
 channel inputs; it does not pass or qualify 2B. An authenticated listener,
 independent boot authority, pin/revocation authority, runtime connection
-correlation, independent userspace-peer interoperability, and production
-transport trust remain open. Separate QEMU endpoints and a role swap have since
-passed with the provisional candidate at both endpoints; that result is
+correlation and production transport trust remain open. Independent quic-go
+interoperability has passed in both peer directions with a test-only trust
+anchor; this is development evidence, not production peer authentication.
+Separate QEMU endpoints and a role swap have since passed with the provisional candidate at both endpoints; that result is
 recorded below as development-only evidence.
 
 ### Instance recovery cases (1B and 2C)

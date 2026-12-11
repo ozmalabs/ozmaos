@@ -32,6 +32,7 @@ pub mod enrollment_runtime;
 #[path = "model/forced_kernel_status.rs"]
 pub mod forced_kernel_status;
 pub mod forced_kernel_status_broker;
+pub mod kernel_quic_lease;
 pub mod generation;
 pub mod generation_management;
 #[path = "model/git_graph.rs"]

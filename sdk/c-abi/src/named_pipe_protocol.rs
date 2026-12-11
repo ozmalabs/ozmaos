@@ -35,6 +35,8 @@ pub(crate) enum Operation {
     OzmaFsResidencyRead,
     OzmaFsResidencyRelease,
     OzmaFsResidencyRenew,
+    OzmaFsHttpOpen,
+    OzmaFsHttpSearch,
     OzmaLogAppend,
     OzmaLogTail,
     OzmaLogExport,
@@ -84,6 +86,8 @@ impl Operation {
             30 => Some(Self::StatusRead),
             31 => Some(Self::MappingBootstrap),
             32 => Some(Self::OzmaFsResidencyRenew),
+            33 => Some(Self::OzmaFsHttpOpen),
+            34 => Some(Self::OzmaFsHttpSearch),
             _ => None,
         }
     }

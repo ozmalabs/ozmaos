@@ -49,11 +49,11 @@ Use provisional kernel/image inputs where needed, and keep development evidence
 separate from qualification. Maintenance, correctness fixes, and evidence repairs
 remain in scope.
 
-1. **Keep the pipeline green.** Hosted run `48681172159` passed on commit
-   `414a8e8`, including Core/QEMU, native Windows and macOS SDK, and family SDK
-   jobs. Run `48689949994` for `7d72a73` is still in progress; record its final
-   result before calling the current branch green. Keep regressions from blocking
-   the next execution stages.
+1. **Keep the pipeline green.** The last fully recorded green baseline is hosted
+   run `48681172159` on `414a8e8`. Newer run `48699955566` on `1720c3e` passed.
+   Latest run `48702220931` on pushed commit `166229e` is still in progress; the
+   completed platform SDK and Windows build jobs passed, and Core is exercising
+   joined 3B. Do not claim the current branch green until this run concludes.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
@@ -83,22 +83,27 @@ remain in scope.
    role assignments. Both ends used the provisional candidate module; both
    clients and servers exited 0. Logs and exit statuses are retained under
    `/tmp/ozmaos-quic-two-guest-adjusted-20261211/`. This is development-only,
-   `qualification=none`; an independent userspace peer has not completed a
-   handshake. The next implementation boundary is a real forced-kernel
-   transport adapter that correlates authenticated connection evidence with
-   broker `StatusRead` session scope. No such runtime adapter currently exists,
-   so do not synthesize a positive token and call it integration. Hosted run `48695794265` on commit
+   `qualification=none`. The kernel client has also completed handshake,
+   stream and datagram checks against an independent quic-go v0.48.2 server,
+   using the diagnostic test certificate as a local trust anchor. The reverse
+   quic-go-client to kernel-server direction also passed handshake,
+   bidirectional stream and datagram checks with both processes exiting 0.
+   Both directions remain development-only: logs are under
+   `/tmp/ozmaos-quic-user-peer/socket-peer/`, and the test trust anchor does
+   not establish production peer trust. The pinned-candidate GnuTLS helper now
+   returns peer SPKI and exporter evidence only after chain, hostname, TLS 1.3,
+   ALPN and root-supplied pin checks; the current PSK QEMU lane builds but does
+   not exercise this API. Next wire it to a socket-bound, app-session-scoped
+   lease scaffold now binds `AppSessionContext` and `StatusBinding` to a Linux
+   socket cookie and fails closed without fresh revocation evidence; its default
+   source returns no lease. Next implement trusted helper-to-Core evidence
+   handoff, revocation authority and authenticated server-role handling, then
+   compose the lease source into broker `StatusRead`. Keep the broker fail-closed
+   until that runtime composition exists. Hosted run `48695794265` on commit
    `70f50c0` passed the Core lane and uploaded the closed candidate report
    (SHA-256 `640c8096f956478abba03670d496346199ad536eb0451787c4bcfa69b153b06c`,
-   `qualification=none`). Separate QEMU endpoints have passed in both role
-   assignments using the provisional candidate at each end. Next define and
-   implement the runtime transport adapter and connection lease that bind an
-   authenticated connection to broker `StatusRead` session scope. No such
-   adapter or authenticated identity source exists yet; keep the broker
-   fail-closed until it does. An independent userspace QUIC peer remains
-   unproven; a failed diagnostic handshake is not evidence of wire
-   incompatibility. Keep peer trust, production provenance, and qualification
-   open while advancing with provisional inputs.
+   `qualification=none`). Keep peer trust, production provenance, and
+   qualification open while advancing with provisional inputs.
    Model-only selection is not a 2B pass.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
    and adapter work may proceed with provisional or simulated dependencies. Keep
@@ -370,12 +375,12 @@ and rebuildable prefix-index broker routes. A separate-filesystem checkpoint
 target tracks local watermarks and verifies/restores immutable snapshots without
 claiming an independent physical failure domain. A signed QEMU app exercises
 the storage routes, exact observation replay, CAS replay, and denied workload
-access with provisional inputs. The C ABI SDK v1.10 maps operations 7–32
+access with provisional inputs. The C ABI SDK v1.11 maps operations 7–34
 through Linux/macOS Unix-socket and Windows Named Pipe protocols, including
 residency operations 17–19 and renewal 32, local log operations 20–22,
 collaboration lifecycle operations 23–28, separately granted collaboration
 payload observation at operation 29, status read operation 30 (ABI 1.7), and
-mapping bootstrap operation 31 (ABI 1.8). The status
+mapping bootstrap operation 31 (ABI 1.8), and public HTTP item/search operations 33–34 (ABI 1.11). The status
 handler is only an explicit composition seam and is not enabled in the default
 Supervisor. C/C++ examples and bounded framing/deadlines cover transport
 contracts. Hosted run `48586321326` passed the macOS Unix-provider C

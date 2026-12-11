@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-pub const ABI_VERSION: u32 = 0x0001_000a;
+pub const ABI_VERSION: u32 = 0x0001_000b;
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LOG_STREAM_BYTES: usize = 128;
 const MAX_LOG_RECORD_BYTES: usize = 8 * 1024;
@@ -715,7 +715,7 @@ pub unsafe extern "C" fn ozma_client_destroy(client: *mut OzmaClient) {
 }
 
 fn operation_is_supported(code: u32) -> bool {
-    (1..=32).contains(&code)
+    (1..=34).contains(&code)
 }
 
 fn abi_version_supported(requested: u32) -> bool {

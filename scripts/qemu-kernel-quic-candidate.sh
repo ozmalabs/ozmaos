@@ -33,7 +33,7 @@ done
 [[ "$(cat "$HEADERS/include/config/kernel.release")" == "$KERNEL_RELEASE" ]] || { echo 'header release differs from selected QEMU kernel' >&2; exit 2; }
 [[ "$KERNEL_RELEASE" =~ ^[A-Za-z0-9._+-]+$ ]] || { echo 'kernel release contains unsupported characters' >&2; exit 2; }
 [[ "$BOOT_SECONDS" =~ ^[1-9][0-9]*$ && "$JOBS" =~ ^[1-9][0-9]*$ ]] || { echo 'timeout and build jobs must be positive integers' >&2; exit 2; }
-for tool in git autoconf automake libtoolize make gcc pkg-config cpio timeout modinfo ldd readelf sha256sum python3 install xz openssl; do
+for tool in git autoconf automake libtoolize make gcc pkg-config cpio timeout modinfo ldd readelf sha256sum python3 install xz openssl nm; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
 done
 command -v "$QEMU" >/dev/null || { echo "missing QEMU executable: $QEMU" >&2; exit 2; }
@@ -66,6 +66,9 @@ if source.count(old) != 1:
 path.write_text(source.replace(old, new), encoding="utf-8")
 PY
 git -C "$SOURCE" diff -- configure.ac > "$OUT/inputs/configure-ac.patch"
+AUTHENTICATED_HANDSHAKE_PATCH="$ROOT/transport/kernel-quic/lxin-a8132140-authenticated-client.patch"
+install -m 0644 "$AUTHENTICATED_HANDSHAKE_PATCH" "$OUT/inputs/authenticated-client-handshake.patch"
+git -C "$SOURCE" apply "$AUTHENTICATED_HANDSHAKE_PATCH"
 
 mkdir -p "$OUT/kernel-modules"
 ln -s "$HEADERS" "$OUT/kernel-modules/build"
@@ -84,6 +87,10 @@ FUNC_TEST="$SOURCE/tests/.libs/func_test"
 for input in "$MODULE" "$UAPI" "$HELPER" "$FUNC_TEST"; do
   [[ -s "$input" ]] || { echo "candidate build artifact is missing: $input" >&2; exit 1; }
 done
+nm -D "$HELPER" | grep -Fq 'quic_client_authenticated_handshake' || {
+  echo 'patched libquic lacks authenticated peer handshake entry point' >&2
+  exit 1
+}
 VERMAGIC="$(modinfo -F vermagic "$MODULE")"
 [[ "$VERMAGIC" == "$KERNEL_RELEASE "* ]] || { echo "candidate module vermagic differs from kernel: $VERMAGIC" >&2; exit 1; }
 MODULE_SIGNER="$(modinfo -F signer "$MODULE")"
@@ -232,10 +239,13 @@ cat > "$OUT/build-provenance.json" <<PROVENANCE
   "headers_module_symvers_sha256": "$(sha256sum "$HEADERS/Module.symvers" | awk '{print $1}')",
   "headers_config_sha256": "$(sha256sum "$HEADERS/.config" | awk '{print $1}')",
   "configure_patch_sha256": "$(sha256sum "$OUT/inputs/configure-ac.patch" | awk '{print $1}')",
+  "authenticated_handshake_patch_sha256": "$(sha256sum "$OUT/inputs/authenticated-client-handshake.patch" | awk '{print $1}')",
+  "authenticated_handshake_symbol": "quic_client_authenticated_handshake",
+  "authenticated_handshake_helper_sha256": "$(sha256sum "$OUT/inputs/libquic.so.1.0.0" | awk '{print $1}')",
   "module_vermagic": "$VERMAGIC",
   "module_signer": "$MODULE_SIGNER",
   "module_dependencies": "$DEPENDS",
-  "build_command": "./autogen.sh && ./configure --prefix=<output>/install --with-modules=yes && make -j$JOBS"
+  "build_command": "./autogen.sh && ./configure --prefix=<output>/install --with-modules=yes && make -j$JOBS; nm -D libquic/.libs/libquic.so.1.0.0 | grep quic_client_authenticated_handshake"
 }
 PROVENANCE
 

@@ -12,7 +12,7 @@ from typing import Any
 
 
 REPORT_NAME = "kernel-quic-candidate-report.json"
-REPORT_VERSION = 1
+REPORT_VERSION = 2
 CLASSIFICATION = "development-only"
 QUALIFICATION = "none"
 CANDIDATE_URL = "https://github.com/lxin/quic.git"
@@ -27,13 +27,22 @@ GUEST_MARKERS = [
     "quic_peer_server_rc=0",
     "quic_peer_test=passed",
 ]
-LIMITATIONS = [
+LEGACY_LIMITATIONS = [
     "provisional external experimental candidate built against provisional Linux headers",
     "same-guest loopback client/server with a test PSK fixture",
     "no separate endpoint, role swap, or independent peer identity/trust evidence",
     "no OzmaOS broker StatusRead connection correlation",
     "unsigned out-of-tree module taints the development kernel",
     "no production kernel provenance, signer policy, trust qualification, or 2B pass",
+]
+LIMITATIONS = [
+    "provisional external experimental candidate built against provisional Linux headers",
+    "same-guest loopback client/server with a test PSK fixture",
+    "patched authenticated client API is compiled but not exercised by this PSK lane",
+    "no separate endpoint, role swap, or independent peer identity/trust evidence in this report",
+    "no OzmaOS broker StatusRead connection correlation",
+    "unsigned out-of-tree module taints the development kernel",
+    "no production revocation policy, mutual role authentication, kernel provenance, signer policy, trust qualification, or 2B pass",
 ]
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
 REQUIRED_OUTPUTS = {
@@ -103,7 +112,7 @@ def validate_report(report: Any, output: Path, verify_files: bool) -> dict[str, 
     }
     if not isinstance(report, dict) or set(report) != expected_fields:
         raise ValueError("report fields differ from the closed candidate schema")
-    if report["report_version"] != REPORT_VERSION:
+    if report["report_version"] not in (1, REPORT_VERSION):
         raise ValueError("unsupported candidate report version")
     if report["classification"] != CLASSIFICATION or report["qualification"] != QUALIFICATION:
         raise ValueError("candidate evidence must remain development-only and unqualified")
@@ -116,8 +125,11 @@ def validate_report(report: Any, output: Path, verify_files: bool) -> dict[str, 
             raise ValueError(f"{field} is missing")
     if report["peer_mode"] != "same-guest-loopback":
         raise ValueError("peer mode must state the same-guest loopback limit")
-    if report["guest_markers"] != GUEST_MARKERS or report["limitations"] != LIMITATIONS:
+    expected_limitations = LIMITATIONS if report["report_version"] == REPORT_VERSION else LEGACY_LIMITATIONS
+    if report["guest_markers"] != GUEST_MARKERS or report["limitations"] != expected_limitations:
         raise ValueError("candidate markers or limitations differ from the pinned contract")
+    if report["report_version"] == REPORT_VERSION and "inputs/authenticated-client-handshake.patch" not in expected_artifact_paths(output):
+        raise ValueError("authenticated handshake patch is missing from the candidate bundle")
     artifacts = report["artifacts"]
     if not isinstance(artifacts, dict) or set(artifacts) != expected_artifact_paths(output):
         raise ValueError("artifact set differs from the closed input/output set")
@@ -153,6 +165,16 @@ def validate_report(report: Any, output: Path, verify_files: bool) -> dict[str, 
             raise ValueError("configure patch does not bind the selected header path")
         if provenance.get("configure_patch_sha256") != artifacts["inputs/configure-ac.patch"]["sha256"]:
             raise ValueError("configure patch digest differs from build provenance")
+        if report["report_version"] == REPORT_VERSION:
+            auth_patch = output / "inputs/authenticated-client-handshake.patch"
+            if not auth_patch.is_file() or b"quic_client_authenticated_handshake" not in auth_patch.read_bytes():
+                raise ValueError("authenticated client API patch is missing or unexpected")
+            if provenance.get("authenticated_handshake_patch_sha256") != artifacts["inputs/authenticated-client-handshake.patch"]["sha256"]:
+                raise ValueError("authenticated handshake patch digest differs from build provenance")
+            if provenance.get("authenticated_handshake_symbol") != "quic_client_authenticated_handshake":
+                raise ValueError("build provenance lacks the authenticated client symbol")
+            if provenance.get("authenticated_handshake_helper_sha256") != artifacts["inputs/libquic.so.1.0.0"]["sha256"]:
+                raise ValueError("authenticated helper digest differs from build provenance")
         if provenance.get("module_signer") != "":
             raise ValueError("candidate development module must be unsigned")
         invocation = (output / "qemu-invocation.txt").read_text(encoding="utf-8")
