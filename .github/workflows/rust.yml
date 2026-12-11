@@ -6,6 +6,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'core/**'
+      - 'contracts/session/**'
+      - 'platform/**'
       - 'sdk/**'
       - 'apps/**'
       - 'providers/**'
@@ -22,6 +24,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'core/**'
+      - 'contracts/session/**'
+      - 'platform/**'
       - 'sdk/**'
       - 'apps/**'
       - 'providers/**'
@@ -54,6 +58,9 @@ jobs:
         if: matrix.os == 'windows-latest'
       - name: Run portable C ABI and host protocol tests
         run: cargo test -p ozmaos-sdk-c-abi
+      - name: Run native Windows host boundary tests
+        if: matrix.os == 'windows-latest'
+        run: cargo test -p ozmaos-windows-host
       - name: Run live Windows Named Pipe client/server smoke
         if: matrix.os == 'windows-latest'
         run: cargo test -p ozmaos-sdk-c-abi --test windows_live_named_pipe

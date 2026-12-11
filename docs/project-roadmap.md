@@ -53,11 +53,12 @@ work, and keep each development result distinct from qualification.
    is now compiled only with that feature, and feature-path diagnostics use
    `inspect_err` to satisfy the current Clippy lint; local default and
    feature-gated Clippy plus focused 2B tests pass. This correction is not yet
-   hosted. Run `48794605201` on `3ce6004` is in progress for the new
-   unavailable-source QEMU case. Earlier run `48791617376` on `951b25b` is also
-   still in progress; its Windows/macOS SDK and family jobs passed, as did the
-   Core Dashboard Windows cross-build. Treat neither run as a green baseline
-   until final job results are recorded.
+   hosted. Run `48794605201` on `3ce6004` also failed at the same default
+   Clippy check before reaching QEMU. Commit `de3470c` applies the feature gate
+   and `inspect_err` fixes; hosted run `48795571213` is queued. Earlier run
+   `48791617376` on `951b25b` remains in progress; its Windows/macOS SDK and
+   family jobs passed, as did the Core Dashboard Windows cross-build. Treat
+   none as a green baseline until final job results are recorded.
 2. **Close the remaining 2B development integration cases.** The signed-app
    valid status path, wrong-pin, revoked-pin, stale-policy, unauthorized
    profile, and independent unauthorized-subscription cases have executable
@@ -66,21 +67,31 @@ work, and keep each development result distinct from qualification.
    a composed-source regression now proves that app A's lease and token reject
    app B and a changed service ID before any peer request. A distinct signed-app
    `unavailable-kernel` mode is implemented and wired to CI; await its retained
-   guest report before counting it as evidence. Then exercise mapping/profile
-   negotiation mismatch and diagnose wrong-identity denial only when the run
-   reaches authenticated handshake. Keep prior wrong-identity attempts classified as
-   inconclusive because they failed before a QUIC handshake. Preserve
+   guest report before counting it as evidence. Runtime still does not compose
+   operation 31 (`MappingBootstrap`) or gate operation 30 (`StatusRead`) on a
+   negotiated result; the signed-app QEMU path currently calls only
+   `StatusRead`. Integrate the pinned descriptor through the signed app's real
+   broker session, test matching and mismatching peer selection, deny a
+   mismatch before READY/payload, and require the negotiated binding before
+   status delivery. Existing mapping sentinels and test-carrier relay are
+   supporting evidence only. Diagnose wrong-identity denial only after an
+   authenticated handshake; prior attempts are inconclusive because they
+   failed before handshake. Preserve
    `qualification=none` until production trust/revocation authority,
    authenticated app launch, ordinary image helper integration, and enforcing
    transport provenance exist.
 3. **Advance 2C beyond fixture-only recovery.** The Windows development
    harness now tests cross-instance receipt denial and same-instance continuity
    after broker restart using explicit fixture authorization. Await hosted
-   native execution of that expanded fixture. Then prioritize a reusable,
-   native Windows settings/provider boundary and authenticated host authority;
-   the current file-backed fixture and signed development catalog are not
-   production settings or authority providers. Keep process/storage adapters,
-   general continuity policy, power-loss behavior, and host qualification open.
+   native execution of that expanded fixture. A reusable session-scoped
+   private-settings dispatch boundary now checks trusted capability and
+   operation grants, derives namespace and limits from the authorized context,
+   rejects request-selected scope, and delegates through a typed backend trait.
+   Native Windows CI is wired to execute its fake-backend tests; this is not a
+   persistent settings provider or Core bridge. Next implement and qualify the
+   native persistence backend and authenticated host authority. Keep
+   process/storage adapters, general continuity policy, power-loss behavior,
+   and host qualification open.
 4. **Progress 0B/2K as transitive development work.** Continue the provider and
    kernel-enabled image scaffolds with reproducible provisional inputs. Record
    provenance and exercise build/load/runtime boundaries where available, but

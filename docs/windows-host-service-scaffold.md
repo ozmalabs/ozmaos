@@ -52,6 +52,23 @@ ID, operation, payload, and deadline, then dispatches it. The supplied
 `UnavailableCanonicalRuntimeBridge` denies every request; no runtime bridge is
 installed by default.
 
+The private-settings dispatch seam accepts an `AuthorizedWindowsSession`, the
+settings operation number, the verified request ID, payload, and an injected
+`PrivateSettingsBackend`. It derives app ID, namespace, app-instance ID, value
+and total limits, and continuity authorization from the session's trusted
+settings scope. It requires both the `org.ozma.app.settings.private`
+capability and the operation grant. Get/put payload structs reject unknown
+fields, including caller-supplied app, namespace, owner, or instance scope.
+Put values are size checked before receipt lookup or mutation. Values returned
+by get are checked against the session's value bound before serialization. Put
+checks the receipt ledger before mutation and only returns an exact receipt for
+the same app instance when trusted continuity policy permits it. The backend
+trait defines get, put, and receipt lookup with typed errors. Its implementation
+owns persistence, atomicity and aggregate quota enforcement; no native or
+production settings backend is implemented or qualified. Deterministic
+fake-backend tests cover scope derivation, grant denial, bounds, lost-reply
+replay, payload scope rejection, and cross-instance continuity denial.
+
 `SignedCatalogSessionAuthority` provides a bounded development verifier for a
 host-selected Ed25519-signed catalog. The caller must protect the catalog path
 and verifying key. The signature covers the canonical
@@ -72,3 +89,9 @@ canonical `Operation` enum or runtime. A future host must keep session
 revocation synchronized with process lifetime. Core's runtime registry and
 settings storage remain Unix-specific. This development scaffold is not native
 Windows provider qualification.
+
+The workflow runs `cargo test -p ozmaos-windows-host` on `windows-latest` for
+changes to the host crate and session contract, so the target-gated fake-backend
+tests execute natively. A GNU cross-target `cargo check --tests` verifies
+compilation only and cannot replace the native test run; neither check qualifies
+a settings persistence backend.

@@ -444,7 +444,7 @@ impl AuthorizedPipeConnection {
 }
 
 /// Typed broker faults emitted by the platform-neutral Windows wire adapter.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PipeBrokerFault {
     InvalidRequest,
@@ -456,6 +456,571 @@ pub enum PipeBrokerFault {
     Unavailable,
     BackendUnavailable,
     Uncertain,
+}
+
+const PRIVATE_SETTINGS_CAPABILITY: &str = "org.ozma.app.settings.private";
+const MAX_SETTINGS_KEY_BYTES: usize = 256;
+
+/// Trusted private-settings scope derived only from an authorized host
+/// session. No field in a settings request can select or alter this scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateSettingsScope {
+    pub app_id: String,
+    pub namespace: String,
+    pub app_instance: String,
+    pub limits: ozmaos_session_contracts::ManifestSettingsLimits,
+    pub instance_continuity_authorized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PrivateSetting {
+    pub revision: u64,
+    pub value: Value,
+}
+
+/// Receipt details let the dispatch boundary verify that a lookup is an exact
+/// replay for this app instance and request payload before returning it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct PrivateSettingsReceipt {
+    pub request_id: String,
+    pub app_instance: String,
+    pub key: String,
+    pub value: Value,
+    pub expected_revision: u64,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateSettingsBackendError {
+    Denied,
+    InvalidRequest,
+    Conflict,
+    NotFound,
+    ResourceExhausted,
+    OutcomeUncertain,
+    BackendUnavailable,
+}
+
+/// Injectable storage seam for the Windows private-settings operation.
+/// Implementations own persistence, atomicity, receipt retention, and aggregate
+/// namespace quota enforcement. `put` must atomically recheck request-ID
+/// idempotency because a receipt can race between lookup and put. This
+/// interface does not qualify any backend.
+pub trait PrivateSettingsBackend {
+    fn get(
+        &mut self,
+        scope: &PrivateSettingsScope,
+        key: &str,
+    ) -> Result<PrivateSetting, PrivateSettingsBackendError>;
+
+    fn put(
+        &mut self,
+        scope: &PrivateSettingsScope,
+        request_id: &str,
+        key: &str,
+        value: &Value,
+        expected_revision: u64,
+    ) -> Result<PrivateSettingsReceipt, PrivateSettingsBackendError>;
+
+    fn lookup_receipt(
+        &mut self,
+        scope: &PrivateSettingsScope,
+        request_id: &str,
+    ) -> Result<Option<PrivateSettingsReceipt>, PrivateSettingsBackendError>;
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateSettingsGetPayload {
+    key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateSettingsPutPayload {
+    key: String,
+    value: Value,
+    expected_revision: u64,
+}
+
+/// Dispatch SettingsGet (5) and SettingsPut (6) using only grants and scope
+/// minted into `AuthorizedWindowsSession`. It rejects request-selected scope
+/// fields before any backend call and resolves existing receipts before put.
+pub fn dispatch_private_settings<B: PrivateSettingsBackend>(
+    session: &AuthorizedWindowsSession,
+    request_id: &str,
+    operation: u32,
+    payload: &Value,
+    backend: &mut B,
+) -> Result<Value, PipeBrokerFault> {
+    if !matches!(operation, 5 | 6) {
+        return Err(PipeBrokerFault::Unsupported);
+    }
+    session.validate().map_err(|_| PipeBrokerFault::Denied)?;
+    if !session
+        .granted_capabilities
+        .contains(PRIVATE_SETTINGS_CAPABILITY)
+        || !session.allowed_operations.contains(&operation)
+    {
+        return Err(PipeBrokerFault::Denied);
+    }
+    if request_id.len() != 64
+        || !request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(PipeBrokerFault::InvalidRequest);
+    }
+    let settings = session
+        .context
+        .settings
+        .as_ref()
+        .ok_or(PipeBrokerFault::Denied)?;
+    let scope = PrivateSettingsScope {
+        app_id: settings.app_id.clone(),
+        namespace: settings.namespace.clone(),
+        app_instance: session.context.app_instance.clone(),
+        limits: settings.limits.clone(),
+        instance_continuity_authorized: settings.instance_continuity_authorized,
+    };
+
+    if operation == 5 {
+        let request: PrivateSettingsGetPayload =
+            serde_json::from_value(payload.clone()).map_err(|_| PipeBrokerFault::InvalidRequest)?;
+        validate_settings_key(&request.key)?;
+        let setting = backend
+            .get(&scope, &request.key)
+            .map_err(map_private_settings_error)?;
+        let value_bytes =
+            serde_json::to_vec(&setting.value).map_err(|_| PipeBrokerFault::BackendUnavailable)?;
+        if value_bytes.len() > scope.limits.max_value_bytes {
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        return serde_json::to_value(setting).map_err(|_| PipeBrokerFault::BackendUnavailable);
+    }
+
+    let request: PrivateSettingsPutPayload =
+        serde_json::from_value(payload.clone()).map_err(|_| PipeBrokerFault::InvalidRequest)?;
+    validate_settings_key(&request.key)?;
+    let value_bytes =
+        serde_json::to_vec(&request.value).map_err(|_| PipeBrokerFault::InvalidRequest)?;
+    let total_bytes = request
+        .key
+        .len()
+        .checked_add(value_bytes.len())
+        .ok_or(PipeBrokerFault::ResourceExhausted)?;
+    if value_bytes.len() > scope.limits.max_value_bytes || total_bytes > scope.limits.total_limit()
+    {
+        return Err(PipeBrokerFault::ResourceExhausted);
+    }
+
+    if let Some(receipt) = backend
+        .lookup_receipt(&scope, request_id)
+        .map_err(map_private_settings_error)?
+    {
+        if receipt.app_instance != scope.app_instance || !scope.instance_continuity_authorized {
+            return Err(PipeBrokerFault::Uncertain);
+        }
+        if !receipt_matches_request(
+            &receipt,
+            request_id,
+            &request.key,
+            &request.value,
+            request.expected_revision,
+        ) {
+            return Err(PipeBrokerFault::Conflict);
+        }
+        return Ok(settings_receipt_response(&receipt));
+    }
+
+    let receipt = backend
+        .put(
+            &scope,
+            request_id,
+            &request.key,
+            &request.value,
+            request.expected_revision,
+        )
+        .map_err(map_private_settings_error)?;
+    if receipt.app_instance != scope.app_instance {
+        return Err(PipeBrokerFault::Uncertain);
+    }
+    if !receipt_matches_request(
+        &receipt,
+        request_id,
+        &request.key,
+        &request.value,
+        request.expected_revision,
+    ) {
+        return Err(PipeBrokerFault::Conflict);
+    }
+    Ok(settings_receipt_response(&receipt))
+}
+
+fn settings_receipt_response(receipt: &PrivateSettingsReceipt) -> Value {
+    serde_json::json!({
+        "request_id": receipt.request_id,
+        "revision": receipt.revision,
+    })
+}
+
+fn validate_settings_key(key: &str) -> Result<(), PipeBrokerFault> {
+    let bytes = key.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > MAX_SETTINGS_KEY_BYTES
+        || !bytes[0].is_ascii_alphanumeric()
+        || !bytes.iter().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b':' | b'/' | b'-')
+        })
+    {
+        return Err(PipeBrokerFault::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn receipt_matches_request(
+    receipt: &PrivateSettingsReceipt,
+    request_id: &str,
+    key: &str,
+    value: &Value,
+    expected_revision: u64,
+) -> bool {
+    receipt.request_id == request_id
+        && receipt.key == key
+        && receipt.value == *value
+        && receipt.expected_revision == expected_revision
+        && receipt.revision > 0
+}
+
+fn map_private_settings_error(error: PrivateSettingsBackendError) -> PipeBrokerFault {
+    match error {
+        PrivateSettingsBackendError::Denied => PipeBrokerFault::Denied,
+        PrivateSettingsBackendError::InvalidRequest => PipeBrokerFault::InvalidRequest,
+        PrivateSettingsBackendError::Conflict => PipeBrokerFault::Conflict,
+        PrivateSettingsBackendError::NotFound => PipeBrokerFault::NotFound,
+        PrivateSettingsBackendError::ResourceExhausted => PipeBrokerFault::ResourceExhausted,
+        PrivateSettingsBackendError::OutcomeUncertain => PipeBrokerFault::Uncertain,
+        PrivateSettingsBackendError::BackendUnavailable => PipeBrokerFault::BackendUnavailable,
+    }
+}
+
+#[cfg(test)]
+mod private_settings_dispatch_tests {
+    use super::*;
+    use ozmaos_session_contracts::{ManifestSettingsLimits, SessionSettingsScope};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct FakeSettingsBackend {
+        values: BTreeMap<(String, String, String), PrivateSetting>,
+        receipts: BTreeMap<(String, String, String), PrivateSettingsReceipt>,
+        last_scope: Option<PrivateSettingsScope>,
+        lookup_calls: usize,
+        get_calls: usize,
+        put_calls: usize,
+        lose_next_put_reply: bool,
+    }
+
+    impl FakeSettingsBackend {
+        fn value_key(scope: &PrivateSettingsScope, key: &str) -> (String, String, String) {
+            (
+                scope.app_id.clone(),
+                scope.namespace.clone(),
+                key.to_owned(),
+            )
+        }
+
+        fn receipt_key(scope: &PrivateSettingsScope, request_id: &str) -> (String, String, String) {
+            (
+                scope.app_id.clone(),
+                scope.namespace.clone(),
+                request_id.to_owned(),
+            )
+        }
+    }
+
+    impl PrivateSettingsBackend for FakeSettingsBackend {
+        fn get(
+            &mut self,
+            scope: &PrivateSettingsScope,
+            key: &str,
+        ) -> Result<PrivateSetting, PrivateSettingsBackendError> {
+            self.get_calls += 1;
+            self.last_scope = Some(scope.clone());
+            self.values
+                .get(&Self::value_key(scope, key))
+                .cloned()
+                .ok_or(PrivateSettingsBackendError::NotFound)
+        }
+
+        fn put(
+            &mut self,
+            scope: &PrivateSettingsScope,
+            request_id: &str,
+            key: &str,
+            value: &Value,
+            expected_revision: u64,
+        ) -> Result<PrivateSettingsReceipt, PrivateSettingsBackendError> {
+            self.put_calls += 1;
+            self.last_scope = Some(scope.clone());
+            if let Some(receipt) = self.receipts.get(&Self::receipt_key(scope, request_id)) {
+                if receipt.app_instance != scope.app_instance {
+                    return Err(PrivateSettingsBackendError::OutcomeUncertain);
+                }
+                if !receipt_matches_request(receipt, request_id, key, value, expected_revision) {
+                    return Err(PrivateSettingsBackendError::Conflict);
+                }
+                return Ok(receipt.clone());
+            }
+            let value_key = Self::value_key(scope, key);
+            let current_revision = self
+                .values
+                .get(&value_key)
+                .map_or(0, |setting| setting.revision);
+            if current_revision != expected_revision {
+                return Err(PrivateSettingsBackendError::Conflict);
+            }
+            let receipt = PrivateSettingsReceipt {
+                request_id: request_id.to_owned(),
+                app_instance: scope.app_instance.clone(),
+                key: key.to_owned(),
+                value: value.clone(),
+                expected_revision,
+                revision: current_revision + 1,
+            };
+            self.values.insert(
+                value_key,
+                PrivateSetting {
+                    revision: receipt.revision,
+                    value: value.clone(),
+                },
+            );
+            self.receipts
+                .insert(Self::receipt_key(scope, request_id), receipt.clone());
+            if self.lose_next_put_reply {
+                self.lose_next_put_reply = false;
+                return Err(PrivateSettingsBackendError::OutcomeUncertain);
+            }
+            Ok(receipt)
+        }
+
+        fn lookup_receipt(
+            &mut self,
+            scope: &PrivateSettingsScope,
+            request_id: &str,
+        ) -> Result<Option<PrivateSettingsReceipt>, PrivateSettingsBackendError> {
+            self.lookup_calls += 1;
+            self.last_scope = Some(scope.clone());
+            Ok(self
+                .receipts
+                .get(&Self::receipt_key(scope, request_id))
+                .cloned())
+        }
+    }
+
+    fn session(
+        app_instance: &str,
+        capability: bool,
+        continuity: bool,
+        max_value: usize,
+    ) -> AuthorizedWindowsSession {
+        AuthorizedWindowsSession {
+            context: AppSessionContext {
+                app_instance: app_instance.into(),
+                session: "session-test-1".into(),
+                owner: "owner-test".into(),
+                artifact_sha256: None,
+                settings: Some(SessionSettingsScope {
+                    app_id: "org.ozma.test-app".into(),
+                    namespace: "org.ozma.test-app.private".into(),
+                    limits: ManifestSettingsLimits {
+                        max_value_bytes: max_value,
+                        max_total_bytes: Some(128),
+                    },
+                    instance_continuity_authorized: continuity,
+                }),
+            },
+            granted_capabilities: if capability {
+                BTreeSet::from([PRIVATE_SETTINGS_CAPABILITY.to_owned()])
+            } else {
+                BTreeSet::new()
+            },
+            allowed_operations: BTreeSet::from([5, 6]),
+        }
+    }
+
+    fn request_id() -> &'static str {
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+
+    #[test]
+    fn scope_comes_from_authorized_session_not_request_payload() {
+        let authorized = session("app-instance-9", true, true, 32);
+        let mut backend = FakeSettingsBackend::default();
+        let scope = PrivateSettingsScope {
+            app_id: "org.ozma.test-app".into(),
+            namespace: "org.ozma.test-app.private".into(),
+            app_instance: "app-instance-9".into(),
+            limits: ManifestSettingsLimits {
+                max_value_bytes: 32,
+                max_total_bytes: Some(128),
+            },
+            instance_continuity_authorized: true,
+        };
+        backend.values.insert(
+            FakeSettingsBackend::value_key(&scope, "theme"),
+            PrivateSetting {
+                revision: 4,
+                value: json!("dark"),
+            },
+        );
+        let result = dispatch_private_settings(
+            &authorized,
+            request_id(),
+            5,
+            &json!({"key":"theme"}),
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(result, json!({"revision":4,"value":"dark"}));
+        assert_eq!(backend.last_scope, Some(scope));
+
+        let result = dispatch_private_settings(
+            &authorized,
+            request_id(),
+            5,
+            &json!({"key":"theme","namespace":"attacker.selected"}),
+            &mut backend,
+        );
+        assert_eq!(result, Err(PipeBrokerFault::InvalidRequest));
+        assert_eq!(backend.get_calls, 1, "invalid scope caused no backend read");
+    }
+
+    #[test]
+    fn capability_denial_precedes_backend_effects() {
+        let unauthorized = session("app-instance-9", false, true, 32);
+        let mut backend = FakeSettingsBackend::default();
+        let result = dispatch_private_settings(
+            &unauthorized,
+            request_id(),
+            6,
+            &json!({"key":"theme","value":"dark","expected_revision":0}),
+            &mut backend,
+        );
+        assert_eq!(result, Err(PipeBrokerFault::Denied));
+        assert_eq!(
+            backend.lookup_calls + backend.put_calls + backend.get_calls,
+            0
+        );
+    }
+
+    #[test]
+    fn value_bounds_are_checked_before_receipt_lookup_or_put() {
+        let authorized = session("app-instance-9", true, true, 3);
+        let mut backend = FakeSettingsBackend::default();
+        let result = dispatch_private_settings(
+            &authorized,
+            request_id(),
+            6,
+            &json!({"key":"theme","value":"long","expected_revision":0}),
+            &mut backend,
+        );
+        assert_eq!(result, Err(PipeBrokerFault::ResourceExhausted));
+        assert_eq!(backend.lookup_calls + backend.put_calls, 0);
+
+        let mut backend = FakeSettingsBackend::default();
+        let scope = PrivateSettingsScope {
+            app_id: "org.ozma.test-app".into(),
+            namespace: "org.ozma.test-app.private".into(),
+            app_instance: "app-instance-9".into(),
+            limits: ManifestSettingsLimits {
+                max_value_bytes: 3,
+                max_total_bytes: Some(128),
+            },
+            instance_continuity_authorized: true,
+        };
+        backend.values.insert(
+            FakeSettingsBackend::value_key(&scope, "theme"),
+            PrivateSetting {
+                revision: 1,
+                value: json!("long"),
+            },
+        );
+        let result = dispatch_private_settings(
+            &authorized,
+            request_id(),
+            5,
+            &json!({"key":"theme"}),
+            &mut backend,
+        );
+        assert_eq!(result, Err(PipeBrokerFault::ResourceExhausted));
+    }
+
+    #[test]
+    fn put_scope_fields_are_rejected_before_backend_access() {
+        let authorized = session("app-instance-9", true, true, 32);
+        let mut backend = FakeSettingsBackend::default();
+        let result = dispatch_private_settings(
+            &authorized,
+            request_id(),
+            6,
+            &json!({
+                "key":"theme",
+                "value":"dark",
+                "expected_revision":0,
+                "namespace":"attacker.selected"
+            }),
+            &mut backend,
+        );
+        assert_eq!(result, Err(PipeBrokerFault::InvalidRequest));
+        assert_eq!(backend.lookup_calls + backend.put_calls, 0);
+    }
+
+    #[test]
+    fn lost_reply_is_recovered_by_exact_receipt_lookup() {
+        let authorized = session("app-instance-9", true, true, 32);
+        let mut backend = FakeSettingsBackend {
+            lose_next_put_reply: true,
+            ..FakeSettingsBackend::default()
+        };
+        let payload = json!({"key":"theme","value":"dark","expected_revision":0});
+        let first = dispatch_private_settings(&authorized, request_id(), 6, &payload, &mut backend);
+        assert_eq!(first, Err(PipeBrokerFault::Uncertain));
+        assert_eq!(backend.put_calls, 1);
+        let replay =
+            dispatch_private_settings(&authorized, request_id(), 6, &payload, &mut backend)
+                .unwrap();
+        assert_eq!(replay, json!({"request_id":request_id(),"revision":1}));
+        assert_eq!(backend.put_calls, 1, "exact replay did not mutate again");
+        assert_eq!(backend.lookup_calls, 2);
+
+        let changed = dispatch_private_settings(
+            &authorized,
+            request_id(),
+            6,
+            &json!({"key":"theme","value":"light","expected_revision":0}),
+            &mut backend,
+        );
+        assert_eq!(changed, Err(PipeBrokerFault::Conflict));
+        assert_eq!(backend.put_calls, 1);
+    }
+
+    #[test]
+    fn receipt_continuity_does_not_cross_app_instances() {
+        let original = session("app-instance-original", true, true, 32);
+        let mut backend = FakeSettingsBackend::default();
+        let payload = json!({"key":"theme","value":"dark","expected_revision":0});
+        dispatch_private_settings(&original, request_id(), 6, &payload, &mut backend).unwrap();
+        let another_instance = session("app-instance-new", true, true, 32);
+        let replay =
+            dispatch_private_settings(&another_instance, request_id(), 6, &payload, &mut backend);
+        assert_eq!(replay, Err(PipeBrokerFault::Uncertain));
+        assert_eq!(
+            backend.put_calls, 1,
+            "cross-instance retry caused another write"
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
