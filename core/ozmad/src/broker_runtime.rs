@@ -139,6 +139,36 @@ pub fn load_development_kernel_status_source(
     ))
 }
 
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+pub fn load_development_kernel_status_components(
+    path: impl Into<std::path::PathBuf>,
+    owner_uid: u32,
+) -> Result<
+    (
+        RuntimeForcedKernelStatusPolicy<
+            crate::kernel_quic_status_source::DevelopmentKernelStatusPolicy,
+        >,
+        RuntimeForcedKernelStatusSource<
+            crate::kernel_quic_status_source::DevelopmentKernelQuicStatusSource,
+        >,
+    ),
+    BrokerFault,
+> {
+    let path = path.into();
+    let source =
+        crate::kernel_quic_status_source::DevelopmentKernelQuicStatusSource::load_root_owned(
+            path.clone(),
+            owner_uid,
+        )?;
+    let policy = crate::kernel_quic_status_source::DevelopmentKernelStatusPolicy::load_root_owned(
+        path, owner_uid,
+    )?;
+    Ok((
+        RuntimeForcedKernelStatusPolicy::new(policy),
+        RuntimeForcedKernelStatusSource::new(source),
+    ))
+}
+
 impl<S: crate::forced_kernel_status_broker::ForcedKernelStatusSource<AppSessionContext>>
     crate::forced_kernel_status_broker::ForcedKernelStatusSource<RuntimeContext>
     for RuntimeForcedKernelStatusSource<S>

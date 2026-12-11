@@ -165,6 +165,83 @@ mod development {
         last_clock_ms: u64,
     }
 
+    /// Development-only policy derived from the same root-owned file as the
+    /// source. It binds the authenticated app session to the configured
+    /// service and peer profile; production authority is intentionally absent.
+    pub struct DevelopmentKernelStatusPolicy {
+        policy: DevelopmentPolicy,
+    }
+
+    impl DevelopmentKernelStatusPolicy {
+        pub fn load_root_owned(
+            path: impl Into<PathBuf>,
+            owner_uid: u32,
+        ) -> Result<Self, BrokerFault> {
+            let policy = read_policy(&path.into(), owner_uid)?;
+            validate_policy(&policy)?;
+            Ok(Self { policy })
+        }
+
+        pub fn from_source(source: &DevelopmentKernelQuicStatusSource) -> Self {
+            Self {
+                policy: source.policy.clone(),
+            }
+        }
+    }
+
+    impl crate::forced_kernel_status_broker::ForcedKernelStatusPolicy<AppSessionContext>
+        for DevelopmentKernelStatusPolicy
+    {
+        fn granted_capabilities(&self, _: &AppSessionContext) -> &[String] {
+            static GRANTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+            GRANTS.get_or_init(|| vec!["org.ozma.status.read".to_owned()])
+        }
+
+        fn binding_for(
+            &self,
+            context: &AppSessionContext,
+            requested_profile: &str,
+        ) -> Result<StatusBinding, BrokerFault> {
+            if requested_profile != self.policy.profile
+                || context.session.is_empty()
+                || context.app_instance.is_empty()
+            {
+                return Err(BrokerFault::Denied);
+            }
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| BrokerFault::BackendUnavailable)?
+                .as_millis()
+                .try_into()
+                .map_err(|_| BrokerFault::BackendUnavailable)?;
+            Ok(StatusBinding {
+                attachment_id: context.session.clone(),
+                service_id: self.policy.service_id.clone(),
+                caller_id: context.app_instance.clone(),
+                profile: requested_profile.to_owned(),
+                required_capability: "org.ozma.status.read".to_owned(),
+                mapping_digest: "0".repeat(64),
+                trusted_peer_identity: self.policy.trusted_peer_identity.clone(),
+                trusted_server_name: self.policy.trusted_server_name.clone(),
+                trusted_peer_pin_sha256: self.policy.trusted_peer_pin_sha256.clone(),
+                now_ms,
+                max_revocation_age_ms: self
+                    .policy
+                    .revocation
+                    .valid_until_ms
+                    .saturating_sub(self.policy.revocation.valid_from_ms)
+                    .min(5_000),
+            })
+        }
+
+        fn backend_token(
+            &self,
+            _: &AppSessionContext,
+        ) -> Result<Option<crate::forced_kernel_status::BackendToken>, BrokerFault> {
+            Ok(None)
+        }
+    }
+
     struct PendingStatusConnection {
         socket: QuicClientSocket,
         lease: KernelQuicConnectionLease,
@@ -649,4 +726,4 @@ mod development {
 }
 
 #[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
-pub use development::DevelopmentKernelQuicStatusSource;
+pub use development::{DevelopmentKernelQuicStatusSource, DevelopmentKernelStatusPolicy};
