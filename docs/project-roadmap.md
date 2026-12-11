@@ -6,7 +6,7 @@ first OzmaOS reference implementation. It complements the narrow
 vertical slice as completion of the whole project. The reference target is a
 working, recoverable Core with honest capability reporting. Desktop, embedded,
 mesh federation, and additional host SDKs are independent build or provider
-tracks that can follow it.
+tracks that may progress in parallel.
 
 The [threat and claim matrix](threat-and-claim-matrix.md) indexes adversaries,
 security boundaries, evidence levels and the current development limits. It is
@@ -77,12 +77,28 @@ remain in scope.
    `backend_unavailable`, zero status payload, and no userspace fallback.
    Production kernel provenance, pin and revocation authorities, and enforced
    trust policy remain qualification requirements, not prerequisites for
-   development integration. A local QEMU loopback run now passes the candidate
-   handshake and stream/datagram suite. Hosted run `48695794265` on commit
+   development integration. A local QEMU loopback run passes the candidate
+   handshake and stream/datagram suite. Two separate QEMU guests also passed
+   Ethernet reachability and the candidate `func_test` in both client/server
+   role assignments. Both ends used the provisional candidate module; both
+   clients and servers exited 0. Logs and exit statuses are retained under
+   `/tmp/ozmaos-quic-two-guest-adjusted-20261211/`. This is development-only,
+   `qualification=none`; an independent userspace peer has not completed a
+   handshake. The next implementation boundary is a real forced-kernel
+   transport adapter that correlates authenticated connection evidence with
+   broker `StatusRead` session scope. No such runtime adapter currently exists,
+   so do not synthesize a positive token and call it integration. Hosted run `48695794265` on commit
    `70f50c0` passed the Core lane and uploaded the closed candidate report
    (SHA-256 `640c8096f956478abba03670d496346199ad536eb0451787c4bcfa69b153b06c`,
-   `qualification=none`). Next exercise separate endpoints and role swap, then bind
-   the kernel backend to the broker StatusRead connection path.
+   `qualification=none`). Separate QEMU endpoints have passed in both role
+   assignments using the provisional candidate at each end. Next define and
+   implement the runtime transport adapter and connection lease that bind an
+   authenticated connection to broker `StatusRead` session scope. No such
+   adapter or authenticated identity source exists yet; keep the broker
+   fail-closed until it does. An independent userspace QUIC peer remains
+   unproven; a failed diagnostic handshake is not evidence of wire
+   incompatibility. Keep peer trust, production provenance, and qualification
+   open while advancing with provisional inputs.
    Model-only selection is not a 2B pass.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
    and adapter work may proceed with provisional or simulated dependencies. Keep

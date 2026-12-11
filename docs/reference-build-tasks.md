@@ -261,13 +261,15 @@ enforce a required check, stop: do not weaken policy or pass the kernel gate.
 
 ## Current execution order (2026-12-11)
 
-Scope is frozen until the first slice closes. Do not start new build families,
-FS providers, mesh/storage models, or optional adapters while the following
-items are open. Maintenance, correctness fixes, and evidence repairs remain in
-scope.
+The reference-path priorities below identify dependencies, not a freeze on
+project work. Continue independent build families, FS providers, mesh/storage
+models, and adapters in parallel. A blocked gate blocks only work and claims
+that depend on it. Use reproducible provisional kernel/image inputs for
+transitive development; keep qualification evidence separate.
 
-1. The baseline pipeline is green: hosted run `48681172159` passed on
-   `414a8e8`, including Core/QEMU and platform SDK jobs.
+1. Hosted run `48699955566` on `1720c3e` is the current pipeline check; it was
+   still in progress at the last status query, with completed jobs succeeding.
+   Do not claim the branch green until the run concludes.
 2. The bounded [2N QEMU/EDK2 development profile](project-roadmap.md#2n-closure-boundary)
    is now passed as `guest-tested`, `qualification=none`. Anti-rollback and
    offline fallback are explicitly unsupported without trusted persistent
@@ -279,12 +281,21 @@ scope.
 4. The 0B provider seam and bounded 2C Windows development broker now have
    hosted executable evidence. Continue the open 0B qualification and 2C
    contract cases; neither is closed by the current development reports.
-5. Next, advance 2B forced-kernel session integration through the existing
-   QEMU/CI path using provisional inputs. Require typed `backend_unavailable`,
-   zero status payload, and no userspace fallback when an enforcing kernel
-   transport is unavailable. Keep the exact production kernel/QUIC tuple, pin,
-   revocation authority, and trust profile as separate qualification work.
-6. Only after the required reference gates close should breadth resume.
+5. Advance 2B using provisional inputs. Two separate QEMU guests have passed
+   Ethernet reachability and candidate `func_test` in both role assignments;
+   both endpoints used the provisional kernel candidate and both peer processes
+   exited 0. This is development evidence (`qualification=none`), not an
+   independent-peer or 2B pass. The next code boundary is a transport adapter
+   that binds authenticated connection identity to the broker session and
+   supplies acquired connection evidence to `StatusRead`. No runtime QUIC
+   adapter currently exists; define its ownership, identity source, and lease
+   lifecycle before wiring it into the broker. Preserve typed
+   `backend_unavailable`, zero status payload, and no userspace fallback when
+   the enforcing path is unavailable. Production kernel/QUIC provenance, pin,
+   revocation authority, and trust profile remain qualification work.
+6. Continue independent tracks in parallel. Resume or expand them according to
+   their own evidence and dependencies; no open reference gate is a global
+   stop.
 
 The plan's full matrix remains the eventual target. This order changes when
 work starts, not what the gates require; a bounded pass must still state every
@@ -801,10 +812,17 @@ initramfs SHA-256 is
 `func_test` binary SHA-256 is
 `e02aa79e628fef8d37a6b1e8873168ff4427f07a18a4e24acdb037fac3359743`. This
 proves provisional same-guest loopback behavior with a PSK fixture only.
-Separate endpoints, role swap, production peer trust, broker StatusRead
-correlation, and production provenance remain open. The unsigned out-of-tree
-module taints the test kernel; the candidate is not a production selection or
-qualification.
+At that point, separate endpoints and role swap were still open. The unsigned
+out-of-tree module taints the test kernel; the candidate is not a production
+selection or qualification. A separate two-guest QEMU experiment then passed
+Ethernet ping
+and the candidate `func_test` with both client/server role assignments. Both
+endpoints used the same provisional kernel candidate; client and server exit
+statuses were 0 in both directions. Logs and status files are under
+`/tmp/ozmaos-quic-two-guest-adjusted-20261211/` (base and `role-swap/`). This
+is development evidence only, with `qualification=none`; it does not prove
+independent userspace interoperability, peer trust, broker session correlation,
+or 2B closure.
 
 The guest also exercises mapping-bootstrap control records and signed test boot
 evidence, then sends a `StatusRead` through `serve_one` and composed
@@ -815,8 +833,11 @@ session effects, and zero provider/fallback calls. Report
 (SHA-256 `4df5db16879bcd191ad5d9ef266fc4e7d3b645dc7f14955e59a7591010bde940`)
 explicitly says `qualification=none`. This uses a synthetic authorizer and
 channel inputs; it does not pass or qualify 2B. An authenticated listener,
-independent boot authority, pin/revocation authority, role swap, runtime
-connection correlation, and production transport trust remain open.
+independent boot authority, pin/revocation authority, runtime connection
+correlation, independent userspace-peer interoperability, and production
+transport trust remain open. Separate QEMU endpoints and a role swap have since
+passed with the provisional candidate at both endpoints; that result is
+recorded below as development-only evidence.
 
 ### Instance recovery cases (1B and 2C)
 
