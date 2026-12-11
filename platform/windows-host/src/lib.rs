@@ -5,8 +5,8 @@
 //! app/catalog authorization to an injected authority. It never derives an app
 //! identity from a PID, executable path, or user SID by itself. The default
 //! authority denies every session. A one-shot accept primitive and a bounded
-//! authorized-frame codec/dispatcher callback are provided; no persistent
-//! listener loop, pipe frame I/O, runtime broker bridge, app launcher,
+//! authorized-frame codec/dispatcher and a one-shot deadline-bounded exchange
+//! are provided; no persistent listener loop, runtime broker bridge, app launcher,
 //! signed-catalog verifier, or settings backend exists yet.
 
 use ozmaos_session_contracts::AppSessionContext;
@@ -15,11 +15,14 @@ use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::io::{self, Write};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HANDLE, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
+    HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     CopySid, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl,
@@ -27,7 +30,8 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SYNCHRONIZE,
+    ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -35,9 +39,11 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, GetProcessTimes, OpenProcess, OpenProcessToken, OpenThreadToken,
-    QueryFullProcessImageNameW, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateEventW, GetCurrentThread, GetProcessTimes, OpenProcess, OpenProcessToken,
+    OpenThreadToken, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 const MAX_TOKEN_INFORMATION_BYTES: usize = 64 * 1024;
 const MAX_SID_BYTES: usize = 68;
@@ -45,6 +51,8 @@ const MAX_IMAGE_PATH_UNITS: usize = 32_768;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const MAX_BROKER_FRAME_BYTES: usize = 64 * 1024;
 const BROKER_PROTOCOL_VERSION: u16 = 1;
+const DEFAULT_PIPE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_PIPE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// OS facts for the process connected to a Windows named pipe.
 ///
@@ -124,9 +132,11 @@ pub struct AuthorityDenied;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostBoundaryError {
     InvalidPipeName,
+    InvalidPipeTimeout,
     InvalidServiceSecurityDescriptor,
     PipeCreationFailed,
     PipeConnectFailed,
+    PipeTimeout,
     InvalidPipeHandle,
     PeerPidUnavailable,
     PeerProcessUnavailable,
@@ -181,41 +191,98 @@ impl<'a> ServicePipeSecurity<'a> {
 }
 
 /// A connected pipe whose client has already been authenticated by the
-/// injected authority. The caller may read request frames only after receiving
-/// this value. Dropping it disconnects and closes the pipe instance.
+/// injected authority. The raw pipe handle stays private; call
+/// `serve_one_request_until` to process one bounded exchange. Dropping this
+/// value disconnects and closes the pipe instance.
 pub struct AuthorizedPipeConnection {
     pipe: OwnedPipeHandle,
     pub session: AuthorizedWindowsSession,
 }
 
 impl AuthorizedPipeConnection {
-    pub fn handle(&self) -> HANDLE {
-        self.pipe.0
-    }
-
     /// Parse and dispatch one already-read length-prefixed broker frame.
     ///
     /// The caller must read the frame only after this connection has been
     /// returned by `create_and_accept_authorized_pipe`. The operation is
     /// checked against the grants minted for this connection before the
-    /// callback is invoked. This method does not perform pipe I/O or provide
-    /// request deadlines; production listener integration must supply both.
-    pub fn dispatch_frame<F>(&self, frame: &[u8], dispatch: F) -> Result<Vec<u8>, PipeFrameError>
+    /// callback is invoked. The dispatcher receives the same absolute
+    /// deadline so a runtime bridge can bound its own work.
+    pub fn dispatch_frame<F>(
+        &self,
+        frame: &[u8],
+        deadline: Instant,
+        dispatch: F,
+    ) -> Result<Vec<u8>, PipeFrameError>
     where
-        F: FnOnce(&AuthorizedWindowsSession, &str, u32, &Value) -> Result<Value, PipeBrokerFault>,
+        F: FnOnce(
+            &AuthorizedWindowsSession,
+            &str,
+            u32,
+            &Value,
+            Instant,
+        ) -> Result<Value, PipeBrokerFault>,
     {
         let request = decode_request_frame(frame)?;
+        if Instant::now() >= deadline {
+            return Err(PipeFrameError::DeadlineExpired);
+        }
         let result = if self.session.allowed_operations.contains(&request.operation) {
             dispatch(
                 &self.session,
                 &request.request_id,
                 request.operation,
                 &request.payload,
+                deadline,
             )
         } else {
             Err(PipeBrokerFault::Denied)
         };
-        encode_response_frame(&request.request_id, result)
+        let response = encode_response_frame(&request.request_id, result)?;
+        if Instant::now() >= deadline {
+            return Err(PipeFrameError::DeadlineExpired);
+        }
+        Ok(response)
+    }
+
+    /// Consume this connection to read, dispatch and answer exactly one broker
+    /// request before `deadline`. Dropping the consumed connection closes the
+    /// pipe after success or failure. Each partial I/O is overlapped; timeout
+    /// cancellation is drained before its stack-owned OVERLAPPED is released.
+    pub fn serve_one_request_until<F>(
+        self,
+        deadline: Instant,
+        dispatch: F,
+    ) -> Result<(), PipeExchangeError>
+    where
+        F: FnOnce(
+            &AuthorizedWindowsSession,
+            &str,
+            u32,
+            &Value,
+            Instant,
+        ) -> Result<Value, PipeBrokerFault>,
+    {
+        let mut prefix = [0_u8; 4];
+        read_exact_until(self.pipe.0, &mut prefix, deadline)?;
+        let body_len = u32::from_be_bytes(prefix) as usize;
+        if body_len == 0 || body_len > MAX_BROKER_FRAME_BYTES {
+            return Err(PipeExchangeError::Frame(PipeFrameError::InvalidLength));
+        }
+        let mut frame = Vec::with_capacity(body_len + prefix.len());
+        frame.extend_from_slice(&prefix);
+        frame.resize(body_len + prefix.len(), 0);
+        read_exact_until(self.pipe.0, &mut frame[prefix.len()..], deadline)?;
+
+        if Instant::now() >= deadline {
+            return Err(PipeExchangeError::DeadlineExpired);
+        }
+        let response = self
+            .dispatch_frame(&frame, deadline, dispatch)
+            .map_err(PipeExchangeError::Frame)?;
+        if Instant::now() >= deadline {
+            return Err(PipeExchangeError::DeadlineExpired);
+        }
+        write_all_until(self.pipe.0, &response, deadline)
     }
 }
 
@@ -240,7 +307,15 @@ pub enum PipeFrameError {
     InvalidJson,
     UnsupportedVersion,
     RequestIdMismatch,
+    DeadlineExpired,
     ResponseTooLarge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeExchangeError {
+    DeadlineExpired,
+    Io(u32),
+    Frame(PipeFrameError),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -434,6 +509,40 @@ struct PipeResponseEnvelope<'a> {
     result: Result<Value, PipeBrokerFault>,
 }
 
+struct BoundedResponseWriter {
+    bytes: Vec<u8>,
+    exceeded_limit: bool,
+}
+
+impl BoundedResponseWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::with_capacity(MAX_BROKER_FRAME_BYTES),
+            exceeded_limit: false,
+        }
+    }
+}
+
+impl Write for BoundedResponseWriter {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        let remaining = MAX_BROKER_FRAME_BYTES.saturating_sub(self.bytes.len());
+        if input.len() > remaining {
+            self.bytes.extend_from_slice(&input[..remaining]);
+            self.exceeded_limit = true;
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "broker response exceeds frame limit",
+            ));
+        }
+        self.bytes.extend_from_slice(input);
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn decode_request_frame(frame: &[u8]) -> Result<PipeRequestFrame, PipeFrameError> {
     if frame.len() < 4 || frame.len() > MAX_BROKER_FRAME_BYTES + 4 {
         return Err(PipeFrameError::InvalidLength);
@@ -470,13 +579,21 @@ fn encode_response_frame(
     request_id: &str,
     result: Result<Value, PipeBrokerFault>,
 ) -> Result<Vec<u8>, PipeFrameError> {
-    let body = serde_json::to_vec(&PipeResponseEnvelope {
+    let envelope = PipeResponseEnvelope {
         protocol_version: BROKER_PROTOCOL_VERSION,
         request_id,
         result,
-    })
-    .map_err(|_| PipeFrameError::InvalidJson)?;
-    if body.is_empty() || body.len() > MAX_BROKER_FRAME_BYTES {
+    };
+    let mut writer = BoundedResponseWriter::new();
+    if serde_json::to_writer(&mut writer, &envelope).is_err() {
+        return Err(if writer.exceeded_limit {
+            PipeFrameError::ResponseTooLarge
+        } else {
+            PipeFrameError::InvalidJson
+        });
+    }
+    let body = writer.bytes;
+    if body.is_empty() {
         return Err(PipeFrameError::ResponseTooLarge);
     }
     let length = u32::try_from(body.len()).map_err(|_| PipeFrameError::ResponseTooLarge)?;
@@ -486,8 +603,156 @@ fn encode_response_frame(
     Ok(frame)
 }
 
+impl From<std::io::Error> for PipeExchangeError {
+    fn from(error: std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            Self::DeadlineExpired
+        } else {
+            Self::Io(error.raw_os_error().unwrap_or_default() as u32)
+        }
+    }
+}
+
+fn read_exact_until(
+    pipe: HANDLE,
+    output: &mut [u8],
+    deadline: Instant,
+) -> Result<(), PipeExchangeError> {
+    let mut offset = 0;
+    while offset < output.len() {
+        let count = overlapped_transfer_until(
+            pipe,
+            false,
+            output[offset..].as_mut_ptr(),
+            output.len() - offset,
+            deadline,
+        )?;
+        if count == 0 {
+            return Err(PipeExchangeError::Io(0));
+        }
+        offset += count;
+    }
+    Ok(())
+}
+
+fn write_all_until(pipe: HANDLE, input: &[u8], deadline: Instant) -> Result<(), PipeExchangeError> {
+    let mut offset = 0;
+    while offset < input.len() {
+        let count = overlapped_transfer_until(
+            pipe,
+            true,
+            input[offset..].as_ptr().cast_mut(),
+            input.len() - offset,
+            deadline,
+        )?;
+        if count == 0 {
+            return Err(PipeExchangeError::Io(0));
+        }
+        offset += count;
+    }
+    Ok(())
+}
+
+fn overlapped_transfer_until(
+    pipe: HANDLE,
+    write: bool,
+    buffer: *mut u8,
+    len: usize,
+    deadline: Instant,
+) -> Result<usize, PipeExchangeError> {
+    if len == 0 || len > u32::MAX as usize {
+        return Err(PipeExchangeError::Io(ERROR_INVALID_PARAMETER));
+    }
+    remaining_wait_ms(deadline)?;
+    let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
+    if event.is_null() {
+        return Err(PipeExchangeError::Io(unsafe { GetLastError() }));
+    }
+    let event = OwnedHandle(event);
+    let mut overlapped: OVERLAPPED = unsafe { zeroed() };
+    overlapped.hEvent = event.0;
+    let started = unsafe {
+        if write {
+            WriteFile(
+                pipe,
+                buffer.cast_const(),
+                len as u32,
+                null_mut(),
+                &mut overlapped,
+            )
+        } else {
+            ReadFile(pipe, buffer, len as u32, null_mut(), &mut overlapped)
+        }
+    };
+    if started != 0 {
+        let mut transferred = 0_u32;
+        if unsafe { GetOverlappedResult(pipe, &overlapped, &mut transferred, 0) } == 0 {
+            return Err(PipeExchangeError::Io(unsafe { GetLastError() }));
+        }
+        return Ok(transferred as usize);
+    }
+    let error = unsafe { GetLastError() };
+    if error != ERROR_IO_PENDING {
+        return Err(PipeExchangeError::Io(error));
+    }
+
+    wait_overlapped_until(pipe, &overlapped, event.0, deadline)
+}
+
+fn wait_overlapped_until(
+    pipe: HANDLE,
+    overlapped: &OVERLAPPED,
+    event: HANDLE,
+    deadline: Instant,
+) -> Result<usize, PipeExchangeError> {
+    let wait_ms = match remaining_wait_ms(deadline) {
+        Ok(value) => value,
+        Err(error) => {
+            cancel_and_drain(pipe, overlapped);
+            return Err(error);
+        }
+    };
+    let waited = unsafe { WaitForSingleObject(event, wait_ms) };
+    if waited == WAIT_TIMEOUT {
+        cancel_and_drain(pipe, overlapped);
+        return Err(PipeExchangeError::DeadlineExpired);
+    }
+    if waited != WAIT_OBJECT_0 {
+        let error = unsafe { GetLastError() };
+        cancel_and_drain(pipe, overlapped);
+        return Err(PipeExchangeError::Io(error));
+    }
+    let mut transferred = 0_u32;
+    if unsafe { GetOverlappedResult(pipe, overlapped, &mut transferred, 0) } == 0 {
+        return Err(PipeExchangeError::Io(unsafe { GetLastError() }));
+    }
+    Ok(transferred as usize)
+}
+
+fn remaining_wait_ms(deadline: Instant) -> Result<u32, PipeExchangeError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(PipeExchangeError::DeadlineExpired);
+    }
+    let milliseconds = remaining.as_millis().saturating_add(1);
+    Ok(milliseconds.min((u32::MAX - 1) as u128) as u32)
+}
+
+fn cancel_and_drain(pipe: HANDLE, overlapped: &OVERLAPPED) {
+    unsafe {
+        CancelIoEx(pipe, overlapped);
+        // bWait=TRUE keeps the OVERLAPPED and caller buffer alive until the
+        // canceled operation has completed, including the completion race.
+        let mut transferred = 0_u32;
+        GetOverlappedResult(pipe, overlapped, &mut transferred, 1);
+    }
+}
+
 /// Create a local named-pipe instance using an explicit service-selected DACL,
-/// accept one client, and authorize it before returning the handle.
+/// accept one client within the default 30-second deadline, and authorize it
+/// before returning the connection. The trusted authority is synchronous and
+/// cannot be preempted; if it returns after the deadline, the pipe is closed
+/// and this call returns a timeout.
 ///
 /// The helper rejects remote clients, requires the first instance, and does
 /// not read pipe data. It never falls back to a default or permissive ACL.
@@ -496,6 +761,30 @@ pub fn create_and_accept_authorized_pipe<A: VerifiedCatalogSessionAuthority>(
     security: &mut ServicePipeSecurity<'_>,
     authority: &A,
 ) -> Result<AuthorizedPipeConnection, HostBoundaryError> {
+    create_and_accept_authorized_pipe_with_timeout(
+        pipe_name,
+        security,
+        authority,
+        DEFAULT_PIPE_TIMEOUT,
+    )
+}
+
+/// Create, accept, and authorize one local pipe connection under `timeout`.
+/// No request data is read before peer identity and app-session authority pass.
+/// A synchronous authority that outlives the deadline is checked after it
+/// returns and its connection is discarded; the authority is not preempted.
+pub fn create_and_accept_authorized_pipe_with_timeout<A: VerifiedCatalogSessionAuthority>(
+    pipe_name: &str,
+    security: &mut ServicePipeSecurity<'_>,
+    authority: &A,
+    timeout: Duration,
+) -> Result<AuthorizedPipeConnection, HostBoundaryError> {
+    if timeout.is_zero() || timeout > MAX_PIPE_TIMEOUT {
+        return Err(HostBoundaryError::InvalidPipeTimeout);
+    }
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(HostBoundaryError::InvalidPipeTimeout)?;
     let wide_name = local_pipe_name(pipe_name)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -505,7 +794,7 @@ pub fn create_and_accept_authorized_pipe<A: VerifiedCatalogSessionAuthority>(
     let pipe = unsafe {
         CreateNamedPipeW(
             wide_name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             MAX_PIPE_FRAME_BYTES,
@@ -519,13 +808,39 @@ pub fn create_and_accept_authorized_pipe<A: VerifiedCatalogSessionAuthority>(
     }
     let pipe = OwnedPipeHandle(pipe);
 
-    let connected = unsafe { ConnectNamedPipe(pipe.0, null_mut()) } != 0;
-    if !connected && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
-        return Err(HostBoundaryError::PipeConnectFailed);
-    }
+    connect_pipe_until(pipe.0, deadline)?;
 
     let session = authorize_connected_pipe(pipe.0, authority)?;
+    if Instant::now() >= deadline {
+        return Err(HostBoundaryError::PipeTimeout);
+    }
     Ok(AuthorizedPipeConnection { pipe, session })
+}
+
+fn connect_pipe_until(pipe: HANDLE, deadline: Instant) -> Result<(), HostBoundaryError> {
+    let event = unsafe { CreateEventW(null_mut(), 1, 0, null_mut()) };
+    if event.is_null() {
+        return Err(HostBoundaryError::PipeConnectFailed);
+    }
+    let event = OwnedHandle(event);
+    let mut overlapped: OVERLAPPED = unsafe { zeroed() };
+    overlapped.hEvent = event.0;
+    let connected = unsafe { ConnectNamedPipe(pipe, &mut overlapped) };
+    if connected != 0 {
+        return Ok(());
+    }
+    let error = unsafe { GetLastError() };
+    if error == ERROR_PIPE_CONNECTED {
+        return Ok(());
+    }
+    if error != ERROR_IO_PENDING {
+        return Err(HostBoundaryError::PipeConnectFailed);
+    }
+    match wait_overlapped_until(pipe, &overlapped, event.0, deadline) {
+        Ok(_) => Ok(()),
+        Err(PipeExchangeError::DeadlineExpired) => Err(HostBoundaryError::PipeTimeout),
+        Err(_) => Err(HostBoundaryError::PipeConnectFailed),
+    }
 }
 
 const MAX_PIPE_FRAME_BYTES: u32 = 64 * 1024;

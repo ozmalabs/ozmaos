@@ -24,18 +24,23 @@ An authorized connection also exposes a bounded one-frame codec and dispatch
 callback. It checks the 4-byte big-endian length prefix, protocol version,
 request ID digest, duplicate JSON keys, known operation mapping, and the
 operation grant before invoking the callback. It serializes the matching
-response envelope and returns its length-prefixed bytes. The callback receives
-the original request ID so a future runtime bridge can preserve broker receipt
-and retry identity. This is only an in-memory frame boundary: callers still
-own pipe reads/writes and deadlines,
-and the crate does not yet connect the callback to Core's broker runtime.
+response envelope and preserves the original request ID for retries. The
+one-shot exchange reads the prefix and body only after authorization, bounds
+the frame to 64 KiB, and uses overlapped reads and writes under one
+caller-supplied deadline. Response serialization is also capped at 64 KiB.
+Timed-out operations are canceled and drained before their buffers are
+released. The accept helper uses a 30-second default deadline and has an
+explicit timeout variant. The in-process authority and dispatch callback are
+synchronous and cannot be preempted; both are checked against the same deadline
+after they return. The exchange does not write a response after expiry. The
+crate does not yet connect this callback to Core's broker runtime.
 
 This is a contract and identity-collection scaffold, not a Windows broker or
 production provider. PID/path/SID evidence alone does not prove an app identity.
 The one-shot factory validates a present, non-null DACL, creates the first local
 pipe instance, rejects remote clients, handles the already-connected race, and
-returns the handle only after the injected authority succeeds. It does not
-provide a persistent listener loop, pipe frame I/O, signed-catalog
+returns the authorized connection only after the injected authority succeeds.
+It does not provide a persistent listener loop, Core runtime bridge, signed-catalog
 verification, or a positive authority. The codec maps the frozen C ABI
 operation names to their numeric grants, but does not yet invoke Core's
 canonical `Operation` enum or runtime. A future host must keep session

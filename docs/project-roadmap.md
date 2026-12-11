@@ -226,12 +226,16 @@ artifacts, not 0B or full 2C closure. Continue on the CI-backed open cases while
 advancing the next critical 2B integration gate; do not create detached
 model-only variants.
 
-The Windows host crate now adds an in-memory v1 frame codec and grant-checked
-dispatch callback after its one-shot authorized pipe accept. Windows GNU and
-MSVC compile checks and GNU Clippy pass locally. The caller still owns pipe
-I/O and deadlines; there is no persistent listener, Core runtime bridge,
-positive catalog authority, signed-catalog verifier, or settings backend. This
-is a development scaffold, not 2C conformance.
+The Windows host crate now provides a one-shot authorized exchange: overlapped
+accept/read/write, a 30-second default accept bound, a caller-supplied exchange
+deadline, a 64 KiB frame and response cap, duplicate-key and request-ID checks,
+grant-checked dispatch, and cancellation/drain before releasing timed-out I/O
+buffers. Dispatch receives the request ID and deadline; synchronous authority
+and dispatch callbacks cannot be preempted, and the exchange sends no late
+response. Windows GNU/MSVC compile checks and GNU Clippy pass locally. There is
+no persistent listener, Core runtime bridge, positive catalog authority,
+signed-catalog verifier, or settings backend. This remains a scaffold, not 2C
+conformance.
 
 ## Current project status (2026-12-11)
 
