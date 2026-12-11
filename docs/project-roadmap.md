@@ -159,8 +159,12 @@ work, and keep each development result distinct from qualification.
    three prefix bytes and payload unread until PID/token and session
    authorization pass. Focused tests cover nonzero-byte denial, deferred
    remaining-frame reads, timeout, and EOF. The expanded Windows GNU/Wine
-   suite passes 28/28, formatting and diff checks pass, and the native 2C gate
-   remains open until a hosted rerun passes. Product ACL checks remain
+   suite passes 28/28, formatting and diff checks pass. In hosted run
+   `48843674070` on `c6047b7`, the Native SDK Windows job passed the native host
+   boundary tests, live Named Pipe client/server smoke, Core Dashboard Named
+   Pipe smoke, and report validation; the overall run is still in progress.
+   This verifies the impersonation regression on native Windows. The wider 2C
+   Core handler composition remains open. Product ACL checks remain
    fail-closed. Runs `48834673865`,
    `48835781525`, `48836743256`, and `48836999404` predate the final directory-
    right classifier and `USERPROFILE` selection. The earlier Windows
@@ -236,11 +240,19 @@ work, and keep each development result distinct from qualification.
    Signed-app wrong-pin, mismatched-identity, revoked-pin, stale-policy, and
    unauthorized-profile, unauthorized-subscription, and unavailable-kernel
    cases passed. The no-common-profile case is corroborated by its retained
-   guest and peer logs, including denial before source access. The
-   `unavailable-kernel` CI case also needs a retained guest report. The prior
-   local report is rejected by the current validator, so regenerate it with the
-   current schema; do not combine modules built for a different provisional
-   kernel merely to make the guest start. Existing mapping sentinels and
+   guest and peer logs, including denial before source access. The older local
+   `unavailable-kernel` report was rejected by the current
+   validator. A current-schema local QEMU report now passes validation:
+   `/tmp/ozmaos-2b-unavailable-stub/runtime-app-broker-e2e-report.json`
+   (SHA-256 `d0a11e2de72e94f81625db06918e2481eba3d5a99cf557dd0dcf7b7dae89f148`).
+   It used the matching provisional 6.8.0-151 kernel/module tuple (kernel SHA-256
+   `fc6f2a37b8dafff46ac1ff66361503b1f6eeab0e2df680447299235b7d6453be`) after
+   validating the closed candidate report. A link-only helper ABI stub is
+   digest-bound, explicitly marked unused, and sets `candidate_transport_used=false`;
+   the signed app received typed `backend_unavailable`, with zero payload,
+   no userspace fallback, and no peer connection. This is development evidence
+   only, `qualification=none`. Do not combine modules built for a different
+   provisional kernel. Existing mapping sentinels and
    test-carrier relay remain supporting evidence only. Diagnose wrong-identity
    denial only after an authenticated handshake; earlier attempts failed
    before handshake and are inconclusive. Keep `qualification=none` until

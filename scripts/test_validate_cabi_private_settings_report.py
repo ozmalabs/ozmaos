@@ -434,6 +434,65 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "out of order"):
                 validate(report_path)
 
+    def test_unavailable_kernel_link_stub_is_digest_bound_and_not_candidate_transport(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            log_path = root / report["guest_log"]["path"]
+            log_path.write_text(
+                log_path.read_text(encoding="utf-8")
+                + "ozmaos-2b-app-status-denied case=unavailable-kernel fault=backend_unavailable payload=none\n",
+                encoding="utf-8",
+            )
+            report["guest_log"]["sha256"] = hashlib.sha256(log_path.read_bytes()).hexdigest()
+            peer_log = root / "2b-status-peer-qemu.log"
+            peer_log.write_text("status_peer_no_connection=passed\n", encoding="utf-8")
+            source = root / "unavailable-kernel-helper-stub.c"
+            source.write_text("/* link-only test stub */\n", encoding="utf-8")
+            library = root / "unavailable-kernel-helper-stub.so.1.0.0"
+            library.write_bytes(b"link-only stub fixture")
+
+            def artifact(path: Path) -> dict[str, str]:
+                return {
+                    "path": str(path.relative_to(root)),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+
+            report["forced_kernel_status"] = {
+                "runtime_path": (
+                    "app Unix broker request -> catalog/session authorization -> "
+                    "ForcedKernelStatusBrokerService -> UnavailableKernelQuicStatusSource"
+                ),
+                "peer_log_sha256": artifact(peer_log)["sha256"],
+                "negative_case": {
+                    "case": "unavailable-kernel",
+                    "expected_typed_fault": "backend_unavailable",
+                    "failure_stage": "authenticated_source_unavailable",
+                    "payload_delivered": False,
+                    "fallback_provider_accessed": False,
+                    "network_ping_readiness": "passed",
+                    "peer_expectation": "no_connection",
+                },
+                "limitations": [
+                    "a link-only QUIC ABI test stub satisfied dynamic loading and was not called; candidate transport was not used",
+                ],
+                "helper_test_stub": {
+                    "kind": "link-only-unavailable-source-test-stub",
+                    "candidate_transport_used": False,
+                    "source": artifact(source),
+                    "library": artifact(library),
+                    "called": False,
+                },
+            }
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            validate(report_path)
+
+            report["forced_kernel_status"]["helper_test_stub"]["candidate_transport_used"] = True
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "cannot claim candidate transport"):
+                validate(report_path)
+
     def test_parent_directory_symlink_cannot_escape_bundle(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "bundle"

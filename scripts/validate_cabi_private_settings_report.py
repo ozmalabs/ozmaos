@@ -339,6 +339,27 @@ def validate(report_path: Path) -> None:
             if (sha256(peer_log_path) != forced_status.get("peer_log_sha256")
                     or "status_peer_no_connection=passed" not in peer_log_path.read_text(encoding="utf-8", errors="replace")):
                 raise ValueError("unavailable-kernel peer observed a connection or its log changed")
+            test_stub = forced_status.get("helper_test_stub")
+            if test_stub is not None:
+                if (
+                    not isinstance(test_stub, dict)
+                    or set(test_stub) != {"kind", "candidate_transport_used", "source", "library", "called"}
+                    or test_stub.get("kind") != "link-only-unavailable-source-test-stub"
+                    or test_stub.get("candidate_transport_used") is not False
+                    or test_stub.get("called") is not False
+                ):
+                    raise ValueError("unavailable-kernel test stub must be unused and cannot claim candidate transport")
+                for field in ("source", "library"):
+                    record = test_stub.get(field)
+                    if not isinstance(record, dict) or set(record) != {"path", "sha256"}:
+                        raise ValueError(f"unavailable-kernel test stub {field} evidence is incomplete")
+                    artifact_path = bundle_file(root, record["path"], f"unavailable-kernel test stub {field}")
+                    if sha256(artifact_path) != record["sha256"]:
+                        raise ValueError(f"unavailable-kernel test stub {field} changed")
+                if "OZMA_UNAVAILABLE_QUIC_STUB_CALLED" in log:
+                    raise ValueError("unavailable-kernel test stub was called")
+                if "a link-only QUIC ABI test stub satisfied dynamic loading and was not called; candidate transport was not used" not in forced_status.get("limitations", []):
+                    raise ValueError("unavailable-kernel test stub limitation is missing")
         if case == "mapping-no-common-profile":
             mapping = forced_status.get("mapping_bootstrap", {})
             descriptor = mapping.get("sdk_descriptor", {})

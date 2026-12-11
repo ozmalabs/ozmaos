@@ -568,6 +568,7 @@ jobs:
           OZMA_2B_RUNTIME_QEMU_SECONDS: '90'
           OZMA_2B_RUNTIME_PORT: '35571'
           OZMA_2B_APP_STATUS_CASE: unavailable-kernel
+          OZMA_2B_UNAVAILABLE_HELPER_STUB: '1'
           OZMA_QEMU_CPU: max
         run: |
           set -euo pipefail

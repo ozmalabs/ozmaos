@@ -27,6 +27,15 @@ CPUS="${OZMA_QEMU_CPUS:-2}"
 CANDIDATE=""
 if [[ "$#" -eq 5 ]]; then CANDIDATE="$(realpath "$5")"; fi
 NEGATIVE_CASE="${OZMA_2B_APP_STATUS_CASE:-}"
+UNAVAILABLE_HELPER_STUB="${OZMA_2B_UNAVAILABLE_HELPER_STUB:-0}"
+if [[ "$UNAVAILABLE_HELPER_STUB" == 1 && ( "$NEGATIVE_CASE" != unavailable-kernel || -z "$CANDIDATE" ) ]]; then
+  echo 'the unavailable helper stub is limited to the candidate-backed unavailable-kernel case' >&2
+  exit 2
+fi
+if [[ "$UNAVAILABLE_HELPER_STUB" != 0 && "$UNAVAILABLE_HELPER_STUB" != 1 ]]; then
+  echo 'OZMA_2B_UNAVAILABLE_HELPER_STUB must be 0 or 1' >&2
+  exit 2
+fi
 if [[ -n "$NEGATIVE_CASE" && -z "$CANDIDATE" ]]; then
   echo '2B negative status cases require the candidate bundle' >&2
   exit 2
@@ -171,7 +180,17 @@ gzip --decompress --stdout "$OUT/base/initramfs.cpio.gz" |
 if [[ -n "$CANDIDATE" ]]; then
   CANDIDATE_INPUTS="$CANDIDATE/inputs"
   KERNEL_RELEASE="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["kernel_release"])' "$CANDIDATE/kernel-quic-candidate-report.json")"
-  HELPER="$CANDIDATE_INPUTS/libquic.so.1.0.0"
+  if [[ "$UNAVAILABLE_HELPER_STUB" == 1 ]]; then
+    UNAVAILABLE_STUB_SOURCE="$ROOT/scripts/fixtures/unavailable_kernel_libquic_stub.c"
+    UNAVAILABLE_STUB_SOURCE_OUT="$OUT/unavailable-kernel-helper-stub.c"
+    UNAVAILABLE_STUB_LIBRARY="$OUT/unavailable-kernel-helper-stub.so.1.0.0"
+    install -m 0644 "$UNAVAILABLE_STUB_SOURCE" "$UNAVAILABLE_STUB_SOURCE_OUT"
+    cc -shared -fPIC -Wl,-soname,libquic.so.1 \
+      -o "$UNAVAILABLE_STUB_LIBRARY" "$UNAVAILABLE_STUB_SOURCE_OUT"
+    HELPER="$UNAVAILABLE_STUB_LIBRARY"
+  else
+    HELPER="$CANDIDATE_INPUTS/libquic.so.1.0.0"
+  fi
   LINK_DIR="${OZMA_2B_LINK_DIR:-$ROOT/target/ozma-2b-link}"
   mkdir -p "$LINK_DIR"
   install -m 0644 "$HELPER" "$LINK_DIR/libquic.so.1.0.0"
@@ -184,6 +203,7 @@ if [[ -n "$CANDIDATE" ]]; then
   mkdir -p "$ROOTFS/libquic"
   install -m 0644 "$HELPER" "$ROOTFS/libquic/libquic.so.1.0.0"
   ln -sf libquic.so.1.0.0 "$ROOTFS/libquic/libquic.so.1"
+  ln -sf libquic.so.1.0.0 "$ROOTFS/libquic/libquic.so"
   for binary in "$DYNAMIC_OZMAD" "$HELPER"; do
     ldd "$binary" | awk '/=> \/|^[[:space:]]*\// {for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}'
   done | sort -u | while read -r library; do
@@ -844,9 +864,16 @@ PY
   if [[ "$NEGATIVE_CASE" == mapping-no-common-profile || "$NEGATIVE_CASE" == mapping-ready ]]; then
     cp "$ROOT/sdk/c-abi/contracts/status-mapping-descriptor-v1.json" "$OUT/status-mapping-descriptor-v1.json"
   fi
+  if [[ "$UNAVAILABLE_HELPER_STUB" == 1 ]]; then
+    if grep -Fq 'OZMA_UNAVAILABLE_QUIC_STUB_CALLED' "$QEMU_LOG"; then
+      echo 'unavailable test helper was called; source did not fail closed before QUIC' >&2
+      exit 1
+    fi
+    printf 'candidate_transport_used=false\n' > "$OUT/unavailable-kernel-helper-stub-result.txt"
+  fi
 fi
 
-python3 - "$OUT" "$KERNEL" "$OZMAD" "$BUSYBOX" "$APP" "$C_ABI_APP" "$C_ABI_SETTINGS_APP" "$QEMU" "$BOOT_SECONDS" "$QEMU_STATUS" "$RUNNER" "$MEMORY" "$CPUS" "$DASHBOARD_APP" "$CANDIDATE" "$ROOTFS" "$NEGATIVE_CASE" <<'PY'
+python3 - "$OUT" "$KERNEL" "$OZMAD" "$BUSYBOX" "$APP" "$C_ABI_APP" "$C_ABI_SETTINGS_APP" "$QEMU" "$BOOT_SECONDS" "$QEMU_STATUS" "$RUNNER" "$MEMORY" "$CPUS" "$DASHBOARD_APP" "$CANDIDATE" "$ROOTFS" "$NEGATIVE_CASE" "$UNAVAILABLE_HELPER_STUB" <<'PY'
 import hashlib
 import json
 import os
@@ -862,6 +889,7 @@ dashboard_app = pathlib.Path(sys.argv[14]).resolve()
 candidate = pathlib.Path(sys.argv[15]).resolve() if sys.argv[15] else None
 rootfs = pathlib.Path(sys.argv[16]).resolve()
 negative_case = sys.argv[17]
+unavailable_helper_stub = sys.argv[18] == "1"
 
 def digest(path):
     h = hashlib.sha256()
@@ -1078,6 +1106,25 @@ if candidate is not None:
             forced_status["limitations"].append(
                 "authenticated status source was deliberately composed as unavailable for this case"
             )
+            if unavailable_helper_stub:
+                forced_status["helper_test_stub"] = {
+                    "kind": "link-only-unavailable-source-test-stub",
+                    "candidate_transport_used": False,
+                    "source": {
+                        "path": "unavailable-kernel-helper-stub.c",
+                        "sha256": digest(out / "unavailable-kernel-helper-stub.c"),
+                    },
+                    "library": {
+                        "path": "unavailable-kernel-helper-stub.so.1.0.0",
+                        "sha256": digest(out / "unavailable-kernel-helper-stub.so.1.0.0"),
+                    },
+                    "called": False,
+                }
+                forced_status["limitations"].append(
+                    "a link-only QUIC ABI test stub satisfied dynamic loading and was not called; candidate transport was not used"
+                )
+                if "OZMA_UNAVAILABLE_QUIC_STUB_CALLED" in log.read_text(encoding="utf-8", errors="replace"):
+                    raise SystemExit("unavailable helper test stub was called")
     else:
         forced_status["status_sample"] = {"profile": "org.ozma.indicators/1", "generation": 7, "sequence": 19}
         forced_status["limitations"] = [
