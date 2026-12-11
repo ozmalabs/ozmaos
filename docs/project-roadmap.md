@@ -136,10 +136,18 @@ work, and keep each development result distinct from qualification.
    and Named Pipe tests then receive `Denied`. Run `48835781525` on `abe7c59`
    added the diagnostics and confirmed the rejected ancestor was `C:\`: its
    Authenticated Users ACE mask `0x4` grants subdirectory creation, which the
-   preflight correctly treats as write access. The test now uses hosted
-   `RUNNER_TEMP` (`D:\a\_temp`) to avoid that root; its full ancestor ACL has
-   not yet been checked natively. Product ACL checks are unchanged. Native
-   roundtrip verification remains pending. The earlier Windows
+   preflight correctly treats as write access. Run `48836743256` on `ec1c075`
+   tested `RUNNER_TEMP` and still had 14 passed / 9 failed: its fixture leaf
+   passed, but `D:\a\_temp` and `D:\a` have BUILTIN Users
+   add-subdirectory ACEs, and `D:\` is owned by Network Service. The validator
+   now allows only an exact `FILE_ADD_SUBDIRECTORY` grant on an existing
+   directory ancestor; it continues to reject file creation, DELETE_CHILD,
+   ACL/owner writes, and all additional write rights. Fixtures use
+   `USERPROFILE`, whose C drive root is owned by TrustedInstaller. The focused
+   GNU/Wine suite passes 25/25. Hosted native verification is pending; runs
+   `48834673865`, `48835781525`, `48836743256`, and `48836999404` all predate
+   this final directory-right classifier and `USERPROFILE` selection.
+   Product ACL checks remain fail-closed. The earlier Windows
    failure on `3adbc43` cannot verify this change either.
    Follow-up run `48829611408` on `58e24f8` completed with failure. Dashboard and
    family SDK jobs passed; the native Windows host-boundary step failed again

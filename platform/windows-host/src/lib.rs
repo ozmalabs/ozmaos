@@ -74,6 +74,7 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 const MAX_TOKEN_INFORMATION_BYTES: usize = 64 * 1024;
 const MAX_SID_BYTES: usize = 68;
 const MAX_ACL_ACE_COUNT: u32 = 4096;
+const FILE_ADD_SUBDIRECTORY: u32 = 0x0000_0004;
 const WRITE_ACCESS_MASK: u32 = 0x4000_0000
     | 0x1000_0000
     | 0x0000_0002
@@ -84,6 +85,10 @@ const WRITE_ACCESS_MASK: u32 = 0x4000_0000
     | 0x0001_0000
     | 0x0004_0000
     | 0x0008_0000;
+
+fn is_non_destructive_child_create(write_mask: u32, is_directory: bool) -> bool {
+    is_directory && write_mask == FILE_ADD_SUBDIRECTORY
+}
 const MAX_IMAGE_PATH_UNITS: usize = 32_768;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const MAX_BROKER_FRAME_BYTES: usize = 64 * 1024;
@@ -767,7 +772,7 @@ fn validate_settings_database_path(
         {
             return Err(PrivateSettingsBackendError::Denied);
         }
-        validate_windows_object_security(candidate, &service_sid)?;
+        validate_windows_object_security(candidate, &service_sid, metadata.is_dir())?;
     }
     Ok(())
 }
@@ -785,6 +790,7 @@ impl Drop for SecurityDescriptorAllocation {
 fn validate_windows_object_security(
     path: &Path,
     service_sid: &[u8],
+    is_directory: bool,
 ) -> Result<(), PrivateSettingsBackendError> {
     let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut owner = null_mut();
@@ -855,7 +861,12 @@ fn validate_windows_object_security(
                     return Err(PrivateSettingsBackendError::Denied);
                 }
                 let ace = unsafe { &*raw_ace.cast::<ACCESS_ALLOWED_ACE>() };
-                if ace.Mask & WRITE_ACCESS_MASK == 0 {
+                let write_mask = ace.Mask & WRITE_ACCESS_MASK;
+                if write_mask == 0 || is_non_destructive_child_create(write_mask, is_directory) {
+                    // Adding a child directory cannot modify or replace an
+                    // existing path component. All other write-capable
+                    // directory rights (including FILE_ADD_FILE and
+                    // FILE_DELETE_CHILD) remain denied for untrusted SIDs.
                     continue;
                 }
                 let sid = (&ace.SidStart as *const u32)
@@ -1832,13 +1843,12 @@ mod sqlite_private_settings_tests {
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 
     fn test_fixture_directory(prefix: &str) -> PathBuf {
-        let test_root = std::env::var_os("RUNNER_TEMP")
-            .or_else(|| std::env::var_os("USERPROFILE"))
+        let test_root = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
-            .expect("Windows tests require RUNNER_TEMP or USERPROFILE for fixtures");
+            .expect("Windows test account must provide USERPROFILE for fixtures");
         assert!(
             test_root.is_absolute(),
-            "Windows test fixture root must be absolute: {}",
+            "USERPROFILE must be an absolute path: {}",
             test_root.display()
         );
         let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
@@ -2523,7 +2533,10 @@ mod sqlite_private_settings_tests {
         let service_sid = process_user_sid(unsafe { GetCurrentProcess() }).unwrap();
         let mut details = Vec::new();
         for candidate in path.ancestors() {
-            let security = validate_windows_object_security(candidate, &service_sid);
+            let is_directory = fs::symlink_metadata(candidate)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false);
+            let security = validate_windows_object_security(candidate, &service_sid, is_directory);
             details.push(format!(
                 "candidate={} metadata={:?} security={security:?}\n{}",
                 candidate.display(),
@@ -2634,22 +2647,57 @@ mod sqlite_private_settings_tests {
         // child, Windows substitutes the actual creator SID and the ACE is
         // active; that SID is the trusted service identity for this fixture.
         assert_eq!(
-            validate_windows_object_security(directory.path(), &service_sid),
+            validate_windows_object_security(directory.path(), &service_sid, true),
             Ok(())
         );
         let database = directory.path().join("settings.sqlite");
         fs::write(&database, b"fixture").unwrap();
         assert_eq!(
-            validate_windows_object_security(&database, &service_sid),
+            validate_windows_object_security(&database, &service_sid, false),
             Ok(())
         );
 
         // A direct Everyone write grant remains rejected on the parent.
         grant_everyone_write(directory.path());
         assert_eq!(
-            validate_windows_object_security(directory.path(), &service_sid),
-            Err(PrivateSettingsBackendError::Denied)
+            validate_windows_object_security(directory.path(), &service_sid, true),
+            Err(PrivateSettingsBackendError::Denied),
+            "Everyone write access must remain denied: {}",
+            settings_object_acl_diagnostic(directory.path())
         );
+    }
+
+    #[test]
+    fn settings_acl_allows_new_sibling_but_rejects_existing_child_replacement() {
+        let directory = TestDirectory::new();
+        let existing = directory.path().join("existing-component");
+        fs::create_dir(&existing).unwrap();
+        let marker = existing.join("marker");
+        fs::write(&marker, b"existing component").unwrap();
+
+        // Creating a sibling does not replace or modify the existing path.
+        let sibling = directory.path().join("new-sibling");
+        fs::create_dir(&sibling).expect("creating a sibling directory should be permitted");
+        assert!(marker.is_file(), "existing component must remain unchanged");
+        assert!(is_non_destructive_child_create(FILE_ADD_SUBDIRECTORY, true));
+        assert!(
+            !is_non_destructive_child_create(FILE_ADD_SUBDIRECTORY | 0x0000_0040, true),
+            "FILE_DELETE_CHILD would permit replacing the existing component"
+        );
+    }
+
+    #[test]
+    fn settings_acl_child_creation_exception_is_directory_only_and_exact() {
+        assert!(is_non_destructive_child_create(FILE_ADD_SUBDIRECTORY, true));
+        assert!(!is_non_destructive_child_create(
+            FILE_ADD_SUBDIRECTORY,
+            false
+        ));
+        assert!(!is_non_destructive_child_create(
+            FILE_ADD_SUBDIRECTORY | 0x0000_0040,
+            true
+        ));
+        assert!(!is_non_destructive_child_create(0x0000_0002, true));
     }
 
     #[test]
@@ -2726,7 +2774,7 @@ mod sqlite_private_settings_tests {
         assert!(!trusted_settings_owner(&everyone_sid, &service_sid));
         let directory = TestDirectory::new();
         assert_eq!(
-            validate_windows_object_security(directory.path(), &everyone_sid),
+            validate_windows_object_security(directory.path(), &everyone_sid, true),
             Err(PrivateSettingsBackendError::Denied)
         );
     }

@@ -116,8 +116,16 @@ now performs a fail-closed Windows path preflight: it requires an absolute path,
 rejects reparse points in existing ancestors, the database, and WAL/SHM
 sidecars, accepts only trusted owners (service identity, SYSTEM,
 Administrators, or TrustedInstaller), and rejects write-capable DACL entries
-for untrusted principals. It checks the database again after SQLite opens it
-to detect unsafe inherited ACLs. The checks use path-based Win32 metadata and
+for untrusted principals. On existing directory ancestors, an untrusted ACE
+whose only write-capable right is `FILE_ADD_SUBDIRECTORY` is allowed: it can
+create a new child directory but cannot add database files or delete and
+replace an existing path component. `FILE_ADD_FILE`, `FILE_DELETE_CHILD`,
+`DELETE`, attribute/EA writes, ACL/owner changes, generic write rights, and
+file `FILE_APPEND_DATA` remain denied. The validator checks the object type
+when interpreting mask `0x4`, since that bit means `FILE_ADD_SUBDIRECTORY` on
+a directory and `FILE_APPEND_DATA` on a file. It checks the database again
+after SQLite opens it to detect unsafe inherited ACLs. The checks use
+path-based Win32 metadata and
 security queries before SQLite reopens the name; they do not prevent a
 concurrent path replacement between validation and SQLite open. Race-free
 handle-relative opening still requires a compatible SQLite VFS or an external
