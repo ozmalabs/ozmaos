@@ -271,6 +271,8 @@ jobs:
           scripts/qemu-3b-joined-settings-e2e-smoke.sh
           python3 scripts/validate-qemu-3b-joined-settings-report.py \
             "$OZMA_3B_JOINED_OUT/3b-joined-settings-report.json"
+      - name: Validate provisional 2K image/module report linkage
+        run: python3 -m unittest discover -s scripts -p 'test_kernel_image_module_link_report.py'
       - name: Build and exercise provisional 2K module loader pair in QEMU
         env:
           OZMA_QEMU_KERNEL: ${{ runner.temp }}/ozmaos-provisional-vmlinuz
@@ -363,6 +365,17 @@ jobs:
             "$headers" \
             "$(command -v busybox)" \
             "$RUNNER_TEMP/ozmaos-quic-candidate"
+      - name: Test feature-gated 2B mapping and READY authorization
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/ozmaos-quic-candidate/root/libquic
+          RUSTFLAGS: -Lnative=${{ runner.temp }}/ozmaos-quic-candidate/root/libquic
+        run: |
+          set -euo pipefail
+          cargo test -p ozmad --features kernel-quic-helper --lib mapping_bootstrap -- --test-threads=1
+          cargo test -p ozmad --features kernel-quic-helper --lib mapping_digest_mismatch_is_denied_before_socket_use -- --test-threads=1
+          cargo test -p ozmad --features kernel-quic-helper --lib status_read_requires_ready_profile_for_same_session_service_and_caller -- --test-threads=1
+          cargo test -p ozmad --lib app_session::tests::mapping_bootstrap_session_grant_does_not_imply_status_read -- --test-threads=1
+          cargo test -p ozmad --lib runtime_app_host::tests::mapping_bootstrap_capability_requires_composed_handler_and_local_operation_grant -- --test-threads=1
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22.2'
@@ -541,6 +554,46 @@ jobs:
             target/x86_64-unknown-linux-musl/release/ozmad \
             "$(command -v busybox)" \
             "$RUNNER_TEMP/ozmaos-2b-runtime-app-unavailable-kernel" \
+            "$RUNNER_TEMP/ozmaos-quic-candidate"
+      - name: Deny app StatusRead after a mapping bootstrap peer reports no common profile
+        if: ${{ !cancelled() }}
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '60'
+          OZMA_2B_RUNTIME_QEMU_SECONDS: '90'
+          OZMA_2B_RUNTIME_PORT: '35572'
+          OZMA_2B_APP_STATUS_CASE: mapping-no-common-profile
+          OZMA_QEMU_CPU: max
+        run: |
+          set -euo pipefail
+          if [[ ! -s "$RUNNER_TEMP/ozmaos-quic-candidate/kernel-quic-candidate-report.json" || ! -x target/x86_64-unknown-linux-musl/release/ozmad ]]; then
+            echo 'candidate or ozmad unavailable; skipping mapping no-common-profile evidence'
+            exit 0
+          fi
+          scripts/qemu-runtime-app-broker-e2e-smoke.sh \
+            "$RUNNER_TEMP/ozmaos-provisional-vmlinuz" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$(command -v busybox)" \
+            "$RUNNER_TEMP/ozmaos-2b-runtime-app-mapping-no-common-profile" \
+            "$RUNNER_TEMP/ozmaos-quic-candidate"
+      - name: Reach READY then deliver StatusRead through the signed app session
+        if: ${{ !cancelled() }}
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '60'
+          OZMA_2B_RUNTIME_QEMU_SECONDS: '90'
+          OZMA_2B_RUNTIME_PORT: '35573'
+          OZMA_2B_APP_STATUS_CASE: mapping-ready
+          OZMA_QEMU_CPU: max
+        run: |
+          set -euo pipefail
+          if [[ ! -s "$RUNNER_TEMP/ozmaos-quic-candidate/kernel-quic-candidate-report.json" || ! -x target/x86_64-unknown-linux-musl/release/ozmad ]]; then
+            echo 'candidate or ozmad unavailable; skipping mapping READY evidence'
+            exit 0
+          fi
+          scripts/qemu-runtime-app-broker-e2e-smoke.sh \
+            "$RUNNER_TEMP/ozmaos-provisional-vmlinuz" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$(command -v busybox)" \
+            "$RUNNER_TEMP/ozmaos-2b-runtime-app-mapping-ready" \
             "$RUNNER_TEMP/ozmaos-quic-candidate"
       - name: Boot a signed runtime app catalog in QEMU
         env:
@@ -775,6 +828,22 @@ jobs:
         with:
           name: ozmaos-2b-runtime-app-unavailable-kernel-development-evidence
           path: ${{ runner.temp }}/ozmaos-2b-runtime-app-unavailable-kernel/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload mapping no-common-profile app StatusRead denial evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-2b-runtime-app-mapping-no-common-profile-development-evidence
+          path: ${{ runner.temp }}/ozmaos-2b-runtime-app-mapping-no-common-profile/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload signed-app mapping READY and StatusRead evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-2b-runtime-app-mapping-ready-development-evidence
+          path: ${{ runner.temp }}/ozmaos-2b-runtime-app-mapping-ready/
           if-no-files-found: warn
           retention-days: 7
       - name: Upload cgroup v2 QEMU evidence

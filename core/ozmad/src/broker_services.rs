@@ -357,6 +357,7 @@ pub struct BrokerServices<'a, C, H, S> {
     open_leases: Option<Arc<Mutex<DurableOpenLeaseManager>>>,
     residency_cache: Option<Arc<Mutex<LocalResidencyCache>>>,
     collaboration_sessions: Option<Arc<Mutex<CollaborationSessions>>>,
+    mapped_status_handler: Option<&'a mut dyn RequestHandler<C>>,
     status_handler: Option<&'a mut dyn RequestHandler<C>>,
     mapping_bootstrap_handler: Option<&'a mut dyn RequestHandler<C>>,
     http_items_handler: Option<&'a mut dyn RequestHandler<C>>,
@@ -385,6 +386,7 @@ impl<'a, C, W, S> BrokerServices<'a, C, WorkloadService<'a, W>, S> {
             open_leases: None,
             residency_cache: None,
             collaboration_sessions: None,
+            mapped_status_handler: None,
             status_handler: None,
             mapping_bootstrap_handler: None,
             http_items_handler: None,
@@ -416,6 +418,7 @@ impl<'a, C, H, S> BrokerServices<'a, C, H, S> {
             open_leases: None,
             residency_cache: None,
             collaboration_sessions: None,
+            mapped_status_handler: None,
             status_handler: None,
             mapping_bootstrap_handler: None,
             http_items_handler: None,
@@ -498,6 +501,13 @@ impl<'a, C, H, S> BrokerServices<'a, C, H, S> {
     /// unavailable; this does not establish peer authentication or transport.
     pub fn with_status_handler(mut self, handler: &'a mut dyn RequestHandler<C>) -> Self {
         self.status_handler = Some(handler);
+        self
+    }
+
+    /// Attach one composed mapping/status handler so both operations share a
+    /// single session-bound READY state and mutable service instance.
+    pub fn with_mapped_status_handler(mut self, handler: &'a mut dyn RequestHandler<C>) -> Self {
+        self.mapped_status_handler = Some(handler);
         self
     }
 
@@ -1437,14 +1447,26 @@ where
                     limit -= 1;
                 }
             }
-            Operation::StatusRead => match self.status_handler.as_deref_mut() {
-                Some(handler) => handler.handle(context, request),
-                None => Err(BrokerFault::Unavailable),
-            },
-            Operation::MappingBootstrap => match self.mapping_bootstrap_handler.as_deref_mut() {
-                Some(handler) => handler.handle(context, request),
-                None => Err(BrokerFault::Unavailable),
-            },
+            Operation::StatusRead => {
+                if let Some(handler) = self.mapped_status_handler.as_deref_mut() {
+                    handler.handle(context, request)
+                } else {
+                    match self.status_handler.as_deref_mut() {
+                        Some(handler) => handler.handle(context, request),
+                        None => Err(BrokerFault::Unavailable),
+                    }
+                }
+            }
+            Operation::MappingBootstrap => {
+                if let Some(handler) = self.mapped_status_handler.as_deref_mut() {
+                    handler.handle(context, request)
+                } else {
+                    match self.mapping_bootstrap_handler.as_deref_mut() {
+                        Some(handler) => handler.handle(context, request),
+                        None => Err(BrokerFault::Unavailable),
+                    }
+                }
+            }
             Operation::OzmaFsHttpOpen | Operation::OzmaFsHttpSearch => {
                 match self.http_items_handler.as_deref_mut() {
                     Some(handler) => handler.handle(context, request),

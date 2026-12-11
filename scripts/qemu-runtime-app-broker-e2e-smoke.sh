@@ -31,7 +31,7 @@ if [[ -n "$NEGATIVE_CASE" && -z "$CANDIDATE" ]]; then
   echo '2B negative status cases require the candidate bundle' >&2
   exit 2
 fi
-if [[ -n "$NEGATIVE_CASE" && ! "$NEGATIVE_CASE" =~ ^(wrong-pin|wrong-identity|revoked-pin|stale-policy|unauthorized-profile|unauthorized-subscription|unavailable-kernel)$ ]]; then
+if [[ -n "$NEGATIVE_CASE" && ! "$NEGATIVE_CASE" =~ ^(wrong-pin|wrong-identity|revoked-pin|stale-policy|unauthorized-profile|unauthorized-subscription|unavailable-kernel|mapping-no-common-profile|mapping-ready)$ ]]; then
   echo "unsupported OZMA_2B_APP_STATUS_CASE: $NEGATIVE_CASE" >&2
   exit 2
 fi
@@ -218,6 +218,7 @@ if [[ -n "$CANDIDATE" ]]; then
   mkdir -p "$ROOTFS/etc/ozma" "$ROOTFS/lib/modules"
   forced_mode=kernel
   if [[ "$NEGATIVE_CASE" == unavailable-kernel ]]; then forced_mode=kernel-unavailable; fi
+  if [[ "$NEGATIVE_CASE" == mapping-no-common-profile || "$NEGATIVE_CASE" == mapping-ready ]]; then forced_mode=kernel-mapping-test; fi
   cat > "$ROOTFS/etc/ozma/forced-kernel-status.json" <<CONFIG
 {"format":1,"mode":"$forced_mode","policy_path":"/etc/ozma/kernel-quic-status.json"}
 CONFIG
@@ -262,7 +263,7 @@ echo status_peer_network_configured=passed
 if [ -f /negative-case ]; then NEGATIVE_CASE="$(/bin/busybox cat /negative-case)"; else NEGATIVE_CASE=""; fi
 case "$NEGATIVE_CASE" in
   wrong-pin|wrong-identity|revoked-pin|stale-policy) OZMA_STATUS_EXPECT_NO_REQUEST=1 /status-server ;;
-  unauthorized-profile|unauthorized-subscription|unavailable-kernel) OZMA_STATUS_EXPECT_NO_CONNECTION=1 /status-server ;;
+  unauthorized-profile|unauthorized-subscription|unavailable-kernel|mapping-no-common-profile) OZMA_STATUS_EXPECT_NO_CONNECTION=1 /status-server ;;
   *) OZMA_STATUS_MAX_REQUESTS=3 OZMA_STATUS_FLAGS_V1=5 /status-server ;;
 esac
 rc=$?
@@ -334,6 +335,8 @@ capabilities = [
 ]
 if negative_case != "unauthorized-subscription":
     capabilities.append("org.ozma.status.read")
+if negative_case in {"mapping-no-common-profile", "mapping-ready"}:
+    capabilities.append("org.ozma.mapping.bootstrap")
 host = {
     "manifest_version": 1,
     "app_id": "org.ozmaos.qemu-broker-e2e",
@@ -428,6 +431,7 @@ settings_envelope = json.loads(pathlib.Path(sys.argv[6]).read_text(encoding="utf
 dashboard_envelope = json.loads(pathlib.Path(sys.argv[7]).read_text(encoding="utf-8"))
 negative_case = sys.argv[8]
 status_operation = [] if negative_case == "unauthorized-subscription" else ["status_read"]
+mapping_operation = ["mapping_bootstrap"] if negative_case in {"mapping-no-common-profile", "mapping-ready"} else []
 catalog = {
     "format": 1,
     "signer_public_key_hex": public_key,
@@ -444,10 +448,10 @@ catalog = {
         "app_id": "org.ozmaos.qemu-broker-e2e",
         "executable": "/bin/qemu-runtime-app-broker-e2e",
         "executable_sha256": "".join(f"{byte:02x}" for byte in envelope["executable_sha256"]),
-        "arguments": ["status-negative", negative_case] if negative_case else [],
+        "arguments": (["status-mapping-ready"] if negative_case == "mapping-ready" else ["status-negative", negative_case]) if negative_case else [],
         "environment": {},
         "manifest": envelope,
-        "allowed_operations": ["health", *status_operation, "settings_get", "settings_put", "ozma_fs_get", "ozma_fs_put", "ozma_fs_open", "ozma_fs_read", "ozma_fs_renew", "ozma_fs_release", "ozma_fs_snapshot", "ozma_fs_committed_feed", "ozma_fs_index_query", "ozma_fs_observe", "ozma_fs_warm", "ozma_fs_residency_read", "ozma_fs_residency_renew", "ozma_fs_session_open", "ozma_fs_session_join", "ozma_fs_session_propose", "ozma_fs_session_observe", "ozma_fs_session_observe_payloads", "ozma_fs_session_revoke", "ozma_fs_session_close", "ozma_log_append", "ozma_log_tail", "ozma_log_export"],
+        "allowed_operations": ["health", *status_operation, *mapping_operation, "settings_get", "settings_put", "ozma_fs_get", "ozma_fs_put", "ozma_fs_open", "ozma_fs_read", "ozma_fs_renew", "ozma_fs_release", "ozma_fs_snapshot", "ozma_fs_committed_feed", "ozma_fs_index_query", "ozma_fs_observe", "ozma_fs_warm", "ozma_fs_residency_read", "ozma_fs_residency_renew", "ozma_fs_session_open", "ozma_fs_session_join", "ozma_fs_session_propose", "ozma_fs_session_observe", "ozma_fs_session_observe_payloads", "ozma_fs_session_revoke", "ozma_fs_session_close", "ozma_log_append", "ozma_log_tail", "ozma_log_export"],
         "owner": "owner:qemu-broker-e2e",
         "app_instance": "org.ozmaos.qemu-broker-e2e.initramfs",
         "settings": {
@@ -570,10 +574,17 @@ echo 'ozmaos-dev-initramfs: starting ozmad (development image)'
            /bin/busybox test -f /tmp/ozmaos-dashboard-cli-passed && \
            { [ ! -f /etc/ozma/forced-kernel-status.json ] || /bin/busybox test -f /tmp/ozmaos-2b-app-status-delivered; }; \
          }; } && \
-       { [ ! -f /etc/ozma/2b-status-case.json ] || /bin/busybox test -f /tmp/ozmaos-2b-app-status-denied; }; then
+       { [ ! -f /etc/ozma/2b-status-case.json ] || \
+         { /bin/busybox grep -q '"case":"mapping-ready"' /etc/ozma/2b-status-case.json && /bin/busybox test -f /tmp/ozmaos-2b-mapping-ready; } || \
+         /bin/busybox test -f /tmp/ozmaos-2b-app-status-denied; }; then
       if [ -f /etc/ozma/2b-status-case.json ]; then
-        echo -n 'ozmaos-2b-app-status-denied '
-        /bin/busybox cat /tmp/ozmaos-2b-app-status-denied
+        if /bin/busybox grep -q '"case":"mapping-ready"' /etc/ozma/2b-status-case.json; then
+          echo -n 'ozmaos-2b-mapping-ready '
+          /bin/busybox cat /tmp/ozmaos-2b-mapping-ready
+        else
+          echo -n 'ozmaos-2b-app-status-denied '
+          /bin/busybox cat /tmp/ozmaos-2b-app-status-denied
+        fi
       else
         echo 'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
       fi
@@ -584,7 +595,7 @@ echo 'ozmaos-dev-initramfs: starting ozmad (development image)'
       else
         echo 'ozmaos-app-e2e: status denial, settings, OzmaFS and FS7 checks passed'
       fi
-      if [ -f /etc/ozma/forced-kernel-status.json ] && [ ! -f /etc/ozma/2b-status-case.json ]; then
+      if [ -f /etc/ozma/forced-kernel-status.json ] && { [ ! -f /etc/ozma/2b-status-case.json ] || /bin/busybox grep -q '"case":"mapping-ready"' /etc/ozma/2b-status-case.json; }; then
         echo -n 'ozmaos-2b-app-status-delivered '
         /bin/busybox cat /tmp/ozmaos-2b-app-status-delivered
       fi
@@ -721,6 +732,13 @@ if [[ -z "$NEGATIVE_CASE" ]]; then
     'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
     'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
   )
+elif [[ "$NEGATIVE_CASE" == mapping-ready ]]; then
+  markers+=(
+    'ozmaos-app-e2e: settings, OzmaFS, FS7 collaboration and denial checks passed'
+    'ozmaos-2b-mapping-protocol descriptor_sha256='
+    'ozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none'
+    'ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19'
+  )
 else
   markers+=(
     'ozmaos-app-e2e: status denial, settings, OzmaFS and FS7 checks passed'
@@ -731,16 +749,22 @@ for marker in "${markers[@]}"; do
   grep -Fq "$marker" "$QEMU_LOG" || { echo "guest log missing marker: $marker" >&2; cat "$QEMU_LOG" >&2; exit 1; }
 done
 if [[ -n "$CANDIDATE" ]]; then
-  if [[ -z "$NEGATIVE_CASE" ]]; then
+  if [[ -z "$NEGATIVE_CASE" || "$NEGATIVE_CASE" == mapping-ready ]]; then
     grep -Fq 'ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19' "$QEMU_LOG" || { echo 'catalog-authorized app did not log candidate peer sample' >&2; cat "$QEMU_LOG" >&2; exit 1; }
     grep -Fq 'status_peer_handshake=passed request_index=1' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer handshake missing' >&2; exit 1; }
     grep -Fq 'status_peer_request_validated=passed request_index=1' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer request missing' >&2; exit 1; }
     grep -Fq 'status_peer_response_sent=passed request_index=3' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer responses missing' >&2; exit 1; }
+    if [[ "$NEGATIVE_CASE" == mapping-ready ]]; then
+      grep -Fq 'ozmaos-2b-mapping-protocol descriptor_sha256=' "$QEMU_LOG" || { echo 'signed app did not complete mapping READY' >&2; exit 1; }
+      grep -Fq 'ozmaos-2b-mapping-ready synthetic_responder=READY status_read=delivered carrier_negotiation=none' "$QEMU_LOG" || { echo 'mapping-ready result did not disclose its synthetic responder limitation' >&2; exit 1; }
+    fi
   else
     expected_fault=backend_unavailable
-    case "$NEGATIVE_CASE" in unauthorized-profile|unauthorized-subscription|wrong-identity) expected_fault=denied ;; esac
+    case "$NEGATIVE_CASE" in unauthorized-profile|unauthorized-subscription|wrong-identity|mapping-no-common-profile) expected_fault=denied ;; esac
     grep -Fq "ozmaos-2b-app-status-denied case=$NEGATIVE_CASE fault=$expected_fault payload=none" "$QEMU_LOG" || { echo 'catalog-authorized app did not observe the expected empty denial' >&2; cat "$QEMU_LOG" >&2; exit 1; }
-    if [[ "$NEGATIVE_CASE" == unavailable-kernel ]]; then
+    if [[ "$NEGATIVE_CASE" == mapping-no-common-profile ]]; then
+      grep -Fq 'ozmad-broker: forced kernel mapping-gated status handler installed (development-only)' "$QEMU_LOG" || { echo 'mapping-gated forced status route was not installed' >&2; exit 1; }
+    elif [[ "$NEGATIVE_CASE" == unavailable-kernel ]]; then
       grep -Fq 'ozmad-broker: forced kernel unavailable-source handler installed (development-only)' "$QEMU_LOG" || { echo 'forced unavailable-source route was not installed' >&2; exit 1; }
     else
       grep -Fq 'ozmad-broker: forced kernel status handler installed (development-only)' "$QEMU_LOG" || { echo 'forced kernel route was not installed' >&2; exit 1; }
@@ -763,6 +787,10 @@ if [[ -n "$CANDIDATE" ]]; then
         grep -Fq 'status_peer_no_connection=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'unavailable source sent a peer StatusRead request' >&2; exit 1; }
         grep -Fq 'ozmad-broker: forced kernel unavailable-source handler installed (development-only)' "$QEMU_LOG" || { echo 'unavailable kernel source was not explicitly composed' >&2; exit 1; }
         ;;
+      mapping-no-common-profile)
+        grep -Fq 'ozmaos-2b-mapping-no-common-profile descriptor_sha256=' "$QEMU_LOG" || { echo 'signed app did not observe NO_COMMON_PROFILE before READY' >&2; exit 1; }
+        grep -Fq 'status_peer_no_connection=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'mapping mismatch reached the status peer' >&2; exit 1; }
+        ;;
       revoked-pin)
         grep -Fq 'status_peer_handshake=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'revocation case did not authenticate the peer before denial' >&2; exit 1; }
         grep -Fq 'kernel_quic_status_stage=authenticated_lease fault=BackendUnavailable' "$QEMU_LOG" || { echo 'revoked pin did not fail during authenticated lease issuance before token delivery' >&2; exit 1; }
@@ -783,7 +811,9 @@ if [[ -n "$CANDIDATE" ]]; then
         ;;
     esac
   fi
-  if [[ "$NEGATIVE_CASE" == unavailable-kernel ]]; then
+  if [[ "$NEGATIVE_CASE" == mapping-no-common-profile || "$NEGATIVE_CASE" == mapping-ready ]]; then
+    grep -Fq 'forced kernel mapping-gated status handler installed (development-only)' "$QEMU_LOG" || { echo 'runtime rejected or did not install the mapping-gated status route' >&2; cat "$QEMU_LOG" >&2; exit 1; }
+  elif [[ "$NEGATIVE_CASE" == unavailable-kernel ]]; then
     grep -Fq 'forced kernel unavailable-source handler installed (development-only)' "$QEMU_LOG" || { echo 'runtime rejected or did not install root-owned unavailable-source policy' >&2; cat "$QEMU_LOG" >&2; exit 1; }
   else
     grep -Fq 'forced kernel status handler installed (development-only)' "$QEMU_LOG" || { echo 'runtime rejected or did not install root-owned forced status policy' >&2; cat "$QEMU_LOG" >&2; exit 1; }
@@ -801,6 +831,9 @@ if policy.get("classification") != "development-only" or policy.get("qualificati
     raise SystemExit("candidate policy is not labeled development-only")
 PY
   sha256sum "$OUT/2b-status-peer-qemu.log" "$OUT/2b-peer-initramfs.cpio" "$ROOTFS/etc/ozma/forced-kernel-status.json" "$ROOTFS/etc/ozma/kernel-quic-status.json" "$ROOTFS/etc/ssl/certs/ca-certificates.crt" > "$OUT/2b-app-status-artifact-sha256.txt"
+  if [[ "$NEGATIVE_CASE" == mapping-no-common-profile || "$NEGATIVE_CASE" == mapping-ready ]]; then
+    cp "$ROOT/sdk/c-abi/contracts/status-mapping-descriptor-v1.json" "$OUT/status-mapping-descriptor-v1.json"
+  fi
 fi
 
 python3 - "$OUT" "$KERNEL" "$OZMAD" "$BUSYBOX" "$APP" "$C_ABI_APP" "$C_ABI_SETTINGS_APP" "$QEMU" "$BOOT_SECONDS" "$QEMU_STATUS" "$RUNNER" "$MEMORY" "$CPUS" "$DASHBOARD_APP" "$CANDIDATE" "$ROOTFS" "$NEGATIVE_CASE" <<'PY'
@@ -943,6 +976,10 @@ if candidate is not None:
         "runtime_path": (
             "app Unix broker request -> catalog/session authorization -> ForcedKernelStatusBrokerService -> UnavailableKernelQuicStatusSource"
             if negative_case == "unavailable-kernel" else
+            "signed app operation 31 -> OFFER/SELECT/CONFIRM/READY with a synthetic broker-session responder -> shared READY gate -> operation 30 -> DevelopmentKernelQuicStatusSource -> candidate QUIC status peer; no carrier negotiation"
+            if negative_case == "mapping-ready" else
+            "app Unix broker operation 31 -> catalog/session authorization -> MappingBootstrapBrokerService (synthetic peer no-common-profile before READY); operation 30 -> shared session READY gate denied before forced status source"
+            if negative_case == "mapping-no-common-profile" else
             "app Unix broker request -> catalog/session authorization -> ForcedKernelStatusBrokerService -> DevelopmentKernelQuicStatusSource -> candidate QUIC peer"
         ),
         "candidate_report_sha256": digest(candidate / "kernel-quic-candidate-report.json"),
@@ -950,14 +987,19 @@ if candidate is not None:
         "peer_log_sha256": digest(out / "2b-status-peer-qemu.log"),
         "peer_initramfs_sha256": digest(out / "2b-peer-initramfs.cpio"),
         "guest_ca_bundle_sha256": digest(rootfs / "etc/ssl/certs/ca-certificates.crt"),
-        "peer": "quic-go TLS 1.3 ozma-status/1; development test certificate and fixture revocation policy",
+        "peer": (
+            "synthetic NO_COMMON_PROFILE record sent by the signed app through its broker session; quic-go peer was not contacted"
+            if negative_case == "mapping-no-common-profile" else
+            "quic-go TLS 1.3 ozma-status/1; development test certificate and fixture revocation policy"
+        ),
     }
-    if negative_case:
-        expected_fault = "denied" if negative_case in {"unauthorized-profile", "unauthorized-subscription", "wrong-identity"} else "backend_unavailable"
+    if negative_case and negative_case != "mapping-ready":
+        expected_fault = "denied" if negative_case in {"unauthorized-profile", "unauthorized-subscription", "wrong-identity", "mapping-no-common-profile"} else "backend_unavailable"
         peer_expectation = {
             "unauthorized-profile": "no_connection",
             "unauthorized-subscription": "no_connection",
             "unavailable-kernel": "no_connection",
+            "mapping-no-common-profile": "no_connection",
             "wrong-pin": "connection_attempted_no_status_stream",
             "wrong-identity": "authenticated_handshake_no_status_stream",
             "revoked-pin": "authenticated_handshake_no_status_stream",
@@ -970,6 +1012,7 @@ if candidate is not None:
                 "unauthorized-profile": "broker_profile_authorization",
                 "unauthorized-subscription": "session_capability_authorization",
                 "unavailable-kernel": "authenticated_source_unavailable",
+                "mapping-no-common-profile": "mapping_peer_no_common_profile_before_ready",
                 "wrong-pin": "authenticated_lease",
                 "wrong-identity": "authenticated_lease",
                 "revoked-pin": "authenticated_lease",
@@ -983,6 +1026,28 @@ if candidate is not None:
             ),
             "peer_expectation": peer_expectation,
         }
+        if negative_case == "mapping-no-common-profile":
+            forced_status["negative_case"]["requested_profile"] = "org.ozma.indicators/1"
+            forced_status["negative_case"]["authorization_artifacts"] = {
+                name: {"path": path, "sha256": digest(out / path)}
+                for name, path in {
+                    "signed_app_manifest": "status-authorization/metadata/app-manifest.json",
+                    "signed_app_envelope": "status-authorization/metadata/app-envelope.json",
+                    "app_catalog": "status-authorization/metadata/apps-v1.json",
+                }.items()
+            }
+            forced_status["mapping_bootstrap"] = {
+                "operation": 31,
+                "peer_response": "NO_COMMON_PROFILE",
+                "ready_reached": False,
+                "payload_activation": False,
+                "sdk_descriptor": {
+                    "path": "status-mapping-descriptor-v1.json",
+                    "sha256": digest(out / "status-mapping-descriptor-v1.json"),
+                },
+                "status_read_denied_before_source": True,
+                "channel": "synthetic peer exchange over the signed app's actual broker session; no carrier claim",
+            }
         if negative_case == "unauthorized-subscription":
             forced_status["negative_case"]["requested_profile"] = "org.ozma.indicators/1"
             forced_status["negative_case"]["authorization_artifacts"] = {
@@ -1011,6 +1076,32 @@ if candidate is not None:
             "negative peer identity/pin, revocation race, and production provenance remain open",
             "this positive session delivery does not pass or qualify 2B",
         ]
+        if negative_case == "mapping-ready":
+            forced_status["mapping_bootstrap"] = {
+                "operation": 31,
+                "records": ["OFFER", "SELECT", "CONFIRM", "READY"],
+                "ready_reached": True,
+                "status_read_operation": 30,
+                "status_delivered_after_ready": True,
+                "sdk_descriptor": {
+                    "path": "status-mapping-descriptor-v1.json",
+                    "sha256": digest(out / "status-mapping-descriptor-v1.json"),
+                },
+                "channel": "synthetic responder over the signed app's actual broker session",
+                "carrier_negotiation": False,
+                "authorization_artifacts": {
+                    name: {"path": path, "sha256": digest(out / path)}
+                    for name, path in {
+                        "signed_app_manifest": "status-authorization/metadata/app-manifest.json",
+                        "signed_app_envelope": "status-authorization/metadata/app-envelope.json",
+                        "app_catalog": "status-authorization/metadata/apps-v1.json",
+                    }.items()
+                },
+            }
+            forced_status["limitations"] += [
+                "synthetic broker responder exchanges control records; no real carrier negotiation was exercised",
+                "successful development path does not pass or qualify 2B",
+            ]
     report["forced_kernel_status"] = forced_status
 report_path = out / "runtime-app-broker-e2e-report.json"
 report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")

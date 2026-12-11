@@ -49,6 +49,7 @@ fn run() -> io::Result<()> {
     }
 
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let status_mapping_ready = args.first().map(String::as_str) == Some("status-mapping-ready");
     let status_negative_case = if args.first().map(String::as_str) == Some("status-negative") {
         let case = args
             .get(1)
@@ -60,6 +61,7 @@ fn run() -> io::Result<()> {
                 | "wrong-identity"
                 | "unauthorized-subscription"
                 | "unavailable-kernel"
+                | "mapping-no-common-profile"
                 | "revoked-pin"
                 | "stale-policy"
                 | "unauthorized-profile"
@@ -70,6 +72,12 @@ fn run() -> io::Result<()> {
     } else {
         None
     };
+    if status_mapping_ready {
+        exercise_mapping_ready_before_status()?;
+    }
+    if status_negative_case == Some("mapping-no-common-profile") {
+        exercise_mapping_mismatch_before_status()?;
+    }
     let profile = if status_negative_case == Some("unauthorized-profile") {
         "org.ozma.indicators/unauthorized"
     } else {
@@ -93,7 +101,10 @@ fn run() -> io::Result<()> {
         }
         let expected_fault = if matches!(
             case,
-            "unauthorized-profile" | "unauthorized-subscription" | "wrong-identity"
+            "unauthorized-profile"
+                | "unauthorized-subscription"
+                | "wrong-identity"
+                | "mapping-no-common-profile"
         ) {
             "denied"
         } else {
@@ -147,6 +158,159 @@ fn run() -> io::Result<()> {
     wait_for_file("/tmp/ozmafs-status-peer-denied", 10)?;
 
     run_after_status()
+}
+
+fn exercise_mapping_ready_before_status() -> io::Result<()> {
+    const DESCRIPTOR: &[u8] =
+        include_bytes!("../../../../sdk/c-abi/contracts/status-mapping-descriptor-v1.json");
+    let expected_digest = Sha256::digest(DESCRIPTOR);
+    let offer = exchange_envelope(
+        "app-mapping-bootstrap-offer",
+        "mapping_bootstrap",
+        json!({"record": null}),
+    )?;
+    let offered = offer
+        .get("result")
+        .and_then(Value::as_object)
+        .and_then(|value| value.get("Ok"))
+        .ok_or_else(|| invalid("MappingBootstrap did not return its OFFER"))?;
+    let bytes: Vec<u8> = serde_json::from_value(
+        offered
+            .get("record")
+            .cloned()
+            .ok_or_else(|| invalid("MappingBootstrap OFFER omitted its record"))?,
+    )
+    .map_err(|_| invalid("MappingBootstrap OFFER record was malformed"))?;
+    if offered.get("ready") != Some(&Value::Bool(false))
+        || bytes.len() != 41
+        || bytes.get(..8) != Some(&[b'O', b'Z', b'M', b'B', 1, 1, 0, 33])
+        || bytes.get(8) != Some(&1)
+        || bytes.get(9..) != Some(expected_digest.as_slice())
+    {
+        return Err(invalid(
+            "MappingBootstrap OFFER did not bind the pinned SDK descriptor",
+        ));
+    }
+    let select = exchange_envelope(
+        "app-mapping-bootstrap-select",
+        "mapping_bootstrap",
+        json!({"record": [79, 90, 77, 66, 1, 2, 0, 1, 0]}),
+    )?;
+    let confirmed = select
+        .get("result")
+        .and_then(Value::as_object)
+        .and_then(|value| value.get("Ok"))
+        .ok_or_else(|| invalid("MappingBootstrap SELECT did not return CONFIRM"))?;
+    let confirm: Vec<u8> = serde_json::from_value(
+        confirmed
+            .get("record")
+            .cloned()
+            .ok_or_else(|| invalid("MappingBootstrap CONFIRM omitted its record"))?,
+    )
+    .map_err(|_| invalid("MappingBootstrap CONFIRM record was malformed"))?;
+    if confirmed.get("ready") != Some(&Value::Bool(false))
+        || confirm != [79, 90, 77, 66, 1, 3, 0, 1, 0]
+    {
+        return Err(invalid(
+            "MappingBootstrap did not return CONFIRM with READY closed",
+        ));
+    }
+    let ready = exchange_envelope(
+        "app-mapping-bootstrap-ready",
+        "mapping_bootstrap",
+        json!({"record": [79, 90, 77, 66, 1, 4, 0, 1, 0]}),
+    )?;
+    let activated = ready
+        .get("result")
+        .and_then(Value::as_object)
+        .and_then(|value| value.get("Ok"))
+        .ok_or_else(|| invalid("MappingBootstrap READY was rejected"))?;
+    let response: Vec<u8> = serde_json::from_value(
+        activated
+            .get("record")
+            .cloned()
+            .ok_or_else(|| invalid("MappingBootstrap READY response omitted its record"))?,
+    )
+    .map_err(|_| invalid("MappingBootstrap READY response was malformed"))?;
+    if activated.get("ready") != Some(&Value::Bool(true)) || !response.is_empty() {
+        return Err(invalid(
+            "MappingBootstrap READY did not activate an empty payload record",
+        ));
+    }
+    println!("ozmaos-2b-mapping-protocol descriptor_sha256={} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true", hex(&expected_digest));
+    std::fs::write(
+        "/tmp/ozmaos-2b-mapping-ready",
+        "mapping=READY channel=synthetic-responder carrier_negotiation=none\n",
+    )?;
+    println!(
+        "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none"
+    );
+    Ok(())
+}
+
+fn exercise_mapping_mismatch_before_status() -> io::Result<()> {
+    const DESCRIPTOR: &[u8] =
+        include_bytes!("../../../../sdk/c-abi/contracts/status-mapping-descriptor-v1.json");
+    let offer = exchange_envelope(
+        "app-mapping-bootstrap-offer",
+        "mapping_bootstrap",
+        json!({"record": null}),
+    )?;
+    let result = offer
+        .get("result")
+        .and_then(Value::as_object)
+        .and_then(|value| value.get("Ok"))
+        .ok_or_else(|| invalid("MappingBootstrap did not return its OFFER"))?;
+    if result.get("ready") != Some(&Value::Bool(false)) {
+        return Err(invalid("MappingBootstrap OFFER incorrectly opened READY"));
+    }
+    let record: Vec<u8> = serde_json::from_value(
+        result
+            .get("record")
+            .cloned()
+            .ok_or_else(|| invalid("MappingBootstrap OFFER omitted its record"))?,
+    )
+    .map_err(|_| invalid("MappingBootstrap OFFER record was malformed"))?;
+    let expected_digest = Sha256::digest(DESCRIPTOR);
+    if record.len() != 41
+        || record.get(..8) != Some(&[b'O', b'Z', b'M', b'B', 1, 1, 0, 33])
+        || record.get(8) != Some(&1)
+        || record.get(9..) != Some(expected_digest.as_slice())
+    {
+        return Err(invalid(
+            "MappingBootstrap did not offer the exact checked-in SDK descriptor",
+        ));
+    }
+
+    // SDK mapping-bootstrap-v1 ERROR/NO_COMMON_PROFILE record: the peer has
+    // no common descriptor and cannot advance to SELECT/CONFIRM/READY.
+    let mismatch = exchange_envelope(
+        "app-mapping-bootstrap-mismatch",
+        "mapping_bootstrap",
+        json!({"record": [79, 90, 77, 66, 1, 5, 0, 0]}),
+    )?;
+    if mismatch
+        .get("result")
+        .and_then(|result| result.get("Err"))
+        .and_then(Value::as_str)
+        != Some("invalid_request")
+    {
+        return Err(invalid(
+            "MappingBootstrap profile mismatch did not fail before READY",
+        ));
+    }
+    println!(
+        "ozmaos-2b-mapping-no-common-profile descriptor_sha256={} peer_response=NO_COMMON_PROFILE ready=false payload=none",
+        hex(&expected_digest)
+    );
+    std::fs::write(
+        "/tmp/ozmaos-2b-mapping-no-common-profile",
+        format!(
+            "descriptor_sha256={} peer_response=NO_COMMON_PROFILE ready=false payload=none\n",
+            hex(&expected_digest)
+        ),
+    )?;
+    Ok(())
 }
 
 fn run_after_status() -> io::Result<()> {

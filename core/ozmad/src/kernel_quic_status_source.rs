@@ -56,6 +56,8 @@ mod development {
     // negotiated descriptor digest and cannot qualify mapping selection.
     const DEVELOPMENT_MAPPING_DIGEST: &str =
         "0000000000000000000000000000000000000000000000000000000000000000";
+    const STATUS_MAPPING_DESCRIPTOR: &[u8] =
+        include_bytes!("../../../sdk/c-abi/contracts/status-mapping-descriptor-v1.json");
     const IPPROTO_QUIC: libc::c_int = 261;
     const SOL_QUIC: libc::c_int = 288;
     const QUIC_SOCKOPT_TRANSPORT_PARAM: libc::c_int = 8;
@@ -188,6 +190,7 @@ mod development {
 
     pub struct DevelopmentKernelQuicStatusSource {
         policy: DevelopmentPolicy,
+        mapping_ready: Option<crate::mapping_bootstrap_broker::MappingReadyRegistry>,
         connector: LibquicAuthenticatedKernelConnector<DevelopmentFixtureRevocationAuthority>,
         pending: Option<PendingStatusConnection>,
         last_clock_ms: u64,
@@ -195,11 +198,22 @@ mod development {
         status_request_attempts: u64,
     }
 
+    impl DevelopmentKernelQuicStatusSource {
+        pub fn with_mapping_ready_registry(
+            mut self,
+            registry: crate::mapping_bootstrap_broker::MappingReadyRegistry,
+        ) -> Self {
+            self.mapping_ready = Some(registry);
+            self
+        }
+    }
+
     /// Development-only policy derived from the same root-owned file as the
     /// source. It binds the authenticated app session to the configured
     /// service and peer profile; production authority is intentionally absent.
     pub struct DevelopmentKernelStatusPolicy {
         policy: DevelopmentPolicy,
+        mapping_ready: Option<crate::mapping_bootstrap_broker::MappingReadyRegistry>,
     }
 
     impl DevelopmentKernelStatusPolicy {
@@ -209,12 +223,32 @@ mod development {
         ) -> Result<Self, BrokerFault> {
             let policy = read_policy(&path.into(), owner_uid)?;
             validate_policy(&policy)?;
-            Ok(Self { policy })
+            Ok(Self {
+                policy,
+                mapping_ready: None,
+            })
+        }
+
+        pub fn with_mapping_ready_registry(
+            mut self,
+            registry: crate::mapping_bootstrap_broker::MappingReadyRegistry,
+        ) -> Self {
+            self.mapping_ready = Some(registry);
+            self
+        }
+
+        pub fn service_id(&self) -> &str {
+            &self.policy.service_id
+        }
+
+        pub fn profile(&self) -> &str {
+            &self.policy.profile
         }
 
         pub fn from_source(source: &DevelopmentKernelQuicStatusSource) -> Self {
             Self {
                 policy: source.policy.clone(),
+                mapping_ready: None,
             }
         }
     }
@@ -244,13 +278,41 @@ mod development {
                 .as_millis()
                 .try_into()
                 .map_err(|_| BrokerFault::BackendUnavailable)?;
+            let mapping_digest = if let Some(registry) = &self.mapping_ready {
+                let descriptor = crate::mapping_bootstrap::ProfileKey::from_descriptor_octets(
+                    STATUS_MAPPING_DESCRIPTOR,
+                );
+                let channel = crate::mapping_bootstrap::ChannelContext {
+                    fresh: true,
+                    authenticated: true,
+                    ordered: true,
+                    reliable: true,
+                    bidirectional: true,
+                    attachment: context.session.clone(),
+                    service_instance: self.policy.service_id.clone(),
+                    caller_scope: context.app_instance.clone(),
+                };
+                let binding = channel.binding_key().map_err(|_| BrokerFault::Denied)?;
+                if self.policy.profile != "org.ozma.indicators/1"
+                    || registry.ready_profile(binding)? != Some(descriptor)
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                descriptor
+                    .0
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect()
+            } else {
+                DEVELOPMENT_MAPPING_DIGEST.to_owned()
+            };
             Ok(StatusBinding {
                 attachment_id: context.session.clone(),
                 service_id: self.policy.service_id.clone(),
                 caller_id: context.app_instance.clone(),
                 profile: requested_profile.to_owned(),
                 required_capability: "org.ozma.status.read".to_owned(),
-                mapping_digest: DEVELOPMENT_MAPPING_DIGEST.to_owned(),
+                mapping_digest,
                 trusted_peer_identity: self.policy.trusted_peer_identity.clone(),
                 trusted_server_name: self.policy.trusted_server_name.clone(),
                 trusted_peer_pin_sha256: self.policy.trusted_peer_pin_sha256.clone(),
@@ -297,6 +359,7 @@ mod development {
                 });
             Ok(Self {
                 policy,
+                mapping_ready: None,
                 connector,
                 pending: None,
                 last_clock_ms: 0,
@@ -325,11 +388,40 @@ mod development {
         }
 
         fn validate_binding(&self, binding: &StatusBinding) -> Result<(), BrokerFault> {
+            let descriptor = crate::mapping_bootstrap::ProfileKey::from_descriptor_octets(
+                STATUS_MAPPING_DESCRIPTOR,
+            );
+            let descriptor_digest = descriptor
+                .0
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let mapping_is_ready = if binding.mapping_digest == DEVELOPMENT_MAPPING_DIGEST {
+                self.mapping_ready.is_none()
+            } else if binding.mapping_digest == descriptor_digest {
+                let Some(registry) = &self.mapping_ready else {
+                    return Err(BrokerFault::Denied);
+                };
+                let channel = crate::mapping_bootstrap::ChannelContext {
+                    fresh: true,
+                    authenticated: true,
+                    ordered: true,
+                    reliable: true,
+                    bidirectional: true,
+                    attachment: binding.attachment_id.clone(),
+                    service_instance: binding.service_id.clone(),
+                    caller_scope: binding.caller_id.clone(),
+                };
+                registry.ready_profile(channel.binding_key().map_err(|_| BrokerFault::Denied)?)?
+                    == Some(descriptor)
+            } else {
+                false
+            };
             if binding.profile != self.policy.profile
                 || binding.service_id != self.policy.service_id
                 || binding.trusted_peer_identity != self.policy.trusted_peer_identity
                 || binding.trusted_server_name != self.policy.trusted_server_name
-                || binding.mapping_digest != DEVELOPMENT_MAPPING_DIGEST
+                || !mapping_is_ready
                 || !binding
                     .trusted_peer_pin_sha256
                     .eq_ignore_ascii_case(&self.policy.trusted_peer_pin_sha256)
@@ -790,6 +882,10 @@ mod development {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::broker::{BrokerRequest, Operation, RequestHandler, StrictJson};
+        use crate::forced_kernel_status_broker::{
+            ForcedKernelStatusBrokerService, ForcedKernelStatusSource,
+        };
         use crate::kernel_quic_lease::{
             AuthenticatedHandshakeEvidence, AuthenticatedKernelQuicConnector,
             KernelQuicConnectionLease, KernelQuicRevocationAuthority,
@@ -821,6 +917,7 @@ mod development {
             };
             DevelopmentKernelQuicStatusSource {
                 policy,
+                mapping_ready: None,
                 connector: LibquicAuthenticatedKernelConnector::new(
                     DevelopmentFixtureRevocationAuthority {
                         path: PathBuf::from("unused-test-policy"),
@@ -857,6 +954,120 @@ mod development {
                 artifact_sha256: None,
                 settings: None,
             }
+        }
+
+        #[derive(Clone)]
+        struct CountingSource(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+        impl ForcedKernelStatusSource<AppSessionContext> for CountingSource {
+            fn authorize_for_status_read(
+                &mut self,
+                _: &AppSessionContext,
+                _: &StatusBinding,
+            ) -> Result<Option<crate::kernel_quic_lease::KernelQuicStatusToken>, BrokerFault>
+            {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(BrokerFault::BackendUnavailable)
+            }
+
+            fn snapshot_for(
+                &mut self,
+                _: &AppSessionContext,
+                _: &StatusBinding,
+                _: Option<&crate::kernel_quic_lease::KernelQuicStatusToken>,
+            ) -> Result<StatusSnapshot, BrokerFault> {
+                Err(BrokerFault::BackendUnavailable)
+            }
+
+            fn classification(&self) -> &'static str {
+                "counting-test-source"
+            }
+        }
+
+        #[test]
+        fn status_read_requires_ready_profile_for_same_session_service_and_caller() {
+            let status_source = source();
+            let ready = crate::mapping_bootstrap_broker::MappingReadyRegistry::default();
+            let policy = DevelopmentKernelStatusPolicy::from_source(&status_source)
+                .with_mapping_ready_registry(ready.clone());
+            let mut service = ForcedKernelStatusBrokerService::with_source(
+                policy,
+                CountingSource(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0))),
+                300_000,
+            )
+            .unwrap();
+            let attempts = service.provider().0.clone();
+            let context = app("app-1", "session-1");
+            let request = BrokerRequest {
+                protocol_version: 1,
+                request_id: "status-before-ready".into(),
+                operation: Operation::StatusRead,
+                payload: StrictJson(serde_json::json!({"profile":"org.ozma.indicators/1"})),
+            };
+            assert_eq!(
+                service.handle(&context, &request),
+                Err(BrokerFault::Denied),
+                "StatusRead must fail closed before mapping READY"
+            );
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+            let binding = crate::mapping_bootstrap::ChannelContext {
+                fresh: true,
+                authenticated: true,
+                ordered: true,
+                reliable: true,
+                bidirectional: true,
+                attachment: context.session.clone(),
+                service_instance: "status-peer-development".into(),
+                caller_scope: context.app_instance.clone(),
+            }
+            .binding_key()
+            .unwrap();
+            let profile = crate::mapping_bootstrap::ProfileKey::from_descriptor_octets(
+                STATUS_MAPPING_DESCRIPTOR,
+            );
+            ready.activate(binding, profile).unwrap();
+
+            let after_ready = BrokerRequest {
+                request_id: "status-after-ready".into(),
+                ..request
+            };
+            assert_eq!(
+                service.handle(&context, &after_ready),
+                Err(BrokerFault::BackendUnavailable),
+                "matching READY must allow the route to reach its selected source"
+            );
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+            let other_binding = crate::mapping_bootstrap::ChannelContext {
+                caller_scope: "different-app-instance".into(),
+                ..crate::mapping_bootstrap::ChannelContext {
+                    fresh: true,
+                    authenticated: true,
+                    ordered: true,
+                    reliable: true,
+                    bidirectional: true,
+                    attachment: context.session.clone(),
+                    service_instance: "status-peer-development".into(),
+                    caller_scope: context.app_instance.clone(),
+                }
+            }
+            .binding_key()
+            .unwrap();
+            let other = app("different-app-instance", "session-1");
+            ready.clear(binding).unwrap();
+            ready.activate(other_binding, profile).unwrap();
+            let other_request = BrokerRequest {
+                request_id: "status-other-caller".into(),
+                ..after_ready
+            };
+            assert_eq!(
+                service.handle(&context, &other_request),
+                Err(BrokerFault::Denied),
+                "a different caller binding must not inherit READY"
+            );
+            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+            drop(other);
         }
 
         struct TestConnector(AuthenticatedHandshakeEvidence);
@@ -904,6 +1115,41 @@ mod development {
                 source.validate_binding(&binding(&"b".repeat(64))),
                 Err(BrokerFault::Denied)
             );
+            let profile = crate::mapping_bootstrap::ProfileKey::from_descriptor_octets(
+                STATUS_MAPPING_DESCRIPTOR,
+            );
+            let mapped_digest = profile
+                .0
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            assert_eq!(
+                source.validate_binding(&binding(&mapped_digest)),
+                Err(BrokerFault::Denied),
+                "descriptor digest alone is not proof of READY"
+            );
+
+            let ready = crate::mapping_bootstrap_broker::MappingReadyRegistry::default();
+            let source = source.with_mapping_ready_registry(ready.clone());
+            let mapped_binding = binding(&mapped_digest);
+            assert_eq!(
+                source.validate_binding(&mapped_binding),
+                Err(BrokerFault::Denied)
+            );
+            let session_binding = crate::mapping_bootstrap::ChannelContext {
+                fresh: true,
+                authenticated: true,
+                ordered: true,
+                reliable: true,
+                bidirectional: true,
+                attachment: mapped_binding.attachment_id.clone(),
+                service_instance: mapped_binding.service_id.clone(),
+                caller_scope: mapped_binding.caller_id.clone(),
+            }
+            .binding_key()
+            .unwrap();
+            ready.activate(session_binding, profile).unwrap();
+            assert_eq!(source.validate_binding(&mapped_binding), Ok(()));
         }
 
         #[test]

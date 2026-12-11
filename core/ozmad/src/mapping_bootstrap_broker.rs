@@ -8,6 +8,8 @@ use crate::broker::{BrokerFault, BrokerRequest, Operation, RequestHandler};
 use crate::mapping_bootstrap::{ChannelBindingKey, ChannelContext, Initiator, ProfileKey};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 const MAX_BOOTSTRAP_RECORD_BYTES: usize = 521; // 8-byte header + 513-byte payload
 const BOOTSTRAP_DEADLINE_MS: u64 = 30_000;
@@ -21,6 +23,47 @@ pub trait MappingBootstrapPolicy<C> {
     fn channel_context(&self, context: &C) -> Result<ChannelContext, BrokerFault>;
     fn profile_offer(&self, context: &C) -> Result<(Vec<ProfileKey>, ProfileKey), BrokerFault>;
     fn now_ms(&self, context: &C) -> Result<u64, BrokerFault>;
+}
+
+/// Session-bound mapping activation shared by bootstrap and dependent broker
+/// routes. A profile becomes visible only after the complete READY record is
+/// accepted; callers must derive the key from trusted channel context.
+#[derive(Clone, Default)]
+pub struct MappingReadyRegistry(Arc<Mutex<BTreeMap<ChannelBindingKey, ProfileKey>>>);
+
+impl MappingReadyRegistry {
+    pub fn clear(&self, binding: ChannelBindingKey) -> Result<(), BrokerFault> {
+        self.0
+            .lock()
+            .map_err(|_| BrokerFault::Unavailable)?
+            .remove(&binding);
+        Ok(())
+    }
+
+    pub fn activate(
+        &self,
+        binding: ChannelBindingKey,
+        profile: ProfileKey,
+    ) -> Result<(), BrokerFault> {
+        let mut ready = self.0.lock().map_err(|_| BrokerFault::Unavailable)?;
+        if ready.len() >= 1024 && !ready.contains_key(&binding) {
+            return Err(BrokerFault::ResourceExhausted);
+        }
+        ready.insert(binding, profile);
+        Ok(())
+    }
+
+    pub fn ready_profile(
+        &self,
+        binding: ChannelBindingKey,
+    ) -> Result<Option<ProfileKey>, BrokerFault> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| BrokerFault::Unavailable)?
+            .get(&binding)
+            .copied())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,6 +82,7 @@ struct ActiveBootstrap {
 pub struct MappingBootstrapBrokerService<P> {
     policy: P,
     state: Option<ActiveBootstrap>,
+    ready: MappingReadyRegistry,
 }
 
 impl<P> MappingBootstrapBrokerService<P> {
@@ -46,6 +90,15 @@ impl<P> MappingBootstrapBrokerService<P> {
         Self {
             policy,
             state: None,
+            ready: MappingReadyRegistry::default(),
+        }
+    }
+
+    pub fn with_ready_registry(policy: P, ready: MappingReadyRegistry) -> Self {
+        Self {
+            policy,
+            state: None,
+            ready,
         }
     }
 }
@@ -79,6 +132,7 @@ impl<C, P: MappingBootstrapPolicy<C>> RequestHandler<C> for MappingBootstrapBrok
             }
             let (endpoint, record) =
                 Initiator::start(channel, offer.clone(), offer).map_err(map_bootstrap_error)?;
+            self.ready.clear(binding)?;
             let deadline_ms = now
                 .checked_add(BOOTSTRAP_DEADLINE_MS)
                 .ok_or(BrokerFault::Unavailable)?;
@@ -99,6 +153,7 @@ impl<C, P: MappingBootstrapPolicy<C>> RequestHandler<C> for MappingBootstrapBrok
         // deadline as an exclusive upper bound at the millisecond boundary.
         if now >= state.deadline_ms {
             self.state = None;
+            self.ready.clear(binding)?;
             return Err(BrokerFault::Unavailable);
         }
         let record = body.record.ok_or(BrokerFault::InvalidRequest)?;
@@ -109,6 +164,7 @@ impl<C, P: MappingBootstrapPolicy<C>> RequestHandler<C> for MappingBootstrapBrok
             Ok(response) => response,
             Err(error) => {
                 self.state = None;
+                self.ready.clear(binding)?;
                 return Err(map_bootstrap_error(error));
             }
         };
@@ -118,9 +174,16 @@ impl<C, P: MappingBootstrapPolicy<C>> RequestHandler<C> for MappingBootstrapBrok
             .is_some_and(|profile| profile != state.selected_profile)
         {
             self.state = None;
+            self.ready.clear(binding)?;
             return Err(BrokerFault::Denied);
         }
-        Ok(json!({"record": response, "ready": state.endpoint.payload_ready()}))
+        let ready = state.endpoint.payload_ready();
+        let selected_profile = state.selected_profile;
+        if ready {
+            self.ready.activate(binding, selected_profile)?;
+            self.state = None;
+        }
+        Ok(json!({"record": response, "ready": ready}))
     }
 }
 
@@ -263,5 +326,93 @@ mod tests {
             Err(BrokerFault::Unavailable)
         );
         assert!(service.state.is_none());
+    }
+
+    fn bootstrap_request(id: &str, record: Option<Vec<u8>>) -> BrokerRequest {
+        BrokerRequest {
+            protocol_version: 1,
+            request_id: id.into(),
+            operation: Operation::MappingBootstrap,
+            payload: crate::broker::StrictJson(json!({"record":record})),
+        }
+    }
+
+    #[test]
+    fn shared_ready_registry_activates_only_after_the_matching_ready_record() {
+        let selected = ProfileKey::from_descriptor_octets(b"checked descriptor");
+        let ready = MappingReadyRegistry::default();
+        let context = ("attachment-ready", "caller-ready");
+        let policy = FixturePolicy {
+            grants: vec![CAPABILITY.into()],
+            selected,
+            now: 10,
+        };
+        let binding = policy
+            .channel_context(&context)
+            .unwrap()
+            .binding_key()
+            .unwrap();
+        let mut peer = crate::mapping_bootstrap::Responder::new(
+            policy.channel_context(&context).unwrap(),
+            [selected],
+        )
+        .unwrap();
+        let mut service = MappingBootstrapBrokerService::with_ready_registry(policy, ready.clone());
+        assert_eq!(ready.ready_profile(binding).unwrap(), None);
+
+        let offer = service
+            .handle(&context, &bootstrap_request("ready-offer", None))
+            .unwrap();
+        let offer: Vec<u8> = serde_json::from_value(offer["record"].clone()).unwrap();
+        let select = peer.receive(&offer).unwrap();
+        let confirm = service
+            .handle(&context, &bootstrap_request("ready-select", Some(select)))
+            .unwrap();
+        assert_eq!(confirm["ready"], false);
+        assert_eq!(ready.ready_profile(binding).unwrap(), None);
+        let confirm: Vec<u8> = serde_json::from_value(confirm["record"].clone()).unwrap();
+        let ready_record = peer.receive(&confirm).unwrap();
+        peer.ready_sent().unwrap();
+        let active = service
+            .handle(
+                &context,
+                &bootstrap_request("ready-record", Some(ready_record)),
+            )
+            .unwrap();
+        assert_eq!(active["ready"], true);
+        assert_eq!(active["record"], json!([]));
+        assert_eq!(ready.ready_profile(binding).unwrap(), Some(selected));
+    }
+
+    #[test]
+    fn no_common_profile_clears_shared_ready_state_without_activation() {
+        let selected = ProfileKey::from_descriptor_octets(b"checked descriptor");
+        let ready = MappingReadyRegistry::default();
+        let context = ("attachment-mismatch", "caller-mismatch");
+        let policy = FixturePolicy {
+            grants: vec![CAPABILITY.into()],
+            selected,
+            now: 10,
+        };
+        let binding = policy
+            .channel_context(&context)
+            .unwrap()
+            .binding_key()
+            .unwrap();
+        ready.activate(binding, selected).unwrap();
+        let mut service = MappingBootstrapBrokerService::with_ready_registry(policy, ready.clone());
+        service
+            .handle(&context, &bootstrap_request("mismatch-offer", None))
+            .unwrap();
+        assert_eq!(ready.ready_profile(binding).unwrap(), None);
+        let no_common_profile = vec![b'O', b'Z', b'M', b'B', 1, 5, 0, 0];
+        assert_eq!(
+            service.handle(
+                &context,
+                &bootstrap_request("mismatch-result", Some(no_common_profile)),
+            ),
+            Err(BrokerFault::InvalidRequest)
+        );
+        assert_eq!(ready.ready_profile(binding).unwrap(), None);
     }
 }

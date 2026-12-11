@@ -204,6 +204,7 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
                 generation_management: generation_management_capabilities_enabled,
                 status: status_capabilities_enabled,
                 public_http: public_http_capabilities_enabled,
+                mapping_bootstrap: false,
             },
             true,
         )
@@ -221,7 +222,7 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
         status_capabilities_enabled: bool,
         public_http_capabilities_enabled: bool,
     ) -> io::Result<RuntimeAppHost<CatalogLaunchPolicy>> {
-        Self::load_system_with_provider_capabilities_and_services_mode(
+        Self::load_system_with_provider_capabilities_and_services_deferred_and_mapping(
             sessions,
             ProviderCapabilities {
                 workload: workload_capabilities_enabled,
@@ -230,7 +231,20 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
                 generation_management: generation_management_capabilities_enabled,
                 status: status_capabilities_enabled,
                 public_http: public_http_capabilities_enabled,
+                mapping_bootstrap: false,
             },
+        )
+    }
+
+    /// Also expose the mapping-bootstrap capability only when the composed
+    /// mapping/status broker handler is installed.
+    pub fn load_system_with_provider_capabilities_and_services_deferred_and_mapping(
+        sessions: SessionAuthority,
+        provider_capabilities: ProviderCapabilities,
+    ) -> io::Result<RuntimeAppHost<CatalogLaunchPolicy>> {
+        Self::load_system_with_provider_capabilities_and_services_mode(
+            sessions,
+            provider_capabilities,
             false,
         )
     }
@@ -405,16 +419,20 @@ pub struct CatalogLaunchPolicy {
     generation_management_capabilities_enabled: bool,
     status_capabilities_enabled: bool,
     public_http_capabilities_enabled: bool,
+    mapping_bootstrap_capabilities_enabled: bool,
 }
 
+/// Host capability families exposed only after their runtime providers are
+/// initialized and attached to the broker.
 #[derive(Clone, Copy)]
-struct ProviderCapabilities {
-    workload: bool,
-    log: bool,
-    collaboration: bool,
-    generation_management: bool,
-    status: bool,
-    public_http: bool,
+pub struct ProviderCapabilities {
+    pub workload: bool,
+    pub log: bool,
+    pub collaboration: bool,
+    pub generation_management: bool,
+    pub status: bool,
+    pub public_http: bool,
+    pub mapping_bootstrap: bool,
 }
 
 impl CatalogLaunchPolicy {
@@ -458,6 +476,7 @@ impl CatalogLaunchPolicy {
                 generation_management: generation_management_capabilities_enabled,
                 status: false,
                 public_http: false,
+                mapping_bootstrap: false,
             },
         )
     }
@@ -489,6 +508,7 @@ impl CatalogLaunchPolicy {
             generation_management_capabilities_enabled: providers.generation_management,
             status_capabilities_enabled: providers.status,
             public_http_capabilities_enabled: providers.public_http,
+            mapping_bootstrap_capabilities_enabled: providers.mapping_bootstrap,
         }
     }
 
@@ -548,6 +568,9 @@ impl AppLaunchPolicy for CatalogLaunchPolicy {
         ]);
         if self.status_capabilities_enabled {
             supported.insert(crate::manifest_policy::STATUS_READ_CAPABILITY.to_owned());
+        }
+        if self.mapping_bootstrap_capabilities_enabled {
+            supported.insert(crate::manifest_policy::MAPPING_BOOTSTRAP_CAPABILITY.to_owned());
         }
         if self.public_http_capabilities_enabled {
             supported.insert(crate::manifest_policy::OZMAFS_HTTP_READ_CAPABILITY.to_owned());
@@ -1202,6 +1225,7 @@ mod tests {
                 generation_management: false,
                 status: true,
                 public_http: false,
+                mapping_bootstrap: false,
             },
         );
         assert_eq!(
@@ -1210,6 +1234,118 @@ mod tests {
                 .unwrap()
                 .operations,
             vec![Operation::Health, Operation::StatusRead]
+        );
+    }
+
+    #[test]
+    fn mapping_bootstrap_capability_requires_composed_handler_and_local_operation_grant() {
+        let (mut denied_catalog, key) = catalog_fixture();
+        set_status_capability_manifest(
+            &mut denied_catalog,
+            &key,
+            vec![
+                crate::manifest_policy::MAPPING_BOOTSTRAP_CAPABILITY.into(),
+                crate::manifest_policy::STATUS_READ_CAPABILITY.into(),
+            ],
+            vec![],
+        );
+        denied_catalog.apps[0].allowed_operations = vec![
+            Operation::Health,
+            Operation::MappingBootstrap,
+            Operation::StatusRead,
+        ];
+        let mut denied_without_handler = CatalogLaunchPolicy::new_with_all_provider_capabilities(
+            denied_catalog,
+            key.verifying_key(),
+            ReplayGuard::with_capacity(4),
+            ProviderCapabilities {
+                workload: false,
+                log: false,
+                collaboration: false,
+                generation_management: false,
+                status: false,
+                public_http: false,
+                mapping_bootstrap: false,
+            },
+        );
+        assert!(matches!(
+            denied_without_handler.authorize_launch("org.ozma.test"),
+            Err(BrokerFault::Denied)
+        ));
+
+        let (mut mapping_only_catalog, key) = catalog_fixture();
+        set_status_capability_manifest(
+            &mut mapping_only_catalog,
+            &key,
+            vec![
+                crate::manifest_policy::MAPPING_BOOTSTRAP_CAPABILITY.into(),
+                crate::manifest_policy::STATUS_READ_CAPABILITY.into(),
+            ],
+            vec![],
+        );
+        mapping_only_catalog.apps[0].allowed_operations = vec![
+            Operation::Health,
+            Operation::MappingBootstrap,
+            Operation::StatusRead,
+        ];
+        let mut mapping_without_status = CatalogLaunchPolicy::new_with_all_provider_capabilities(
+            mapping_only_catalog,
+            key.verifying_key(),
+            ReplayGuard::with_capacity(4),
+            ProviderCapabilities {
+                workload: false,
+                log: false,
+                collaboration: false,
+                generation_management: false,
+                status: false,
+                public_http: false,
+                mapping_bootstrap: true,
+            },
+        );
+        assert!(matches!(
+            mapping_without_status.authorize_launch("org.ozma.test"),
+            Err(BrokerFault::Denied)
+        ));
+
+        let (mut catalog, key) = catalog_fixture();
+        set_status_capability_manifest(
+            &mut catalog,
+            &key,
+            vec![
+                crate::manifest_policy::MAPPING_BOOTSTRAP_CAPABILITY.into(),
+                crate::manifest_policy::STATUS_READ_CAPABILITY.into(),
+            ],
+            vec![],
+        );
+        catalog.apps[0].allowed_operations = vec![
+            Operation::Health,
+            Operation::MappingBootstrap,
+            Operation::StatusRead,
+        ];
+        let mut handler_ready = CatalogLaunchPolicy::new_with_all_provider_capabilities(
+            catalog,
+            key.verifying_key(),
+            ReplayGuard::with_capacity(4),
+            ProviderCapabilities {
+                workload: false,
+                log: false,
+                collaboration: false,
+                generation_management: false,
+                status: true,
+                public_http: false,
+                mapping_bootstrap: true,
+            },
+        );
+        assert_eq!(
+            handler_ready
+                .authorize_launch("org.ozma.test")
+                .unwrap()
+                .operations,
+            vec![
+                Operation::Health,
+                Operation::StatusRead,
+                Operation::MappingBootstrap,
+            ]
         );
     }
 

@@ -48,9 +48,13 @@ service loop or native provider qualification.
 `CanonicalRuntimeBridge` is the explicit Core integration seam. A host adapter
 binds its associated types to Core's `RuntimeContext` and `BrokerRequest`,
 constructs the canonical request from the authorized session, original request
-ID, operation, payload, and deadline, then dispatches it. The supplied
-`UnavailableCanonicalRuntimeBridge` denies every request; no runtime bridge is
-installed by default.
+ID, operation, payload, and deadline, then dispatches it. The
+`SettingsAwareRuntimeBridge` composes this seam with private settings: settings
+operations are dispatched using the authorized session and injected backend;
+all other operations are constructed and dispatched through the supplied Core
+adapter. `open_sqlite` supplies the SQLite provider for this composition. The
+`UnavailableCanonicalRuntimeBridge` still denies all non-settings requests,
+and no Core-specific concrete adapter is installed by default.
 
 The private-settings dispatch seam accepts an `AuthorizedWindowsSession`, the
 settings operation number, the verified request ID, payload, and an injected
@@ -63,11 +67,32 @@ Put values are size checked before receipt lookup or mutation. Values returned
 by get are checked against the session's value bound before serialization. Put
 checks the receipt ledger before mutation and only returns an exact receipt for
 the same app instance when trusted continuity policy permits it. The backend
-trait defines get, put, and receipt lookup with typed errors. Its implementation
-owns persistence, atomicity and aggregate quota enforcement; no native or
-production settings backend is implemented or qualified. Deterministic
-fake-backend tests cover scope derivation, grant denial, bounds, lost-reply
-replay, payload scope rejection, and cross-instance continuity denial.
+trait defines get, put, and receipt lookup with typed errors. The SQLite
+development provider implements atomic revision and receipt transactions,
+scope isolation, replay checks and fail-closed schema/integrity validation.
+Twelve Windows-target tests passed under Wine, including bridge composition,
+database reopen, lost-reply replay and cross-instance denial. These results do
+not qualify native Windows behavior or power-loss durability. The configured
+database path remains trusted service input. The SQLite constructor
+now performs a fail-closed Windows path preflight: it requires an absolute path,
+rejects reparse points in existing ancestors, the database, and WAL/SHM
+sidecars, accepts only trusted owners (service identity, SYSTEM,
+Administrators, or TrustedInstaller), and rejects write-capable DACL entries
+for untrusted principals. It checks the database again after SQLite opens it
+to detect unsafe inherited ACLs. The checks use path-based Win32 metadata and
+security queries before SQLite reopens the name; they do not prevent a
+concurrent path replacement between validation and SQLite open. Race-free
+handle-relative opening still requires a compatible SQLite VFS or an external
+service-owned directory/handle lifecycle.
+
+The GNU Windows-target test executable passed 18/18 under Wine. Safe-path,
+owner-policy, and untrusted-write-DACL checks executed. Wine did not materialize
+the three requested symbolic-link cases as reparse entries, so those test
+bodies reported a skip; hosted native Windows CI must exercise the database,
+ancestor, and WAL-sidecar reparse assertions. This remains development-only
+evidence, not provider qualification or power-loss evidence. Deterministic
+fake-backend tests also cover scope derivation, grant denial, bounds, lost-reply
+replay, payload scope rejection and cross-instance continuity denial.
 
 `SignedCatalogSessionAuthority` provides a bounded development verifier for a
 host-selected Ed25519-signed catalog. The caller must protect the catalog path
@@ -82,8 +107,8 @@ production provider. PID/path/SID evidence alone does not prove an app identity.
 The one-shot factory validates a present, non-null DACL, creates the first local
 pipe instance, rejects remote clients, handles the already-connected race, and
 returns the authorized connection only after the injected authority succeeds.
-It does not provide a production Core runtime bridge, catalog lifecycle or
-settings backend. The codec maps the frozen C ABI
+It does not provide a concrete production Core runtime adapter or catalog
+lifecycle. The codec maps the frozen C ABI
 operation names to their numeric grants, but does not yet invoke Core's
 canonical `Operation` enum or runtime. A future host must keep session
 revocation synchronized with process lifetime. Core's runtime registry and

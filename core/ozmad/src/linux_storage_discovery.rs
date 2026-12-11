@@ -374,9 +374,7 @@ impl StoragePoolObservationProvider for LinuxSnapshotStoragePoolProvider<'_> {
 }
 
 fn parse_major_minor(value: &str) -> Option<(u32, u32)> {
-    let Some((major, minor)) = value.split_once(':') else {
-        return None;
-    };
+    let (major, minor) = value.split_once(':')?;
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 

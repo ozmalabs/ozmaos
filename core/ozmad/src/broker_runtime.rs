@@ -75,6 +75,108 @@ impl<P> RuntimeForcedKernelStatusPolicy<P> {
     }
 }
 
+/// Development-only mapping offer derived from the checked-in status mapping
+/// descriptor and trusted app-session identifiers.
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+struct RuntimeStatusMappingPolicy {
+    service_id: String,
+    profile: String,
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+impl crate::mapping_bootstrap_broker::MappingBootstrapPolicy<RuntimeContext>
+    for RuntimeStatusMappingPolicy
+{
+    fn granted_capabilities(&self, context: &RuntimeContext) -> &[String] {
+        static GRANTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        match context {
+            RuntimeContext::App(_) => GRANTS.get_or_init(|| {
+                vec![crate::manifest_policy::MAPPING_BOOTSTRAP_CAPABILITY.to_owned()]
+            }),
+            RuntimeContext::Health => &[],
+        }
+    }
+
+    fn channel_context(
+        &self,
+        context: &RuntimeContext,
+    ) -> Result<crate::mapping_bootstrap::ChannelContext, BrokerFault> {
+        let RuntimeContext::App(app) = context else {
+            return Err(BrokerFault::Denied);
+        };
+        Ok(crate::mapping_bootstrap::ChannelContext {
+            fresh: true,
+            authenticated: true,
+            ordered: true,
+            reliable: true,
+            bidirectional: true,
+            attachment: app.session.clone(),
+            service_instance: self.service_id.clone(),
+            caller_scope: app.app_instance.clone(),
+        })
+    }
+
+    fn profile_offer(
+        &self,
+        _: &RuntimeContext,
+    ) -> Result<
+        (
+            Vec<crate::mapping_bootstrap::ProfileKey>,
+            crate::mapping_bootstrap::ProfileKey,
+        ),
+        BrokerFault,
+    > {
+        const DESCRIPTOR: &[u8] =
+            include_bytes!("../../../sdk/c-abi/contracts/status-mapping-descriptor-v1.json");
+        if self.profile != "org.ozma.indicators/1" {
+            return Err(BrokerFault::Denied);
+        }
+        let profile = crate::mapping_bootstrap::ProfileKey::from_descriptor_octets(DESCRIPTOR);
+        Ok((vec![profile], profile))
+    }
+
+    fn now_ms(&self, _: &RuntimeContext) -> Result<u64, BrokerFault> {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+            .map_err(|_| BrokerFault::Unavailable)
+    }
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+pub struct RuntimeMappingStatusHandler<M, S> {
+    mapping: M,
+    status: S,
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+impl<M, S> RuntimeMappingStatusHandler<M, S> {
+    fn new(mapping: M, status: S) -> Self {
+        Self { mapping, status }
+    }
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+impl<M, S> RequestHandler<RuntimeContext> for RuntimeMappingStatusHandler<M, S>
+where
+    M: RequestHandler<RuntimeContext>,
+    S: RequestHandler<RuntimeContext>,
+{
+    fn handle(
+        &mut self,
+        context: &RuntimeContext,
+        request: &BrokerRequest,
+    ) -> Result<Value, BrokerFault> {
+        if request.operation == Operation::MappingBootstrap {
+            self.mapping.handle(context, request)
+        } else if request.operation == Operation::StatusRead {
+            self.status.handle(context, request)
+        } else {
+            Err(BrokerFault::Unsupported)
+        }
+    }
+}
+
 impl<P: crate::forced_kernel_status_broker::ForcedKernelStatusPolicy<AppSessionContext>>
     crate::forced_kernel_status_broker::ForcedKernelStatusPolicy<RuntimeContext>
     for RuntimeForcedKernelStatusPolicy<P>
@@ -167,6 +269,48 @@ pub fn load_development_kernel_status_components(
         RuntimeForcedKernelStatusPolicy::new(policy),
         RuntimeForcedKernelStatusSource::new(source),
     ))
+}
+
+/// Compose the signed-app MappingBootstrap and forced StatusRead operations
+/// behind one session-bound READY gate. The mapping offer is the exact SDK
+/// status descriptor checked into this tree; it does not authenticate a peer
+/// or establish production transport authority.
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+pub fn load_development_mapped_kernel_status_handler(
+    path: impl Into<std::path::PathBuf>,
+    owner_uid: u32,
+) -> Result<impl RequestHandler<RuntimeContext>, BrokerFault> {
+    let path = path.into();
+    let source =
+        crate::kernel_quic_status_source::DevelopmentKernelQuicStatusSource::load_root_owned(
+            path.clone(),
+            owner_uid,
+        )?;
+    let policy = crate::kernel_quic_status_source::DevelopmentKernelStatusPolicy::load_root_owned(
+        path, owner_uid,
+    )?;
+    let service_id = policy.service_id().to_owned();
+    let profile = policy.profile().to_owned();
+    if profile != "org.ozma.indicators/1" {
+        return Err(BrokerFault::Denied);
+    }
+    let ready = crate::mapping_bootstrap_broker::MappingReadyRegistry::default();
+    let policy = policy.with_mapping_ready_registry(ready.clone());
+    let source = source.with_mapping_ready_registry(ready.clone());
+    let status = crate::forced_kernel_status_broker::ForcedKernelStatusBrokerService::with_source(
+        RuntimeForcedKernelStatusPolicy::new(policy),
+        RuntimeForcedKernelStatusSource::new(source),
+        300_000,
+    )?;
+    let mapping =
+        crate::mapping_bootstrap_broker::MappingBootstrapBrokerService::with_ready_registry(
+            RuntimeStatusMappingPolicy {
+                service_id,
+                profile,
+            },
+            ready,
+        );
+    Ok(RuntimeMappingStatusHandler::new(mapping, status))
 }
 
 /// Compose the real forced-kernel broker policy with an explicitly unavailable
@@ -717,6 +861,7 @@ pub struct RuntimeOzmaFs<'a> {
         Option<Arc<Mutex<crate::ozmafs_collaboration::CollaborationSessions>>>,
     pub generation_manager: Option<&'a mut crate::generation_management::GenerationManager>,
     pub generation_policy: Option<&'a dyn GenerationManagementAccessPolicy<RuntimeContext>>,
+    pub mapped_status_handler: Option<&'a mut dyn RequestHandler<RuntimeContext>>,
     pub status_handler: Option<&'a mut dyn RequestHandler<RuntimeContext>>,
     pub http_items_handler: Option<&'a mut dyn RequestHandler<RuntimeContext>>,
 }
@@ -1097,6 +1242,14 @@ impl<'a> RuntimeHandler<'a> {
         self
     }
 
+    pub fn with_mapped_status_handler(
+        mut self,
+        handler: &'a mut dyn RequestHandler<RuntimeContext>,
+    ) -> Self {
+        self.services = self.services.with_mapped_status_handler(handler);
+        self
+    }
+
     pub fn with_http_items_handler(
         mut self,
         handler: &'a mut dyn RequestHandler<RuntimeContext>,
@@ -1458,6 +1611,9 @@ pub fn run_local_runtime_listener(
     }
     if let Some(status_handler) = ozmafs.status_handler {
         handler = handler.with_status_handler(status_handler);
+    }
+    if let Some(mapped_status_handler) = ozmafs.mapped_status_handler {
+        handler = handler.with_mapped_status_handler(mapped_status_handler);
     }
     if let Some(http_items_handler) = ozmafs.http_items_handler {
         handler = handler.with_http_items_handler(http_items_handler);

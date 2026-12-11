@@ -55,3 +55,15 @@ in its separate direct-QEMU boot; the Secure Boot image guests check that the
 same module bytes are present and do not load them. Module signer policy,
 general ABI compatibility, transport, and production qualification remain
 open.
+
+The link report's closed schema, source artifact revalidation, and exact
+kernel/module digest comparison have focused regression tests. Run them with:
+
+```sh
+python3 -m unittest discover -s scripts -p 'test_kernel_image_module_link_report.py'
+```
+
+`scripts/check.sh` and the hosted Core workflow run this bounded report test;
+CI runs it before the 2K QEMU module-loader and signed-image jobs. The tests
+validate the reporting boundary; they do not replace those guest runs or
+strengthen their qualification level.

@@ -47,7 +47,10 @@ Continue using provisional kernel and image inputs for transitive development.
 Do not let a missing production kernel, image, or authority block unrelated
 work, and keep each development result distinct from qualification.
 
-1. **Finish and record current pipeline runs.** Hosted run `48793031160` on
+1. **Finish and record current pipeline runs.** The current working tree passed
+   `scripts/check.sh`, including its 562 Core library tests, workspace tests,
+   workspace Clippy, focused report/conformance checks, and provisional musl
+   builds. Feature-gated 2B Clippy also passes. Hosted run `48793031160` on
    `c14daf9` failed Core local checks because its test-only handshake fixture
    was unused by default Clippy when `kernel-quic-helper` was off. The fixture
    is now compiled only with that feature, and feature-path diagnostics use
@@ -55,48 +58,70 @@ work, and keep each development result distinct from qualification.
    feature-gated Clippy plus focused 2B tests pass. This correction is not yet
    hosted. Run `48794605201` on `3ce6004` also failed at the same default
    Clippy check before reaching QEMU. Commit `de3470c` applies the feature gate
-   and `inspect_err` fixes; hosted run `48795571213` is queued. Earlier run
-   `48791617376` on `951b25b` remains in progress; its Windows/macOS SDK and
-   family jobs passed, as did the Core Dashboard Windows cross-build. Treat
-   none as a green baseline until final job results are recorded.
-2. **Close the remaining 2B development integration cases.** The signed-app
-   valid status path, wrong-pin, revoked-pin, stale-policy, unauthorized
-   profile, and independent unauthorized-subscription cases have executable
-   development evidence. The latest subscription denial returns typed
-   `denied` before peer connection, with zero payload and no fallback. Next,
-   a composed-source regression now proves that app A's lease and token reject
-   app B and a changed service ID before any peer request. A distinct signed-app
-   `unavailable-kernel` mode is implemented and wired to CI; await its retained
-   guest report before counting it as evidence. Runtime still does not compose
-   operation 31 (`MappingBootstrap`) or gate operation 30 (`StatusRead`) on a
-   negotiated result; the signed-app QEMU path currently calls only
-   `StatusRead`. Integrate the pinned descriptor through the signed app's real
-   broker session, test matching and mismatching peer selection, deny a
-   mismatch before READY/payload, and require the negotiated binding before
-   status delivery. Existing mapping sentinels and test-carrier relay are
-   supporting evidence only. Diagnose wrong-identity denial only after an
-   authenticated handshake; prior attempts are inconclusive because they
-   failed before handshake. Preserve
-   `qualification=none` until production trust/revocation authority,
-   authenticated app launch, ordinary image helper integration, and enforcing
-   transport provenance exist.
-3. **Advance 2C beyond fixture-only recovery.** The Windows development
-   harness now tests cross-instance receipt denial and same-instance continuity
-   after broker restart using explicit fixture authorization. Await hosted
-   native execution of that expanded fixture. A reusable session-scoped
-   private-settings dispatch boundary now checks trusted capability and
-   operation grants, derives namespace and limits from the authorized context,
-   rejects request-selected scope, and delegates through a typed backend trait.
-   Native Windows CI is wired to execute its fake-backend tests; this is not a
-   persistent settings provider or Core bridge. Next implement and qualify the
-   native persistence backend and authenticated host authority. Keep
-   process/storage adapters, general continuity policy, power-loss behavior,
-   and host qualification open.
-4. **Progress 0B/2K as transitive development work.** Continue the provider and
-   kernel-enabled image scaffolds with reproducible provisional inputs. Record
-   provenance and exercise build/load/runtime boundaries where available, but
-   do not wait for a production kernel tuple or treat a successful module load
-   as transport qualification.
+   and `inspect_err` fixes; hosted run `48795571213` remains in progress with
+   its Core job running. Windows and macOS SDK, family conformance and Core
+   Dashboard Windows build jobs passed. Run `48796233197` on `f93c90c` also has
+   its Core job running; Windows host-boundary tests, Windows/macOS SDK,
+   dashboard and family jobs passed. Latest run `48797807745` on `269cda4` has
+   its Core job running; its Windows/macOS SDK, dashboard and family jobs
+   passed. Earlier run `48791617376` on `951b25b` remains in progress. Do not
+   treat any of these as a green baseline until final Core job results are
+   recorded.
+2. **Complete signed-app 2B mapping and status integration.** Existing signed-
+   app valid status, pin/revocation/staleness denials, unauthorized profile and
+   subscription denials, forced-kernel-unavailable mode, and cross-app/service
+   binding checks cover distinct development cases. A composed-source regression
+   proves app A's lease and token reject app B and a changed service ID before
+   any peer request. The runtime now composes operation 31 with operation 30
+   behind one session-bound READY registry. Host manifest capability readiness
+   exposes `org.ozma.mapping.bootstrap` only when this handler is installed;
+   `RuntimeAuthorizer` and `SessionRegistry` enforce the per-app operation grant
+   before handler dispatch. Unit cases cover full mapping READY, no-common
+   profile without activation, disabled/enabled host mapping capability, and a
+   session granted MappingBootstrap but denied StatusRead. The new signed-app
+   `mapping-no-common-profile` QEMU case exercises a synthetic protocol
+   response through the real broker session and requires `StatusRead` denial
+   before the status peer; it does not claim carrier negotiation. Retain its
+   hosted report. A positive signed-app QEMU path is now wired to complete
+   OFFER/SELECT/CONFIRM/READY and then read status through the same session;
+   its report validator requires the SDK descriptor digest, peer delivery, and
+   explicit synthetic responder/no-carrier-negotiation limits. Hosted guest
+   evidence remains pending. The `unavailable-kernel` CI case also needs a
+   retained guest report. Existing mapping sentinels and
+   test-carrier relay remain supporting evidence only. Diagnose wrong-identity
+   denial only after an authenticated handshake; earlier attempts failed
+   before handshake and are inconclusive. Keep `qualification=none` until
+   production trust/revocation authority, authenticated app launch, ordinary
+   image helper integration, and enforcing transport provenance exist.
+3. **Advance 2C from dispatch boundary to a host-integrated provider.** The
+   reusable session-scoped private-settings dispatch boundary checks trusted
+   capability and operation grants, derives namespace and limits from the
+   authorized context, rejects request-selected scope, and delegates through a
+   typed backend trait. Its SQLite backend implements scoped get, compare-and-
+   swap put, unique receipts, exact replay checks, and fail-closed schema and
+   integrity validation. `SettingsAwareRuntimeBridge` routes settings through
+   the authorized pipe session/backend and delegates other operations to the
+   supplied Core bridge trait; its SQLite constructor provides a persistent
+   backend. Eighteen Windows-target tests passed under Wine. This is local
+   development evidence; retain hosted native Windows execution. The trait-level
+   composition still lacks a concrete Core `RuntimeContext`/`BrokerRequest`
+   adapter. SQLite now performs fail-closed path preflight checks for absolute
+   paths, reparse points, trusted owners, and write-capable DACLs on existing
+   ancestors, the database, and WAL/SHM sidecars, then rechecks created objects.
+   Three symlink cases skipped under Wine because it did not create reparse
+   entries, so native Windows execution remains required. SQLite still reopens
+   by path, leaving a replacement race between validation and open; a
+   handle-relative VFS or stronger service-owned path lifecycle remains open.
+   Trusted catalog/service configuration lifecycle, process/storage adapters,
+   and physical power-loss qualification also remain open. WAL and Wine tests
+   do not establish power-loss durability.
+4. **Progress 0B/2K as transitive development work.** The 2K report-link
+   validator now checks exact kernel/module tuple linkage, closed-report source
+   files, and rejection of digest mutation; 17 related local tests pass and CI
+   runs the focused validator before the QEMU guest jobs. Hosted execution is
+   pending. Continue with reproducible provisional inputs and exercise
+   build/load/runtime boundaries; do not wait for a production kernel tuple or
+   treat a successful module load as transport qualification.
 5. **Run independent project tracks concurrently.** Continue OzmaFS/storage,
    build-family and SDK conformance, workload lifecycle, mesh/placement, and
    adapter work against local or simulated boundaries where needed. For each

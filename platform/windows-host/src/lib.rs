@@ -11,26 +11,39 @@
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use ozmaos_session_contracts::AppSessionContext;
+use rusqlite::limits::Limit as SqliteLimit;
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
-    HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
+    ERROR_PIPE_CONNECTED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+#[cfg(test)]
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    CopySid, GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl,
-    IsValidSecurityDescriptor, RevertToSelf, TokenUser, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-    TOKEN_QUERY, TOKEN_USER,
+    AclSizeInformation, CopySid, GetAce, GetAclInformation, GetLengthSid,
+    GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl, IsValidSecurityDescriptor,
+    IsValidSid, RevertToSelf, TokenUser, ACCESS_ALLOWED_ACE, ACL_SIZE_INFORMATION,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+};
+#[cfg(test)]
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateSymbolicLinkW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
@@ -42,14 +55,25 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, GetProcessTimes, OpenProcess, OpenProcessToken,
-    OpenThreadToken, QueryFullProcessImageNameW, WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess,
+    OpenProcessToken, OpenThreadToken, QueryFullProcessImageNameW, WaitForSingleObject,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 const MAX_TOKEN_INFORMATION_BYTES: usize = 64 * 1024;
 const MAX_SID_BYTES: usize = 68;
+const MAX_ACL_ACE_COUNT: u32 = 4096;
+const WRITE_ACCESS_MASK: u32 = 0x4000_0000
+    | 0x1000_0000
+    | 0x0000_0002
+    | 0x0000_0004
+    | 0x0000_0010
+    | 0x0000_0100
+    | 0x0000_0040
+    | 0x0001_0000
+    | 0x0004_0000
+    | 0x0008_0000;
 const MAX_IMAGE_PATH_UNITS: usize = 32_768;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 const MAX_BROKER_FRAME_BYTES: usize = 64 * 1024;
@@ -499,6 +523,7 @@ pub enum PrivateSettingsBackendError {
     ResourceExhausted,
     OutcomeUncertain,
     BackendUnavailable,
+    CorruptState,
 }
 
 /// Injectable storage seam for the Windows private-settings operation.
@@ -700,7 +725,707 @@ fn map_private_settings_error(error: PrivateSettingsBackendError) -> PipeBrokerF
         PrivateSettingsBackendError::NotFound => PipeBrokerFault::NotFound,
         PrivateSettingsBackendError::ResourceExhausted => PipeBrokerFault::ResourceExhausted,
         PrivateSettingsBackendError::OutcomeUncertain => PipeBrokerFault::Uncertain,
-        PrivateSettingsBackendError::BackendUnavailable => PipeBrokerFault::BackendUnavailable,
+        PrivateSettingsBackendError::BackendUnavailable
+        | PrivateSettingsBackendError::CorruptState => PipeBrokerFault::BackendUnavailable,
+    }
+}
+
+const SETTINGS_SQLITE_SCHEMA_VERSION: i64 = 1;
+const SETTINGS_SQLITE_MAX_RECEIPTS: i64 = 4096;
+const SETTINGS_SQLITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
+const SETTINGS_SQLITE_MAX_ROW_BYTES: i32 = 1_100_000;
+const SETTINGS_SQLITE_SETTINGS_TABLE: &str =
+    "CREATE TABLE private_settings (app_id TEXT NOT NULL, namespace TEXT NOT NULL, key TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision > 0), value_json TEXT NOT NULL, PRIMARY KEY(app_id,namespace,key)) WITHOUT ROWID";
+const SETTINGS_SQLITE_RECEIPTS_TABLE: &str =
+    "CREATE TABLE private_settings_receipts (app_id TEXT NOT NULL, namespace TEXT NOT NULL, request_id TEXT NOT NULL, app_instance TEXT NOT NULL, key TEXT NOT NULL, value_json TEXT NOT NULL, expected_revision INTEGER NOT NULL CHECK(expected_revision >= 0), revision INTEGER NOT NULL CHECK(revision > 0), PRIMARY KEY(app_id,namespace,request_id)) WITHOUT ROWID";
+
+/// SQLite settings backend selected by trusted Windows service configuration.
+/// The database path is never accepted from an application request. This
+/// implementation uses immediate writer transactions and SQLite FULL sync;
+/// it preflights path/ACL policy, but cannot bind SQLite's path reopen to the
+/// checked objects or qualify its storage durability.
+pub struct SqlitePrivateSettingsBackend {
+    connection: Connection,
+}
+
+/// Preflight a host-selected path before SQLite reopens it by name. The
+/// SQLite Windows VFS accepts paths, not an already-validated directory/file
+/// handle, so this check narrows unsafe configurations but cannot eliminate a
+/// replacement race between validation and SQLite's open call.
+fn validate_settings_database_path(
+    path: &Path,
+    allow_missing_leaf: bool,
+) -> Result<(), PrivateSettingsBackendError> {
+    use std::path::Component;
+
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    let service_sid = process_user_sid(unsafe { GetCurrentProcess() })
+        .map_err(|_| PrivateSettingsBackendError::Denied)?;
+    let mut saw_leaf = false;
+    for candidate in path.ancestors() {
+        let is_leaf = !saw_leaf;
+        saw_leaf = true;
+        let metadata = match fs::symlink_metadata(candidate) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if is_leaf && allow_missing_leaf && error.kind() == io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            Err(_) => return Err(PrivateSettingsBackendError::Denied),
+        };
+        if metadata.file_type().is_symlink()
+            || metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            || (is_leaf && !metadata.is_file())
+            || (!is_leaf && !metadata.is_dir())
+        {
+            return Err(PrivateSettingsBackendError::Denied);
+        }
+        validate_windows_object_security(candidate, &service_sid)?;
+    }
+    Ok(())
+}
+
+struct SecurityDescriptorAllocation(*mut core::ffi::c_void);
+
+impl Drop for SecurityDescriptorAllocation {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { LocalFree(self.0) };
+        }
+    }
+}
+
+fn validate_windows_object_security(
+    path: &Path,
+    service_sid: &[u8],
+) -> Result<(), PrivateSettingsBackendError> {
+    let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut owner = null_mut();
+    let mut dacl = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            path_wide.as_ptr(),
+            SE_FILE_OBJECT,
+            windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION
+                | windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    let _descriptor = SecurityDescriptorAllocation(descriptor);
+    if status != 0 || descriptor.is_null() || owner.is_null() || dacl.is_null() {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    if unsafe { IsValidSecurityDescriptor(descriptor) } == 0
+        || unsafe { IsValidSid(owner) } == 0
+        || unsafe { IsValidAcl(dacl) } == 0
+    {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    let owner_sid = copy_security_sid(owner)?;
+    if !trusted_settings_owner(&owner_sid, service_sid) {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+
+    let mut information = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+        || information.AceCount > MAX_ACL_ACE_COUNT
+    {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    for index in 0..information.AceCount {
+        let mut raw_ace = null_mut();
+        if unsafe { GetAce(dacl, index, &mut raw_ace) } == 0 || raw_ace.is_null() {
+            return Err(PrivateSettingsBackendError::Denied);
+        }
+        let header = unsafe { &*raw_ace.cast::<windows_sys::Win32::Security::ACE_HEADER>() };
+        match header.AceType {
+            0 => {
+                let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                let ace_size = usize::from(header.AceSize);
+                if ace_size < sid_offset + 8 {
+                    return Err(PrivateSettingsBackendError::Denied);
+                }
+                let ace = unsafe { &*raw_ace.cast::<ACCESS_ALLOWED_ACE>() };
+                if ace.Mask & WRITE_ACCESS_MASK == 0 {
+                    continue;
+                }
+                let sid = (&ace.SidStart as *const u32)
+                    .cast_mut()
+                    .cast::<core::ffi::c_void>();
+                let sid_header = sid.cast::<u8>();
+                let sid_subauthority_count = unsafe { *sid_header.add(1) } as usize;
+                let sid_size = 8_usize
+                    .checked_add(sid_subauthority_count.saturating_mul(size_of::<u32>()))
+                    .ok_or(PrivateSettingsBackendError::Denied)?;
+                if sid_size > ace_size - sid_offset || unsafe { IsValidSid(sid) } == 0 {
+                    return Err(PrivateSettingsBackendError::Denied);
+                }
+                let sid = copy_security_sid(sid)?;
+                if !trusted_settings_owner(&sid, service_sid) && sid != owner_sid {
+                    return Err(PrivateSettingsBackendError::Denied);
+                }
+            }
+            // Object and callback allow ACEs can grant rights through fields
+            // this validator does not interpret; reject them conservatively.
+            // Deny, audit, and mandatory-label ACEs cannot grant write access.
+            1 | 2 | 3 | 6 | 7 | 8 | 10 | 12 | 13 | 14 | 15 | 16 | 17 => {}
+            _ => return Err(PrivateSettingsBackendError::Denied),
+        }
+    }
+    Ok(())
+}
+
+fn copy_security_sid(sid: *mut core::ffi::c_void) -> Result<Vec<u8>, PrivateSettingsBackendError> {
+    let length = unsafe { GetLengthSid(sid) } as usize;
+    if length == 0 || length > MAX_SID_BYTES {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    let mut bytes = vec![0; length];
+    if unsafe { CopySid(length as u32, bytes.as_mut_ptr().cast(), sid) } == 0 {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    Ok(bytes)
+}
+
+fn trusted_settings_owner(owner_sid: &[u8], service_sid: &[u8]) -> bool {
+    const SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+    const ADMINISTRATORS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+    const TRUSTED_INSTALLER_SID: [u8; 32] = [
+        1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 181, 137, 251, 56, 25, 132, 194, 203, 92, 108, 35,
+        109, 87, 0, 119, 110, 192, 2, 100, 135,
+    ];
+    owner_sid == service_sid
+        || owner_sid == SYSTEM_SID
+        || owner_sid == ADMINISTRATORS_SID
+        || owner_sid == TRUSTED_INSTALLER_SID
+}
+
+impl SqlitePrivateSettingsBackend {
+    /// Open or initialize one host-selected database. Existing files with an
+    /// unknown schema, malformed state, or failed integrity check are rejected
+    /// instead of being reset.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, PrivateSettingsBackendError> {
+        let path = path.as_ref();
+        validate_settings_database_path(path, true)?;
+        let existed = match fs::symlink_metadata(path) {
+            Ok(metadata)
+                if metadata.is_file()
+                    && metadata.len() > 0
+                    && metadata.len() <= SETTINGS_SQLITE_MAX_BYTES =>
+            {
+                true
+            }
+            Ok(_) => return Err(PrivateSettingsBackendError::CorruptState),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return Err(PrivateSettingsBackendError::BackendUnavailable),
+        };
+        check_settings_sidecar(path, "-wal", !existed)?;
+        check_settings_sidecar(path, "-shm", !existed)?;
+        let connection = Connection::open(path).map_err(map_sqlite_error)?;
+        connection
+            .busy_timeout(Duration::from_secs(2))
+            .map_err(map_sqlite_error)?;
+        connection
+            .set_limit(
+                SqliteLimit::SQLITE_LIMIT_LENGTH,
+                SETTINGS_SQLITE_MAX_ROW_BYTES,
+            )
+            .map_err(map_sqlite_error)?;
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=FULL;
+                 PRAGMA trusted_schema=OFF;",
+            )
+            .map_err(map_sqlite_error)?;
+
+        if existed {
+            validate_settings_database(&connection)?;
+        } else {
+            let transaction = connection
+                .unchecked_transaction()
+                .map_err(map_sqlite_error)?;
+            let schema = format!(
+                "{}; {}; PRAGMA user_version=1;",
+                SETTINGS_SQLITE_SETTINGS_TABLE, SETTINGS_SQLITE_RECEIPTS_TABLE
+            );
+            transaction
+                .execute_batch(&schema)
+                .map_err(map_sqlite_error)?;
+            transaction.commit().map_err(map_sqlite_error)?;
+        }
+        let pages: i64 = connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .map_err(map_sqlite_error)?;
+        let page_size: i64 = connection
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .map_err(map_sqlite_error)?;
+        if page_size <= 0 {
+            return Err(PrivateSettingsBackendError::CorruptState);
+        }
+        let max_pages = (SETTINGS_SQLITE_MAX_BYTES / page_size as u64) as i64;
+        connection
+            .pragma_update(None, "max_page_count", max_pages)
+            .map_err(map_sqlite_error)?;
+        if pages < 0
+            || pages > max_pages
+            || pages
+                .checked_mul(page_size)
+                .is_none_or(|bytes| bytes as u64 > SETTINGS_SQLITE_MAX_BYTES)
+        {
+            return Err(PrivateSettingsBackendError::CorruptState);
+        }
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(map_sqlite_error)?;
+        let synchronous: i64 = connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .map_err(map_sqlite_error)?;
+        if !journal_mode.eq_ignore_ascii_case("wal") || synchronous != 2 {
+            return Err(PrivateSettingsBackendError::BackendUnavailable);
+        }
+        // Check the created/opened database object as well: a new file may
+        // inherit an unsafe ACL from its parent directory.
+        validate_settings_database_path(path, false)?;
+        check_settings_sidecar(path, "-wal", false)?;
+        check_settings_sidecar(path, "-shm", false)?;
+        Ok(Self { connection })
+    }
+
+    fn validate_scope(scope: &PrivateSettingsScope) -> Result<(), PrivateSettingsBackendError> {
+        scope
+            .limits
+            .validate()
+            .map_err(|_| PrivateSettingsBackendError::InvalidRequest)?;
+        for value in [&scope.app_id, &scope.namespace, &scope.app_instance] {
+            if !valid_settings_identifier(value) {
+                return Err(PrivateSettingsBackendError::InvalidRequest);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_value(
+        json: String,
+        max_value_bytes: usize,
+    ) -> Result<Value, PrivateSettingsBackendError> {
+        if json.len() > max_value_bytes || json.len() > SETTINGS_SQLITE_MAX_ROW_BYTES as usize {
+            return Err(PrivateSettingsBackendError::CorruptState);
+        }
+        let value: StrictJsonValue =
+            serde_json::from_str(&json).map_err(|_| PrivateSettingsBackendError::CorruptState)?;
+        let canonical = serde_json::to_string(&value.0)
+            .map_err(|_| PrivateSettingsBackendError::CorruptState)?;
+        if canonical != json {
+            return Err(PrivateSettingsBackendError::CorruptState);
+        }
+        Ok(value.0)
+    }
+}
+
+fn check_settings_sidecar(
+    path: &Path,
+    suffix: &str,
+    allow_missing: bool,
+) -> Result<(), PrivateSettingsBackendError> {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    let sidecar_path = Path::new(&sidecar);
+    let metadata = match fs::symlink_metadata(sidecar_path) {
+        Ok(_) if allow_missing => return Err(PrivateSettingsBackendError::CorruptState),
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(PrivateSettingsBackendError::BackendUnavailable),
+    };
+    if metadata.file_attributes()
+        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+        != 0
+    {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    if !metadata.is_file() || metadata.len() > SETTINGS_SQLITE_MAX_BYTES {
+        return Err(PrivateSettingsBackendError::CorruptState);
+    }
+    validate_settings_database_path(sidecar_path, false)
+}
+
+impl PrivateSettingsBackend for SqlitePrivateSettingsBackend {
+    fn get(
+        &mut self,
+        scope: &PrivateSettingsScope,
+        key: &str,
+    ) -> Result<PrivateSetting, PrivateSettingsBackendError> {
+        Self::validate_scope(scope)?;
+        validate_settings_key(key).map_err(|_| PrivateSettingsBackendError::InvalidRequest)?;
+        let row = self
+            .connection
+            .query_row(
+                "SELECT revision,value_json FROM private_settings \
+                 WHERE app_id=?1 AND namespace=?2 AND key=?3",
+                params![scope.app_id, scope.namespace, key],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_error)?
+            .ok_or(PrivateSettingsBackendError::NotFound)?;
+        if row.0 <= 0 {
+            return Err(PrivateSettingsBackendError::CorruptState);
+        }
+        let value = Self::read_value(row.1, scope.limits.max_value_bytes)?;
+        Ok(PrivateSetting {
+            revision: row.0 as u64,
+            value,
+        })
+    }
+
+    fn put(
+        &mut self,
+        scope: &PrivateSettingsScope,
+        request_id: &str,
+        key: &str,
+        value: &Value,
+        expected_revision: u64,
+    ) -> Result<PrivateSettingsReceipt, PrivateSettingsBackendError> {
+        Self::validate_scope(scope)?;
+        validate_sqlite_request_id(request_id)?;
+        validate_settings_key(key).map_err(|_| PrivateSettingsBackendError::InvalidRequest)?;
+        let value_json = serde_json::to_string(value)
+            .map_err(|_| PrivateSettingsBackendError::InvalidRequest)?;
+        let value_bytes = value_json.len();
+        if value_bytes > scope.limits.max_value_bytes
+            || value_bytes > SETTINGS_SQLITE_MAX_ROW_BYTES as usize
+            || key.len().saturating_add(value_bytes) > scope.limits.total_limit()
+        {
+            return Err(PrivateSettingsBackendError::ResourceExhausted);
+        }
+        let expected_sql = i64::try_from(expected_revision)
+            .map_err(|_| PrivateSettingsBackendError::ResourceExhausted)?;
+
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_error)?;
+        let old_receipt = transaction
+            .query_row(
+                "SELECT app_instance,key,value_json,expected_revision,revision \
+                 FROM private_settings_receipts \
+                 WHERE app_id=?1 AND namespace=?2 AND request_id=?3",
+                params![scope.app_id, scope.namespace, request_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_sqlite_error)?;
+        if let Some((old_instance, old_key, old_value, old_expected, revision)) = old_receipt {
+            if old_instance != scope.app_instance || !scope.instance_continuity_authorized {
+                return Err(PrivateSettingsBackendError::OutcomeUncertain);
+            }
+            let old_value = Self::read_value(old_value, scope.limits.max_value_bytes)?;
+            if old_key != key
+                || old_value != *value
+                || old_expected != expected_sql
+                || revision <= 0
+            {
+                return Err(PrivateSettingsBackendError::Conflict);
+            }
+            transaction
+                .commit()
+                .map_err(|_| PrivateSettingsBackendError::OutcomeUncertain)?;
+            return Ok(PrivateSettingsReceipt {
+                request_id: request_id.to_owned(),
+                app_instance: scope.app_instance.clone(),
+                key: key.to_owned(),
+                value: value.clone(),
+                expected_revision,
+                revision: revision as u64,
+            });
+        }
+
+        let receipt_count: i64 = transaction
+            .query_row(
+                "SELECT count(*) FROM private_settings_receipts",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_error)?;
+        if receipt_count >= SETTINGS_SQLITE_MAX_RECEIPTS {
+            return Err(PrivateSettingsBackendError::ResourceExhausted);
+        }
+        let current_revision: i64 = transaction
+            .query_row(
+                "SELECT revision FROM private_settings \
+                 WHERE app_id=?1 AND namespace=?2 AND key=?3",
+                params![scope.app_id, scope.namespace, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_error)?
+            .unwrap_or(0);
+        if current_revision < 0 {
+            return Err(PrivateSettingsBackendError::CorruptState);
+        }
+        if current_revision != expected_sql {
+            return Err(PrivateSettingsBackendError::Conflict);
+        }
+
+        let current_total: i64 = transaction
+            .query_row(
+                "SELECT coalesce(sum(length(key)+length(value_json)),0) \
+                 FROM private_settings WHERE app_id=?1 AND namespace=?2",
+                params![scope.app_id, scope.namespace],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_error)?;
+        let previous_bytes: i64 = transaction
+            .query_row(
+                "SELECT coalesce(length(key)+length(value_json),0) \
+                 FROM private_settings WHERE app_id=?1 AND namespace=?2 AND key=?3",
+                params![scope.app_id, scope.namespace, key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_error)?
+            .unwrap_or(0);
+        let projected_total = current_total
+            .checked_sub(previous_bytes)
+            .and_then(|total| total.checked_add(key.len() as i64))
+            .and_then(|total| total.checked_add(value_bytes as i64))
+            .ok_or(PrivateSettingsBackendError::CorruptState)?;
+        if projected_total < 0 || projected_total as u64 > scope.limits.total_limit() as u64 {
+            return Err(PrivateSettingsBackendError::ResourceExhausted);
+        }
+        let revision = current_revision
+            .checked_add(1)
+            .ok_or(PrivateSettingsBackendError::ResourceExhausted)?;
+        transaction
+            .execute(
+                "INSERT INTO private_settings(app_id,namespace,key,revision,value_json) \
+                 VALUES(?1,?2,?3,?4,?5) \
+                 ON CONFLICT(app_id,namespace,key) DO UPDATE SET \
+                 revision=excluded.revision,value_json=excluded.value_json",
+                params![scope.app_id, scope.namespace, key, revision, value_json],
+            )
+            .map_err(map_sqlite_error)?;
+        transaction
+            .execute(
+                "INSERT INTO private_settings_receipts( \
+                   app_id,namespace,request_id,app_instance,key,value_json,expected_revision,revision \
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![
+                    scope.app_id,
+                    scope.namespace,
+                    request_id,
+                    scope.app_instance,
+                    key,
+                    value_json,
+                    expected_sql,
+                    revision,
+                ],
+            )
+            .map_err(map_sqlite_error)?;
+        transaction
+            .commit()
+            .map_err(|_| PrivateSettingsBackendError::OutcomeUncertain)?;
+        Ok(PrivateSettingsReceipt {
+            request_id: request_id.to_owned(),
+            app_instance: scope.app_instance.clone(),
+            key: key.to_owned(),
+            value: value.clone(),
+            expected_revision,
+            revision: revision as u64,
+        })
+    }
+
+    fn lookup_receipt(
+        &mut self,
+        scope: &PrivateSettingsScope,
+        request_id: &str,
+    ) -> Result<Option<PrivateSettingsReceipt>, PrivateSettingsBackendError> {
+        Self::validate_scope(scope)?;
+        validate_sqlite_request_id(request_id)?;
+        let row = self
+            .connection
+            .query_row(
+                "SELECT app_instance,key,value_json,expected_revision,revision \
+                 FROM private_settings_receipts \
+                 WHERE app_id=?1 AND namespace=?2 AND request_id=?3",
+                params![scope.app_id, scope.namespace, request_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(map_sqlite_error)?;
+        let Some((app_instance, key, value, expected_revision, revision)) = row else {
+            return Ok(None);
+        };
+        if app_instance != scope.app_instance || !scope.instance_continuity_authorized {
+            return Err(PrivateSettingsBackendError::OutcomeUncertain);
+        }
+        if expected_revision < 0 || revision <= 0 {
+            return Err(PrivateSettingsBackendError::CorruptState);
+        }
+        let value = Self::read_value(value, scope.limits.max_value_bytes)?;
+        Ok(Some(PrivateSettingsReceipt {
+            request_id: request_id.to_owned(),
+            app_instance,
+            key,
+            value,
+            expected_revision: expected_revision as u64,
+            revision: revision as u64,
+        }))
+    }
+}
+
+fn validate_settings_database(connection: &Connection) -> Result<(), PrivateSettingsBackendError> {
+    let user_version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(map_sqlite_error)?;
+    if user_version != SETTINGS_SQLITE_SCHEMA_VERSION {
+        return Err(PrivateSettingsBackendError::CorruptState);
+    }
+    let integrity: String = connection
+        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        .map_err(map_sqlite_error)?;
+    if integrity != "ok" {
+        return Err(PrivateSettingsBackendError::CorruptState);
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT type,name,sql FROM sqlite_master \
+             WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+        )
+        .map_err(|_| PrivateSettingsBackendError::CorruptState)?;
+    let entries = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .map_err(map_sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_sqlite_error)?;
+    if entries.len() != 2
+        || !entries.iter().any(|(kind, name, sql)| {
+            kind == "table"
+                && name == "private_settings"
+                && sql.as_deref().is_some_and(|sql| {
+                    normalize_schema_sql(sql)
+                        == normalize_schema_sql(SETTINGS_SQLITE_SETTINGS_TABLE)
+                })
+        })
+        || !entries.iter().any(|(kind, name, sql)| {
+            kind == "table"
+                && name == "private_settings_receipts"
+                && sql.as_deref().is_some_and(|sql| {
+                    normalize_schema_sql(sql)
+                        == normalize_schema_sql(SETTINGS_SQLITE_RECEIPTS_TABLE)
+                })
+        })
+    {
+        return Err(PrivateSettingsBackendError::CorruptState);
+    }
+    connection
+        .prepare("SELECT app_id,namespace,key,revision,value_json FROM private_settings LIMIT 0")
+        .map_err(|_| PrivateSettingsBackendError::CorruptState)?;
+    connection
+        .prepare(
+            "SELECT app_id,namespace,request_id,app_instance,key,value_json, \
+             expected_revision,revision FROM private_settings_receipts LIMIT 0",
+        )
+        .map_err(|_| PrivateSettingsBackendError::CorruptState)?;
+    Ok(())
+}
+
+fn normalize_schema_sql(sql: &str) -> String {
+    sql.chars()
+        .filter(|character| !character.is_ascii_whitespace() && *character != ';')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn map_sqlite_error(error: rusqlite::Error) -> PrivateSettingsBackendError {
+    match error {
+        rusqlite::Error::SqliteFailure(code, _) => match code.code {
+            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::SchemaChanged => {
+                PrivateSettingsBackendError::CorruptState
+            }
+            ErrorCode::DiskFull | ErrorCode::TooBig => {
+                PrivateSettingsBackendError::ResourceExhausted
+            }
+            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => {
+                PrivateSettingsBackendError::BackendUnavailable
+            }
+            ErrorCode::ConstraintViolation => PrivateSettingsBackendError::Conflict,
+            _ => PrivateSettingsBackendError::BackendUnavailable,
+        },
+        rusqlite::Error::InvalidQuery | rusqlite::Error::FromSqlConversionFailure(..) => {
+            PrivateSettingsBackendError::CorruptState
+        }
+        _ => PrivateSettingsBackendError::BackendUnavailable,
+    }
+}
+
+fn valid_settings_identifier(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 256
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b':' | b'/' | b'-')
+        })
+}
+
+fn validate_sqlite_request_id(request_id: &str) -> Result<(), PrivateSettingsBackendError> {
+    if request_id.len() == 64
+        && request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        Ok(())
+    } else {
+        Err(PrivateSettingsBackendError::InvalidRequest)
     }
 }
 
@@ -1021,6 +1746,539 @@ mod private_settings_dispatch_tests {
             "cross-instance retry caused another write"
         );
     }
+
+    #[derive(Default)]
+    struct CoreBridgeSpy {
+        request_calls: usize,
+        dispatch_calls: usize,
+    }
+
+    impl CanonicalRuntimeBridge for CoreBridgeSpy {
+        type RuntimeContext = String;
+        type BrokerRequest = (u32, Value);
+
+        fn context_for(
+            &mut self,
+            session: &AuthorizedWindowsSession,
+        ) -> Result<Self::RuntimeContext, PipeBrokerFault> {
+            Ok(session.context.owner.clone())
+        }
+
+        fn request_for(
+            &mut self,
+            _context: &Self::RuntimeContext,
+            _request_id: &str,
+            operation: u32,
+            payload: &Value,
+            _deadline: Instant,
+        ) -> Result<Self::BrokerRequest, PipeBrokerFault> {
+            self.request_calls += 1;
+            Ok((operation, payload.clone()))
+        }
+
+        fn dispatch(
+            &mut self,
+            context: &Self::RuntimeContext,
+            request: &Self::BrokerRequest,
+            _deadline: Instant,
+        ) -> Result<Value, PipeBrokerFault> {
+            self.dispatch_calls += 1;
+            Ok(json!({"owner": context, "operation": request.0, "payload": request.1}))
+        }
+    }
+
+    #[test]
+    fn settings_aware_bridge_routes_settings_to_host_and_other_ops_to_core() {
+        let authorized = session("app-instance-9", true, true, 32);
+        let scope = PrivateSettingsScope {
+            app_id: "org.ozma.test-app".into(),
+            namespace: "org.ozma.test-app.private".into(),
+            app_instance: "app-instance-9".into(),
+            limits: ManifestSettingsLimits {
+                max_value_bytes: 32,
+                max_total_bytes: Some(128),
+            },
+            instance_continuity_authorized: true,
+        };
+        let mut backend = FakeSettingsBackend::default();
+        backend.values.insert(
+            FakeSettingsBackend::value_key(&scope, "theme"),
+            PrivateSetting {
+                revision: 3,
+                value: json!("dark"),
+            },
+        );
+        let mut bridge = SettingsAwareRuntimeBridge::new(CoreBridgeSpy::default(), backend);
+        let context = bridge.context_for(&authorized).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        let settings_request = bridge
+            .request_for(&context, request_id(), 5, &json!({"key":"theme"}), deadline)
+            .unwrap();
+        assert_eq!(
+            bridge.dispatch(&context, &settings_request, deadline),
+            Ok(json!({"revision":3,"value":"dark"}))
+        );
+        assert_eq!(bridge.core().request_calls, 0);
+        assert_eq!(bridge.settings().get_calls, 1);
+        assert_eq!(bridge.settings().last_scope, Some(scope));
+
+        let core_request = bridge
+            .request_for(&context, request_id(), 1, &json!({"health":true}), deadline)
+            .unwrap();
+        assert_eq!(
+            bridge.dispatch(&context, &core_request, deadline),
+            Ok(json!({"owner":"owner-test","operation":1,"payload":{"health":true}}))
+        );
+        assert_eq!(bridge.core().request_calls, 1);
+        assert_eq!(bridge.core().dispatch_calls, 1);
+        assert_eq!(bridge.settings().get_calls, 1);
+    }
+}
+
+#[cfg(test)]
+mod sqlite_private_settings_tests {
+    use super::*;
+    use ozmaos_session_contracts::{ManifestSettingsLimits, SessionSettingsScope};
+    use serde_json::json;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
+
+    struct TestDatabase(PathBuf);
+
+    impl TestDatabase {
+        fn new() -> Self {
+            let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+            Self(std::env::temp_dir().join(format!(
+                "ozmaos-private-settings-{}-{sequence}.sqlite",
+                std::process::id()
+            )))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "ozmaos-private-settings-dir-{}-{sequence}",
+                std::process::id()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_symbolic_link(target: &Path, link: &Path, directory: bool) -> bool {
+        let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+        let link_path = link;
+        let link: Vec<u16> = link_path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+        if directory {
+            flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+        }
+        if unsafe { CreateSymbolicLinkW(link.as_ptr(), target.as_ptr(), flags) } == 0 {
+            eprintln!("symbolic links unavailable: Win32 error {}", unsafe {
+                GetLastError()
+            });
+            return false;
+        }
+        let Ok(metadata) = fs::symlink_metadata(link_path) else {
+            eprintln!("symbolic link API reported success but produced no reparse entry");
+            return false;
+        };
+        if !metadata.file_type().is_symlink()
+            && metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                == 0
+        {
+            eprintln!("symbolic link API created a non-reparse entry; reparse case skipped");
+            let _ = fs::remove_file(link_path);
+            let _ = fs::remove_dir(link_path);
+            return false;
+        }
+        true
+    }
+
+    fn grant_everyone_write(path: &Path) {
+        let sddl: Vec<u16> = "D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let _descriptor = SecurityDescriptorAllocation(descriptor);
+        let mut present = 0;
+        let mut dacl = null_mut();
+        let mut defaulted = 0;
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+            },
+            0
+        );
+        assert_ne!(present, 0);
+        assert!(!dacl.is_null());
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                windows_sys::Win32::Security::DACL_SECURITY_INFORMATION
+                    | windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        };
+        assert_eq!(status, 0, "SetNamedSecurityInfoW failed: {status}");
+    }
+
+    impl Drop for TestDatabase {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+            let mut wal = self.0.as_os_str().to_os_string();
+            wal.push("-wal");
+            let _ = fs::remove_file(wal);
+            let mut shm = self.0.as_os_str().to_os_string();
+            shm.push("-shm");
+            let _ = fs::remove_file(shm);
+        }
+    }
+
+    fn session(app_instance: &str, continuity: bool) -> AuthorizedWindowsSession {
+        AuthorizedWindowsSession {
+            context: AppSessionContext {
+                app_instance: app_instance.into(),
+                session: "session-sqlite-test".into(),
+                owner: "owner-sqlite-test".into(),
+                artifact_sha256: None,
+                settings: Some(SessionSettingsScope {
+                    app_id: "org.ozma.sqlite-test".into(),
+                    namespace: "org.ozma.sqlite-test.private".into(),
+                    limits: ManifestSettingsLimits {
+                        max_value_bytes: 64,
+                        max_total_bytes: Some(256),
+                    },
+                    instance_continuity_authorized: continuity,
+                }),
+            },
+            granted_capabilities: BTreeSet::from([PRIVATE_SETTINGS_CAPABILITY.into()]),
+            allowed_operations: BTreeSet::from([5, 6]),
+        }
+    }
+
+    fn request_id(byte: char) -> String {
+        std::iter::repeat(byte).take(64).collect()
+    }
+
+    fn payload(value: &str, expected_revision: u64) -> Value {
+        json!({
+            "key":"theme",
+            "value":value,
+            "expected_revision":expected_revision
+        })
+    }
+
+    struct LoseReplyOnce<'a> {
+        backend: &'a mut SqlitePrivateSettingsBackend,
+        lose_next: bool,
+    }
+
+    impl PrivateSettingsBackend for LoseReplyOnce<'_> {
+        fn get(
+            &mut self,
+            scope: &PrivateSettingsScope,
+            key: &str,
+        ) -> Result<PrivateSetting, PrivateSettingsBackendError> {
+            self.backend.get(scope, key)
+        }
+
+        fn put(
+            &mut self,
+            scope: &PrivateSettingsScope,
+            request_id: &str,
+            key: &str,
+            value: &Value,
+            expected_revision: u64,
+        ) -> Result<PrivateSettingsReceipt, PrivateSettingsBackendError> {
+            let receipt = self
+                .backend
+                .put(scope, request_id, key, value, expected_revision)?;
+            if self.lose_next {
+                self.lose_next = false;
+                return Err(PrivateSettingsBackendError::OutcomeUncertain);
+            }
+            Ok(receipt)
+        }
+
+        fn lookup_receipt(
+            &mut self,
+            scope: &PrivateSettingsScope,
+            request_id: &str,
+        ) -> Result<Option<PrivateSettingsReceipt>, PrivateSettingsBackendError> {
+            self.backend.lookup_receipt(scope, request_id)
+        }
+    }
+
+    #[test]
+    fn sqlite_put_get_and_reopen_persist_scope_values_and_receipts() {
+        let database = TestDatabase::new();
+        let authorized = session("app-instance-sqlite", true);
+        let id = request_id('a');
+        {
+            let mut backend = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+            let receipt =
+                dispatch_private_settings(&authorized, &id, 6, &payload("dark", 0), &mut backend)
+                    .unwrap();
+            assert_eq!(receipt, json!({"request_id":id,"revision":1}));
+            let setting = dispatch_private_settings(
+                &authorized,
+                &request_id('b'),
+                5,
+                &json!({"key":"theme"}),
+                &mut backend,
+            )
+            .unwrap();
+            assert_eq!(setting, json!({"revision":1,"value":"dark"}));
+            let synchronous: i64 = backend
+                .connection
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 2, "SQLite FULL sync must be active");
+        }
+        let mut reopened = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+        let setting = dispatch_private_settings(
+            &authorized,
+            &request_id('c'),
+            5,
+            &json!({"key":"theme"}),
+            &mut reopened,
+        )
+        .unwrap();
+        assert_eq!(setting, json!({"revision":1,"value":"dark"}));
+        let receipt =
+            dispatch_private_settings(&authorized, &id, 6, &payload("dark", 0), &mut reopened)
+                .unwrap();
+        assert_eq!(receipt, json!({"request_id":id,"revision":1}));
+    }
+
+    #[test]
+    fn sqlite_put_uses_compare_and_swap() {
+        let database = TestDatabase::new();
+        let authorized = session("app-instance-sqlite", true);
+        let mut backend = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+        dispatch_private_settings(
+            &authorized,
+            &request_id('a'),
+            6,
+            &payload("dark", 0),
+            &mut backend,
+        )
+        .unwrap();
+        let conflict = dispatch_private_settings(
+            &authorized,
+            &request_id('b'),
+            6,
+            &payload("light", 0),
+            &mut backend,
+        );
+        assert_eq!(conflict, Err(PipeBrokerFault::Conflict));
+        let current = dispatch_private_settings(
+            &authorized,
+            &request_id('c'),
+            5,
+            &json!({"key":"theme"}),
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(current, json!({"revision":1,"value":"dark"}));
+    }
+
+    #[test]
+    fn sqlite_lost_reply_reopens_and_replays_exact_receipt() {
+        let database = TestDatabase::new();
+        let authorized = session("app-instance-sqlite", true);
+        let id = request_id('a');
+        {
+            let mut backend = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+            let mut lose_reply = LoseReplyOnce {
+                backend: &mut backend,
+                lose_next: true,
+            };
+            let first = dispatch_private_settings(
+                &authorized,
+                &id,
+                6,
+                &payload("dark", 0),
+                &mut lose_reply,
+            );
+            assert_eq!(first, Err(PipeBrokerFault::Uncertain));
+        }
+        let mut reopened = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+        let receipt =
+            dispatch_private_settings(&authorized, &id, 6, &payload("dark", 0), &mut reopened)
+                .unwrap();
+        assert_eq!(receipt, json!({"request_id":id,"revision":1}));
+        let value = dispatch_private_settings(
+            &authorized,
+            &request_id('b'),
+            5,
+            &json!({"key":"theme"}),
+            &mut reopened,
+        )
+        .unwrap();
+        assert_eq!(value, json!({"revision":1,"value":"dark"}));
+    }
+
+    #[test]
+    fn sqlite_receipt_replay_is_denied_for_a_different_instance() {
+        let database = TestDatabase::new();
+        let original = session("app-instance-original", true);
+        let other = session("app-instance-other", true);
+        let mut backend = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+        let id = request_id('a');
+        let request = payload("dark", 0);
+        dispatch_private_settings(&original, &id, 6, &request, &mut backend).unwrap();
+        let replay = dispatch_private_settings(&other, &id, 6, &request, &mut backend);
+        assert_eq!(replay, Err(PipeBrokerFault::Uncertain));
+        let value = dispatch_private_settings(
+            &other,
+            &request_id('b'),
+            5,
+            &json!({"key":"theme"}),
+            &mut backend,
+        )
+        .unwrap();
+        assert_eq!(value, json!({"revision":1,"value":"dark"}));
+    }
+
+    #[test]
+    fn sqlite_open_fails_closed_on_corrupt_database() {
+        let database = TestDatabase::new();
+        fs::write(database.path(), b"not a sqlite database").unwrap();
+        assert!(matches!(
+            SqlitePrivateSettingsBackend::open(database.path()),
+            Err(PrivateSettingsBackendError::CorruptState)
+                | Err(PrivateSettingsBackendError::BackendUnavailable)
+        ));
+    }
+
+    #[test]
+    fn settings_path_accepts_service_owned_directory_and_missing_database() {
+        let database = TestDatabase::new();
+        assert_eq!(
+            validate_settings_database_path(database.path(), true),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn settings_path_rejects_existing_file_symlink() {
+        let target = TestDatabase::new();
+        drop(SqlitePrivateSettingsBackend::open(target.path()).unwrap());
+        let link = target.path().with_extension("link.sqlite");
+        if !make_symbolic_link(target.path(), &link, false) {
+            return;
+        }
+        assert_eq!(
+            validate_settings_database_path(&link, false),
+            Err(PrivateSettingsBackendError::Denied)
+        );
+        assert_eq!(
+            SqlitePrivateSettingsBackend::open(&link).err(),
+            Some(PrivateSettingsBackendError::Denied)
+        );
+        let _ = fs::remove_file(link);
+    }
+
+    #[test]
+    fn settings_path_rejects_reparse_ancestor() {
+        let target = TestDirectory::new();
+        let link = target.path().with_extension("directory-link");
+        if !make_symbolic_link(target.path(), &link, true) {
+            return;
+        }
+        let database_path = link.join("settings.sqlite");
+        assert_eq!(
+            validate_settings_database_path(&database_path, true),
+            Err(PrivateSettingsBackendError::Denied)
+        );
+        let _ = fs::remove_dir(link);
+    }
+
+    #[test]
+    fn settings_path_rejects_symlinked_wal_sidecar() {
+        let database = TestDatabase::new();
+        drop(SqlitePrivateSettingsBackend::open(database.path()).unwrap());
+        let target = database.path().with_extension("sidecar-target");
+        fs::write(&target, b"not a wal file").unwrap();
+        let mut wal = database.path().as_os_str().to_os_string();
+        wal.push("-wal");
+        let wal = PathBuf::from(wal);
+        if !make_symbolic_link(&target, &wal, false) {
+            return;
+        }
+        assert!(matches!(
+            SqlitePrivateSettingsBackend::open(database.path()),
+            Err(PrivateSettingsBackendError::Denied)
+                | Err(PrivateSettingsBackendError::CorruptState)
+        ));
+        let _ = fs::remove_file(wal);
+        let _ = fs::remove_file(target);
+    }
+
+    #[test]
+    fn settings_path_rejects_directory_acl_granting_untrusted_write() {
+        let directory = TestDirectory::new();
+        grant_everyone_write(directory.path());
+        let database = directory.path().join("settings.sqlite");
+        assert_eq!(
+            validate_settings_database_path(&database, true),
+            Err(PrivateSettingsBackendError::Denied)
+        );
+    }
+
+    #[test]
+    fn settings_path_owner_policy_rejects_untrusted_owner_sid() {
+        let service_sid = process_user_sid(unsafe { GetCurrentProcess() }).unwrap();
+        let everyone_sid = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        assert!(trusted_settings_owner(&service_sid, &service_sid));
+        assert!(!trusted_settings_owner(&everyone_sid, &service_sid));
+        let directory = TestDirectory::new();
+        assert_eq!(
+            validate_windows_object_security(directory.path(), &everyone_sid),
+            Err(PrivateSettingsBackendError::Denied)
+        );
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1102,6 +2360,133 @@ impl CanonicalRuntimeBridge for UnavailableCanonicalRuntimeBridge {
         _deadline: Instant,
     ) -> Result<Value, PipeBrokerFault> {
         Err(PipeBrokerFault::Unavailable)
+    }
+}
+
+/// Canonical named-pipe bridge that routes private settings to the authorized
+/// host provider while leaving every other operation on the supplied Core
+/// adapter. Settings requests use the same authenticated session and request
+/// ID as the pipe frame; the payload cannot select app scope.
+///
+/// This composes the host boundary with Core's runtime bridge, but does not
+/// make the supplied catalog authority or database path production trusted.
+pub struct SettingsAwareRuntimeBridge<C, B> {
+    core: C,
+    settings: B,
+}
+
+impl<C, B> SettingsAwareRuntimeBridge<C, B> {
+    pub fn new(core: C, settings: B) -> Self {
+        Self { core, settings }
+    }
+
+    pub fn core(&self) -> &C {
+        &self.core
+    }
+
+    pub fn settings(&self) -> &B {
+        &self.settings
+    }
+
+    pub fn settings_mut(&mut self) -> &mut B {
+        &mut self.settings
+    }
+}
+
+impl<C> SettingsAwareRuntimeBridge<C, SqlitePrivateSettingsBackend> {
+    /// Open the persistent Windows settings provider and compose it with the
+    /// Core runtime adapter. The database path is trusted service
+    /// configuration and must be protected by the service deployment.
+    pub fn open_sqlite(
+        core: C,
+        database_path: impl AsRef<Path>,
+    ) -> Result<Self, PrivateSettingsBackendError> {
+        SqlitePrivateSettingsBackend::open(database_path).map(|settings| Self { core, settings })
+    }
+}
+
+pub enum SettingsAwareBrokerRequest<R, C> {
+    PrivateSettings {
+        request_id: String,
+        operation: u32,
+        payload: Value,
+    },
+    Core {
+        context: C,
+        request: R,
+    },
+}
+
+impl<C, B> CanonicalRuntimeBridge for SettingsAwareRuntimeBridge<C, B>
+where
+    C: CanonicalRuntimeBridge,
+    B: PrivateSettingsBackend,
+{
+    type RuntimeContext = AuthorizedWindowsSession;
+    type BrokerRequest = SettingsAwareBrokerRequest<C::BrokerRequest, C::RuntimeContext>;
+
+    fn context_for(
+        &mut self,
+        session: &AuthorizedWindowsSession,
+    ) -> Result<Self::RuntimeContext, PipeBrokerFault> {
+        session.validate().map_err(|_| PipeBrokerFault::Denied)?;
+        Ok(session.clone())
+    }
+
+    fn request_for(
+        &mut self,
+        session: &Self::RuntimeContext,
+        request_id: &str,
+        operation: u32,
+        payload: &Value,
+        deadline: Instant,
+    ) -> Result<Self::BrokerRequest, PipeBrokerFault> {
+        if Instant::now() >= deadline {
+            return Err(PipeBrokerFault::Unavailable);
+        }
+        if matches!(operation, 5 | 6) {
+            return Ok(SettingsAwareBrokerRequest::PrivateSettings {
+                request_id: request_id.to_owned(),
+                operation,
+                payload: payload.clone(),
+            });
+        }
+        let context = self.core.context_for(session)?;
+        let request = self
+            .core
+            .request_for(&context, request_id, operation, payload, deadline)?;
+        Ok(SettingsAwareBrokerRequest::Core { context, request })
+    }
+
+    fn dispatch(
+        &mut self,
+        session: &Self::RuntimeContext,
+        request: &Self::BrokerRequest,
+        deadline: Instant,
+    ) -> Result<Value, PipeBrokerFault> {
+        if Instant::now() >= deadline {
+            return Err(PipeBrokerFault::Unavailable);
+        }
+        let result = match request {
+            SettingsAwareBrokerRequest::PrivateSettings {
+                request_id,
+                operation,
+                payload,
+            } => dispatch_private_settings(
+                session,
+                request_id,
+                *operation,
+                payload,
+                &mut self.settings,
+            ),
+            SettingsAwareBrokerRequest::Core { context, request } => {
+                self.core.dispatch(context, request, deadline)
+            }
+        }?;
+        if Instant::now() >= deadline {
+            return Err(PipeBrokerFault::Unavailable);
+        }
+        Ok(result)
     }
 }
 

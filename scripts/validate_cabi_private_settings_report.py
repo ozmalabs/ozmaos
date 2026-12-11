@@ -231,18 +231,88 @@ def validate(report_path: Path) -> None:
     ]
     forced_status = report.get("forced_kernel_status", {})
     negative = forced_status.get("negative_case")
-    if negative is None:
+    mapping_ready = forced_status.get("mapping_bootstrap", {}) if negative is None else {}
+    if mapping_ready:
+        descriptor = mapping_ready.get("sdk_descriptor", {})
+        expected_path = (
+            "signed app operation 31 -> OFFER/SELECT/CONFIRM/READY with a synthetic broker-session responder -> "
+            "shared READY gate -> operation 30 -> DevelopmentKernelQuicStatusSource -> candidate QUIC status peer; "
+            "no carrier negotiation"
+        )
+        if (
+            forced_status.get("runtime_path") != expected_path
+            or mapping_ready.get("operation") != 31
+            or mapping_ready.get("records") != ["OFFER", "SELECT", "CONFIRM", "READY"]
+            or mapping_ready.get("ready_reached") is not True
+            or mapping_ready.get("status_read_operation") != 30
+            or mapping_ready.get("status_delivered_after_ready") is not True
+            or mapping_ready.get("channel") != "synthetic responder over the signed app's actual broker session"
+            or mapping_ready.get("carrier_negotiation") is not False
+            or descriptor.get("path") != "status-mapping-descriptor-v1.json"
+            or descriptor.get("sha256") != "b78f7dc40b6d5ee98f3bf57a29e9760c2cac2bd55e0d8b4c7353aad8d0f108b4"
+            or "synthetic broker responder exchanges control records; no real carrier negotiation was exercised" not in forced_status.get("limitations", [])
+        ):
+            raise ValueError("mapping READY report omits or overstates synthetic control-exchange evidence")
+        descriptor_path = bundle_file(root, descriptor["path"], "SDK status mapping descriptor")
+        if sha256(descriptor_path) != descriptor["sha256"]:
+            raise ValueError("retained SDK status mapping descriptor digest changed")
+        markers.extend((
+            "ozmaos-app-e2e: settings, OzmaFS, FS7 collaboration and denial checks passed",
+            f"ozmaos-2b-mapping-protocol descriptor_sha256={descriptor['sha256']} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true",
+            "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none",
+            "ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19",
+        ))
+        sequence_markers = markers[-3:]
+        positions = [log.find(marker) for marker in sequence_markers]
+        if any(position < 0 for position in positions) or positions != sorted(positions):
+            raise ValueError("mapping READY and subsequent StatusRead guest markers are out of order")
+        peer_log_path = bundle_file(root, "2b-status-peer-qemu.log", "peer_log")
+        peer_log = peer_log_path.read_text(encoding="utf-8", errors="replace")
+        if (
+            sha256(peer_log_path) != forced_status.get("peer_log_sha256")
+            or "status_peer_handshake=passed request_index=1" not in peer_log
+            or "status_peer_request_validated=passed request_index=1" not in peer_log
+            or "status_peer_response_sent=passed request_index=3" not in peer_log
+        ):
+            raise ValueError("mapping READY status peer delivery evidence is incomplete")
+        auth_artifacts = mapping_ready.get("authorization_artifacts")
+        if not isinstance(auth_artifacts, dict) or set(auth_artifacts) != {
+            "signed_app_manifest", "signed_app_envelope", "app_catalog",
+        }:
+            raise ValueError("mapping READY authorization artifacts are incomplete")
+        loaded = {}
+        for name, record in auth_artifacts.items():
+            path = bundle_file(root, record.get("path", ""), name)
+            if sha256(path) != record.get("sha256"):
+                raise ValueError(f"mapping READY authorization artifact changed: {name}")
+            loaded[name] = path
+        app_manifest = json.loads(loaded["signed_app_manifest"].read_text(encoding="utf-8"))
+        envelope = json.loads(loaded["signed_app_envelope"].read_text(encoding="utf-8"))
+        envelope_manifest = json.loads(bytes(envelope["manifest_bytes"]).decode("utf-8"))
+        catalog = json.loads(loaded["app_catalog"].read_text(encoding="utf-8"))
+        app_entry = next((entry for entry in catalog.get("apps", []) if entry.get("app_id") == "org.ozmaos.qemu-broker-e2e"), None)
+        if (
+            envelope_manifest != app_manifest
+            or "org.ozma.mapping.bootstrap" not in app_manifest.get("required_capabilities", [])
+            or app_entry is None
+            or "mapping_bootstrap" not in app_entry.get("allowed_operations", [])
+            or "status_read" not in app_entry.get("allowed_operations", [])
+            or app_entry.get("manifest") != envelope
+        ):
+            raise ValueError("signed app catalog did not authorize mapping and subsequent status operations")
+    if negative is None and not mapping_ready:
         markers.extend((
             "ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied",
             "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed",
         ))
-    else:
+    elif negative is not None:
         case = negative.get("case")
         fault = negative.get("expected_typed_fault")
         expected_cases = {
             "unauthorized-profile": ("denied", "no_connection", "broker_profile_authorization"),
             "unauthorized-subscription": ("denied", "no_connection", "session_capability_authorization"),
             "unavailable-kernel": ("backend_unavailable", "no_connection", "authenticated_source_unavailable"),
+            "mapping-no-common-profile": ("denied", "no_connection", "mapping_peer_no_common_profile_before_ready"),
             "wrong-pin": ("backend_unavailable", "connection_attempted_no_status_stream", "authenticated_lease"),
             "wrong-identity": ("denied", "authenticated_handshake_no_status_stream", "authenticated_lease"),
             "revoked-pin": ("backend_unavailable", "authenticated_handshake_no_status_stream", "authenticated_lease"),
@@ -269,6 +339,70 @@ def validate(report_path: Path) -> None:
             if (sha256(peer_log_path) != forced_status.get("peer_log_sha256")
                     or "status_peer_no_connection=passed" not in peer_log_path.read_text(encoding="utf-8", errors="replace")):
                 raise ValueError("unavailable-kernel peer observed a connection or its log changed")
+        if case == "mapping-no-common-profile":
+            mapping = forced_status.get("mapping_bootstrap", {})
+            descriptor = mapping.get("sdk_descriptor", {})
+            if (
+                forced_status.get("runtime_path") != (
+                    "app Unix broker operation 31 -> catalog/session authorization -> "
+                    "MappingBootstrapBrokerService (synthetic peer no-common-profile before READY); "
+                    "operation 30 -> shared session READY gate denied before forced status source"
+                )
+                or mapping.get("operation") != 31
+                or mapping.get("peer_response") != "NO_COMMON_PROFILE"
+                or mapping.get("ready_reached") is not False
+                or mapping.get("payload_activation") is not False
+                or mapping.get("status_read_denied_before_source") is not True
+                or "synthetic peer" not in mapping.get("channel", "")
+                or descriptor.get("path") != "status-mapping-descriptor-v1.json"
+                or descriptor.get("sha256") != "b78f7dc40b6d5ee98f3bf57a29e9760c2cac2bd55e0d8b4c7353aad8d0f108b4"
+            ):
+                raise ValueError("mapping-bootstrap report overstates or omits NO_COMMON_PROFILE evidence")
+            descriptor_path = bundle_file(root, descriptor["path"], "SDK status mapping descriptor")
+            if sha256(descriptor_path) != descriptor["sha256"]:
+                raise ValueError("retained SDK status mapping descriptor digest changed")
+            sdk_descriptor_digest = sha256(descriptor_path)
+            markers.append(
+                "ozmaos-2b-mapping-no-common-profile "
+                f"descriptor_sha256={sdk_descriptor_digest} "
+                "peer_response=NO_COMMON_PROFILE ready=false payload=none"
+            )
+            peer_log_path = bundle_file(root, "2b-status-peer-qemu.log", "peer_log")
+            if (
+                sha256(peer_log_path) != forced_status.get("peer_log_sha256")
+                or "status_peer_no_connection=passed" not in peer_log_path.read_text(encoding="utf-8", errors="replace")
+                or "status_peer_handshake=passed" in peer_log_path.read_text(encoding="utf-8", errors="replace")
+                or "status_peer_request_validated=" in peer_log_path.read_text(encoding="utf-8", errors="replace")
+            ):
+                raise ValueError("mapping no-common-profile reached the status peer or peer evidence changed")
+            if negative.get("requested_profile") != "org.ozma.indicators/1":
+                raise ValueError("mapping no-common-profile did not request the bound status profile")
+            auth_artifacts = negative.get("authorization_artifacts")
+            if not isinstance(auth_artifacts, dict) or set(auth_artifacts) != {
+                "signed_app_manifest", "signed_app_envelope", "app_catalog",
+            }:
+                raise ValueError("mapping authorization artifacts are incomplete")
+            loaded = {}
+            for name, record in auth_artifacts.items():
+                if not isinstance(record, dict) or set(record) != {"path", "sha256"}:
+                    raise ValueError(f"invalid mapping authorization artifact record: {name}")
+                path = bundle_file(root, record["path"], name)
+                if sha256(path) != record["sha256"]:
+                    raise ValueError(f"mapping authorization artifact is missing or changed: {name}")
+                loaded[name] = path
+            app_manifest = json.loads(loaded["signed_app_manifest"].read_text(encoding="utf-8"))
+            envelope = json.loads(loaded["signed_app_envelope"].read_text(encoding="utf-8"))
+            envelope_manifest = json.loads(bytes(envelope["manifest_bytes"]).decode("utf-8"))
+            catalog = json.loads(loaded["app_catalog"].read_text(encoding="utf-8"))
+            app_entry = next((entry for entry in catalog.get("apps", []) if entry.get("app_id") == "org.ozmaos.qemu-broker-e2e"), None)
+            if (
+                envelope_manifest != app_manifest
+                or "org.ozma.mapping.bootstrap" not in app_manifest.get("required_capabilities", [])
+                or app_entry is None
+                or "mapping_bootstrap" not in app_entry.get("allowed_operations", [])
+                or app_entry.get("manifest") != envelope
+            ):
+                raise ValueError("signed app catalog did not authorize MappingBootstrap operation 31")
         if case == "unauthorized-subscription":
             if negative.get("requested_profile") != "org.ozma.indicators/1":
                 raise ValueError("unauthorized-subscription must request the authorized profile")

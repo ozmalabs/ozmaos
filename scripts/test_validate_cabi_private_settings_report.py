@@ -250,6 +250,190 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
             report_path.write_text(json.dumps(report), encoding="utf-8")
             validate(report_path)
 
+    def test_signed_app_mapping_no_common_profile_report_binds_descriptor_and_no_peer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            descriptor_bytes = (
+                Path(__file__).resolve().parents[1]
+                / "sdk/c-abi/contracts/status-mapping-descriptor-v1.json"
+            ).read_bytes()
+            descriptor_path = root / "status-mapping-descriptor-v1.json"
+            descriptor_path.write_bytes(descriptor_bytes)
+            peer_log = root / "2b-status-peer-qemu.log"
+            peer_log.write_text("status_peer_no_connection=passed\n")
+            manifest = {
+                "manifest_version": 1,
+                "app_id": "org.ozmaos.qemu-broker-e2e",
+                "required_capabilities": [
+                    "org.ozma.status.read", "org.ozma.mapping.bootstrap",
+                ],
+            }
+            manifest_path = root / "app-manifest.json"
+            manifest_path.write_text(json.dumps(manifest, separators=(",", ":")))
+            envelope = {
+                "manifest_bytes": list(json.dumps(manifest, separators=(",", ":")).encode()),
+            }
+            envelope_path = root / "app-envelope.json"
+            envelope_path.write_text(json.dumps(envelope, separators=(",", ":")))
+            catalog = {
+                "apps": [{
+                    "app_id": manifest["app_id"],
+                    "manifest": envelope,
+                    "allowed_operations": ["mapping_bootstrap", "status_read"],
+                }],
+            }
+            catalog_path = root / "apps-v1.json"
+            catalog_path.write_text(json.dumps(catalog, separators=(",", ":")))
+
+            def record(path: Path) -> dict[str, str]:
+                return {
+                    "path": str(path.relative_to(root)),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+
+            descriptor_sha256 = hashlib.sha256(descriptor_bytes).hexdigest()
+            report["forced_kernel_status"] = {
+                "runtime_path": (
+                    "app Unix broker operation 31 -> catalog/session authorization -> "
+                    "MappingBootstrapBrokerService (synthetic peer no-common-profile before READY); "
+                    "operation 30 -> shared session READY gate denied before forced status source"
+                ),
+                "peer_log_sha256": record(peer_log)["sha256"],
+                "mapping_bootstrap": {
+                    "operation": 31,
+                    "peer_response": "NO_COMMON_PROFILE",
+                    "ready_reached": False,
+                    "payload_activation": False,
+                    "sdk_descriptor": {
+                        "path": descriptor_path.name,
+                        "sha256": descriptor_sha256,
+                    },
+                    "status_read_denied_before_source": True,
+                    "channel": "synthetic peer exchange through signed-app session",
+                },
+                "negative_case": {
+                    "case": "mapping-no-common-profile",
+                    "expected_typed_fault": "denied",
+                    "failure_stage": "mapping_peer_no_common_profile_before_ready",
+                    "payload_delivered": False,
+                    "fallback_provider_accessed": False,
+                    "network_ping_readiness": "passed",
+                    "peer_expectation": "no_connection",
+                    "requested_profile": "org.ozma.indicators/1",
+                    "authorization_artifacts": {
+                        "signed_app_manifest": record(manifest_path),
+                        "signed_app_envelope": record(envelope_path),
+                        "app_catalog": record(catalog_path),
+                    },
+                },
+            }
+            log_path = root / report["guest_log"]["path"]
+            log_path.write_text(
+                log_path.read_text(encoding="utf-8")
+                + f"ozmaos-2b-mapping-no-common-profile descriptor_sha256={descriptor_sha256} "
+                + "peer_response=NO_COMMON_PROFILE ready=false payload=none\n"
+                + "ozmaos-2b-app-status-denied case=mapping-no-common-profile fault=denied payload=none\n"
+            )
+            report["guest_log"]["sha256"] = hashlib.sha256(log_path.read_bytes()).hexdigest()
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            validate(report_path)
+
+    def test_signed_app_mapping_ready_requires_synthetic_disclosure_and_status_peer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            descriptor = (
+                Path(__file__).resolve().parents[1]
+                / "sdk/c-abi/contracts/status-mapping-descriptor-v1.json"
+            ).read_bytes()
+            descriptor_path = root / "status-mapping-descriptor-v1.json"
+            descriptor_path.write_bytes(descriptor)
+            peer = root / "2b-status-peer-qemu.log"
+            peer.write_text(
+                "status_peer_handshake=passed request_index=1\n"
+                "status_peer_request_validated=passed request_index=1\n"
+                "status_peer_response_sent=passed request_index=3\n"
+            )
+            manifest = {
+                "manifest_version": 1,
+                "app_id": "org.ozmaos.qemu-broker-e2e",
+                "required_capabilities": ["org.ozma.status.read", "org.ozma.mapping.bootstrap"],
+            }
+            manifest_path = root / "app-manifest.json"
+            manifest_path.write_text(json.dumps(manifest, separators=(",", ":")))
+            envelope = {"manifest_bytes": list(json.dumps(manifest, separators=(",", ":")).encode())}
+            envelope_path = root / "app-envelope.json"
+            envelope_path.write_text(json.dumps(envelope, separators=(",", ":")))
+            catalog = {"apps": [{
+                "app_id": manifest["app_id"],
+                "manifest": envelope,
+                "allowed_operations": ["mapping_bootstrap", "status_read"],
+            }]}
+            catalog_path = root / "apps-v1.json"
+            catalog_path.write_text(json.dumps(catalog, separators=(",", ":")))
+
+            def artifact(path: Path) -> dict[str, str]:
+                return {"path": str(path.relative_to(root)), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+            descriptor_digest = hashlib.sha256(descriptor).hexdigest()
+            report["forced_kernel_status"] = {
+                "runtime_path": (
+                    "signed app operation 31 -> OFFER/SELECT/CONFIRM/READY with a synthetic broker-session responder -> "
+                    "shared READY gate -> operation 30 -> DevelopmentKernelQuicStatusSource -> candidate QUIC status peer; "
+                    "no carrier negotiation"
+                ),
+                "peer_log_sha256": artifact(peer)["sha256"],
+                "mapping_bootstrap": {
+                    "operation": 31,
+                    "records": ["OFFER", "SELECT", "CONFIRM", "READY"],
+                    "ready_reached": True,
+                    "status_read_operation": 30,
+                    "status_delivered_after_ready": True,
+                    "sdk_descriptor": {"path": descriptor_path.name, "sha256": descriptor_digest},
+                    "channel": "synthetic responder over the signed app's actual broker session",
+                    "carrier_negotiation": False,
+                    "authorization_artifacts": {
+                        "signed_app_manifest": artifact(manifest_path),
+                        "signed_app_envelope": artifact(envelope_path),
+                        "app_catalog": artifact(catalog_path),
+                    },
+                },
+                "limitations": ["synthetic broker responder exchanges control records; no real carrier negotiation was exercised"],
+            }
+            log = root / report["guest_log"]["path"]
+            log.write_text(
+                log.read_text(encoding="utf-8")
+                + "ozmaos-app-e2e: settings, OzmaFS, FS7 collaboration and denial checks passed\n"
+                + f"ozmaos-2b-mapping-protocol descriptor_sha256={descriptor_digest} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true\n"
+                + "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none\n"
+                + "ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19\n"
+            )
+            report["guest_log"]["sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            validate(report_path)
+
+            report["forced_kernel_status"]["mapping_bootstrap"]["carrier_negotiation"] = True
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "mapping READY report"):
+                validate(report_path)
+
+            report["forced_kernel_status"]["mapping_bootstrap"]["carrier_negotiation"] = False
+            log.write_text(
+                "ozmaos-app-e2e: settings, OzmaFS, FS7 collaboration and denial checks passed\n"
+                + "ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19\n"
+                + "ozmaos-2b-mapping-protocol descriptor_sha256="
+                + descriptor_digest
+                + " records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true\n"
+                + "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none\n"
+            )
+            report["guest_log"]["sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "out of order"):
+                validate(report_path)
+
     def test_parent_directory_symlink_cannot_escape_bundle(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "bundle"

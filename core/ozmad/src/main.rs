@@ -239,6 +239,7 @@ enum ForcedKernelStatusMode {
     Unavailable,
     Kernel { policy_path: std::path::PathBuf },
     KernelUnavailable { policy_path: std::path::PathBuf },
+    KernelMappingTest { policy_path: std::path::PathBuf },
 }
 
 fn read_forced_kernel_status_mode(
@@ -333,9 +334,17 @@ fn read_forced_kernel_status_mode(
                 )
             })?,
         }),
+        "kernel-mapping-test" => Ok(ForcedKernelStatusMode::KernelMappingTest {
+            policy_path: config.policy_path.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "kernel-mapping-test mode requires a root-owned policy_path",
+                )
+            })?,
+        }),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "forced status mode must be unavailable, kernel, or kernel-unavailable",
+            "forced status mode must be unavailable, kernel, kernel-unavailable, or kernel-mapping-test",
         )),
     }
 }
@@ -1928,6 +1937,9 @@ fn run_supervisor() -> io::Result<()> {
                     }
                 }
             };
+            let mut mapped_status_handler: Option<
+                Box<dyn ozmad::broker::RequestHandler<ozmad::broker_runtime::RuntimeContext>>,
+            > = None;
             if let ForcedKernelStatusMode::Kernel { policy_path } = forced_status_mode {
                 // Never retain the ordinary provider while forced mode is
                 // selected; only a successfully composed kernel handler may
@@ -1978,6 +1990,28 @@ fn run_supervisor() -> io::Result<()> {
                     }
                     Err(error) => eprintln!(
                         "ozmad-broker: forced kernel unavailable-source handler unavailable: {error:?}"
+                    ),
+                }
+                #[cfg(not(all(feature = "kernel-quic-helper", target_os = "linux")))]
+                let _ = policy_path;
+                eprintln!(
+                    "ozmad-broker: forced kernel status selected; userspace fallback is disabled"
+                );
+            } else if let ForcedKernelStatusMode::KernelMappingTest { policy_path } =
+                forced_status_mode
+            {
+                status_handler = None;
+                #[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+                match ozmad::broker_runtime::load_development_mapped_kernel_status_handler(
+                    policy_path,
+                    unsafe { libc::geteuid() },
+                ) {
+                    Ok(handler) => {
+                        eprintln!("ozmad-broker: forced kernel mapping-gated status handler installed (development-only)");
+                        mapped_status_handler = Some(Box::new(handler));
+                    }
+                    Err(error) => eprintln!(
+                        "ozmad-broker: forced kernel mapping-gated status handler unavailable: {error:?}"
                     ),
                 }
                 #[cfg(not(all(feature = "kernel-quic-helper", target_os = "linux")))]
@@ -2046,14 +2080,17 @@ fn run_supervisor() -> io::Result<()> {
             // sessions while leaving the health listener alive.
             let mut app_host = match ozmad::runtime_app_host::RuntimeAppHost::<
                 ozmad::runtime_app_host::CatalogLaunchPolicy,
-            >::load_system_with_provider_capabilities_and_services_deferred(
+            >::load_system_with_provider_capabilities_and_services_deferred_and_mapping(
                 sessions.clone(),
-                native_backend_selected && admission.is_some(),
-                log_store.is_some(),
-                collaboration_capabilities_ready,
-                generation_manager.is_some(),
-                status_handler.is_some(),
-                public_http_handler.is_some(),
+                ozmad::runtime_app_host::ProviderCapabilities {
+                    workload: native_backend_selected && admission.is_some(),
+                    log: log_store.is_some(),
+                    collaboration: collaboration_capabilities_ready,
+                    generation_management: generation_manager.is_some(),
+                    status: status_handler.is_some() || mapped_status_handler.is_some(),
+                    public_http: public_http_handler.is_some(),
+                    mapping_bootstrap: mapped_status_handler.is_some(),
+                },
             )
             {
                 Ok(host) => host,
@@ -2126,6 +2163,11 @@ fn run_supervisor() -> io::Result<()> {
                     generation_manager: generation_manager.as_mut(),
                     generation_policy: generation_policy.as_ref().map(|policy| {
                         policy as &dyn ozmad::broker_services::GenerationManagementAccessPolicy<
+                            ozmad::broker_runtime::RuntimeContext,
+                        >
+                    }),
+                    mapped_status_handler: mapped_status_handler.as_mut().map(|handler| {
+                        handler.as_mut() as &mut dyn ozmad::broker::RequestHandler<
                             ozmad::broker_runtime::RuntimeContext,
                         >
                     }),

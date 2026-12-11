@@ -55,6 +55,8 @@ echo '== Validate provisional 2K kernel/module/helper payload manifest =='
 python3 -m unittest scripts/test_kernel_payload_manifest.py -v
 echo '== Validate closed provisional 2K module-load/ABI probe report =='
 python3 -m unittest scripts/test_kernel_module_probe_report.py -v
+echo '== Validate provisional 2K image/module report linkage =='
+python3 -m unittest discover -s scripts -p 'test_kernel_image_module_link_report.py' -v
 
 echo '== Validate pinned generation-management contract and handoff vector =='
 python3 scripts/validate-generation-management-contract.py

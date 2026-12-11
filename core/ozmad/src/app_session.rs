@@ -865,6 +865,24 @@ mod tests {
     }
 
     #[test]
+    fn mapping_bootstrap_session_grant_does_not_imply_status_read() {
+        let peer = peer();
+        let mut registry = SessionRegistry::default();
+        registry
+            .bind_verified(peer, context(), vec![Operation::MappingBootstrap])
+            .unwrap();
+        assert_eq!(
+            registry.authorize(peer, &request(Operation::MappingBootstrap)),
+            Ok(context())
+        );
+        assert_eq!(
+            registry.authorize(peer, &request(Operation::StatusRead)),
+            Err(BrokerFault::Denied),
+            "MappingBootstrap grant must not authorize StatusRead"
+        );
+    }
+
+    #[test]
     fn disabling_recovery_authority_affects_every_clone() {
         let authority = SessionAuthority::new(SessionRegistry::default());
         let clone = authority.clone();
