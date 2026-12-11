@@ -326,9 +326,13 @@ Parquet projection, translation reports, multi-process host policy, or
 durability qualification; `WAL` and `synchronous=FULL` are configuration only.
 The Rust adapter requires an existing effective-user-owned `0700` parent,
 creates a `0600` database, rejects exposed files and symlinked database/parent
-paths, uses SQLite's `NOFOLLOW` open flag, and verifies WAL/SHM sidecars. A
-`SqliteItemStore` is a single connection handle; it provides no writer lease,
-cross-process authority, or distributed fencing. A subprocess test commits a
+paths, uses SQLite's `NOFOLLOW` open flag, and verifies WAL/SHM sidecars. Each
+`SqliteItemStore` acquires an exclusive nonblocking `flock` on a private
+`0600` sidecar for its lifetime, so cooperating daemon processes fail closed
+when another process owns that database. SQLite transaction locking remains
+the commit mechanism; this host-local advisory lease does not authorize
+noncooperating clients, defend against a hostile same-UID process, or provide
+distributed fencing. A subprocess test commits a
 write and exits before returning the reply; reopening verifies the complete
 head and original receipt and replays the exact request. This covers termination
 after a completed SQLite commit on the tested local filesystem. It does not

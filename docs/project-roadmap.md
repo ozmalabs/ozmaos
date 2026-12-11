@@ -58,7 +58,12 @@ remain in scope.
    Core because the wire-vector validator still expected only operations
    30–32. The validator now recognizes canonical ABI 1.11 operations 32–34
    and regenerates their header projections; direct validation passes.
-   Hosted rerun is pending. Do not claim the branch green.
+   Run `48707610986` on `2c9c928` failed earlier in Core local checks: the
+   checked-in Core Edge provenance pinned an old family-matrix digest. That
+   digest has been regenerated and its deterministic renderer check passes.
+   The failure occurred before Core Edge QEMU and the newly wired QUIC QEMU
+   step, so neither hosted evidence path ran. A hosted rerun is pending; do not
+   claim the branch green.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
@@ -197,6 +202,11 @@ appliance boot with arbitrary provisional kernel/Core/BusyBox inputs and emits
 a separate closed report. The local report proves only the Core appliance
 base boot; OCI is unsupported and accelerator/storage backends remain unknown.
 CI now runs and uploads this base-only Edge bundle; hosted evidence is pending.
+Hosted run `48707610986` failed before the QEMU Edge step because the checked-in
+declaration provenance retained an old family-matrix digest after the matrix
+changed. The provenance file has been regenerated from the current profile,
+capability manifest, and matrix; static renderer check passes, and hosted rerun
+is pending.
 The `family-core-hypervisor` probe now launches a generic Linux guest directly
 under QEMU/KVM, observes boot/pause/resume/quit, and reopens a local lifecycle
 journal while checking the guest process identity. Its closed report binds the

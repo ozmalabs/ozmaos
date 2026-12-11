@@ -30,6 +30,9 @@ runtime-conformance and profile-hardware-conformance as required future
 evidence.
 
 The `Rust Core` workflow runs this same wrapper with its provisional kernel,
-static Core, and BusyBox inputs and uploads the closed report bundle. No hosted
-run containing this step has completed yet; the retained report above is local
-QEMU evidence.
+static Core, and BusyBox inputs and uploads the closed report bundle. Hosted run
+`48707610986` reached the Core checks but failed before the Edge QEMU step:
+the checked-in declaration provenance still contained an older family-matrix
+digest. The declaration report has been regenerated from the current profile,
+capability manifest, and matrix. The retained report above remains local QEMU
+evidence; hosted Edge execution is pending.

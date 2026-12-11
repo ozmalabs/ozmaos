@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -66,6 +67,10 @@ pub trait ItemStoreProvider {
 pub struct SqliteItemStore {
     connection: Connection,
     incarnation: String,
+    // Keep the cross-process writer lease alive for this handle's lifetime.
+    // SQLite still supplies transaction locking; this lease prevents two
+    // daemon instances from both claiming the same provider configuration.
+    _writer_lock: File,
 }
 
 #[derive(Debug, Clone)]
@@ -449,6 +454,7 @@ impl SqliteOpenLeaseManager {
 impl SqliteItemStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = prepare_private_database_path(path.as_ref())?;
+        let writer_lock = acquire_sqlite_writer_lock(&path)?;
         let incarnation = random_incarnation()?;
         let connection = Connection::open_with_flags(
             &path,
@@ -517,6 +523,7 @@ impl SqliteItemStore {
         Ok(Self {
             connection,
             incarnation,
+            _writer_lock: writer_lock,
         })
     }
 
@@ -1391,6 +1398,60 @@ fn prepare_private_database_path(path: &Path) -> Result<PathBuf, StoreError> {
     }
     validate_sqlite_sidecars(&database)?;
     Ok(database)
+}
+
+/// Acquire one process-wide writer lease for a configured SQLite store.
+/// SQLite serializes transactions, but by itself it allows separate daemon
+/// processes to compete for the same store while each maintains independent
+/// process-local lease state. The stable lock inode coordinates those daemon
+/// instances; dropping the returned descriptor releases the lease.
+fn acquire_sqlite_writer_lock(database: &Path) -> Result<File, StoreError> {
+    let name = database
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or(StoreError::Invalid(
+            "SQLite database path needs a file name",
+        ))?;
+    let mut lock_name = name.to_os_string();
+    lock_name.push(".writer-lock");
+    let lock_path = database.with_file_name(lock_name);
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&lock_path)?,
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o7777 != 0o600
+    {
+        return Err(StoreError::Invalid(
+            "SQLite writer lock must be a singly-linked owned private regular file",
+        ));
+    }
+    // SAFETY: `file` owns a valid descriptor for the lock inode. LOCK_NB
+    // makes contention a typed fail-closed open error instead of a hang.
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            return Err(StoreError::Invalid("SQLite provider already has a writer"));
+        }
+        return Err(error.into());
+    }
+    Ok(file)
 }
 
 fn validate_private_database_file(file: &File) -> Result<(), StoreError> {
