@@ -73,7 +73,14 @@ remain in scope.
    `chunks_exact` decode. The scaffold now documents narrow dead-code allowances
    until runtime composition and decodes fixed-width pin pairs without that
    lint; formatting and workspace Clippy pass locally.
-   Hosted rerun is pending; do not claim the branch green.
+   Run `48711005119` on `698668b` completed with failure in the independent-peer
+   QUIC QEMU step: the runner assumed `inputs/runtime-libraries/lib` existed,
+   while the candidate package may place the loader closure under `lib64`. Its
+   Windows/macOS SDK and family jobs passed. The runner now copies either
+   layout and rejects a package with neither. Run `48711760446` on `ff8d350`
+   remains in progress; its Core result will still exercise the pre-fix runner.
+   Do not claim the branch green. Capture Core Edge and QUIC interop outcomes
+   and rerun CI after the packaging fix is committed.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
@@ -116,10 +123,20 @@ remain in scope.
    API. `KernelQuicConnectionLease` binds trusted app/status scope to a Linux
    socket cookie with a one-second lease and fail-closed revocation freshness.
    The optional Linux `kernel-quic-helper` FFI connector translates helper
-   output, and its default revocation authority denies issuance. Remaining work
-   is runtime socket creation/ownership, a live revocation feed, authenticated
-   server-role handling, helper linkage, and composition with broker
-   `StatusRead`; keep the broker fail-closed until that path is real. Hosted run `48695794265` on commit
+   output, and its default revocation authority denies issuance. The current
+   uncommitted source draft now creates a candidate socket, authenticates and
+   leases that same socket, and reads a bounded `StatusRead` response through
+   it under an explicit root-owned development policy with a test revocation
+   fixture. Its feature-gated Linux library check and Clippy pass, but it is
+   not wired into `ozmad` runtime configuration or hosted CI. It uses one IPv4
+   endpoint and client role only. A final pre-delivery hook now rechecks the
+   socket lease and fixture revocation with a refreshed Unix clock, rejecting
+   clock rollback. The candidate UAPI confirms the stream/datagram flags. A
+   residual revocation race remains between the final fixture check and
+   delivery because the fixture provides no lock or permit semantics. Live
+   revocation authority, authenticated server-role handling, robust authority
+   synchronization, helper linkage in the runtime image, and runtime
+   integration remain open; keep the default broker fail-closed. Hosted run `48695794265` on commit
    `70f50c0` passed the Core lane and uploaded the closed candidate report
    (SHA-256 `640c8096f956478abba03670d496346199ad536eb0451787c4bcfa69b153b06c`,
    `qualification=none`). Keep peer trust, production provenance, and
@@ -775,8 +792,16 @@ synthetic appraisal/authority and physical durability remain unqualified.
   `MeshLocalAdmission` for use-time checks. Host tests cover route isolation,
   config safety, signature/identity/expiry/revocation failures, and the existing
   submit/get/stop saga. Production `main` still supplies no mesh handler because
-  it lacks a mesh lease coordinator and trusted observation source. The local
-  pins do not establish authority provenance or revocation-feed transport.
+  it lacks a mesh lease coordinator and trusted runtime observation source.
+  Signed observation verification and persistence exist in
+  `ResourceObservationIngestor`, but runtime integration needs one ownership
+  path for the durable resource graph: the ingestor and `LocalLeaseCoordinator`
+  currently own separate graph handles, so adding a second live writer risks
+  journal contention and inconsistent placement state. Make graph ownership
+  shareable or add one coordinator that serializes observation ingest and lease
+  operations before wiring a development source. Until then mesh workload
+  runtime stays unavailable. The local pins do not establish authority
+  provenance or revocation-feed transport.
 - The 3B settings-continuity QEMU slice now runs a signed app through status
   read, seeded private settings, a trial-B write whose reply is left unread,
   fallback-A read and exact receipt replay, and a recovery read. Continuity

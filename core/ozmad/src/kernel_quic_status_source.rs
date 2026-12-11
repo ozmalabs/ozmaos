@@ -1,0 +1,652 @@
+//! Context-bound forced-kernel status source.
+//!
+//! The default source is unavailable. A positive development source is only
+//! constructed by loading an explicitly development-only, root-owned policy
+//! that pins a QUIC endpoint, TLS name, SPKI and expiring test revocation
+//! fixture. It opens one kernel QUIC socket per StatusRead, leases that exact
+//! socket after the authenticated helper handshake, and reads one bounded
+//! status response from a bidirectional QUIC stream.
+
+use crate::app_session::AppSessionContext;
+use crate::broker::BrokerFault;
+use crate::forced_kernel_status::StatusBinding;
+use crate::forced_kernel_status_broker::ForcedKernelStatusSource;
+use crate::status_broker::StatusSnapshot;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnavailableKernelQuicStatusSource;
+
+impl ForcedKernelStatusSource<AppSessionContext> for UnavailableKernelQuicStatusSource {
+    fn snapshot_for(
+        &mut self,
+        _: &AppSessionContext,
+        _: &StatusBinding,
+        _: Option<&crate::kernel_quic_lease::KernelQuicStatusToken>,
+    ) -> Result<StatusSnapshot, BrokerFault> {
+        Err(BrokerFault::BackendUnavailable)
+    }
+
+    fn classification(&self) -> &'static str {
+        "unavailable"
+    }
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+mod development {
+    use super::*;
+    use crate::kernel_quic_lease::{
+        KernelQuicConnectionLease, KernelQuicRevocationAuthority,
+        LibquicAuthenticatedKernelConnector,
+    };
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+    use std::fs::{self, File, OpenOptions};
+    use std::io::Read;
+    use std::net::Ipv4Addr;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const MAX_POLICY_BYTES: u64 = 16 * 1024;
+    const MAX_REQUEST_BYTES: usize = 4096;
+    const MAX_RESPONSE_BYTES: usize = 8192;
+    const IPPROTO_QUIC: libc::c_int = 261;
+    const SOL_QUIC: libc::c_int = 288;
+    const QUIC_SOCKOPT_TRANSPORT_PARAM: libc::c_int = 8;
+    // Selected candidate UAPI `modules/include/uapi/linux/quic.h`
+    // (quic-a8132140...): STREAM_NEW=MSG_SYN, STREAM_FIN=MSG_FIN,
+    // DATAGRAM=MSG_RST. The names are QUIC-specific aliases of generic bits.
+    const MSG_QUIC_STREAM_NEW: u32 = 0x400;
+    const MSG_QUIC_STREAM_FIN: u32 = 0x200;
+    const MSG_QUIC_DATAGRAM: u32 = 0x2000;
+
+    #[repr(C)]
+    struct QuicTransportParam {
+        remote: u8,
+        disable_active_migration: u8,
+        grease_quic_bit: u8,
+        stateless_reset: u8,
+        disable_1rtt_encryption: u8,
+        disable_compatible_version: u8,
+        active_connection_id_limit: u8,
+        ack_delay_exponent: u8,
+        max_datagram_frame_size: u16,
+        max_udp_payload_size: u16,
+        max_idle_timeout: u32,
+        max_ack_delay: u32,
+        max_streams_bidi: u16,
+        max_streams_uni: u16,
+        max_data: u64,
+        max_stream_data_bidi_local: u64,
+        max_stream_data_bidi_remote: u64,
+        max_stream_data_uni: u64,
+    }
+
+    #[link(name = "quic")]
+    unsafe extern "C" {
+        fn quic_sendmsg(
+            fd: libc::c_int,
+            data: *const libc::c_void,
+            len: usize,
+            sid: i64,
+            flags: u32,
+        ) -> isize;
+        fn quic_recvmsg(
+            fd: libc::c_int,
+            data: *mut libc::c_void,
+            len: usize,
+            sid: *mut i64,
+            flags: *mut u32,
+        ) -> isize;
+    }
+
+    #[derive(Clone, Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DevelopmentPolicy {
+        format: u32,
+        classification: String,
+        qualification: String,
+        mode: String,
+        endpoint_ipv4: String,
+        endpoint_port: u16,
+        profile: String,
+        service_id: String,
+        trusted_peer_identity: String,
+        trusted_server_name: String,
+        trusted_peer_pin_sha256: String,
+        revocation: DevelopmentRevocation,
+    }
+
+    #[derive(Clone, Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DevelopmentRevocation {
+        mode: String,
+        valid_from_ms: u64,
+        valid_until_ms: u64,
+        revoked_peer_pins_sha256: Vec<String>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StatusResponse {
+        protocol_version: u32,
+        request_id: String,
+        result: StatusPayload,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct StatusPayload {
+        profile: String,
+        generation: u64,
+        sequence: u64,
+        captured_at_ms: u64,
+        flags_v1: Vec<u8>,
+    }
+
+    #[derive(Serialize)]
+    struct StatusRequest<'a> {
+        protocol_version: u32,
+        request_id: &'a str,
+        operation: &'static str,
+        payload: StatusRequestPayload<'a>,
+    }
+
+    #[derive(Serialize)]
+    struct StatusRequestPayload<'a> {
+        profile: &'a str,
+    }
+
+    pub struct DevelopmentKernelQuicStatusSource {
+        policy: DevelopmentPolicy,
+        connector: LibquicAuthenticatedKernelConnector<DevelopmentFixtureRevocationAuthority>,
+        pending: Option<PendingStatusConnection>,
+        last_clock_ms: u64,
+    }
+
+    struct PendingStatusConnection {
+        socket: QuicClientSocket,
+        lease: KernelQuicConnectionLease,
+        token: crate::kernel_quic_lease::KernelQuicStatusToken,
+    }
+
+    impl DevelopmentKernelQuicStatusSource {
+        /// Load the only positive runtime source. The file and its parent must
+        /// be root-owned, non-writable by group/other, and selected explicitly
+        /// by the development runtime configuration.
+        pub fn load_root_owned(
+            path: impl Into<PathBuf>,
+            owner_uid: u32,
+        ) -> Result<Self, BrokerFault> {
+            let path = path.into();
+            let policy = read_policy(&path, owner_uid)?;
+            validate_policy(&policy)?;
+            let connector =
+                LibquicAuthenticatedKernelConnector::new(DevelopmentFixtureRevocationAuthority {
+                    path: path.clone(),
+                    owner_uid,
+                });
+            Ok(Self {
+                policy,
+                connector,
+                pending: None,
+                last_clock_ms: 0,
+            })
+        }
+
+        /// Use the host's Unix clock for revocation windows and reject clock
+        /// rollback or a host clock older than the policy binding's timestamp.
+        fn trusted_now_ms(
+            last_clock_ms: &mut u64,
+            binding_now_ms: u64,
+        ) -> Result<u64, BrokerFault> {
+            let observed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| BrokerFault::BackendUnavailable)?
+                .as_millis()
+                .try_into()
+                .map_err(|_| BrokerFault::BackendUnavailable)?;
+            if observed < binding_now_ms || observed < *last_clock_ms {
+                return Err(BrokerFault::BackendUnavailable);
+            }
+            *last_clock_ms = observed;
+            Ok(observed)
+        }
+
+        fn validate_binding(&self, binding: &StatusBinding) -> Result<(), BrokerFault> {
+            if binding.profile != self.policy.profile
+                || binding.service_id != self.policy.service_id
+                || binding.trusted_peer_identity != self.policy.trusted_peer_identity
+                || binding.trusted_server_name != self.policy.trusted_server_name
+                || !binding
+                    .trusted_peer_pin_sha256
+                    .eq_ignore_ascii_case(&self.policy.trusted_peer_pin_sha256)
+            {
+                return Err(BrokerFault::Denied);
+            }
+            Ok(())
+        }
+    }
+
+    impl ForcedKernelStatusSource<AppSessionContext> for DevelopmentKernelQuicStatusSource {
+        fn authorize_for_status_read(
+            &mut self,
+            app: &AppSessionContext,
+            binding: &StatusBinding,
+        ) -> Result<Option<crate::kernel_quic_lease::KernelQuicStatusToken>, BrokerFault> {
+            self.pending = None;
+            self.validate_binding(binding)?;
+            let now_ms = Self::trusted_now_ms(&mut self.last_clock_ms, binding.now_ms)?;
+            let mut current_binding = binding.clone();
+            current_binding.now_ms = now_ms;
+            let endpoint = self
+                .policy
+                .endpoint_ipv4
+                .parse::<Ipv4Addr>()
+                .map_err(|_| BrokerFault::Unavailable)?;
+            let socket = QuicClientSocket::connect(endpoint, self.policy.endpoint_port)?;
+            let lease = KernelQuicConnectionLease::issue_from_connector(
+                &socket.file,
+                app,
+                &current_binding,
+                now_ms,
+                &mut self.connector,
+            )?;
+            let token = lease.status_token(&socket.file, app, &current_binding, now_ms)?;
+            self.pending = Some(PendingStatusConnection {
+                socket,
+                lease,
+                token: token.clone(),
+            });
+            Ok(Some(token))
+        }
+
+        fn snapshot_for(
+            &mut self,
+            app: &AppSessionContext,
+            binding: &StatusBinding,
+            token: Option<&crate::kernel_quic_lease::KernelQuicStatusToken>,
+        ) -> Result<StatusSnapshot, BrokerFault> {
+            self.validate_binding(binding)?;
+            let now_ms = Self::trusted_now_ms(&mut self.last_clock_ms, binding.now_ms)?;
+            let mut current_binding = binding.clone();
+            current_binding.now_ms = now_ms;
+            let pending = self
+                .pending
+                .as_ref()
+                .ok_or(BrokerFault::BackendUnavailable)?;
+            let token = token.ok_or(BrokerFault::BackendUnavailable)?;
+            token.authorizes_binding(&current_binding, now_ms)?;
+            token.authorizes_socket(&pending.socket.file)?;
+            pending.lease.authorizes_status_read(
+                &pending.socket.file,
+                app,
+                &current_binding,
+                now_ms,
+            )?;
+            if token.socket_cookie() != pending.token.socket_cookie() {
+                return Err(BrokerFault::BackendUnavailable);
+            }
+            pending.lease.ensure_live_at(now_ms)?;
+            let snapshot = pending.socket.request_status(&current_binding)?;
+            let after_io_ms = Self::trusted_now_ms(&mut self.last_clock_ms, now_ms)?;
+            let mut after_io_binding = binding.clone();
+            after_io_binding.now_ms = after_io_ms;
+            pending.lease.authorizes_status_read(
+                &pending.socket.file,
+                app,
+                &after_io_binding,
+                after_io_ms,
+            )?;
+            // Re-read the authority fixture after the response so revocation
+            // changes made during I/O fail this response closed.
+            let peer = pending.lease.peer_spki_sha256();
+            let checked =
+                self.connector
+                    .check_peer_revocation(&peer, &after_io_binding, after_io_ms)?;
+            if checked > after_io_ms
+                || after_io_ms.saturating_sub(checked) > binding.max_revocation_age_ms
+            {
+                return Err(BrokerFault::BackendUnavailable);
+            }
+            Ok(snapshot)
+        }
+
+        fn refresh_binding_time(
+            &mut self,
+            _: &AppSessionContext,
+            binding: &mut StatusBinding,
+        ) -> Result<(), BrokerFault> {
+            binding.now_ms = Self::trusted_now_ms(&mut self.last_clock_ms, binding.now_ms)?;
+            Ok(())
+        }
+
+        fn confirm_status_delivery(
+            &mut self,
+            app: &AppSessionContext,
+            binding: &StatusBinding,
+            token: Option<&crate::kernel_quic_lease::KernelQuicStatusToken>,
+        ) -> Result<(), BrokerFault> {
+            self.validate_binding(binding)?;
+            let now_ms = Self::trusted_now_ms(&mut self.last_clock_ms, binding.now_ms)?;
+            let mut current_binding = binding.clone();
+            current_binding.now_ms = now_ms;
+            let Some(token) = token else {
+                self.pending = None;
+                return Err(BrokerFault::BackendUnavailable);
+            };
+            let Some(pending) = self.pending.take() else {
+                return Err(BrokerFault::BackendUnavailable);
+            };
+            token.authorizes_binding(&current_binding, now_ms)?;
+            token.authorizes_socket(&pending.socket.file)?;
+            pending.lease.authorizes_status_read(
+                &pending.socket.file,
+                app,
+                &current_binding,
+                now_ms,
+            )?;
+            let peer = pending.lease.peer_spki_sha256();
+            let checked = self
+                .connector
+                .check_peer_revocation(&peer, &current_binding, now_ms)?;
+            if checked > now_ms || now_ms.saturating_sub(checked) > binding.max_revocation_age_ms {
+                return Err(BrokerFault::BackendUnavailable);
+            }
+            Ok(())
+        }
+
+        fn classification(&self) -> &'static str {
+            "development-only"
+        }
+    }
+
+    struct QuicClientSocket {
+        file: File,
+        stream_id: i64,
+    }
+
+    impl QuicClientSocket {
+        fn connect(endpoint: Ipv4Addr, port: u16) -> Result<Self, BrokerFault> {
+            use std::os::fd::FromRawFd;
+            let fd = unsafe {
+                libc::socket(
+                    libc::AF_INET,
+                    libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                    IPPROTO_QUIC,
+                )
+            };
+            if fd < 0 {
+                return Err(BrokerFault::BackendUnavailable);
+            }
+            // SAFETY: `socket` returned a new owned descriptor.
+            let file = unsafe { File::from_raw_fd(fd) };
+            let timeout = libc::timeval {
+                tv_sec: 5,
+                tv_usec: 0,
+            };
+            for option in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+                let result = unsafe {
+                    libc::setsockopt(
+                        file.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        option,
+                        (&timeout as *const libc::timeval).cast(),
+                        std::mem::size_of_val(&timeout) as libc::socklen_t,
+                    )
+                };
+                if result != 0 {
+                    return Err(BrokerFault::BackendUnavailable);
+                }
+            }
+            let params = QuicTransportParam {
+                remote: 0,
+                disable_active_migration: 1,
+                grease_quic_bit: 0,
+                stateless_reset: 0,
+                disable_1rtt_encryption: 0,
+                disable_compatible_version: 0,
+                active_connection_id_limit: 2,
+                ack_delay_exponent: 3,
+                max_datagram_frame_size: 0,
+                max_udp_payload_size: 1200,
+                max_idle_timeout: 10_000,
+                max_ack_delay: 25,
+                max_streams_bidi: 1,
+                max_streams_uni: 0,
+                max_data: 16 * 1024,
+                max_stream_data_bidi_local: 16 * 1024,
+                max_stream_data_bidi_remote: 16 * 1024,
+                max_stream_data_uni: 0,
+            };
+            let set_result = unsafe {
+                libc::setsockopt(
+                    file.as_raw_fd(),
+                    SOL_QUIC,
+                    QUIC_SOCKOPT_TRANSPORT_PARAM,
+                    (&params as *const QuicTransportParam).cast(),
+                    std::mem::size_of_val(&params) as libc::socklen_t,
+                )
+            };
+            if set_result != 0 {
+                return Err(BrokerFault::BackendUnavailable);
+            }
+            let peer = libc::sockaddr_in {
+                sin_family: libc::AF_INET as libc::sa_family_t,
+                sin_port: port.to_be(),
+                sin_addr: libc::in_addr {
+                    s_addr: u32::from_ne_bytes(endpoint.octets()),
+                },
+                sin_zero: [0; 8],
+            };
+            let result = unsafe {
+                libc::connect(
+                    file.as_raw_fd(),
+                    (&peer as *const libc::sockaddr_in).cast(),
+                    std::mem::size_of_val(&peer) as libc::socklen_t,
+                )
+            };
+            if result != 0 {
+                return Err(BrokerFault::BackendUnavailable);
+            }
+            Ok(Self { file, stream_id: 0 })
+        }
+
+        fn request_status(&self, binding: &StatusBinding) -> Result<StatusSnapshot, BrokerFault> {
+            let mut hash = Sha256::new();
+            hash.update(b"OZMAOS-STATUS-REQUEST\0v1\0");
+            hash.update(binding.attachment_id.as_bytes());
+            hash.update(binding.caller_id.as_bytes());
+            hash.update(binding.now_ms.to_be_bytes());
+            let request_id = format!("{:x}", hash.finalize());
+            let request = serde_json::to_vec(&StatusRequest {
+                protocol_version: 1,
+                request_id: &request_id,
+                operation: "status_read",
+                payload: StatusRequestPayload {
+                    profile: &binding.profile,
+                },
+            })
+            .map_err(|_| BrokerFault::Unavailable)?;
+            if request.is_empty() || request.len() > MAX_REQUEST_BYTES {
+                return Err(BrokerFault::ResourceExhausted);
+            }
+            let sent = unsafe {
+                quic_sendmsg(
+                    self.file.as_raw_fd(),
+                    request.as_ptr().cast(),
+                    request.len(),
+                    self.stream_id,
+                    MSG_QUIC_STREAM_NEW | MSG_QUIC_STREAM_FIN,
+                )
+            };
+            if sent != request.len() as isize {
+                return Err(BrokerFault::BackendUnavailable);
+            }
+            let mut response = Vec::with_capacity(1024);
+            let mut stream_id = self.stream_id;
+            let mut finished = false;
+            while !finished {
+                if response.len() >= MAX_RESPONSE_BYTES {
+                    return Err(BrokerFault::ResourceExhausted);
+                }
+                let mut buffer = [0_u8; 1024];
+                let mut flags = 0_u32;
+                let read = unsafe {
+                    quic_recvmsg(
+                        self.file.as_raw_fd(),
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len(),
+                        &mut stream_id,
+                        &mut flags,
+                    )
+                };
+                if read <= 0 || stream_id != self.stream_id || flags & MSG_QUIC_DATAGRAM != 0 {
+                    return Err(BrokerFault::BackendUnavailable);
+                }
+                let read = read as usize;
+                if response.len().saturating_add(read) > MAX_RESPONSE_BYTES {
+                    return Err(BrokerFault::ResourceExhausted);
+                }
+                response.extend_from_slice(&buffer[..read]);
+                finished = flags & MSG_QUIC_STREAM_FIN != 0;
+            }
+            let response: StatusResponse =
+                serde_json::from_slice(&response).map_err(|_| BrokerFault::InvalidRequest)?;
+            if response.protocol_version != 1 || response.request_id != request_id {
+                return Err(BrokerFault::Denied);
+            }
+            let value = response.result;
+            if value.profile != binding.profile
+                || value.generation == 0
+                || value.sequence == 0
+                || value.captured_at_ms > binding.now_ms
+                || value.flags_v1.len() != 1
+            {
+                return Err(BrokerFault::Denied);
+            }
+            Ok(StatusSnapshot {
+                profile: value.profile,
+                generation: value.generation,
+                sequence: value.sequence,
+                captured_at_ms: value.captured_at_ms,
+                flags_v1: value.flags_v1,
+            })
+        }
+    }
+
+    struct DevelopmentFixtureRevocationAuthority {
+        path: PathBuf,
+        owner_uid: u32,
+    }
+
+    impl KernelQuicRevocationAuthority for DevelopmentFixtureRevocationAuthority {
+        fn checked_at_ms(
+            &mut self,
+            peer_spki_sha256: &[u8; 32],
+            binding: &StatusBinding,
+            now_ms: u64,
+        ) -> Result<u64, BrokerFault> {
+            let policy = read_policy(&self.path, self.owner_uid)?;
+            validate_policy(&policy)?;
+            if policy.profile != binding.profile
+                || policy.service_id != binding.service_id
+                || !policy
+                    .trusted_peer_pin_sha256
+                    .eq_ignore_ascii_case(&hex(peer_spki_sha256))
+                || now_ms < policy.revocation.valid_from_ms
+                || now_ms >= policy.revocation.valid_until_ms
+                || policy
+                    .revocation
+                    .revoked_peer_pins_sha256
+                    .iter()
+                    .any(|pin| pin.eq_ignore_ascii_case(&hex(peer_spki_sha256)))
+            {
+                return Err(BrokerFault::BackendUnavailable);
+            }
+            Ok(now_ms)
+        }
+    }
+
+    fn read_policy(path: &Path, owner_uid: u32) -> Result<DevelopmentPolicy, BrokerFault> {
+        let parent = path.parent().ok_or(BrokerFault::Denied)?;
+        let parent_md =
+            fs::symlink_metadata(parent).map_err(|_| BrokerFault::BackendUnavailable)?;
+        if !parent_md.is_dir() || parent_md.uid() != owner_uid || parent_md.mode() & 0o022 != 0 {
+            return Err(BrokerFault::Denied);
+        }
+        let before = fs::symlink_metadata(path).map_err(|_| BrokerFault::BackendUnavailable)?;
+        if !before.is_file()
+            || before.uid() != owner_uid
+            || before.nlink() != 1
+            || before.mode() & 0o022 != 0
+            || before.len() == 0
+            || before.len() > MAX_POLICY_BYTES
+        {
+            return Err(BrokerFault::Denied);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|_| BrokerFault::BackendUnavailable)?;
+        let opened = file
+            .metadata()
+            .map_err(|_| BrokerFault::BackendUnavailable)?;
+        if opened.dev() != before.dev()
+            || opened.ino() != before.ino()
+            || opened.uid() != owner_uid
+            || opened.nlink() != 1
+            || opened.mode() & 0o022 != 0
+        {
+            return Err(BrokerFault::Denied);
+        }
+        let mut bytes = Vec::with_capacity(opened.len() as usize);
+        file.take(MAX_POLICY_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| BrokerFault::BackendUnavailable)?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_POLICY_BYTES {
+            return Err(BrokerFault::Denied);
+        }
+        serde_json::from_slice(&bytes).map_err(|_| BrokerFault::Denied)
+    }
+
+    fn validate_policy(policy: &DevelopmentPolicy) -> Result<(), BrokerFault> {
+        if policy.format != 1
+            || policy.classification != "development-only"
+            || policy.qualification != "none"
+            || policy.mode != "development-kernel-quic-status"
+            || policy.revocation.mode != "development-test-fixture"
+            || policy.endpoint_port == 0
+            || policy.endpoint_ipv4.parse::<Ipv4Addr>().is_err()
+            || policy.profile.is_empty()
+            || policy.service_id.is_empty()
+            || policy.trusted_peer_identity.is_empty()
+            || policy.trusted_server_name.is_empty()
+            || policy.trusted_server_name.len() > 255
+            || !valid_digest(&policy.trusted_peer_pin_sha256)
+            || policy.revocation.valid_until_ms <= policy.revocation.valid_from_ms
+            || policy.revocation.revoked_peer_pins_sha256.len() > 128
+            || policy
+                .revocation
+                .revoked_peer_pins_sha256
+                .iter()
+                .any(|pin| !valid_digest(pin))
+        {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(())
+    }
+
+    fn valid_digest(value: &str) -> bool {
+        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+
+    fn hex(value: &[u8]) -> String {
+        value.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+pub use development::DevelopmentKernelQuicStatusSource;

@@ -270,8 +270,14 @@ transitive development; keep qualification evidence separate.
 1. Hosted run `48699955566` on `1720c3e` and `48702220931` on `166229e`
    passed. Run `48704925423` on `e8e9185` failed in the
    ABI tests on a stale 1.11 expectation and in Core checks on stale normative
-   source digests. Those fixes are in the current worktree; a hosted rerun is
-   pending. Do not claim the current branch green.
+   source digests. Those fixes are committed. Run `48711005119` on `698668b`
+   Run `48711005119` on `698668b` failed in the independent-peer QUIC QEMU
+   step because its runner required `runtime-libraries/lib`; the candidate
+   closure can be under `lib64`. Windows/macOS SDK and family jobs passed. The
+   runner now accepts either directory and fails clearly if both are absent.
+   Run `48711760446` on `ff8d350` remains in progress and still contains the
+   pre-fix runner. Do not claim the current branch green; capture Core Edge and
+   QUIC results, then rerun CI with the fix.
 2. The bounded [2N QEMU/EDK2 development profile](project-roadmap.md#2n-closure-boundary)
    is now passed as `guest-tested`, `qualification=none`. Anti-rollback and
    offline fallback are explicitly unsupported without trusted persistent
@@ -302,9 +308,18 @@ transitive development; keep qualification evidence separate.
    evidence, Linux socket cookie and revocation freshness. The default source
    returns no lease. The optional Linux `kernel-quic-helper` FFI connector
    translates the patched helper output, and its default revocation authority
-   denies issuance. Remaining work is runtime socket creation and ownership, a
-   live revocation source, authenticated server-role handling, helper linkage,
-   and `StatusRead` composition. Preserve typed
+   denies issuance. An uncommitted, feature-gated source draft now opens and
+   leases its own candidate socket, then reads a bounded `StatusRead` response
+   over that socket under an explicit root-owned development policy and test
+   revocation fixture. Its library compile and Clippy checks pass, but it is
+   not wired into runtime configuration or hosted CI and uses client role with
+   one IPv4 endpoint. A final pre-delivery hook now rechecks the lease and
+   fixture revocation with a refreshed Unix clock and rejects clock rollback;
+   the candidate UAPI confirms the stream/datagram flag values. A residual
+   revocation race remains after the fixture check because there are no
+   authority lock/permit semantics. Live revocation authority, authenticated
+   server-role handling, robust authority synchronization, runtime helper
+   linkage, and runtime integration remain open. Preserve typed
    `backend_unavailable`, zero status payload, and no userspace fallback when
    the enforcing path is unavailable. Production kernel/QUIC provenance, pin,
    revocation authority, and trust profile remain qualification work.

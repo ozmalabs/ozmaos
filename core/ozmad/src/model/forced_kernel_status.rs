@@ -282,6 +282,19 @@ impl ForcedKernelStatusSelector {
         Ok(())
     }
 
+    /// Validate a real connector lease token. The token type has private
+    /// fields and can only be minted by checking an owned socket lease; this
+    /// avoids converting X.509 evidence into the model's Ed25519 fixture.
+    pub fn validate_lease_token(
+        &self,
+        binding: &StatusBinding,
+        token: &crate::kernel_quic_lease::KernelQuicStatusToken,
+    ) -> Result<(), ForcedKernelFault> {
+        token
+            .authorizes_binding(binding, binding.now_ms)
+            .map_err(|_| ForcedKernelFault::BackendUnavailable)
+    }
+
     /// Select the forced kernel route and deliver a status payload only after
     /// the channel token covers every request binding and transport property.
     ///
@@ -296,6 +309,22 @@ impl ForcedKernelStatusSelector {
     ) -> Result<Vec<u8>, ForcedKernelFault> {
         self.validate(binding, token)?;
 
+        self.effects.sessions_started = self.effects.sessions_started.saturating_add(1);
+        self.effects.status_payloads_delivered =
+            self.effects.status_payloads_delivered.saturating_add(1);
+        Ok(status_payload.to_vec())
+    }
+
+    /// Deliver status from a source-owned QUIC connection after its opaque
+    /// lease token has passed binding validation. The token is not the model's
+    /// signed fixture metadata and cannot be constructed from request fields.
+    pub fn read_with_lease(
+        &mut self,
+        binding: &StatusBinding,
+        token: &crate::kernel_quic_lease::KernelQuicStatusToken,
+        status_payload: &[u8],
+    ) -> Result<Vec<u8>, ForcedKernelFault> {
+        self.validate_lease_token(binding, token)?;
         self.effects.sessions_started = self.effects.sessions_started.saturating_add(1);
         self.effects.status_payloads_delivered =
             self.effects.status_payloads_delivered.saturating_add(1);

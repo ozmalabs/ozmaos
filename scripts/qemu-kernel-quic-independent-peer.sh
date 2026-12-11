@@ -90,6 +90,7 @@ find_module e1000
 
 make_root() {
   local root="$1"
+  local runtime_libraries=0
   mkdir -p "$root/bin" "$root/dev" "$root/proc" "$root/sys" "$root/tmp" \
     "$root/libquic" "$root/lib/x86_64-linux-gnu" "$root/etc/ssl/certs"
   cp "$BUSYBOX" "$root/bin/busybox"
@@ -100,7 +101,14 @@ make_root() {
   cp "$OUT/inputs/e1000.ko" "$root/e1000.ko"
   cp "$HELPER" "$root/libquic/libquic.so.1.0.0"
   ln -sf libquic.so.1.0.0 "$root/libquic/libquic.so.1"
-  cp -a "$MODULES/runtime-libraries/lib/." "$root/lib/"
+  for libdir in "$MODULES/runtime-libraries/lib" "$MODULES/runtime-libraries/lib64"; do
+    if [[ -d "$libdir" ]]; then
+      install -d "$root/$(basename "$libdir")"
+      cp -a "$libdir/." "$root/$(basename "$libdir")/"
+      runtime_libraries=1
+    fi
+  done
+  [[ "$runtime_libraries" -eq 1 ]] || { echo 'candidate runtime libraries are missing' >&2; return 1; }
   cp "$OUT/inputs/system-ca-bundle.pem" "$root/etc/ssl/certs/ca-certificates.crt"
 }
 pack_root() {

@@ -94,6 +94,19 @@ impl<R> LibquicAuthenticatedKernelConnector<R> {
     pub(crate) fn new(revocation: R) -> Self {
         Self { revocation }
     }
+
+    pub(crate) fn check_peer_revocation(
+        &mut self,
+        peer_spki_sha256: &[u8; 32],
+        binding: &StatusBinding,
+        now_ms: u64,
+    ) -> Result<u64, BrokerFault>
+    where
+        R: KernelQuicRevocationAuthority,
+    {
+        self.revocation
+            .checked_at_ms(peer_spki_sha256, binding, now_ms)
+    }
 }
 
 #[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
@@ -219,7 +232,33 @@ pub struct KernelQuicConnectionLease {
     expires_at_ms: u64,
 }
 
+/// Unforgeable selector evidence minted only after the lease has been checked
+/// against the source-owned QUIC socket and current app/status binding. The
+/// source keeps that socket alive through the subsequent stream read.
+#[derive(Clone, Debug)]
+pub struct KernelQuicStatusToken {
+    socket_cookie: u64,
+    attachment_id: String,
+    service_id: String,
+    caller_id: String,
+    profile: String,
+    mapping_digest: String,
+    peer_spki_sha256: [u8; 32],
+    expires_at_ms: u64,
+}
+
 impl KernelQuicConnectionLease {
+    pub(crate) fn peer_spki_sha256(&self) -> [u8; 32] {
+        self.peer_spki_sha256
+    }
+
+    pub(crate) fn ensure_live_at(&self, now_ms: u64) -> Result<(), BrokerFault> {
+        if now_ms >= self.expires_at_ms {
+            return Err(BrokerFault::BackendUnavailable);
+        }
+        Ok(())
+    }
+
     /// Acquire authenticated evidence and mint a lease atomically for the same
     /// live descriptor. The connector receives this descriptor's raw fd, and
     /// the SO_COOKIE is checked before and after the handshake and revocation
@@ -229,18 +268,21 @@ impl KernelQuicConnectionLease {
         socket: &impl AsRawFd,
         app: &AppSessionContext,
         binding: &StatusBinding,
+        now_ms: u64,
         connector: &mut impl AuthenticatedKernelQuicConnector,
     ) -> Result<Self, BrokerFault> {
+        let mut current_binding = binding.clone();
+        current_binding.now_ms = now_ms;
         let cookie = socket_cookie(socket)?;
-        let evidence = connector.authenticate_socket(socket.as_raw_fd(), binding)?;
+        let evidence = connector.authenticate_socket(socket.as_raw_fd(), &current_binding)?;
         if socket_cookie(socket)? != cookie {
             return Err(BrokerFault::BackendUnavailable);
         }
-        let checked_at = connector.check_revocation(&evidence, binding, binding.now_ms)?;
+        let checked_at = connector.check_revocation(&evidence, &current_binding, now_ms)?;
         if socket_cookie(socket)? != cookie {
             return Err(BrokerFault::BackendUnavailable);
         }
-        Self::issue_for_cookie(cookie, app, binding, evidence, checked_at)
+        Self::issue_for_cookie(cookie, app, &current_binding, evidence, checked_at)
     }
 
     #[allow(dead_code)] // Called only after the authenticated connector is composed.
@@ -344,6 +386,60 @@ impl KernelQuicConnectionLease {
             || now_ms.saturating_sub(self.revocation_checked_at_ms) > binding.max_revocation_age_ms
             || binding.max_revocation_age_ms == 0
             || binding.max_revocation_age_ms > MAX_REVOCATION_AGE_MS
+            || now_ms >= self.expires_at_ms
+        {
+            return Err(BrokerFault::BackendUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn status_token(
+        &self,
+        socket: &impl AsRawFd,
+        app: &AppSessionContext,
+        binding: &StatusBinding,
+        now_ms: u64,
+    ) -> Result<KernelQuicStatusToken, BrokerFault> {
+        self.authorizes_status_read(socket, app, binding, now_ms)?;
+        Ok(KernelQuicStatusToken {
+            socket_cookie: self.socket_cookie,
+            attachment_id: self.attachment_id.clone(),
+            service_id: self.service_id.clone(),
+            caller_id: self.caller_id.clone(),
+            profile: self.profile.clone(),
+            mapping_digest: self.mapping_digest.clone(),
+            peer_spki_sha256: self.peer_spki_sha256,
+            expires_at_ms: self.expires_at_ms,
+        })
+    }
+}
+
+impl KernelQuicStatusToken {
+    pub(crate) fn socket_cookie(&self) -> u64 {
+        self.socket_cookie
+    }
+
+    pub(crate) fn authorizes_socket(&self, socket: &impl AsRawFd) -> Result<(), BrokerFault> {
+        if socket_cookie(socket)? != self.socket_cookie {
+            return Err(BrokerFault::BackendUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn authorizes_binding(
+        &self,
+        binding: &StatusBinding,
+        now_ms: u64,
+    ) -> Result<(), BrokerFault> {
+        if self.attachment_id != binding.attachment_id
+            || self.service_id != binding.service_id
+            || self.caller_id != binding.caller_id
+            || self.profile != binding.profile
+            || self.mapping_digest != binding.mapping_digest.to_ascii_lowercase()
+            || !constant_time_eq(
+                &self.peer_spki_sha256,
+                &decode_sha256_pin(&binding.trusted_peer_pin_sha256)?,
+            )
             || now_ms >= self.expires_at_ms
         {
             return Err(BrokerFault::BackendUnavailable);

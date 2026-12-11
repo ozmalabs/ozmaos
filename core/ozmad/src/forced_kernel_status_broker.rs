@@ -38,6 +38,75 @@ pub trait ForcedKernelStatusPolicy<C> {
     fn backend_token(&self, context: &C) -> Result<Option<BackendToken>, BrokerFault>;
 }
 
+/// Context-aware source for a forced-kernel status response. Unlike the
+/// context-free status providers used by ordinary local reads, a kernel source
+/// receives the authenticated app session and trusted binding for each call.
+pub trait ForcedKernelStatusSource<C> {
+    /// Authenticate and lease the source-owned connection before selector
+    /// validation and before any status bytes are read.
+    fn authorize_for_status_read(
+        &mut self,
+        _: &C,
+        _: &StatusBinding,
+    ) -> Result<Option<crate::kernel_quic_lease::KernelQuicStatusToken>, BrokerFault> {
+        Ok(None)
+    }
+
+    fn snapshot_for(
+        &mut self,
+        context: &C,
+        binding: &StatusBinding,
+        token: Option<&crate::kernel_quic_lease::KernelQuicStatusToken>,
+    ) -> Result<StatusSnapshot, BrokerFault>;
+
+    /// Refresh the trusted binding clock after source I/O so payload age is
+    /// measured against current source time, not the timestamp from request
+    /// admission.
+    fn refresh_binding_time(&mut self, _: &C, _: &mut StatusBinding) -> Result<(), BrokerFault> {
+        Ok(())
+    }
+
+    /// Revalidate a source lease immediately before the selector records
+    /// delivery. Implementations with live authority should recheck it here.
+    fn confirm_status_delivery(
+        &mut self,
+        _: &C,
+        _: &StatusBinding,
+        _: Option<&crate::kernel_quic_lease::KernelQuicStatusToken>,
+    ) -> Result<(), BrokerFault> {
+        Ok(())
+    }
+
+    fn classification(&self) -> &'static str;
+}
+
+/// Compatibility adapter for model fixtures that intentionally use a fixed
+/// snapshot. Runtime forced-kernel wiring should use a context-aware source.
+pub struct FixedForcedKernelStatusSource<S>(S);
+
+impl<S> FixedForcedKernelStatusSource<S> {
+    pub fn new(provider: S) -> Self {
+        Self(provider)
+    }
+}
+
+impl<C, S: StatusSnapshotProvider> ForcedKernelStatusSource<C>
+    for FixedForcedKernelStatusSource<S>
+{
+    fn snapshot_for(
+        &mut self,
+        _: &C,
+        _: &StatusBinding,
+        _: Option<&crate::kernel_quic_lease::KernelQuicStatusToken>,
+    ) -> Result<StatusSnapshot, BrokerFault> {
+        self.0.snapshot().cloned()
+    }
+
+    fn classification(&self) -> &'static str {
+        self.0.classification()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StatusReadRequest {
@@ -52,20 +121,38 @@ pub struct ForcedKernelStatusBrokerService<P, S> {
     max_age_ms: u64,
 }
 
-impl<P, S: StatusSnapshotProvider> ForcedKernelStatusBrokerService<P, S> {
-    pub fn with_provider(policy: P, provider: S, max_age_ms: u64) -> Result<Self, BrokerFault> {
+impl<P, S> ForcedKernelStatusBrokerService<P, S> {
+    pub fn with_source(policy: P, source: S, max_age_ms: u64) -> Result<Self, BrokerFault> {
         if max_age_ms == 0 {
             return Err(BrokerFault::InvalidRequest);
         }
         Ok(Self {
             policy,
-            provider,
+            provider: source,
             selector: ForcedKernelStatusSelector::default(),
             max_age_ms,
         })
     }
+}
 
-    pub fn provider_classification(&self) -> &'static str {
+impl<P, S> ForcedKernelStatusBrokerService<P, FixedForcedKernelStatusSource<S>>
+where
+    S: StatusSnapshotProvider,
+{
+    pub fn with_provider(policy: P, provider: S, max_age_ms: u64) -> Result<Self, BrokerFault> {
+        Self::with_source(
+            policy,
+            FixedForcedKernelStatusSource::new(provider),
+            max_age_ms,
+        )
+    }
+}
+
+impl<P, S> ForcedKernelStatusBrokerService<P, S> {
+    pub fn provider_classification(&self) -> &'static str
+    where
+        S: ForcedKernelStatusSource<crate::app_session::AppSessionContext>,
+    {
         self.provider.classification()
     }
 
@@ -78,7 +165,7 @@ impl<P, S: StatusSnapshotProvider> ForcedKernelStatusBrokerService<P, S> {
     }
 }
 
-impl<C, P: ForcedKernelStatusPolicy<C>, S: StatusSnapshotProvider> RequestHandler<C>
+impl<C, P: ForcedKernelStatusPolicy<C>, S: ForcedKernelStatusSource<C>> RequestHandler<C>
     for ForcedKernelStatusBrokerService<P, S>
 {
     fn handle(&mut self, context: &C, request: &BrokerRequest) -> Result<Value, BrokerFault> {
@@ -97,26 +184,51 @@ impl<C, P: ForcedKernelStatusPolicy<C>, S: StatusSnapshotProvider> RequestHandle
             return Err(BrokerFault::Denied);
         }
 
-        let binding = self.policy.binding_for(context, &body.profile)?;
+        let mut binding = self.policy.binding_for(context, &body.profile)?;
         if binding.profile != body.profile || binding.required_capability != STATUS_READ_CAPABILITY
         {
             return Err(BrokerFault::Denied);
         }
-        let token = self.policy.backend_token(context)?;
+        let backend_token = self.policy.backend_token(context)?;
+        let lease_token = self.provider.authorize_for_status_read(context, &binding)?;
 
         // Run the complete binding and backend check before touching the
         // provider. The selector's read effects remain unchanged until a
         // snapshot has passed its own validation.
-        self.selector
-            .validate(&binding, token.as_ref())
-            .map_err(map_selector_fault)?;
+        if let Some(lease_token) = lease_token.as_ref() {
+            if backend_token.is_some() {
+                return Err(BrokerFault::Denied);
+            }
+            self.selector
+                .validate_lease_token(&binding, lease_token)
+                .map_err(map_selector_fault)?;
+        } else {
+            self.selector
+                .validate(&binding, backend_token.as_ref())
+                .map_err(map_selector_fault)?;
+        }
 
-        let snapshot = self.provider.snapshot()?;
-        let encoded = encode_status_snapshot(snapshot, &binding, self.max_age_ms)?;
-        let delivered = self
-            .selector
-            .read(&binding, token.as_ref(), &encoded)
-            .map_err(map_selector_fault)?;
+        let snapshot = self
+            .provider
+            .snapshot_for(context, &binding, lease_token.as_ref())?;
+        self.provider.refresh_binding_time(context, &mut binding)?;
+        if let Some(lease_token) = lease_token.as_ref() {
+            self.selector
+                .validate_lease_token(&binding, lease_token)
+                .map_err(map_selector_fault)?;
+        }
+        let encoded = encode_status_snapshot(&snapshot, &binding, self.max_age_ms)?;
+        self.provider
+            .confirm_status_delivery(context, &binding, lease_token.as_ref())?;
+        let delivered = if let Some(lease_token) = lease_token.as_ref() {
+            self.selector
+                .read_with_lease(&binding, lease_token, &encoded)
+                .map_err(map_selector_fault)?
+        } else {
+            self.selector
+                .read(&binding, backend_token.as_ref(), &encoded)
+                .map_err(map_selector_fault)?
+        };
         serde_json::from_slice(&delivered).map_err(|_| BrokerFault::Unavailable)
     }
 }
