@@ -61,48 +61,10 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         expect(request, "status_read", {"profile": "org.ozma.indicators/1"})
         respond(client, request, {"Ok": status})
 
-    put_payload = {
-        "key": "dashboard.view",
-        "value": {"density": "compact"},
-        "expected_revision": 0,
-    }
-    with listener.accept()[0] as client:
-        lost_reply = receive(client)
-        expect(lost_reply, "settings_put", put_payload)
-        # The development dashboard must interpret a lost reply as uncertain,
-        # then retry the exact same operation and request id.
-    with listener.accept()[0] as client:
-        retry = receive(client)
-        expect(retry, "settings_put", put_payload)
-        if retry["request_id"] != lost_reply["request_id"]:
-            raise SystemExit("settings retry changed the original request id")
-        respond(client, retry, {"Ok": {"revision": 1, "request_id": retry["request_id"]}})
-
     with listener.accept()[0] as client:
         request = receive(client)
         expect(request, "settings_get", {"key": "dashboard.view"})
         respond(client, request, {"Ok": {"revision": 1, "value": {"density": "compact"}}})
-
-    for accepted, dropped in ((700, 0), (324, 376)):
-        with listener.accept()[0] as client:
-            request = receive(client)
-            if request.get("operation") != "ozma_log_append":
-                raise SystemExit(f"unexpected log operation: {request!r}")
-            payload = request.get("payload", {})
-            record = payload.get("payload", [])
-            expected_byte = 65 if accepted == 700 else 66
-            if payload.get("stream") != "dashboard" or len(record) != 700 or any(byte != expected_byte for byte in record):
-                raise SystemExit(f"unexpected bounded log append payload: {request!r}")
-            respond(client, request, {"Ok": {
-                "accepted_bytes": accepted,
-                "dropped_bytes": dropped,
-                "quota_bytes": 1024,
-            }})
-
-    with listener.accept()[0] as client:
-        request = receive(client)
-        expect(request, "ozma_log_export", {"stream": "dashboard", "after_sequence": 0, "limit": 16})
-        respond(client, request, {"Err": "denied"})
 
 try:
     os.unlink(socket_path)

@@ -63,7 +63,20 @@ not pass identity, grant, persistence, process containment, or backend steps.
 |---|---|---|---|
 | Linux | Unix socket C ABI provider | Native fake-broker C smoke, deadline and retry tests | Production peer/session authorization or non-Linux capability backends |
 | macOS | Unix socket C ABI provider | Native CI tests and C fake-broker smoke; Apple Silicon cross-target compile | Native settings/keychain, process, network, or device provider qualification |
-| Windows | Named Pipe C ABI provider | Cross-target builds, fake framing tests, live local pipe C ABI smoke in Windows CI | Server authorization, native settings backend, process, network, or device provider qualification |
+| Windows | Named Pipe C ABI provider | Hosted run `48674080436` passed a development broker smoke covering child PID/SID binding, host-side capability negotiation, file-backed settings lost-reply retry/reopen, bounded logs, typed denial, and report validation. The next fixture revision adds post-exit reconnect denial and a server-owned read-only `workload_get` observation for the single launched dashboard; that revision still needs hosted execution. | Production app-session authority; `host-qualified` Windows 11 settings persistence; workload mutation, process-tree containment, storage beyond the private settings fixture, network, and device providers |
+
+The Windows development broker's `workload_get` increment is scoped to the
+existing C ABI operation 3 and `org.ozma.workload.get` capability. It recognizes
+only the broker-owned ID `dashboard-self`, maps it to the exact child process
+handle it launched, and reports `running` only while that handle is live. The
+response carries the launched executable digest and the SDK workload snapshot
+shape. It accepts no PID, executable path, command, caller-selected ID, submit,
+or stop request. Its enforcement is `observed_only`; it does not establish
+process-tree ownership or resource containment. A separate child-exit case
+waits until the launched process handle is signaled, then confirms a distinct
+same-user process cannot reconnect through that session-bound pipe and receives
+`unavailable` with no payload. Both cases remain development evidence until the
+updated fixture passes hosted Windows CI.
 
 The C ABI providers are client transports. They do not implement storage,
 process, network, or device backends. Core workload/storage code remains

@@ -40,10 +40,11 @@ import json
 import sys
 
 lines = sys.argv[1].splitlines()
-if len(lines) != 3 or lines[0] != "OzmaOS Core Dashboard (development terminal client)":
+if len(lines) != 4 or lines[0] != "OzmaOS Core Dashboard (development terminal client)":
     raise SystemExit(f"unexpected dashboard output: {lines!r}")
 status = json.loads(lines[1].removeprefix("status: "))
-settings = json.loads(lines[2].removeprefix("dashboard.view: "))
+workload = json.loads(lines[2].removeprefix("dashboard.process: "))
+settings = json.loads(lines[3].removeprefix("dashboard.view: "))
 if status != {
     "profile": "org.ozma.indicators/1",
     "generation": 4,
@@ -52,7 +53,11 @@ if status != {
     "flags": {"online": True, "muted": False, "charging": True},
 }:
     raise SystemExit(f"unexpected status payload: {status!r}")
-if settings != {"revision": 3, "value": {"density": "compact"}}:
+if (workload.get("desired", {}).get("id") != "dashboard-self" or
+        workload.get("desired", {}).get("artifact_digest") != "a" * 64 or
+        workload.get("observed", {}).get("phase") != "running"):
+    raise SystemExit(f"unexpected workload observation: {workload!r}")
+if settings != {"revision": 1, "value": {"density": "compact"}}:
     raise SystemExit(f"unexpected setting payload: {settings!r}")
 print("\n".join(lines))
 PY

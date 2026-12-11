@@ -22,7 +22,7 @@ HASH = "a" * 64
 
 def report() -> dict:
     return {
-        "report_version": 2,
+        "report_version": 3,
         "result": "passed",
         "transport": "windows-named-pipe",
         "child_process_id": 42,
@@ -32,7 +32,7 @@ def report() -> dict:
         "production_authority_claim": False,
         "capability_negotiation": {
             "required": ["org.ozma.status.read", "org.ozma.app.settings.private"],
-            "optional_available": ["org.ozma.log.append"],
+            "optional_available": ["org.ozma.log.append", "org.ozma.workload.get"],
             "optional_unavailable": ["org.ozma.log.read"],
             "missing_required_denied_before_launch": True,
             "max_log_bytes": 1024,
@@ -56,16 +56,41 @@ def report() -> dict:
             "second_append_dropped_bytes": 376,
         },
         "typed_denial": {"operation": 22, "result": "denied"},
+        "child_exit_revocation": {
+            "result": "passed",
+            "original_child_exited_before_probe": True,
+            "child_process_id": 42,
+            "probe_process_id": 43,
+            "probe_peer_pid_matched_session": False,
+            "server_denied_reconnect_after_child_exit": True,
+            "client_result": "unavailable-without-payload",
+        },
+        "process_storage_capability": {
+            "process_observation": {
+                "status": "limited",
+                "operation": 3,
+                "capability": "org.ozma.workload.get",
+                "workload_id": "dashboard-self",
+                "enforcement": "observed_only",
+                "backend": "server-owned child process handle and WaitForSingleObject",
+                "artifact_sha256": HASH,
+            },
+            "storage": {"status": "unsupported", "adapter": "none"},
+            "arbitrary_commands_accepted": False,
+            "arbitrary_paths_accepted": False,
+        },
         "completed_contract_cases": [
             "server-launches-client", "client-PID-bound-to-child",
             "client-token-SID-matches-child", "required-capabilities-granted-by-host",
             "missing-required-capability-denied-before-launch",
             "available-and-unavailable-optional-capabilities-reported",
+            "server-owned-read-only-process-observation",
             "settings-commit-reopen", "lost-reply-receipt-lookup-and-exact-retry",
             "bounded-log-quota-and-drop-report", "typed-denial",
+            "child-exit-session-revocation",
         ],
         "open_contract_cases": [
-            "process-and-storage-capabilities", "compact-binding-packet-schedule",
+            "process-tree-containment-and-mutation", "general-storage-capability-adapter", "compact-binding-packet-schedule",
             "host-process-restart-settings-recovery", "power-loss-durability",
         ],
         "app_sha256": HASH,
@@ -103,6 +128,18 @@ class WindowsNativeReportTests(unittest.TestCase):
         value = report()
         value["capability_negotiation"]["missing_required_denied_before_launch"] = False
         with self.assertRaisesRegex(ValueError, "not denied before launch"):
+            self.validate_report(value)
+
+    def test_rejects_same_process_or_unobserved_exit_revocation(self) -> None:
+        value = report()
+        value["child_exit_revocation"]["probe_process_id"] = 42
+        with self.assertRaisesRegex(ValueError, "distinct process"):
+            self.validate_report(value)
+
+    def test_rejects_arbitrary_process_or_path_capability(self) -> None:
+        value = report()
+        value["process_storage_capability"]["arbitrary_paths_accepted"] = True
+        with self.assertRaisesRegex(ValueError, "must remain unavailable"):
             self.validate_report(value)
 
 

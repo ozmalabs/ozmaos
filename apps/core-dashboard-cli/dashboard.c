@@ -8,11 +8,15 @@
 
 static const uint8_t status_request[] =
     "{\"profile\":\"org.ozma.indicators/1\"}";
-static const uint8_t settings_request[] = "{\"key\":\"dashboard.view\"}";
+#if defined(_WIN32)
+static const uint8_t workload_request[] =
+    "{\"workload_id\":\"dashboard-self\"}";
 static const uint8_t settings_put_request[] =
     "{\"key\":\"dashboard.view\",\"value\":{\"density\":\"compact\"},\"expected_revision\":0}";
 static const uint8_t denied_log_read_request[] =
     "{\"stream\":\"dashboard\",\"after_sequence\":0,\"limit\":16}";
+#endif
+static const uint8_t settings_request[] = "{\"key\":\"dashboard.view\"}";
 
 static int print_response(
     ozma_client_t *client,
@@ -57,6 +61,10 @@ static int run_dashboard(ozma_client_t *client) {
     if (print_response(client, OZMA_OPERATION_STATUS_READ,
                        status_request, sizeof(status_request) - 1,
                        "status", 0)) return 1;
+#if defined(_WIN32)
+    if (print_response(client, OZMA_OPERATION_WORKLOAD_GET,
+                       workload_request, sizeof(workload_request) - 1,
+                       "dashboard.process", 0)) return 1;
 
     ozma_buffer_t *response = NULL;
     ozma_status_t status = ozma_client_exchange_json(
@@ -138,7 +146,38 @@ static int run_dashboard(ozma_client_t *client) {
     }
     puts("typed-denial: denied");
     return 0;
+#else
+    return print_response(client, OZMA_OPERATION_SETTINGS_GET,
+                          settings_request, sizeof(settings_request) - 1,
+                          "dashboard.view", 1);
+#endif
 }
+
+#if defined(_WIN32)
+static int run_windows_session_revocation_probe(const uint8_t *pipe_name,
+                                                size_t pipe_name_len) {
+    static const uint8_t settings_request[] = "{\"key\":\"dashboard.view\"}";
+    ozma_windows_pipe_provider_t *transport = NULL;
+    ozma_status_t status = ozma_windows_pipe_provider_create(
+        pipe_name, pipe_name_len, 5000, &transport);
+    if (status != OZMA_STATUS_OK) return 1;
+    ozma_client_t *client = NULL;
+    status = ozma_client_create(ozma_windows_pipe_provider_descriptor(transport), &client);
+    if (status != OZMA_STATUS_OK) {
+        ozma_windows_pipe_provider_destroy(transport);
+        return 1;
+    }
+    ozma_buffer_t *response = NULL;
+    status = ozma_client_exchange_json(client, OZMA_OPERATION_SETTINGS_GET,
+        settings_request, sizeof(settings_request) - 1, &response);
+    int revoked = status == OZMA_STATUS_UNAVAILABLE && response == NULL;
+    ozma_buffer_destroy(response);
+    ozma_client_destroy(client);
+    ozma_windows_pipe_provider_destroy(transport);
+    if (revoked) puts("session-revocation-probe: unavailable-without-payload");
+    return revoked ? 0 : 1;
+}
+#endif
 
 int main(int argc, char **argv) {
 #if defined(__linux__) || defined(__APPLE__)
@@ -175,6 +214,10 @@ int main(int argc, char **argv) {
     ozma_unix_provider_destroy(transport);
     return failed ? 1 : 0;
 #elif defined(_WIN32)
+    if (argc == 3 && strcmp(argv[1], "--session-revocation-probe") == 0) {
+        const uint8_t *probe_pipe = (const uint8_t *)argv[2];
+        return run_windows_session_revocation_probe(probe_pipe, strlen(argv[2]));
+    }
     static const uint8_t default_pipe[] = "\\\\.\\pipe\\ozma-broker";
     const uint8_t *pipe_name = default_pipe;
     size_t pipe_name_len = sizeof(default_pipe) - 1;

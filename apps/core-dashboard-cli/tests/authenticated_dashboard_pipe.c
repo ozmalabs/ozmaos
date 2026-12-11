@@ -169,7 +169,9 @@ static void close_request(Request *request) {
 }
 
 static int begin_request(const wchar_t *pipe_name, HANDLE child, PSID expected_sid,
-                         const char *operation, Request *request) {
+                         const char *operation, Request *request,
+                         int *revoked_after_child_exit) {
+    if (revoked_after_child_exit) *revoked_after_child_exit = 0;
     memset(request, 0, sizeof(*request));
     request->pipe = INVALID_HANDLE_VALUE;
     HANDLE pipe = CreateNamedPipeW(pipe_name, PIPE_ACCESS_DUPLEX,
@@ -184,10 +186,13 @@ static int begin_request(const wchar_t *pipe_name, HANDLE child, PSID expected_s
     }
 
     ULONG client_pid = 0;
+    DWORD child_pid = GetProcessId(child);
+    BOOL child_active = WaitForSingleObject(child, 0) == WAIT_TIMEOUT;
+    BOOL peer_pid_available = GetNamedPipeClientProcessId(pipe, &client_pid);
+    BOOL peer_pid_matches = peer_pid_available && client_pid == child_pid;
     HANDLE caller = NULL;
     PSID caller_sid = NULL;
-    int authorized = GetNamedPipeClientProcessId(pipe, &client_pid) &&
-        client_pid == GetProcessId(child) && WaitForSingleObject(child, 0) == WAIT_TIMEOUT;
+    int authorized = child_active && peer_pid_matches;
     if (authorized) {
         caller = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, client_pid);
         caller_sid = caller ? token_sid(caller) : NULL;
@@ -195,7 +200,20 @@ static int begin_request(const wchar_t *pipe_name, HANDLE child, PSID expected_s
     }
     free(caller_sid);
     if (caller) CloseHandle(caller);
-    if (!authorized) { close_request(request); return 0; }
+    if (!authorized) {
+        int revoked = !child_active && peer_pid_available && !peer_pid_matches;
+        if (revoked_after_child_exit) *revoked_after_child_exit = revoked;
+        if (revoked) {
+            printf("session-revocation-denied child_exited=true peer_pid=%lu bound_child_pid=%lu\n",
+                   (unsigned long)client_pid, (unsigned long)child_pid);
+        } else {
+            printf("fixture-request-denied=inactive-session peer_pid=%lu bound_child_pid=%lu\n",
+                   (unsigned long)client_pid, (unsigned long)child_pid);
+        }
+        fflush(stdout);
+        close_request(request);
+        return 0;
+    }
 
     unsigned char prefix[4];
     if (!read_exact(pipe, prefix, 4)) { close_request(request); return 0; }
@@ -247,9 +265,32 @@ static int respond(Request *request, const char *result_json) {
 
 static int serve_status(const wchar_t *pipe, HANDLE child, PSID sid) {
     Request req;
-    if (!begin_request(pipe, child, sid, "status_read", &req)) return 0;
+    if (!begin_request(pipe, child, sid, "status_read", &req, NULL)) return 0;
     int ok = strstr((char *)req.body, "org.ozma.indicators/1") != NULL &&
         respond(&req, "{\"Ok\":{\"profile\":\"org.ozma.indicators/1\",\"generation\":4,\"sequence\":9,\"captured_at_ms\":1000,\"flags\":{\"online\":true,\"muted\":false,\"charging\":true}}}");
+    close_request(&req);
+    return ok;
+}
+
+static int serve_workload_get(const wchar_t *pipe, HANDLE child, PSID sid,
+                              const char *artifact_digest) {
+    Request req;
+    if (!begin_request(pipe, child, sid, "workload_get", &req, NULL)) return 0;
+    const char *body = (const char *)req.body;
+    if (!strstr(body, "\"workload_id\":\"dashboard-self\"") ||
+        strstr(body, "\"pid\"") || strstr(body, "\"path\"") ||
+        strstr(body, "\"command\"") || WaitForSingleObject(child, 0) != WAIT_TIMEOUT) {
+        close_request(&req);
+        return 0;
+    }
+    char result[1024];
+    int n = snprintf(result, sizeof(result),
+        "{\"Ok\":{\"store_revision\":1,\"desired\":{\"id\":\"dashboard-self\",\"revision\":1,\"backend\":\"native_process\",\"phase\":\"running\",\"artifact_digest\":\"%s\",\"requirements\":{\"version\":1,\"require_hard\":[]},\"admission_reservation_id\":null},\"observed\":{\"phase\":\"running\",\"applied_revision\":1,\"failure\":null}}}",
+        artifact_digest);
+    int ok = n > 0 && (size_t)n < sizeof(result) && respond(&req, result);
+    printf("server-owned-workload-get result=%s enforcement=observed_only\n",
+           ok ? "running" : "failed");
+    fflush(stdout);
     close_request(&req);
     return ok;
 }
@@ -257,7 +298,7 @@ static int serve_status(const wchar_t *pipe, HANDLE child, PSID sid) {
 static int request_settings_put(const wchar_t *pipe, HANDLE child, PSID sid,
                                 const wchar_t *state_path, int *replayed) {
     Request req;
-    if (!begin_request(pipe, child, sid, "settings_put", &req)) return 0;
+    if (!begin_request(pipe, child, sid, "settings_put", &req, NULL)) return 0;
     const char *body = (const char *)req.body;
     int shape_ok = strstr(body, "dashboard.view") && strstr(body, "compact") &&
         strstr(body, "expected_revision") && strstr(body, "\"value\"") &&
@@ -305,7 +346,7 @@ static int request_settings_put(const wchar_t *pipe, HANDLE child, PSID sid,
 static int serve_settings_get(const wchar_t *pipe, HANDLE child, PSID sid,
                               const wchar_t *state_path) {
     Request req;
-    if (!begin_request(pipe, child, sid, "settings_get", &req)) return 0;
+    if (!begin_request(pipe, child, sid, "settings_get", &req, NULL)) return 0;
     char *state = read_text_file(state_path, SETTINGS_MAX_VALUE + 256u);
     int ok;
     if (strstr((char *)req.body, "dashboard.view") && state &&
@@ -351,7 +392,7 @@ static int serve_log(const wchar_t *pipe, HANDLE child, PSID sid,
                      unsigned char *storage, DWORD *used, DWORD expected_bytes,
                      unsigned char expected_byte, DWORD *accepted, DWORD *dropped) {
     Request req;
-    if (!begin_request(pipe, child, sid, "ozma_log_append", &req)) return 0;
+    if (!begin_request(pipe, child, sid, "ozma_log_append", &req, NULL)) return 0;
     if (strstr((char *)req.body, "\"stream\":\"dashboard\"") == NULL) {
         close_request(&req); return 0;
     }
@@ -378,14 +419,47 @@ static int serve_log(const wchar_t *pipe, HANDLE child, PSID sid,
 
 static int serve_typed_denial(const wchar_t *pipe, HANDLE child, PSID sid) {
     Request req;
-    if (!begin_request(pipe, child, sid, "ozma_log_export", &req)) return 0;
+    if (!begin_request(pipe, child, sid, "ozma_log_export", &req, NULL)) return 0;
     int ok = respond(&req, "{\"Err\":\"denied\"}");
     close_request(&req);
     return ok;
 }
 
+static int confirm_child_exit_revokes_pipe(const wchar_t *pipe, HANDLE child,
+                                           PSID sid) {
+    Request request;
+    int revoked = 0;
+    int handled = begin_request(pipe, child, sid, "settings_get", &request,
+                                &revoked);
+    if (handled) close_request(&request);
+    return !handled && revoked;
+}
+
+static int launch_revocation_probe(const wchar_t *dashboard,
+                                   const wchar_t *pipe,
+                                   PROCESS_INFORMATION *process) {
+    wchar_t command[32768];
+    int n = _snwprintf_s(command, sizeof(command) / sizeof(command[0]), _TRUNCATE,
+        L"\"%s\" --session-revocation-probe \"%s\"", dashboard, pipe);
+    if (n <= 0) return 0;
+    STARTUPINFOW startup = {0};
+    startup.cb = (DWORD)sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    memset(process, 0, sizeof(*process));
+    if (!CreateProcessW(dashboard, command, NULL, NULL, TRUE, 0, NULL, NULL,
+                        &startup, process)) return 0;
+    CloseHandle(process->hThread);
+    printf("session-revocation-probe-launched pid=%lu\n",
+           (unsigned long)process->dwProcessId);
+    fflush(stdout);
+    return 1;
+}
+
 int wmain(int argc, wchar_t **argv) {
-    if (argc != 5) return 2; /* pipe, dashboard, manifest, settings file */
+    if (argc != 6) return 2; /* pipe, dashboard, manifest, settings file, app digest */
     const wchar_t *pipe_name = argv[1];
     const wchar_t *manifest_path = argv[3];
     const wchar_t *settings_path = argv[4];
@@ -403,10 +477,21 @@ int wmain(int argc, wchar_t **argv) {
         fwprintf(stderr, L"capability-negotiation denied: missing required capability\n");
         free(manifest); return 3;
     }
-    if (!identity_ok || !optional_log_append || !optional_log_read || !limits_ok) {
+    const int optional_workload_get = array_has(manifest, "optional_capabilities", "org.ozma.workload.get");
+    if (!identity_ok || !optional_log_append || !optional_log_read ||
+        !optional_workload_get || !limits_ok) {
         fwprintf(stderr, L"development manifest negotiation failed\n"); free(manifest); return 1;
     }
     free(manifest);
+
+    char artifact_digest[65];
+    if (wcslen(argv[5]) != 64) return 1;
+    for (size_t i = 0; i < 64; ++i) {
+        wchar_t c = argv[5][i];
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f'))) return 1;
+        artifact_digest[i] = (char)c;
+    }
+    artifact_digest[64] = 0;
 
     size_t cmd_size = wcslen(argv[2]) + wcslen(pipe_name) + 8;
     wchar_t *command = calloc(cmd_size, sizeof(wchar_t));
@@ -429,9 +514,11 @@ int wmain(int argc, wchar_t **argv) {
            (unsigned long)pi.dwProcessId);
     printf("capability-negotiation required=2 optional_available=org.ozma.log.append optional_unavailable=org.ozma.log.read log_limit=%u settings_value_limit=%u\n",
            LOG_QUOTA_BYTES, SETTINGS_MAX_VALUE);
+    printf("capability-negotiation optional_available=org.ozma.workload.get\n");
     fflush(stdout);
 
     int ok = serve_status(pipe_name, pi.hProcess, sid);
+    if (ok) ok = serve_workload_get(pipe_name, pi.hProcess, sid, artifact_digest);
     int replayed = 0;
     if (ok) ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replayed);
     if (ok) ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replayed);
@@ -446,8 +533,22 @@ int wmain(int argc, wchar_t **argv) {
         for (DWORD i = 700; i < LOG_QUOTA_BYTES; ++i) ok = ok && log_storage[i] == 0x42;
     }
     if (ok) ok = serve_typed_denial(pipe_name, pi.hProcess, sid);
-    WaitForSingleObject(pi.hProcess, 5000);
+    DWORD child_wait = WaitForSingleObject(pi.hProcess, 5000);
     DWORD exit_code = 1; GetExitCodeProcess(pi.hProcess, &exit_code);
+    if (ok && child_wait == WAIT_OBJECT_0 && exit_code == 0) {
+        printf("app-session-revoked child-exited pid=%lu\n", (unsigned long)pi.dwProcessId);
+        fflush(stdout);
+        PROCESS_INFORMATION probe = {0};
+        ok = launch_revocation_probe(argv[2], pipe_name, &probe);
+        if (ok) ok = confirm_child_exit_revokes_pipe(pipe_name, pi.hProcess, sid);
+        if (ok) ok = WaitForSingleObject(probe.hProcess, 10000) == WAIT_OBJECT_0;
+        DWORD probe_exit = 1;
+        if (probe.hProcess) GetExitCodeProcess(probe.hProcess, &probe_exit);
+        if (probe.hProcess) CloseHandle(probe.hProcess);
+        if (ok) ok = probe_exit == 0;
+    } else {
+        ok = 0;
+    }
     free(sid); CloseHandle(pi.hProcess);
-    return ok && exit_code == 0 ? 0 : 1;
+    return ok ? 0 : 1;
 }

@@ -123,12 +123,14 @@ capability intersection (including missing-required denial before launch),
 file-backed settings commit/reopen and exact lost-reply receipt retry, a
 bounded log/drop report, and typed denial. Hosted run `48674080436` passed the
 native Windows development broker and report validator; its report keeps
-process/storage adapters, broker-restart and power-loss settings recovery,
-child-exit revocation, and compact transport open. The report sets
-`native_windows_qualification=false` and does not claim production authority.
-These artifacts are integration evidence, not 0B or full 2C closure. Keep work
-on both tracks focused on their CI-backed open contract cases; do not create
-detached model-only variants.
+broker-restart and power-loss settings recovery, process/storage adapters,
+child-exit revocation, and compact transport open. The current working tree adds
+a distinct-process post-exit reconnect denial and an observed-only `workload_get`
+for the single server-launched dashboard; these new cases still require hosted
+Windows execution. The report sets `native_windows_qualification=false` and
+does not claim production authority. These artifacts are integration evidence,
+not 0B or full 2C closure. Keep work on both tracks focused on their CI-backed
+open contract cases; do not create detached model-only variants.
 
 ## Current project status (2026-12-11)
 

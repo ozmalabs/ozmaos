@@ -16,7 +16,7 @@ def require(condition: bool, message: str) -> None:
 
 def validate(path: Path) -> None:
     report = json.loads(path.read_text(encoding="utf-8-sig"))
-    require(report.get("report_version") == 2, "report_version must be 2")
+    require(report.get("report_version") == 3, "report_version must be 3")
     require(report.get("result") == "passed", "native Windows smoke did not pass")
     require(report.get("transport") == "windows-named-pipe", "unexpected transport")
     require(report.get("child_process_id", 0) > 0, "missing child process identity")
@@ -33,7 +33,9 @@ def validate(path: Path) -> None:
     require(set(capabilities.get("required", [])) == {
         "org.ozma.status.read", "org.ozma.app.settings.private"
     }, "required capabilities do not match the fixture manifest")
-    require(capabilities.get("optional_available") == ["org.ozma.log.append"],
+    require(capabilities.get("optional_available") == [
+        "org.ozma.log.append", "org.ozma.workload.get"
+    ],
             "available optional capability mismatch")
     require(capabilities.get("optional_unavailable") == ["org.ozma.log.read"],
             "unavailable optional capability mismatch")
@@ -71,19 +73,49 @@ def validate(path: Path) -> None:
     require(denial.get("operation") == 22 and denial.get("result") == "denied",
             "typed optional-capability denial is missing")
 
+    revocation = report.get("child_exit_revocation", {})
+    require(revocation.get("result") == "passed" and
+            revocation.get("original_child_exited_before_probe") is True and
+            revocation.get("server_denied_reconnect_after_child_exit") is True and
+            revocation.get("client_result") == "unavailable-without-payload",
+            "child-exit session revocation evidence is missing")
+    require(revocation.get("child_process_id") == report.get("child_process_id") and
+            revocation.get("probe_process_id", 0) > 0 and
+            revocation.get("probe_process_id") != revocation.get("child_process_id") and
+            revocation.get("probe_peer_pid_matched_session") is False,
+            "revocation probe is not bound to a distinct process")
+
+    process_storage = report.get("process_storage_capability", {})
+    process_observation = process_storage.get("process_observation", {})
+    require(process_observation.get("status") == "limited" and
+            process_observation.get("operation") == 3 and
+            process_observation.get("capability") == "org.ozma.workload.get" and
+            process_observation.get("workload_id") == "dashboard-self" and
+            process_observation.get("enforcement") == "observed_only" and
+            process_observation.get("backend") ==
+            "server-owned child process handle and WaitForSingleObject",
+            "server-owned process observation adapter evidence is missing")
+    require(process_storage.get("storage") == {"status": "unsupported", "adapter": "none"} and
+            process_storage.get("arbitrary_commands_accepted") is False and
+            process_storage.get("arbitrary_paths_accepted") is False,
+            "general process/storage authority must remain unavailable")
+
     completed = set(report.get("completed_contract_cases", []))
     expected_completed = {
         "server-launches-client", "client-PID-bound-to-child",
         "client-token-SID-matches-child", "required-capabilities-granted-by-host",
         "missing-required-capability-denied-before-launch",
         "available-and-unavailable-optional-capabilities-reported",
+        "server-owned-read-only-process-observation",
         "settings-commit-reopen", "lost-reply-receipt-lookup-and-exact-retry",
         "bounded-log-quota-and-drop-report", "typed-denial",
+        "child-exit-session-revocation",
     }
     require(expected_completed <= completed,
             f"missing completed cases: {sorted(expected_completed - completed)}")
     open_cases = set(report.get("open_contract_cases", []))
-    require({"process-and-storage-capabilities", "compact-binding-packet-schedule",
+    require({"process-tree-containment-and-mutation", "general-storage-capability-adapter",
+             "compact-binding-packet-schedule",
              "host-process-restart-settings-recovery", "power-loss-durability"} <= open_cases,
             "report does not retain required open 2C boundaries")
 
@@ -91,6 +123,8 @@ def validate(path: Path) -> None:
                 "fixture_source_sha256", "dashboard_source_sha256", "runner_source_sha256"):
         require(re.fullmatch(r"[0-9a-f]{64}", report.get(key, "")) is not None,
                 f"{key} is missing or malformed")
+    require(process_observation.get("artifact_sha256") == report.get("app_sha256"),
+            "workload observation digest does not bind the launched app")
     require(re.fullmatch(r"[0-9a-f]{64}", capabilities.get("manifest_sha256", "")) is not None,
             "manifest_sha256 is missing or malformed")
     require(re.fullmatch(r"[0-9a-f]{64}", settings.get("state_sha256", "")) is not None,

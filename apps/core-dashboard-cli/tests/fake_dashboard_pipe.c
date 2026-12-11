@@ -35,7 +35,9 @@ static int write_all(HANDLE pipe, const unsigned char *buffer, DWORD length) {
 }
 
 static int serve_one(const wchar_t *pipe_name, const char *operation,
-                     const char *payload, const char *result) {
+                     const char *payload, const char *result,
+                     int drop_reply, const char *expected_request_id,
+                     char *remember_request_id) {
     HANDLE pipe = CreateNamedPipeW(
         pipe_name, PIPE_ACCESS_DUPLEX,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
@@ -105,12 +107,34 @@ static int serve_one(const wchar_t *pipe_name, const char *operation,
     char request_id[65];
     memcpy(request_id, id_start, 64u);
     request_id[64] = '\0';
+    if (remember_request_id != NULL) {
+        memcpy(remember_request_id, request_id, sizeof(request_id));
+    }
+    if (expected_request_id != NULL && strcmp(request_id, expected_request_id) != 0) {
+        fprintf(stderr, "retry changed its request ID\n");
+        free(body);
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+        return 1;
+    }
+    if (drop_reply) {
+        free(body);
+        DisconnectNamedPipe(pipe);
+        CloseHandle(pipe);
+        return 0;
+    }
 
     char response[FRAME_MAX];
-    int response_len = snprintf(
-        response, sizeof(response),
-        "{\"protocol_version\":1,\"request_id\":\"%s\",\"result\":{\"Ok\":%s}}",
-        request_id, result);
+    int response_len;
+    if (result == NULL) {
+        response_len = snprintf(response, sizeof(response),
+            "{\"protocol_version\":1,\"request_id\":\"%s\",\"result\":{\"Ok\":{\"request_id\":\"%s\",\"revision\":1}}}",
+            request_id, request_id);
+    } else {
+        response_len = snprintf(response, sizeof(response),
+            "{\"protocol_version\":1,\"request_id\":\"%s\",\"result\":%s}",
+            request_id, result);
+    }
     free(body);
     if (response_len <= 0 || (size_t)response_len >= sizeof(response)) {
         fprintf(stderr, "response frame overflow\n");
@@ -154,14 +178,37 @@ int main(int argc, char **argv) {
     }
     if (serve_one(pipe_name, "status_read",
                   "org.ozma.indicators/1",
-                  "{\"profile\":\"org.ozma.indicators/1\",\"generation\":4,\"sequence\":9,\"captured_at_ms\":1000,\"flags\":{\"online\":true,\"muted\":false,\"charging\":true}}")) {
+                  "{\"Ok\":{\"profile\":\"org.ozma.indicators/1\",\"generation\":4,\"sequence\":9,\"captured_at_ms\":1000,\"flags\":{\"online\":true,\"muted\":false,\"charging\":true}}}", 0, NULL, NULL)) {
         free(pipe_name);
         return 1;
     }
-    if (serve_one(pipe_name, "settings_get", "dashboard.view",
-                  "{\"revision\":3,\"value\":{\"density\":\"compact\"}}")) {
+    if (serve_one(pipe_name, "workload_get", "dashboard-self",
+                  "{\"Ok\":{\"store_revision\":1,\"desired\":{\"id\":\"dashboard-self\",\"revision\":1,\"backend\":\"native_process\",\"phase\":\"running\",\"artifact_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"requirements\":{\"version\":1,\"require_hard\":[]},\"admission_reservation_id\":null},\"observed\":{\"phase\":\"running\",\"applied_revision\":1,\"failure\":null}}}", 0, NULL, NULL)) {
         free(pipe_name);
         return 1;
+    }
+    static char settings_request_id[65];
+    if (serve_one(pipe_name, "settings_put", "dashboard.view",
+                  NULL, 1, NULL, settings_request_id)) {
+        free(pipe_name); return 1;
+    }
+    if (serve_one(pipe_name, "settings_put", "compact",
+                  NULL, 0, settings_request_id, NULL)) {
+        free(pipe_name); return 1;
+    }
+    if (serve_one(pipe_name, "settings_get", "dashboard.view",
+                  "{\"Ok\":{\"revision\":1,\"value\":{\"density\":\"compact\"}}}", 0, NULL, NULL)) {
+        free(pipe_name); return 1;
+    }
+    if (serve_one(pipe_name, "ozma_log_append", "dashboard",
+                  "{\"Ok\":{\"accepted_bytes\":700,\"dropped_bytes\":0,\"quota_bytes\":1024}}", 0, NULL, NULL) ||
+        serve_one(pipe_name, "ozma_log_append", "dashboard",
+                  "{\"Ok\":{\"accepted_bytes\":324,\"dropped_bytes\":376,\"quota_bytes\":1024}}", 0, NULL, NULL)) {
+        free(pipe_name); return 1;
+    }
+    if (serve_one(pipe_name, "ozma_log_export", "dashboard",
+                  "{\"Err\":\"denied\"}", 0, NULL, NULL)) {
+        free(pipe_name); return 1;
     }
     free(pipe_name);
     return 0;

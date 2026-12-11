@@ -20,12 +20,17 @@ $PreserveDiagnostics = $false
 Set-Location $Root
 & (Join-Path $PSScriptRoot 'build-windows-native.ps1')
 
+function Get-Sha256Hex([string]$Path) {
+  return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+}
+$DashboardSha256 = Get-Sha256Hex $Dashboard
+
 # A required capability the host cannot provide must deny launch before the child exists.
 $BadManifestObject = Get-Content -Raw -LiteralPath $Manifest | ConvertFrom-Json
 $BadManifestObject.required_capabilities += 'org.ozma.capability.unavailable'
 $BadManifestObject | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $InvalidManifest -Encoding utf8
 $BadPipe = "\\.\pipe\ozmaos-dashboard-deny-$([guid]::NewGuid().ToString('N'))"
-$DeniedOutput = @(& $AuthenticatedBroker $BadPipe $Dashboard $InvalidManifest $SettingsFile 2>&1)
+$DeniedOutput = @(& $AuthenticatedBroker $BadPipe $Dashboard $InvalidManifest $SettingsFile $DashboardSha256 2>&1)
 $DeniedExitCode = $LASTEXITCODE
 if ($DeniedExitCode -ne 3 -or
     -not (($DeniedOutput -join "`n").Contains('missing required capability')) -or
@@ -34,7 +39,7 @@ if ($DeniedExitCode -ne 3 -or
 }
 
 $Server = Start-Process -FilePath $AuthenticatedBroker -ArgumentList @(
-  $Pipe, "`"$Dashboard`"", "`"$Manifest`"", "`"$SettingsFile`"") -PassThru `
+  $Pipe, "`"$Dashboard`"", "`"$Manifest`"", "`"$SettingsFile`"", $DashboardSha256) -PassThru `
   -NoNewWindow -RedirectStandardOutput $Log -RedirectStandardError $ErrorLog
 try {
   $Ready = $false
@@ -54,51 +59,72 @@ try {
   if ($Server.ExitCode -ne 0) { throw "Authenticated broker exited with $($Server.ExitCode)" }
   $Output = @(Get-Content -LiteralPath $Log | Where-Object {
     $_ -like 'OzmaOS Core Dashboard*' -or $_ -like 'status: *' -or
+    $_ -like 'dashboard.process: *' -or
     $_ -like 'settings-retry: *' -or $_ -like 'dashboard.view: *' -or
-    $_ -like 'log-drop-report: *' -or $_ -like 'typed-denial: *'
+    $_ -like 'log-drop-report: *' -or $_ -like 'typed-denial: *' -or
+    $_ -like 'session-revocation-probe: *'
   })
-  if ($Output.Count -ne 6 -or $Output[0] -ne 'OzmaOS Core Dashboard (development terminal client)') {
+  if ($Output.Count -ne 8 -or $Output[0] -ne 'OzmaOS Core Dashboard (development terminal client)') {
     throw "Unexpected dashboard output: $($Output -join ' | ')"
   }
   $Status = $Output[1].Substring('status: '.Length) | ConvertFrom-Json
-  $Receipt = $Output[2].Substring('settings-retry: '.Length) | ConvertFrom-Json
-  $Setting = $Output[3].Substring('dashboard.view: '.Length) | ConvertFrom-Json
+  $Workload = $Output[2].Substring('dashboard.process: '.Length) | ConvertFrom-Json
+  $WorkloadFields = @($Workload.PSObject.Properties.Name)
+  $Receipt = $Output[3].Substring('settings-retry: '.Length) | ConvertFrom-Json
+  $Setting = $Output[4].Substring('dashboard.view: '.Length) | ConvertFrom-Json
   if ($Status.profile -ne 'org.ozma.indicators/1' -or
       $Status.generation -ne 4 -or $Status.sequence -ne 9 -or
       -not $Status.flags.online -or $Status.flags.muted -or -not $Status.flags.charging) {
     throw "Unexpected status response: $($Output[1])"
   }
+  if ($Workload.desired.id -ne 'dashboard-self' -or
+      $Workload.desired.backend -ne 'native_process' -or
+      $Workload.desired.phase -ne 'running' -or
+      $Workload.desired.artifact_digest -ne $DashboardSha256 -or
+      $Workload.observed.phase -ne 'running' -or
+      $Workload.observed.applied_revision -ne 1 -or
+      $WorkloadFields -contains 'pid' -or $WorkloadFields -contains 'path' -or
+      $WorkloadFields -contains 'command') {
+    throw "Unexpected server-owned process observation: $($Output[2])"
+  }
   if ($Setting.revision -ne 1 -or $Setting.value.density -ne 'compact') {
-    throw "Unexpected dashboard setting: $($Output[3])"
+    throw "Unexpected dashboard setting: $($Output[4])"
   }
   if ($Receipt.revision -ne 1 -or $Receipt.request_id -notmatch '^[0-9a-f]{64}$') {
-    throw "Unexpected settings receipt: $($Output[2])"
+    throw "Unexpected settings receipt: $($Output[3])"
   }
-  if ($Output[4] -ne 'log-drop-report: accepted=324 dropped=376 quota=1024' -or
-      $Output[5] -ne 'typed-denial: denied') {
+  if ($Output[5] -ne 'log-drop-report: accepted=324 dropped=376 quota=1024' -or
+      $Output[6] -ne 'typed-denial: denied' -or
+      $Output[7] -ne 'session-revocation-probe: unavailable-without-payload') {
     throw "Unexpected bounded log or typed denial result: $($Output -join ' | ')"
   }
 
-  function Get-Sha256Hex([string]$Path) {
-    return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
-  }
   $BrokerLog = Get-Content -LiteralPath $Log -Raw
   $ChildPidMatch = [regex]::Match($BrokerLog, 'child-launched pid=(\d+)')
   if (-not $ChildPidMatch.Success) { throw 'Broker did not report its child PID' }
+  $ProbePidMatch = [regex]::Match($BrokerLog, 'session-revocation-probe-launched pid=(\d+)')
+  if (-not $ProbePidMatch.Success) { throw 'Broker did not report its revocation probe PID' }
+  $ChildPid = [int]$ChildPidMatch.Groups[1].Value
+  $ProbePid = [int]$ProbePidMatch.Groups[1].Value
+  if ($ProbePid -eq $ChildPid -or
+      -not $BrokerLog.Contains("app-session-revoked child-exited pid=$ChildPid") -or
+      -not $BrokerLog.Contains("session-revocation-denied child_exited=true peer_pid=$ProbePid bound_child_pid=$ChildPid")) {
+    throw 'Broker did not deny the post-exit pipe reconnect from the distinct probe process'
+  }
   $ReportObject = [ordered]@{
-    report_version = 2
+    report_version = 3
     evidence_level = 'native-host-tested'
     result = 'passed'
     transport = 'windows-named-pipe'
-    operations = @(30, 5, 6, 20, 22)
+    operations = @(30, 3, 5, 6, 20, 22)
     host = [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
-    child_process_id = [int]$ChildPidMatch.Groups[1].Value
+    child_process_id = $ChildPid
     authority = 'development-only process-bound app context using child PID plus token user SID; server-owned app identity and grants'
     app_id = 'org.ozma.core-dashboard-cli'
     app_claims_from_request_used_for_authorization = $false
     capability_negotiation = [ordered]@{
       required = @('org.ozma.status.read', 'org.ozma.app.settings.private')
-      optional_available = @('org.ozma.log.append')
+      optional_available = @('org.ozma.log.append', 'org.ozma.workload.get')
       optional_unavailable = @('org.ozma.log.read')
       missing_required_denied_before_launch = $true
       manifest_sha256 = Get-Sha256Hex $Manifest
@@ -128,14 +154,40 @@ try {
       result = 'denied'
       reason = 'org.ozma.log.read was declared optional but unavailable under host policy'
     }
+    child_exit_revocation = [ordered]@{
+      result = 'passed'
+      original_child_exited_before_probe = $true
+      child_process_id = $ChildPid
+      probe_process_id = $ProbePid
+      probe_peer_pid_matched_session = $false
+      server_denied_reconnect_after_child_exit = $true
+      client_result = 'unavailable-without-payload'
+      process_authority = 'the held process handle signalled before the probe; app-session process lifetime ended'
+    }
+    process_storage_capability = [ordered]@{
+      process_observation = [ordered]@{
+        status = 'limited'
+        operation = 3
+        capability = 'org.ozma.workload.get'
+        workload_id = 'dashboard-self'
+        enforcement = 'observed_only'
+        backend = 'server-owned child process handle and WaitForSingleObject'
+        artifact_sha256 = $DashboardSha256
+      }
+      storage = [ordered]@{ status = 'unsupported'; adapter = 'none' }
+      arbitrary_commands_accepted = $false
+      arbitrary_paths_accepted = $false
+      reason = 'Only read-only observation of the one broker-launched process is exposed. Workload mutation, process-tree containment, and general storage are unsupported; requests accept no command or path.'
+    }
     completed_contract_cases = @(
       'server-launches-client', 'client-PID-bound-to-child', 'client-token-SID-matches-child',
       'required-capabilities-granted-by-host', 'missing-required-capability-denied-before-launch',
       'available-and-unavailable-optional-capabilities-reported', 'status_read',
+      'server-owned-read-only-process-observation',
       'settings-commit-reopen', 'lost-reply-receipt-lookup-and-exact-retry',
-      'bounded-log-quota-and-drop-report', 'typed-denial'
+      'bounded-log-quota-and-drop-report', 'typed-denial', 'child-exit-session-revocation'
     )
-    open_contract_cases = @('host-process-restart-settings-recovery', 'power-loss-durability', 'process-and-storage-capabilities', 'compact-binding-packet-schedule', 'child-exit-revocation-probe')
+    open_contract_cases = @('host-process-restart-settings-recovery', 'power-loss-durability', 'process-tree-containment-and-mutation', 'general-storage-capability-adapter', 'compact-binding-packet-schedule')
     native_windows_qualification = $false
     production_authority_claim = $false
     app_sha256 = Get-Sha256Hex $Dashboard
@@ -159,7 +211,7 @@ catch {
   $CapturedOutput = if (Test-Path $Log) { Get-Content -LiteralPath $Log -Raw -ErrorAction SilentlyContinue } else { '' }
   $CapturedErrors = if (Test-Path $ErrorLog) { Get-Content -LiteralPath $ErrorLog -Raw -ErrorAction SilentlyContinue } else { '' }
   $FailureReport = [ordered]@{
-    report_version = 2
+    report_version = 3
     evidence_level = 'native-host-tested'
     result = 'failed'
     transport = 'windows-named-pipe'
