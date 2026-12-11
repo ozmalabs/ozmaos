@@ -86,8 +86,16 @@ remain in scope.
    allowances now cover them. The QEMU helper compile then found one more
    wrapped-provider assertion in the smoke fixture; the fixture now observes
    its call counter independently. Default and feature-gated Clippy/compile
-   checks pass locally. Do not claim the branch green. Capture Core Edge and
-   QUIC interop outcomes from a rerun after these fixes.
+   checks pass locally. Hosted run `48741027851` on `8f404ef` passed the
+   candidate and independent-peer QUIC lanes but exposed inter-guest clock skew
+   in the new runtime `StatusRead` probe. The development peer now reports a
+   sample timestamp five seconds before its wall clock while the source keeps
+   future-time rejection active. Hosted run `48746446651` on `4952ab9` then
+   passed the full workflow, including Core Edge, both QUIC peer lanes, and the
+   corrected runtime `StatusRead` step. Its runtime report SHA-256 is
+   `2414a5a947d5c5627341f7193e90ffd1e745cbbe0f1c44dd5bacae26526a9bdf`;
+   it remains `qualification=none`. The pipeline is green on `4952ab9`; 2B
+   production qualification remains open.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
@@ -178,8 +186,10 @@ remain in scope.
    synthetic peer timestamp was ahead of the client's post-response clock under
    inter-guest TCG skew. The development peer now logs both times and reports a
    sample timestamp five seconds before its wall clock; local QEMU run
-   `2b-runtime-status-clockfix` passes with future-time rejection intact. A
-   hosted rerun is pending. Hosted run `48695794265` on commit
+   `2b-runtime-status-clockfix` and hosted run `48746446651` pass with
+   future-time rejection intact. The hosted runtime report SHA-256 is
+   `2414a5a947d5c5627341f7193e90ffd1e745cbbe0f1c44dd5bacae26526a9bdf`.
+   Hosted run `48695794265` on commit
    `70f50c0` passed the Core lane and uploaded the closed candidate report
    (SHA-256 `640c8096f956478abba03670d496346199ad536eb0451787c4bcfa69b153b06c`,
    `qualification=none`). Keep peer trust, production provenance, and
