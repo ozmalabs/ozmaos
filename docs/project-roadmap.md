@@ -6,7 +6,7 @@ first OzmaOS reference implementation. It complements the narrow
 vertical slice as completion of the whole project. The reference target is a
 working, recoverable Core with honest capability reporting. Desktop, embedded,
 mesh federation, and additional host SDKs are independent build or provider
-tracks that may progress in parallel.
+tracks sequenced by the current delivery priorities below.
 
 The [threat and claim matrix](threat-and-claim-matrix.md) indexes adversaries,
 security boundaries, evidence levels and the current development limits. It is
@@ -47,6 +47,31 @@ Continue using provisional kernel and image inputs for transitive development.
 Do not let a missing production kernel, image, or authority block unrelated
 work, and keep each development result distinct from qualification.
 
+## Delivery priority and scope freeze (2026-12-12)
+
+The full OzmaOS completion objective remains active. To close gates reliably,
+keep active implementation work on **2C native Windows Core services**. The
+hosted guest-tested 2B development gate passed in run `48875592364`; its
+production trust and kernel-path qualification remain open. Run `scripts/preflight.sh` before each
+push and the full `scripts/check.sh` before declaring a gate passed. All other
+unfinished ledger entries are `ready` or `blocked`, not active work.
+
+Hosted run `48875592364` on `3735c3d` completed successfully. Its forced-kernel
+runtime, signed-app positive and denial cases through mapping READY-to-StatusRead,
+settings/OzmaFS route, admitted-workload step, and evidence uploads all passed.
+This closes 2B as a guest-tested development gate; production trust and
+kernel-path qualification remain open. Run `48883812145` passed native Windows
+host boundaries, target-neutral Core runtime-services tests, the live Named
+Pipe smoke, and the Core Dashboard pipe smoke. Its Core job remains in progress
+on the development image and guest sequence; hosted broker operation 37
+evidence is pending. These are development results, not production
+qualification. The provisional kernel and image remain suitable for
+transitive development; 0B production provenance stays open. Full 3B remains
+blocked until 2C closes.
+
+After 2C closes, resume the complete roadmap in priority order. Do not
+declare the project complete from this bounded scope checkpoint.
+
 Hosted run `48865080583` on `faceb5b` completed with failure at the mapping-ready
 report check. The guest reached READY, delivered StatusRead, emitted the
 expected mapping markers, and produced the report; the validator still required
@@ -59,9 +84,10 @@ a mesh selector that matched no test. Both defects are corrected locally.
 At baseline commit `3735c3d`, the full `scripts/check.sh` passed, including
 workspace tests and Clippy, release and provisional musl builds, threat and
 mesh contract selectors, storage conformance (31 checks), and feature-gated
-QEMU helpers. Hosted run `48875592364` is still in progress: Dashboard,
-family-SDK, native Windows SDK, and native macOS SDK jobs passed; the Core job
-passed its local checks and is exercising joined 3B settings/fallback appraisal
+QEMU helpers. At this historical checkpoint, hosted run `48875592364` was still
+in progress. It later completed successfully; see the current 2B checkpoint
+above. The Dashboard, family-SDK, native Windows SDK, and native macOS SDK
+jobs passed, and the Core job completed joined 3B settings/fallback appraisal
 in QEMU. ABI 1.14 C/C++ file-entry helpers and authorized Windows Named Pipe
 forwarding; injected revocation-anchor checks at enrollment, resource
 observation, and lease effects; a cross-process exclusive-storage recovery
@@ -87,14 +113,13 @@ connected to live authority, transport, or local admission.
 
 These increments remain development evidence. File anchors are rollbackable,
 the new Windows composition currently covers settings and health only, and
-broader cross-platform provider behavior remains open. Publish the reviewed
-work so hosted CI can exercise the repaired mapping report, selectors,
-provenance, and new slices; the workflow now includes a native Windows run for
-the composed Core runtime services. In parallel, continue independent project tracks:
-provider authority and rollback-resistant revocation, complete Core service
+broader cross-platform provider behavior remains open. The workflow includes
+a native Windows run for the composed Core runtime services. Keep provider
+authority and rollback-resistant revocation, complete Core service
 composition, storage broker/SDK integration and external providers, live mesh
-authority/transport/fencing, and qualified build-family and recovery paths.
-A passing 2B run remains a reference-path milestone, not project completion.
+authority/transport/fencing, and qualified build-family and recovery paths in
+`ready` while the 2C gate is active. The 2B development pass remains a
+reference-path milestone, not project completion.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
@@ -427,7 +452,9 @@ A passing 2B run remains a reference-path milestone, not project completion.
    image guests, and the runtime peer remains a same-guest PSK fixture. Continue
    with reproducible provisional inputs; do not wait for a production kernel
    tuple or treat module load as transport qualification.
-5. **Run independent project tracks concurrently.** The Linux storage slice
+5. **Queue independent project tracks.** Under the current scope freeze, these
+   tracks remain ready and do not run concurrently with the active 2C gate.
+   The Linux storage slice
    now runs 16 fixture selectors, including two-sample device-rate derivation;
    it inspects no host storage and does not claim quota or production observer
    behavior. A redacted local capability summary now reports fresh
@@ -464,8 +491,8 @@ A passing 2B run remains a reference-path milestone, not project completion.
    clients still cannot request the projection through a broker route. A
    broker projection route, persistent/cross-document indexing, and arbitrary
    third-party ODT preservation remain open.
-   Continue SDK/provider adapters, multi-node mesh, workload backends, and
-   other unblocked project tracks with explicit local/simulated limits.
+   Queue SDK/provider adapters, multi-node mesh, workload backends, and other
+   unblocked project tracks with explicit local/simulated limits.
 6. **Promote only with named qualification evidence.** After development
    integration, close production boot/update authority, provider semantics,
    transport trust/revocation, platform adapters, and physical-profile gates
@@ -473,16 +500,15 @@ A passing 2B run remains a reference-path milestone, not project completion.
    capabilities explicit; do not treat passing development CI as project
    completion.
 
-## Delivery priorities and parallel execution (2026-12-12)
+## Earlier delivery priorities (resume after the 2C scope freeze)
 
-The project has broad development evidence. The bounded 2N QEMU profile and
-joined 3A/3B development slice have now passed; full qualification gates remain
-open. Prioritize the reference-path sequence below, while continuing independent
-project tracks in parallel toward end-to-end completion. A blocker applies to the
-dependent gate and its claims; it must not stall unrelated or transitive work.
-Use provisional kernel/image inputs where needed, and keep development evidence
-separate from qualification. Maintenance, correctness fixes, and evidence repairs
-remain in scope.
+The list below records the broader delivery sequence from before the current
+2C freeze. Resume it after 2C closes; do not interpret its parallel-work
+instructions as current execution priorities. A
+blocker applies to the dependent gate and its claims. Use provisional
+kernel/image inputs where needed, and keep development evidence separate from
+qualification. Maintenance, correctness fixes, and evidence repairs for the
+active gates remain in scope.
 
 1. **Keep the pipeline green.** The last fully recorded green baseline is hosted
    run `48681172159` on `414a8e8`. Newer run `48699955566` on `1720c3e` passed.

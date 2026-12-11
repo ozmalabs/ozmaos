@@ -7,7 +7,7 @@
       "id": "baseline-threat-contracts",
       "stage": 0,
       "owner": "core-platform",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [],
       "evidence_paths": [
@@ -30,7 +30,7 @@
       "id": "reproducible-dev-core",
       "stage": 1,
       "owner": "core-platform",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "baseline-threat-contracts"
@@ -62,7 +62,7 @@
       "id": "signed-update-metadata",
       "stage": 1,
       "owner": "update-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "reproducible-dev-core"
@@ -90,7 +90,7 @@
       "id": "local-broker-authority",
       "stage": 2,
       "owner": "broker-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "reproducible-dev-core"
@@ -127,7 +127,7 @@
       "id": "admission-enforcement",
       "stage": 3,
       "owner": "resource-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "local-broker-authority"
@@ -160,7 +160,7 @@
       "id": "cgroup-v2-provisional-guest-probe",
       "stage": 3,
       "owner": "resource-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "reproducible-dev-core"
@@ -181,7 +181,7 @@
       "id": "workload-runtime",
       "stage": 4,
       "owner": "workload-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "local-broker-authority",
@@ -220,7 +220,7 @@
       "id": "mesh-identity-control",
       "stage": 5,
       "owner": "mesh-integration",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "baseline-threat-contracts"
@@ -253,7 +253,7 @@
       "id": "joined-reference-app",
       "stage": 6,
       "owner": "reference-app",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "local-broker-authority",
@@ -287,7 +287,7 @@
       "id": "multi-node-placement",
       "stage": 7,
       "owner": "placement-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "admission-enforcement",
@@ -317,7 +317,7 @@
       "id": "ozmafs-provider-family",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "baseline-threat-contracts"
@@ -342,7 +342,7 @@
       "id": "additional-host-sdk-families",
       "stage": 9,
       "owner": "sdk-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "local-broker-authority"
@@ -381,7 +381,7 @@
       "id": "ref-0b-kernel-image-trust",
       "stage": 2,
       "owner": "transport",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "none",
       "prerequisites": [],
       "evidence_paths": [
@@ -403,7 +403,7 @@
       "id": "ref-0c-generation-management",
       "stage": 2,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "ref-0a-sdk-contract"
@@ -441,7 +441,7 @@
       "id": "ref-0d-mapping-bootstrap",
       "stage": 2,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "ref-0a-sdk-contract"
@@ -496,7 +496,7 @@
       "id": "ref-0e-boot-integrity-evidence",
       "stage": 2,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "ref-0a-sdk-contract"
@@ -528,7 +528,7 @@
       "id": "ref-1a-status-profile",
       "stage": 6,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "ref-0d-mapping-bootstrap"
@@ -580,7 +580,7 @@
       "id": "ref-1b-private-settings",
       "stage": 6,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "ref-0a-sdk-contract",
@@ -611,7 +611,7 @@
       "id": "ref-1c-exclusive-volume",
       "stage": 6,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "ref-0c-generation-management"
@@ -639,7 +639,7 @@
       "id": "ref-1d-disk-unlock",
       "stage": 6,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "ref-0e-boot-integrity-evidence"
@@ -670,7 +670,7 @@
       "id": "ref-1e-mode-transition",
       "stage": 6,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "ref-0e-boot-integrity-evidence"
@@ -797,7 +797,7 @@
       "id": "ref-2k-kernel-enabled-image",
       "stage": 6,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "ref-0b-kernel-image-trust",
@@ -848,7 +848,7 @@
       "id": "ref-2b-forced-kernel-session",
       "stage": 6,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "passed",
       "evidence": "guest-tested",
       "prerequisites": [
         "ref-0b-kernel-image-trust",
@@ -936,7 +936,8 @@
         "Hosted run 48793031160 on c14daf9 failed Core Clippy because the test-only AuthenticatedHandshakeEvidence fixture was compiled without kernel-quic-helper and therefore unused in the default test target. The fixture is now cfg-gated to test+kernel-quic-helper. The same current toolchain also flags four existing debug-only map_err wrappers as manual_inspect under the feature path; they now use inspect_err with unchanged errors. Local default Clippy, feature-gated Clippy, and focused kernel_quic tests (3 passed) pass. Hosted correction is pending.",
         "Mapping integration recheck (2026-12-12): MappingBootstrap operation 31 is already composed with operation 30 behind the shared session-bound READY registry; authorization, host capability readiness, and per-app grant tests exist. Do not repeat this integration. The open evidence is a fresh hosted signed-app READY-to-StatusRead delivery report after the stream-FIN and peer-budget fixes, plus current-schema unavailable-kernel guest evidence. Synthetic channel and candidate reports remain development evidence, not kernel-path qualification.",
         "A current-schema local signed-app unavailable-kernel QEMU report passed validation: /tmp/ozmaos-2b-unavailable-stub/runtime-app-broker-e2e-report.json SHA-256 d0a11e2de72e94f81625db06918e2481eba3d5a99cf557dd0dcf7b7dae89f148. It used a matching provisional 6.8.0-151 kernel/module tuple after closed candidate-report validation. A digest-bound link-only helper ABI test stub was not called; candidate_transport_used=false. The signed app received backend_unavailable with zero payload, no userspace fallback, and no peer connection. Validator tests passed 10/10. This is local development evidence only, qualification=none; hosted READY-to-StatusRead and unavailable-kernel reports remain pending.",
-        "2B positive-gate diagnosis (2026-12-12): Hosted run 48834673865 completed the signed-app mapping-ready guest path through READY, StatusRead delivery, and one peer response (index 1; peer exit 0), but emitted no closed report because the smoke runner expected a generic denial marker while the guest logged `status denial` for this positive case. The guest/runner now use an explicit mapping READY + StatusRead success marker. The report validator's response-count requirement was also stale: mapping-ready now requires index 1 while ordinary signed-app positive still requires index 3. Focused validator tests pass 11/11, including both counts and rejection of mismatches; `git diff --check` passes. Hosted run 48851146044 on aea05cc stopped at Core checks because the enrollment-revocation-freshness contract digest was stale; its mapping guest step was skipped because the candidate bundle was unavailable. That digest has since been refreshed and passes local contract validation. Hosted runs 48853435756 and 48854340258 reached the mapping gate; each guest completed READY and StatusRead, emitted status_read=delivered, and the peer succeeded, but the smoke step rejected the log because its marker expected status_read=pending. The smoke marker and report validator now require delivered; a regression accepts delivered and rejects pending. Await a hosted rerun with the corrections before counting a retained report. Development-only; qualification=none; no 2B pass is claimed."
+        "2B positive-gate diagnosis (2026-12-12): Hosted run 48834673865 completed the signed-app mapping-ready guest path through READY, StatusRead delivery, and one peer response (index 1; peer exit 0), but emitted no closed report because the smoke runner expected a generic denial marker while the guest logged `status denial` for this positive case. The guest/runner now use an explicit mapping READY + StatusRead success marker. The report validator's response-count requirement was also stale: mapping-ready now requires index 1 while ordinary signed-app positive still requires index 3. Focused validator tests pass 11/11, including both counts and rejection of mismatches; `git diff --check` passes. Hosted run 48851146044 on aea05cc stopped at Core checks because the enrollment-revocation-freshness contract digest was stale; its mapping guest step was skipped because the candidate bundle was unavailable. That digest has since been refreshed and passes local contract validation. Hosted runs 48853435756 and 48854340258 reached the mapping gate; each guest completed READY and StatusRead, emitted status_read=delivered, and the peer succeeded, but the smoke step rejected the log because its marker expected status_read=pending. The smoke marker and report validator now require delivered; a regression accepts delivered and rejects pending. Await a hosted rerun with the corrections before counting a retained report. Development-only; qualification=none; no 2B pass is claimed.",
+        "Hosted run 48875592364 on 3735c3d completed successfully. All forced-kernel runtime, signed-app positive/denial, mapping READY-to-StatusRead, settings/OzmaFS, admitted-workload, and associated evidence-upload steps passed; GitHub retained the uploaded development evidence artifacts. This closes the guest-tested 2B development gate only. Production trust/revocation authority, launch authority, production provenance, and kernel-path qualification remain open."
       ]
     },
     {
@@ -1002,7 +1003,7 @@
       "id": "ref-3a-trial-update-recovery",
       "stage": 6,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "ref-1b-private-settings",
@@ -1053,7 +1054,7 @@
       "id": "ref-3b-joined-reference-slice",
       "stage": 6,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "blocked",
       "evidence": "guest-tested",
       "prerequisites": [
         "ref-0c-generation-management",
@@ -1123,7 +1124,7 @@
       "id": "ref-macos-native-provider",
       "stage": 6,
       "owner": "reference-build",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "none",
       "prerequisites": [
         "ref-1b-private-settings"
@@ -1166,7 +1167,7 @@
       "id": "fs0-sdk-baseline",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [],
       "evidence_paths": [
@@ -1183,7 +1184,7 @@
       "id": "fs1-local-reference",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "fs0-sdk-baseline"
@@ -1205,7 +1206,7 @@
       "id": "fs2-git-graph",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "fs0-sdk-baseline"
@@ -1227,7 +1228,7 @@
       "id": "fs3-views-indexing",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "fs1-local-reference"
@@ -1252,14 +1253,14 @@
         "/tmp/ozmaos-file-entry-conformance-report.json"
       ],
       "limitations": [
-        "LocalItemStore exposes bounded stable owner-scoped snapshots and owner-local committed feeds behind distinct grants. C ABI IDs 13-14 map those routes through Unix socket and Windows Named Pipe clients. LocalItemIndex is a capped 2,048-entry disposable projection with watermark, coverage/freshness and bounded prefix queries; broker ID 15 rebuilds and queries it on each request with owner-derived scope and a dedicated grant, rejecting stale cursors after commits and after rebuilding at a newer watermark. Both local providers now persist a metadata-only file-entry graph with stable provider-local IDs, owner-scoped canonical logical paths, current-head revision resolution, atomic move/replacement semantics and an owner/watermark-bound change feed. The file-backed catalog adds serde-defaulted entry collections so older format-1 catalogs load unchanged, then persists graph changes through the existing synced atomic catalog publication. Each provider caps entries at 16,384 total and per owner and entry changes at 65,536 total and per owner; pages use the 1\u2013128 view limit and the file catalog remains bounded by 8 MiB. Focused default-provider and SQLite-provider tests cover owner isolation, identity across moves, occupied-path denial, destination replacement, content revision following, cursor invalidation, reopen, legacy catalog loading and no byte duplication. The independent scripts/run-file-entry-conformance.py runner selects both providers' graph and migration tests and emits a closed development report; both selected tests passed and report /tmp/ozmaos-file-entry-conformance-report.json has SHA-256 560b33e5689ac40d043551d34a96a9160badbf7cb50d2620ea2ba4dfd2334662 (`qualification=none`). It is included in scripts/check.sh. Metadata-only file-entry lookup/feed are broker operations 35\u201336. The Linux authorization route derives owner from trusted session context and requires an explicit operation grant plus `org.ozma.fs.read`; Unix and Windows Named Pipe clients map the unchanged request schemas, and ABI 1.14 adds typed C/C++ lookup/feed helpers; ABI 1.15 adds current snapshot operation 37 with a typed cursor bound to owner and both sequences. The Windows Named Pipe server recognizes operations 35–37, requires both grants before dispatch, and forwards the request through its injected `CanonicalRuntimeBridge`. Live Windows-target fixtures verify lookup/feed/snapshot forwarding and missing-capability denial before Core dispatch using a fake Core bridge. Concrete Windows `BrokerServices`/item-store composition remains open because `ozmad` still includes Unix-only runtime modules. No host filesystem path access or watcher is involved. Arbitrary predicates are not implemented."
+        "LocalItemStore exposes bounded stable owner-scoped snapshots and owner-local committed feeds behind distinct grants. C ABI IDs 13-14 map those routes through Unix socket and Windows Named Pipe clients. LocalItemIndex is a capped 2,048-entry disposable projection with watermark, coverage/freshness and bounded prefix queries; broker ID 15 rebuilds and queries it on each request with owner-derived scope and a dedicated grant, rejecting stale cursors after commits and after rebuilding at a newer watermark. Both local providers now persist a metadata-only file-entry graph with stable provider-local IDs, owner-scoped canonical logical paths, current-head revision resolution, atomic move/replacement semantics and an owner/watermark-bound change feed. The file-backed catalog adds serde-defaulted entry collections so older format-1 catalogs load unchanged, then persists graph changes through the existing synced atomic catalog publication. Each provider caps entries at 16,384 total and per owner and entry changes at 65,536 total and per owner; pages use the 1\u2013128 view limit and the file catalog remains bounded by 8 MiB. Focused default-provider and SQLite-provider tests cover owner isolation, identity across moves, occupied-path denial, destination replacement, content revision following, cursor invalidation, reopen, legacy catalog loading and no byte duplication. The independent scripts/run-file-entry-conformance.py runner selects both providers' graph and migration tests and emits a closed development report; both selected tests passed and report /tmp/ozmaos-file-entry-conformance-report.json has SHA-256 560b33e5689ac40d043551d34a96a9160badbf7cb50d2620ea2ba4dfd2334662 (`qualification=none`). It is included in scripts/check.sh. Metadata-only file-entry lookup/feed are broker operations 35\u201336. The Linux authorization route derives owner from trusted session context and requires an explicit operation grant plus `org.ozma.fs.read`; Unix and Windows Named Pipe clients map the unchanged request schemas, and ABI 1.14 adds typed C/C++ lookup/feed helpers; ABI 1.15 adds current snapshot operation 37 with a typed cursor bound to owner and both sequences. The Windows Named Pipe server recognizes operations 35\u201337, requires both grants before dispatch, and forwards the request through its injected `CanonicalRuntimeBridge`. Live Windows-target fixtures verify lookup/feed/snapshot forwarding and missing-capability denial before Core dispatch using a fake Core bridge. Concrete Windows `BrokerServices`/item-store composition remains open because `ozmad` still includes Unix-only runtime modules. No host filesystem path access or watcher is involved. Arbitrary predicates are not implemented."
       ]
     },
     {
       "id": "fs4-recoverability",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "native-host-tested",
       "prerequisites": [
         "fs1-local-reference"
@@ -1285,7 +1286,7 @@
       "id": "fs5-additional-providers",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "fs1-local-reference",
@@ -1325,7 +1326,7 @@
       "id": "fs6-access-cache-lifecycle",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "fs1-local-reference",
@@ -1375,7 +1376,7 @@
       "id": "fs7-concurrent-collaboration",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "fs6-access-cache-lifecycle"
@@ -1412,7 +1413,7 @@
       "id": "fs7a-native-editor-open",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "fs1-local-reference",
@@ -1430,7 +1431,7 @@
       "id": "fs8-data-graph-portability",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "fs0-sdk-baseline",
@@ -1471,7 +1472,7 @@
       "id": "fs9-http-items-search",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "fs1-local-reference",
@@ -1503,7 +1504,7 @@
       "id": "fs10-workspace-graph-providers",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "fs8-data-graph-portability",
@@ -1524,7 +1525,7 @@
       "id": "fs11-document-ir",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "fs0-sdk-baseline",
@@ -1558,7 +1559,7 @@
       "id": "fs12-media-graph-bindings",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "fs0-sdk-baseline"
@@ -1579,7 +1580,7 @@
       "id": "fs13-live-relationship-continuity",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "fs4-recoverability",
@@ -1607,7 +1608,7 @@
       "id": "mesh-phase-0-contracts",
       "stage": 7,
       "owner": "mesh-integration",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [],
       "evidence_paths": [
@@ -1628,7 +1629,7 @@
       "id": "mesh-phase-1-recoverable-core",
       "stage": 7,
       "owner": "mesh-integration",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "baseline-threat-contracts"
@@ -1645,7 +1646,7 @@
       "id": "mesh-phase-2-capable-host",
       "stage": 7,
       "owner": "mesh-integration",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "mesh-phase-0-contracts",
@@ -1663,7 +1664,7 @@
       "id": "mesh-phase-3-workloads-sdk",
       "stage": 7,
       "owner": "mesh-integration",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "mesh-phase-2-capable-host"
@@ -1699,7 +1700,7 @@
       "id": "mesh-phase-5-federated-placement",
       "stage": 7,
       "owner": "mesh-integration",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "mesh-phase-2-capable-host",
@@ -1726,7 +1727,7 @@
       "id": "family-core-qemu",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "reproducible-dev-core"
@@ -1746,7 +1747,7 @@
       "id": "family-core-appliance",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "reproducible-dev-core"
@@ -1776,7 +1777,7 @@
       "id": "family-core-edge",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "family-core-appliance"
@@ -1803,7 +1804,7 @@
       "id": "family-core-hypervisor",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "family-core-appliance"
@@ -1837,7 +1838,7 @@
       "id": "family-core-desktop",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "family-core-appliance",
@@ -1858,7 +1859,7 @@
       "id": "family-host-windows",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "sdk-cross-platform"
@@ -1879,7 +1880,7 @@
       "id": "family-host-macos",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "none",
       "prerequisites": [
         "sdk-cross-platform"
@@ -1900,7 +1901,7 @@
       "id": "family-core-tv",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "none",
       "prerequisites": [
         "family-core-appliance"
@@ -1917,7 +1918,7 @@
       "id": "family-core-dashboard",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "family-core-appliance",
@@ -1947,7 +1948,7 @@
       "id": "family-vendor-agent",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "none",
       "prerequisites": [
         "sdk-cross-platform"
@@ -1965,7 +1966,7 @@
       "id": "family-core-developer",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "family-core-qemu"
@@ -1982,7 +1983,7 @@
       "id": "sdk-cross-platform",
       "stage": 10,
       "owner": "build-family-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "cross-target-compiled",
       "prerequisites": [
         "local-broker-authority"
@@ -2003,7 +2004,7 @@
       "id": "mesh-enrollment-replay-journal",
       "stage": 5,
       "owner": "mesh-authority-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "mesh-phase-0-contracts"
@@ -2020,7 +2021,7 @@
       "id": "mesh-native-membership-authority",
       "stage": 5,
       "owner": "mesh-identity-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "mesh-phase-0-contracts"
@@ -2050,7 +2051,7 @@
       "id": "mesh-resource-graph-and-leases",
       "stage": 5,
       "owner": "mesh-resource-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "mesh-native-membership-authority"
@@ -2082,7 +2083,7 @@
       "id": "mesh-workload-contract",
       "stage": 5,
       "owner": "mesh-workload-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "mesh-resource-graph-and-leases"
@@ -2120,7 +2121,7 @@
       "id": "mesh-prefab-image-pipeline",
       "stage": 5,
       "owner": "image-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "mesh-phase-1-recoverable-core"
@@ -2142,7 +2143,7 @@
       "id": "sdk-schema-and-error-contracts",
       "stage": 9,
       "owner": "sdk-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "baseline-threat-contracts"
@@ -2165,7 +2166,7 @@
       "id": "sdk-unprivileged-fake-broker-suite",
       "stage": 9,
       "owner": "sdk-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "sdk-schema-and-error-contracts"
@@ -2188,7 +2189,7 @@
       "id": "sdk-native-host-adapters",
       "stage": 9,
       "owner": "sdk-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "sdk-unprivileged-fake-broker-suite"
@@ -2229,7 +2230,7 @@
       "id": "sdk-ozma-discovery-admission",
       "stage": 9,
       "owner": "sdk-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "sdk-schema-and-error-contracts",
@@ -2252,7 +2253,7 @@
       "id": "sdk-c-abi-language-bindings",
       "stage": 9,
       "owner": "sdk-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "native-host-tested",
       "prerequisites": [
         "sdk-schema-and-error-contracts"
@@ -2305,7 +2306,7 @@
       "id": "sdk-build-family-contract-qualification",
       "stage": 9,
       "owner": "sdk-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "sdk-schema-and-error-contracts",
@@ -2329,7 +2330,7 @@
       "id": "conformance-schema-wire",
       "stage": 10,
       "owner": "conformance-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "sdk-schema-and-error-contracts"
@@ -2358,7 +2359,7 @@
       "id": "conformance-mesh",
       "stage": 10,
       "owner": "conformance-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "mesh-native-membership-authority"
@@ -2385,7 +2386,7 @@
       "id": "conformance-leases",
       "stage": 10,
       "owner": "conformance-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "mesh-resource-graph-and-leases"
@@ -2408,7 +2409,7 @@
       "id": "conformance-workload-lifecycle",
       "stage": 10,
       "owner": "conformance-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "mesh-workload-contract"
@@ -2432,7 +2433,7 @@
       "id": "conformance-storage",
       "stage": 10,
       "owner": "conformance-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "fs1-local-reference"
@@ -2467,7 +2468,7 @@
       "id": "conformance-sdk",
       "stage": 10,
       "owner": "conformance-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "sdk-unprivileged-fake-broker-suite"
@@ -2495,7 +2496,7 @@
       "id": "conformance-image-recovery",
       "stage": 10,
       "owner": "conformance-owner",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "ref-2a-qemu-secureboot",
@@ -2538,7 +2539,7 @@
       "id": "storage-linux-discovery-slice",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [],
       "evidence_paths": [
@@ -2565,7 +2566,7 @@
       "id": "storage-io-rate-derivation",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "model-tested",
       "prerequisites": [
         "storage-linux-discovery-slice"
@@ -2584,7 +2585,7 @@
       "id": "storage-pool-exclusive-reservations",
       "stage": 8,
       "owner": "storage-runtime",
-      "status": "in_progress",
+      "status": "ready",
       "evidence": "guest-tested",
       "prerequisites": [
         "storage-linux-discovery-slice"
