@@ -7,6 +7,7 @@
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "qemu-smoke")]
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -156,6 +157,13 @@ impl QemuForcedStatusReadHandler {
     }
     pub fn effects(&self) -> &SessionEffects {
         self.selector.effects()
+    }
+}
+
+#[cfg(feature = "qemu-smoke")]
+impl Default for QemuForcedStatusReadHandler {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
