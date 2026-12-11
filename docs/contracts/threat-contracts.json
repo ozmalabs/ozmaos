@@ -78,7 +78,7 @@
       "limitations": [
         "EnrollmentRuntime requires the injected anchor to match the current accepted signed journal head before grant replay consumption or enrollment completion, and it routes snapshot acceptance through anchor advance before local journal persistence. The file-backed provider is development-only, not wired in production main, and remains in the filesystem rollback domain. The supplied clock, live authority/feed delivery, production rollback-resistant freshness anchor, certificate issuance, and distributed enforcement are absent. The source digest covers the entire shared mesh-platform-plan.md; any edit to that document requires review of this contract and deliberate digest refresh."
       ],
-      "normative_source_sha256": "7d605cba0f1e23fd81618e44b105a80520c9fd3121e5c1569788c1be14035bd3"
+      "normative_source_sha256": "54304b27f57de175dca568d820acc03712d84036bfaad595bff407afd6d5220d"
     },
     {
       "id": "boot-evidence",
@@ -104,7 +104,7 @@
       "limitations": [
         "The local journal rejects absent, future-dated, and expired signed snapshots using a caller-supplied clock. It does not prove live feed delivery, rollback-resistant time, production key provenance, or distributed revocation enforcement"
       ],
-      "normative_source_sha256": "7d605cba0f1e23fd81618e44b105a80520c9fd3121e5c1569788c1be14035bd3"
+      "normative_source_sha256": "54304b27f57de175dca568d820acc03712d84036bfaad595bff407afd6d5220d"
     },
     {
       "id": "signed-slot-staging",
@@ -118,6 +118,19 @@
         "The local caller-pinned key does not establish signer authorization. Tests cover private staging and transaction integration, but EFI writing, boot metadata, anti-rollback, power-loss guarantees, production authority, and qualified boot appraisal remain open."
       ],
       "normative_source_sha256": "b70f2f3052ec0ed245da4d2f5086e7fe95988a98677f567e44d6c92583c1b1fe"
+    },
+    {
+      "id": "federated-placement-dispatch",
+      "revision": "draft-1",
+      "normative_source": "docs/mesh-platform-plan.md",
+      "implementation_source": "core/ozmad/src/mesh_federated_dispatch.rs",
+      "test_source": "core/ozmad/src/mesh_federated_dispatch.rs",
+      "test_selector": "ambiguous_send_can_be_recovered_by_exact_request_id_retry",
+      "status": "partial",
+      "limitations": [
+        "The dispatcher checks grant field bindings and expiry and rejects remote lease receipts that are expired or future-issued at the supplied coordinator time, but it does not verify opaque proof bytes; target adapters must verify proof, membership and revocation before local admission. Tests use fake adapters. No production authority, authenticated transport connector, durable target-side idempotency, production local admission wiring, distributed fencing or multi-node qualification exists."
+      ],
+      "normative_source_sha256": "54304b27f57de175dca568d820acc03712d84036bfaad595bff407afd6d5220d"
     }
   ]
 }

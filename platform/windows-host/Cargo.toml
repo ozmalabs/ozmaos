@@ -9,6 +9,7 @@ description = "Fail-closed Windows named-pipe peer identity and session authorit
 ozmaos-session-contracts = { path = "../../contracts/session" }
 ozmaos-broker-contracts = { path = "../../contracts/broker" }
 ozmaos-core-settings-broker = { path = "../../core/settings-broker" }
+ozmaos-core-runtime-services = { path = "../../core/runtime-services" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",

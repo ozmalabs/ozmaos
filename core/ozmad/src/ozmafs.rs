@@ -172,6 +172,8 @@ pub struct FeedPage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileEntry {
+    /// Provider-local edge identifier. It is stable within this store but is
+    /// not a cross-provider identity; portable views use owner/path/item.
     pub entry_id: u64,
     pub path: String,
     pub item: String,
@@ -214,6 +216,27 @@ pub struct FileEntryFeedPage {
     pub watermark: u64,
     pub entries: Vec<FileEntryChange>,
     pub next: Option<FileEntryFeedCursor>,
+}
+
+/// Cursor for a bounded owner-scoped view of current path-to-item edges.
+/// Both sequences must match: entry mutations and item revisions invalidate
+/// pages so callers cannot combine different graph/content snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileEntrySnapshotCursor {
+    pub owner: String,
+    pub entry_sequence: u64,
+    pub content_sequence: u64,
+    pub after_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileEntrySnapshotPage {
+    pub entry_sequence: u64,
+    pub content_sequence: u64,
+    pub entries: Vec<FileEntry>,
+    pub next: Option<FileEntrySnapshotCursor>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -926,6 +949,81 @@ impl LocalItemStore {
         };
         Ok(FileEntryFeedPage {
             watermark,
+            entries,
+            next,
+        })
+    }
+
+    /// Page the current owner-scoped path-to-item graph. The entry sequence
+    /// tracks path changes and the content sequence tracks that owner's item
+    /// revisions. Either changing invalidates a continuation cursor.
+    pub fn file_entry_snapshot(
+        &self,
+        owner: &str,
+        cursor: Option<&FileEntrySnapshotCursor>,
+        limit: usize,
+    ) -> Result<FileEntrySnapshotPage, StoreError> {
+        validate_id(owner, "owner")?;
+        validate_view_limit(limit)?;
+        let entry_sequence = self
+            .state
+            .file_entry_changes
+            .iter()
+            .filter(|record| record.owner == owner)
+            .count() as u64;
+        let content_sequence = owner_changes(&self.state, owner).len() as u64;
+        let after_path = if let Some(cursor) = cursor {
+            if cursor.owner != owner
+                || cursor.entry_sequence != entry_sequence
+                || cursor.content_sequence != content_sequence
+                || canonical_entry_path(&cursor.after_path).ok() != Some(cursor.after_path.as_str())
+            {
+                return Err(StoreError::InvalidPosition);
+            }
+            Some(cursor.after_path.as_str())
+        } else {
+            None
+        };
+
+        let mut entries = self
+            .state
+            .file_entries
+            .iter()
+            .filter(|entry| {
+                entry.owner == owner && after_path.is_none_or(|path| entry.path.as_str() > path)
+            })
+            .map(|entry| {
+                let item_revision = self
+                    .state
+                    .items
+                    .iter()
+                    .find(|item| item.owner == owner && item.item == entry.item)
+                    .map(|item| item.head)
+                    .ok_or(StoreError::CorruptState)?;
+                Ok(FileEntry {
+                    entry_id: entry.entry_id,
+                    path: entry.path.clone(),
+                    item: entry.item.clone(),
+                    item_revision,
+                })
+            })
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        entries.sort_by(|left, right| left.path.cmp(&right.path));
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        let next = if has_more {
+            entries.last().map(|entry| FileEntrySnapshotCursor {
+                owner: owner.to_owned(),
+                entry_sequence,
+                content_sequence,
+                after_path: entry.path.clone(),
+            })
+        } else {
+            None
+        };
+        Ok(FileEntrySnapshotPage {
+            entry_sequence,
+            content_sequence,
             entries,
             next,
         })

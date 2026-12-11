@@ -14,6 +14,7 @@ use ozmaos_broker_contracts::{
     AuthorizedRequestContext, BrokerRequest, Operation, RequestHandler, StrictJson,
     PROTOCOL_VERSION,
 };
+use ozmaos_core_runtime_services::{CoreRuntimeServices, HealthSnapshot};
 use ozmaos_core_settings_broker::{
     CoreSettingsHandler, SettingValue, SettingsBinding, SettingsProvider, SettingsPut,
     SettingsReceipt,
@@ -2490,22 +2491,21 @@ mod sqlite_private_settings_tests {
             let mut security =
                 unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
 
-            let mut bridge = SettingsAwareRuntimeBridge::open_sqlite(
-                PipeCoreSpy::default(),
-                &database_for_server,
-            )
-            .unwrap();
+            let health = HealthSnapshot {
+                supervisor_generation: 4,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            };
+            let mut bridge =
+                CoreServicesRuntimeBridge::open_sqlite(&database_for_server, health.clone())
+                    .unwrap();
+            serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
             serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
             drop(bridge);
 
-            let mut bridge = SettingsAwareRuntimeBridge::open_sqlite(
-                PipeCoreSpy::default(),
-                &database_for_server,
-            )
-            .unwrap();
-            serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
-            serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
-            bridge.core().0
+            let mut reopened =
+                CoreServicesRuntimeBridge::open_sqlite(&database_for_server, health).unwrap();
+            serve_pipe_request(&name_for_server, &authority, &mut security, &mut reopened);
         });
 
         let put = named_pipe_exchange(
@@ -2522,13 +2522,12 @@ mod sqlite_private_settings_tests {
         );
         let get = named_pipe_exchange(&pipe_name, 5, json!({"key":"theme"}));
         assert_eq!(get["result"]["Ok"], json!({"revision":1,"value":"dark"}));
-        let health = named_pipe_exchange(&pipe_name, 1, json!({"probe":true}));
-        assert_eq!(health["result"]["Ok"]["operation"], 1);
-        assert_eq!(
-            server.join().unwrap(),
-            1,
-            "non-settings request did not reach Core bridge"
-        );
+        let health = named_pipe_exchange(&pipe_name, 1, Value::Null);
+        assert_eq!(health["result"]["Ok"]["status"], "ok");
+        assert_eq!(health["result"]["Ok"]["supervisor_generation"], 4);
+        assert_eq!(health["result"]["Ok"]["owner"], "owner-sqlite-test");
+        assert_eq!(health["result"]["Ok"]["caller"], "app-instance-pipe-e2e");
+        server.join().unwrap();
         let _ = fs::remove_file(database.path());
     }
 
@@ -3292,6 +3291,93 @@ where
             return Err(PipeBrokerFault::Unavailable);
         }
         Ok(result)
+    }
+}
+
+/// Windows bridge to the target-neutral Core service composition. It starts
+/// with host-authorized session state, converts the Named Pipe operation into
+/// the shared request contract, and dispatches Core's settings and health
+/// handlers. Other Core operations remain unsupported until their providers
+/// have target-neutral implementations.
+pub struct CoreServicesRuntimeBridge<B> {
+    settings: B,
+    health: HealthSnapshot,
+}
+
+impl<B> CoreServicesRuntimeBridge<B> {
+    pub fn new(settings: B, health: HealthSnapshot) -> Self {
+        Self { settings, health }
+    }
+}
+
+impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend> {
+    pub fn open_sqlite(
+        database_path: impl AsRef<Path>,
+        health: HealthSnapshot,
+    ) -> Result<Self, PrivateSettingsBackendError> {
+        SqlitePrivateSettingsBackend::open(database_path).map(|settings| Self { settings, health })
+    }
+}
+
+impl<B: PrivateSettingsBackend> CanonicalRuntimeBridge for CoreServicesRuntimeBridge<B> {
+    type RuntimeContext = AuthorizedWindowsSession;
+    type BrokerRequest = (AuthorizedRequestContext<AppSessionContext>, BrokerRequest);
+
+    fn context_for(
+        &mut self,
+        session: &AuthorizedWindowsSession,
+    ) -> Result<Self::RuntimeContext, PipeBrokerFault> {
+        session.validate().map_err(|_| PipeBrokerFault::Denied)?;
+        Ok(session.clone())
+    }
+
+    fn request_for(
+        &mut self,
+        session: &Self::RuntimeContext,
+        request_id: &str,
+        operation: u32,
+        payload: &Value,
+        deadline: Instant,
+    ) -> Result<Self::BrokerRequest, PipeBrokerFault> {
+        if Instant::now() >= deadline {
+            return Err(PipeBrokerFault::Unavailable);
+        }
+        let request = PipeRequestFrame {
+            request_id: request_id.to_owned(),
+            operation,
+            payload: payload.clone(),
+        }
+        .canonical_request(session)?;
+        let context = AuthorizedRequestContext::authorize(
+            session.context.clone(),
+            &request,
+            session
+                .allowed_operations
+                .iter()
+                .filter_map(|operation| operation_from_pipe_code(*operation)),
+            session.granted_capabilities.iter().cloned(),
+        )?;
+        Ok((context, request))
+    }
+
+    fn dispatch(
+        &mut self,
+        _session: &Self::RuntimeContext,
+        request: &Self::BrokerRequest,
+        deadline: Instant,
+    ) -> Result<Value, PipeBrokerFault> {
+        if Instant::now() >= deadline {
+            return Err(PipeBrokerFault::Unavailable);
+        }
+        let mut services = CoreRuntimeServices::new(
+            WindowsSettingsProvider(&mut self.settings),
+            self.health.clone(),
+        );
+        let value = services.handle(&request.0, &request.1)?;
+        if Instant::now() >= deadline {
+            return Err(PipeBrokerFault::Unavailable);
+        }
+        Ok(value)
     }
 }
 

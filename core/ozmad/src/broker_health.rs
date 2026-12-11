@@ -8,7 +8,8 @@ use crate::broker::{
     BrokerFault, BrokerRequest, Operation, PeerCredentials, RequestAuthorizer, RequestHandler,
 };
 use crate::broker_listener::BrokerListener;
-use serde_json::{json, Value};
+use ozmaos_core_runtime_services::{health_snapshot_payload, HealthSnapshot};
+use serde_json::Value;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -150,11 +151,10 @@ struct HealthHandler {
 
 impl RequestHandler<()> for HealthHandler {
     fn handle(&mut self, _: &(), _: &BrokerRequest) -> Result<Value, BrokerFault> {
-        Ok(json!({
-            "status": "ok",
-            "supervisor_generation": self.generation,
-            "desired_workloads": self.desired_workloads,
-            "workload_backend": self.workload_backend
+        Ok(health_snapshot_payload(&HealthSnapshot {
+            supervisor_generation: self.generation,
+            desired_workloads: self.desired_workloads,
+            workload_backend: self.workload_backend.to_owned(),
         }))
     }
 }

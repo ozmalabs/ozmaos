@@ -86,6 +86,7 @@ required-features = ["qemu-smoke"]
 ozmaos-session-contracts = { path = "../../contracts/session" }
 ozmaos-broker-contracts = { path = "../../contracts/broker" }
 ozmaos-core-settings-broker = { path = "../settings-broker" }
+ozmaos-core-runtime-services = { path = "../runtime-services" }
 ozmaos-unix-peer-credentials = { path = "../../platform/unix-peer-credentials" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }

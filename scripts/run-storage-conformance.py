@@ -139,6 +139,20 @@ def main() -> int:
             "cargo",
         ),
         (
+            "owner-scoped file-entry snapshots match across LocalItemStore and SQLite",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "ozmad",
+                "--features",
+                "sqlite-provider",
+                "--lib",
+                "file_entry_snapshot_is_owner_scoped_bounded_and_portable_between_rust_stores",
+            ],
+            "cargo",
+        ),
+        (
             "Rust SQLite writer lock excludes a second process and releases on close",
             [
                 "cargo",

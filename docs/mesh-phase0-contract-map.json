@@ -2,7 +2,7 @@
   "map_version": 1,
   "classification": "development-draft",
   "normative_source": "docs/mesh-platform-plan.md",
-  "normative_source_sha256": "7d605cba0f1e23fd81618e44b105a80520c9fd3121e5c1569788c1be14035bd3",
+  "normative_source_sha256": "54304b27f57de175dca568d820acc03712d84036bfaad595bff407afd6d5220d",
   "contracts": [
     {
       "id": "revocation-rollback-anchor",
@@ -66,6 +66,15 @@
       "implementation_source": "core/ozmad/src/local_lease_coordinator.rs",
       "test_selector": "uncertain_termination_keeps_capacity_after_restart_until_drain_ack",
       "gap": "No distributed issuer, backend-enforced fence, or qualified drain acknowledgement"
+    },
+    {
+      "id": "federated-placement-dispatch",
+      "reuse": "local-contract-only",
+      "issuer": "injected coordinator authority adapter; no production issuer is implemented",
+      "enforcement_point": "authenticated remote target adapter before durable local lease admission (adapter not implemented)",
+      "implementation_source": "core/ozmad/src/mesh_federated_dispatch.rs",
+      "test_selector": "ambiguous_send_can_be_recovered_by_exact_request_id_retry",
+      "gap": "Dispatcher validates grant bindings and expiry but cannot verify opaque proof; no production authority, target-side proof verifier, authenticated transport, durable remote idempotency adapter, local admission wiring, distributed fencing, or multi-node qualification exists"
     },
     {
       "id": "runtime-resource-anchor-gating",

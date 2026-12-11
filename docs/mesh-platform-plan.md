@@ -761,6 +761,35 @@ image.
   diskless or HTTPS boot must also pass 2N; the local-slot QEMU profile does
   not require it.
 
+### Phase 5 — Federated placement (draft contract slice)
+
+The initial Rust slice composes a target-bound dispatch intent with the
+existing `ResourceLeaseRequest` and `ResourceLease` types. Its coordinator
+authority and authenticated-peer connector are injected interfaces. The
+dispatcher checks grant fields and expiry, binds the grant to the canonical
+intent digest, verifies the connector's authenticated target identity, and
+checks that the returned lease matches the request and is currently active at
+the dispatcher's supplied time; future-issued and expired lease receipts are
+treated as uncertain remote outcomes. The opaque authorization
+proof is not verified by the dispatcher; the target adapter must verify it
+against its accepted authority and current membership/revocation state before
+local admission.
+
+Retries preserve the exact request ID and body. A changed body under a reused
+ID is a conflict at the target. A lost response or malformed receipt leaves
+the remote outcome uncertain; reconciliation must inspect the same request
+ID, and no replacement owner may start until lease fencing and effect drain
+are established. The development fake-target tests exercise those boundaries
+but do not establish durable remote idempotency.
+
+This slice is a Core framework only. There is no production authority,
+authenticated transport connector, target-side adapter, multi-node coordinator,
+distributed fencing implementation, or qualified SLO. Remaining Phase 5 work
+includes authority and revocation integration, durable target idempotency,
+transport/version negotiation, local enforcement and drain evidence, and
+partition/reboot qualification. See the Phase 5 work-ledger entry and the
+development contract map for evidence and exact gaps.
+
 ### Phase 2 — first capable-host reference build
 
 This legacy phase summary is superseded by the bounded sequence in

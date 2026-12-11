@@ -61,6 +61,9 @@ jobs:
       - name: Run native Windows host boundary tests
         if: matrix.os == 'windows-latest'
         run: cargo test -p ozmaos-windows-host
+      - name: Run target-neutral Core runtime service tests on Windows
+        if: matrix.os == 'windows-latest'
+        run: cargo test -p ozmaos-core-runtime-services
       - name: Run live Windows Named Pipe client/server smoke
         if: matrix.os == 'windows-latest'
         run: cargo test -p ozmaos-sdk-c-abi --test windows_live_named_pipe

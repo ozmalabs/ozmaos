@@ -56,27 +56,41 @@ the mapping-specific marker, and its focused suite passes 11/11. Runs
 local-check step, respectively on stale SDK/OzmaFS threat-contract digests and
 a mesh selector that matched no test. Both defects are corrected locally.
 
-The current full `scripts/check.sh` passes, including workspace tests and
-Clippy, release and provisional musl builds, threat and mesh contract selectors,
-storage conformance (31 checks), and feature-gated QEMU helpers. It includes
-the regenerated Core Edge provenance after the ABI matrix change. New local
-development work adds: ABI 1.14 C/C++ file-entry helpers and authorized Windows
-Named Pipe forwarding; injected revocation-anchor checks at enrollment,
-resource observation, and lease effects; a cross-process exclusive-storage
-recovery regression; a profile-checked ELF class/endianness/machine gate for
-the development initramfs; ABI wire-version validation that rejects booleans
-and floats; and a shared Unix peer-credential provider using Linux
-`SO_PEERCRED` and macOS `getpeereid`/`LOCAL_PEERPID`. The macOS helper
-cross-compiles and its native CI test is queued; full Core macOS runtime
-integration remains open.
+At baseline commit `3735c3d`, the full `scripts/check.sh` passed, including
+workspace tests and Clippy, release and provisional musl builds, threat and
+mesh contract selectors, storage conformance (31 checks), and feature-gated
+QEMU helpers. Hosted run `48875592364` is still in progress: Dashboard,
+family-SDK, native Windows SDK, and native macOS SDK jobs passed; the Core job
+passed its local checks and is exercising joined 3B settings/fallback appraisal
+in QEMU. ABI 1.14 C/C++ file-entry helpers and authorized Windows Named Pipe
+forwarding; injected revocation-anchor checks at enrollment, resource
+observation, and lease effects; a cross-process exclusive-storage recovery
+regression; a profile-checked ELF architecture gate; ABI wire-version
+validation; and shared Unix peer credentials are included in that baseline.
+The macOS helper cross-compiles and its native CI test passed on this run; full
+Core macOS runtime integration remains open.
+
+Uncommitted follow-up slices add owner-scoped paged file-entry snapshots to
+both Rust and SQLite stores, a draft federated placement dispatcher, and a
+target-neutral Core settings/health router composed with the Windows Named
+Pipe-to-SQLite path. Their focused checks pass (storage 32/32, mesh 6 tests,
+Core router 2/2, health 4/4, Windows under Wine 33/33). The combined tree also
+passes `scripts/check.sh`, including workspace tests/Clippy, release and musl
+builds, optional SQLite tests/Clippy, all 32 storage checks, and feature-gated
+guest helper builds. The dispatcher still delegates opaque proof checks to its
+adapter and is not connected to live authority, transport, or local admission;
+the file-entry API has no broker/SDK route.
 
 These increments remain development evidence. File anchors are rollbackable,
-Windows has no concrete Core `BrokerServices`/storage composition, and native
-macOS execution plus broader cross-platform provider behavior remain open. Push
-the reviewed changes and use the next hosted run to verify the repaired mapping
-report, selectors, regenerated provenance, and new SDK/provider slices. Keep
-the complete project objective active after those gates; a passing 2B run is a
-reference-path milestone, not project completion.
+the new Windows composition currently covers settings and health only, and
+broader cross-platform provider behavior remains open. Publish the reviewed
+work so hosted CI can exercise the repaired mapping report, selectors,
+provenance, and new slices; the workflow now includes a native Windows run for
+the composed Core runtime services. In parallel, continue independent project tracks:
+provider authority and rollback-resistant revocation, complete Core service
+composition, storage broker/SDK integration and external providers, live mesh
+authority/transport/fencing, and qualified build-family and recovery paths.
+A passing 2B run remains a reference-path milestone, not project completion.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh

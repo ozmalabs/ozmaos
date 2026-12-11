@@ -519,6 +519,7 @@ dependencies = [
  "flate2",
  "libc",
  "ozmaos-broker-contracts",
+ "ozmaos-core-runtime-services",
  "ozmaos-core-settings-broker",
  "ozmaos-session-contracts",
  "ozmaos-unix-peer-credentials",
@@ -539,6 +540,16 @@ name = "ozmaos-broker-contracts"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ozmaos-core-runtime-services"
+version = "0.1.0"
+dependencies = [
+ "ozmaos-broker-contracts",
+ "ozmaos-core-settings-broker",
+ "ozmaos-session-contracts",
  "serde_json",
 ]
 
@@ -584,6 +595,7 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "ozmaos-broker-contracts",
+ "ozmaos-core-runtime-services",
  "ozmaos-core-settings-broker",
  "ozmaos-session-contracts",
  "rusqlite",

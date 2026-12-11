@@ -1,0 +1,12 @@
+[package]
+name = "ozmaos-core-runtime-services"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Target-neutral composition for Core broker runtime services"
+
+[dependencies]
+ozmaos-broker-contracts = { path = "../../contracts/broker" }
+ozmaos-session-contracts = { path = "../../contracts/session" }
+ozmaos-core-settings-broker = { path = "../settings-broker" }
+serde_json = "1"
