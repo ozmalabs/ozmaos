@@ -44,6 +44,13 @@ denials and timeouts are discarded so they cannot stop later clients; creation,
 configuration, and framing remain explicit failures. It is not a persistent
 service loop or native provider qualification.
 
+`CanonicalRuntimeBridge` is the explicit Core integration seam. A host adapter
+binds its associated types to Core's `RuntimeContext` and `BrokerRequest`,
+constructs the canonical request from the authorized session, original request
+ID, operation, payload, and deadline, then dispatches it. The supplied
+`UnavailableCanonicalRuntimeBridge` denies every request; no runtime bridge is
+installed by default.
+
 This is a contract and identity-collection scaffold, not a Windows broker or
 production provider. PID/path/SID evidence alone does not prove an app identity.
 The one-shot factory validates a present, non-null DACL, creates the first local

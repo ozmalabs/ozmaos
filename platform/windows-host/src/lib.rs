@@ -285,6 +285,25 @@ impl AuthorizedPipeConnection {
         }
         write_all_until(self.pipe.0, &response, deadline)
     }
+
+    /// Consume this connection through a host-supplied canonical runtime
+    /// bridge. The bridge receives the authorized session, original request
+    /// ID, operation number, payload, and absolute deadline before dispatch.
+    pub fn serve_one_request_with_bridge<B: CanonicalRuntimeBridge>(
+        self,
+        deadline: Instant,
+        bridge: &mut B,
+    ) -> Result<(), PipeExchangeError> {
+        self.serve_one_request_until(
+            deadline,
+            |session, request_id, operation, payload, deadline| {
+                let context = bridge.context_for(session)?;
+                let request =
+                    bridge.request_for(&context, request_id, operation, payload, deadline)?;
+                bridge.dispatch(&context, &request, deadline)
+            },
+        )
+    }
 }
 
 /// Typed broker faults emitted by the platform-neutral Windows wire adapter.
@@ -317,6 +336,71 @@ pub enum PipeExchangeError {
     DeadlineExpired,
     Io(u32),
     Frame(PipeFrameError),
+}
+
+/// Host-supplied adapter to Core's canonical runtime context and request
+/// types. This crate deliberately avoids a dependency on Core; production
+/// code binds these associated types to `RuntimeContext` and `BrokerRequest`.
+pub trait CanonicalRuntimeBridge {
+    type RuntimeContext;
+    type BrokerRequest;
+
+    fn context_for(
+        &mut self,
+        session: &AuthorizedWindowsSession,
+    ) -> Result<Self::RuntimeContext, PipeBrokerFault>;
+
+    fn request_for(
+        &mut self,
+        context: &Self::RuntimeContext,
+        request_id: &str,
+        operation: u32,
+        payload: &Value,
+        deadline: Instant,
+    ) -> Result<Self::BrokerRequest, PipeBrokerFault>;
+
+    fn dispatch(
+        &mut self,
+        context: &Self::RuntimeContext,
+        request: &Self::BrokerRequest,
+        deadline: Instant,
+    ) -> Result<Value, PipeBrokerFault>;
+}
+
+/// Fail-closed bridge used until Core installs an explicit runtime adapter.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableCanonicalRuntimeBridge;
+
+impl CanonicalRuntimeBridge for UnavailableCanonicalRuntimeBridge {
+    type RuntimeContext = ();
+    type BrokerRequest = ();
+
+    fn context_for(
+        &mut self,
+        _session: &AuthorizedWindowsSession,
+    ) -> Result<Self::RuntimeContext, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
+
+    fn request_for(
+        &mut self,
+        _context: &Self::RuntimeContext,
+        _request_id: &str,
+        _operation: u32,
+        _payload: &Value,
+        _deadline: Instant,
+    ) -> Result<Self::BrokerRequest, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
+
+    fn dispatch(
+        &mut self,
+        _context: &Self::RuntimeContext,
+        _request: &Self::BrokerRequest,
+        _deadline: Instant,
+    ) -> Result<Value, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
