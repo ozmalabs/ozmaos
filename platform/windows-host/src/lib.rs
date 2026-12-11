@@ -41,7 +41,8 @@ use windows_sys::Win32::Foundation::{
 };
 #[cfg(test)]
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    SetNamedSecurityInfoW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
@@ -1831,16 +1832,77 @@ mod sqlite_private_settings_tests {
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 
     fn test_fixture_directory(prefix: &str) -> PathBuf {
-        let profile = std::env::var_os("USERPROFILE")
+        let test_root = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
-            .expect("Windows test account must provide USERPROFILE for protected fixtures");
+            .expect("Windows test account must provide USERPROFILE for test fixtures");
         assert!(
-            profile.is_absolute(),
+            test_root.is_absolute(),
             "USERPROFILE must be an absolute path: {}",
-            profile.display()
+            test_root.display()
         );
         let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
-        profile.join(format!("{prefix}-{}-{sequence}", std::process::id()))
+        test_root.join(format!("{prefix}-{}-{sequence}", std::process::id()))
+    }
+
+    fn secure_test_directory(path: &Path) {
+        let user_sid = process_user_sid(unsafe { GetCurrentProcess() }).unwrap();
+        let mut user_sid_string = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertSidToStringSidW(user_sid.as_ptr().cast_mut().cast(), &mut user_sid_string)
+            },
+            0
+        );
+        let user_sid_string_allocation = SecurityDescriptorAllocation(user_sid_string.cast());
+        let sid_length = unsafe {
+            (0..MAX_SID_BYTES)
+                .position(|index| *user_sid_string.add(index) == 0)
+                .expect("SID string is NUL terminated")
+        };
+        let sid =
+            String::from_utf16(unsafe { std::slice::from_raw_parts(user_sid_string, sid_length) })
+                .unwrap();
+        let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})");
+        let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let _descriptor = SecurityDescriptorAllocation(descriptor);
+        let mut present = 0;
+        let mut dacl = null_mut();
+        let mut defaulted = 0;
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+            },
+            0
+        );
+        assert_ne!(present, 0);
+        assert!(!dacl.is_null());
+        let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                windows_sys::Win32::Security::DACL_SECURITY_INFORMATION
+                    | windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        };
+        assert_eq!(status, 0, "SetNamedSecurityInfoW failed: {status}");
+        drop(user_sid_string_allocation);
     }
 
     struct TestDatabase(PathBuf);
@@ -1848,7 +1910,8 @@ mod sqlite_private_settings_tests {
     impl TestDatabase {
         fn new() -> Self {
             let directory = test_fixture_directory(".ozmaos-private-settings-test");
-            fs::create_dir(&directory).expect("create private settings fixture under USERPROFILE");
+            fs::create_dir(&directory).expect("create private settings fixture directory");
+            secure_test_directory(&directory);
             Self(directory.join("settings.sqlite"))
         }
 
@@ -1862,7 +1925,8 @@ mod sqlite_private_settings_tests {
     impl TestDirectory {
         fn new() -> Self {
             let path = test_fixture_directory(".ozmaos-private-settings-dir-test");
-            fs::create_dir(&path).expect("create private settings fixture under USERPROFILE");
+            fs::create_dir(&path).expect("create private settings fixture directory");
+            secure_test_directory(&path);
             Self(path)
         }
 
@@ -2441,11 +2505,122 @@ mod sqlite_private_settings_tests {
     #[test]
     fn settings_path_accepts_service_owned_directory_and_missing_database() {
         let database = TestDatabase::new();
+        let validation = validate_settings_database_path(database.path(), true);
+        let diagnostic = if validation.is_err() {
+            settings_path_acl_diagnostic(database.path())
+        } else {
+            String::new()
+        };
         assert_eq!(
-            validate_settings_database_path(database.path(), true),
+            validation,
             Ok(()),
-            "USERPROFILE fixture ancestors should satisfy the same ACL policy as service data"
+            "fixture path and all ancestors must satisfy service ACL policy; {diagnostic}"
         );
+    }
+
+    fn settings_path_acl_diagnostic(path: &Path) -> String {
+        let service_sid = process_user_sid(unsafe { GetCurrentProcess() }).unwrap();
+        let mut details = Vec::new();
+        for candidate in path.ancestors() {
+            let security = validate_windows_object_security(candidate, &service_sid);
+            details.push(format!(
+                "candidate={} metadata={:?} security={security:?}\n{}",
+                candidate.display(),
+                fs::symlink_metadata(candidate),
+                settings_object_acl_diagnostic(candidate)
+            ));
+        }
+        details.join("\n")
+    }
+
+    fn settings_object_acl_diagnostic(path: &Path) -> String {
+        let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut owner = null_mut();
+        let mut dacl = null_mut();
+        let mut descriptor = null_mut();
+        let status = unsafe {
+            GetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION
+                    | windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        let _descriptor = SecurityDescriptorAllocation(descriptor);
+        if status != 0 || owner.is_null() || dacl.is_null() {
+            return format!("security descriptor unavailable: status={status}");
+        }
+        let owner_sid = match copy_security_sid(owner) {
+            Ok(sid) => settings_sid_diagnostic(&sid),
+            Err(error) => format!("invalid owner SID: {error:?}"),
+        };
+        let mut information = ACL_SIZE_INFORMATION {
+            AceCount: 0,
+            AclBytesInUse: 0,
+            AclBytesFree: 0,
+        };
+        if unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        {
+            return format!("owner={owner_sid}; DACL count unavailable");
+        }
+        let mut ace_details = Vec::new();
+        for index in 0..information.AceCount {
+            let mut raw_ace = null_mut();
+            if unsafe { GetAce(dacl, index, &mut raw_ace) } == 0 || raw_ace.is_null() {
+                ace_details.push(format!("ACE {index}: GetAce failed"));
+                continue;
+            }
+            let header = unsafe { &*raw_ace.cast::<windows_sys::Win32::Security::ACE_HEADER>() };
+            if header.AceType == 0 {
+                let ace = unsafe { &*raw_ace.cast::<ACCESS_ALLOWED_ACE>() };
+                let sid = (&ace.SidStart as *const u32)
+                    .cast_mut()
+                    .cast::<core::ffi::c_void>();
+                let sid = copy_security_sid(sid)
+                    .map(|sid| settings_sid_diagnostic(&sid))
+                    .unwrap_or_else(|error| format!("invalid SID: {error:?}"));
+                ace_details.push(format!(
+                    "ACE {index}: type={} flags={:#04x} mask={:#010x} SID={sid}",
+                    header.AceType,
+                    u32::from(header.AceFlags),
+                    ace.Mask
+                ));
+            } else {
+                ace_details.push(format!(
+                    "ACE {index}: type={} flags={:#04x} (not an allow ACE)",
+                    header.AceType,
+                    u32::from(header.AceFlags)
+                ));
+            }
+        }
+        format!("owner={owner_sid}\n{}", ace_details.join("\n"))
+    }
+
+    fn settings_sid_diagnostic(sid: &[u8]) -> String {
+        let mut string_sid = null_mut();
+        if unsafe { ConvertSidToStringSidW(sid.as_ptr().cast_mut().cast(), &mut string_sid) } == 0 {
+            return format!("bytes={sid:02x?}");
+        }
+        let _allocation = SecurityDescriptorAllocation(string_sid.cast());
+        let length = unsafe {
+            (0..MAX_SID_BYTES)
+                .position(|index| *string_sid.add(index) == 0)
+                .unwrap_or(0)
+        };
+        let value = unsafe { std::slice::from_raw_parts(string_sid, length) };
+        String::from_utf16(value).unwrap_or_else(|_| format!("bytes={sid:02x?}"))
     }
 
     #[test]

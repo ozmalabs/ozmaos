@@ -113,8 +113,9 @@ work, and keep each development result distinct from qualification.
    The mapping-ready caller is the only app with that session-bound READY grant,
    so its peer budget is one; ordinary positive mode still requires three. Two
    focused receive-event tests, formatting, shell syntax, and diff checks pass.
-   A hosted rerun is still required. This is a runtime source/peer integration
-   failure, not a reporting-only defect.
+   Hosted run `48834673865` on `0926048` is queued to exercise the runtime fix;
+   it predates the pending native Windows fixture correction below. This is
+   a runtime source/peer integration failure, not a reporting-only defect.
    Run `48826577062` on `09610fe` remains in progress and may provide another
    observation of these signed-app paths. It predates the current Windows
    fixture and mesh-plan digest fixes, so it cannot verify the updated full
@@ -125,15 +126,15 @@ work, and keep each development result distinct from qualification.
    Windows host tests. Its native Windows job failed 9 of 23 SQLite host tests;
    the failed calls all opened `TestDatabase` fixtures under the general temp
    directory and received `Denied` during path preflight. The same fixture
-   issue broke the Named Pipe test before its server started. The worktree now
-   puts fixtures under unique `USERPROFILE` directories without weakening
-   product ACL checks; all 23 Windows GNU tests pass under Wine. Hosted run
-   `48833027133` on `23dd2f1` shows this path change is insufficient on native
-   Windows: the host step again has 14 passed and 9 failed, beginning with the
-   USERPROFILE fixture path-acceptance assertion; dependent SQLite and Named
-   Pipe tests then receive `Denied`. Diagnose the actual owner/DACL on the
-   profile ancestors and arrange a secure test fixture ACL without weakening
-   product policy. Native roundtrip verification remains pending. The earlier Windows
+   issue broke the Named Pipe test before its server started. The current
+   worktree creates a protected per-test DACL beneath `USERPROFILE` and prints
+   each ancestor's metadata, owner SID, and ACE details if path validation
+   fails. All 23 Windows GNU tests pass under Wine. Hosted run `48833027133` on
+   `23dd2f1` predates this ACL setup and still failed natively: 14 passed, 9
+   failed, beginning at the fixture path-acceptance assertion; dependent SQLite
+   and Named Pipe tests then receive `Denied`. Native roundtrip verification
+   remains pending until the new diagnostic/fixture change runs on Windows.
+   Product ACL checks are unchanged. The earlier Windows
    failure on `3adbc43` cannot verify this change either.
    Follow-up run `48829611408` on `58e24f8` completed with failure. Dashboard and
    family SDK jobs passed; the native Windows host-boundary step failed again
@@ -149,9 +150,10 @@ work, and keep each development result distinct from qualification.
    moved under protected `USERPROFILE` directories and their Windows GNU test
    suite passes 23/23 under Wine. Do not count candidate peer evidence from
    this run. Run `48826577062` on `09610fe` remains in progress, so its final
-   Core and Windows results remain pending; it predates both current worktree
-   fixes. A new run after the mapping and native fixture fixes is required to
-   verify native Windows and the full pipeline.
+   Core and Windows results remain pending; it predates the current fixture
+   ACL setup. Run `48834673865` includes the mapping fix but not that fixture
+   setup. A subsequent run is required to verify native Windows and the full
+   pipeline with both current changes.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
    app valid status, pin/revocation/staleness denials, unauthorized profile and
    subscription denials, forced-kernel-unavailable mode, and cross-app/service
