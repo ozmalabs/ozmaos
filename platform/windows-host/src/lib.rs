@@ -1638,6 +1638,25 @@ mod private_settings_dispatch_tests {
     }
 
     #[test]
+    fn operation_denial_precedes_backend_effects() {
+        let mut unauthorized = session("app-instance-9", true, true, 32);
+        unauthorized.allowed_operations.remove(&5);
+        let mut backend = FakeSettingsBackend::default();
+        let result = dispatch_private_settings(
+            &unauthorized,
+            request_id(),
+            5,
+            &json!({"key":"theme"}),
+            &mut backend,
+        );
+        assert_eq!(result, Err(PipeBrokerFault::Denied));
+        assert_eq!(
+            backend.lookup_calls + backend.put_calls + backend.get_calls,
+            0
+        );
+    }
+
+    #[test]
     fn value_bounds_are_checked_before_receipt_lookup_or_put() {
         let authorized = session("app-instance-9", true, true, 3);
         let mut backend = FakeSettingsBackend::default();
@@ -3287,6 +3306,36 @@ mod broker_contract_bridge_tests {
         assert_eq!(request.protocol_version, PROTOCOL_VERSION);
         assert_eq!(request.operation, Operation::SettingsGet);
         assert_eq!(request.payload, StrictJson(json!({"key":"theme"})));
+    }
+
+    #[test]
+    fn windows_settings_context_carries_all_known_operation_and_capability_grants() {
+        let mut session = authorized(true, &[5, 6, 30, 31]);
+        session
+            .granted_capabilities
+            .insert("org.ozma.status.read".into());
+        let request_id = "d".repeat(64);
+        let payload = json!({"key":"theme"});
+        let (context, request) =
+            authorized_settings_request(&session, &request_id, 5, &payload).unwrap();
+
+        assert_eq!(
+            context.operation_grants(),
+            &[
+                Operation::SettingsGet,
+                Operation::SettingsPut,
+                Operation::StatusRead,
+                Operation::MappingBootstrap,
+            ]
+        );
+        assert_eq!(
+            context.capability_grants(),
+            &[
+                PRIVATE_SETTINGS_CAPABILITY.to_owned(),
+                "org.ozma.status.read".to_owned(),
+            ]
+        );
+        assert_eq!(context.authorize_request(&request), Ok(()));
     }
 
     #[test]

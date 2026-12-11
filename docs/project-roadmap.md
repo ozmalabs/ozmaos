@@ -647,22 +647,28 @@ buffers. Dispatch receives the request ID and deadline; synchronous authority
 and dispatch callbacks cannot be preempted, and the exchange sends no late
 response. The listener polls accepts until shutdown or a caller deadline,
 reuses the injected authority, and continues after connection-level denials or
-timeouts. Windows GNU/MSVC compile checks and GNU Clippy pass locally. The new
-`ozmaos-broker-contracts` crate is shared by Core and the Windows host: Core's
-existing broker module re-exports its target-neutral operation, request, strict
-JSON, fault, credential, authorizer, and handler contracts. The Windows pipe
-frame now converts to a canonical request only after checking the authorized
-session's operation and settings grants. Three contract tests, 20 Core broker
-tests, Windows GNU target checks and test-executable build, and three conversion
-tests under Wine pass. This does not yet call Core's handler. The attempted
-Windows `ozmad` library build still encounters 426 Unix-platform errors; Core's
-`BrokerServices` still depends on concrete `PrivateSettingsStore`, and its
-runtime context does not preserve Windows grants. Next, introduce a shared
-authorized request context and settings provider interface, then route a
-Windows-originated settings request through Core and SQLite without dropping
-any session grant. The Windows app host also lacks production catalog
-authority/lifecycle; this contract extraction does not establish production
-key provisioning or 2C conformance.
+timeouts. Windows GNU/MSVC compile checks and GNU Clippy pass locally.
+`ozmaos-broker-contracts` owns target-neutral operation, canonical request,
+strict JSON, fault, credential, authorizer, handler, and authorized request
+context contracts; Core re-exports them. `core/settings-broker` provides
+`CoreSettingsHandler` over the `SettingsProvider` interface. The Windows
+adapter derives the context from the authorized session, maps its recognized
+operation and capability grants, derives settings scope from that session, and
+routes settings operations through `WindowsSettingsProvider` to SQLite. A
+native Named Pipe test drives put, get, and a non-settings request through the
+real Core handler/bridge and SQLite; lost-reply replay, cross-instance denial,
+missing capability, missing operation grant before backend effects, and full
+recognized-grant propagation also have focused tests. The Windows GNU/Wine
+suite passes 30/30, with broker-contract tests 4/4, Core broker-service tests
+14/14, and Core settings-handler tests 1/1. Hosted run `48843674070` passed
+the native Windows host-boundary tests, live Named Pipe smoke, Core Dashboard
+Named Pipe smoke, and report validation; the full workflow remains in progress.
+This closes the planned development Windows-to-Core-to-SQLite route, not 2C
+qualification. The full `ozmad` Windows target still encounters Unix-platform
+compile errors, and production catalog authority/lifecycle, general host
+provider conformance, and physical durability remain open. Keep host app
+identity and grant checks fail-closed; do not treat this narrow provider path
+as production authority.
 
 ## Current project status (2026-12-11)
 
