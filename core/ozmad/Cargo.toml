@@ -68,6 +68,11 @@ path = "src/bin/qemu-0d-0e-2b-guest-e2e.rs"
 required-features = ["qemu-smoke"]
 
 [[bin]]
+name = "qemu-2b-runtime-status-e2e"
+path = "src/bin/qemu-2b-runtime-status-e2e.rs"
+required-features = ["qemu-smoke", "kernel-quic-helper"]
+
+[[bin]]
 name = "qemu-guest-manager-smoke"
 path = "src/bin/qemu-guest-manager-smoke.rs"
 required-features = ["qemu-smoke"]

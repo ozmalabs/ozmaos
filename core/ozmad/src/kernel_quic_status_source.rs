@@ -61,6 +61,21 @@ mod development {
     const MSG_QUIC_STREAM_FIN: u32 = 0x200;
     const MSG_QUIC_DATAGRAM: u32 = 0x2000;
 
+    fn debug_stage(stage: &str, error: &BrokerFault) {
+        if std::env::var_os("OZMA_QUIC_STATUS_DEBUG").is_some() {
+            eprintln!("kernel_quic_status_stage={stage} fault={error:?}");
+        }
+    }
+
+    fn debug_system_error(stage: &str) {
+        if std::env::var_os("OZMA_QUIC_STATUS_DEBUG").is_some() {
+            eprintln!(
+                "kernel_quic_status_stage={stage} os_error={}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
     #[repr(C)]
     struct QuicTransportParam {
         remote: u8,
@@ -323,20 +338,31 @@ mod development {
                 .endpoint_ipv4
                 .parse::<Ipv4Addr>()
                 .map_err(|_| BrokerFault::Unavailable)?;
-            let socket = QuicClientSocket::connect(endpoint, self.policy.endpoint_port)?;
+            let socket = QuicClientSocket::connect(endpoint, self.policy.endpoint_port).map_err(
+                |error| {
+                    debug_stage("socket_connect", &error);
+                    error
+                },
+            )?;
             let lease = KernelQuicConnectionLease::issue_from_connector(
                 &socket.file,
                 app,
                 &current_binding,
                 now_ms,
                 &mut self.connector,
-            )?;
+            )
+            .map_err(|error| {
+                debug_stage("authenticated_lease", &error);
+                error
+            })?;
             let token = lease.status_token(&socket.file, app, &current_binding, now_ms)?;
-            let permit = self.connector.acquire_peer_permit(
-                &lease.peer_spki_sha256(),
-                &current_binding,
-                now_ms,
-            )?;
+            let permit = self
+                .connector
+                .acquire_peer_permit(&lease.peer_spki_sha256(), &current_binding, now_ms)
+                .map_err(|error| {
+                    debug_stage("revocation_permit", &error);
+                    error
+                })?;
             self.pending = Some(PendingStatusConnection {
                 socket,
                 lease,
@@ -376,8 +402,17 @@ mod development {
             pending
                 .permit
                 .validate(&pending.lease.peer_spki_sha256(), &current_binding, now_ms)?;
-            let snapshot = pending.socket.request_status(&current_binding)?;
+            let snapshot = pending
+                .socket
+                .request_status(&current_binding)
+                .map_err(|error| {
+                    debug_stage("status_request", &error);
+                    error
+                })?;
             let after_io_ms = Self::trusted_now_ms(&mut self.last_clock_ms, now_ms)?;
+            if snapshot.captured_at_ms > after_io_ms {
+                return Err(BrokerFault::Denied);
+            }
             let mut after_io_binding = binding.clone();
             after_io_binding.now_ms = after_io_ms;
             pending.lease.authorizes_status_read(
@@ -466,6 +501,7 @@ mod development {
                 )
             };
             if fd < 0 {
+                debug_system_error("socket_create");
                 return Err(BrokerFault::BackendUnavailable);
             }
             // SAFETY: `socket` returned a new owned descriptor.
@@ -485,41 +521,32 @@ mod development {
                     )
                 };
                 if result != 0 {
+                    debug_system_error("socket_timeout");
                     return Err(BrokerFault::BackendUnavailable);
                 }
             }
             let params = QuicTransportParam {
+                // Match the pinned candidate's passing kernel-client fixture:
+                // a zero-initialized UAPI struct with only this field set.
                 remote: 0,
-                disable_active_migration: 1,
+                disable_active_migration: 0,
                 grease_quic_bit: 0,
                 stateless_reset: 0,
                 disable_1rtt_encryption: 0,
                 disable_compatible_version: 0,
-                active_connection_id_limit: 2,
-                ack_delay_exponent: 3,
-                max_datagram_frame_size: 0,
-                max_udp_payload_size: 1200,
-                max_idle_timeout: 10_000,
-                max_ack_delay: 25,
-                max_streams_bidi: 1,
+                active_connection_id_limit: 0,
+                ack_delay_exponent: 0,
+                max_datagram_frame_size: 1400,
+                max_udp_payload_size: 0,
+                max_idle_timeout: 0,
+                max_ack_delay: 0,
+                max_streams_bidi: 0,
                 max_streams_uni: 0,
-                max_data: 16 * 1024,
-                max_stream_data_bidi_local: 16 * 1024,
-                max_stream_data_bidi_remote: 16 * 1024,
+                max_data: 0,
+                max_stream_data_bidi_local: 0,
+                max_stream_data_bidi_remote: 0,
                 max_stream_data_uni: 0,
             };
-            let set_result = unsafe {
-                libc::setsockopt(
-                    file.as_raw_fd(),
-                    SOL_QUIC,
-                    QUIC_SOCKOPT_TRANSPORT_PARAM,
-                    (&params as *const QuicTransportParam).cast(),
-                    std::mem::size_of_val(&params) as libc::socklen_t,
-                )
-            };
-            if set_result != 0 {
-                return Err(BrokerFault::BackendUnavailable);
-            }
             let peer = libc::sockaddr_in {
                 sin_family: libc::AF_INET as libc::sa_family_t,
                 sin_port: port.to_be(),
@@ -536,6 +563,22 @@ mod development {
                 )
             };
             if result != 0 {
+                debug_system_error("socket_connect_syscall");
+                return Err(BrokerFault::BackendUnavailable);
+            }
+            // Match the candidate's working client: connect the QUIC socket
+            // first, then apply transport parameters to its peer association.
+            let set_result = unsafe {
+                libc::setsockopt(
+                    file.as_raw_fd(),
+                    SOL_QUIC,
+                    QUIC_SOCKOPT_TRANSPORT_PARAM,
+                    (&params as *const QuicTransportParam).cast(),
+                    std::mem::size_of_val(&params) as libc::socklen_t,
+                )
+            };
+            if set_result != 0 {
+                debug_system_error("socket_transport_parameters");
                 return Err(BrokerFault::BackendUnavailable);
             }
             Ok(Self { file, stream_id: 0 })
@@ -609,7 +652,6 @@ mod development {
             if value.profile != binding.profile
                 || value.generation == 0
                 || value.sequence == 0
-                || value.captured_at_ms > binding.now_ms
                 || value.flags_v1.len() != 1
             {
                 return Err(BrokerFault::Denied);

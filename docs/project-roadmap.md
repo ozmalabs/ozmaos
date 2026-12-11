@@ -159,8 +159,19 @@ remain in scope.
    a typed root-owned revocation permit is now checked before final delivery;
    the development fixture's permit is still not a live authority lock. Live
    revocation authority, authenticated server-role handling, robust authority
-   synchronization, helper linkage in the runtime image, and runtime
-   integration remain open; keep the default broker fail-closed. Hosted run `48695794265` on commit
+   synchronization, helper linkage in the ordinary Core image, and authenticated
+   app launch remain open; keep the default broker fail-closed. A local,
+   two-guest development probe now exercises one positive `StatusRead` through
+   `ForcedKernelStatusBrokerService`, `RuntimeContext::App`, and the candidate
+   source. Its report `/tmp/ozmaos-2b-runtime-status-e2e-run15/2b-runtime-status-report.json`
+   has SHA-256 `f575d9e85aa642aed67e6b281cb5ed08cbc1d12b87bbcd3ba0d1ece154107114`.
+   It uses a synthetic session authority and local composite candidate inputs;
+   it is `guest-tested`, development-only, and `qualification=none`. The report
+   records provisional kernel hash `fc6f2a37b8dafff46ac1ff66361503b1f6eeab0e2df680447299235b7d6453be`,
+   module hash `760776abefa305843bfd35f86cfcfcb74bcaf35037c61d569534c4029d1d0b8c`,
+   and helper hash `3e80d654c755303034c026622c4863ec708180db8e924f522e8ba659919be851`.
+   The CI step now validates its candidate bundle and uploads this separate
+   evidence; hosted execution is pending. Hosted run `48695794265` on commit
    `70f50c0` passed the Core lane and uploaded the closed candidate report
    (SHA-256 `640c8096f956478abba03670d496346199ad536eb0451787c4bcfa69b153b06c`,
    `qualification=none`). Keep peer trust, production provenance, and
@@ -175,7 +186,9 @@ remain in scope.
    so a runtime bridge can preserve retry identity; this correction is not in
    that run. A hosted rerun is pending. The QUIC lane uses a generated
    diagnostic trust anchor and remains development-only.
-   Model-only selection is not a 2B pass.
+   Model-only selection is not a 2B pass; this single positive development
+   exchange also leaves the 2B trust, negative-case, and app-authority gates
+   open.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
    and adapter work may proceed with provisional or simulated dependencies. Keep
    their own evidence and qualification boundaries explicit; only work that

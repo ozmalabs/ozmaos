@@ -14,7 +14,7 @@ CPU_MODEL="${OZMA_QEMU_CPU:-max}"
 BOOT_SECONDS="${OZMA_QUIC_INTEROP_QEMU_SECONDS:-75}"
 PORT_A="${OZMA_QUIC_INTEROP_PORT_A:-35551}"
 PORT_B="${OZMA_QUIC_INTEROP_PORT_B:-35552}"
-for tool in go gcc cpio timeout openssl sha256sum python3 install tar xz zstd; do
+for tool in go gcc ldd cpio timeout openssl sha256sum python3 install tar xz zstd; do
   command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
 done
 command -v "$QEMU" >/dev/null || { echo "missing QEMU: $QEMU" >&2; exit 2; }
@@ -57,6 +57,49 @@ for src in kernel-client.c kernel-server.c; do
     "$OUT/inputs/peer-sources/$src" -L"$OUT/work/libquic" \
     -Wl,-rpath,/libquic -lquic -lgnutls -o "$OUT/inputs/peer-binaries/${src%.c}"
 done
+
+# The candidate bundle carries its own runtime closure for func_test, but the
+# independently compiled C peers use the CI host's libc/GnuTLS closure. Copy
+# that closure by its ELF paths so the guests can load both the peers and
+# libquic regardless of whether their loader lives under lib or lib64.
+python3 - "$OUT/inputs/peer-binaries" "$OUT/work/libquic" \
+  "$OUT/inputs/peer-runtime-libraries" <<'PY'
+from pathlib import Path
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+binaries, helper_dir, destination = map(Path, sys.argv[1:])
+destination.mkdir(parents=True, exist_ok=True)
+environment = dict(os.environ, LD_LIBRARY_PATH=str(helper_dir))
+paths = set()
+for executable in sorted(binaries.iterdir()):
+    result = subprocess.run(
+        ["ldd", str(executable)],
+        check=True,
+        text=True,
+        capture_output=True,
+        env=environment,
+    )
+    for line in result.stdout.splitlines():
+        if "not found" in line:
+            raise SystemExit(f"unresolved peer runtime library: {line.strip()}")
+        match = re.search(r"=>\s+(/\S+)", line) or re.match(r"\s*(/\S+)\s+\(", line)
+        if match:
+            path = Path(match.group(1))
+            if path.parent != helper_dir:
+                paths.add(path)
+for source in sorted(paths):
+    if not source.is_file():
+        raise SystemExit(f"peer runtime library disappeared: {source}")
+    target = destination / source.relative_to("/")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source, target)
+if not paths:
+    raise SystemExit("peer runtime library closure was empty")
+PY
 
 # Build static, version-pinned quic-go peers.
 cp "$ROOT/scripts/quic-independent-peer/go.mod" "$ROOT/scripts/quic-independent-peer/go.sum" \
@@ -109,6 +152,7 @@ make_root() {
     fi
   done
   [[ "$runtime_libraries" -eq 1 ]] || { echo 'candidate runtime libraries are missing' >&2; return 1; }
+  cp -a "$OUT/inputs/peer-runtime-libraries/." "$root/"
   cp "$OUT/inputs/system-ca-bundle.pem" "$root/etc/ssl/certs/ca-certificates.crt"
 }
 pack_root() {
@@ -133,7 +177,7 @@ echo peer_ping=passed
 /bin/busybox insmod /ip6_udp_tunnel.ko || exit 14
 /bin/busybox insmod /quic.ko || exit 15
 echo quic_module_load=passed
-LD_LIBRARY_PATH=/libquic:/lib/x86_64-linux-gnu /kernel-client
+LD_LIBRARY_PATH=/libquic:/lib/x86_64-linux-gnu:/lib64 /kernel-client
 rc=$?
 echo kernel_client_rc=$rc
 /bin/busybox poweroff -f
@@ -172,7 +216,7 @@ INIT
 /bin/busybox insmod /ip6_udp_tunnel.ko || exit 13
 /bin/busybox insmod /quic.ko || exit 14
 echo quic_module_load=passed
-LD_LIBRARY_PATH=/libquic:/lib/x86_64-linux-gnu /kernel-server
+LD_LIBRARY_PATH=/libquic:/lib/x86_64-linux-gnu:/lib64 /kernel-server
 rc=$?
 echo kernel_server_rc=$rc
 /bin/busybox poweroff -f
