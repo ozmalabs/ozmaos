@@ -79,6 +79,20 @@ Named Pipe fixture exercises this authorized forwarding with a fake Core
 bridge. This shares the request contract; it does not install a concrete
 Windows `ozmad` runtime handler.
 
+The optional target-neutral Core services composition now also exposes a
+typed WorkloadGet route. `CoreServicesRuntimeBridge` leaves it unavailable by
+default and accepts an explicit host provider factory. The pipe boundary keeps
+the captured PID, process creation time, token SID, and image path private in
+the authorized session after the injected authority accepts that peer; the
+development self-observation provider reopens and checks those facts before
+returning its bounded `dashboard-self` observation. WorkloadGet requests
+cannot select a PID, executable path, or command, and the route requires the
+`org.ozma.workload.get` capability and operation grant. This is a development
+fixture, not a production process manager or workload store. A public
+constructor creates an unbound session candidate for external authority
+implementations; process observation fails closed until the pipe attaches its
+validated peer binding.
+
 The remaining composition is blocked by the platform-specific Core runtime.
 `broker_runtime::RuntimeContext::App` can carry the same target-neutral
 `AppSessionContext`, but the `ozmad` library still unconditionally builds

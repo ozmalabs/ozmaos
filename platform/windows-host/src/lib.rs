@@ -14,10 +14,14 @@ use ozmaos_broker_contracts::{
     AuthorizedRequestContext, BrokerRequest, Operation, RequestHandler, StrictJson,
     PROTOCOL_VERSION,
 };
+#[cfg(test)]
+use ozmaos_core_runtime_services::CoreWorkloadGetHandler;
 use ozmaos_core_runtime_services::{
     CoreRuntimeServices, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
     FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor, FileEntrySnapshotPage,
-    HealthSnapshot, MAX_FILE_ENTRY_PAGE,
+    HealthSnapshot, WorkloadBackend, WorkloadCapability, WorkloadDesiredPhase, WorkloadGetDesired,
+    WorkloadGetObserved, WorkloadGetProvider, WorkloadGetRequest, WorkloadGetResponse,
+    WorkloadObservedPhase, WorkloadRequirements, MAX_FILE_ENTRY_PAGE,
 };
 use ozmaos_core_settings_broker::{
     CoreSettingsHandler, SettingValue, SettingsBinding, SettingsProvider, SettingsPut,
@@ -130,9 +134,33 @@ pub struct AuthorizedWindowsSession {
     pub context: AppSessionContext,
     pub granted_capabilities: BTreeSet<String>,
     pub allowed_operations: BTreeSet<u32>,
+    // Present only for a session minted from a connected pipe after the
+    // configured authority accepted the exact process identity. Keeping this
+    // private prevents callers from attaching a caller-chosen PID binding.
+    validated_peer: Option<WindowsPeerIdentity>,
 }
 
 impl AuthorizedWindowsSession {
+    /// Construct an unbound session candidate for an implementation of
+    /// `VerifiedCatalogSessionAuthority`. The pipe boundary attaches its
+    /// captured peer identity only after that authority accepts the peer.
+    /// Process-observation providers must fail closed while this binding is
+    /// absent.
+    pub fn new(
+        context: AppSessionContext,
+        granted_capabilities: BTreeSet<String>,
+        allowed_operations: BTreeSet<u32>,
+    ) -> Result<Self, HostBoundaryError> {
+        let session = Self {
+            context,
+            granted_capabilities,
+            allowed_operations,
+            validated_peer: None,
+        };
+        session.validate()?;
+        Ok(session)
+    }
+
     fn validate(&self) -> Result<(), HostBoundaryError> {
         self.context
             .validate_contract()
@@ -146,7 +174,21 @@ impl AuthorizedWindowsSession {
         {
             return Err(HostBoundaryError::AuthorityRejected);
         }
+        if self.validated_peer.as_ref().is_some_and(|peer| {
+            peer.process_id == 0
+                || peer.process_created_filetime == 0
+                || peer.token_user_sid.is_empty()
+                || peer.executable_path.is_empty()
+        }) {
+            return Err(HostBoundaryError::AuthorityRejected);
+        }
         Ok(())
+    }
+
+    /// OS identity captured from the connected pipe and attached only after
+    /// `VerifiedCatalogSessionAuthority` accepts that identity.
+    pub fn authenticated_peer(&self) -> Option<&WindowsPeerIdentity> {
+        self.validated_peer.as_ref()
     }
 }
 
@@ -290,6 +332,7 @@ impl VerifiedCatalogSessionAuthority for SignedCatalogSessionAuthority {
             context: entry.context.clone(),
             granted_capabilities: entry.granted_capabilities.iter().cloned().collect(),
             allowed_operations: entry.allowed_operations.iter().copied().collect(),
+            validated_peer: None,
         };
         session.validate().map_err(|_| AuthorityDenied)?;
         Ok(session)
@@ -1583,6 +1626,7 @@ mod private_settings_dispatch_tests {
                 BTreeSet::new()
             },
             allowed_operations: BTreeSet::from([5, 6]),
+            validated_peer: None,
         }
     }
 
@@ -1889,7 +1933,14 @@ mod sqlite_private_settings_tests {
             test_root.display()
         );
         let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
-        test_root.join(format!("{prefix}-{}-{sequence}", std::process::id()))
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock must be after Unix epoch")
+            .as_nanos();
+        test_root.join(format!(
+            "{prefix}-{}-{sequence}-{nonce}",
+            std::process::id()
+        ))
     }
 
     fn secure_test_directory(path: &Path) {
@@ -2129,6 +2180,92 @@ mod sqlite_private_settings_tests {
         response
     }
 
+    fn workload_get_session() -> AuthorizedWindowsSession {
+        AuthorizedWindowsSession::new(
+            AppSessionContext {
+                app_instance: "dashboard-instance-e2e".into(),
+                session: "dashboard-session-e2e".into(),
+                owner: "dashboard-owner-e2e".into(),
+                artifact_sha256: Some("a".repeat(64)),
+                settings: None,
+            },
+            BTreeSet::from([
+                ozmaos_core_runtime_services::workload_get::WORKLOAD_GET_CAPABILITY.to_owned(),
+            ]),
+            BTreeSet::from([3]),
+        )
+        .unwrap()
+    }
+
+    fn spawn_signed_core_workload_get_server(
+        pipe_name: String,
+        authority: SignedCatalogSessionAuthority,
+        mut bridge: CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend>,
+        requests: usize,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            let _descriptor = SecurityDescriptorAllocation(descriptor);
+            let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
+            let mut security =
+                unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
+            for _ in 0..requests {
+                serve_pipe_request(&pipe_name, &authority, &mut security, &mut bridge);
+            }
+        })
+    }
+
+    fn signed_workload_get_exchange(
+        database_path: &Path,
+        factory: DevelopmentWindowsSelfWorkloadGetProviderFactory,
+        authorized: AuthorizedWindowsSession,
+        operation: u32,
+        payload: Value,
+    ) -> Value {
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-workload-get-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let bridge = CoreServicesRuntimeBridge::open_sqlite(
+            database_path,
+            HealthSnapshot {
+                supervisor_generation: 4,
+                desired_workloads: 1,
+                workload_backend: "native_process_observed_only".into(),
+            },
+        )
+        .unwrap()
+        .with_workload_get_provider_factory(factory);
+        let server = spawn_signed_core_workload_get_server(pipe_name.clone(), authority, bridge, 1);
+        let response = named_pipe_exchange(&pipe_name, operation, payload);
+        server.join().unwrap();
+        response
+    }
+
+    fn authenticated_current_peer() -> WindowsPeerIdentity {
+        let process = unsafe { GetCurrentProcess() };
+        WindowsPeerIdentity {
+            process_id: std::process::id(),
+            process_created_filetime: process_creation_time(process).unwrap(),
+            token_user_sid: process_user_sid(process).unwrap(),
+            executable_path: process_image_path(process).unwrap(),
+        }
+    }
+
     fn make_symbolic_link(target: &Path, link: &Path, directory: bool) -> bool {
         let target: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
         let link_path = link;
@@ -2284,6 +2421,7 @@ mod sqlite_private_settings_tests {
             },
             granted_capabilities: BTreeSet::from([PRIVATE_SETTINGS_CAPABILITY.into()]),
             allowed_operations: BTreeSet::from([5, 6]),
+            validated_peer: None,
         }
     }
 
@@ -2408,6 +2546,7 @@ mod sqlite_private_settings_tests {
         let request_id = pipe_request_id(operation, &payload);
         let operation_name = match operation {
             1 => "health",
+            3 => "workload_get",
             5 => "settings_get",
             6 => "settings_put",
             35 => "ozma_fs_entry_lookup",
@@ -2431,6 +2570,7 @@ mod sqlite_private_settings_tests {
     fn pipe_request_id(operation: u32, payload: &Value) -> String {
         let name = match operation {
             1 => "health",
+            3 => "workload_get",
             5 => "settings_get",
             6 => "settings_put",
             35 => "ozma_fs_entry_lookup",
@@ -2852,6 +2992,163 @@ mod sqlite_private_settings_tests {
             before,
             "stale-cursor validation must not mutate the development database"
         );
+    }
+
+    #[test]
+    fn signed_named_pipe_workload_get_returns_only_authenticated_self_observation() {
+        let database = TestDatabase::new();
+        let authorized = workload_get_session();
+        let factory =
+            DevelopmentWindowsSelfWorkloadGetProviderFactory::new(authorized.context.clone())
+                .unwrap();
+        let query_counter = factory.clone();
+        let response = signed_workload_get_exchange(
+            database.path(),
+            factory,
+            authorized,
+            3,
+            json!({"workload_id":"dashboard-self"}),
+        );
+
+        assert_eq!(
+            response["result"]["Ok"],
+            json!({
+                "store_revision":1,
+                "desired":{
+                    "id":"dashboard-self",
+                    "revision":1,
+                    "backend":"native_process",
+                    "phase":"running",
+                    "artifact_digest":"a".repeat(64),
+                    "requirements":{"version":1,"require_hard":[]},
+                    "admission_reservation_id":null
+                },
+                "observed":{"phase":"running","applied_revision":1,"failure":null}
+            })
+        );
+        let encoded = response["result"]["Ok"].to_string();
+        for forbidden in ["pid", "path", "command"] {
+            assert!(!encoded.contains(forbidden));
+        }
+        assert_eq!(query_counter.provider_calls(), 1);
+        assert_eq!(query_counter.factory_calls(), 1);
+    }
+
+    #[test]
+    fn signed_named_pipe_workload_get_masks_foreign_and_unknown_ids() {
+        let database = TestDatabase::new();
+        let authorized = workload_get_session();
+        let factory =
+            DevelopmentWindowsSelfWorkloadGetProviderFactory::new(authorized.context.clone())
+                .unwrap();
+        let query_counter = factory.clone();
+
+        let unknown = signed_workload_get_exchange(
+            database.path(),
+            factory.clone(),
+            authorized.clone(),
+            3,
+            json!({"workload_id":"unknown"}),
+        );
+        assert_eq!(unknown["result"]["Err"], "not_found");
+
+        let mut foreign_session = authorized.clone();
+        foreign_session.context.owner = "another-owner".into();
+        foreign_session.context.app_instance = "another-instance".into();
+        foreign_session.context.session = "another-session".into();
+        let foreign = signed_workload_get_exchange(
+            database.path(),
+            factory,
+            foreign_session,
+            3,
+            json!({"workload_id":"dashboard-self"}),
+        );
+        assert_eq!(foreign["result"]["Err"], "not_found");
+        assert_eq!(query_counter.provider_calls(), 2);
+        assert_eq!(query_counter.factory_calls(), 2);
+    }
+
+    #[test]
+    fn signed_named_pipe_workload_get_denials_precede_provider_effects() {
+        let database = TestDatabase::new();
+        let base = workload_get_session();
+        let factory =
+            DevelopmentWindowsSelfWorkloadGetProviderFactory::new(base.context.clone()).unwrap();
+        let query_counter = factory.clone();
+
+        let mut missing_operation = base.clone();
+        missing_operation.allowed_operations = BTreeSet::from([1]);
+        let denied = signed_workload_get_exchange(
+            database.path(),
+            factory.clone(),
+            missing_operation,
+            3,
+            json!({"workload_id":"dashboard-self"}),
+        );
+        assert_eq!(denied["result"]["Err"], "denied");
+        assert_eq!(query_counter.provider_calls(), 0);
+        assert_eq!(query_counter.factory_calls(), 0);
+
+        let mut missing_capability = base.clone();
+        missing_capability.granted_capabilities.clear();
+        let denied = signed_workload_get_exchange(
+            database.path(),
+            factory.clone(),
+            missing_capability,
+            3,
+            json!({"workload_id":"dashboard-self"}),
+        );
+        assert_eq!(denied["result"]["Err"], "denied");
+        assert_eq!(query_counter.provider_calls(), 0);
+        assert_eq!(query_counter.factory_calls(), 0);
+
+        let caller_process_selection = signed_workload_get_exchange(
+            database.path(),
+            factory,
+            base,
+            3,
+            json!({"workload_id":"dashboard-self","pid":1234,"path":"C:\\\\app.exe","command":"app"}),
+        );
+        assert_eq!(caller_process_selection["result"]["Err"], "invalid_request");
+        assert_eq!(query_counter.provider_calls(), 0);
+        assert_eq!(query_counter.factory_calls(), 0);
+    }
+
+    #[test]
+    fn workload_get_fails_closed_for_missing_or_stale_authenticated_peer_binding() {
+        fn dispatch_direct(session: AuthorizedWindowsSession) -> Result<Value, PipeBrokerFault> {
+            let factory =
+                DevelopmentWindowsSelfWorkloadGetProviderFactory::new(session.context.clone())
+                    .unwrap();
+            let provider = BoxedWorkloadGetProvider(factory.for_authorized_session(&session));
+            let request = BrokerRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: "workload-get-peer-test".into(),
+                operation: Operation::WorkloadGet,
+                payload: StrictJson(json!({"workload_id":"dashboard-self"})),
+            };
+            let context = AuthorizedRequestContext::authorize(
+                session.context.clone(),
+                &request,
+                [Operation::WorkloadGet],
+                [ozmaos_core_runtime_services::workload_get::WORKLOAD_GET_CAPABILITY.to_owned()],
+            )
+            .unwrap();
+            let mut handler = CoreWorkloadGetHandler::new(provider);
+            let result = handler.handle(&context, &request);
+            // Provider denial is masked to the same NotFound used for foreign
+            // or unknown workload IDs.
+            result
+        }
+
+        let unbound = workload_get_session();
+        assert_eq!(dispatch_direct(unbound), Err(PipeBrokerFault::NotFound));
+
+        let mut stale = workload_get_session();
+        let mut peer = authenticated_current_peer();
+        peer.process_created_filetime = peer.process_created_filetime.saturating_add(1);
+        stale.validated_peer = Some(peer);
+        assert_eq!(dispatch_direct(stale), Err(PipeBrokerFault::NotFound));
     }
 
     #[test]
@@ -4052,15 +4349,146 @@ fn parse_development_entry_change_kind(
     }
 }
 
+/// Builds a target-neutral WorkloadGet provider from an already authorized
+/// Windows session. Implementations must bind returned state to the complete
+/// session and `authenticated_peer()`; an absent peer binding must fail
+/// closed. The request contains only an opaque workload ID.
+pub trait WindowsWorkloadGetProviderFactory: Send {
+    fn for_authorized_session(
+        &self,
+        session: &AuthorizedWindowsSession,
+    ) -> Box<dyn WorkloadGetProvider>;
+}
+
+struct BoxedWorkloadGetProvider(Box<dyn WorkloadGetProvider>);
+
+impl WorkloadGetProvider for BoxedWorkloadGetProvider {
+    fn get(
+        &mut self,
+        session: &AppSessionContext,
+        workload_id: &str,
+    ) -> Result<WorkloadGetResponse, PipeBrokerFault> {
+        self.0.get(session, workload_id)
+    }
+}
+
+/// Development-only, host-owned `dashboard-self` observation. The factory
+/// has no process-selection input: each request is tied to the signed session
+/// record and to the pipe peer binding captured by the host. This fixture
+/// reports observed state only; it does not launch or contain a process.
+#[derive(Clone)]
+pub struct DevelopmentWindowsSelfWorkloadGetProviderFactory {
+    expected_session: AppSessionContext,
+    response: WorkloadGetResponse,
+    provider_calls: Arc<AtomicU64>,
+    factory_calls: Arc<AtomicU64>,
+}
+
+impl DevelopmentWindowsSelfWorkloadGetProviderFactory {
+    pub fn new(expected_session: AppSessionContext) -> Result<Self, PipeBrokerFault> {
+        expected_session
+            .validate_contract()
+            .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+        let artifact_digest = expected_session
+            .artifact_sha256
+            .as_ref()
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .cloned()
+            .ok_or(PipeBrokerFault::Denied)?;
+        let response = WorkloadGetResponse {
+            store_revision: 1,
+            desired: WorkloadGetDesired {
+                id: "dashboard-self".to_owned(),
+                revision: 1,
+                backend: WorkloadBackend::NativeProcess,
+                phase: WorkloadDesiredPhase::Running,
+                artifact_digest,
+                requirements: WorkloadRequirements {
+                    version: 1,
+                    require_hard: BTreeSet::<WorkloadCapability>::new(),
+                },
+                admission_reservation_id: None,
+            },
+            observed: WorkloadGetObserved {
+                phase: WorkloadObservedPhase::Running,
+                applied_revision: Some(1),
+                failure: None,
+            },
+        };
+        Ok(Self {
+            expected_session,
+            response,
+            provider_calls: Arc::new(AtomicU64::new(0)),
+            factory_calls: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    pub fn provider_calls(&self) -> u64 {
+        self.provider_calls.load(Ordering::Relaxed)
+    }
+
+    pub fn factory_calls(&self) -> u64 {
+        self.factory_calls.load(Ordering::Relaxed)
+    }
+}
+
+struct BoundDevelopmentWindowsSelfWorkloadGetProvider {
+    expected_session: AppSessionContext,
+    peer: Option<WindowsPeerIdentity>,
+    response: WorkloadGetResponse,
+    provider_calls: Arc<AtomicU64>,
+}
+
+impl WorkloadGetProvider for BoundDevelopmentWindowsSelfWorkloadGetProvider {
+    fn get(
+        &mut self,
+        session: &AppSessionContext,
+        workload_id: &str,
+    ) -> Result<WorkloadGetResponse, PipeBrokerFault> {
+        self.provider_calls.fetch_add(1, Ordering::Relaxed);
+        if workload_id != "dashboard-self" || session != &self.expected_session {
+            // Match Core's owner masking: foreign and absent records share
+            // NotFound and reveal no workload existence.
+            return Err(PipeBrokerFault::NotFound);
+        }
+        let peer = self.peer.as_ref().ok_or(PipeBrokerFault::Denied)?;
+        let process = verify_live_authenticated_peer(peer)?;
+        if session.artifact_sha256.as_deref()
+            != Some(self.response.desired.artifact_digest.as_str())
+            || unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT
+        {
+            return Err(PipeBrokerFault::Denied);
+        }
+        Ok(self.response.clone())
+    }
+}
+
+impl WindowsWorkloadGetProviderFactory for DevelopmentWindowsSelfWorkloadGetProviderFactory {
+    fn for_authorized_session(
+        &self,
+        session: &AuthorizedWindowsSession,
+    ) -> Box<dyn WorkloadGetProvider> {
+        self.factory_calls.fetch_add(1, Ordering::Relaxed);
+        Box::new(BoundDevelopmentWindowsSelfWorkloadGetProvider {
+            expected_session: self.expected_session.clone(),
+            peer: session.authenticated_peer().cloned(),
+            response: self.response.clone(),
+            provider_calls: self.provider_calls.clone(),
+        })
+    }
+}
+
 /// Windows bridge to the target-neutral Core service composition. It starts
 /// with host-authorized session state, converts the Named Pipe operation into
 /// the shared request contract, and dispatches Core's settings and health
-/// handlers and an optional file-entry provider. Other Core operations remain
-/// unsupported until their providers have target-neutral implementations.
+/// handlers plus explicitly injected file-entry and WorkloadGet providers.
+/// Without those providers the corresponding routes remain fail-closed; other
+/// Core operations remain unsupported until implemented here.
 pub struct CoreServicesRuntimeBridge<B, F = UnavailableFileEntryReadProvider> {
     settings: B,
     health: HealthSnapshot,
     file_entries: F,
+    workload_get_factory: Option<Box<dyn WindowsWorkloadGetProviderFactory>>,
 }
 
 impl<B> CoreServicesRuntimeBridge<B, UnavailableFileEntryReadProvider> {
@@ -4069,6 +4497,7 @@ impl<B> CoreServicesRuntimeBridge<B, UnavailableFileEntryReadProvider> {
             settings,
             health,
             file_entries: UnavailableFileEntryReadProvider,
+            workload_get_factory: None,
         }
     }
 }
@@ -4085,7 +4514,20 @@ impl<B, F> CoreServicesRuntimeBridge<B, F> {
             settings,
             health,
             file_entries,
+            workload_get_factory: None,
         }
+    }
+
+    /// Inject a host-owned WorkloadGet provider factory. The factory receives
+    /// only authority-approved Windows session state; it must fail closed if
+    /// `authenticated_peer()` is absent or stale. Without a factory the Core
+    /// WorkloadGet route remains unavailable.
+    pub fn with_workload_get_provider_factory<T>(mut self, factory: T) -> Self
+    where
+        T: WindowsWorkloadGetProviderFactory + 'static,
+    {
+        self.workload_get_factory = Some(Box::new(factory));
+        self
     }
 }
 
@@ -4098,6 +4540,7 @@ impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, UnavailableFileEntr
             settings,
             health,
             file_entries: UnavailableFileEntryReadProvider,
+            workload_get_factory: None,
         })
     }
 }
@@ -4112,6 +4555,7 @@ impl<F: FileEntryReadProvider> CoreServicesRuntimeBridge<SqlitePrivateSettingsBa
             settings,
             health,
             file_entries,
+            workload_get_factory: None,
         })
     }
 }
@@ -4161,7 +4605,7 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + Clone + 'static> Cano
 
     fn dispatch(
         &mut self,
-        _session: &Self::RuntimeContext,
+        session: &Self::RuntimeContext,
         request: &Self::BrokerRequest,
         deadline: Instant,
     ) -> Result<Value, PipeBrokerFault> {
@@ -4173,6 +4617,23 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + Clone + 'static> Cano
             self.health.clone(),
         )
         .with_file_entry_read_provider(self.file_entries.clone());
+        if request.1.operation == Operation::WorkloadGet {
+            if let Some(factory) = self.workload_get_factory.as_ref() {
+                request.0.authorize_request(&request.1)?;
+                if !request.0.capability_grants().iter().any(|grant| {
+                    grant == ozmaos_core_runtime_services::workload_get::WORKLOAD_GET_CAPABILITY
+                }) {
+                    return Err(PipeBrokerFault::Denied);
+                }
+                // Reject request-selected process fields before even binding a
+                // provider instance to the authenticated peer.
+                let body: WorkloadGetRequest = serde_json::from_value(request.1.payload.0.clone())
+                    .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+                ozmaos_core_runtime_services::validate_workload_id(&body.workload_id)?;
+                let provider = BoxedWorkloadGetProvider(factory.for_authorized_session(session));
+                services = services.with_workload_get_provider(provider);
+            }
+        }
         let value = services.handle(&request.0, &request.1)?;
         if Instant::now() >= deadline {
             return Err(PipeBrokerFault::Unavailable);
@@ -4307,6 +4768,7 @@ mod broker_contract_bridge_tests {
                 BTreeSet::new()
             },
             allowed_operations: operations.iter().copied().collect(),
+            validated_peer: None,
         }
     }
 
@@ -5119,11 +5581,53 @@ fn authorize_connected_pipe<A: VerifiedCatalogSessionAuthority>(
     }
 
     let peer = peer_identity(pipe)?;
-    let session = authority
+    let mut session = authority
         .authorize(&peer)
         .map_err(|_| HostBoundaryError::AuthorityRejected)?;
+    // Preserve peer facts only after authority accepted their PID, creation
+    // time, SID, and image-path binding to the host catalog record.
+    session.validated_peer = Some(peer);
     session.validate()?;
     Ok(session)
+}
+
+/// Re-open the authenticated pipe client by PID and compare every identity
+/// field against the binding captured after catalog authorization. The
+/// process handle pins one process object, so PID reuse cannot satisfy the
+/// creation-time check.
+fn verify_live_authenticated_peer(
+    binding: &WindowsPeerIdentity,
+) -> Result<OwnedHandle, PipeBrokerFault> {
+    if binding.process_id == 0
+        || binding.process_created_filetime == 0
+        || binding.token_user_sid.is_empty()
+        || binding.executable_path.is_empty()
+    {
+        return Err(PipeBrokerFault::Denied);
+    }
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+            0,
+            binding.process_id,
+        )
+    };
+    if process.is_null() {
+        return Err(PipeBrokerFault::Denied);
+    }
+    let process = OwnedHandle(process);
+    if unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT
+        || process_creation_time(process.0).map_err(|_| PipeBrokerFault::Denied)?
+            != binding.process_created_filetime
+        || process_user_sid(process.0).map_err(|_| PipeBrokerFault::Denied)?
+            != binding.token_user_sid
+        || process_image_path(process.0).map_err(|_| PipeBrokerFault::Denied)?
+            != binding.executable_path
+        || unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT
+    {
+        return Err(PipeBrokerFault::Denied);
+    }
+    Ok(process)
 }
 
 fn peer_identity(pipe: HANDLE) -> Result<WindowsPeerIdentity, HostBoundaryError> {

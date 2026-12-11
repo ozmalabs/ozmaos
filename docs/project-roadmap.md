@@ -60,14 +60,15 @@ Hosted run `48875592364` on `3735c3d` completed successfully. Its forced-kernel
 runtime, signed-app positive and denial cases through mapping READY-to-StatusRead,
 settings/OzmaFS route, admitted-workload step, and evidence uploads all passed.
 This closes 2B as a guest-tested development gate; production trust and
-kernel-path qualification remain open. Run `48883812145` passed native Windows
-host boundaries, target-neutral Core runtime-services tests, the live Named
-Pipe smoke, and the Core Dashboard pipe smoke. Its Core job remains in progress
-on the development image and guest sequence; hosted broker operation 37
-evidence is pending. These are development results, not production
-qualification. The provisional kernel and image remain suitable for
-transitive development; 0B production provenance stays open. Full 3B remains
-blocked until 2C closes.
+kernel-path qualification remain open. Hosted run `48883812145` completed
+successfully, including native Windows host boundaries, target-neutral Core
+runtime-services tests, live Named Pipe and Dashboard pipe smoke, the Core QEMU
+image/guest sequence, and evidence uploads. Hosted run `48890849836` separately
+passed the native Windows host-test suite containing the new file-entry
+operations 35–37 tests; its overall Core QEMU job remains in progress. These
+are development results, not production qualification. The provisional kernel
+and image remain suitable for transitive development; 0B production provenance
+stays open. Full 3B remains blocked until 2C closes.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
@@ -122,22 +123,24 @@ and recovery paths in `ready` while the 2C gate is active. The 2B development
 pass remains a reference-path milestone, not project completion.
 
 The 2026-12-12 2C increment extracts reusable target-neutral StatusRead and
-file-entry handlers. The Windows Core bridge now has an explicitly injected,
-in-memory SQLite provider for file-entry lookup/feed/snapshot operations 35–37;
-its settings database remains separate, and the default provider remains
-fail-closed. Signed-catalog Named Pipe fixtures exercise owner binding,
-pagination, and denial before provider access. Windows GNU compilation and
-36/36 Windows-host tests under Wine pass. The native Windows host-test job also
-passed the operations 35–37 cases in run `48890849836`. The in-memory provider
-makes no durability claim, and the route is not a production Core store or
-complete Windows `BrokerServices` composition. Run `48883812145`
-still exercises the earlier commit and remains in progress; record its final
-result separately. In hosted run `48890849836` on `3b990c2`, the native Windows
-job passed the `ozmaos-windows-host` tests (including operations 35–37),
-target-neutral runtime-services tests, live Named Pipe smoke, Dashboard pipe
-smoke, and report validation. The overall workflow remains in progress in its
-Core QEMU job at provisional input installation. This supplies native Windows
-test evidence for the route, not full 2C qualification or production authority.
+file-entry handlers and adds an optional typed WorkloadGet handler. The Windows
+Core bridge has an explicitly injected, in-memory SQLite provider for
+file-entry lookup/feed/snapshot operations 35–37; its settings database
+remains separate, and the default provider remains fail-closed. Signed-catalog
+Named Pipe fixtures exercise owner binding, pagination, and denial before
+provider access. WorkloadGet operation 3 is available only with an explicit
+factory; the development self-observation provider is bound to the authorized
+session and its captured PID, creation time, SID, and image path, which it
+revalidates before returning. Windows GNU compilation and 40/40 Windows-host
+tests under Wine pass; target-neutral runtime-services tests pass 22/22. The
+in-memory file-entry provider makes no durability claim, and the workload
+fixture is not a production store or process manager. Run `48883812145`
+completed successfully on an earlier commit. In hosted run `48890849836` on
+`3b990c2`, the native Windows job passed the host tests for operations 35–37,
+target-neutral runtime-services tests, live Named Pipe and Dashboard pipe
+smokes, and report validation. WorkloadGet is not included in that run. The
+overall workflow remains in progress in its Core QEMU job. These are bounded
+development results, not full 2C qualification or production authority.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh

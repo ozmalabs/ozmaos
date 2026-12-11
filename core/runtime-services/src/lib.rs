@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 pub mod file_entry_broker;
 pub mod status_broker;
 pub mod status_profile;
+pub mod workload_get;
 
 pub use file_entry_broker::{
     CoreFileEntryReadHandler, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
@@ -21,6 +22,12 @@ pub use file_entry_broker::{
 };
 pub use status_broker::{StatusProfileBrokerService, StatusReadPolicy, StatusSnapshot};
 pub use status_profile::{DecodeError, IndicatorFlags};
+pub use workload_get::{
+    validate_workload_id, CoreWorkloadGetHandler, WorkloadBackend, WorkloadCapability,
+    WorkloadDesiredPhase, WorkloadFailureCode, WorkloadGetDesired, WorkloadGetObserved,
+    WorkloadGetProvider, WorkloadGetRequest, WorkloadGetResponse, WorkloadObservedPhase,
+    WorkloadRequirements, MAX_WORKLOAD_ID_BYTES,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthSnapshot {
@@ -134,12 +141,14 @@ impl RequestHandler<AuthorizedRequestContext<AppSessionContext>> for CoreHealthH
 
 /// Fail-closed Core composition for hosts that cannot build the Linux-oriented
 /// `ozmad::BrokerServices` implementation. StatusRead and OzmaFS file-entry
-/// routes must be installed explicitly with host-authorized providers.
+/// routes and WorkloadGet must be installed explicitly with host-authorized
+/// providers.
 pub struct CoreRuntimeServices<P> {
     settings: CoreSettingsHandler<P>,
     health: CoreHealthHandler,
     status: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     file_entries: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
+    workload_get: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
 }
 
 impl<P: SettingsProvider> CoreRuntimeServices<P> {
@@ -149,6 +158,7 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
             health: CoreHealthHandler::new(health),
             status: None,
             file_entries: None,
+            workload_get: None,
         }
     }
 
@@ -195,6 +205,16 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
         self.file_entries = Some(Box::new(CoreFileEntryReadHandler::new(provider)));
         self
     }
+
+    /// Install the optional typed WorkloadGet route with an explicit host
+    /// provider. It remains unavailable unless this route is configured.
+    pub fn with_workload_get_provider<R: WorkloadGetProvider + 'static>(
+        mut self,
+        provider: R,
+    ) -> Self {
+        self.workload_get = Some(Box::new(CoreWorkloadGetHandler::new(provider)));
+        self
+    }
 }
 
 impl<P: SettingsProvider> RequestHandler<AuthorizedRequestContext<AppSessionContext>>
@@ -233,6 +253,20 @@ impl<P: SettingsProvider> RequestHandler<AuthorizedRequestContext<AppSessionCont
                     return Err(BrokerFault::Denied);
                 }
                 self.file_entries
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Unavailable)?
+                    .handle(context, request)
+            }
+            Operation::WorkloadGet => {
+                context.authorize_request(request)?;
+                if !context
+                    .capability_grants()
+                    .iter()
+                    .any(|grant| grant == workload_get::WORKLOAD_GET_CAPABILITY)
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                self.workload_get
                     .as_deref_mut()
                     .ok_or(BrokerFault::Unavailable)?
                     .handle(context, request)
@@ -391,6 +425,40 @@ mod tests {
                 &request,
                 [Operation::OzmaFsEntryLookup],
                 granted.then(|| file_entry_broker::FILE_ENTRY_READ_CAPABILITY.to_owned()),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            services.handle(&make_context(false), &request),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            services.handle(&make_context(true), &request),
+            Err(BrokerFault::Unavailable)
+        );
+    }
+
+    #[test]
+    fn workload_get_route_is_optional_and_checks_capability_first() {
+        let request = request(
+            Operation::WorkloadGet,
+            "workload-get-1",
+            json!({"workload_id":"alpha"}),
+        );
+        let mut services = CoreRuntimeServices::new(
+            MemorySettings::default(),
+            HealthSnapshot {
+                supervisor_generation: 1,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+        );
+        let make_context = |granted: bool| {
+            AuthorizedRequestContext::authorize(
+                session(),
+                &request,
+                [Operation::WorkloadGet],
+                granted.then(|| workload_get::WORKLOAD_GET_CAPABILITY.to_owned()),
             )
             .unwrap()
         };
