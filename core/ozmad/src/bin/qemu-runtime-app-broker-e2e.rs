@@ -48,9 +48,12 @@ fn run() -> io::Result<()> {
         "status_read",
         json!({"profile": "org.ozma.indicators/1"}),
     )?;
+    let forced_kernel = std::path::Path::new("/etc/ozma/forced-kernel-status.json").exists();
+    let expected_generation = if forced_kernel { 7 } else { 4 };
+    let expected_sequence = if forced_kernel { 19 } else { 9 };
     if status.get("profile").and_then(Value::as_str) != Some("org.ozma.indicators/1")
-        || status.get("generation").and_then(Value::as_u64) != Some(4)
-        || status.get("sequence").and_then(Value::as_u64) != Some(9)
+        || status.get("generation").and_then(Value::as_u64) != Some(expected_generation)
+        || status.get("sequence").and_then(Value::as_u64) != Some(expected_sequence)
         || status
             .get("captured_at_ms")
             .and_then(Value::as_u64)
@@ -72,8 +75,15 @@ fn run() -> io::Result<()> {
             != Some(true)
     {
         return Err(invalid(
-            "status profile read did not return the expected synthetic snapshot",
+            "status profile read did not return the expected configured snapshot",
         ));
+    }
+    if forced_kernel {
+        let evidence = format!(
+            "profile=org.ozma.indicators/1 generation={expected_generation} sequence={expected_sequence}\n"
+        );
+        std::fs::write("/tmp/ozmaos-2b-app-status-delivered", evidence)?;
+        println!("ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation={expected_generation} sequence={expected_sequence}");
     }
     wait_for_file("/tmp/ozmafs-status-peer-denied", 10)?;
 

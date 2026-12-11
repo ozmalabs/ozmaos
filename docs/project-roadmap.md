@@ -94,8 +94,11 @@ remain in scope.
    passed the full workflow, including Core Edge, both QUIC peer lanes, and the
    corrected runtime `StatusRead` step. Its runtime report SHA-256 is
    `2414a5a947d5c5627341f7193e90ffd1e745cbbe0f1c44dd5bacae26526a9bdf`;
-   it remains `qualification=none`. The pipeline is green on `4952ab9`; 2B
-   production qualification remains open.
+   it remains `qualification=none`. Hosted run `48751714630` on
+   `bf03e351cf61742d63d19d51a5d187794499ee11` then passed the full workflow.
+   Core Edge, candidate QUIC, bidirectional independent quic-go peers, forced-
+   kernel runtime `StatusRead`, runtime app catalog, settings/OzmaFS, workload,
+   and cgroup steps all passed. The pipeline is green on `bf03e35`.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
@@ -202,11 +205,26 @@ remain in scope.
    on `26cce27` is in progress through Core QEMU input setup and Windows jobs.
    A review also fixed the Windows callback to receive the validated request ID
    so a runtime bridge can preserve retry identity; this correction is not in
-   that run. A hosted rerun is pending. The QUIC lane uses a generated
+   that run. The later full hosted rerun passed; the QUIC lane uses a generated
    diagnostic trust anchor and remains development-only.
-   Model-only selection is not a 2B pass; this single positive development
-   exchange also leaves the 2B trust, negative-case, and app-authority gates
-   open.
+   Hosted run `48751714630` on `bf03e35` passed the candidate lane, both
+   independent peer roles, and the forced-kernel runtime `StatusRead` step;
+   each remains development-only (`qualification=none`). A local combined
+   QEMU smoke now launches the signed root-catalog app through the real broker
+   session and verifies that the app itself received candidate status
+   generation 7, sequence 19. The app broker path also served the Dashboard
+   and C ABI status clients across three bounded peer connections. Report
+   `/tmp/ozmaos-2b-real-app-runtime-status/runtime-app-broker-e2e-report.json`
+   SHA-256 `8f77e004e5d869f7c146488f8694fae02975b5e4aa1c5a1149604cc1466870bd`
+   is development-only, `qualification=none`, and `passed_gate=false`; it uses
+   provisional kernel/module inputs, a test peer identity and synthetic
+   revocation policy. CI is configured to exercise this same catalog-authorized path in a
+   separate Core step; hosted evidence is pending. Next, cover wrong pin/identity/binding, revoked or
+   stale peers, unauthorized subscription, wrong profile/mapping, and
+   unavailable kernel; each denial must deliver zero status payload and must
+   not fall back to userspace. Production authority, trust policy, live
+   revocation, ordinary image integration, production provenance, and 2B
+   qualification remain open.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
    and adapter work may proceed with provisional or simulated dependencies. Keep
    their own evidence and qualification boundaries explicit; only work that

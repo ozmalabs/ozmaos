@@ -45,10 +45,18 @@ int main(void) {
         memcpy(bounded_body, body, length);
         bounded_body[length] = '\0';
     }
+    #if defined(OZMA_2B_STATUS_CANDIDATE)
+    const int generation_sequence_match = valid &&
+        strstr(bounded_body, "\"generation\":7") != NULL &&
+        strstr(bounded_body, "\"sequence\":19") != NULL;
+    #else
+    const int generation_sequence_match = valid &&
+        strstr(bounded_body, "\"generation\":4") != NULL &&
+        strstr(bounded_body, "\"sequence\":9") != NULL;
+    #endif
     const int matching_snapshot = valid &&
         strstr(bounded_body, "\"profile\":\"org.ozma.indicators/1\"") != NULL &&
-        strstr(bounded_body, "\"generation\":4") != NULL &&
-        strstr(bounded_body, "\"sequence\":9") != NULL &&
+        generation_sequence_match &&
         strstr(bounded_body, "\"online\":true") != NULL &&
         strstr(bounded_body, "\"muted\":false") != NULL &&
         strstr(bounded_body, "\"charging\":true") != NULL;

@@ -378,6 +378,23 @@ jobs:
           scripts/qemu-2b-runtime-status-e2e.sh \
             "$RUNNER_TEMP/ozmaos-quic-candidate" \
             "$RUNNER_TEMP/ozmaos-2b-runtime-status"
+      - name: Exercise forced-kernel StatusRead through the signed app session
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '60'
+          OZMA_2B_RUNTIME_QEMU_SECONDS: '90'
+          OZMA_2B_RUNTIME_PORT: '35556'
+          OZMA_QEMU_CPU: max
+        run: |
+          set -euo pipefail
+          kernel="$RUNNER_TEMP/ozmaos-provisional-vmlinuz"
+          busybox="$(command -v busybox)"
+          mkdir -p "$RUNNER_TEMP/ozmaos-2b-runtime-app-broker"
+          scripts/qemu-runtime-app-broker-e2e-smoke.sh \
+            "$kernel" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$busybox" \
+            "$RUNNER_TEMP/ozmaos-2b-runtime-app-broker" \
+            "$RUNNER_TEMP/ozmaos-quic-candidate"
       - name: Boot a signed runtime app catalog in QEMU
         env:
           OZMA_QEMU_BOOT_SECONDS: '30'
@@ -547,6 +564,14 @@ jobs:
         with:
           name: ozmaos-2b-runtime-status-development-evidence
           path: ${{ runner.temp }}/ozmaos-2b-runtime-status/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload forced-kernel signed app session evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-2b-runtime-app-session-development-evidence
+          path: ${{ runner.temp }}/ozmaos-2b-runtime-app-broker/
           if-no-files-found: warn
           retention-days: 7
       - name: Upload cgroup v2 QEMU evidence
