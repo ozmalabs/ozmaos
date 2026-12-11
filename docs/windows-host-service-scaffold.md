@@ -21,12 +21,14 @@ The peer token query is scoped so `RevertToSelf` runs before authority dispatch.
 If reversion fails, the service process aborts because returning to caller code
 under the peer's impersonation would be unsafe.
 
-The accept path uses a deadline-bounded `PeekNamedPipe` readiness probe before
-impersonating the client. This establishes that the client has begun pipe I/O
-without consuming or parsing request bytes; the full frame remains unread until
-peer identity and catalog/session authorization pass. This probe is not an
-authorization step and does not replace PID, process-token, impersonation-token,
-or trusted-launch-record checks.
+Windows requires the server to consume client I/O before
+`ImpersonateNamedPipeClient` can establish the peer context. The accept path
+therefore reads exactly the first byte of the big-endian length prefix before
+impersonation. The 64 KiB frame bound requires this byte to be zero. The server
+retains it, then reads the remaining prefix and body only after PID, process
+token, impersonation token, and catalog/session authorization checks pass. This
+one-byte framing step is not an authorization step and does not replace any
+peer or trusted-launch-record checks.
 
 An authorized connection also exposes a bounded one-frame codec and dispatch
 callback. It checks the 4-byte big-endian length prefix, protocol version,

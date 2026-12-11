@@ -111,9 +111,17 @@ label an unsaved dirty buffer as persisted source content. The caller supplies
 the trusted provider identifier. This gives an in-process editor integration
 point; it does not expose a broker operation or add read authority.
 
+`NativeEditorOpen::document_heading_index` builds an in-memory navigation
+outline from that source-bound projection. Each entry carries the stable IR
+block ID, heading level, and text; the index binds both the exact source tuple
+and canonical Document IR digest. A tab can resolve a heading anchor only
+when its current source tuple matches the revision used to build the index.
+This is a per-document outline, not a persistent or cross-document search
+index.
+
 These codecs preserve only headings, plain text paragraphs, and rectangular
 tables represented by IR v1. There is still no workspace source adapter,
-broker projection route, revision-scoped index, comment or
+broker projection route, persistent/cross-document revision-scoped index, comment or
 tracked-change preservation, or native-format loss detection. The report only
 compares two IR values; it cannot discover features omitted before conversion.
 The vector and tests do not qualify persistence, authorization, or native

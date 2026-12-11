@@ -12,7 +12,8 @@ use crate::ozmafs::{
 };
 use crate::{
     document_import::{self, DocumentImportError, DocumentImportFormat},
-    document_ir::DocumentIr,
+    document_ir::{DocumentIr, DocumentIrError},
+    document_outline::DocumentHeadingIndex,
 };
 use sha2::{Digest, Sha256};
 
@@ -29,6 +30,7 @@ pub enum FollowResult {
 pub enum EditorDocumentProjectionError {
     UnsavedBuffer,
     Import(DocumentImportError),
+    Outline(DocumentIrError),
 }
 
 impl std::fmt::Display for EditorDocumentProjectionError {
@@ -38,6 +40,7 @@ impl std::fmt::Display for EditorDocumentProjectionError {
                 f.write_str("cannot create a source-bound projection from an unsaved buffer")
             }
             Self::Import(error) => error.fmt(f),
+            Self::Outline(error) => error.fmt(f),
         }
     }
 }
@@ -47,6 +50,12 @@ impl std::error::Error for EditorDocumentProjectionError {}
 impl From<DocumentImportError> for EditorDocumentProjectionError {
     fn from(value: DocumentImportError) -> Self {
         Self::Import(value)
+    }
+}
+
+impl From<DocumentIrError> for EditorDocumentProjectionError {
+    fn from(value: DocumentIrError) -> Self {
+        Self::Outline(value)
     }
 }
 
@@ -145,6 +154,18 @@ impl NativeEditorOpen {
             value,
         )
         .map_err(Into::into)
+    }
+
+    /// Build a heading navigation index for the current clean persisted
+    /// document revision. The resulting index remains pinned if this tab later
+    /// follows a newer revision.
+    pub fn document_heading_index(
+        &self,
+        format: DocumentImportFormat,
+        provider: &str,
+    ) -> Result<DocumentHeadingIndex, EditorDocumentProjectionError> {
+        let document = self.document_projection(format, provider)?;
+        DocumentHeadingIndex::build(&document).map_err(Into::into)
     }
 
     pub fn replace_buffer(&mut self, bytes: Vec<u8>) {
@@ -273,7 +294,7 @@ mod tests {
 
     fn external_odt(paragraph: &str) -> Vec<u8> {
         let content = format!(
-            r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" office:version="1.3"><office:body><office:text><text:p>{paragraph}</text:p></office:text></office:body></office:document-content>"#
+            r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" office:version="1.3"><office:body><office:text><text:h text:outline-level="1">Navigation</text:h><text:p>{paragraph}</text:p></office:text></office:body></office:document-content>"#
         );
         let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
         archive
@@ -459,10 +480,33 @@ mod tests {
         );
         assert_eq!(
             projection.blocks,
-            vec![DocumentBlock::Paragraph {
-                id: "odt-block-00000000".into(),
-                text: "Followed revision".into(),
-            }]
+            vec![
+                DocumentBlock::Heading {
+                    id: "odt-block-00000000".into(),
+                    level: 1,
+                    text: "Navigation".into(),
+                },
+                DocumentBlock::Paragraph {
+                    id: "odt-block-00000001".into(),
+                    text: "Followed revision".into(),
+                },
+            ]
+        );
+        let heading_index = editor
+            .document_heading_index(DocumentImportFormat::OdtV1, "local-item-store")
+            .unwrap();
+        assert_eq!(heading_index.source(), &projection.source);
+        assert_eq!(
+            heading_index.document_ir_sha256(),
+            projection.digest().unwrap()
+        );
+        assert_eq!(heading_index.headings().len(), 1);
+        assert_eq!(
+            heading_index
+                .heading(&projection.source, "odt-block-00000000")
+                .unwrap()
+                .text,
+            "Navigation"
         );
 
         editor.replace_buffer(external_odt("unsaved edit"));

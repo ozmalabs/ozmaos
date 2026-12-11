@@ -61,8 +61,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    ImpersonateNamedPipeClient, PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_WAIT,
+    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+    PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess,
@@ -320,6 +320,7 @@ pub enum HostBoundaryError {
     PeerProcessExited,
     PeerIdentityUnavailable,
     ImpersonationUnavailable,
+    InvalidInitialFrameByte,
     AuthorityRejected,
 }
 
@@ -373,6 +374,7 @@ impl<'a> ServicePipeSecurity<'a> {
 /// value disconnects and closes the pipe instance.
 pub struct AuthorizedPipeConnection {
     pipe: OwnedPipeHandle,
+    prefetched_length_high_byte: u8,
     pub session: AuthorizedWindowsSession,
 }
 
@@ -444,8 +446,8 @@ impl AuthorizedPipeConnection {
             Instant,
         ) -> Result<Value, PipeBrokerFault>,
     {
-        let mut prefix = [0_u8; 4];
-        read_exact_until(self.pipe.0, &mut prefix, deadline)?;
+        let mut prefix = [self.prefetched_length_high_byte, 0, 0, 0];
+        read_exact_until(self.pipe.0, &mut prefix[1..], deadline)?;
         let body_len = u32::from_be_bytes(prefix) as usize;
         if body_len == 0 || body_len > MAX_BROKER_FRAME_BYTES {
             return Err(PipeExchangeError::Frame(PipeFrameError::InvalidLength));
@@ -1838,6 +1840,7 @@ mod sqlite_private_settings_tests {
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc::{self, SyncSender};
     use std::thread;
 
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
@@ -2133,6 +2136,64 @@ mod sqlite_private_settings_tests {
         }
     }
 
+    struct NotifyingPipeAuthority {
+        session: AuthorizedWindowsSession,
+        authorized: SyncSender<()>,
+    }
+
+    impl VerifiedCatalogSessionAuthority for NotifyingPipeAuthority {
+        fn authorize(
+            &self,
+            _peer: &WindowsPeerIdentity,
+        ) -> Result<AuthorizedWindowsSession, AuthorityDenied> {
+            let _ = self.authorized.send(());
+            Ok(self.session.clone())
+        }
+    }
+
+    fn accept_test_pipe<A: VerifiedCatalogSessionAuthority>(
+        name: &str,
+        authority: &A,
+        timeout: Duration,
+    ) -> Result<AuthorizedPipeConnection, HostBoundaryError> {
+        let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let _descriptor = SecurityDescriptorAllocation(descriptor);
+        let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
+        let mut security = unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
+        create_and_accept_authorized_pipe_with_timeout(name, &mut security, authority, timeout)
+    }
+
+    fn open_test_pipe(name: &str) -> std::fs::File {
+        let path = name.to_owned();
+        let started = Instant::now();
+        loop {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(pipe) => return pipe,
+                Err(error) if started.elapsed() < Duration::from_secs(5) => {
+                    let _ = error;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("could not connect test Named Pipe: {error}"),
+            }
+        }
+    }
+
     #[derive(Default)]
     struct PipeCoreSpy(usize);
 
@@ -2200,6 +2261,118 @@ mod sqlite_private_settings_tests {
         hex_encode(&Sha256::digest(
             serde_json::to_vec(&(name, payload)).unwrap(),
         ))
+    }
+
+    #[test]
+    fn named_pipe_rejects_nonzero_initial_length_byte_before_authority() {
+        let mut authorized = session("app-instance-invalid-prefix", true);
+        authorized.allowed_operations.insert(1);
+        let (authorized_tx, authorized_rx) = mpsc::sync_channel(1);
+        let authority = NotifyingPipeAuthority {
+            session: authorized,
+            authorized: authorized_tx,
+        };
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-invalid-prefix-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let name_for_server = pipe_name.clone();
+        let server = thread::spawn(move || {
+            accept_test_pipe(&name_for_server, &authority, Duration::from_secs(2))
+                .err()
+                .unwrap()
+        });
+
+        let mut pipe = open_test_pipe(&pipe_name);
+        pipe.write_all(&[1]).unwrap();
+        assert_eq!(
+            server.join().unwrap(),
+            HostBoundaryError::InvalidInitialFrameByte
+        );
+        assert!(authorized_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn named_pipe_reads_only_one_length_byte_before_authority() {
+        let mut authorized = session("app-instance-prefetched-prefix", true);
+        authorized.allowed_operations.insert(1);
+        let (authorized_tx, authorized_rx) = mpsc::sync_channel(1);
+        let authority = NotifyingPipeAuthority {
+            session: authorized,
+            authorized: authorized_tx,
+        };
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-prefetched-prefix-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let name_for_server = pipe_name.clone();
+        let server = thread::spawn(move || {
+            let connection =
+                accept_test_pipe(&name_for_server, &authority, Duration::from_secs(3)).unwrap();
+            connection.serve_one_request_until(
+                Instant::now() + Duration::from_secs(3),
+                |_session, _request_id, operation, payload, _deadline| {
+                    Ok(json!({"operation":operation,"payload":payload}))
+                },
+            )
+        });
+
+        let mut pipe = open_test_pipe(&pipe_name);
+        let request = pipe_request(1, json!({"probe":"after-auth"}));
+        assert_eq!(request[0], 0);
+        pipe.write_all(&request[..1]).unwrap();
+        authorized_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("authority must run after consuming only the initial length byte");
+        // The remaining three length bytes and request body are withheld until
+        // authority runs, then must still be available to the authorized reader.
+        pipe.write_all(&request[1..]).unwrap();
+
+        let mut prefix = [0_u8; 4];
+        pipe.read_exact(&mut prefix).unwrap();
+        let length = u32::from_be_bytes(prefix) as usize;
+        let mut body = vec![0_u8; length];
+        pipe.read_exact(&mut body).unwrap();
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["result"]["Ok"]["operation"], 1);
+        assert_eq!(
+            response["result"]["Ok"]["payload"],
+            json!({"probe":"after-auth"})
+        );
+        drop(pipe);
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn named_pipe_initial_length_read_is_bounded_on_timeout_and_eof() {
+        for close_client in [false, true] {
+            let mut authorized = session("app-instance-prefix-close", true);
+            authorized.allowed_operations.insert(1);
+            let (authorized_tx, authorized_rx) = mpsc::sync_channel(1);
+            let authority = NotifyingPipeAuthority {
+                session: authorized,
+                authorized: authorized_tx,
+            };
+            let pipe_name = format!(
+                r"\\.\pipe\ozmaos-prefix-close-{}",
+                NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+            );
+            let name_for_server = pipe_name.clone();
+            let server = thread::spawn(move || {
+                accept_test_pipe(&name_for_server, &authority, Duration::from_millis(150))
+                    .err()
+                    .unwrap()
+            });
+            let pipe = open_test_pipe(&pipe_name);
+            if close_client {
+                drop(pipe);
+                assert_eq!(server.join().unwrap(), HostBoundaryError::PipeConnectFailed);
+            } else {
+                assert_eq!(server.join().unwrap(), HostBoundaryError::PipeTimeout);
+                drop(pipe);
+            }
+            assert!(authorized_rx.try_recv().is_err());
+        }
     }
 
     fn named_pipe_exchange(name: &str, operation: u32, payload: Value) -> Value {
@@ -3627,11 +3800,13 @@ pub fn create_and_accept_authorized_pipe<A: VerifiedCatalogSessionAuthority>(
 }
 
 /// Create, accept, and authorize one local pipe connection under `timeout`.
-/// Before impersonation, the helper uses `PeekNamedPipe` to wait for client
-/// data without consuming it. No request bytes are read before peer identity
-/// and app-session authority pass. A synchronous authority that outlives the
-/// deadline is checked after it returns and its connection is discarded; the
-/// authority is not preempted.
+/// Windows requires the server to consume client I/O before impersonation, so
+/// the helper reads only the first byte of the big-endian length prefix. For
+/// the 64 KiB frame bound this byte must be zero; it is retained for the
+/// authorized reader, which reads the remaining prefix and body only after
+/// identity and session authority pass. A synchronous authority that outlives
+/// the deadline is checked after it returns and its connection is discarded;
+/// the authority is not preempted.
 pub fn create_and_accept_authorized_pipe_with_timeout<A: VerifiedCatalogSessionAuthority>(
     pipe_name: &str,
     security: &mut ServicePipeSecurity<'_>,
@@ -3668,37 +3843,33 @@ pub fn create_and_accept_authorized_pipe_with_timeout<A: VerifiedCatalogSessionA
     let pipe = OwnedPipeHandle(pipe);
 
     connect_pipe_until(pipe.0, deadline)?;
-    wait_for_pipe_data_ready(pipe.0, deadline)?;
+    let prefetched_length_high_byte = read_initial_frame_byte(pipe.0, deadline)?;
+    if prefetched_length_high_byte != 0 {
+        return Err(HostBoundaryError::InvalidInitialFrameByte);
+    }
 
     let session = authorize_connected_pipe(pipe.0, authority)?;
     if Instant::now() >= deadline {
         return Err(HostBoundaryError::PipeTimeout);
     }
-    Ok(AuthorizedPipeConnection { pipe, session })
+    Ok(AuthorizedPipeConnection {
+        pipe,
+        prefetched_length_high_byte,
+        session,
+    })
 }
 
-/// ImpersonationNamedPipeClient requires an active client I/O context. Poll
-/// for queued client data without consuming any request bytes so peer identity
-/// and authorization still precede request parsing or dispatch.
-fn wait_for_pipe_data_ready(pipe: HANDLE, deadline: Instant) -> Result<(), HostBoundaryError> {
-    loop {
-        if Instant::now() >= deadline {
-            return Err(HostBoundaryError::PipeTimeout);
+/// Consume only the high byte of the frame length before impersonation.
+/// Remaining client bytes stay queued until the connection is authorized.
+fn read_initial_frame_byte(pipe: HANDLE, deadline: Instant) -> Result<u8, HostBoundaryError> {
+    let mut byte = [0_u8; 1];
+    match overlapped_transfer_until(pipe, false, byte.as_mut_ptr(), byte.len(), deadline) {
+        Ok(1) => Ok(byte[0]),
+        Ok(_) => Err(HostBoundaryError::PipeConnectFailed),
+        Err(PipeExchangeError::DeadlineExpired) => Err(HostBoundaryError::PipeTimeout),
+        Err(PipeExchangeError::Io(_)) | Err(PipeExchangeError::Frame(_)) => {
+            Err(HostBoundaryError::PipeConnectFailed)
         }
-        let mut available = 0_u32;
-        if unsafe { PeekNamedPipe(pipe, null_mut(), 0, null_mut(), &mut available, null_mut()) }
-            == 0
-        {
-            let error = unsafe { GetLastError() };
-            #[cfg(test)]
-            eprintln!("PeekNamedPipe failed before peer authentication: Win32 error {error}");
-            let _ = error;
-            return Err(HostBoundaryError::PipeConnectFailed);
-        }
-        if available > 0 {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -3749,6 +3920,7 @@ where
             | Err(HostBoundaryError::PeerProcessExited)
             | Err(HostBoundaryError::PeerIdentityUnavailable)
             | Err(HostBoundaryError::ImpersonationUnavailable)
+            | Err(HostBoundaryError::InvalidInitialFrameByte)
             | Err(HostBoundaryError::PipeConnectFailed) => continue,
             Err(HostBoundaryError::InvalidPipeName) => return Err(ListenerError::InvalidPipeName),
             Err(HostBoundaryError::InvalidPipeTimeout) => {

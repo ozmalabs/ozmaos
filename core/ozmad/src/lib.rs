@@ -26,6 +26,7 @@ pub mod document_ir;
 pub mod document_loss;
 pub mod document_markdown;
 pub mod document_odt;
+pub mod document_outline;
 pub mod enrollment;
 pub mod enrollment_authority;
 pub mod enrollment_journal;
