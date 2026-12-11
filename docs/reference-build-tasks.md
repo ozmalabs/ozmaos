@@ -280,8 +280,11 @@ transitive development; keep qualification evidence separate.
    run `48715045855` on `c4dda18` confirmed the same failure. In `48715398548`,
    Core passed default checks but failed compiling the QEMU smoke feature on a
    second wrapper assertion. That fixture now uses an independent call counter.
-   Default and optional-feature compile/Clippy checks pass locally. Do not claim
-   the branch green; capture Core Edge and QUIC results from a rerun.
+   Run `48717450167` on `26cce27` is in progress; it includes that feature fix.
+   The Windows dispatch callback now also receives the validated request ID to
+   preserve retry identity, but that correction is not in this run. Default,
+   QEMU-smoke, and optional-feature compile/Clippy checks pass locally. Do not
+   claim the branch green; capture Core Edge and QUIC results from a rerun.
 2. The bounded [2N QEMU/EDK2 development profile](project-roadmap.md#2n-closure-boundary)
    is now passed as `guest-tested`, `qualification=none`. Anti-rollback and
    offline fallback are explicitly unsupported without trusted persistent

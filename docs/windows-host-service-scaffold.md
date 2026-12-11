@@ -24,8 +24,10 @@ An authorized connection also exposes a bounded one-frame codec and dispatch
 callback. It checks the 4-byte big-endian length prefix, protocol version,
 request ID digest, duplicate JSON keys, known operation mapping, and the
 operation grant before invoking the callback. It serializes the matching
-response envelope and returns its length-prefixed bytes. This is only an
-in-memory frame boundary: callers still own pipe reads/writes and deadlines,
+response envelope and returns its length-prefixed bytes. The callback receives
+the original request ID so a future runtime bridge can preserve broker receipt
+and retry identity. This is only an in-memory frame boundary: callers still
+own pipe reads/writes and deadlines,
 and the crate does not yet connect the callback to Core's broker runtime.
 
 This is a contract and identity-collection scaffold, not a Windows broker or

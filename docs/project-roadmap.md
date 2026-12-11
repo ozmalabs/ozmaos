@@ -154,9 +154,12 @@ remain in scope.
    `48711005119` and `48711760446` failed before peer execution because the
    runner assumed runtime libraries were under `lib`; the runner now handles
    both `lib` and `lib64`. Run `48715398548` failed earlier in the QEMU smoke
-   feature compile on a stale provider assertion, now fixed. A hosted rerun is
-   pending. The lane uses a generated diagnostic trust anchor and remains
-   development-only.
+   feature compile on a stale provider assertion, now fixed. Run `48717450167`
+   on `26cce27` is in progress through Core QEMU input setup and Windows jobs.
+   A review also fixed the Windows callback to receive the validated request ID
+   so a runtime bridge can preserve retry identity; this correction is not in
+   that run. A hosted rerun is pending. The QUIC lane uses a generated
+   diagnostic trust anchor and remains development-only.
    Model-only selection is not a 2B pass.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
    and adapter work may proceed with provisional or simulated dependencies. Keep

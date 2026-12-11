@@ -202,11 +202,16 @@ impl AuthorizedPipeConnection {
     /// request deadlines; production listener integration must supply both.
     pub fn dispatch_frame<F>(&self, frame: &[u8], dispatch: F) -> Result<Vec<u8>, PipeFrameError>
     where
-        F: FnOnce(&AuthorizedWindowsSession, u32, &Value) -> Result<Value, PipeBrokerFault>,
+        F: FnOnce(&AuthorizedWindowsSession, &str, u32, &Value) -> Result<Value, PipeBrokerFault>,
     {
         let request = decode_request_frame(frame)?;
         let result = if self.session.allowed_operations.contains(&request.operation) {
-            dispatch(&self.session, request.operation, &request.payload)
+            dispatch(
+                &self.session,
+                &request.request_id,
+                request.operation,
+                &request.payload,
+            )
         } else {
             Err(PipeBrokerFault::Denied)
         };
