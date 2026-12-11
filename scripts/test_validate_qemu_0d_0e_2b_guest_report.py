@@ -12,6 +12,8 @@ VALIDATOR = ROOT / "scripts/validate-qemu-0d-0e-2b-guest-report.py"
 SOURCES = (
     "core/ozmad/src/model/forced_kernel_status.rs",
     "core/ozmad/src/forced_kernel_status_broker.rs",
+    "core/ozmad/src/kernel_quic_status_source.rs",
+    "core/ozmad/src/broker_runtime.rs",
     "core/ozmad/src/model/mapping_bootstrap.rs",
     "core/ozmad/src/mapping_bootstrap_broker.rs",
     "core/ozmad/src/boot_integrity.rs",
@@ -33,6 +35,7 @@ MARKERS = (
     "guest-marker=forced-kernel-unavailable-empty-no-fallback",
     "guest-marker=forced-kernel-wrong-binding-denied-zero-effects",
     "guest-marker=broker-status-read-backend-unavailable-empty-no-provider-fallback",
+    "guest-marker=runtime-forced-handler-adapter-fail-closed",
     "guest-result=passed qualification=none",
 )
 
@@ -64,7 +67,7 @@ class GuestReportTests(unittest.TestCase):
         initrd = self.write("guest.initrd", b"initrd")
         log = self.write("guest.qemu.log", ("\n".join(MARKERS) + "\n").encode())
         self.report["artifacts"] = {"inputs/helper": self.record(helper), "guest.initrd": self.record(initrd), "guest.qemu.log": self.record(log)}
-        self.report["phase_results"] = [{"result": "passed"}, {"result": "passed"}, {"result": "passed", "scope": "serve_one wire request; BrokerServices StatusRead dispatch"}]
+        self.report["phase_results"] = [{"result": "passed"}, {"result": "passed"}, {"result": "passed", "scope": "serve_one wire request; BrokerServices StatusRead dispatch; RuntimeContext forced-handler adapter"}]
         self.report["limitations"] = ["Synthetic inputs; no authenticated listener or authenticated carrier, independent appraisal; this does not pass or qualify 2B."]
         self.report_path = self.base / "report.json"
         self.save()
