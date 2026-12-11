@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-pub const ABI_VERSION: u32 = 0x0001_000d;
+pub const ABI_VERSION: u32 = 0x0001_000e;
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LOG_STREAM_BYTES: usize = 128;
 const MAX_LOG_RECORD_BYTES: usize = 8 * 1024;
@@ -102,6 +102,16 @@ pub struct OzmaCollaborationToken {
     pub id_len: usize,
     pub incarnation: *const u8,
     pub incarnation_len: usize,
+}
+
+/// Owner-scoped operation 36 cursor. Preserve all three fields exactly.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OzmaFileEntryCursor {
+    pub owner: *const u8,
+    pub owner_len: usize,
+    pub watermark: u64,
+    pub after_sequence: u64,
 }
 
 unsafe fn residency_string<'a>(ptr: *const u8, len: usize) -> Result<&'a str, OzmaStatus> {
@@ -200,7 +210,7 @@ unsafe fn collaboration_token(token: *const OzmaCollaborationToken) -> Result<Va
     Ok(serde_json::json!({"id": id, "incarnation": incarnation}))
 }
 
-unsafe fn collaboration_exchange(
+unsafe fn typed_exchange(
     client: *mut OzmaClient,
     operation: u32,
     payload: Value,
@@ -220,6 +230,21 @@ unsafe fn collaboration_exchange(
     unsafe {
         ozma_client_exchange_json(client, operation, bytes.as_ptr(), bytes.len(), out_response)
     }
+}
+
+unsafe fn file_entry_cursor(cursor: *const OzmaFileEntryCursor) -> Result<Value, OzmaStatus> {
+    if cursor.is_null() {
+        return Ok(Value::Null);
+    }
+    // SAFETY: caller supplies a readable cursor for this call.
+    let cursor = unsafe { &*cursor };
+    // SAFETY: owner is a caller-owned readable byte range.
+    let owner = unsafe { residency_string(cursor.owner, cursor.owner_len) }?;
+    Ok(serde_json::json!({
+        "owner": owner,
+        "watermark": cursor.watermark,
+        "after_sequence": cursor.after_sequence
+    }))
 }
 
 /// Warm a bounded list of item revisions in the broker's process-local cache.
@@ -592,7 +617,7 @@ pub unsafe extern "C" fn ozma_ozmafs_session_open(
         };
         // SAFETY: output was initialized and payload is held through exchange.
         unsafe {
-            collaboration_exchange(
+            typed_exchange(
                 client,
                 23,
                 serde_json::json!({"item": item, "coordination": coordination, "ttl_ms": ttl_ms}),
@@ -633,7 +658,7 @@ pub unsafe extern "C" fn ozma_ozmafs_session_join(
         let role = if role == 0 { "editor" } else { "observer" };
         // SAFETY: payload is held through the synchronous exchange.
         unsafe {
-            collaboration_exchange(
+            typed_exchange(
                 client,
                 24,
                 serde_json::json!({"token": token, "role": role}),
@@ -677,7 +702,7 @@ pub unsafe extern "C" fn ozma_ozmafs_session_propose(
         };
         // SAFETY: payload is held through the synchronous exchange.
         unsafe {
-            collaboration_exchange(
+            typed_exchange(
                 client,
                 25,
                 serde_json::json!({"token": token, "bytes": edit}),
@@ -709,7 +734,7 @@ unsafe fn collaboration_observe(
     };
     // SAFETY: payload is held through the synchronous exchange.
     unsafe {
-        collaboration_exchange(
+        typed_exchange(
             client,
             operation,
             serde_json::json!({"token": token, "after_sequence": after_sequence, "limit": limit}),
@@ -762,7 +787,7 @@ pub unsafe extern "C" fn ozma_ozmafs_session_revoke(
         };
         // SAFETY: payload is held through the synchronous exchange.
         unsafe {
-            collaboration_exchange(
+            typed_exchange(
                 client,
                 27,
                 serde_json::json!({"token": token, "participant": participant}),
@@ -794,7 +819,7 @@ pub unsafe extern "C" fn ozma_ozmafs_session_close(
         };
         // SAFETY: payload is held through the synchronous exchange.
         unsafe {
-            collaboration_exchange(
+            typed_exchange(
                 client,
                 28,
                 serde_json::json!({"token": token}),
@@ -818,6 +843,70 @@ pub unsafe extern "C" fn ozma_ozmafs_session_observe_payloads(
 ) -> OzmaStatus {
     ffi_status(|| unsafe {
         collaboration_observe(client, token, after_sequence, limit, 29, out_response)
+    })
+}
+
+/// Look up metadata for a canonical logical path through broker operation 35.
+/// The response remains the broker's entry JSON in an owned buffer.
+#[no_mangle]
+/// # Safety
+/// `client`, `out_response`, and the path range must be valid for this call.
+pub unsafe extern "C" fn ozma_ozmafs_entry_lookup(
+    client: *mut OzmaClient,
+    path: *const u8,
+    path_len: usize,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if out_response.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        unsafe { *out_response = ptr::null_mut() };
+        // SAFETY: caller provides the declared path range.
+        let path = match unsafe { residency_string(path, path_len) } {
+            Ok(path) => path,
+            Err(error) => return error,
+        };
+        // SAFETY: the request is valid for the synchronous exchange.
+        unsafe { typed_exchange(client, 35, serde_json::json!({"path": path}), out_response) }
+    })
+}
+
+/// Read a bounded metadata-only entry change page through broker operation 36.
+/// A null cursor requests the first page; non-null cursors are opaque and must
+/// preserve owner, watermark, and after-sequence from the previous response.
+#[no_mangle]
+/// # Safety
+/// `client`, `out_response`, and any non-null cursor and owner range must be
+/// valid for this call.
+pub unsafe extern "C" fn ozma_ozmafs_entry_feed(
+    client: *mut OzmaClient,
+    cursor: *const OzmaFileEntryCursor,
+    limit: u32,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if out_response.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        unsafe { *out_response = ptr::null_mut() };
+        if limit == 0 || limit > 128 {
+            return OzmaStatus::InvalidArgument;
+        }
+        // SAFETY: caller supplies an optional cursor and owner range.
+        let cursor = match unsafe { file_entry_cursor(cursor) } {
+            Ok(cursor) => cursor,
+            Err(error) => return error,
+        };
+        // SAFETY: the request is valid for the synchronous exchange.
+        unsafe {
+            typed_exchange(
+                client,
+                36,
+                serde_json::json!({"cursor": cursor, "limit": limit}),
+                out_response,
+            )
+        }
     })
 }
 
@@ -1196,6 +1285,8 @@ mod tests {
         assert!(!operation_is_supported_for_abi(36, 0x0001_000b));
         assert!(operation_is_supported_for_abi(35, 0x0001_000c));
         assert!(operation_is_supported_for_abi(36, 0x0001_000c));
+        assert!(operation_is_supported_for_abi(35, 0x0001_000d));
+        assert!(operation_is_supported_for_abi(36, 0x0001_000d));
         assert!(!operation_is_supported_for_abi(37, 0x0001_000c));
     }
 
@@ -1211,8 +1302,9 @@ mod tests {
         assert!(abi_version_supported(0x0001_000b));
         assert!(abi_version_supported(0x0001_000c));
         assert!(abi_version_supported(0x0001_000d));
-        assert_eq!(ABI_VERSION, 0x0001_000d);
-        assert!(!abi_version_supported(0x0001_000e));
+        assert!(abi_version_supported(0x0001_000e));
+        assert_eq!(ABI_VERSION, 0x0001_000e);
+        assert!(!abi_version_supported(0x0001_000f));
         assert!(!abi_version_supported(0x0002_0000));
         assert!(!abi_version_supported(0x0000_0000));
     }

@@ -221,6 +221,21 @@ impl RevocationJournal {
         }))
     }
 
+    /// Return the exact signed bytes represented by the current durable head.
+    /// The signature was checked on open or acceptance; this accessor is for
+    /// binding that same head to a separate sequence anchor.
+    pub fn signed_snapshot(
+        &self,
+    ) -> Result<Option<SignedRevocationSnapshot>, RevocationJournalError> {
+        if self.poisoned {
+            return Err(RevocationJournalError::StateUnavailable);
+        }
+        if self.state.sequence == 0 {
+            return Ok(None);
+        }
+        to_signed_snapshot(&self.state).map(Some)
+    }
+
     /// Return the accepted snapshot only while its signed validity interval
     /// contains `now`. Callers that authorize an operation should use this
     /// method so a stale or future-dated snapshot cannot be mistaken for

@@ -76,9 +76,9 @@
       "test_selector": "completion_rechecks_revocation_before_marking_identity_enrolled",
       "status": "partial",
       "limitations": [
-        "EnrollmentRuntime checks a durably accepted signed snapshot, exact node/key revocation, and validity interval before consuming a grant and again before marking enrollment complete. The file-backed development anchor is not wired to this runtime and remains in the filesystem rollback domain. The supplied clock, live authority/feed delivery, production rollback-resistant freshness anchor, certificate issuance, and distributed enforcement are absent. The source digest covers the entire shared mesh-platform-plan.md; any edit to that document requires review of this contract and deliberate digest refresh."
+        "EnrollmentRuntime requires the injected anchor to match the current accepted signed journal head before grant replay consumption or enrollment completion, and it routes snapshot acceptance through anchor advance before local journal persistence. The file-backed provider is development-only, not wired in production main, and remains in the filesystem rollback domain. The supplied clock, live authority/feed delivery, production rollback-resistant freshness anchor, certificate issuance, and distributed enforcement are absent. The source digest covers the entire shared mesh-platform-plan.md; any edit to that document requires review of this contract and deliberate digest refresh."
       ],
-      "normative_source_sha256": "7e5955ddad379751892d70ab91b5c5513beced852b9a72df5bb2ee6be8982296"
+      "normative_source_sha256": "cff88af9888f523d816ff50cfcd7e153f35342c88e459364394bef3426ceea4f"
     },
     {
       "id": "boot-evidence",
@@ -104,7 +104,7 @@
       "limitations": [
         "The local journal rejects absent, future-dated, and expired signed snapshots using a caller-supplied clock. It does not prove live feed delivery, rollback-resistant time, production key provenance, or distributed revocation enforcement"
       ],
-      "normative_source_sha256": "7e5955ddad379751892d70ab91b5c5513beced852b9a72df5bb2ee6be8982296"
+      "normative_source_sha256": "cff88af9888f523d816ff50cfcd7e153f35342c88e459364394bef3426ceea4f"
     },
     {
       "id": "signed-slot-staging",

@@ -45,6 +45,20 @@ class WireVectorValidationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("duplicate object key 'key'", result.stdout)
 
+    def test_boolean_and_float_abi_versions_are_rejected(self) -> None:
+        cases = (
+            ('"current": 65550', '"current": true', "invalid current ABI version"),
+            ('"requested": 65536', '"requested": true', "invalid requested ABI version"),
+            ('"requested": 65536', '"requested": 65536.0', "invalid requested ABI version"),
+        )
+        original = VECTORS.read_text(encoding="utf-8")
+        for old, new, expected in cases:
+            with self.subTest(replacement=new):
+                source = original.replace(old, new, 1)
+                result = self.validate(source)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

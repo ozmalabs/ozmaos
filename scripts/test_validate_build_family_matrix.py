@@ -25,7 +25,7 @@ class BuildFamilySdkPinTests(unittest.TestCase):
         self.matrix = copy.deepcopy(MATRIX)
 
     def validate(self):
-        return validator.validate(self.matrix, LEDGER, "1.13")
+        return validator.validate(self.matrix, LEDGER, "1.14")
 
     def test_current_matrix_has_development_and_draft_pins_without_qualification(self):
         self.assertEqual(len(self.validate()), len(MATRIX["families"]))

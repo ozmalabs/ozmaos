@@ -72,8 +72,12 @@ and handler/authorizer traits without changing their existing Core paths. The
 Windows host depends on the same crate. `PipeRequestFrame::canonical_request`
 maps the Windows ABI operation number to the shared enum and checks the
 authorized session's operation grant and settings capability before returning
-the request. This shares the request contract; it does not call Core's runtime
-handler.
+the request. Operations 35–36 now map to the shared entry lookup/feed
+operations and also require `org.ozma.fs.read`. Their payloads, including the
+owner-bound feed cursor, pass unchanged to the supplied Core adapter. A live
+Named Pipe fixture exercises this authorized forwarding with a fake Core
+bridge. This shares the request contract; it does not install a concrete
+Windows `ozmad` runtime handler.
 
 The remaining composition is blocked by the platform-specific Core runtime.
 `broker_runtime::RuntimeContext::App` can carry the same target-neutral

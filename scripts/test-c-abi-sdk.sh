@@ -30,6 +30,12 @@ cc -std=c11 -Wall -Wextra -Werror \
 "$TMP_DIR/c-collaboration-test"
 cc -std=c11 -Wall -Wextra -Werror \
   -I sdk/c-abi/include \
+  sdk/c-abi/tests/c_file_entries.c \
+  -L target/debug -Wl,-rpath,"$ROOT/target/debug" \
+  -lozmaos_sdk_abi -o "$TMP_DIR/c-file-entries-test"
+"$TMP_DIR/c-file-entries-test"
+cc -std=c11 -Wall -Wextra -Werror \
+  -I sdk/c-abi/include \
   sdk/c-abi/examples/fake_settings_client.c \
   -L target/debug -Wl,-rpath,"$ROOT/target/debug" \
   -lozmaos_sdk_abi -o "$TMP_DIR/c-abi-example"
@@ -60,6 +66,12 @@ g++ -std=c++17 -Wall -Wextra -Werror \
   -L target/debug -Wl,-rpath,"$ROOT/target/debug" \
   -lozmaos_sdk_abi -o "$TMP_DIR/cpp-collaboration-test"
 "$TMP_DIR/cpp-collaboration-test"
+g++ -std=c++17 -Wall -Wextra -Werror \
+  -I sdk/c-abi/include \
+  sdk/c-abi/tests/cpp_file_entries.cpp \
+  -L target/debug -Wl,-rpath,"$ROOT/target/debug" \
+  -lozmaos_sdk_abi -o "$TMP_DIR/cpp-file-entries-test"
+"$TMP_DIR/cpp-file-entries-test"
 cc -std=c11 -Wall -Wextra -Werror -I sdk/c-abi/include \
   -c sdk/c-abi/examples/unix_settings_client.c \
   -o "$TMP_DIR/unix-provider-example.o"

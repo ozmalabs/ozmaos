@@ -381,9 +381,10 @@ commit makes it stale and requires a fresh query. C ABI operation 15 carries
 the request over Unix and named-pipe client providers. The route is available
 through the Linux authorization server; Windows has no server implementation.
 No persisted index is maintained. The file-entry graph is available from both
-local providers, as described below, but broker routes and the SDK do not
-expose it. Arbitrary predicates and an independent leakage conformance suite
-are not integrated.
+local providers, as described below, and its metadata-only lookup and owner-scoped
+feed routes are exposed to C/C++ applications through the ABI 1.14 typed client
+helpers. Arbitrary predicates and an independent leakage conformance suite are
+not integrated.
 Callers must authorize the owner before using the core index API.
 
 Both local providers now expose a metadata-only file-entry graph alongside
@@ -422,9 +423,17 @@ watermark; limits are 1–128. It returns the owner-local watermark, metadata
 events, and an optional continuation cursor. The broker shortens oversized
 pages to fit its response frame and rejects a single event that cannot fit.
 Entry lookup never duplicates item bytes. Unix
-and Windows Named Pipe SDK clients map these operations; the route is available
-in the Linux authorization server, while Windows server support remains
-unavailable. No host directory or filesystem watcher is involved.
+and Windows Named Pipe SDK clients map these operations. ABI 1.14 adds typed C
+and C++17 client helpers with exact `path` and `{cursor, limit}` requests; the
+feed cursor retains its owner, watermark, and after-sequence unchanged. These
+helpers do not add authorization. The route is available
+in the Linux authorization server. The Windows Named Pipe server now maps
+operations 35–36, checks each operation grant plus `org.ozma.fs.read`, and
+forwards the unchanged request through its authorized `CanonicalRuntimeBridge`.
+Its live fixture uses a fake Core bridge; a concrete Windows `ozmad`
+`BrokerServices` and item-store composition remains unavailable because the
+Core runtime still depends on Unix-only modules. No host directory or
+filesystem watcher is involved.
 `scripts/run-file-entry-conformance.py` runs the focused migration and graph
 behavior selectors for both providers and can emit a JSON development report.
 The runner is included in `scripts/check.sh`; it does not change the internal
@@ -672,7 +681,7 @@ source bytes; the cache supports at most 64 item requests and five-minute
 leases. The current daemon creates a volatile in-memory cache with 64 MiB
 global capacity, 16 MiB per owner, and up to 1,024 leases. `SessionAuthority`
 releases an app instance's residency leases before unbinding it and on disable.
-Introduced in C ABI v1.11 and retained in the current 1.13 ABI, residency
+Introduced in C ABI v1.11 and retained in the current 1.14 ABI, residency
 operations 17–19 and renewal operation 32 map through
 the Unix/macOS and Windows Named Pipe protocol layers, with typed C/C++ renewal
 helpers. The broker binds renewal to authenticated caller and owner context and

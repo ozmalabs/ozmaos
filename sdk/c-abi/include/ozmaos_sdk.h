@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define OZMA_SDK_ABI_VERSION UINT32_C(0x0001000d)
+#define OZMA_SDK_ABI_VERSION UINT32_C(0x0001000e)
 #define OZMA_LOG_MAX_STREAM_BYTES 128
 #define OZMA_LOG_MAX_RECORD_BYTES 8192
 #define OZMA_LOG_MAX_PAGE 16
@@ -44,6 +44,14 @@ typedef struct ozma_collaboration_token {
     const uint8_t *incarnation;
     size_t incarnation_len;
 } ozma_collaboration_token_t;
+
+/* Owner-scoped opaque continuation returned by operation 36. */
+typedef struct ozma_file_entry_cursor {
+    const uint8_t *owner;
+    size_t owner_len;
+    uint64_t watermark;
+    uint64_t after_sequence;
+} ozma_file_entry_cursor_t;
 
 typedef enum ozma_status {
     OZMA_STATUS_OK = 0,
@@ -225,6 +233,15 @@ ozma_status_t ozma_ozmafs_session_close(
 ozma_status_t ozma_ozmafs_session_observe_payloads(
     ozma_client_t *client, const ozma_collaboration_token_t *token,
     uint64_t after_sequence, uint32_t limit, ozma_buffer_t **out_response);
+
+/* Typed metadata-only file-entry helpers map to existing operations 35–36.
+ * The broker still derives owner scope and enforces read policy/grants. */
+ozma_status_t ozma_ozmafs_entry_lookup(
+    ozma_client_t *client, const uint8_t *path, size_t path_len,
+    ozma_buffer_t **out_response);
+ozma_status_t ozma_ozmafs_entry_feed(
+    ozma_client_t *client, const ozma_file_entry_cursor_t *cursor,
+    uint32_t limit, ozma_buffer_t **out_response);
 
 const uint8_t *ozma_buffer_data(const ozma_buffer_t *buffer);
 size_t ozma_buffer_len(const ozma_buffer_t *buffer);

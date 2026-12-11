@@ -405,7 +405,13 @@ impl AuthorizedPipeConnection {
         if Instant::now() >= deadline {
             return Err(PipeFrameError::DeadlineExpired);
         }
-        let result = if self.session.allowed_operations.contains(&request.operation) {
+        let operation_granted = self.session.allowed_operations.contains(&request.operation);
+        let capability_granted = !matches!(request.operation, 35 | 36)
+            || self
+                .session
+                .granted_capabilities
+                .contains(OZMAFS_READ_CAPABILITY);
+        let result = if operation_granted && capability_granted {
             dispatch(
                 &self.session,
                 &request.request_id,
@@ -494,6 +500,7 @@ impl AuthorizedPipeConnection {
 pub type PipeBrokerFault = ozmaos_broker_contracts::BrokerFault;
 
 const PRIVATE_SETTINGS_CAPABILITY: &str = "org.ozma.app.settings.private";
+const OZMAFS_READ_CAPABILITY: &str = "org.ozma.fs.read";
 const MAX_SETTINGS_KEY_BYTES: usize = 256;
 
 /// Trusted private-settings scope derived only from an authorized host
@@ -2217,14 +2224,14 @@ mod sqlite_private_settings_tests {
     struct PipeCoreSpy(usize);
 
     impl CanonicalRuntimeBridge for PipeCoreSpy {
-        type RuntimeContext = ();
+        type RuntimeContext = String;
         type BrokerRequest = (u32, Value);
 
         fn context_for(
             &mut self,
-            _session: &AuthorizedWindowsSession,
+            session: &AuthorizedWindowsSession,
         ) -> Result<Self::RuntimeContext, PipeBrokerFault> {
-            Ok(())
+            Ok(session.context.owner.clone())
         }
 
         fn request_for(
@@ -2240,12 +2247,12 @@ mod sqlite_private_settings_tests {
 
         fn dispatch(
             &mut self,
-            _context: &Self::RuntimeContext,
+            context: &Self::RuntimeContext,
             request: &Self::BrokerRequest,
             _deadline: Instant,
         ) -> Result<Value, PipeBrokerFault> {
             self.0 += 1;
-            Ok(json!({"operation":request.0,"payload":request.1}))
+            Ok(json!({"owner":context,"operation":request.0,"payload":request.1}))
         }
     }
 
@@ -2255,6 +2262,8 @@ mod sqlite_private_settings_tests {
             1 => "health",
             5 => "settings_get",
             6 => "settings_put",
+            35 => "ozma_fs_entry_lookup",
+            36 => "ozma_fs_entry_feed",
             _ => panic!("unexpected test operation"),
         };
         let body = serde_json::to_vec(&json!({
@@ -2275,6 +2284,8 @@ mod sqlite_private_settings_tests {
             1 => "health",
             5 => "settings_get",
             6 => "settings_put",
+            35 => "ozma_fs_entry_lookup",
+            36 => "ozma_fs_entry_feed",
             _ => panic!("unexpected test operation"),
         };
         hex_encode(&Sha256::digest(
@@ -2519,6 +2530,114 @@ mod sqlite_private_settings_tests {
             "non-settings request did not reach Core bridge"
         );
         let _ = fs::remove_file(database.path());
+    }
+
+    #[test]
+    fn named_pipe_authorized_entry_routes_preserve_scope_and_payload_for_core() {
+        let mut authorized = session("app-instance-entry-pipe-e2e", false);
+        authorized.allowed_operations = BTreeSet::from([35, 36]);
+        authorized
+            .granted_capabilities
+            .insert(OZMAFS_READ_CAPABILITY.to_owned());
+        let authority = PipeTestAuthority(authorized);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-entry-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let name_for_server = pipe_name.clone();
+        let server = thread::spawn(move || {
+            let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            let _descriptor = SecurityDescriptorAllocation(descriptor);
+            let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
+            let mut security =
+                unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
+            let mut bridge = PipeCoreSpy::default();
+            serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
+            serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
+            bridge.0
+        });
+
+        let lookup = named_pipe_exchange(&pipe_name, 35, json!({"path":"/docs/readme.md"}));
+        assert_eq!(
+            lookup["result"]["Ok"],
+            json!({
+                "owner":"owner-sqlite-test",
+                "operation":35,
+                "payload":{"path":"/docs/readme.md"}
+            })
+        );
+        let cursor = json!({
+            "owner":"owner-sqlite-test",
+            "watermark":9,
+            "after_sequence":14
+        });
+        let feed = named_pipe_exchange(&pipe_name, 36, json!({"cursor":cursor,"limit":8}));
+        assert_eq!(
+            feed["result"]["Ok"],
+            json!({
+                "owner":"owner-sqlite-test",
+                "operation":36,
+                "payload":{"cursor":{
+                    "owner":"owner-sqlite-test",
+                    "watermark":9,
+                    "after_sequence":14
+                },"limit":8}
+            })
+        );
+        assert_eq!(server.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn named_pipe_entry_route_denies_missing_read_capability_before_core_dispatch() {
+        let mut authorized = session("app-instance-entry-denial", false);
+        authorized.allowed_operations = BTreeSet::from([35]);
+        authorized
+            .granted_capabilities
+            .remove(OZMAFS_READ_CAPABILITY);
+        let authority = PipeTestAuthority(authorized);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-entry-denial-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let name_for_server = pipe_name.clone();
+        let server = thread::spawn(move || {
+            let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            let _descriptor = SecurityDescriptorAllocation(descriptor);
+            let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
+            let mut security =
+                unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
+            let mut bridge = PipeCoreSpy::default();
+            serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
+            bridge.0
+        });
+
+        let response = named_pipe_exchange(&pipe_name, 35, json!({"path":"/docs/readme.md"}));
+        assert_eq!(response["result"]["Err"], "denied");
+        assert_eq!(server.join().unwrap(), 0);
     }
 
     struct LoseReplyOnce<'a> {
@@ -3208,6 +3327,12 @@ impl PipeRequestFrame {
                 && !session
                     .granted_capabilities
                     .contains(PRIVATE_SETTINGS_CAPABILITY))
+            || (matches!(
+                operation,
+                Operation::OzmaFsEntryLookup | Operation::OzmaFsEntryFeed
+            ) && !session
+                .granted_capabilities
+                .contains(OZMAFS_READ_CAPABILITY))
         {
             return Err(PipeBrokerFault::Denied);
         }
@@ -3258,6 +3383,8 @@ fn operation_from_pipe_code(code: u32) -> Option<Operation> {
         32 => Operation::OzmaFsResidencyRenew,
         33 => Operation::OzmaFsHttpOpen,
         34 => Operation::OzmaFsHttpSearch,
+        35 => Operation::OzmaFsEntryLookup,
+        36 => Operation::OzmaFsEntryFeed,
         _ => return None,
     })
 }
@@ -3374,6 +3501,44 @@ mod broker_contract_bridge_tests {
             Err(PipeBrokerFault::Unsupported)
         );
     }
+
+    #[test]
+    fn entry_operations_require_read_capability_and_preserve_the_cursor_request() {
+        let lookup = PipeRequestFrame {
+            request_id: "e".repeat(64),
+            operation: 35,
+            payload: json!({"path":"/docs/readme.md"}),
+        };
+        let feed_payload = json!({
+            "cursor":{"owner":"owner-wire","watermark":7,"after_sequence":12},
+            "limit":8
+        });
+        let feed = PipeRequestFrame {
+            request_id: "f".repeat(64),
+            operation: 36,
+            payload: feed_payload.clone(),
+        };
+        assert_eq!(
+            lookup.canonical_request(&authorized(false, &[35])),
+            Err(PipeBrokerFault::Denied)
+        );
+        assert_eq!(
+            feed.canonical_request(&authorized(true, &[])),
+            Err(PipeBrokerFault::Denied)
+        );
+
+        let mut session = authorized(false, &[35, 36]);
+        session
+            .granted_capabilities
+            .insert(OZMAFS_READ_CAPABILITY.to_owned());
+        assert_eq!(
+            lookup.canonical_request(&session).unwrap().operation,
+            Operation::OzmaFsEntryLookup
+        );
+        let request = feed.canonical_request(&session).unwrap();
+        assert_eq!(request.operation, Operation::OzmaFsEntryFeed);
+        assert_eq!(request.payload, StrictJson(feed_payload));
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
@@ -3401,6 +3566,8 @@ enum PipeOperation {
     OzmaFsResidencyRenew,
     OzmaFsHttpOpen,
     OzmaFsHttpSearch,
+    OzmaFsEntryLookup,
+    OzmaFsEntryFeed,
     OzmaLogAppend,
     OzmaLogTail,
     OzmaLogExport,
@@ -3452,6 +3619,8 @@ impl PipeOperation {
             Self::OzmaFsResidencyRenew => 32,
             Self::OzmaFsHttpOpen => 33,
             Self::OzmaFsHttpSearch => 34,
+            Self::OzmaFsEntryLookup => 35,
+            Self::OzmaFsEntryFeed => 36,
         }
     }
 }

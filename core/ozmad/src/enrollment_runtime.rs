@@ -8,7 +8,13 @@
 use crate::enrollment::{BeginEnrollment, CertificateMetadata, EnrollmentError, EnrollmentState};
 use crate::enrollment_authority::{EnrollmentRequest, PinnedGrantVerifier, SignedEnrollmentGrant};
 use crate::enrollment_journal::{GrantReplayJournal, JournalError};
-use crate::enrollment_revocation::RevocationError;
+use crate::enrollment_revocation::{
+    PinnedRevocationVerifier, RevocationError, SignedRevocationSnapshot, VerifiedRevocationSnapshot,
+};
+use crate::enrollment_revocation_anchor::{
+    accept_revocation_with_anchor, anchor_current_revocation_head, AnchoredRevocationError,
+    RevocationSequenceAnchor,
+};
 use crate::enrollment_revocation_journal::{RevocationJournal, RevocationJournalError};
 use crate::node_identity::EnrollmentProofOfPossession;
 use std::time::SystemTime;
@@ -18,6 +24,7 @@ pub enum RuntimeEnrollmentError {
     State(EnrollmentError),
     Journal(JournalError),
     RevocationJournal(RevocationJournalError),
+    AnchoredRevocation(AnchoredRevocationError),
     RevocationUnavailable,
     RevocationExpired,
     IdentityRevoked,
@@ -29,6 +36,9 @@ impl std::fmt::Display for RuntimeEnrollmentError {
             Self::State(error) => write!(f, "enrollment state rejected operation: {error:?}"),
             Self::Journal(error) => write!(f, "enrollment grant rejected: {error}"),
             Self::RevocationJournal(error) => write!(f, "revocation state unavailable: {error}"),
+            Self::AnchoredRevocation(error) => {
+                write!(f, "revocation anchor rejected current head: {error:?}")
+            }
             Self::RevocationUnavailable => {
                 write!(f, "no accepted revocation snapshot is available")
             }
@@ -70,18 +80,19 @@ impl EnrollmentRuntime {
         Ok(Self { request, state })
     }
 
-    /// Require current durable revocation state, then verify and durably
-    /// consume the grant before transitioning the local model to Authorized.
-    /// The revocation journal must already have accepted a signed snapshot.
+    /// Require a current durable, anchor-matched revocation head before
+    /// verifying and consuming the grant or transitioning to Authorized. The
+    /// revocation journal must already have accepted a signed snapshot.
     pub fn accept_grant(
         &mut self,
         verifier: &PinnedGrantVerifier,
         journal: &mut GrantReplayJournal,
         revocations: &RevocationJournal,
+        anchor: &mut impl RevocationSequenceAnchor,
         grant: &SignedEnrollmentGrant,
         now: SystemTime,
     ) -> Result<(), RuntimeEnrollmentError> {
-        self.ensure_not_revoked(revocations, now)?;
+        self.ensure_not_revoked(revocations, anchor, now)?;
         let authorization = journal
             .verify_and_consume(verifier, &self.request, grant, now)
             .map_err(RuntimeEnrollmentError::Journal)?;
@@ -90,11 +101,26 @@ impl EnrollmentRuntime {
             .map_err(RuntimeEnrollmentError::State)
     }
 
-    /// Fail closed when no valid revocation snapshot is durably available or
-    /// this exact node/key identity appears in it.
+    /// Accept a signed revocation snapshot through the injected anchor before
+    /// updating the local journal. This keeps the wire contract unchanged and
+    /// leaves the anchor's durability and trust to its provider.
+    pub fn accept_revocation_snapshot<A: RevocationSequenceAnchor>(
+        &self,
+        verifier: &PinnedRevocationVerifier,
+        revocations: &mut RevocationJournal,
+        anchor: &mut A,
+        snapshot: &SignedRevocationSnapshot,
+        now: SystemTime,
+    ) -> Result<VerifiedRevocationSnapshot, AnchoredRevocationError> {
+        accept_revocation_with_anchor(revocations, verifier, anchor, snapshot, now)
+    }
+
+    /// Recheck freshness, exact identity revocation, and the current signed
+    /// journal head against the injected anchor before authorizing a change.
     pub fn ensure_not_revoked(
         &self,
         revocations: &RevocationJournal,
+        anchor: &mut impl RevocationSequenceAnchor,
         now: SystemTime,
     ) -> Result<(), RuntimeEnrollmentError> {
         let snapshot = revocations.snapshot_at(now).map_err(|error| match error {
@@ -109,20 +135,22 @@ impl EnrollmentRuntime {
         if snapshot.contains(&self.request.identity) {
             return Err(RuntimeEnrollmentError::IdentityRevoked);
         }
-        Ok(())
+        anchor_current_revocation_head(revocations, anchor)
+            .map_err(RuntimeEnrollmentError::AnchoredRevocation)
     }
 
-    /// Recheck the current durable revocation head immediately before moving
-    /// the state model from Authorized to Enrolled. Certificate metadata is
-    /// still supplied by a caller; this does not validate or install a real
-    /// certificate.
+    /// Recheck the current durable, anchor-matched revocation head before
+    /// moving the state model from Authorized to Enrolled. Certificate
+    /// metadata is still caller-supplied; this does not validate or install a
+    /// real certificate.
     pub fn complete_enrollment(
         &mut self,
         revocations: &RevocationJournal,
+        anchor: &mut impl RevocationSequenceAnchor,
         certificate: CertificateMetadata,
         now: SystemTime,
     ) -> Result<(), RuntimeEnrollmentError> {
-        self.ensure_not_revoked(revocations, now)?;
+        self.ensure_not_revoked(revocations, anchor, now)?;
         self.state
             .complete(certificate, now)
             .map_err(RuntimeEnrollmentError::State)
@@ -142,6 +170,9 @@ mod tests {
     use crate::enrollment::{AuthorizationGrant, CertificateMetadata, TokenMetadata};
     use crate::enrollment_revocation::{
         PinnedRevocationVerifier, RevokedIdentity, SignedRevocationSnapshot,
+    };
+    use crate::enrollment_revocation_anchor::{
+        canonical_signed_snapshot_digest, FileRevocationAnchor, RevocationSequenceAnchor,
     };
     use crate::node_identity::NodeIdentityStore;
     use crate::{
@@ -217,9 +248,13 @@ mod tests {
             &verifier,
         )
         .unwrap();
+        let mut anchor = FileRevocationAnchor::open(path.join("revocation-anchor.json"), unsafe {
+            libc::geteuid()
+        })
+        .unwrap();
         let now = UNIX_EPOCH + Duration::from_secs(1_800_000_100);
         assert!(matches!(
-            runtime.ensure_not_revoked(&journal, now),
+            runtime.ensure_not_revoked(&journal, &mut anchor, now),
             Err(RuntimeEnrollmentError::RevocationUnavailable)
         ));
         journal
@@ -241,15 +276,21 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            runtime.ensure_not_revoked(&journal, now),
+            runtime.ensure_not_revoked(&journal, &mut anchor, now),
             Err(RuntimeEnrollmentError::IdentityRevoked)
         ));
         journal
             .accept(&verifier, &signed_revocations(&signing_key, 2, vec![]), now)
             .unwrap();
-        runtime.ensure_not_revoked(&journal, now).unwrap();
+        runtime
+            .ensure_not_revoked(&journal, &mut anchor, now)
+            .unwrap();
         assert!(matches!(
-            runtime.ensure_not_revoked(&journal, UNIX_EPOCH + Duration::from_secs(1_800_000_500)),
+            runtime.ensure_not_revoked(
+                &journal,
+                &mut anchor,
+                UNIX_EPOCH + Duration::from_secs(1_800_000_500)
+            ),
             Err(RuntimeEnrollmentError::RevocationExpired)
         ));
         drop(journal);
@@ -298,6 +339,10 @@ mod tests {
             &verifier,
         )
         .unwrap();
+        let mut anchor = FileRevocationAnchor::open(path.join("revocation-anchor.json"), unsafe {
+            libc::geteuid()
+        })
+        .unwrap();
         let now = UNIX_EPOCH + Duration::from_secs(1_800_000_100);
         journal
             .accept(&verifier, &signed_revocations(&signing_key, 1, vec![]), now)
@@ -322,7 +367,7 @@ mod tests {
             not_after: now + Duration::from_secs(300),
         };
         assert!(matches!(
-            runtime.complete_enrollment(&journal, certificate.clone(), now),
+            runtime.complete_enrollment(&journal, &mut anchor, certificate.clone(), now),
             Err(RuntimeEnrollmentError::IdentityRevoked)
         ));
         assert!(matches!(
@@ -333,8 +378,37 @@ mod tests {
         journal
             .accept(&verifier, &signed_revocations(&signing_key, 3, vec![]), now)
             .unwrap();
+        let stale_head = signed_revocations(&signing_key, 4, vec![]);
+        anchor
+            .check_and_advance(
+                verifier.key_fingerprint(),
+                stale_head.sequence,
+                canonical_signed_snapshot_digest(&stale_head).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            runtime.complete_enrollment(&journal, &mut anchor, certificate.clone(), now),
+            Err(RuntimeEnrollmentError::AnchoredRevocation(
+                AnchoredRevocationError::Anchor(
+                    crate::enrollment_revocation_anchor::RevocationAnchorError::SequenceRollback
+                )
+            ))
+        ));
+        assert!(matches!(
+            runtime.state(),
+            EnrollmentState::Authorized { .. }
+        ));
         runtime
-            .complete_enrollment(&journal, certificate, now)
+            .accept_revocation_snapshot(
+                &verifier,
+                &mut journal,
+                &mut anchor,
+                &signed_revocations(&signing_key, 5, vec![]),
+                now,
+            )
+            .unwrap();
+        runtime
+            .complete_enrollment(&journal, &mut anchor, certificate, now)
             .unwrap();
         assert!(matches!(runtime.state(), EnrollmentState::Enrolled(_)));
         drop(journal);
@@ -343,7 +417,7 @@ mod tests {
     }
 
     #[test]
-    fn revoked_identity_does_not_consume_grant_before_simulated_authority_retry() {
+    fn revocation_anchor_rollback_is_denied_before_grant_consumption() {
         let path = std::env::temp_dir().join(format!(
             "ozma-enrollment-transport-revocation-{}",
             std::process::id()
@@ -381,6 +455,10 @@ mod tests {
             &revocation_verifier,
         )
         .unwrap();
+        let mut anchor = FileRevocationAnchor::open(path.join("revocation-anchor.json"), unsafe {
+            libc::geteuid()
+        })
+        .unwrap();
         let now = UNIX_EPOCH + Duration::from_secs(1_800_000_100);
         let identity = runtime.request().identity.clone();
         revocations
@@ -399,7 +477,14 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            runtime.accept_grant(&grant_verifier, &mut replay, &revocations, &grant, now),
+            runtime.accept_grant(
+                &grant_verifier,
+                &mut replay,
+                &revocations,
+                &mut anchor,
+                &grant,
+                now
+            ),
             Err(RuntimeEnrollmentError::IdentityRevoked)
         ));
         assert_eq!(replay.consumed_count(), 0);
@@ -415,8 +500,48 @@ mod tests {
                 now,
             )
             .unwrap();
+        let ahead = signed_revocations(&revocation_key, 3, vec![]);
+        anchor
+            .check_and_advance(
+                revocation_verifier.key_fingerprint(),
+                ahead.sequence,
+                canonical_signed_snapshot_digest(&ahead).unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            runtime.accept_grant(
+                &grant_verifier,
+                &mut replay,
+                &revocations,
+                &mut anchor,
+                &grant,
+                now
+            ),
+            Err(RuntimeEnrollmentError::AnchoredRevocation(
+                AnchoredRevocationError::Anchor(
+                    crate::enrollment_revocation_anchor::RevocationAnchorError::SequenceRollback
+                )
+            ))
+        ));
+        assert_eq!(replay.consumed_count(), 0);
         runtime
-            .accept_grant(&grant_verifier, &mut replay, &revocations, &grant, now)
+            .accept_revocation_snapshot(
+                &revocation_verifier,
+                &mut revocations,
+                &mut anchor,
+                &signed_revocations(&revocation_key, 4, vec![]),
+                now,
+            )
+            .unwrap();
+        runtime
+            .accept_grant(
+                &grant_verifier,
+                &mut replay,
+                &revocations,
+                &mut anchor,
+                &grant,
+                now,
+            )
             .unwrap();
         assert_eq!(replay.consumed_count(), 1);
         assert!(matches!(

@@ -2,7 +2,7 @@
   "map_version": 1,
   "classification": "development-draft",
   "normative_source": "docs/mesh-platform-plan.md",
-  "normative_source_sha256": "7e5955ddad379751892d70ab91b5c5513beced852b9a72df5bb2ee6be8982296",
+  "normative_source_sha256": "cff88af9888f523d816ff50cfcd7e153f35342c88e459364394bef3426ceea4f",
   "contracts": [
     {
       "id": "revocation-rollback-anchor",
@@ -12,6 +12,15 @@
       "implementation_source": "core/ozmad/src/enrollment_revocation_anchor.rs",
       "test_selector": "durable_anchor_retry_completes_journal_after_process_reopen",
       "gap": "A development file anchor survives process restart but remains in the filesystem rollback domain; no external rollback-resistant store or production adapter enforces this contract"
+    },
+    {
+      "id": "revocation-runtime-anchor-gating",
+      "reuse": "partial-local-reference",
+      "issuer": "pinned development revocation signer and injected anchor provider",
+      "enforcement_point": "EnrollmentRuntime grant consumption and completion",
+      "implementation_source": "core/ozmad/src/enrollment_runtime.rs",
+      "test_selector": "revocation_anchor_rollback_is_denied_before_grant_consumption",
+      "gap": "Runtime sequencing is integrated with a file-backed development anchor, but the provider is rollbackable, not wired in production main, and has no live feed or authority"
     },
     {
       "id": "membership-enrollment",

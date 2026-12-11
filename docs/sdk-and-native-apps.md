@@ -337,8 +337,15 @@ ABI 1.13 adds C and C++17 collaboration helper symbols over existing
 operations 23–29. This consumer-library API addition leaves the provider wire
 protocol and operation schemas unchanged; ABI 1.12 providers remain sufficient
 for these existing operations, subject to operation 29's separate capability
-and operation grant. ABI 1.12 consumers remain compatible with the ABI 1.13
-library but do not expose the new helper symbols themselves.
+and operation grant. ABI 1.12 and 1.13 consumers remain compatible with the
+ABI 1.14 library; applications need the ABI 1.14 header to call the new entry
+helpers.
+ABI 1.14 adds C and C++17 helpers for the existing metadata-only file-entry
+lookup and owner-scoped change-feed operations 35–36. They preserve the pinned
+request schemas (`path` and `{cursor, limit}`) and return opaque broker JSON.
+ABI 1.12 remains the minimum provider version for these operations; ABI 1.13
+providers are compatible, and earlier providers continue to receive
+`unsupported_operation`.
 The helpers validate
 stream IDs and bounds, build the broker wire payload, and return owned response
 JSON; owner/caller scope remains broker-derived.
@@ -492,7 +499,7 @@ backend contract explicitly provides them.
 5. Add C ABI and application-language bindings with shared conformance tests.
 6. Require every build family to declare SDK contract versions and run broker/
    SDK conformance during image qualification. The current build-family matrix
-   pins C ABI 1.13 (`development`) and OzmaFS profile 1 (`draft`, SDK revision
+   pins C ABI 1.14 (`development`) and OzmaFS profile 1 (`draft`, SDK revision
    `292e4c2`); this machine-checked planning declaration is not family
    conformance evidence.
 

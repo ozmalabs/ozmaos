@@ -287,6 +287,29 @@ impl From<RevocationJournalError> for AnchoredRevocationError {
     }
 }
 
+/// Bind the journal's already verified, current signed head to the injected
+/// anchor. Callers should check current validity before using the head to
+/// authorize an operation. This helper does not reread or fetch a feed.
+pub fn anchor_current_revocation_head<A: RevocationSequenceAnchor>(
+    journal: &RevocationJournal,
+    anchor: &mut A,
+) -> Result<(), AnchoredRevocationError> {
+    let snapshot = journal
+        .signed_snapshot()?
+        .ok_or(AnchoredRevocationError::Journal(
+            RevocationJournalError::MissingSnapshot,
+        ))?;
+    let digest =
+        canonical_signed_snapshot_digest(&snapshot).map_err(AnchoredRevocationError::Verify)?;
+    anchor
+        .check_and_advance(
+            journal.verifier_key_fingerprint(),
+            snapshot.sequence,
+            digest,
+        )
+        .map_err(AnchoredRevocationError::Anchor)
+}
+
 /// Verify and time-bound a snapshot, advance the external anchor, then persist
 /// the local journal. If the local write fails after anchor advancement, an
 /// identical-head retry can safely complete the journal write.

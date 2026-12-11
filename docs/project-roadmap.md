@@ -47,6 +47,39 @@ Continue using provisional kernel and image inputs for transitive development.
 Do not let a missing production kernel, image, or authority block unrelated
 work, and keep each development result distinct from qualification.
 
+The active pipeline run `48865080583` is testing commit `faceb5b` and has
+passed local checks, the QEMU lifecycle/recovery and provisional kernel stages,
+mapping authorization, independent QUIC peers, forced-kernel runtime
+StatusRead, and the Windows/macOS/family SDK jobs. The signed-app forced-kernel
+StatusRead step and denial cases for wrong pin, mismatched identity, revoked
+pin, and stale policy have passed; unauthorized-profile denial is running.
+Subscription, unavailable-source, no-common-profile, and mapping
+READY-to-StatusRead cases are still pending. Keep those distinct and do not
+treat this run as evidence for local changes made after `faceb5b`.
+
+Three independent development increments are in progress locally. C ABI 1.14
+adds typed C and C++17 clients for the existing OzmaFS file-entry lookup/feed
+operations 35–36, with compatibility coverage for ABI 1.12 and 1.13 providers.
+The Windows Named Pipe server path now recognizes those operations, requires
+both the operation grant and `org.ozma.fs.read`, and forwards the unchanged
+request and owner-bound cursor through `CanonicalRuntimeBridge`. A live pipe
+fixture exercises that boundary with a fake Core bridge. It does not install
+the concrete Windows `BrokerServices` or storage backend: `ozmad` still has
+Unix-only runtime modules. `EnrollmentRuntime` now checks an injected
+revocation sequence anchor before journal acceptance, grant replay consumption,
+and enrollment completion. Its file-backed adapter remains rollbackable and
+development-only. Integrate and validate these increments, then continue the
+broader open roadmap tracks, including concrete cross-platform Core/provider
+composition. Delegated audits should also identify executable gaps across
+storage, mesh, workload/runtime, and family delivery. A passing 2B run is a
+reference-path milestone, not project completion.
+
+The shared SDK wire-vector validator now requires ABI version fields to be
+JSON integers, rejecting booleans and floating-point values that Python would
+otherwise treat as integer-compatible. Focused tests cover malformed current
+and requested versions; broader canonicalization and schema coverage remain
+open.
+
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
    observation-to-admission path and enrollment-to-membership bridge, bounded
@@ -911,6 +944,11 @@ digests, and recover a journal commit after the anchor advanced before restart.
 The anchor remains in the filesystem rollback domain, so filesystem rollback
 resistance, live revocation delivery, and production revocation authority
 remain open.
+`EnrollmentRuntime` now takes the injected anchor on snapshot acceptance, grant
+consumption, and enrollment completion. It anchors the exact signed current
+journal head before grant replay or Enrolled-state mutation; rollback denial
+leaves those local states unchanged. This keeps the wire schema unchanged and
+does not install a rollback-resistant provider in runtime `main`.
 
 These are foundations, not a completed reference Core. The development runtime
 catalog can populate the durable process-lifetime session registry and has

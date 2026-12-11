@@ -1,7 +1,7 @@
 # OzmaOS C transport ABI (development scaffold)
 
 `include/ozmaos_sdk.h` is the versioned C consumer contract. The current
-version is `1.13`; the library accepts same-major requested versions at or
+version is `1.14`; the library accepts same-major requested versions at or
 below its minor version and reports the current version through
 `ozma_sdk_negotiate_abi`. Provider creation follows the same rule and still
 checks the provider struct size before reading its v1 fields.
@@ -22,7 +22,11 @@ operations 23–29. It changes only the consumer library surface: operation
 numbers and JSON schemas remain unchanged, provider ABI 1.12 remains sufficient
 for existing collaboration operations, and operation 29 retains its separate
 payload-read capability and grant. The collaboration helpers return opaque broker JSON and
-do not add authorization or parse session tokens.
+do not add authorization or parse session tokens. ABI 1.14 adds typed C and
+C++17 helpers for metadata-only entry lookup and owner-scoped entry feed
+operations 35–36. These helpers preserve broker response JSON and the feed
+cursor fields; providers must still negotiate ABI 1.12 or newer for these
+operations.
 `examples/fake_settings_client.c`
 shows client creation, one exchange, response access, and handle destruction.
 Its provider is deliberately fake; it demonstrates the transport seam and is

@@ -63,13 +63,13 @@ abi = vectors["abi_version"]
 if set(abi) != {"current", "cases"} or not isinstance(abi["cases"], list):
     fail("invalid ABI vector fields")
 current = abi["current"]
-if not isinstance(current, int) or not 0 < current <= 0xFFFFFFFF:
+if type(current) is not int or not 0 < current <= 0xFFFFFFFF:
     fail("invalid current ABI version")
 for case in abi["cases"]:
     if set(case) != {"requested", "status", "supported"}:
         fail("invalid ABI case fields")
     requested = case["requested"]
-    if not isinstance(requested, int) or not 0 <= requested <= 0xFFFFFFFF:
+    if type(requested) is not int or not 0 <= requested <= 0xFFFFFFFF:
         fail("invalid requested ABI version")
     compatible = requested >> 16 == current >> 16 and (requested & 0xFFFF) <= (current & 0xFFFF)
     expected_status = "ok" if compatible else "abi_mismatch"

@@ -27,6 +27,12 @@ struct collaboration_token final {
     std::string incarnation;
 };
 
+struct file_entry_cursor final {
+    std::string owner;
+    std::uint64_t watermark = 0;
+    std::uint64_t after_sequence = 0;
+};
+
 class response final {
 public:
     response() = default;
@@ -260,6 +266,31 @@ public:
         ozma_buffer_t *buffer = nullptr;
         status = ozma_ozmafs_session_observe_payloads(
             client_, &encoded, after_sequence, limit, &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_entry_lookup(const std::string &path,
+                                 ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_entry_lookup(
+            client_, reinterpret_cast<const std::uint8_t *>(path.data()), path.size(),
+            &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_entry_feed(const file_entry_cursor *cursor, std::uint32_t limit,
+                               ozma_status_t &status) const noexcept {
+        ozma_file_entry_cursor_t encoded{};
+        const ozma_file_entry_cursor_t *encoded_ptr = nullptr;
+        if (cursor != nullptr) {
+            encoded.owner = reinterpret_cast<const std::uint8_t *>(cursor->owner.data());
+            encoded.owner_len = cursor->owner.size();
+            encoded.watermark = cursor->watermark;
+            encoded.after_sequence = cursor->after_sequence;
+            encoded_ptr = &encoded;
+        }
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_entry_feed(client_, encoded_ptr, limit, &buffer);
         return response(buffer);
     }
 

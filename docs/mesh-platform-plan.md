@@ -281,6 +281,18 @@ hardware, remote, rollback-resistant, or production anchor exists, and no live
 revocation feed is connected. The gate remains open until an external adapter
 with the stated atomic semantics is implemented and qualified.
 
+`EnrollmentRuntime` now accepts an injected `RevocationSequenceAnchor` on its
+snapshot-accept, grant-consume, and enrollment-completion paths. Snapshot
+acceptance advances the anchor before writing the local journal. Before grant
+replay consumption or transition to Enrolled, the runtime verifies the current
+snapshot's time and identity scope, then binds its exact signed head to the
+anchor. A stale journal head rejected by the anchor leaves the grant replay
+journal and enrollment state unchanged. These APIs retain the existing wire
+contracts and do not install the file-backed adapter in production `main`.
+This composes the development anchor with the local enrollment control path; it
+does not make the anchor rollback resistant or establish live revocation
+delivery or authority.
+
 `membership_credential.rs` defines a bounded signed membership credential
 model. At each use, its pinned verifier checks the signature, exact node/key
 pair, scope set, validity window, and current durable revocation snapshot.
