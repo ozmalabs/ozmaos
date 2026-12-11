@@ -12,7 +12,7 @@ token SID and rechecks that the pipe PID and process handle are still live.
 correlate PID plus process creation time with a trusted launch record and
 verify the app catalog and policy. `UnavailableCatalogSessionAuthority`
 rejects every request; the crate has no positive default, synthetic catalog,
-signed-catalog verifier, frame parser/dispatcher, app launcher, or settings
+signed-catalog verifier, persistent listener, app launcher, or settings
 backend. It provides a one-shot local named-pipe create/connect/authorize
 primitive using the service-selected security descriptor.
 
@@ -20,14 +20,23 @@ The peer token query is scoped so `RevertToSelf` runs before authority dispatch.
 If reversion fails, the service process aborts because returning to caller code
 under the peer's impersonation would be unsafe.
 
+An authorized connection also exposes a bounded one-frame codec and dispatch
+callback. It checks the 4-byte big-endian length prefix, protocol version,
+request ID digest, duplicate JSON keys, known operation mapping, and the
+operation grant before invoking the callback. It serializes the matching
+response envelope and returns its length-prefixed bytes. This is only an
+in-memory frame boundary: callers still own pipe reads/writes and deadlines,
+and the crate does not yet connect the callback to Core's broker runtime.
+
 This is a contract and identity-collection scaffold, not a Windows broker or
 production provider. PID/path/SID evidence alone does not prove an app identity.
 The one-shot factory validates a present, non-null DACL, creates the first local
 pipe instance, rejects remote clients, handles the already-connected race, and
 returns the handle only after the injected authority succeeds. It does not
-provide a persistent listener loop, request framing/dispatch, signed-catalog
-verification, or a positive authority. A future host must map returned
-operation numbers through Core's canonical operation enum and keep session
+provide a persistent listener loop, pipe frame I/O, signed-catalog
+verification, or a positive authority. The codec maps the frozen C ABI
+operation names to their numeric grants, but does not yet invoke Core's
+canonical `Operation` enum or runtime. A future host must keep session
 revocation synchronized with process lifetime. Core's runtime registry and
-settings storage remain Unix-specific. The crate compiles independently of
-`ozmad` and depends only on the target-neutral session contract types.
+settings storage remain Unix-specific. This development scaffold is not native
+Windows provider qualification.

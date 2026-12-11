@@ -4,11 +4,15 @@
 //! This crate gathers OS identity from an already-connected pipe and delegates
 //! app/catalog authorization to an injected authority. It never derives an app
 //! identity from a PID, executable path, or user SID by itself. The default
-//! authority denies every session. A one-shot accept primitive is provided;
-//! no persistent listener loop, frame parser/dispatcher, app launcher,
+//! authority denies every session. A one-shot accept primitive and a bounded
+//! authorized-frame codec/dispatcher callback are provided; no persistent
+//! listener loop, pipe frame I/O, runtime broker bridge, app launcher,
 //! signed-catalog verifier, or settings backend exists yet.
 
 use ozmaos_session_contracts::AppSessionContext;
+use serde::{de, Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Number, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::mem::{size_of, zeroed};
@@ -39,6 +43,8 @@ const MAX_TOKEN_INFORMATION_BYTES: usize = 64 * 1024;
 const MAX_SID_BYTES: usize = 68;
 const MAX_IMAGE_PATH_UNITS: usize = 32_768;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+const MAX_BROKER_FRAME_BYTES: usize = 64 * 1024;
+const BROKER_PROTOCOL_VERSION: u16 = 1;
 
 /// OS facts for the process connected to a Windows named pipe.
 ///
@@ -186,6 +192,293 @@ impl AuthorizedPipeConnection {
     pub fn handle(&self) -> HANDLE {
         self.pipe.0
     }
+
+    /// Parse and dispatch one already-read length-prefixed broker frame.
+    ///
+    /// The caller must read the frame only after this connection has been
+    /// returned by `create_and_accept_authorized_pipe`. The operation is
+    /// checked against the grants minted for this connection before the
+    /// callback is invoked. This method does not perform pipe I/O or provide
+    /// request deadlines; production listener integration must supply both.
+    pub fn dispatch_frame<F>(&self, frame: &[u8], dispatch: F) -> Result<Vec<u8>, PipeFrameError>
+    where
+        F: FnOnce(&AuthorizedWindowsSession, u32, &Value) -> Result<Value, PipeBrokerFault>,
+    {
+        let request = decode_request_frame(frame)?;
+        let result = if self.session.allowed_operations.contains(&request.operation) {
+            dispatch(&self.session, request.operation, &request.payload)
+        } else {
+            Err(PipeBrokerFault::Denied)
+        };
+        encode_response_frame(&request.request_id, result)
+    }
+}
+
+/// Typed broker faults emitted by the platform-neutral Windows wire adapter.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipeBrokerFault {
+    InvalidRequest,
+    Denied,
+    Unsupported,
+    Conflict,
+    NotFound,
+    ResourceExhausted,
+    Unavailable,
+    BackendUnavailable,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PipeFrameError {
+    InvalidLength,
+    InvalidJson,
+    UnsupportedVersion,
+    RequestIdMismatch,
+    ResponseTooLarge,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PipeRequestFrame {
+    pub request_id: String,
+    pub operation: u32,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum PipeOperation {
+    Health,
+    WorkloadSubmit,
+    WorkloadGet,
+    WorkloadStop,
+    SettingsGet,
+    SettingsPut,
+    OzmaFsGet,
+    OzmaFsPut,
+    OzmaFsOpen,
+    OzmaFsRead,
+    OzmaFsRenew,
+    OzmaFsRelease,
+    OzmaFsSnapshot,
+    OzmaFsCommittedFeed,
+    OzmaFsIndexQuery,
+    OzmaFsObserve,
+    OzmaFsWarm,
+    OzmaFsResidencyRead,
+    OzmaFsResidencyRelease,
+    OzmaFsResidencyRenew,
+    OzmaFsHttpOpen,
+    OzmaFsHttpSearch,
+    OzmaLogAppend,
+    OzmaLogTail,
+    OzmaLogExport,
+    OzmaFsSessionOpen,
+    OzmaFsSessionJoin,
+    OzmaFsSessionPropose,
+    OzmaFsSessionObserve,
+    OzmaFsSessionObservePayloads,
+    StatusRead,
+    MappingBootstrap,
+    OzmaFsSessionRevoke,
+    OzmaFsSessionClose,
+}
+
+impl PipeOperation {
+    const fn code(self) -> u32 {
+        match self {
+            Self::Health => 1,
+            Self::WorkloadSubmit => 2,
+            Self::WorkloadGet => 3,
+            Self::WorkloadStop => 4,
+            Self::SettingsGet => 5,
+            Self::SettingsPut => 6,
+            Self::OzmaFsGet => 7,
+            Self::OzmaFsPut => 8,
+            Self::OzmaFsOpen => 9,
+            Self::OzmaFsRead => 10,
+            Self::OzmaFsRenew => 11,
+            Self::OzmaFsRelease => 12,
+            Self::OzmaFsSnapshot => 13,
+            Self::OzmaFsCommittedFeed => 14,
+            Self::OzmaFsIndexQuery => 15,
+            Self::OzmaFsObserve => 16,
+            Self::OzmaFsWarm => 17,
+            Self::OzmaFsResidencyRead => 18,
+            Self::OzmaFsResidencyRelease => 19,
+            Self::OzmaLogAppend => 20,
+            Self::OzmaLogTail => 21,
+            Self::OzmaLogExport => 22,
+            Self::OzmaFsSessionOpen => 23,
+            Self::OzmaFsSessionJoin => 24,
+            Self::OzmaFsSessionPropose => 25,
+            Self::OzmaFsSessionObserve => 26,
+            Self::OzmaFsSessionRevoke => 27,
+            Self::OzmaFsSessionClose => 28,
+            Self::OzmaFsSessionObservePayloads => 29,
+            Self::StatusRead => 30,
+            Self::MappingBootstrap => 31,
+            Self::OzmaFsResidencyRenew => 32,
+            Self::OzmaFsHttpOpen => 33,
+            Self::OzmaFsHttpSearch => 34,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PipeRequestEnvelope {
+    protocol_version: u16,
+    request_id: String,
+    operation: PipeOperation,
+    payload: StrictJsonValue,
+}
+
+impl<'de> Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer
+            .deserialize_any(StrictValueVisitor)
+            .map(StrictJsonValue)
+    }
+}
+
+struct StrictJsonValue(Value);
+
+struct StrictValueVisitor;
+
+impl<'de> de::Visitor<'de> for StrictValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Value::from(value))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Number::from_f64(value)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: de::Error,
+    {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::SeqAccess<'de>,
+    {
+        let mut values = Vec::new();
+        while let Some(value) = sequence.next_element::<StrictJsonValue>()? {
+            values.push(value.0);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<A>(self, mut object: A) -> Result<Self::Value, A::Error>
+    where
+        A: de::MapAccess<'de>,
+    {
+        let mut values = Map::new();
+        while let Some(key) = object.next_key::<String>()? {
+            if values.contains_key(&key) {
+                return Err(de::Error::custom("duplicate JSON object key"));
+            }
+            values.insert(key, object.next_value::<StrictJsonValue>()?.0);
+        }
+        Ok(Value::Object(values))
+    }
+}
+
+#[derive(Serialize)]
+struct PipeResponseEnvelope<'a> {
+    protocol_version: u16,
+    request_id: &'a str,
+    result: Result<Value, PipeBrokerFault>,
+}
+
+fn decode_request_frame(frame: &[u8]) -> Result<PipeRequestFrame, PipeFrameError> {
+    if frame.len() < 4 || frame.len() > MAX_BROKER_FRAME_BYTES + 4 {
+        return Err(PipeFrameError::InvalidLength);
+    }
+    let length = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+    if length == 0 || length > MAX_BROKER_FRAME_BYTES || frame.len() != length + 4 {
+        return Err(PipeFrameError::InvalidLength);
+    }
+    let request: PipeRequestEnvelope =
+        serde_json::from_slice(&frame[4..]).map_err(|_| PipeFrameError::InvalidJson)?;
+    if request.protocol_version != BROKER_PROTOCOL_VERSION {
+        return Err(PipeFrameError::UnsupportedVersion);
+    }
+    let payload = request.payload.0;
+    let canonical = serde_json::to_vec(&(request.operation, &payload))
+        .map_err(|_| PipeFrameError::InvalidJson)?;
+    let digest = Sha256::digest(canonical);
+    let mut expected = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        write!(&mut expected, "{byte:02x}").map_err(|_| PipeFrameError::InvalidJson)?;
+    }
+    if request.request_id != expected {
+        return Err(PipeFrameError::RequestIdMismatch);
+    }
+    Ok(PipeRequestFrame {
+        request_id: request.request_id,
+        operation: request.operation.code(),
+        payload,
+    })
+}
+
+fn encode_response_frame(
+    request_id: &str,
+    result: Result<Value, PipeBrokerFault>,
+) -> Result<Vec<u8>, PipeFrameError> {
+    let body = serde_json::to_vec(&PipeResponseEnvelope {
+        protocol_version: BROKER_PROTOCOL_VERSION,
+        request_id,
+        result,
+    })
+    .map_err(|_| PipeFrameError::InvalidJson)?;
+    if body.is_empty() || body.len() > MAX_BROKER_FRAME_BYTES {
+        return Err(PipeFrameError::ResponseTooLarge);
+    }
+    let length = u32::try_from(body.len()).map_err(|_| PipeFrameError::ResponseTooLarge)?;
+    let mut frame = Vec::with_capacity(body.len() + 4);
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(&body);
+    Ok(frame)
 }
 
 /// Create a local named-pipe instance using an explicit service-selected DACL,

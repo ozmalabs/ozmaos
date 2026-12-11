@@ -277,10 +277,11 @@ transitive development; keep qualification evidence separate.
    runner now accepts either directory and fails clearly if both are absent.
    Hosted run `48714747023` on `4209d34` failed Core local checks because three
    existing assertions still accessed the provider field before its new wrapper;
-   run `48715045855` on `c4dda18` confirmed the same failure. Those references
-   and default-feature dead-code lint findings are fixed. Default and optional
-   feature compile/Clippy checks pass locally. Do not claim the branch green;
-   capture Core Edge and QUIC results from a rerun after the fix.
+   run `48715045855` on `c4dda18` confirmed the same failure. In `48715398548`,
+   Core passed default checks but failed compiling the QEMU smoke feature on a
+   second wrapper assertion. That fixture now uses an independent call counter.
+   Default and optional-feature compile/Clippy checks pass locally. Do not claim
+   the branch green; capture Core Edge and QUIC results from a rerun.
 2. The bounded [2N QEMU/EDK2 development profile](project-roadmap.md#2n-closure-boundary)
    is now passed as `guest-tested`, `qualification=none`. Anti-rollback and
    offline fallback are explicitly unsupported without trusted persistent
@@ -311,12 +312,14 @@ transitive development; keep qualification evidence separate.
    evidence, Linux socket cookie and revocation freshness. The default source
    returns no lease. The optional Linux `kernel-quic-helper` FFI connector
    translates the patched helper output, and its default revocation authority
-   denies issuance. An uncommitted, feature-gated source draft now opens and
-   leases its own candidate socket, then reads a bounded `StatusRead` response
-   over that socket under an explicit root-owned development policy and test
-   revocation fixture. Its library compile and Clippy checks pass, but it is
-   not wired into runtime configuration or hosted CI and uses client role with
-   one IPv4 endpoint. A final pre-delivery hook now rechecks the lease and
+   denies issuance. A committed, feature-gated development source now opens
+   and leases its own candidate socket, then reads a bounded `StatusRead`
+   response over that socket under an explicit root-owned policy and test
+   revocation fixture. Runtime adapters bridge `AppSessionContext` to
+   `RuntimeContext` and deny Health, but `main` does not instantiate them. A
+   static-musl link attempt with `kernel-quic-helper` fails with
+   `cannot find -lquic`, so the helper cannot ship in the Core image yet. The
+   source uses client role with one IPv4 endpoint. A final pre-delivery hook rechecks the lease and
    fixture revocation with a refreshed Unix clock and rejects clock rollback;
    the candidate UAPI confirms the stream/datagram flag values. A residual
    revocation race remains after the fixture check because there are no

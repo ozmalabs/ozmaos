@@ -554,6 +554,9 @@ name = "ozmaos-windows-host"
 version = "0.1.0"
 dependencies = [
  "ozmaos-session-contracts",
+ "serde",
+ "serde_json",
+ "sha2",
  "windows-sys 0.59.0",
 ]
 

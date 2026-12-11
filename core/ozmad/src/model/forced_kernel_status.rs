@@ -137,15 +137,15 @@ pub enum ForcedKernelFault {
 
 #[cfg(feature = "qemu-smoke")]
 struct QemuCountingStatusProvider {
-    calls: std::cell::Cell<u64>,
+    calls: std::rc::Rc<std::cell::Cell<u64>>,
     snapshot: crate::status_broker::StatusSnapshot,
 }
 
 #[cfg(feature = "qemu-smoke")]
 impl QemuCountingStatusProvider {
-    fn new() -> Self {
+    fn new(calls: std::rc::Rc<std::cell::Cell<u64>>) -> Self {
         Self {
-            calls: std::cell::Cell::new(0),
+            calls,
             snapshot: crate::status_broker::StatusSnapshot {
                 profile: "org.ozma.indicators/1".into(),
                 generation: 1,
@@ -437,7 +437,8 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
             instance_continuity_authorized: true,
         }),
     };
-    let provider = QemuCountingStatusProvider::new();
+    let provider_calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let provider = QemuCountingStatusProvider::new(provider_calls.clone());
     let mut forced_status =
         crate::forced_kernel_status_broker::ForcedKernelStatusBrokerService::with_provider(
             QemuForcedStatusPolicy,
@@ -491,7 +492,7 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
     drop(services);
     if response["result"]["Err"] != "backend_unavailable"
         || forced_status.effects() != &SessionEffects::default()
-        || forced_status.provider().calls.get() != 0
+        || provider_calls.get() != 0
     {
         return Err("broker StatusRead did not fail typed and empty before provider/effects");
     }

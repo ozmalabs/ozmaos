@@ -58,6 +58,121 @@ pub enum RuntimeContext {
     App(AppSessionContext),
 }
 
+/// Adapt a forced-kernel status policy that accepts authenticated app
+/// sessions to the runtime context. Health requests are denied and receive no
+/// status capability; only the app variant reaches the inner policy.
+pub struct RuntimeForcedKernelStatusPolicy<P> {
+    inner: P,
+    no_grants: Vec<String>,
+}
+
+impl<P> RuntimeForcedKernelStatusPolicy<P> {
+    pub fn new(inner: P) -> Self {
+        Self {
+            inner,
+            no_grants: Vec::new(),
+        }
+    }
+}
+
+impl<P: crate::forced_kernel_status_broker::ForcedKernelStatusPolicy<AppSessionContext>>
+    crate::forced_kernel_status_broker::ForcedKernelStatusPolicy<RuntimeContext>
+    for RuntimeForcedKernelStatusPolicy<P>
+{
+    fn granted_capabilities(&self, context: &RuntimeContext) -> &[String] {
+        match context {
+            RuntimeContext::App(app) => self.inner.granted_capabilities(app),
+            RuntimeContext::Health => &self.no_grants,
+        }
+    }
+
+    fn binding_for(
+        &self,
+        context: &RuntimeContext,
+        requested_profile: &str,
+    ) -> Result<crate::forced_kernel_status::StatusBinding, BrokerFault> {
+        match context {
+            RuntimeContext::App(app) => self.inner.binding_for(app, requested_profile),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+
+    fn backend_token(
+        &self,
+        context: &RuntimeContext,
+    ) -> Result<Option<crate::forced_kernel_status::BackendToken>, BrokerFault> {
+        match context {
+            RuntimeContext::App(app) => self.inner.backend_token(app),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+}
+
+/// Adapt a forced-kernel status source from authenticated app sessions to the
+/// runtime context while denying health-context access at every source hook.
+pub struct RuntimeForcedKernelStatusSource<S>(S);
+
+impl<S> RuntimeForcedKernelStatusSource<S> {
+    pub fn new(inner: S) -> Self {
+        Self(inner)
+    }
+}
+
+impl<S: crate::forced_kernel_status_broker::ForcedKernelStatusSource<AppSessionContext>>
+    crate::forced_kernel_status_broker::ForcedKernelStatusSource<RuntimeContext>
+    for RuntimeForcedKernelStatusSource<S>
+{
+    fn authorize_for_status_read(
+        &mut self,
+        context: &RuntimeContext,
+        binding: &crate::forced_kernel_status::StatusBinding,
+    ) -> Result<Option<crate::kernel_quic_lease::KernelQuicStatusToken>, BrokerFault> {
+        match context {
+            RuntimeContext::App(app) => self.0.authorize_for_status_read(app, binding),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+
+    fn snapshot_for(
+        &mut self,
+        context: &RuntimeContext,
+        binding: &crate::forced_kernel_status::StatusBinding,
+        token: Option<&crate::kernel_quic_lease::KernelQuicStatusToken>,
+    ) -> Result<crate::status_broker::StatusSnapshot, BrokerFault> {
+        match context {
+            RuntimeContext::App(app) => self.0.snapshot_for(app, binding, token),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+
+    fn refresh_binding_time(
+        &mut self,
+        context: &RuntimeContext,
+        binding: &mut crate::forced_kernel_status::StatusBinding,
+    ) -> Result<(), BrokerFault> {
+        match context {
+            RuntimeContext::App(app) => self.0.refresh_binding_time(app, binding),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+
+    fn confirm_status_delivery(
+        &mut self,
+        context: &RuntimeContext,
+        binding: &crate::forced_kernel_status::StatusBinding,
+        token: Option<&crate::kernel_quic_lease::KernelQuicStatusToken>,
+    ) -> Result<(), BrokerFault> {
+        match context {
+            RuntimeContext::App(app) => self.0.confirm_status_delivery(app, binding, token),
+            RuntimeContext::Health => Err(BrokerFault::Denied),
+        }
+    }
+
+    fn classification(&self) -> &'static str {
+        self.0.classification()
+    }
+}
+
 pub struct RuntimeAuthorizer {
     owner_uid: u32,
     sessions: SessionAuthority,

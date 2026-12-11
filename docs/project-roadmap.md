@@ -81,11 +81,13 @@ remain in scope.
    neither. Hosted run `48714747023` on `4209d34` failed in Core local checks
    because three existing assertions still referenced the provider field
    before it was wrapped by the compatibility source. Run `48715045855` on
-   `c4dda18` confirmed the same failure. The references are fixed, and default
-   Clippy also exposed dead code in feature-gated lease helpers; narrow
-   documented allowances now cover those helpers. Default and feature-gated
-   Clippy/compile checks pass locally. Do not claim the branch green. Capture
-   Core Edge and QUIC interop outcomes from a rerun after these fixes.
+   `c4dda18` confirmed the same failure; those references were fixed. Default
+   Clippy exposed dead code in feature-gated lease helpers; narrow documented
+   allowances now cover them. The QEMU helper compile then found one more
+   wrapped-provider assertion in the smoke fixture; the fixture now observes
+   its call counter independently. Default and feature-gated Clippy/compile
+   checks pass locally. Do not claim the branch green. Capture Core Edge and
+   QUIC interop outcomes from a rerun after these fixes.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
@@ -128,12 +130,14 @@ remain in scope.
    API. `KernelQuicConnectionLease` binds trusted app/status scope to a Linux
    socket cookie with a one-second lease and fail-closed revocation freshness.
    The optional Linux `kernel-quic-helper` FFI connector translates helper
-   output, and its default revocation authority denies issuance. The current
-   uncommitted source draft now creates a candidate socket, authenticates and
-   leases that same socket, and reads a bounded `StatusRead` response through
-   it under an explicit root-owned development policy with a test revocation
-   fixture. Its feature-gated Linux library check and Clippy pass, but it is
-   not wired into `ozmad` runtime configuration or hosted CI. It uses one IPv4
+   output, and its default revocation authority denies issuance. The committed
+   development source opens a candidate socket, authenticates and leases that
+   same socket, and reads a bounded `StatusRead` response through it under an
+   explicit root-owned development policy with a test revocation fixture.
+   Runtime adapters now bridge app-session policy/source to `RuntimeContext`
+   and deny Health access, but `main` does not instantiate them. A static-musl
+   link attempt with `kernel-quic-helper` fails with `cannot find -lquic`, so
+   the helper still cannot ship in the Core image. The source uses one IPv4
    endpoint and client role only. A final pre-delivery hook now rechecks the
    socket lease and fixture revocation with a refreshed Unix clock, rejecting
    clock rollback. The candidate UAPI confirms the stream/datagram flags. A
@@ -146,9 +150,13 @@ remain in scope.
    (SHA-256 `640c8096f956478abba03670d496346199ad536eb0451787c4bcfa69b153b06c`,
    `qualification=none`). Keep peer trust, production provenance, and
    qualification open while advancing with provisional inputs. A repeatable
-   two-QEMU, two-way quic-go interop lane is wired into Core CI; its first
-   hosted execution and evidence review remain pending. It uses a generated
-   diagnostic trust anchor and remains development-only.
+   two-QEMU, two-way quic-go interop lane is wired into Core CI. Hosted runs
+   `48711005119` and `48711760446` failed before peer execution because the
+   runner assumed runtime libraries were under `lib`; the runner now handles
+   both `lib` and `lib64`. Run `48715398548` failed earlier in the QEMU smoke
+   feature compile on a stale provider assertion, now fixed. A hosted rerun is
+   pending. The lane uses a generated diagnostic trust anchor and remains
+   development-only.
    Model-only selection is not a 2B pass.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
    and adapter work may proceed with provisional or simulated dependencies. Keep
@@ -214,6 +222,13 @@ transport, and production authority remain open. These are integration
 artifacts, not 0B or full 2C closure. Continue on the CI-backed open cases while
 advancing the next critical 2B integration gate; do not create detached
 model-only variants.
+
+The Windows host crate now adds an in-memory v1 frame codec and grant-checked
+dispatch callback after its one-shot authorized pipe accept. Windows GNU and
+MSVC compile checks and GNU Clippy pass locally. The caller still owns pipe
+I/O and deadlines; there is no persistent listener, Core runtime bridge,
+positive catalog authority, signed-catalog verifier, or settings backend. This
+is a development scaffold, not 2C conformance.
 
 ## Current project status (2026-12-11)
 
