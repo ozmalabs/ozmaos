@@ -229,20 +229,19 @@ remain in scope.
    Core step; its report records full candidate bundle validation and remains
    `qualification=none`, `passed_gate=false`. A signed-app negative QEMU mode
    now covers wrong pin, revoked pin, stale policy, and unauthorized profile;
-   CI runs each mode and uploads separate evidence. Closed local reports for
-   revoked pin (`9a1858c670df6e0eb8870d75ad7cae668d095c7e9eff850d478516c34af5610a`),
-   stale policy (`a67d32218f2c80db81a4da60fcf1ba13d94a2d7fc12932f4a3604b615e753a77`),
-   and unauthorized profile (`2eedd668d02e22b092bfde6fe4ebf4641cd190992c7dbf8d629fd3dbade6164d`)
-   validate with zero payload and no fallback. A wrong-pin run passed, but its
-   matching guest log was overwritten by a later network-flaky retry, so there
-   is no currently closed local report for that case; the new CI run must
-   produce it. A development mapping sentinel now rejects mutation before
-   socket use, but no SDK descriptor negotiation is exercised. Continue with
-   wrong identity/service binding, an independently unauthorized subscription,
-   negotiated mapping mismatch/profile cases, unavailable-kernel denial through
-   the signed app, and a closed wrong-pin bundle. Production authority, live
-   revocation, ordinary image integration, production provenance, and 2B
-   qualification remain open.
+   CI runs each mode and uploads separate evidence. Hosted run `48776040280`
+   on `a634767` passed the full workflow and all four negative app-session
+   steps. The closed reports validate with zero payload and no fallback:
+   wrong pin `fb2e9f89ca4b1729de69a722bdacb15f85b64b55d8b2854e62ddc3848ca88025`,
+   revoked pin `b63b1333e338eb461b7fd1e431f2a043a05db401b6b81a128a3d861b23d25095`,
+   stale policy `bcdc5131957cf5c0e87c8613af5f469fcc96a14a40381c53c2b725473984be11`,
+   and unauthorized profile `4c0df5928d8ce8347ade02384cc8e8ce50dfe2c250035c713d902d0569f10824`.
+   A development mapping sentinel now rejects mutation before socket use, but
+   no SDK descriptor negotiation is exercised. Continue with wrong
+   identity/service binding, an independently unauthorized subscription,
+   negotiated mapping mismatch/profile cases, and unavailable-kernel denial
+   through the signed app. Production authority, live revocation, ordinary
+   image integration, production provenance, and 2B qualification remain open.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
    and adapter work may proceed with provisional or simulated dependencies. Keep
    their own evidence and qualification boundaries explicit; only work that
