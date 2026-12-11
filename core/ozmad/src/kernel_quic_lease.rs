@@ -15,6 +15,7 @@ use std::os::fd::{AsRawFd, RawFd};
 const REQUIRED_TLS_VERSION: &str = "TLS1.3";
 const REQUIRED_ALPN: &str = "ozma-status/1";
 const MAX_REVOCATION_AGE_MS: u64 = 5_000;
+#[allow(dead_code)] // Used when the lease issuer is composed with runtime sockets.
 const MAX_LEASE_LIFETIME_MS: u64 = 1_000;
 
 /// Evidence returned by `quic_client_authenticated_handshake` after its
@@ -22,6 +23,7 @@ const MAX_LEASE_LIFETIME_MS: u64 = 1_000;
 /// Its fields remain crate-private so a broker request or external caller
 /// cannot manufacture a successful proof.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // No production socket owner constructs evidence yet.
 pub(crate) struct AuthenticatedHandshakeEvidence {
     peer_spki_sha256: [u8; 32],
     tls_exporter: [u8; 32],
@@ -34,6 +36,7 @@ pub(crate) struct AuthenticatedHandshakeEvidence {
 /// handshake with the supplied descriptor itself, then validate revocation
 /// against the returned peer evidence and current root-owned policy. This trait
 /// is crate-private: app-facing callers cannot supply handshake evidence.
+#[allow(dead_code)] // Implemented by the optional helper; runtime composition remains open.
 pub(crate) trait AuthenticatedKernelQuicConnector {
     fn authenticate_socket(
         &mut self,
@@ -52,6 +55,7 @@ pub(crate) trait AuthenticatedKernelQuicConnector {
 /// Trusted revocation source used by the optional libquic connector. A real
 /// implementation must verify freshness and policy authority for this exact
 /// pinned peer; the default implementation below always denies issuance.
+#[allow(dead_code)] // The default source denies until trusted revocation is wired.
 pub(crate) trait KernelQuicRevocationAuthority {
     fn checked_at_ms(
         &mut self,
@@ -63,6 +67,7 @@ pub(crate) trait KernelQuicRevocationAuthority {
 
 /// Fail-closed revocation authority until a signed/current feed is composed.
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)] // Constructed by runtime composition when the helper is selected.
 pub(crate) struct UnavailableKernelQuicRevocationAuthority;
 
 impl KernelQuicRevocationAuthority for UnavailableKernelQuicRevocationAuthority {
@@ -219,6 +224,7 @@ impl KernelQuicConnectionLease {
     /// live descriptor. The connector receives this descriptor's raw fd, and
     /// the SO_COOKIE is checked before and after the handshake and revocation
     /// lookup so evidence cannot accidentally be paired with another socket.
+    #[allow(dead_code)] // The runtime socket owner has not been implemented yet.
     pub(crate) fn issue_from_connector(
         socket: &impl AsRawFd,
         app: &AppSessionContext,
@@ -237,6 +243,7 @@ impl KernelQuicConnectionLease {
         Self::issue_for_cookie(cookie, app, binding, evidence, checked_at)
     }
 
+    #[allow(dead_code)] // Called only after the authenticated connector is composed.
     fn issue_for_cookie(
         socket_cookie: u64,
         app: &AppSessionContext,
@@ -404,10 +411,12 @@ fn decode_sha256_pin(pin: &str) -> Result<[u8; 32], BrokerFault> {
         return Err(BrokerFault::Denied);
     }
     let mut digest = [0_u8; 32];
-    for (index, chunk) in pin.as_bytes().chunks_exact(2).enumerate() {
-        let high = hex_nibble(chunk[0]).ok_or(BrokerFault::Denied)?;
-        let low = hex_nibble(chunk[1]).ok_or(BrokerFault::Denied)?;
-        digest[index] = (high << 4) | low;
+    for (index, destination) in digest.iter_mut().enumerate() {
+        let offset = index * 2;
+        let bytes = pin.as_bytes();
+        let high = hex_nibble(bytes[offset]).ok_or(BrokerFault::Denied)?;
+        let low = hex_nibble(bytes[offset + 1]).ok_or(BrokerFault::Denied)?;
+        *destination = (high << 4) | low;
     }
     Ok(digest)
 }

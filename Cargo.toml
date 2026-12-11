@@ -1,3 +1,3 @@
 [workspace]
-members = ["contracts/session", "core/ozmad", "sdk/c-abi"]
+members = ["contracts/session", "core/ozmad", "platform/windows-host", "sdk/c-abi"]
 resolver = "2"

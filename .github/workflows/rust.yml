@@ -264,33 +264,6 @@ jobs:
           scripts/qemu-3b-joined-settings-e2e-smoke.sh
           python3 scripts/validate-qemu-3b-joined-settings-report.py \
             "$OZMA_3B_JOINED_OUT/3b-joined-settings-report.json"
-      - name: Exercise provisional 2K kernel-enabled image payload in QEMU
-        env:
-          OZMA_QEMU_KERNEL: ${{ runner.temp }}/ozmaos-provisional-vmlinuz
-          OZMA_QEMU_KERNEL_MODULE: ${{ runner.temp }}/ozmaos-provisional-module
-          OZMA_SECUREBOOT_OUT: ${{ runner.temp }}/ozmaos-qemu-2k-kernel-enabled
-          OZMA_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd
-          OZMA_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd
-          OZMA_SECUREBOOT_TEST_KEY: /usr/share/ovmf/PkKek-1-snakeoil.key
-          OZMA_SECUREBOOT_TEST_CERT: /usr/share/ovmf/PkKek-1-snakeoil.pem
-          OZMA_UKIFY: /usr/bin/ukify
-          OZMA_UKI_STUB: /usr/lib/systemd/boot/efi/linuxx64.efi.stub
-          OZMA_PEFILE_PATH: /usr/lib/python3/dist-packages
-          OZMA_QEMU_BOOT_SECONDS: '15'
-        run: |
-          set -euo pipefail
-          test -r "$OZMA_QEMU_KERNEL"
-          busybox_helper="$(command -v busybox)"
-          export OZMA_QEMU_KERNEL_HELPER="$busybox_helper"
-          module_source="$(find /lib/modules -type f \( -name '*.ko' -o -name '*.ko.xz' -o -name '*.ko.zst' \) -print -quit)"
-          test -n "$module_source"
-          sudo install -m 0644 "$module_source" "$OZMA_QEMU_KERNEL_MODULE"
-          test -r "$OZMA_QEMU_KERNEL_MODULE"
-          test -r "$OZMA_QEMU_KERNEL_HELPER"
-          mkdir -p "$OZMA_SECUREBOOT_OUT"
-          echo "provisional_kernel_module_source=$module_source"
-          scripts/qemu-secureboot-slots-dev.sh
-          test -s "$OZMA_SECUREBOOT_OUT/kernel-enabled-image-manifest.json"
       - name: Build and exercise provisional 2K module loader pair in QEMU
         env:
           OZMA_QEMU_KERNEL: ${{ runner.temp }}/ozmaos-provisional-vmlinuz
@@ -332,6 +305,40 @@ jobs:
             "$build_out/matching.ko" "$build_out/mismatched.ko" \
             "$(command -v busybox)" "$build_out/module-build-provenance.json" \
             "$OZMA_KERNEL_MODULE_PROBE_OUT"
+      - name: Exercise provisional 2K kernel-enabled image payload in QEMU
+        env:
+          OZMA_QEMU_KERNEL: ${{ runner.temp }}/ozmaos-provisional-vmlinuz
+          OZMA_QEMU_KERNEL_MODULE: ${{ runner.temp }}/ozmaos-kernel-module-build/matching.ko
+          OZMA_SECUREBOOT_OUT: ${{ runner.temp }}/ozmaos-qemu-2k-kernel-enabled
+          OZMA_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd
+          OZMA_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd
+          OZMA_SECUREBOOT_TEST_KEY: /usr/share/ovmf/PkKek-1-snakeoil.key
+          OZMA_SECUREBOOT_TEST_CERT: /usr/share/ovmf/PkKek-1-snakeoil.pem
+          OZMA_UKIFY: /usr/bin/ukify
+          OZMA_UKI_STUB: /usr/lib/systemd/boot/efi/linuxx64.efi.stub
+          OZMA_PEFILE_PATH: /usr/lib/python3/dist-packages
+          OZMA_QEMU_BOOT_SECONDS: '15'
+        run: |
+          set -euo pipefail
+          test -r "$OZMA_QEMU_KERNEL"
+          busybox_helper="$(command -v busybox)"
+          export OZMA_QEMU_KERNEL_HELPER="$busybox_helper"
+          test -r "$OZMA_QEMU_KERNEL_MODULE"
+          test -r "$OZMA_QEMU_KERNEL_HELPER"
+          module_vermagic="$(modinfo -F vermagic "$OZMA_QEMU_KERNEL_MODULE")"
+          [[ "$module_vermagic" == "$OZMA_PROVISIONAL_KERNEL_RELEASE "* ]] || {
+            echo "matching module vermagic unexpectedly differs: $module_vermagic" >&2
+            exit 1
+          }
+          mkdir -p "$OZMA_SECUREBOOT_OUT"
+          echo "provisional_kernel_module_source=$RUNNER_TEMP/ozmaos-kernel-module-build/matching.ko"
+          scripts/qemu-secureboot-slots-dev.sh
+          test -s "$OZMA_SECUREBOOT_OUT/kernel-enabled-image-manifest.json"
+          linked_out="$RUNNER_TEMP/ozmaos-qemu-2k-linked"
+          python3 scripts/kernel_image_module_link_report.py \
+            "$OZMA_SECUREBOOT_OUT" \
+            "$RUNNER_TEMP/ozmaos-qemu-2k-module-loader" \
+            "$linked_out/kernel-image-module-link-report.json"
       - name: Exercise pinned provisional kernel QUIC candidate peer path in QEMU
         env:
           OZMA_QUIC_QEMU_SECONDS: '120'
@@ -498,6 +505,14 @@ jobs:
         with:
           name: ozmaos-2k-module-loader-development-evidence
           path: ${{ runner.temp }}/ozmaos-qemu-2k-module-loader/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload provisional 2K kernel/module linked evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-2k-kernel-module-link-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-2k-linked/
           if-no-files-found: warn
           retention-days: 7
       - name: Upload provisional kernel QUIC candidate peer evidence

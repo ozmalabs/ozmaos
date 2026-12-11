@@ -65,7 +65,15 @@ remain in scope.
    previous `docs/ozmafs.md` digest. The reviewed source digest is refreshed
    and the threat-contract validator passes. Neither run reached Core Edge
    QEMU or the new QUIC QEMU interop step, so hosted evidence from those paths
-   remains pending. A hosted rerun is pending; do not claim the branch green.
+   remains pending. Run `48709281901` on `3e6fc59` then failed the formatting
+   gate on `kernel_quic_lease.rs`, `lib.rs`, and `private_settings.rs`; those
+   files are formatted and `cargo fmt --all -- --check` passes at `65a30cf`.
+   Run `48709832923` on `65a30cf` then reached Clippy and rejected the
+   intentionally uncomposed QUIC lease scaffold's dead code and fixed-size
+   `chunks_exact` decode. The scaffold now documents narrow dead-code allowances
+   until runtime composition and decodes fixed-width pin pairs without that
+   lint; formatting and workspace Clippy pass locally.
+   Hosted rerun is pending; do not claim the branch green.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
@@ -716,14 +724,19 @@ synthetic appraisal/authority and physical durability remain unqualified.
   not an authenticated listener or transport run, and does not pass 2B;
   the existing production input, peer trust, revocation, role-swap, runtime
   connection-correlation, and stream/datagram requirements remain open.
-- The 2K development image runner now stages arbitrary kernel, module, and
-  helper inputs into signed Secure Boot UKIs, checks A/B/recovery payload
+- The 2K development image runner stages a provisional kernel, the exact
+  unsigned matching module from the loader probe, and a helper into signed
+  Secure Boot UKIs, checks A/B/recovery payload
   presence, and rejects wrong-signer and tampered images. Its closed manifest
   binds the inputs, runner, UKIs, and QEMU logs. The latest report is
   `/tmp/ozmaos-2k-closed-evidence-2026-12-10/kernel-enabled-image-manifest.json`
   (SHA-256 `40f25aaf36a6d3faaea76fb2c6aed74d95e248db4952610b5b5db15b3058ef58`).
-  The module is not loaded; ABI, kernel transport, and production trust remain
-  unqualified. CI now runs the provisional path; hosted execution is pending.
+  The unsigned module is loaded only in the separate direct-QEMU probe; signed
+  UKI guests only verify the exact module bytes are present. A new link report
+  binds both closed reports and checks kernel/module SHA-256 equality plus
+  module-build provenance. Hosted execution of this linked workflow remains
+  pending; ABI, module signer policy, kernel transport, and production trust
+  remain unqualified.
 - A separate bounded QEMU module probe now loads and unloads the harmless
   unsigned `ozmaos_probe` module against provisional Linux 6.8.0-155, then
   confirms that a module built against 6.8.0-50 headers is rejected because its

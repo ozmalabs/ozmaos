@@ -45,3 +45,13 @@ loader compatibility check only; its provisional kernel and unsigned test
 modules do not qualify general ABI compatibility, module-signature policy,
 QUIC/UAPI, transport, or production trust. The GitHub Actions artifact is
 `ozmaos-2k-module-loader-development-evidence`.
+
+The workflow now runs that probe before Secure Boot image packaging and places
+the exact `matching.ko` bytes from the probe into the signed A/B/recovery UKIs.
+A link report compares the kernel and module SHA-256 values across both closed
+reports and embeds the module-build provenance. This joins the tested build
+tuple to the packaged payload. The probe still loads the unsigned module only
+in its separate direct-QEMU boot; the Secure Boot image guests check that the
+same module bytes are present and do not load them. Module signer policy,
+general ABI compatibility, transport, and production qualification remain
+open.
