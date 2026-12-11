@@ -94,11 +94,16 @@ remain in scope.
    passed the full workflow, including Core Edge, both QUIC peer lanes, and the
    corrected runtime `StatusRead` step. Its runtime report SHA-256 is
    `2414a5a947d5c5627341f7193e90ffd1e745cbbe0f1c44dd5bacae26526a9bdf`;
-   it remains `qualification=none`. Hosted run `48751714630` on
-   `bf03e351cf61742d63d19d51a5d187794499ee11` then passed the full workflow.
-   Core Edge, candidate QUIC, bidirectional independent quic-go peers, forced-
-   kernel runtime `StatusRead`, runtime app catalog, settings/OzmaFS, workload,
-   and cgroup steps all passed. The pipeline is green on `bf03e35`.
+   it remains `qualification=none`. Hosted run `48762177232` on
+   `7ae593e034fc87c89a87bf52d0a13f5a6ef31baa` passed the full workflow,
+   including Core Edge, candidate QUIC, bidirectional independent quic-go
+   peers, direct forced-kernel runtime `StatusRead`, signed app-session
+   `StatusRead`, runtime app catalog, settings/OzmaFS, workload, and cgroup
+   steps. Its signed app-session report SHA-256 is
+   `a9c9eb4454a0c93f5232c6a8abf4e1bb131d888d45a9478176ed95fa4c962f02`; the
+   report records full candidate bundle validation but remains
+   `qualification=none`, `passed_gate=false`. The pipeline is green on
+   `7ae593e`.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
@@ -218,8 +223,9 @@ remain in scope.
    SHA-256 `8f77e004e5d869f7c146488f8694fae02975b5e4aa1c5a1149604cc1466870bd`
    is development-only, `qualification=none`, and `passed_gate=false`; it uses
    provisional kernel/module inputs, a test peer identity and synthetic
-   revocation policy. CI is configured to exercise this same catalog-authorized path in a
-   separate Core step; hosted evidence is pending. Next, cover wrong pin/identity/binding, revoked or
+   revocation policy. Hosted run `48762177232` on `7ae593e` passed the combined
+   Core step; its report records full candidate bundle validation and remains
+   `qualification=none`, `passed_gate=false`. Next, cover wrong pin/identity/binding, revoked or
    stale peers, unauthorized subscription, wrong profile/mapping, and
    unavailable kernel; each denial must deliver zero status payload and must
    not fall back to userspace. Production authority, trust policy, live
