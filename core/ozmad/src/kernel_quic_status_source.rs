@@ -356,12 +356,8 @@ mod development {
                 .endpoint_ipv4
                 .parse::<Ipv4Addr>()
                 .map_err(|_| BrokerFault::Unavailable)?;
-            let socket = QuicClientSocket::connect(endpoint, self.policy.endpoint_port).map_err(
-                |error| {
-                    debug_stage("socket_connect", &error);
-                    error
-                },
-            )?;
+            let socket = QuicClientSocket::connect(endpoint, self.policy.endpoint_port)
+                .inspect_err(|error| debug_stage("socket_connect", error))?;
             let lease = KernelQuicConnectionLease::issue_from_connector(
                 &socket.file,
                 app,
@@ -369,18 +365,12 @@ mod development {
                 now_ms,
                 &mut self.connector,
             )
-            .map_err(|error| {
-                debug_stage("authenticated_lease", &error);
-                error
-            })?;
+            .inspect_err(|error| debug_stage("authenticated_lease", error))?;
             let token = lease.status_token(&socket.file, app, &current_binding, now_ms)?;
             let permit = self
                 .connector
                 .acquire_peer_permit(&lease.peer_spki_sha256(), &current_binding, now_ms)
-                .map_err(|error| {
-                    debug_stage("revocation_permit", &error);
-                    error
-                })?;
+                .inspect_err(|error| debug_stage("revocation_permit", error))?;
             self.pending = Some(PendingStatusConnection {
                 socket,
                 lease,
@@ -427,10 +417,7 @@ mod development {
             let snapshot = pending
                 .socket
                 .request_status(&current_binding)
-                .map_err(|error| {
-                    debug_stage("status_request", &error);
-                    error
-                })?;
+                .inspect_err(|error| debug_stage("status_request", error))?;
             let after_io_ms = Self::trusted_now_ms(&mut self.last_clock_ms, now_ms)?;
             debug_snapshot_time(snapshot.captured_at_ms, after_io_ms);
             if snapshot.captured_at_ms > after_io_ms {

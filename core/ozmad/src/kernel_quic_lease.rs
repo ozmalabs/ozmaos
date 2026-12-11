@@ -32,7 +32,7 @@ pub(crate) struct AuthenticatedHandshakeEvidence {
     server_name: String,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "kernel-quic-helper"))]
 impl AuthenticatedHandshakeEvidence {
     pub(crate) fn test_fixture(
         peer_spki_sha256: [u8; 32],

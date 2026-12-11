@@ -47,13 +47,17 @@ Continue using provisional kernel and image inputs for transitive development.
 Do not let a missing production kernel, image, or authority block unrelated
 work, and keep each development result distinct from qualification.
 
-1. **Finish and record the current pipeline run.** Commit `951b25b`
-   (`Exercise subscription denial and broker restart continuity`) is on
-   `main` and `origin/main`. Hosted run `48791617376` is still in progress;
-   macOS SDK and family build jobs have passed, the Core Dashboard Windows
-   cross-build has passed, and Windows native SDK and Core QEMU jobs are still
-   running. Record the final job results before treating this revision as a
-   green baseline.
+1. **Finish and record current pipeline runs.** Hosted run `48793031160` on
+   `c14daf9` failed Core local checks because its test-only handshake fixture
+   was unused by default Clippy when `kernel-quic-helper` was off. The fixture
+   is now compiled only with that feature, and feature-path diagnostics use
+   `inspect_err` to satisfy the current Clippy lint; local default and
+   feature-gated Clippy plus focused 2B tests pass. This correction is not yet
+   hosted. Run `48794605201` on `3ce6004` is in progress for the new
+   unavailable-source QEMU case. Earlier run `48791617376` on `951b25b` is also
+   still in progress; its Windows/macOS SDK and family jobs passed, as did the
+   Core Dashboard Windows cross-build. Treat neither run as a green baseline
+   until final job results are recorded.
 2. **Close the remaining 2B development integration cases.** The signed-app
    valid status path, wrong-pin, revoked-pin, stale-policy, unauthorized
    profile, and independent unauthorized-subscription cases have executable
