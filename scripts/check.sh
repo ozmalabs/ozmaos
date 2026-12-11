@@ -4,6 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+echo '== Preflight: formatting, digests, selectors =='
+"$ROOT/scripts/preflight.sh"
+
 echo '== Validate build-family declarations =='
 python3 scripts/validate-build-family-matrix.py
 python3 -m unittest scripts/test_validate_build_family_matrix.py -v

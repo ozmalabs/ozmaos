@@ -24,6 +24,11 @@ capability. See
 mesh membership, resource graph and lease design, workload/runtime abstractions,
 prefab image strategy, safety constraints, and phased delivery gates.
 
+[`docs/engineering-process.md`](docs/engineering-process.md) defines gate
+closure, preflight checks, evidence lifecycle, CI reliability rules and the
+work-in-progress limit. [`docs/failure-log.md`](docs/failure-log.md) records
+recurring CI and gate failures with their fixes and preventions.
+
 [`docs/storage-and-data-plan.md`](docs/storage-and-data-plan.md) defines storage
 discovery, characteristics, reservations, volume lifecycle, placement, and
 failure handling.

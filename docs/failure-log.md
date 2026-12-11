@@ -1,0 +1,34 @@
+# CI and gate failure log
+
+Each entry records a failure that required a fix. The goal is prevention, not
+blame. Add entries when a red run teaches something reusable, and review this
+list at gate closure.
+
+| Date | Commit / run | Failure | Root cause | Fix | Prevention |
+|---|---|---|---|---|---|
+| 2026-12-10 | `3884c1a` / `48476359589` | Development initramfs QEMU boot panicked: busybox illegal instruction | QEMU CPU model did not match the static busybox build | Added `-cpu max` to the initramfs runner | Pin the QEMU CPU model in the profile and CI environment |
+| 2026-12-10 | `f4d0402` / `48482628119` | VM lifecycle probe rejected the profile scope | Profile scope changed, validator/test still expected the old string | Updated validator and focused test to the new scope | Validate profile fields in the same change; keep profile and validator in one commit |
+| 2026-12-10 | `6c3b6b4`, `23f904a` | `check.sh` failed on a stale threat-contract digest | A normative document changed without refreshing its pinned digest | Refreshed the digest | Run `scripts/refresh-pinned-digests.py --write`; preflight `--check` |
+| 2026-12-10 | `48e26dc` / `48537354249` | Dashboard app exited 1 after autostart in the runtime-app QEMU smoke | App launched before the broker health socket was ready | Aligned startup/provider grants and retried | Gate app autostart on broker readiness; use markers, not timing |
+| 2026-12-10 | `3884c1a`, `fdcdb35` | `native_process_adapter_passes_shared_lifecycle_conformance` failed once | Child process was not ready when inspected | Readiness handling in the test/backend | Add bounded readiness waits to lifecycle fixtures |
+| 2026-12-10 | `48717450167` etc. | Hosted independent QUIC peer lane failed at step 21 | Hosted QEMU/peer startup differs from local | Reworked the lane/evidence path | Pin Go/firmware/QEMU inputs; capture guest logs and parity notes |
+| 2026-12-10 | `48711005119` | Check failed on uncomposed QUIC lease dead code and `chunks_exact` lint | Scaffold added before runtime composition; Clippy `-D warnings` | Added narrow `#[allow(dead_code)]` with comments; changed decode | Use explicit staged-code conventions and run Clippy before push |
+| 2026-12-11 | `698668b` | `0D/0E/2B guest report: implementation source closure is incomplete` | New broker/session sources expanded the required source closure; retained report predates them | Reran/registered the evidence with current sources | Refresh or historical-register reports when the source closure changes |
+| 2026-12-11 | `098aea4` / `48873176862` | Mesh threat-contract selector matched zero tests | Test renamed/removed without updating the selector map | Updated the contract map selector | Preflight executes selectors; zero-match is a failure |
+| 2026-12-11 | `faceb5b` / `48865080583` | StatusRead signed-app-session QEMU step failed after READY | Transport/session composition still incomplete | Continued status-session work | Keep the step separate and red until the full path works |
+| 2026-12-11 | Stock OVMF attempt | HTTP Boot selected PXEv4 and returned `PXE-E99` | Distribution OVMF lacked the HTTP Boot path used by the probe | Built and pinned EDK2 OVMF with HTTP Boot/TLS/Secure Boot | Pin firmware inputs; distinguish stock firmware from the qualified development profile |
+| 2026-12-11 | systemd-boot 259.9 host | Counted trial entry not selected / exhausted entry reselected | Mixed-case Type #2 ID and persistent trial default | Lowercase counted alias plus `LoaderEntryOneShot` | Pin bootloader version; test the exact host/CI binary |
+| 2026-12-10 | CI Windows smoke | `Wait-Process` failed with "Cannot find a process" | Fixture exited between final reply and PID scan | Waited on the process handle instead of PID lookup | Prefer handles/events over PID rescans in process tests |
+| 2026-12-12 | Current | 60 commits produced no new passed gate; CI stayed red across several runs | Breadth and evidence churn outran closure; main was not kept green | Process freeze plus preflight/closure rules | Enforce green-before-new-work and at most two active gates |
+
+## Patterns to watch
+
+- **Evidence tied to moving source hashes** is the most common late failure.
+  Treat reports as build artifacts with an explicit refresh/historical step.
+- **Renamed tests** silently break selector maps. Preflight must execute them.
+- **Timing assumptions** in QEMU and Windows fixtures fail under CI load. Use
+  readiness signals and bounded retries.
+- **Hosted/local differences** in OVMF, systemd-boot, QEMU, Go, and kernels are
+  not flaky noise; pin and record them.
+- **Long monolithic CI jobs** hide later gate status. Split them.
+- **Commit volume is not progress.** Only passed, evidenced gates count.
