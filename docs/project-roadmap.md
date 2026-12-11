@@ -48,9 +48,10 @@ Do not let a missing production kernel, image, or authority block unrelated
 work, and keep each development result distinct from qualification.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
-   with the target-neutral broker crate, mesh observation-to-admission path,
-   closed QUIC library-alias checks, signed-UKI link report tests, and fixture
-   storage suite included. The storage report is
+   with the target-neutral broker and settings crates, mesh
+   observation-to-admission path, bounded ODT/DOCX import adapter, closed QUIC
+   library-alias checks, signed-UKI link report tests, and fixture storage
+   suite included. The storage report is
    `/tmp/ozmaos-storage-discovery-2026-12-12.json` (SHA-256
    `a69e7ab33bcdf4e7735409cdd56eb8de0500b89536bab5952b142f1581d96e70`); the
    mesh report is `/tmp/ozmaos-mesh-placement-conformance-2026-12-12.json`
@@ -87,8 +88,19 @@ work, and keep each development result distinct from qualification.
    still reports the pre-alias `-lquic` linker error, native Windows SQLite
    failures, and the two mapping guest-report failures. Run `48810564361` on
    `9a54b11` remains active and also predates the latest candidate report fix.
-   Run a new hosted workflow after these repairs and inspect its retained
-   reports before updating the hosted baseline.
+   Hosted run `48820373688` on `3adbc43` is now exercising the repaired
+   workflow. Core checks, initramfs/appliance/edge boots, lifecycle, synthetic
+   guest paths, durable-state restarts, signed-trial fallback/recovery, and
+   joined 3B settings/fallback appraisal, provisional QUIC candidate peer,
+   Secure Boot UKI linkage/packaging, feature-gated 2B mapping authorization,
+   independent QUIC peers, and forced-kernel runtime StatusRead passed; signed-
+   app forced-kernel StatusRead was in progress at the latest check.
+   The Windows dashboard build and family
+   SDK job passed, macOS SDK tests passed, and native Windows SDK tests failed
+   at `Run native Windows host boundary tests`; inspect that job's retained
+   output after the run completes. The new mapping guest checks have not run
+   yet. Treat downstream steps as pending until the run completes, then update
+   the hosted baseline from its artifacts rather than its partial status.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
    app valid status, pin/revocation/staleness denials, unauthorized profile and
    subscription denials, forced-kernel-unavailable mode, and cross-app/service
@@ -120,7 +132,10 @@ work, and keep each development result distinct from qualification.
    OFFER/SELECT/CONFIRM/READY and then read status through the same session;
    its report validator requires the SDK descriptor digest, peer delivery, and
    explicit synthetic responder/no-carrier-negotiation limits. Hosted guest
-   evidence remains pending. The `unavailable-kernel` CI case also needs a
+   evidence remains pending. Hosted run `48820373688` passed the
+   feature-gated mapping/READY authorization step; the forced-kernel peer and
+   signed-app guest mapping cases are still downstream and pending. The
+   `unavailable-kernel` CI case also needs a
    retained guest report. Existing mapping sentinels and
    test-carrier relay remain supporting evidence only. Diagnose wrong-identity
    denial only after an authenticated handshake; earlier attempts failed
@@ -147,13 +162,12 @@ work, and keep each development result distinct from qualification.
    denial for direct Everyone write access. All 22 Windows-host tests pass
    under Wine; native Windows verification is pending. A target-neutral
    `AuthorizedRequestContext` now carries full operation/capability grants
-   bound to one request ID and operation. Core adds `CoreSettingsHandler<P>`
+   bound to one exact request and full grant set. Core adds
+   `CoreSettingsHandler<P>`
    over a `PrivateSettingsProvider` implemented by `PrivateSettingsStore`; it
    derives scope from the authenticated `AppSessionContext` and applies the
-   stricter app/host value and total limits. Contract tests (3) and Core
-   settings tests (2) pass. Windows pipe conversion does not yet construct this
-   context or dispatch through the Core handler, and the existing Unix runtime
-   `BrokerServices` still uses its previous direct route. SQLite now performs
+   stricter app/host value and total limits. Contract tests (4) and focused
+   Core settings tests pass. SQLite performs
    fail-closed path preflight checks for absolute
    paths, reparse points, trusted owners, and write-capable DACLs on existing
    ancestors, the database, and WAL/SHM sidecars, then rechecks created objects.
@@ -161,15 +175,19 @@ work, and keep each development result distinct from qualification.
    entries, so native Windows execution remains required. SQLite still reopens
    by path, leaving a replacement race between validation and open; a
    handle-relative VFS or stronger service-owned path lifecycle remains open.
-   Core and the Windows host now share a target-neutral broker-contract crate,
-   and Windows pipe frames convert to canonical requests only after preserving
-   the authorized session's operation/settings grants. Twenty-one Windows
-   host tests passed under Wine. The conversion stops before Core handler
-   dispatch: `ozmad` still has 426 Unix-platform build errors for a Windows
-   target, Core services use concrete `PrivateSettingsStore`, and Core runtime
-   context lacks the Windows grants. Next, factor an authorized shared request
-   context and settings provider/route, then exercise a native Windows pipe to
-   Core SQLite roundtrip. Trusted catalog/service configuration lifecycle,
+   The earlier contract-only checkpoint converted Windows pipe frames to
+   canonical requests but stopped before Core handler dispatch. The current
+   worktree adds a target-neutral Core settings provider/route and routes the
+   Windows pipe session through its authorized request context. The focused Windows-host
+   suite now passes 23/23 under Wine, including a real Named Pipe to shared
+   handler to SQLite put, provider reopen/get, and non-settings Core dispatch.
+   The Unix `BrokerServices` settings branch still uses its earlier direct
+   route, and the full `ozmad` Windows build remains blocked by Unix-platform
+   runtime dependencies. The server keeps the one-shot connection open until
+   the client consumes the response and closes. This proves the development
+   roundtrip under Wine, not
+   native Windows behavior. Native Windows verification and the overall hosted
+   run remain pending. Trusted catalog/service configuration lifecycle,
    process/storage adapters, and physical power-loss qualification also remain
    open. WAL and Wine tests do not establish power-loss durability.
 4. **Progress 0B/2K as transitive development work.** Local QEMU now links the
@@ -178,7 +196,8 @@ work, and keep each development result distinct from qualification.
    verifies each child bundle and records payload presence, signature rejection,
    and Core startup while explicitly keeping `qualification=none`. Focused
    report-link tests also pass, and CI is wired to repeat and upload the linked
-   bundle; hosted execution is pending. The module is not loaded in the signed
+   bundle; hosted run `48820373688` passed the candidate peer, report linkage,
+   and Secure Boot UKI packaging steps. The module is not loaded in the signed
    image guests, and the runtime peer remains a same-guest PSK fixture. Continue
    with reproducible provisional inputs; do not wait for a production kernel
    tuple or treat module load as transport qualification.
@@ -190,12 +209,17 @@ work, and keep each development result distinct from qualification.
    report covers scope denial, low-capacity denial before backend effects,
    capacity update, exact replay, and Stop release. This uses test credentials
    and a fake local backend; main still leaves mesh runtime admission disabled.
-   FS11 now has a deterministic restricted ODT encode/decode codec for the
-   current Document IR subset, with two focused roundtrip/tamper tests. It is a
-   library codec only; it is not connected to document broker routes, editors,
-   or arbitrary third-party ODT preservation. Continue SDK/provider adapters,
-   multi-node mesh, workload backends, and other unblocked project tracks with
-   explicit local/simulated limits.
+   FS11 has a deterministic restricted ODT encode/decode codec, a bounded
+   external ODT subset importer, and a typed read-only adapter from an already
+   authorized exact-revision item value to source-bound Document IR. The
+   importer rejects unsupported package parts and XML constructs; the adapter
+   verifies revision and digest before dispatching ODT or DOCX imports. Four
+   ODT tests and two adapter integration tests pass. The adapter does not add a
+   broker operation or change the SDK-owned `OzmaFsGet` contract, so runtime
+   clients still cannot request the projection through a broker route. Editor
+   integration and arbitrary third-party ODT preservation also remain open.
+   Continue SDK/provider adapters, multi-node mesh, workload backends, and
+   other unblocked project tracks with explicit local/simulated limits.
 6. **Promote only with named qualification evidence.** After development
    integration, close production boot/update authority, provider semantics,
    transport trust/revocation, platform adapters, and physical-profile gates

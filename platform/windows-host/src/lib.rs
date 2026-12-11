@@ -10,7 +10,14 @@
 //! development seam, not a production policy or settings backend.
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use ozmaos_broker_contracts::{BrokerRequest, Operation, StrictJson, PROTOCOL_VERSION};
+use ozmaos_broker_contracts::{
+    AuthorizedRequestContext, BrokerRequest, Operation, RequestHandler, StrictJson,
+    PROTOCOL_VERSION,
+};
+use ozmaos_core_settings_broker::{
+    CoreSettingsHandler, SettingValue, SettingsBinding, SettingsProvider, SettingsPut,
+    SettingsReceipt,
+};
 use ozmaos_session_contracts::AppSessionContext;
 use rusqlite::limits::Limit as SqliteLimit;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
@@ -28,8 +35,9 @@ use std::path::Path;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
-    ERROR_PIPE_CONNECTED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER,
+    ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 #[cfg(test)]
 use windows_sys::Win32::Security::Authorization::{
@@ -408,9 +416,14 @@ impl AuthorizedPipeConnection {
     }
 
     /// Consume this connection to read, dispatch and answer exactly one broker
-    /// request before `deadline`. Dropping the consumed connection closes the
-    /// pipe after success or failure. Each partial I/O is overlapped; timeout
-    /// cancellation is drained before its stack-owned OVERLAPPED is released.
+    /// request before `deadline`. Clients must read the full response and close
+    /// the one-request connection; the server waits for peer close before
+    /// disconnecting so queued response bytes are not discarded. Extra client
+    /// bytes are drained within the same frame-size/deadline budget and are
+    /// never dispatched as another request. If close is not observed by the
+    /// deadline, this returns a timeout after writing the response; delivery is
+    /// uncertain at that transport boundary. Each partial I/O is overlapped,
+    /// and timeout cancellation is drained before releasing OVERLAPPED storage.
     pub fn serve_one_request_until<F>(
         self,
         deadline: Instant,
@@ -445,7 +458,8 @@ impl AuthorizedPipeConnection {
         if Instant::now() >= deadline {
             return Err(PipeExchangeError::DeadlineExpired);
         }
-        write_all_until(self.pipe.0, &response, deadline)
+        write_all_until(self.pipe.0, &response, deadline)?;
+        wait_for_client_close_or_deadline(self.pipe.0, deadline)
     }
 
     /// Consume this connection through a host-supplied canonical runtime
@@ -543,20 +557,6 @@ pub trait PrivateSettingsBackend {
     ) -> Result<Option<PrivateSettingsReceipt>, PrivateSettingsBackendError>;
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrivateSettingsGetPayload {
-    key: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PrivateSettingsPutPayload {
-    key: String,
-    value: Value,
-    expected_revision: u64,
-}
-
 /// Dispatch SettingsGet (5) and SettingsPut (6) using only grants and scope
 /// minted into `AuthorizedWindowsSession`. It rejects request-selected scope
 /// fields before any backend call and resolves existing receipts before put.
@@ -567,17 +567,17 @@ pub fn dispatch_private_settings<B: PrivateSettingsBackend>(
     payload: &Value,
     backend: &mut B,
 ) -> Result<Value, PipeBrokerFault> {
-    if !matches!(operation, 5 | 6) {
-        return Err(PipeBrokerFault::Unsupported);
-    }
-    session.validate().map_err(|_| PipeBrokerFault::Denied)?;
-    if !session
-        .granted_capabilities
-        .contains(PRIVATE_SETTINGS_CAPABILITY)
-        || !session.allowed_operations.contains(&operation)
-    {
-        return Err(PipeBrokerFault::Denied);
-    }
+    let (context, request) = authorized_settings_request(session, request_id, operation, payload)?;
+    let mut handler = CoreSettingsHandler::with_session_policy(WindowsSettingsProvider(backend));
+    handler.handle(&context, &request)
+}
+
+fn authorized_settings_request(
+    session: &AuthorizedWindowsSession,
+    request_id: &str,
+    operation: u32,
+    payload: &Value,
+) -> Result<(AuthorizedRequestContext<AppSessionContext>, BrokerRequest), PipeBrokerFault> {
     if request_id.len() != 64
         || !request_id
             .bytes()
@@ -585,97 +585,85 @@ pub fn dispatch_private_settings<B: PrivateSettingsBackend>(
     {
         return Err(PipeBrokerFault::InvalidRequest);
     }
-    let settings = session
-        .context
-        .settings
-        .as_ref()
-        .ok_or(PipeBrokerFault::Denied)?;
-    let scope = PrivateSettingsScope {
-        app_id: settings.app_id.clone(),
-        namespace: settings.namespace.clone(),
-        app_instance: session.context.app_instance.clone(),
-        limits: settings.limits.clone(),
-        instance_continuity_authorized: settings.instance_continuity_authorized,
+    let frame = PipeRequestFrame {
+        request_id: request_id.to_owned(),
+        operation,
+        payload: payload.clone(),
     };
+    let request = frame.canonical_request(session)?;
+    let context = AuthorizedRequestContext::authorize(
+        session.context.clone(),
+        &request,
+        session
+            .allowed_operations
+            .iter()
+            .filter_map(|operation| operation_from_pipe_code(*operation)),
+        session.granted_capabilities.iter().cloned(),
+    )?;
+    Ok((context, request))
+}
 
-    if operation == 5 {
-        let request: PrivateSettingsGetPayload =
-            serde_json::from_value(payload.clone()).map_err(|_| PipeBrokerFault::InvalidRequest)?;
-        validate_settings_key(&request.key)?;
-        let setting = backend
-            .get(&scope, &request.key)
+struct WindowsSettingsProvider<'a, B>(&'a mut B);
+
+impl<B: PrivateSettingsBackend> SettingsProvider for WindowsSettingsProvider<'_, B> {
+    fn get(
+        &mut self,
+        binding: &SettingsBinding,
+        key: &str,
+    ) -> Result<SettingValue, PipeBrokerFault> {
+        let setting = self
+            .0
+            .get(&windows_settings_scope(binding), key)
             .map_err(map_private_settings_error)?;
-        let value_bytes =
-            serde_json::to_vec(&setting.value).map_err(|_| PipeBrokerFault::BackendUnavailable)?;
-        if value_bytes.len() > scope.limits.max_value_bytes {
-            return Err(PipeBrokerFault::ResourceExhausted);
-        }
-        return serde_json::to_value(setting).map_err(|_| PipeBrokerFault::BackendUnavailable);
+        Ok(SettingValue {
+            revision: setting.revision,
+            value: setting.value,
+        })
     }
 
-    let request: PrivateSettingsPutPayload =
-        serde_json::from_value(payload.clone()).map_err(|_| PipeBrokerFault::InvalidRequest)?;
-    validate_settings_key(&request.key)?;
-    let value_bytes =
-        serde_json::to_vec(&request.value).map_err(|_| PipeBrokerFault::InvalidRequest)?;
-    let total_bytes = request
-        .key
-        .len()
-        .checked_add(value_bytes.len())
-        .ok_or(PipeBrokerFault::ResourceExhausted)?;
-    if value_bytes.len() > scope.limits.max_value_bytes || total_bytes > scope.limits.total_limit()
-    {
-        return Err(PipeBrokerFault::ResourceExhausted);
-    }
-
-    if let Some(receipt) = backend
-        .lookup_receipt(&scope, request_id)
-        .map_err(map_private_settings_error)?
-    {
-        if receipt.app_instance != scope.app_instance || !scope.instance_continuity_authorized {
+    fn put(
+        &mut self,
+        binding: &SettingsBinding,
+        request: &SettingsPut,
+    ) -> Result<SettingsReceipt, PipeBrokerFault> {
+        let scope = windows_settings_scope(binding);
+        let receipt = self
+            .0
+            .put(
+                &scope,
+                &request.request_id,
+                &request.key,
+                &request.value,
+                request.expected_revision,
+            )
+            .map_err(map_private_settings_error)?;
+        if receipt.app_instance != scope.app_instance {
             return Err(PipeBrokerFault::Uncertain);
         }
         if !receipt_matches_request(
             &receipt,
-            request_id,
+            &request.request_id,
             &request.key,
             &request.value,
             request.expected_revision,
         ) {
             return Err(PipeBrokerFault::Conflict);
         }
-        return Ok(settings_receipt_response(&receipt));
+        Ok(SettingsReceipt {
+            request_id: receipt.request_id,
+            revision: receipt.revision,
+        })
     }
-
-    let receipt = backend
-        .put(
-            &scope,
-            request_id,
-            &request.key,
-            &request.value,
-            request.expected_revision,
-        )
-        .map_err(map_private_settings_error)?;
-    if receipt.app_instance != scope.app_instance {
-        return Err(PipeBrokerFault::Uncertain);
-    }
-    if !receipt_matches_request(
-        &receipt,
-        request_id,
-        &request.key,
-        &request.value,
-        request.expected_revision,
-    ) {
-        return Err(PipeBrokerFault::Conflict);
-    }
-    Ok(settings_receipt_response(&receipt))
 }
 
-fn settings_receipt_response(receipt: &PrivateSettingsReceipt) -> Value {
-    serde_json::json!({
-        "request_id": receipt.request_id,
-        "revision": receipt.revision,
-    })
+fn windows_settings_scope(binding: &SettingsBinding) -> PrivateSettingsScope {
+    PrivateSettingsScope {
+        app_id: binding.app_id.clone(),
+        namespace: binding.namespace.clone(),
+        app_instance: binding.app_instance.clone(),
+        limits: binding.limits.clone(),
+        instance_continuity_authorized: binding.instance_continuity_authorized,
+    }
 }
 
 fn validate_settings_key(key: &str) -> Result<(), PipeBrokerFault> {
@@ -1698,7 +1686,7 @@ mod private_settings_dispatch_tests {
     }
 
     #[test]
-    fn lost_reply_is_recovered_by_exact_receipt_lookup() {
+    fn lost_reply_is_recovered_by_atomic_provider_replay() {
         let authorized = session("app-instance-9", true, true, 32);
         let mut backend = FakeSettingsBackend {
             lose_next_put_reply: true,
@@ -1712,8 +1700,8 @@ mod private_settings_dispatch_tests {
             dispatch_private_settings(&authorized, request_id(), 6, &payload, &mut backend)
                 .unwrap();
         assert_eq!(replay, json!({"request_id":request_id(),"revision":1}));
-        assert_eq!(backend.put_calls, 1, "exact replay did not mutate again");
-        assert_eq!(backend.lookup_calls, 2);
+        assert_eq!(backend.put_calls, 2, "provider handles replay atomically");
+        assert_eq!(backend.lookup_calls, 0);
 
         let changed = dispatch_private_settings(
             &authorized,
@@ -1723,7 +1711,7 @@ mod private_settings_dispatch_tests {
             &mut backend,
         );
         assert_eq!(changed, Err(PipeBrokerFault::Conflict));
-        assert_eq!(backend.put_calls, 1);
+        assert_eq!(backend.put_calls, 3);
     }
 
     #[test]
@@ -1737,8 +1725,8 @@ mod private_settings_dispatch_tests {
             dispatch_private_settings(&another_instance, request_id(), 6, &payload, &mut backend);
         assert_eq!(replay, Err(PipeBrokerFault::Uncertain));
         assert_eq!(
-            backend.put_calls, 1,
-            "cross-instance retry caused another write"
+            backend.put_calls, 2,
+            "provider checked the cross-instance replay without committing a new write"
         );
     }
 
@@ -1838,6 +1826,7 @@ mod sqlite_private_settings_tests {
     use serde_json::json;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
 
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 
@@ -2046,6 +2035,213 @@ mod sqlite_private_settings_tests {
             "value":value,
             "expected_revision":expected_revision
         })
+    }
+
+    struct PipeTestAuthority(AuthorizedWindowsSession);
+
+    impl VerifiedCatalogSessionAuthority for PipeTestAuthority {
+        fn authorize(
+            &self,
+            _peer: &WindowsPeerIdentity,
+        ) -> Result<AuthorizedWindowsSession, AuthorityDenied> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct PipeCoreSpy(usize);
+
+    impl CanonicalRuntimeBridge for PipeCoreSpy {
+        type RuntimeContext = ();
+        type BrokerRequest = (u32, Value);
+
+        fn context_for(
+            &mut self,
+            _session: &AuthorizedWindowsSession,
+        ) -> Result<Self::RuntimeContext, PipeBrokerFault> {
+            Ok(())
+        }
+
+        fn request_for(
+            &mut self,
+            _context: &Self::RuntimeContext,
+            _request_id: &str,
+            operation: u32,
+            payload: &Value,
+            _deadline: Instant,
+        ) -> Result<Self::BrokerRequest, PipeBrokerFault> {
+            Ok((operation, payload.clone()))
+        }
+
+        fn dispatch(
+            &mut self,
+            _context: &Self::RuntimeContext,
+            request: &Self::BrokerRequest,
+            _deadline: Instant,
+        ) -> Result<Value, PipeBrokerFault> {
+            self.0 += 1;
+            Ok(json!({"operation":request.0,"payload":request.1}))
+        }
+    }
+
+    fn pipe_request(operation: u32, payload: Value) -> Vec<u8> {
+        let request_id = pipe_request_id(operation, &payload);
+        let operation_name = match operation {
+            1 => "health",
+            5 => "settings_get",
+            6 => "settings_put",
+            _ => panic!("unexpected test operation"),
+        };
+        let body = serde_json::to_vec(&json!({
+            "protocol_version": BROKER_PROTOCOL_VERSION,
+            "request_id": request_id,
+            "operation": operation_name,
+            "payload": payload,
+        }))
+        .unwrap();
+        let mut frame = Vec::with_capacity(body.len() + 4);
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    fn pipe_request_id(operation: u32, payload: &Value) -> String {
+        let name = match operation {
+            1 => "health",
+            5 => "settings_get",
+            6 => "settings_put",
+            _ => panic!("unexpected test operation"),
+        };
+        hex_encode(&Sha256::digest(
+            serde_json::to_vec(&(name, payload)).unwrap(),
+        ))
+    }
+
+    fn named_pipe_exchange(name: &str, operation: u32, payload: Value) -> Value {
+        let path = name.to_owned();
+        let started = Instant::now();
+        let mut pipe = loop {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+            {
+                Ok(pipe) => break pipe,
+                Err(error) if started.elapsed() < Duration::from_secs(5) => {
+                    let _ = error;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("could not connect test Named Pipe: {error}"),
+            }
+        };
+        pipe.write_all(&pipe_request(operation, payload)).unwrap();
+        let mut prefix = [0; 4];
+        pipe.read_exact(&mut prefix).unwrap();
+        let length = u32::from_be_bytes(prefix) as usize;
+        assert!(length > 0 && length <= MAX_BROKER_FRAME_BYTES);
+        let mut body = vec![0; length];
+        let mut offset = 0;
+        while offset < body.len() {
+            match pipe.read(&mut body[offset..]) {
+                Ok(0) => break,
+                Ok(count) => offset += count,
+                Err(error) if error.raw_os_error() == Some(233) => break,
+                Err(error) => panic!("could not read Named Pipe response: {error}"),
+            }
+        }
+        assert_eq!(offset, length, "response body was truncated by pipe close");
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn serve_pipe_request(
+        name: &str,
+        authority: &PipeTestAuthority,
+        security: &mut ServicePipeSecurity<'_>,
+        bridge: &mut impl CanonicalRuntimeBridge,
+    ) {
+        let connection = create_and_accept_authorized_pipe_with_timeout(
+            name,
+            security,
+            authority,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        connection
+            .serve_one_request_with_bridge(Instant::now() + Duration::from_secs(5), bridge)
+            .unwrap();
+    }
+
+    #[test]
+    fn named_pipe_authorized_session_dispatches_shared_core_settings_handler_to_sqlite() {
+        let database = TestDatabase::new();
+        let mut authorized = session("app-instance-pipe-e2e", true);
+        authorized.allowed_operations.insert(1);
+        let authority = PipeTestAuthority(authorized);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-settings-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let name_for_server = pipe_name.clone();
+        let database_for_server = database.path().to_owned();
+        let server = thread::spawn(move || {
+            let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            let _descriptor = SecurityDescriptorAllocation(descriptor);
+            let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
+            let mut security =
+                unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
+
+            let mut bridge = SettingsAwareRuntimeBridge::open_sqlite(
+                PipeCoreSpy::default(),
+                &database_for_server,
+            )
+            .unwrap();
+            serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
+            drop(bridge);
+
+            let mut bridge = SettingsAwareRuntimeBridge::open_sqlite(
+                PipeCoreSpy::default(),
+                &database_for_server,
+            )
+            .unwrap();
+            serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
+            serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
+            bridge.core().0
+        });
+
+        let put = named_pipe_exchange(
+            &pipe_name,
+            6,
+            json!({"key":"theme","value":"dark","expected_revision":0}),
+        );
+        assert_eq!(
+            put["result"]["Ok"],
+            json!({
+                "request_id":pipe_request_id(6, &json!({"key":"theme","value":"dark","expected_revision":0})),
+                "revision":1
+            })
+        );
+        let get = named_pipe_exchange(&pipe_name, 5, json!({"key":"theme"}));
+        assert_eq!(get["result"]["Ok"], json!({"revision":1,"value":"dark"}));
+        let health = named_pipe_exchange(&pipe_name, 1, json!({"probe":true}));
+        assert_eq!(health["result"]["Ok"]["operation"], 1);
+        assert_eq!(
+            server.join().unwrap(),
+            1,
+            "non-settings request did not reach Core bridge"
+        );
+        let _ = fs::remove_file(database.path());
     }
 
     struct LoseReplyOnce<'a> {
@@ -2475,9 +2671,8 @@ impl<C> SettingsAwareRuntimeBridge<C, SqlitePrivateSettingsBackend> {
 
 pub enum SettingsAwareBrokerRequest<R, C> {
     PrivateSettings {
-        request_id: String,
-        operation: u32,
-        payload: Value,
+        context: AuthorizedRequestContext<AppSessionContext>,
+        request: BrokerRequest,
     },
     Core {
         context: C,
@@ -2513,10 +2708,11 @@ where
             return Err(PipeBrokerFault::Unavailable);
         }
         if matches!(operation, 5 | 6) {
+            let (authorized, request) =
+                authorized_settings_request(session, request_id, operation, payload)?;
             return Ok(SettingsAwareBrokerRequest::PrivateSettings {
-                request_id: request_id.to_owned(),
-                operation,
-                payload: payload.clone(),
+                context: authorized,
+                request,
             });
         }
         let context = self.core.context_for(session)?;
@@ -2528,7 +2724,7 @@ where
 
     fn dispatch(
         &mut self,
-        session: &Self::RuntimeContext,
+        _session: &Self::RuntimeContext,
         request: &Self::BrokerRequest,
         deadline: Instant,
     ) -> Result<Value, PipeBrokerFault> {
@@ -2536,17 +2732,12 @@ where
             return Err(PipeBrokerFault::Unavailable);
         }
         let result = match request {
-            SettingsAwareBrokerRequest::PrivateSettings {
-                request_id,
-                operation,
-                payload,
-            } => dispatch_private_settings(
-                session,
-                request_id,
-                *operation,
-                payload,
-                &mut self.settings,
-            ),
+            SettingsAwareBrokerRequest::PrivateSettings { context, request } => {
+                let mut handler = CoreSettingsHandler::with_session_policy(
+                    WindowsSettingsProvider(&mut self.settings),
+                );
+                handler.handle(context, request)
+            }
             SettingsAwareBrokerRequest::Core { context, request } => {
                 self.core.dispatch(context, request, deadline)
             }
@@ -3052,6 +3243,34 @@ fn write_all_until(pipe: HANDLE, input: &[u8], deadline: Instant) -> Result<(), 
             return Err(PipeExchangeError::Io(0));
         }
         offset += count;
+    }
+    Ok(())
+}
+
+/// Keep the one-shot pipe connected until the client has consumed the reply
+/// and closed, or until the exchange deadline. DisconnectNamedPipe discards
+/// unread queued data, so dropping immediately after WriteFile can truncate a
+/// response on a byte-mode pipe. Any extra client bytes are drained within the
+/// same absolute deadline and a strict frame-size budget.
+fn wait_for_client_close_or_deadline(
+    pipe: HANDLE,
+    deadline: Instant,
+) -> Result<(), PipeExchangeError> {
+    let mut drained = 0usize;
+    let mut buffer = [0u8; 4096];
+    while drained < MAX_BROKER_FRAME_BYTES {
+        let len = buffer.len().min(MAX_BROKER_FRAME_BYTES - drained);
+        match overlapped_transfer_until(pipe, false, buffer.as_mut_ptr(), len, deadline) {
+            Ok(0) => return Ok(()),
+            Ok(count) => drained = drained.saturating_add(count),
+            Err(PipeExchangeError::Io(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)) => {
+                return Ok(())
+            }
+            Err(PipeExchangeError::DeadlineExpired) => {
+                return Err(PipeExchangeError::DeadlineExpired)
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }

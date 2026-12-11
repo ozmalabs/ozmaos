@@ -21,6 +21,7 @@ pub mod cgroup_v2;
 pub mod development_selector;
 pub mod document_docx;
 pub mod document_html;
+pub mod document_import;
 pub mod document_ir;
 pub mod document_loss;
 pub mod document_markdown;

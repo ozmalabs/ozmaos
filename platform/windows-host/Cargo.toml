@@ -8,6 +8,7 @@ description = "Fail-closed Windows named-pipe peer identity and session authorit
 [target.'cfg(target_os = "windows")'.dependencies]
 ozmaos-session-contracts = { path = "../../contracts/session" }
 ozmaos-broker-contracts = { path = "../../contracts/broker" }
+ozmaos-core-settings-broker = { path = "../../core/settings-broker" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",

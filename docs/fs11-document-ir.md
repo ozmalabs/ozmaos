@@ -64,16 +64,24 @@ paragraph/heading/table import, unsupported/edit rejection, source binding,
 and bounds/invalid metadata. This is a narrow OOXML subset, not a general Word
 importer or a claim that Word preserves private metadata on save.
 
-`core/ozmad/src/document_odt.rs` adds a deterministic ODT package codec for the
-same IR subset. The generated OpenDocument package puts the uncompressed
-`mimetype` first, includes a strict manifest and content part, and renders
-headings, paragraphs, line breaks, tabs, and rectangular tables. It embeds the
+`core/ozmad/src/document_odt.rs` adds a bounded ODT package codec for the same
+IR subset. The generated OpenDocument package puts the uncompressed `mimetype`
+first, includes a strict manifest and content part, and renders headings,
+paragraphs, line breaks, tabs, spaces, and rectangular tables. It embeds the
 canonical source-bound IR as private metadata. Decode checks ZIP part order,
 part count, expanded size, manifest, and an exact canonical re-render before
-returning the IR. This currently round trips Ozma-generated files only; it is
-not an importer for arbitrary office documents and does not establish that
-third-party editors preserve the private metadata. Tests cover deterministic
-roundtrip and tampering/extra-part rejection.
+returning the IR. `import_subset` accepts a minimal external package with the
+exact supported manifest and only `office:text`, heading, paragraph, plain
+text break/space, and rectangular table constructs. The importer binds the
+caller-supplied provider/item/revision to the exact input package SHA-256 and
+assigns stable block IDs by position within that immutable revision. Extra
+parts, styles/spans, nested namespaces, unsupported elements, malformed
+structure, and digest mismatch are rejected. The subset importer intentionally
+does not preserve formatting, styles, comments, tracked changes, links, images,
+or arbitrary ODT package metadata. No third-party editor roundtrip behavior or
+native document feature preservation is claimed. Tests cover deterministic
+roundtrip, external import/source binding, tampering, unsupported parts, and
+size bounds.
 
 `core/ozmad/src/document_loss.rs` compares two valid IR projections using
 canonical document and block digests. It reports sorted preserved, changed,
@@ -84,9 +92,21 @@ not copied into the report. This gives future provider codecs a stable way to
 surface detectable projection loss without implying native features were
 parsed or preserved.
 
+`core/ozmad/src/document_import.rs` is the read-only broker/provider adapter
+seam. It consumes an `ItemValue` already returned by the normal authorized
+provider path plus trusted provider/item identity and the exact requested
+revision. It checks the returned revision and recomputes the blob digest before
+dispatching an explicit ODT or restricted DOCX format to the corresponding
+subset importer. The returned `DocumentIr` carries that exact source tuple and
+digest. This module grants no read authority and performs no store mutation.
+The existing `OzmaFsGet` wire operation remains unchanged; `BrokerServices` does
+not yet expose a document projection route, so runtime clients cannot request
+this adapter through the broker yet. A future SDK-owned operation/contract can
+compose it after the ordinary read authorization gate.
+
 These codecs preserve only headings, plain text paragraphs, and rectangular
-tables represented by IR v1. There is still no external ODT importer, workspace
-source adapter, editor integration, revision-scoped index, comment or
+tables represented by IR v1. There is still no workspace source adapter, editor
+integration, revision-scoped index, comment or
 tracked-change preservation, or native-format loss detection. The report only
 compares two IR values; it cannot discover features omitted before conversion.
 The vector and tests do not qualify persistence, authorization, or native

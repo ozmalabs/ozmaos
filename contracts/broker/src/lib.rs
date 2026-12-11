@@ -220,11 +220,10 @@ pub trait RequestHandler<C> {
 /// and intersecting the session grants with local policy. The context binds the
 /// grants to one request ID and operation so it cannot be reused for a
 /// different dispatch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AuthorizedRequestContext<C> {
     session: C,
-    request_id: String,
-    operation: Operation,
+    request: BrokerRequest,
     operation_grants: Vec<Operation>,
     capability_grants: Vec<String>,
 }
@@ -249,8 +248,7 @@ impl<C> AuthorizedRequestContext<C> {
         }
         Ok(Self {
             session,
-            request_id: request.request_id.clone(),
-            operation: request.operation,
+            request: request.clone(),
             operation_grants,
             capability_grants,
         })
@@ -258,8 +256,7 @@ impl<C> AuthorizedRequestContext<C> {
 
     pub fn authorize_request(&self, request: &BrokerRequest) -> Result<(), BrokerFault> {
         request.validate()?;
-        if request.request_id != self.request_id
-            || request.operation != self.operation
+        if request != &self.request
             || !self.operation_grants.contains(&request.operation)
             || (requires_private_settings_capability(request.operation)
                 && !self
@@ -330,5 +327,45 @@ mod tests {
         request.request_id = "ok".into();
         request.protocol_version += 1;
         assert_eq!(request.validate(), Err(BrokerFault::InvalidRequest));
+    }
+
+    #[test]
+    fn authorized_context_preserves_grants_and_binds_complete_request() {
+        let request = BrokerRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: "settings-read-1".into(),
+            operation: Operation::SettingsGet,
+            payload: StrictJson(json!({"key":"theme"})),
+        };
+        let operations = [Operation::SettingsGet, Operation::SettingsPut];
+        let capabilities = [
+            "org.ozma.app.settings.private".to_owned(),
+            "org.ozma.status.read".to_owned(),
+        ];
+        let context = AuthorizedRequestContext::authorize(
+            "trusted-session",
+            &request,
+            operations.iter().copied(),
+            capabilities.clone(),
+        )
+        .unwrap();
+        assert_eq!(*context.session(), "trusted-session");
+        assert_eq!(context.operation_grants(), &operations);
+        assert_eq!(context.capability_grants(), &capabilities);
+        assert_eq!(context.authorize_request(&request), Ok(()));
+
+        let mut altered_payload = request.clone();
+        altered_payload.payload = StrictJson(json!({"key":"another-setting"}));
+        assert_eq!(
+            context.authorize_request(&altered_payload),
+            Err(BrokerFault::Denied)
+        );
+        let denied = AuthorizedRequestContext::authorize(
+            "trusted-session",
+            &request,
+            [Operation::SettingsPut],
+            ["org.ozma.app.settings.private".to_owned()],
+        );
+        assert!(matches!(denied, Err(BrokerFault::Denied)));
     }
 }
