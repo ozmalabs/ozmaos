@@ -149,6 +149,19 @@ fn run() -> io::Result<()> {
         ));
     }
     if forced_kernel {
+        if status_mapping_ready {
+            const DESCRIPTOR: &[u8] =
+                include_bytes!("../../../../sdk/c-abi/contracts/status-mapping-descriptor-v1.json");
+            let descriptor_digest = Sha256::digest(DESCRIPTOR);
+            std::fs::write(
+                "/tmp/ozmaos-2b-mapping-ready",
+                format!(
+                    "mapping=READY descriptor_sha256={} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true status_read=delivered carrier_negotiation=none\nozmaos-2b-mapping-protocol descriptor_sha256={} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true\nozmaos-2b-mapping-ready synthetic_responder=READY status_read=delivered carrier_negotiation=none\n",
+                    hex(&descriptor_digest),
+                    hex(&descriptor_digest),
+                ),
+            )?;
+        }
         let evidence = format!(
             "profile=org.ozma.indicators/1 generation={expected_generation} sequence={expected_sequence}\n"
         );
@@ -240,7 +253,11 @@ fn exercise_mapping_ready_before_status() -> io::Result<()> {
     println!("ozmaos-2b-mapping-protocol descriptor_sha256={} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true", hex(&expected_digest));
     std::fs::write(
         "/tmp/ozmaos-2b-mapping-ready",
-        "mapping=READY channel=synthetic-responder carrier_negotiation=none\n",
+        format!(
+            "mapping=READY descriptor_sha256={} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true status_read=pending carrier_negotiation=none\nozmaos-2b-mapping-protocol descriptor_sha256={} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true\nozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none\n",
+            hex(&expected_digest),
+            hex(&expected_digest),
+        ),
     )?;
     println!(
         "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none"

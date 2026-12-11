@@ -64,6 +64,17 @@ paragraph/heading/table import, unsupported/edit rejection, source binding,
 and bounds/invalid metadata. This is a narrow OOXML subset, not a general Word
 importer or a claim that Word preserves private metadata on save.
 
+`core/ozmad/src/document_odt.rs` adds a deterministic ODT package codec for the
+same IR subset. The generated OpenDocument package puts the uncompressed
+`mimetype` first, includes a strict manifest and content part, and renders
+headings, paragraphs, line breaks, tabs, and rectangular tables. It embeds the
+canonical source-bound IR as private metadata. Decode checks ZIP part order,
+part count, expanded size, manifest, and an exact canonical re-render before
+returning the IR. This currently round trips Ozma-generated files only; it is
+not an importer for arbitrary office documents and does not establish that
+third-party editors preserve the private metadata. Tests cover deterministic
+roundtrip and tampering/extra-part rejection.
+
 `core/ozmad/src/document_loss.rs` compares two valid IR projections using
 canonical document and block digests. It reports sorted preserved, changed,
 missing, and added block IDs, plus whether source provenance is unchanged;
@@ -74,8 +85,8 @@ surface detectable projection loss without implying native features were
 parsed or preserved.
 
 These codecs preserve only headings, plain text paragraphs, and rectangular
-tables represented by IR v1. There is still no ODT codec, workspace source
-adapter, editor integration, revision-scoped index, comment or
+tables represented by IR v1. There is still no external ODT importer, workspace
+source adapter, editor integration, revision-scoped index, comment or
 tracked-change preservation, or native-format loss detection. The report only
 compares two IR values; it cannot discover features omitted before conversion.
 The vector and tests do not qualify persistence, authorization, or native

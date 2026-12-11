@@ -61,19 +61,34 @@ work, and keep each development result distinct from qualification.
    The full local check, including workspace tests/Clippy, feature-gated
    provisional builds, and all focused conformance steps, passed.
 
-   Hosted run `48806760174` on `a82e75d` remains in progress. Family SDK, Core
-   Dashboard Windows build, and macOS jobs passed; native Windows host-boundary
-   tests failed. Its 2B feature-gated mapping test also failed before the
-   no-common-profile guest step now running. Exact logs remain unavailable
-   until the run ends. Local reproduction found the test linker could not find
-   `-lquic`: the candidate root had only the versioned SONAME. The candidate
-   builder now creates and validates an unversioned `libquic.so` symlink, and
-   the closed candidate report records both aliases. The three CI selectors
-   pass locally with the alias; this fix is not in the two already-started runs.
-   Runs `48810390086` (`bd45edd`) and `48810564361` (`9a54b11`) are also active;
-   both repeat the earlier native Windows failure. Retrieve the completed
-   failure logs, confirm the alias repair in a new hosted run, and retain final
-   Core and guest-report outcomes before calling the hosted baseline green.
+   Hosted run `48806760174` on `a82e75d` completed with failure. Its family SDK,
+   Windows dashboard DLL/client build, QEMU lifecycle/recovery, provisional 2K,
+   and earlier signed-app denial steps passed. The feature-gated 2B test failed
+   at link time because `-lquic` could not resolve the candidate library's
+   SONAME-only file; this predates the local unversioned `libquic.so` alias fix.
+   The two subsequent signed-app guest cases also failed: the no-common-profile
+   app did not observe `NO_COMMON_PROFILE` before READY, while the positive app
+   emitted READY and StatusRead delivery markers but the smoke step still
+   exited 1. Preserve these as two distinct runtime/reporting failures and
+   inspect their complete guest logs/reports before changing expectations. The
+   native Windows host-boundary job independently failed 8 SQLite path/backend
+   cases with `Denied` (10 passed); determine why Windows path preflight rejects
+   the test database and fixtures, then rerun natively. Run `48815393976` on
+   `a45f4fb` has completed with failure. Its provisional QUIC module and QEMU
+   peer traffic reached the candidate-report stage, then report generation
+   failed because the script deleted `root/libquic` before hashing its retained
+   helper aliases. That cleanup is fixed locally by retaining the staged guest
+   root. The mapping guest steps in this run were skipped because the candidate
+   report was missing, so it provides no hosted evidence for the mapping fixes.
+   The run's native Windows job also failed on the pre-fix ACL behavior. The candidate builder
+   now creates and validates an unversioned `libquic.so` symlink, and the
+   candidate report records both aliases. Focused selectors pass locally with
+   that alias. Run `48810390086` on `bd45edd` has completed with failure: it
+   still reports the pre-alias `-lquic` linker error, native Windows SQLite
+   failures, and the two mapping guest-report failures. Run `48810564361` on
+   `9a54b11` remains active and also predates the latest candidate report fix.
+   Run a new hosted workflow after these repairs and inspect its retained
+   reports before updating the hosted baseline.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
    app valid status, pin/revocation/staleness denials, unauthorized profile and
    subscription denials, forced-kernel-unavailable mode, and cross-app/service
@@ -85,12 +100,23 @@ work, and keep each development result distinct from qualification.
    `RuntimeAuthorizer` and `SessionRegistry` enforce the per-app operation grant
    before handler dispatch. Unit cases cover full mapping READY, no-common
    profile without activation, disabled/enabled host mapping capability, and a
-   session granted MappingBootstrap but denied StatusRead. The signed-app
-   `mapping-no-common-profile` QEMU case is running in hosted run `48806760174`;
-   retain and validate its report when the job finishes. It exercises a
-   synthetic protocol response through the real broker session and requires
-   `StatusRead` denial before the status peer; it does not claim carrier
-   negotiation. A positive signed-app QEMU path is now wired to complete
+   session granted MappingBootstrap but denied StatusRead. Hosted run
+   `48806760174` did not validate the new mapping guest paths. Its
+   `mapping-no-common-profile` case failed because the signed app did not emit
+   the expected detailed NO_COMMON_PROFILE marker. Its retained guest log does
+   show a typed denial with no payload, and the peer log shows no connection;
+   the app did not emit its expected descriptor digest and peer-response
+   evidence. Both reporting defects are now fixed locally: the guest init emits
+   the app's detailed no-common-profile evidence, and the READY evidence is
+   rewritten after validated StatusRead with `status_read=delivered`. Formatting,
+   shell syntax, and the feature-gated binary check pass; hosted guest rerun is
+   pending. Run `48815393976` predates these changes and cannot validate them.
+   A separate local QEMU attempt could not complete its network readiness check
+   (`network_ping_readiness=not_observed`, QEMU exit 124); its development report
+   is rejected and is not guest evidence. Keep both cases open until a hosted
+   run passes their guest checks. These paths
+   exercise a synthetic responder through the real broker session and do not
+   claim carrier negotiation. A positive signed-app QEMU path is now wired to complete
    OFFER/SELECT/CONFIRM/READY and then read status through the same session;
    its report validator requires the SDK descriptor digest, peer delivery, and
    explicit synthetic responder/no-carrier-negotiation limits. Hosted guest
@@ -110,10 +136,25 @@ work, and keep each development result distinct from qualification.
    integrity validation. `SettingsAwareRuntimeBridge` routes settings through
    the authorized pipe session/backend and delegates other operations to the
    supplied Core bridge trait; its SQLite constructor provides a persistent
-   backend. Eighteen Windows-target tests passed under Wine. This is local
-   development evidence; retain hosted native Windows execution. The trait-level
-   composition still lacks a concrete Core `RuntimeContext`/`BrokerRequest`
-   adapter. SQLite now performs fail-closed path preflight checks for absolute
+   backend. Eighteen Windows-target tests passed under Wine. Hosted native run
+   `48806760174` then failed 8 of 18 SQLite host tests (10 passed); database
+   open returned `Denied` for normal service-owned fixtures and symlink cases,
+   so Wine results do not establish native Windows SQLite behavior. Run
+   `48815393976` on `a45f4fb` has also failed the Windows host job; it predates
+   the fix. Native Windows preflight now ignores `INHERIT_ONLY_ACE` entries on
+   the current object and validates inherited permissions on each child. A
+   regression checks an inherited CREATOR OWNER write ACE while retaining
+   denial for direct Everyone write access. All 22 Windows-host tests pass
+   under Wine; native Windows verification is pending. A target-neutral
+   `AuthorizedRequestContext` now carries full operation/capability grants
+   bound to one request ID and operation. Core adds `CoreSettingsHandler<P>`
+   over a `PrivateSettingsProvider` implemented by `PrivateSettingsStore`; it
+   derives scope from the authenticated `AppSessionContext` and applies the
+   stricter app/host value and total limits. Contract tests (3) and Core
+   settings tests (2) pass. Windows pipe conversion does not yet construct this
+   context or dispatch through the Core handler, and the existing Unix runtime
+   `BrokerServices` still uses its previous direct route. SQLite now performs
+   fail-closed path preflight checks for absolute
    paths, reparse points, trusted owners, and write-capable DACLs on existing
    ancestors, the database, and WAL/SHM sidecars, then rechecks created objects.
    Three symlink cases skipped under Wine because it did not create reparse
@@ -149,8 +190,12 @@ work, and keep each development result distinct from qualification.
    report covers scope denial, low-capacity denial before backend effects,
    capacity update, exact replay, and Stop release. This uses test credentials
    and a fake local backend; main still leaves mesh runtime admission disabled.
-   Continue SDK/provider adapters, multi-node mesh, workload backends, and other
-   unblocked project tracks with explicit local/simulated limits.
+   FS11 now has a deterministic restricted ODT encode/decode codec for the
+   current Document IR subset, with two focused roundtrip/tamper tests. It is a
+   library codec only; it is not connected to document broker routes, editors,
+   or arbitrary third-party ODT preservation. Continue SDK/provider adapters,
+   multi-node mesh, workload backends, and other unblocked project tracks with
+   explicit local/simulated limits.
 6. **Promote only with named qualification evidence.** After development
    integration, close production boot/update authority, provider semantics,
    transport trust/revocation, platform adapters, and physical-profile gates

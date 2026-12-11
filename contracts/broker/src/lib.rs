@@ -215,6 +215,82 @@ pub trait RequestHandler<C> {
     fn handle(&mut self, context: &C, request: &BrokerRequest) -> Result<Value, BrokerFault>;
 }
 
+/// Authorized per-request context shared by host adapters and broker handlers.
+/// The authority must populate this only after validating the session binding
+/// and intersecting the session grants with local policy. The context binds the
+/// grants to one request ID and operation so it cannot be reused for a
+/// different dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedRequestContext<C> {
+    session: C,
+    request_id: String,
+    operation: Operation,
+    operation_grants: Vec<Operation>,
+    capability_grants: Vec<String>,
+}
+
+impl<C> AuthorizedRequestContext<C> {
+    pub fn authorize(
+        session: C,
+        request: &BrokerRequest,
+        operation_grants: impl IntoIterator<Item = Operation>,
+        capability_grants: impl IntoIterator<Item = String>,
+    ) -> Result<Self, BrokerFault> {
+        request.validate()?;
+        let operation_grants: Vec<_> = operation_grants.into_iter().collect();
+        let capability_grants: Vec<_> = capability_grants.into_iter().collect();
+        if !operation_grants.contains(&request.operation)
+            || (requires_private_settings_capability(request.operation)
+                && !capability_grants
+                    .iter()
+                    .any(|grant| grant == PRIVATE_SETTINGS_CAPABILITY))
+        {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(Self {
+            session,
+            request_id: request.request_id.clone(),
+            operation: request.operation,
+            operation_grants,
+            capability_grants,
+        })
+    }
+
+    pub fn authorize_request(&self, request: &BrokerRequest) -> Result<(), BrokerFault> {
+        request.validate()?;
+        if request.request_id != self.request_id
+            || request.operation != self.operation
+            || !self.operation_grants.contains(&request.operation)
+            || (requires_private_settings_capability(request.operation)
+                && !self
+                    .capability_grants
+                    .iter()
+                    .any(|grant| grant == PRIVATE_SETTINGS_CAPABILITY))
+        {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(())
+    }
+
+    pub fn session(&self) -> &C {
+        &self.session
+    }
+
+    pub fn capability_grants(&self) -> &[String] {
+        &self.capability_grants
+    }
+
+    pub fn operation_grants(&self) -> &[Operation] {
+        &self.operation_grants
+    }
+}
+
+const PRIVATE_SETTINGS_CAPABILITY: &str = "org.ozma.app.settings.private";
+
+fn requires_private_settings_capability(operation: Operation) -> bool {
+    matches!(operation, Operation::SettingsGet | Operation::SettingsPut)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

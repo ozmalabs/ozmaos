@@ -15,8 +15,8 @@ use std::os::unix::net::UnixStream;
 use std::time::{Duration, Instant};
 
 pub use ozmaos_broker_contracts::{
-    BrokerFault, BrokerRequest, Operation, PeerCredentials, RequestAuthorizer, RequestHandler,
-    StrictJson,
+    AuthorizedRequestContext, BrokerFault, BrokerRequest, Operation, PeerCredentials,
+    RequestAuthorizer, RequestHandler, StrictJson,
 };
 pub const PROTOCOL_VERSION: u16 = ozmaos_broker_contracts::PROTOCOL_VERSION;
 pub const MAX_FRAME_BYTES: usize = ozmaos_broker_contracts::MAX_FRAME_BYTES;

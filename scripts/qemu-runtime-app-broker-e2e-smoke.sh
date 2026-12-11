@@ -584,6 +584,10 @@ echo 'ozmaos-dev-initramfs: starting ozmad (development image)'
         else
           echo -n 'ozmaos-2b-app-status-denied '
           /bin/busybox cat /tmp/ozmaos-2b-app-status-denied
+          if /bin/busybox grep -q '"case":"mapping-no-common-profile"' /etc/ozma/2b-status-case.json; then
+            echo -n 'ozmaos-2b-mapping-no-common-profile '
+            /bin/busybox cat /tmp/ozmaos-2b-mapping-no-common-profile
+          fi
         fi
       else
         echo 'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'

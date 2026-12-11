@@ -40,7 +40,7 @@ use windows_sys::Win32::Security::{
     AclSizeInformation, CopySid, GetAce, GetAclInformation, GetLengthSid,
     GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl, IsValidSecurityDescriptor,
     IsValidSid, RevertToSelf, TokenUser, ACCESS_ALLOWED_ACE, ACL_SIZE_INFORMATION,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    INHERIT_ONLY_ACE, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
 };
 #[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::{
@@ -852,6 +852,12 @@ fn validate_windows_object_security(
             return Err(PrivateSettingsBackendError::Denied);
         }
         let header = unsafe { &*raw_ace.cast::<windows_sys::Win32::Security::ACE_HEADER>() };
+        // An inherit-only ACE grants no access to this object. Every child
+        // path component is checked independently, where Windows has already
+        // applied inheritance and replaced CREATOR OWNER with the real SID.
+        if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
         match header.AceType {
             0 => {
                 let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
@@ -1951,6 +1957,51 @@ mod sqlite_private_settings_tests {
         assert_eq!(status, 0, "SetNamedSecurityInfoW failed: {status}");
     }
 
+    fn grant_creator_owner_inherit_only_write(path: &Path) {
+        let sddl: Vec<u16> = "D:P(A;OICIIO;FA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let _descriptor = SecurityDescriptorAllocation(descriptor);
+        let mut present = 0;
+        let mut dacl = null_mut();
+        let mut defaulted = 0;
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+            },
+            0
+        );
+        assert_ne!(present, 0);
+        assert!(!dacl.is_null());
+        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let status = unsafe {
+            SetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                windows_sys::Win32::Security::DACL_SECURITY_INFORMATION
+                    | windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        };
+        assert_eq!(status, 0, "SetNamedSecurityInfoW failed: {status}");
+    }
+
     impl Drop for TestDatabase {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
@@ -2187,6 +2238,34 @@ mod sqlite_private_settings_tests {
         assert_eq!(
             validate_settings_database_path(database.path(), true),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn settings_acl_ignores_inherit_only_write_ace_on_parent_but_checks_child() {
+        let directory = TestDirectory::new();
+        let service_sid = process_user_sid(unsafe { GetCurrentProcess() }).unwrap();
+        grant_creator_owner_inherit_only_write(directory.path());
+
+        // CREATOR OWNER is not an active writer of the parent object. On the
+        // child, Windows substitutes the actual creator SID and the ACE is
+        // active; that SID is the trusted service identity for this fixture.
+        assert_eq!(
+            validate_windows_object_security(directory.path(), &service_sid),
+            Ok(())
+        );
+        let database = directory.path().join("settings.sqlite");
+        fs::write(&database, b"fixture").unwrap();
+        assert_eq!(
+            validate_windows_object_security(&database, &service_sid),
+            Ok(())
+        );
+
+        // A direct Everyone write grant remains rejected on the parent.
+        grant_everyone_write(directory.path());
+        assert_eq!(
+            validate_windows_object_security(directory.path(), &service_sid),
+            Err(PrivateSettingsBackendError::Denied)
         );
     }
 

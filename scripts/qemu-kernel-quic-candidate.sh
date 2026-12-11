@@ -287,7 +287,10 @@ for marker in \
   'quic_peer_test=passed'; do
   grep -Fq "$marker" "$OUT/qemu.log" || { echo "QEMU log lacks marker: $marker" >&2; cat "$OUT/qemu.log" >&2; exit 1; }
 done
-rm -rf "$OUT/build" "$OUT/root" "$OUT/kernel-modules" "$OUT/install"
+# Keep the staged guest root: the closed report binds the runtime helper and
+# both loader/linker aliases under root/libquic. Removing it here makes report
+# generation fail after a successful QEMU peer run and discards those inputs.
+rm -rf "$OUT/build" "$OUT/kernel-modules" "$OUT/install"
 python3 "$ROOT/scripts/qemu_kernel_quic_candidate_report.py" write "$OUT" "$KERNEL_RELEASE" "$QEMU_VERSION" "$CPU_MODEL"
 python3 "$ROOT/scripts/qemu_kernel_quic_candidate_report.py" validate "$OUT/kernel-quic-candidate-report.json" --verify-files
 echo "result=passed provisional candidate loopback peer suite; qualification=none"
