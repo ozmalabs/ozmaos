@@ -154,6 +154,51 @@ try {
       -not $RestartB.Contains('settings-cross-instance-probe: denied-without-receipt')) {
     throw 'Cross-instance receipt denial evidence did not bind distinct instances and the same request'
   }
+
+  $ContinuitySettings = Join-Path $env:TEMP "ozmaos-continuity-settings-$([guid]::NewGuid().ToString('N')).txt"
+  $ContinuityPipeA = "\\.\pipe\ozmaos-continuity-a-$([guid]::NewGuid().ToString('N'))"
+  $ContinuityPipeB = "\\.\pipe\ozmaos-continuity-b-$([guid]::NewGuid().ToString('N'))"
+  $ContinuityLogA = Join-Path $env:TEMP "ozmaos-continuity-a-$([guid]::NewGuid().ToString('N')).log"
+  $ContinuityLogB = Join-Path $env:TEMP "ozmaos-continuity-b-$([guid]::NewGuid().ToString('N')).log"
+  $ContinuityBrokerA = Start-Process -FilePath $AuthenticatedBroker -ArgumentList @(
+    $ContinuityPipeA, "`"$Dashboard`"", "`"$Manifest`"", "`"$ContinuitySettings`"", $DashboardSha256,
+    '--settings-lost-reply-authorized-continuity') -PassThru -NoNewWindow `
+    -RedirectStandardOutput $ContinuityLogA -RedirectStandardError "$ContinuityLogA.err"
+  if (-not $ContinuityBrokerA.WaitForExit(15000) -or $ContinuityBrokerA.ExitCode -ne 0) {
+    throw 'Continuity seed broker failed to commit and persist the authorized binding'
+  }
+  $ContinuityBrokerB = Start-Process -FilePath $AuthenticatedBroker -ArgumentList @(
+    $ContinuityPipeB, "`"$Dashboard`"", "`"$Manifest`"", "`"$ContinuitySettings`"", $DashboardSha256,
+    '--settings-same-instance-replay') -PassThru -NoNewWindow `
+    -RedirectStandardOutput $ContinuityLogB -RedirectStandardError "$ContinuityLogB.err"
+  if (-not $ContinuityBrokerB.WaitForExit(15000) -or $ContinuityBrokerB.ExitCode -ne 0) {
+    throw 'Continuity recovery broker failed to replay the committed receipt'
+  }
+  $ContinuityA = Get-Content -LiteralPath $ContinuityLogA -Raw
+  $ContinuityB = Get-Content -LiteralPath $ContinuityLogB -Raw
+  $ContinuityAppInstanceA = [regex]::Match($ContinuityA, 'broker-instance-id=([0-9a-f]{64})')
+  $ContinuityAppInstanceB = [regex]::Match($ContinuityB, 'broker-instance-id=([0-9a-f]{64})')
+  $ContinuityBrokerInstanceA = [regex]::Match($ContinuityA, 'broker-process-instance-id=([0-9a-f]{64})')
+  $ContinuityBrokerInstanceB = [regex]::Match($ContinuityB, 'broker-process-instance-id=([0-9a-f]{64})')
+  $ContinuityChildA = [regex]::Match($ContinuityA, 'child-launched pid=(\d+)')
+  $ContinuityChildB = [regex]::Match($ContinuityB, 'child-launched pid=(\d+)')
+  $ContinuityRequestA = [regex]::Match($ContinuityA, 'commit-lost-reply result=committed request_id=([0-9a-f]{64})')
+  $ContinuityRequestB = [regex]::Match($ContinuityB, 'receipt-replay result=replied request_id=([0-9a-f]{64})')
+  if (-not $ContinuityAppInstanceA.Success -or -not $ContinuityAppInstanceB.Success -or
+      $ContinuityAppInstanceA.Groups[1].Value -ne $ContinuityAppInstanceB.Groups[1].Value -or
+      -not $ContinuityBrokerInstanceA.Success -or -not $ContinuityBrokerInstanceB.Success -or
+      $ContinuityBrokerInstanceA.Groups[1].Value -eq $ContinuityBrokerInstanceB.Groups[1].Value -or
+      -not $ContinuityChildA.Success -or -not $ContinuityChildB.Success -or
+      $ContinuityChildA.Groups[1].Value -eq $ContinuityChildB.Groups[1].Value -or
+      $ContinuityBrokerA.Id -eq $ContinuityBrokerB.Id -or
+      -not $ContinuityRequestA.Success -or -not $ContinuityRequestB.Success -or
+      $ContinuityRequestA.Groups[1].Value -ne $ContinuityRequestB.Groups[1].Value -or
+      -not $ContinuityA.Contains('broker-continuity-policy=authorized-and-persisted') -or
+      -not $ContinuityB.Contains('broker-continuity-policy=recovered-from-host-record') -or
+      -not $ContinuityA.Contains('settings-lost-reply-probe: unavailable-without-receipt') -or
+      -not $ContinuityB.Contains('settings-continuity-probe: exact-receipt-replayed')) {
+    throw 'Same-instance receipt continuity did not replay one request under a durable authorized binding'
+  }
   $ReportObject = [ordered]@{
     report_version = 3
     evidence_level = 'native-host-tested'
@@ -181,7 +226,7 @@ try {
       namespace = 'org.ozma.core-dashboard-cli.private'
       namespace_from_request = $false
       backend = 'development file record using Win32 CreateFileW, WriteFile, FlushFileBuffers, close and reopen'
-      crash_model = 'broker restart and power loss not tested for general settings recovery; cross-instance receipt denial after broker restart tested'
+      crash_model = 'fixture broker restart tests exact receipt replay only when host-recorded continuity authorization matches the persisted app instance; general host recovery and power loss remain untested'
       state_sha256 = Get-Sha256Hex $SettingsFile
     }
     host_restart_instance_denial = [ordered]@{
@@ -197,6 +242,22 @@ try {
       second_request_id = $RequestB.Groups[1].Value
       first_result = 'committed-reply-lost'
       second_result = 'denied-without-receipt'
+    }
+    host_restart_instance_replay = [ordered]@{
+      result = 'same-instance-receipt-replay-after-host-restart'
+      scope = 'development fixture continuity authorization persisted with the shared flat-file receipt'
+      instance_id = $ContinuityAppInstanceA.Groups[1].Value
+      first_broker_process_instance_id = $ContinuityBrokerInstanceA.Groups[1].Value
+      second_broker_process_instance_id = $ContinuityBrokerInstanceB.Groups[1].Value
+      first_broker_process_id = [int]$ContinuityBrokerA.Id
+      second_broker_process_id = [int]$ContinuityBrokerB.Id
+      first_child_process_id = [int]$ContinuityChildA.Groups[1].Value
+      second_child_process_id = [int]$ContinuityChildB.Groups[1].Value
+      first_request_id = $ContinuityRequestA.Groups[1].Value
+      second_request_id = $ContinuityRequestB.Groups[1].Value
+      state_sha256 = Get-Sha256Hex $ContinuitySettings
+      first_result = 'committed-reply-lost'
+      second_result = 'exact-receipt-replayed'
     }
     bounded_log = [ordered]@{
       result = 'passed'
@@ -243,7 +304,8 @@ try {
       'server-owned-read-only-process-observation',
       'settings-commit-reopen', 'lost-reply-receipt-lookup-and-exact-retry',
       'bounded-log-quota-and-drop-report', 'typed-denial', 'child-exit-session-revocation',
-      'different-instance-receipt-denial-after-host-restart'
+      'different-instance-receipt-denial-after-host-restart',
+      'same-instance-receipt-replay-after-host-restart'
     )
     open_contract_cases = @('host-process-restart-settings-recovery', 'host-restart-instance-continuity-policy', 'power-loss-durability', 'process-tree-containment-and-mutation', 'general-storage-capability-adapter', 'compact-binding-packet-schedule')
     native_windows_qualification = $false

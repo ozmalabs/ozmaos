@@ -57,7 +57,7 @@ def validate(path: Path) -> None:
     require("CreateFileW" in settings.get("backend", "") and
             "FlushFileBuffers" in settings.get("backend", ""),
             "settings backend is not identified")
-    require("broker restart and power loss not tested" in settings.get("crash_model", ""),
+    require("general host recovery and power loss remain untested" in settings.get("crash_model", ""),
             "settings crash boundary is not explicit")
 
     restart_denial = report.get("host_restart_instance_denial", {})
@@ -81,6 +81,30 @@ def validate(path: Path) -> None:
             restart_denial.get("second_child_process_id", 0) > 0 and
             restart_denial["first_child_process_id"] != restart_denial["second_child_process_id"],
             "restart denial must bind distinct broker/app instances to one request")
+
+    restart_replay = report.get("host_restart_instance_replay", {})
+    require(restart_replay.get("result") ==
+            "same-instance-receipt-replay-after-host-restart" and
+            restart_replay.get("scope") ==
+            "development fixture continuity authorization persisted with the shared flat-file receipt" and
+            restart_replay.get("first_result") == "committed-reply-lost" and
+            restart_replay.get("second_result") == "exact-receipt-replayed",
+            "same-instance restart receipt recovery evidence is missing")
+    for key in ("instance_id", "first_broker_process_instance_id",
+                "second_broker_process_instance_id", "first_request_id",
+                "second_request_id", "state_sha256"):
+        require(re.fullmatch(r"[0-9a-f]{64}", restart_replay.get(key, "")) is not None,
+                f"{key} is missing or malformed")
+    require(restart_replay["first_broker_process_instance_id"] !=
+            restart_replay["second_broker_process_instance_id"] and
+            restart_replay.get("first_broker_process_id", 0) > 0 and
+            restart_replay.get("second_broker_process_id", 0) > 0 and
+            restart_replay["first_broker_process_id"] != restart_replay["second_broker_process_id"] and
+            restart_replay.get("first_child_process_id", 0) > 0 and
+            restart_replay.get("second_child_process_id", 0) > 0 and
+            restart_replay["first_child_process_id"] != restart_replay["second_child_process_id"] and
+            restart_replay["first_request_id"] == restart_replay["second_request_id"],
+            "same-instance replay must bind a stable authorized instance across distinct processes")
 
     log = report.get("bounded_log", {})
     require(log.get("quota_bytes") == 1024 and
@@ -133,6 +157,7 @@ def validate(path: Path) -> None:
         "bounded-log-quota-and-drop-report", "typed-denial",
         "child-exit-session-revocation",
         "different-instance-receipt-denial-after-host-restart",
+        "same-instance-receipt-replay-after-host-restart",
     }
     require(expected_completed <= completed,
             f"missing completed cases: {sorted(expected_completed - completed)}")

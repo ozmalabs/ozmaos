@@ -300,12 +300,16 @@ report artifact SHA-256 is
 `c9d6e4401dc522ec8c177a356d2393bd7c4c7ebe119162ac9cfc65172b08e545`. It adds
 denial of a distinct-process reconnect after child exit and a server-owned,
 read-only `workload_get` observation for the launched dashboard. The report
-sets `native_windows_qualification=false`; process mutation/tree containment,
-general storage, broker-restart and power-loss settings recovery, compact
-transport, and production authority remain open. These are integration
-artifacts, not 0B or full 2C closure. Continue on the CI-backed open cases while
-advancing the next critical 2B integration gate; do not create detached
-model-only variants.
+sets `native_windows_qualification=false`. The expanded fixture also exercises
+same-instance receipt replay after a broker process restart when its explicit
+host-written continuity binding is present, and typed denial when a different
+fixture instance reuses the receipt ID. This is shared-file fixture behavior,
+not a qualified native settings provider or host authority. General continuity
+policy, power-loss durability, process mutation/tree containment, general
+storage, compact transport, and production authority remain open. These are
+integration artifacts, not 0B or full 2C closure. Continue on the CI-backed
+open cases while advancing the next critical 2B integration gate; do not create
+detached model-only variants.
 
 The Windows host crate now provides a bounded sequential authorized listener
 and one-shot exchange: overlapped

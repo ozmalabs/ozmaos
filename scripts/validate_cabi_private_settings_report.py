@@ -241,6 +241,7 @@ def validate(report_path: Path) -> None:
         fault = negative.get("expected_typed_fault")
         expected_cases = {
             "unauthorized-profile": ("denied", "no_connection", "broker_profile_authorization"),
+            "unauthorized-subscription": ("denied", "no_connection", "session_capability_authorization"),
             "wrong-pin": ("backend_unavailable", "connection_attempted_no_status_stream", "authenticated_lease"),
             "wrong-identity": ("denied", "authenticated_handshake_no_status_stream", "authenticated_lease"),
             "revoked-pin": ("backend_unavailable", "authenticated_handshake_no_status_stream", "authenticated_lease"),
@@ -252,11 +253,44 @@ def validate(report_path: Path) -> None:
                 or negative.get("peer_expectation") != expected[1]
                 or negative.get("failure_stage") != expected[2]
                 or negative.get("network_ping_readiness") not in ("passed", "not_observed")
-                or (case != "unauthorized-profile" and negative.get("network_ping_readiness") != "passed")
+                or (case not in {"unauthorized-profile", "unauthorized-subscription"} and negative.get("network_ping_readiness") != "passed")
                 or negative.get("payload_delivered") is not False
                 or negative.get("fallback_provider_accessed") is not False):
             raise ValueError("negative forced-kernel status evidence is incomplete")
         markers.append(f"ozmaos-2b-app-status-denied case={case} fault={fault} payload=none")
+        if case == "unauthorized-subscription":
+            if negative.get("requested_profile") != "org.ozma.indicators/1":
+                raise ValueError("unauthorized-subscription must request the authorized profile")
+            auth_artifacts = negative.get("authorization_artifacts")
+            if not isinstance(auth_artifacts, dict) or set(auth_artifacts) != {
+                "signed_app_manifest", "signed_app_envelope", "app_catalog",
+            }:
+                raise ValueError("unauthorized-subscription authorization artifacts are incomplete")
+            loaded = {}
+            for name, record in auth_artifacts.items():
+                if not isinstance(record, dict) or set(record) != {"path", "sha256"}:
+                    raise ValueError(f"invalid authorization artifact record: {name}")
+                path = bundle_file(root, record["path"], name)
+                if sha256(path) != record["sha256"]:
+                    raise ValueError(f"authorization artifact is missing or changed: {name}")
+                loaded[name] = path
+            app_manifest = json.loads(loaded["signed_app_manifest"].read_text(encoding="utf-8"))
+            envelope = json.loads(loaded["signed_app_envelope"].read_text(encoding="utf-8"))
+            envelope_manifest = json.loads(bytes(envelope["manifest_bytes"]).decode("utf-8"))
+            if (app_manifest != envelope_manifest
+                    or app_manifest.get("app_id") != "org.ozmaos.qemu-broker-e2e"
+                    or "org.ozma.status.read" in app_manifest.get("required_capabilities", [])):
+                raise ValueError("unauthorized-subscription signed manifest still requests status capability")
+            catalog = json.loads(loaded["app_catalog"].read_text(encoding="utf-8"))
+            entries = {entry.get("app_id"): entry for entry in catalog.get("apps", [])}
+            app_entry = entries.get("org.ozmaos.qemu-broker-e2e", {})
+            if "status_read" in app_entry.get("allowed_operations", []):
+                raise ValueError("unauthorized-subscription catalog still grants status_read")
+            peer_log_path = bundle_file(root, "2b-status-peer-qemu.log", "peer_log")
+            if (sha256(peer_log_path) != forced_status.get("peer_log_sha256")
+                    or "status_peer_no_connection=passed" not in peer_log_path.read_text(encoding="utf-8", errors="replace")):
+                raise ValueError("unauthorized-subscription peer observed a connection or its log changed")
+            markers.append("requested_profile=org.ozma.indicators/1")
     for marker in markers:
         if marker not in log:
             raise ValueError(f"guest log is missing marker: {marker}")

@@ -6,6 +6,17 @@
 
 #define DASHBOARD_RESPONSE_MAX 4096u
 
+#if defined(_WIN32)
+static int bytes_contain(const uint8_t *data, size_t length,
+                         const char *needle, size_t needle_length) {
+    if (!data || !needle || needle_length == 0 || length < needle_length) return 0;
+    for (size_t i = 0; i <= length - needle_length; ++i) {
+        if (memcmp(data + i, needle, needle_length) == 0) return 1;
+    }
+    return 0;
+}
+#endif
+
 static const uint8_t status_request[] =
     "{\"profile\":\"org.ozma.indicators/1\"}";
 #if defined(_WIN32)
@@ -179,7 +190,7 @@ static int run_windows_session_revocation_probe(const uint8_t *pipe_name,
 }
 
 static int run_windows_settings_probe(const uint8_t *pipe_name,
-                                     size_t pipe_name_len, int cross_instance) {
+                                     size_t pipe_name_len, int probe_mode) {
     ozma_windows_pipe_provider_t *transport = NULL;
     ozma_status_t status = ozma_windows_pipe_provider_create(
         pipe_name, pipe_name_len, 5000, &transport);
@@ -193,15 +204,26 @@ static int run_windows_settings_probe(const uint8_t *pipe_name,
     ozma_buffer_t *response = NULL;
     status = ozma_client_exchange_json(client, OZMA_OPERATION_SETTINGS_PUT,
         settings_put_request, sizeof(settings_put_request) - 1, &response);
-    int valid = cross_instance ? status == OZMA_STATUS_DENIED :
-                                 status == OZMA_STATUS_UNAVAILABLE;
-    valid = valid && response == NULL;
+    int valid = 0;
+    if (probe_mode == 2) {
+        if (status == OZMA_STATUS_OK && response != NULL) {
+            const uint8_t *body = ozma_buffer_data(response);
+            size_t length = ozma_buffer_len(response);
+            valid = body != NULL && length != 0 &&
+                bytes_contain(body, length, "request_id", sizeof("request_id") - 1);
+        }
+    } else {
+        valid = probe_mode == 1 ? status == OZMA_STATUS_DENIED :
+                                  status == OZMA_STATUS_UNAVAILABLE;
+        valid = valid && response == NULL;
+    }
     ozma_buffer_destroy(response);
     ozma_client_destroy(client);
     ozma_windows_pipe_provider_destroy(transport);
-    if (valid) puts(cross_instance ?
-        "settings-cross-instance-probe: denied-without-receipt" :
-        "settings-lost-reply-probe: unavailable-without-receipt");
+    if (valid) puts(probe_mode == 2 ?
+        "settings-continuity-probe: exact-receipt-replayed" :
+        probe_mode == 1 ? "settings-cross-instance-probe: denied-without-receipt" :
+                          "settings-lost-reply-probe: unavailable-without-receipt");
     return valid ? 0 : 1;
 }
 #endif
@@ -249,6 +271,8 @@ int main(int argc, char **argv) {
         return run_windows_settings_probe((const uint8_t *)argv[2], strlen(argv[2]), 0);
     if (argc == 3 && strcmp(argv[1], "--settings-cross-instance-probe") == 0)
         return run_windows_settings_probe((const uint8_t *)argv[2], strlen(argv[2]), 1);
+    if (argc == 3 && strcmp(argv[1], "--settings-continuity-probe") == 0)
+        return run_windows_settings_probe((const uint8_t *)argv[2], strlen(argv[2]), 2);
     static const uint8_t default_pipe[] = "\\\\.\\pipe\\ozma-broker";
     const uint8_t *pipe_name = default_pipe;
     size_t pipe_name_len = sizeof(default_pipe) - 1;

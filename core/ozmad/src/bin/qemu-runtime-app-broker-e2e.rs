@@ -38,7 +38,12 @@ fn main() {
 }
 
 fn run() -> io::Result<()> {
-    let health = exchange("app-health", "health", Value::Null)?;
+    let health = exchange("app-health", "health", Value::Null).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("app health broker exchange failed: {error}"),
+        )
+    })?;
     if health.get("status").and_then(Value::as_str) != Some("ok") {
         return Err(invalid("unexpected app health response"));
     }
@@ -53,6 +58,7 @@ fn run() -> io::Result<()> {
             case,
             "wrong-pin"
                 | "wrong-identity"
+                | "unauthorized-subscription"
                 | "revoked-pin"
                 | "stale-policy"
                 | "unauthorized-profile"
@@ -72,21 +78,32 @@ fn run() -> io::Result<()> {
         "app-status-read",
         "status_read",
         json!({"profile": profile}),
-    )?;
+    )
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("app StatusRead broker exchange failed: {error}"),
+        )
+    })?;
     let forced_kernel = std::path::Path::new("/etc/ozma/forced-kernel-status.json").exists();
     if let Some(case) = status_negative_case {
         if !forced_kernel {
             return Err(invalid("negative status case requires forced-kernel mode"));
         }
-        let expected_fault = if matches!(case, "unauthorized-profile" | "wrong-identity") {
+        let expected_fault = if matches!(
+            case,
+            "unauthorized-profile" | "unauthorized-subscription" | "wrong-identity"
+        ) {
             "denied"
         } else {
             "backend_unavailable"
         };
         validate_status_denial(&status_response, "app-status-read", expected_fault)?;
-        let evidence = format!("case={case} fault={expected_fault} payload=none\n");
+        let evidence = format!(
+            "case={case} fault={expected_fault} payload=none requested_profile={profile}\n"
+        );
         std::fs::write("/tmp/ozmaos-2b-app-status-denied", evidence)?;
-        println!("ozmaos-2b-app-status-denied case={case} fault={expected_fault} payload=none");
+        println!("ozmaos-2b-app-status-denied case={case} fault={expected_fault} payload=none requested_profile={profile}");
         return run_after_status();
     }
     let status = response_ok(status_response, "status_read", "app-status-read")?;

@@ -31,7 +31,7 @@ if [[ -n "$NEGATIVE_CASE" && -z "$CANDIDATE" ]]; then
   echo '2B negative status cases require the candidate bundle' >&2
   exit 2
 fi
-if [[ -n "$NEGATIVE_CASE" && ! "$NEGATIVE_CASE" =~ ^(wrong-pin|wrong-identity|revoked-pin|stale-policy|unauthorized-profile)$ ]]; then
+if [[ -n "$NEGATIVE_CASE" && ! "$NEGATIVE_CASE" =~ ^(wrong-pin|wrong-identity|revoked-pin|stale-policy|unauthorized-profile|unauthorized-subscription)$ ]]; then
   echo "unsupported OZMA_2B_APP_STATUS_CASE: $NEGATIVE_CASE" >&2
   exit 2
 fi
@@ -260,7 +260,7 @@ echo status_peer_network_configured=passed
 if [ -f /negative-case ]; then NEGATIVE_CASE="$(/bin/busybox cat /negative-case)"; else NEGATIVE_CASE=""; fi
 case "$NEGATIVE_CASE" in
   wrong-pin|wrong-identity|revoked-pin|stale-policy) OZMA_STATUS_EXPECT_NO_REQUEST=1 /status-server ;;
-  unauthorized-profile) OZMA_STATUS_EXPECT_NO_CONNECTION=1 /status-server ;;
+  unauthorized-profile|unauthorized-subscription) OZMA_STATUS_EXPECT_NO_CONNECTION=1 /status-server ;;
   *) OZMA_STATUS_MAX_REQUESTS=3 OZMA_STATUS_FLAGS_V1=5 /status-server ;;
 esac
 rc=$?
@@ -314,14 +314,14 @@ PEER_MANIFEST="$WORK/peer-app-manifest.json"
 STATUS_C_MANIFEST="$WORK/cabi-status-manifest.json"
 C_ABI_SETTINGS_MANIFEST="$WORK/cabi-settings-manifest.json"
 DASHBOARD_MANIFEST="$WORK/dashboard-cli-manifest.json"
-python3 - "$MANIFEST" "$PEER_MANIFEST" "$STATUS_C_MANIFEST" "$C_ABI_SETTINGS_MANIFEST" "$DASHBOARD_MANIFEST" <<'PY'
+python3 - "$MANIFEST" "$PEER_MANIFEST" "$STATUS_C_MANIFEST" "$C_ABI_SETTINGS_MANIFEST" "$DASHBOARD_MANIFEST" "$NEGATIVE_CASE" <<'PY'
 import json
 import pathlib
 import sys
 
+negative_case = sys.argv[6]
 capabilities = [
     "org.ozma.app.settings.private",
-    "org.ozma.status.read",
     "org.ozma.fs.read",
     "org.ozma.fs.write",
     "org.ozma.fs.collaboration.read",
@@ -330,6 +330,8 @@ capabilities = [
     "org.ozma.log.append",
     "org.ozma.log.read",
 ]
+if negative_case != "unauthorized-subscription":
+    capabilities.append("org.ozma.status.read")
 host = {
     "manifest_version": 1,
     "app_id": "org.ozmaos.qemu-broker-e2e",
@@ -423,6 +425,7 @@ c_abi_envelope = json.loads(pathlib.Path(sys.argv[5]).read_text(encoding="utf-8"
 settings_envelope = json.loads(pathlib.Path(sys.argv[6]).read_text(encoding="utf-8"))
 dashboard_envelope = json.loads(pathlib.Path(sys.argv[7]).read_text(encoding="utf-8"))
 negative_case = sys.argv[8]
+status_operation = [] if negative_case == "unauthorized-subscription" else ["status_read"]
 catalog = {
     "format": 1,
     "signer_public_key_hex": public_key,
@@ -442,7 +445,7 @@ catalog = {
         "arguments": ["status-negative", negative_case] if negative_case else [],
         "environment": {},
         "manifest": envelope,
-        "allowed_operations": ["health", "status_read", "settings_get", "settings_put", "ozma_fs_get", "ozma_fs_put", "ozma_fs_open", "ozma_fs_read", "ozma_fs_renew", "ozma_fs_release", "ozma_fs_snapshot", "ozma_fs_committed_feed", "ozma_fs_index_query", "ozma_fs_observe", "ozma_fs_warm", "ozma_fs_residency_read", "ozma_fs_residency_renew", "ozma_fs_session_open", "ozma_fs_session_join", "ozma_fs_session_propose", "ozma_fs_session_observe", "ozma_fs_session_observe_payloads", "ozma_fs_session_revoke", "ozma_fs_session_close", "ozma_log_append", "ozma_log_tail", "ozma_log_export"],
+        "allowed_operations": ["health", *status_operation, "settings_get", "settings_put", "ozma_fs_get", "ozma_fs_put", "ozma_fs_open", "ozma_fs_read", "ozma_fs_renew", "ozma_fs_release", "ozma_fs_snapshot", "ozma_fs_committed_feed", "ozma_fs_index_query", "ozma_fs_observe", "ozma_fs_warm", "ozma_fs_residency_read", "ozma_fs_residency_renew", "ozma_fs_session_open", "ozma_fs_session_join", "ozma_fs_session_propose", "ozma_fs_session_observe", "ozma_fs_session_observe_payloads", "ozma_fs_session_revoke", "ozma_fs_session_close", "ozma_log_append", "ozma_log_tail", "ozma_log_export"],
         "owner": "owner:qemu-broker-e2e",
         "app_instance": "org.ozmaos.qemu-broker-e2e.initramfs",
         "settings": {
@@ -531,6 +534,10 @@ cp "$STATUS_C_MANIFEST" "$OUT/cabi-settings/metadata/cabi-status-manifest.json"
 cp "$C_ABI_SETTINGS_MANIFEST" "$OUT/cabi-settings/metadata/cabi-settings-manifest.json"
 cp "$ROOTFS/etc/ozma/apps-v1.json" "$OUT/cabi-settings/metadata/apps-v1.json"
 cp "$ROOTFS/etc/ozma/settings-continuity-policy.json" "$OUT/cabi-settings/metadata/settings-continuity-policy.json"
+mkdir -p "$OUT/status-authorization/metadata"
+cp "$MANIFEST" "$OUT/status-authorization/metadata/app-manifest.json"
+cp "$ENVELOPE" "$OUT/status-authorization/metadata/app-envelope.json"
+cp "$ROOTFS/etc/ozma/apps-v1.json" "$OUT/status-authorization/metadata/apps-v1.json"
 mkdir -p "$OUT/dashboard-cli/inputs" "$OUT/dashboard-cli/metadata"
 cp "$ROOT/apps/core-dashboard-cli/dashboard.c" "$OUT/dashboard-cli/inputs/"
 cp "$WORK/dashboard-cli-wrapper.rs" "$OUT/dashboard-cli/inputs/"
@@ -729,7 +736,7 @@ if [[ -n "$CANDIDATE" ]]; then
     grep -Fq 'status_peer_response_sent=passed request_index=3' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer responses missing' >&2; exit 1; }
   else
     expected_fault=backend_unavailable
-    case "$NEGATIVE_CASE" in unauthorized-profile|wrong-identity) expected_fault=denied ;; esac
+    case "$NEGATIVE_CASE" in unauthorized-profile|unauthorized-subscription|wrong-identity) expected_fault=denied ;; esac
     grep -Fq "ozmaos-2b-app-status-denied case=$NEGATIVE_CASE fault=$expected_fault payload=none" "$QEMU_LOG" || { echo 'catalog-authorized app did not observe the expected empty denial' >&2; cat "$QEMU_LOG" >&2; exit 1; }
     grep -Fq 'ozmad-broker: forced kernel status handler installed (development-only)' "$QEMU_LOG" || { echo 'forced kernel route was not installed' >&2; exit 1; }
     grep -Fq 'ozmad-broker: forced kernel status selected; userspace fallback is disabled' "$QEMU_LOG" || { echo 'forced mode did not report fallback disabled' >&2; exit 1; }
@@ -742,6 +749,9 @@ if [[ -n "$CANDIDATE" ]]; then
     case "$NEGATIVE_CASE" in
       unauthorized-profile)
         grep -Fq 'status_peer_no_connection=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'unauthorized profile reached the peer' >&2; exit 1; }
+        ;;
+      unauthorized-subscription)
+        grep -Fq 'status_peer_no_connection=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'unauthorized subscription reached the peer' >&2; exit 1; }
         ;;
       revoked-pin)
         grep -Fq 'status_peer_handshake=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'revocation case did not authenticate the peer before denial' >&2; exit 1; }
@@ -925,9 +935,10 @@ if candidate is not None:
         "peer": "quic-go TLS 1.3 ozma-status/1; development test certificate and fixture revocation policy",
     }
     if negative_case:
-        expected_fault = "denied" if negative_case in {"unauthorized-profile", "wrong-identity"} else "backend_unavailable"
+        expected_fault = "denied" if negative_case in {"unauthorized-profile", "unauthorized-subscription", "wrong-identity"} else "backend_unavailable"
         peer_expectation = {
             "unauthorized-profile": "no_connection",
+            "unauthorized-subscription": "no_connection",
             "wrong-pin": "connection_attempted_no_status_stream",
             "wrong-identity": "authenticated_handshake_no_status_stream",
             "revoked-pin": "authenticated_handshake_no_status_stream",
@@ -938,6 +949,7 @@ if candidate is not None:
             "expected_typed_fault": expected_fault,
             "failure_stage": {
                 "unauthorized-profile": "broker_profile_authorization",
+                "unauthorized-subscription": "session_capability_authorization",
                 "wrong-pin": "authenticated_lease",
                 "wrong-identity": "authenticated_lease",
                 "revoked-pin": "authenticated_lease",
@@ -951,6 +963,16 @@ if candidate is not None:
             ),
             "peer_expectation": peer_expectation,
         }
+        if negative_case == "unauthorized-subscription":
+            forced_status["negative_case"]["requested_profile"] = "org.ozma.indicators/1"
+            forced_status["negative_case"]["authorization_artifacts"] = {
+                name: {"path": path, "sha256": digest(out / path)}
+                for name, path in {
+                    "signed_app_manifest": "status-authorization/metadata/app-manifest.json",
+                    "signed_app_envelope": "status-authorization/metadata/app-envelope.json",
+                    "app_catalog": "status-authorization/metadata/apps-v1.json",
+                }.items()
+            }
         forced_status["limitations"] = [
             "provisional candidate kernel/module and development peer identity/pin",
             "peer identity is bound to the development SPKI fingerprint; the certificate is test-only",

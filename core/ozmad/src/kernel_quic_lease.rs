@@ -612,6 +612,15 @@ fn hex_nibble(byte: u8) -> Option<u8> {
     }
 }
 
+fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    left.iter()
+        .zip(right)
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
+        })
+        == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,13 +678,4 @@ mod tests {
             KernelQuicConnectionLease::issue_for_cookie(7, &app, &matching, evidence, 100).is_ok()
         );
     }
-}
-
-fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    left.iter()
-        .zip(right)
-        .fold(0_u8, |difference, (left, right)| {
-            difference | (left ^ right)
-        })
-        == 0
 }

@@ -103,9 +103,9 @@ fi
 
 echo '== Validate synthetic 0D/0E/2B guest evidence report =='
 python3 -m unittest scripts/test_validate_qemu_0d_0e_2b_guest_report.py -v
-if [[ -f /tmp/ozmaos-0d-0e-2b-guest-final-2026-12-10/0d-0e-2b-guest-report.json ]]; then
+if [[ -f /tmp/ozmaos-0d-0e-2b-guest-final-2026-12-12/0d-0e-2b-guest-report.json ]]; then
   python3 scripts/validate-qemu-0d-0e-2b-guest-report.py \
-    /tmp/ozmaos-0d-0e-2b-guest-final-2026-12-10/0d-0e-2b-guest-report.json
+    /tmp/ozmaos-0d-0e-2b-guest-final-2026-12-12/0d-0e-2b-guest-report.json
 fi
 
 echo '== Check deterministic development-image SPDX renderer =='

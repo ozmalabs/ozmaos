@@ -46,7 +46,7 @@ def report() -> dict:
             "namespace": "org.ozma.core-dashboard-cli.private",
             "namespace_from_request": False,
             "backend": "Win32 CreateFileW and FlushFileBuffers",
-            "crash_model": "broker restart and power loss not tested",
+            "crash_model": "general host recovery and power loss remain untested",
             "state_sha256": HASH,
         },
         "bounded_log": {
@@ -79,6 +79,22 @@ def report() -> dict:
             "first_result": "committed-reply-lost",
             "second_result": "denied-without-receipt",
         },
+        "host_restart_instance_replay": {
+            "result": "same-instance-receipt-replay-after-host-restart",
+            "scope": "development fixture continuity authorization persisted with the shared flat-file receipt",
+            "instance_id": "e" * 64,
+            "first_broker_process_instance_id": "f" * 64,
+            "second_broker_process_instance_id": "0" * 64,
+            "first_request_id": "1" * 64,
+            "second_request_id": "1" * 64,
+            "first_broker_process_id": 50,
+            "second_broker_process_id": 51,
+            "first_child_process_id": 52,
+            "second_child_process_id": 53,
+            "state_sha256": HASH,
+            "first_result": "committed-reply-lost",
+            "second_result": "exact-receipt-replayed",
+        },
         "process_storage_capability": {
             "process_observation": {
                 "status": "limited",
@@ -103,6 +119,7 @@ def report() -> dict:
             "bounded-log-quota-and-drop-report", "typed-denial",
             "child-exit-session-revocation",
             "different-instance-receipt-denial-after-host-restart",
+            "same-instance-receipt-replay-after-host-restart",
         ],
         "open_contract_cases": [
             "process-tree-containment-and-mutation", "general-storage-capability-adapter", "compact-binding-packet-schedule",
@@ -177,6 +194,12 @@ class WindowsNativeReportTests(unittest.TestCase):
         value = report()
         value["host_restart_instance_denial"]["second_instance_id"] = "a" * 64
         with self.assertRaisesRegex(ValueError, "distinct broker/app instances to one request"):
+            self.validate_report(value)
+
+    def test_rejects_same_instance_replay_for_changed_request(self) -> None:
+        value = report()
+        value["host_restart_instance_replay"]["second_request_id"] = "2" * 64
+        with self.assertRaisesRegex(ValueError, "stable authorized instance across distinct processes"):
             self.validate_report(value)
 
 

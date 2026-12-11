@@ -297,7 +297,8 @@ static int serve_workload_get(const wchar_t *pipe, HANDLE child, PSID sid,
 
 static int request_settings_put(const wchar_t *pipe, HANDLE child, PSID sid,
                                 const wchar_t *state_path, int *replayed,
-                                const char *instance_id) {
+                                const char *instance_id,
+                                int authorize_continuity) {
     Request req;
     if (!begin_request(pipe, child, sid, "settings_put", &req, NULL)) return 0;
     const char *body = (const char *)req.body;
@@ -317,12 +318,13 @@ static int request_settings_put(const wchar_t *pipe, HANDLE child, PSID sid,
     } else if (!state) {
         char record[512];
         int n = snprintf(record, sizeof(record),
-            "instance_id=%s\nrequest_id=%s\nrevision=1\nkey=dashboard.view\nvalue={\"density\":\"compact\"}\n",
-            instance_id ? instance_id : "same-instance", req.request_id);
+            "instance_id=%s\ncontinuity=%s\nrequest_id=%s\nrevision=1\nkey=dashboard.view\nvalue={\"density\":\"compact\"}\n",
+            instance_id ? instance_id : "same-instance",
+            authorize_continuity ? "authorized" : "disabled", req.request_id);
         ok = n > 0 && (size_t)n < sizeof(record) && write_text_file(state_path, record);
         printf("fixture-settings-put=commit-lost-reply result=%s request_id=%s error=%lu\n", ok ? "committed" : "failed", req.request_id, (unsigned long)GetLastError());
         fflush(stdout);
-        /* Deliberately drop this committed reply; the child must retry exactly. */
+        /* Deliberately drop the committed reply for the receipt-recovery probes. */
         *replayed = 0;
     } else {
         char expected[96];
@@ -342,7 +344,8 @@ static int request_settings_put(const wchar_t *pipe, HANDLE child, PSID sid,
             n = snprintf(result, sizeof(result),
                 "{\"Ok\":{\"request_id\":\"%s\",\"revision\":1}}", req.request_id);
             ok = n > 0 && (size_t)n < sizeof(result) && respond(&req, result);
-            printf("fixture-settings-put=receipt-replay result=%s\n", ok ? "replied" : "failed");
+            printf("fixture-settings-put=receipt-replay result=%s request_id=%s\n",
+                   ok ? "replied" : "failed", req.request_id);
             fflush(stdout);
             *replayed = 1;
         } else {
@@ -352,6 +355,29 @@ static int request_settings_put(const wchar_t *pipe, HANDLE child, PSID sid,
     free(state);
     close_request(&req);
     return ok;
+}
+
+static int recover_authorized_instance(const wchar_t *state_path, char instance_id[65]) {
+    char *state = read_text_file(state_path, SETTINGS_MAX_VALUE + 256u);
+    if (!state || !strstr(state, "continuity=authorized\n")) {
+        free(state);
+        return 0;
+    }
+    const char *field = strstr(state, "instance_id=");
+    if (!field) { free(state); return 0; }
+    field += sizeof("instance_id=") - 1;
+    for (size_t i = 0; i < 64; ++i) {
+        char c = field[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            free(state);
+            return 0;
+        }
+        instance_id[i] = c;
+    }
+    instance_id[64] = 0;
+    int valid = field[64] == '\n';
+    free(state);
+    return valid;
 }
 
 static int serve_settings_get(const wchar_t *pipe, HANDLE child, PSID sid,
@@ -506,12 +532,20 @@ int wmain(int argc, wchar_t **argv) {
 
     const wchar_t *probe_arg = NULL;
     char instance_id_storage[65] = {0};
+    char process_instance_id[65] = {0};
     const char *instance_id = NULL;
     int cross_instance = 0;
     int lost_reply = 0;
+    int continuity_seed = 0;
+    int continuity_replay = 0;
     if (argc == 7) {
         if (wcscmp(argv[6], L"--settings-lost-reply") == 0) lost_reply = 1;
         else if (wcscmp(argv[6], L"--settings-cross-instance-replay") == 0) cross_instance = 1;
+        else if (wcscmp(argv[6], L"--settings-lost-reply-authorized-continuity") == 0) {
+            lost_reply = 1; continuity_seed = 1;
+        } else if (wcscmp(argv[6], L"--settings-same-instance-replay") == 0) {
+            continuity_replay = 1;
+        }
         else return 2;
         unsigned long long tick = (unsigned long long)GetTickCount64();
         unsigned long pid = (unsigned long)GetCurrentProcessId();
@@ -519,10 +553,23 @@ int wmain(int argc, wchar_t **argv) {
             "%016llx%016llx%016llx%016llx", tick, (unsigned long long)pid,
             tick ^ 0x9e3779b97f4a7c15ULL, (unsigned long long)pid ^ tick);
         if (id_len != 64) return 2;
+        memcpy(process_instance_id, instance_id_storage, sizeof(process_instance_id));
         instance_id = instance_id_storage;
+        if (continuity_replay) {
+            if (!recover_authorized_instance(settings_path, instance_id_storage)) {
+                fwprintf(stderr, L"continuity denied: no persisted host authorization\n");
+                return 4;
+            }
+        }
+        instance_id = instance_id_storage;
+        printf("broker-process-instance-id=%s\n", process_instance_id);
         printf("broker-instance-id=%s\n", instance_id);
+        if (continuity_seed) puts("broker-continuity-policy=authorized-and-persisted");
+        if (continuity_replay) puts("broker-continuity-policy=recovered-from-host-record");
         fflush(stdout);
-        probe_arg = lost_reply ? L"--settings-lost-reply-probe" : L"--settings-cross-instance-probe";
+        probe_arg = continuity_replay ? L"--settings-continuity-probe" :
+            lost_reply ? L"--settings-lost-reply-probe" :
+                         L"--settings-cross-instance-probe";
     }
     size_t cmd_size = wcslen(argv[2]) + wcslen(pipe_name) + 96;
     wchar_t *command = calloc(cmd_size, sizeof(wchar_t));
@@ -554,10 +601,13 @@ int wmain(int argc, wchar_t **argv) {
     int ok = 1;
     if (argc == 7) {
         int replay = 0;
-        ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replay, instance_id);
+        ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path,
+                                  &replay, instance_id, continuity_seed);
         if (ok && lost_reply) ok = !replay;
+        if (ok && continuity_replay) ok = replay;
         if (ok && cross_instance) ok = WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0;
         if (ok && lost_reply) ok = WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0;
+        if (ok && continuity_replay) ok = WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0;
         if (ok) {
             DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
             ok = code == 0;
@@ -568,8 +618,8 @@ int wmain(int argc, wchar_t **argv) {
     ok = serve_status(pipe_name, pi.hProcess, sid);
     if (ok) ok = serve_workload_get(pipe_name, pi.hProcess, sid, artifact_digest);
     int replayed = 0;
-    if (ok) ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replayed, NULL);
-    if (ok) ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replayed, NULL);
+    if (ok) ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replayed, NULL, 0);
+    if (ok) ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replayed, NULL, 0);
     if (ok) ok = replayed && serve_settings_get(pipe_name, pi.hProcess, sid, settings_path);
     unsigned char log_storage[LOG_QUOTA_BYTES] = {0};
     DWORD used = 0, accepted1 = 0, dropped1 = 0, accepted2 = 0, dropped2 = 0;

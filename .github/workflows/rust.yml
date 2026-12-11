@@ -495,6 +495,26 @@ jobs:
             "$(command -v busybox)" \
             "$RUNNER_TEMP/ozmaos-2b-runtime-app-unauthorized-profile" \
             "$RUNNER_TEMP/ozmaos-quic-candidate"
+      - name: Deny forced-kernel app StatusRead without an authorized subscription
+        if: ${{ !cancelled() }}
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '60'
+          OZMA_2B_RUNTIME_QEMU_SECONDS: '90'
+          OZMA_2B_RUNTIME_PORT: '35565'
+          OZMA_2B_APP_STATUS_CASE: unauthorized-subscription
+          OZMA_QEMU_CPU: max
+        run: |
+          set -euo pipefail
+          if [[ ! -s "$RUNNER_TEMP/ozmaos-quic-candidate/kernel-quic-candidate-report.json" || ! -x target/x86_64-unknown-linux-musl/release/ozmad ]]; then
+            echo 'candidate or ozmad unavailable; skipping unauthorized-subscription evidence'
+            exit 0
+          fi
+          scripts/qemu-runtime-app-broker-e2e-smoke.sh \
+            "$RUNNER_TEMP/ozmaos-provisional-vmlinuz" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$(command -v busybox)" \
+            "$RUNNER_TEMP/ozmaos-2b-runtime-app-unauthorized-subscription" \
+            "$RUNNER_TEMP/ozmaos-quic-candidate"
       - name: Boot a signed runtime app catalog in QEMU
         env:
           OZMA_QEMU_BOOT_SECONDS: '30'
@@ -712,6 +732,14 @@ jobs:
         with:
           name: ozmaos-2b-runtime-app-unauthorized-profile-development-evidence
           path: ${{ runner.temp }}/ozmaos-2b-runtime-app-unauthorized-profile/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload unauthorized-subscription app StatusRead denial evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-2b-runtime-app-unauthorized-subscription-development-evidence
+          path: ${{ runner.temp }}/ozmaos-2b-runtime-app-unauthorized-subscription/
           if-no-files-found: warn
           retention-days: 7
       - name: Upload cgroup v2 QEMU evidence
