@@ -672,7 +672,7 @@ source bytes; the cache supports at most 64 item requests and five-minute
 leases. The current daemon creates a volatile in-memory cache with 64 MiB
 global capacity, 16 MiB per owner, and up to 1,024 leases. `SessionAuthority`
 releases an app instance's residency leases before unbinding it and on disable.
-Introduced in C ABI v1.11 and retained in the current 1.12 ABI, residency
+Introduced in C ABI v1.11 and retained in the current 1.13 ABI, residency
 operations 17–19 and renewal operation 32 map through
 the Unix/macOS and Windows Named Pipe protocol layers, with typed C/C++ renewal
 helpers. The broker binds renewal to authenticated caller and owner context and
@@ -904,5 +904,7 @@ The requests use configured origin IDs, never a caller-supplied URL; host policy
 derives app scope and requires explicit operation grants. The C ABI returns
 broker JSON and does not make the public HTTP route an authenticated provider.
 1.10 adds residency renewal operation 32 and typed C/C++ helpers. Typed
-collaboration convenience APIs, network coordination, durable reconnect, merge
-logic, and native Windows runtime remain absent.
+collaboration helpers now expose the existing operations 23–29 through C and
+C++ with the existing JSON schema and opaque response buffers. They do not add
+authorization or token decoding. Network coordination, durable reconnect,
+merge logic, and native Windows runtime remain absent.

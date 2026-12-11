@@ -11,11 +11,16 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-pub const ABI_VERSION: u32 = 0x0001_000c;
+pub const ABI_VERSION: u32 = 0x0001_000d;
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LOG_STREAM_BYTES: usize = 128;
 const MAX_LOG_RECORD_BYTES: usize = 8 * 1024;
 const MAX_LOG_PAGE: u32 = 16;
+const MAX_SESSION_IDENTIFIER_BYTES: usize = 256;
+// JSON encodes every byte as a decimal number; keep the worst-case expanded
+// request under the existing 64 KiB transport frame bound.
+const MAX_SESSION_EDIT_BYTES: usize = 15 * 1024;
+const MAX_SESSION_PAGE: u32 = 128;
 
 #[cfg(any(
     target_os = "windows",
@@ -88,6 +93,17 @@ pub struct OzmaResidencyWarmItem {
     pub revision: u64,
 }
 
+/// Opaque collaboration token components returned by the broker's session-open
+/// response. The application must preserve both components exactly.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OzmaCollaborationToken {
+    pub id: *const u8,
+    pub id_len: usize,
+    pub incarnation: *const u8,
+    pub incarnation_len: usize,
+}
+
 unsafe fn residency_string<'a>(ptr: *const u8, len: usize) -> Result<&'a str, OzmaStatus> {
     if ptr.is_null() || len == 0 {
         return Err(OzmaStatus::InvalidArgument);
@@ -158,6 +174,49 @@ unsafe fn log_exchange(
         return OzmaStatus::Internal;
     };
     // SAFETY: the encoded payload remains live for the synchronous exchange.
+    unsafe {
+        ozma_client_exchange_json(client, operation, bytes.as_ptr(), bytes.len(), out_response)
+    }
+}
+
+unsafe fn collaboration_string<'a>(ptr: *const u8, len: usize) -> Result<&'a str, OzmaStatus> {
+    if len == 0 || len > MAX_SESSION_IDENTIFIER_BYTES {
+        return Err(OzmaStatus::InvalidArgument);
+    }
+    // SAFETY: forwarded from the public FFI function's range contract.
+    unsafe { residency_string(ptr, len) }
+}
+
+unsafe fn collaboration_token(token: *const OzmaCollaborationToken) -> Result<Value, OzmaStatus> {
+    if token.is_null() {
+        return Err(OzmaStatus::InvalidArgument);
+    }
+    // SAFETY: caller supplies a readable token structure for this call.
+    let token = unsafe { &*token };
+    // SAFETY: token fields are caller-owned readable byte ranges.
+    let id = unsafe { collaboration_string(token.id, token.id_len) }?;
+    // SAFETY: token fields are caller-owned readable byte ranges.
+    let incarnation = unsafe { collaboration_string(token.incarnation, token.incarnation_len) }?;
+    Ok(serde_json::json!({"id": id, "incarnation": incarnation}))
+}
+
+unsafe fn collaboration_exchange(
+    client: *mut OzmaClient,
+    operation: u32,
+    payload: Value,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    if out_response.is_null() {
+        return OzmaStatus::InvalidArgument;
+    }
+    unsafe { *out_response = ptr::null_mut() };
+    if client.is_null() {
+        return OzmaStatus::InvalidArgument;
+    }
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return OzmaStatus::Internal;
+    };
+    // SAFETY: payload storage stays live for this synchronous exchange.
     unsafe {
         ozma_client_exchange_json(client, operation, bytes.as_ptr(), bytes.len(), out_response)
     }
@@ -496,6 +555,269 @@ pub unsafe extern "C" fn ozma_ozmalog_export(
                 out_response,
             )
         }
+    })
+}
+
+/// Open a collaboration session using an existing broker operation (23).
+/// Coordination is `0` for direct or `1` for arbitrated. The response remains
+/// the broker's JSON containing the descriptor and opaque token.
+#[no_mangle]
+/// # Safety
+/// `client`, `out_response`, and the item range must be valid for this call.
+pub unsafe extern "C" fn ozma_ozmafs_session_open(
+    client: *mut OzmaClient,
+    item: *const u8,
+    item_len: usize,
+    coordination: u32,
+    ttl_ms: u64,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if out_response.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        unsafe { *out_response = ptr::null_mut() };
+        if coordination > 1 || ttl_ms == 0 {
+            return OzmaStatus::InvalidArgument;
+        }
+        // SAFETY: caller provides the stated item range.
+        let item = match unsafe { collaboration_string(item, item_len) } {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        let coordination = if coordination == 0 {
+            "direct"
+        } else {
+            "arbitrated"
+        };
+        // SAFETY: output was initialized and payload is held through exchange.
+        unsafe {
+            collaboration_exchange(
+                client,
+                23,
+                serde_json::json!({"item": item, "coordination": coordination, "ttl_ms": ttl_ms}),
+                out_response,
+            )
+        }
+    })
+}
+
+/// Join a collaboration session using broker operation 24. Role is `0` for
+/// editor or `1` for observer.
+#[no_mangle]
+/// # Safety
+/// `client`, `token`, and `out_response` must be valid for this call.
+pub unsafe extern "C" fn ozma_ozmafs_session_join(
+    client: *mut OzmaClient,
+    token: *const OzmaCollaborationToken,
+    role: u32,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if role > 1 {
+            if !out_response.is_null() {
+                unsafe { *out_response = ptr::null_mut() };
+            }
+            return OzmaStatus::InvalidArgument;
+        }
+        // SAFETY: public caller supplies a valid token structure and ranges.
+        let token = match unsafe { collaboration_token(token) } {
+            Ok(value) => value,
+            Err(error) => {
+                if !out_response.is_null() {
+                    unsafe { *out_response = ptr::null_mut() };
+                }
+                return error;
+            }
+        };
+        let role = if role == 0 { "editor" } else { "observer" };
+        // SAFETY: payload is held through the synchronous exchange.
+        unsafe {
+            collaboration_exchange(
+                client,
+                24,
+                serde_json::json!({"token": token, "role": role}),
+                out_response,
+            )
+        }
+    })
+}
+
+/// Propose session-only edit bytes through broker operation 25.
+#[no_mangle]
+/// # Safety
+/// `client`, `token`, `out_response`, and any nonempty bytes range must be valid.
+pub unsafe extern "C" fn ozma_ozmafs_session_propose(
+    client: *mut OzmaClient,
+    token: *const OzmaCollaborationToken,
+    bytes: *const u8,
+    bytes_len: usize,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if out_response.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        unsafe { *out_response = ptr::null_mut() };
+        if bytes_len > MAX_SESSION_EDIT_BYTES {
+            return OzmaStatus::ResourceExhausted;
+        }
+        // SAFETY: public caller supplies a valid token structure and ranges.
+        let token = match unsafe { collaboration_token(token) } {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        let edit = if bytes_len == 0 {
+            Vec::new()
+        } else if bytes.is_null() {
+            return OzmaStatus::InvalidArgument;
+        } else {
+            // SAFETY: caller provides `bytes_len` readable bytes.
+            unsafe { slice::from_raw_parts(bytes, bytes_len) }.to_vec()
+        };
+        // SAFETY: payload is held through the synchronous exchange.
+        unsafe {
+            collaboration_exchange(
+                client,
+                25,
+                serde_json::json!({"token": token, "bytes": edit}),
+                out_response,
+            )
+        }
+    })
+}
+
+unsafe fn collaboration_observe(
+    client: *mut OzmaClient,
+    token: *const OzmaCollaborationToken,
+    after_sequence: u64,
+    limit: u32,
+    operation: u32,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    if out_response.is_null() {
+        return OzmaStatus::InvalidArgument;
+    }
+    unsafe { *out_response = ptr::null_mut() };
+    if limit == 0 || limit > MAX_SESSION_PAGE {
+        return OzmaStatus::InvalidArgument;
+    }
+    // SAFETY: public caller supplies a valid token structure and ranges.
+    let token = match unsafe { collaboration_token(token) } {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
+    // SAFETY: payload is held through the synchronous exchange.
+    unsafe {
+        collaboration_exchange(
+            client,
+            operation,
+            serde_json::json!({"token": token, "after_sequence": after_sequence, "limit": limit}),
+            out_response,
+        )
+    }
+}
+
+/// Observe payload-free collaboration events through broker operation 26.
+#[no_mangle]
+/// # Safety
+/// `client`, `token`, and `out_response` must be valid for this call.
+pub unsafe extern "C" fn ozma_ozmafs_session_observe(
+    client: *mut OzmaClient,
+    token: *const OzmaCollaborationToken,
+    after_sequence: u64,
+    limit: u32,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| unsafe {
+        collaboration_observe(client, token, after_sequence, limit, 26, out_response)
+    })
+}
+
+/// Revoke a participant through broker operation 27.
+#[no_mangle]
+/// # Safety
+/// `client`, `token`, `out_response`, and the participant range must be valid.
+pub unsafe extern "C" fn ozma_ozmafs_session_revoke(
+    client: *mut OzmaClient,
+    token: *const OzmaCollaborationToken,
+    participant: *const u8,
+    participant_len: usize,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if out_response.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        unsafe { *out_response = ptr::null_mut() };
+        // SAFETY: public caller supplies a valid token structure and ranges.
+        let token = match unsafe { collaboration_token(token) } {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        // SAFETY: caller provides the stated participant range.
+        let participant = match unsafe { collaboration_string(participant, participant_len) } {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        // SAFETY: payload is held through the synchronous exchange.
+        unsafe {
+            collaboration_exchange(
+                client,
+                27,
+                serde_json::json!({"token": token, "participant": participant}),
+                out_response,
+            )
+        }
+    })
+}
+
+/// Close a collaboration session through broker operation 28.
+#[no_mangle]
+/// # Safety
+/// `client`, `token`, and `out_response` must be valid for this call.
+pub unsafe extern "C" fn ozma_ozmafs_session_close(
+    client: *mut OzmaClient,
+    token: *const OzmaCollaborationToken,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        // SAFETY: public caller supplies a valid token structure and ranges.
+        let token = match unsafe { collaboration_token(token) } {
+            Ok(value) => value,
+            Err(error) => {
+                if !out_response.is_null() {
+                    unsafe { *out_response = ptr::null_mut() };
+                }
+                return error;
+            }
+        };
+        // SAFETY: payload is held through the synchronous exchange.
+        unsafe {
+            collaboration_exchange(
+                client,
+                28,
+                serde_json::json!({"token": token}),
+                out_response,
+            )
+        }
+    })
+}
+
+/// Observe collaboration event payloads through broker operation 29. This
+/// operation needs the separate negotiated payload-read capability and grant.
+#[no_mangle]
+/// # Safety
+/// `client`, `token`, and `out_response` must be valid for this call.
+pub unsafe extern "C" fn ozma_ozmafs_session_observe_payloads(
+    client: *mut OzmaClient,
+    token: *const OzmaCollaborationToken,
+    after_sequence: u64,
+    limit: u32,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| unsafe {
+        collaboration_observe(client, token, after_sequence, limit, 29, out_response)
     })
 }
 
@@ -888,7 +1210,9 @@ mod tests {
         assert!(abi_version_supported(0x0001_000a));
         assert!(abi_version_supported(0x0001_000b));
         assert!(abi_version_supported(0x0001_000c));
-        assert!(!abi_version_supported(0x0001_000d));
+        assert!(abi_version_supported(0x0001_000d));
+        assert_eq!(ABI_VERSION, 0x0001_000d);
+        assert!(!abi_version_supported(0x0001_000e));
         assert!(!abi_version_supported(0x0002_0000));
         assert!(!abi_version_supported(0x0000_0000));
     }

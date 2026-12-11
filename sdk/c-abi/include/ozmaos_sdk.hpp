@@ -17,6 +17,15 @@ struct residency_item final {
 };
 
 using log_bytes = std::vector<std::uint8_t>;
+using collaboration_bytes = std::vector<std::uint8_t>;
+
+enum class collaboration_coordination : std::uint32_t { direct = 0, arbitrated = 1 };
+enum class collaboration_role : std::uint32_t { editor = 0, observer = 1 };
+
+struct collaboration_token final {
+    std::string id;
+    std::string incarnation;
+};
 
 class response final {
 public:
@@ -154,6 +163,103 @@ public:
         status = ozma_ozmalog_export(
             client_, reinterpret_cast<const std::uint8_t *>(stream.data()), stream.size(),
             after_sequence, limit, &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_session_open(const std::string &item,
+                                 collaboration_coordination coordination,
+                                 std::uint64_t ttl_ms,
+                                 ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_session_open(
+            client_, reinterpret_cast<const std::uint8_t *>(item.data()), item.size(),
+            static_cast<std::uint32_t>(coordination), ttl_ms, &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_session_join(const collaboration_token &token,
+                                 collaboration_role role,
+                                 ozma_status_t &status) const noexcept {
+        ozma_collaboration_token_t encoded{
+            reinterpret_cast<const std::uint8_t *>(token.id.data()), token.id.size(),
+            reinterpret_cast<const std::uint8_t *>(token.incarnation.data()),
+            token.incarnation.size(),
+        };
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_session_join(
+            client_, &encoded, static_cast<std::uint32_t>(role), &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_session_propose(const collaboration_token &token,
+                                    const collaboration_bytes &bytes,
+                                    ozma_status_t &status) const noexcept {
+        ozma_collaboration_token_t encoded{
+            reinterpret_cast<const std::uint8_t *>(token.id.data()), token.id.size(),
+            reinterpret_cast<const std::uint8_t *>(token.incarnation.data()),
+            token.incarnation.size(),
+        };
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_session_propose(
+            client_, &encoded, bytes.data(), bytes.size(), &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_session_observe(const collaboration_token &token,
+                                    std::uint64_t after_sequence,
+                                    std::uint32_t limit,
+                                    ozma_status_t &status) const noexcept {
+        ozma_collaboration_token_t encoded{
+            reinterpret_cast<const std::uint8_t *>(token.id.data()), token.id.size(),
+            reinterpret_cast<const std::uint8_t *>(token.incarnation.data()),
+            token.incarnation.size(),
+        };
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_session_observe(
+            client_, &encoded, after_sequence, limit, &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_session_revoke(const collaboration_token &token,
+                                   const std::string &participant,
+                                   ozma_status_t &status) const noexcept {
+        ozma_collaboration_token_t encoded{
+            reinterpret_cast<const std::uint8_t *>(token.id.data()), token.id.size(),
+            reinterpret_cast<const std::uint8_t *>(token.incarnation.data()),
+            token.incarnation.size(),
+        };
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_session_revoke(
+            client_, &encoded,
+            reinterpret_cast<const std::uint8_t *>(participant.data()), participant.size(),
+            &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_session_close(const collaboration_token &token,
+                                  ozma_status_t &status) const noexcept {
+        ozma_collaboration_token_t encoded{
+            reinterpret_cast<const std::uint8_t *>(token.id.data()), token.id.size(),
+            reinterpret_cast<const std::uint8_t *>(token.incarnation.data()),
+            token.incarnation.size(),
+        };
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_session_close(client_, &encoded, &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_session_observe_payloads(const collaboration_token &token,
+                                             std::uint64_t after_sequence,
+                                             std::uint32_t limit,
+                                             ozma_status_t &status) const noexcept {
+        ozma_collaboration_token_t encoded{
+            reinterpret_cast<const std::uint8_t *>(token.id.data()), token.id.size(),
+            reinterpret_cast<const std::uint8_t *>(token.incarnation.data()),
+            token.incarnation.size(),
+        };
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_session_observe_payloads(
+            client_, &encoded, after_sequence, limit, &buffer);
         return response(buffer);
     }
 

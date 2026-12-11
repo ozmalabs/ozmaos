@@ -303,6 +303,21 @@ an older server omits that capability, so clients can detect that the operation
 is unavailable before relying on it. Payloads remain volatile collaboration
 events and do not publish a document revision.
 
+The C ABI and C++17 wrapper now expose typed client helpers for the existing
+collaboration operations 23–29: open, join, propose, payload-free observe,
+participant revoke, close, and separately granted payload observe. They bind
+the existing operation numbers and JSON fields without redefining the shared
+schema. The response remains broker JSON in an owned buffer, including the
+opaque session token returned by open; callers preserve its ID and incarnation
+when constructing later requests. Host policy still supplies caller/owner scope
+and enforces per-operation capabilities and grants. Proposed edits remain
+volatile session events, not published item revisions. C and C++ fake-provider
+tests cover exact request bytes and operation IDs; the C test also checks typed
+denial and invalid page bounds. Helpers cap identifiers at 256 bytes, edits at
+15 KiB to fit worst-case JSON expansion within the existing 64 KiB frame, and
+pages at 128 events. This is development SDK evidence, not server
+authorization or collaboration durability/transport qualification.
+
 ABI 1.7 adds operation 30, `status_read`, for deployments that explicitly
 compose the local status-profile handler. It requires `org.ozma.status.read`;
 the default Supervisor does not attach a status provider. ABI 1.6 and 1.7 callers
@@ -318,6 +333,12 @@ or query; the host derives owner/caller scope and enforces the route grant.
 ABI 1.12 adds metadata-only file-entry lookup and owner-scoped change-feed
 operations 35 and 36. Providers advertising ABI 1.11 cannot issue these newer
 operations through the C shim; callers receive `unsupported_operation`.
+ABI 1.13 adds C and C++17 collaboration helper symbols over existing
+operations 23–29. This consumer-library API addition leaves the provider wire
+protocol and operation schemas unchanged; ABI 1.12 providers remain sufficient
+for these existing operations, subject to operation 29's separate capability
+and operation grant. ABI 1.12 consumers remain compatible with the ABI 1.13
+library but do not expose the new helper symbols themselves.
 The helpers validate
 stream IDs and bounds, build the broker wire payload, and return owned response
 JSON; owner/caller scope remains broker-derived.
@@ -471,7 +492,7 @@ backend contract explicitly provides them.
 5. Add C ABI and application-language bindings with shared conformance tests.
 6. Require every build family to declare SDK contract versions and run broker/
    SDK conformance during image qualification. The current build-family matrix
-   pins C ABI 1.12 (`development`) and OzmaFS profile 1 (`draft`, SDK revision
+   pins C ABI 1.13 (`development`) and OzmaFS profile 1 (`draft`, SDK revision
    `292e4c2`); this machine-checked planning declaration is not family
    conformance evidence.
 

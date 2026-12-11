@@ -1,50 +1,55 @@
 {
   "contract_version": 1,
   "abi_version": {
-    "current": 65548,
+    "current": 65549,
     "cases": [
       {
         "requested": 65536,
         "status": "ok",
-        "supported": 65548
+        "supported": 65549
       },
       {
         "requested": 65543,
         "status": "ok",
-        "supported": 65548
+        "supported": 65549
       },
       {
         "requested": 65544,
         "status": "ok",
-        "supported": 65548
+        "supported": 65549
       },
       {
         "requested": 65545,
         "status": "ok",
-        "supported": 65548
+        "supported": 65549
       },
       {
         "requested": 65546,
         "status": "ok",
-        "supported": 65548
+        "supported": 65549
       },
       {
         "requested": 65547,
         "status": "ok",
-        "supported": 65548
-      },
-      {
-        "requested": 131072,
-        "status": "abi_mismatch",
-        "supported": 0
+        "supported": 65549
       },
       {
         "requested": 65548,
         "status": "ok",
-        "supported": 65548
+        "supported": 65549
       },
       {
         "requested": 65549,
+        "status": "ok",
+        "supported": 65549
+      },
+      {
+        "requested": 65550,
+        "status": "abi_mismatch",
+        "supported": 0
+      },
+      {
+        "requested": 131072,
         "status": "abi_mismatch",
         "supported": 0
       }

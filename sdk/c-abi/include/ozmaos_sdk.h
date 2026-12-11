@@ -8,10 +8,13 @@
 extern "C" {
 #endif
 
-#define OZMA_SDK_ABI_VERSION UINT32_C(0x0001000c)
+#define OZMA_SDK_ABI_VERSION UINT32_C(0x0001000d)
 #define OZMA_LOG_MAX_STREAM_BYTES 128
 #define OZMA_LOG_MAX_RECORD_BYTES 8192
 #define OZMA_LOG_MAX_PAGE 16
+#define OZMA_COLLABORATION_MAX_EDIT_BYTES (15 * 1024)
+#define OZMA_COLLABORATION_MAX_PAGE 128
+#define OZMA_COLLABORATION_MAX_IDENTIFIER_BYTES 256
 
 typedef struct ozma_client ozma_client_t;
 typedef struct ozma_buffer ozma_buffer_t;
@@ -24,6 +27,23 @@ typedef struct ozma_residency_warm_item {
     uint32_t has_revision; /* 0: current head, 1: use `revision` */
     uint64_t revision;
 } ozma_residency_warm_item_t;
+
+typedef enum ozma_collaboration_coordination {
+    OZMA_COLLABORATION_DIRECT = 0,
+    OZMA_COLLABORATION_ARBITRATED = 1
+} ozma_collaboration_coordination_t;
+
+typedef enum ozma_collaboration_role {
+    OZMA_COLLABORATION_EDITOR = 0,
+    OZMA_COLLABORATION_OBSERVER = 1
+} ozma_collaboration_role_t;
+
+typedef struct ozma_collaboration_token {
+    const uint8_t *id;
+    size_t id_len;
+    const uint8_t *incarnation;
+    size_t incarnation_len;
+} ozma_collaboration_token_t;
 
 typedef enum ozma_status {
     OZMA_STATUS_OK = 0,
@@ -179,6 +199,32 @@ ozma_status_t ozma_ozmalog_export(
     const uint8_t *stream, size_t stream_len,
     uint64_t after_sequence, uint32_t limit,
     ozma_buffer_t **out_response);
+
+/* Typed collaboration helpers map only to existing broker operations 23–29.
+ * Responses retain broker JSON schemas in owned buffers. They do not grant
+ * access: the host still enforces session capabilities and operation grants. */
+ozma_status_t ozma_ozmafs_session_open(
+    ozma_client_t *client, const uint8_t *item, size_t item_len,
+    uint32_t coordination, uint64_t ttl_ms, ozma_buffer_t **out_response);
+ozma_status_t ozma_ozmafs_session_join(
+    ozma_client_t *client, const ozma_collaboration_token_t *token,
+    uint32_t role, ozma_buffer_t **out_response);
+ozma_status_t ozma_ozmafs_session_propose(
+    ozma_client_t *client, const ozma_collaboration_token_t *token,
+    const uint8_t *bytes, size_t bytes_len, ozma_buffer_t **out_response);
+ozma_status_t ozma_ozmafs_session_observe(
+    ozma_client_t *client, const ozma_collaboration_token_t *token,
+    uint64_t after_sequence, uint32_t limit, ozma_buffer_t **out_response);
+ozma_status_t ozma_ozmafs_session_revoke(
+    ozma_client_t *client, const ozma_collaboration_token_t *token,
+    const uint8_t *participant, size_t participant_len,
+    ozma_buffer_t **out_response);
+ozma_status_t ozma_ozmafs_session_close(
+    ozma_client_t *client, const ozma_collaboration_token_t *token,
+    ozma_buffer_t **out_response);
+ozma_status_t ozma_ozmafs_session_observe_payloads(
+    ozma_client_t *client, const ozma_collaboration_token_t *token,
+    uint64_t after_sequence, uint32_t limit, ozma_buffer_t **out_response);
 
 const uint8_t *ozma_buffer_data(const ozma_buffer_t *buffer);
 size_t ozma_buffer_len(const ozma_buffer_t *buffer);

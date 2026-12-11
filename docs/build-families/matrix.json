@@ -21,7 +21,7 @@
       "sdk_contracts": [
         {
           "id": "ozmaos-c-abi",
-          "version": "1.12",
+          "version": "1.13",
           "maturity": "development",
           "source": "sdk/c-abi/include/ozmaos_sdk.h"
         },
@@ -54,7 +54,7 @@
       "sdk_contracts": [
         {
           "id": "ozmaos-c-abi",
-          "version": "1.12",
+          "version": "1.13",
           "maturity": "development",
           "source": "sdk/c-abi/include/ozmaos_sdk.h"
         },
@@ -86,7 +86,7 @@
       "sdk_contracts": [
         {
           "id": "ozmaos-c-abi",
-          "version": "1.12",
+          "version": "1.13",
           "maturity": "development",
           "source": "sdk/c-abi/include/ozmaos_sdk.h"
         },
@@ -119,7 +119,7 @@
       "sdk_contracts": [
         {
           "id": "ozmaos-c-abi",
-          "version": "1.12",
+          "version": "1.13",
           "maturity": "development",
           "source": "sdk/c-abi/include/ozmaos_sdk.h"
         },
@@ -152,7 +152,7 @@
       "sdk_contracts": [
         {
           "id": "ozmaos-c-abi",
-          "version": "1.12",
+          "version": "1.13",
           "maturity": "development",
           "source": "sdk/c-abi/include/ozmaos_sdk.h"
         },
@@ -182,7 +182,7 @@
       "sdk_contracts": [
         {
           "id": "ozmaos-c-abi",
-          "version": "1.12",
+          "version": "1.13",
           "maturity": "development",
           "source": "sdk/c-abi/include/ozmaos_sdk.h"
         },
@@ -212,7 +212,7 @@
       "sdk_contracts": [
         {
           "id": "ozmaos-c-abi",
-          "version": "1.12",
+          "version": "1.13",
           "maturity": "development",
           "source": "sdk/c-abi/include/ozmaos_sdk.h"
         },
@@ -246,7 +246,7 @@
       "sdk_contracts": [
         {
           "id": "ozmaos-c-abi",
-          "version": "1.12",
+          "version": "1.13",
           "maturity": "development",
           "source": "sdk/c-abi/include/ozmaos_sdk.h"
         },
@@ -278,7 +278,7 @@
       "sdk_contracts": [
         {
           "id": "ozmaos-c-abi",
-          "version": "1.12",
+          "version": "1.13",
           "maturity": "development",
           "source": "sdk/c-abi/include/ozmaos_sdk.h"
         },
@@ -309,7 +309,7 @@
       "sdk_contracts": [
         {
           "id": "ozmaos-c-abi",
-          "version": "1.12",
+          "version": "1.13",
           "maturity": "development",
           "source": "sdk/c-abi/include/ozmaos_sdk.h"
         },
@@ -340,7 +340,7 @@
       "sdk_contracts": [
         {
           "id": "ozmaos-c-abi",
-          "version": "1.12",
+          "version": "1.13",
           "maturity": "development",
           "source": "sdk/c-abi/include/ozmaos_sdk.h"
         },
