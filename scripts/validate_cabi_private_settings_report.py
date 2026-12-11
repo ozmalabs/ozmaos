@@ -242,6 +242,7 @@ def validate(report_path: Path) -> None:
         expected_cases = {
             "unauthorized-profile": ("denied", "no_connection", "broker_profile_authorization"),
             "wrong-pin": ("backend_unavailable", "connection_attempted_no_status_stream", "authenticated_lease"),
+            "wrong-identity": ("denied", "authenticated_handshake_no_status_stream", "authenticated_lease"),
             "revoked-pin": ("backend_unavailable", "authenticated_handshake_no_status_stream", "authenticated_lease"),
             "stale-policy": ("backend_unavailable", "authenticated_handshake_no_status_stream", "authenticated_lease"),
         }

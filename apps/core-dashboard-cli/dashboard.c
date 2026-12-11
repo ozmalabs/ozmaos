@@ -177,6 +177,33 @@ static int run_windows_session_revocation_probe(const uint8_t *pipe_name,
     if (revoked) puts("session-revocation-probe: unavailable-without-payload");
     return revoked ? 0 : 1;
 }
+
+static int run_windows_settings_probe(const uint8_t *pipe_name,
+                                     size_t pipe_name_len, int cross_instance) {
+    ozma_windows_pipe_provider_t *transport = NULL;
+    ozma_status_t status = ozma_windows_pipe_provider_create(
+        pipe_name, pipe_name_len, 5000, &transport);
+    if (status != OZMA_STATUS_OK) return 1;
+    ozma_client_t *client = NULL;
+    status = ozma_client_create(ozma_windows_pipe_provider_descriptor(transport), &client);
+    if (status != OZMA_STATUS_OK) {
+        ozma_windows_pipe_provider_destroy(transport);
+        return 1;
+    }
+    ozma_buffer_t *response = NULL;
+    status = ozma_client_exchange_json(client, OZMA_OPERATION_SETTINGS_PUT,
+        settings_put_request, sizeof(settings_put_request) - 1, &response);
+    int valid = cross_instance ? status == OZMA_STATUS_DENIED :
+                                 status == OZMA_STATUS_UNAVAILABLE;
+    valid = valid && response == NULL;
+    ozma_buffer_destroy(response);
+    ozma_client_destroy(client);
+    ozma_windows_pipe_provider_destroy(transport);
+    if (valid) puts(cross_instance ?
+        "settings-cross-instance-probe: denied-without-receipt" :
+        "settings-lost-reply-probe: unavailable-without-receipt");
+    return valid ? 0 : 1;
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -218,6 +245,10 @@ int main(int argc, char **argv) {
         const uint8_t *probe_pipe = (const uint8_t *)argv[2];
         return run_windows_session_revocation_probe(probe_pipe, strlen(argv[2]));
     }
+    if (argc == 3 && strcmp(argv[1], "--settings-lost-reply-probe") == 0)
+        return run_windows_settings_probe((const uint8_t *)argv[2], strlen(argv[2]), 0);
+    if (argc == 3 && strcmp(argv[1], "--settings-cross-instance-probe") == 0)
+        return run_windows_settings_probe((const uint8_t *)argv[2], strlen(argv[2]), 1);
     static const uint8_t default_pipe[] = "\\\\.\\pipe\\ozma-broker";
     const uint8_t *pipe_name = default_pipe;
     size_t pipe_name_len = sizeof(default_pipe) - 1;

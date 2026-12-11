@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-pub const ABI_VERSION: u32 = 0x0001_000b;
+pub const ABI_VERSION: u32 = 0x0001_000c;
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LOG_STREAM_BYTES: usize = 128;
 const MAX_LOG_RECORD_BYTES: usize = 8 * 1024;
@@ -596,7 +596,9 @@ pub unsafe extern "C" fn ozma_client_exchange_json(
         if request_len > MAX_JSON_BYTES {
             return OzmaStatus::MessageTooLarge;
         }
-        if !operation_is_supported(operation) {
+        // SAFETY: client is a live handle created by `ozma_client_create`.
+        let client = unsafe { &*client };
+        if !operation_is_supported_for_abi(operation, client.provider.abi_version) {
             return OzmaStatus::UnsupportedOperation;
         }
         // SAFETY: caller promises request_json points to request_len readable bytes.
@@ -606,8 +608,6 @@ pub unsafe extern "C" fn ozma_client_exchange_json(
         if parse_strict_json(request).is_err() {
             return OzmaStatus::InvalidJson;
         }
-        // SAFETY: client is a live handle created by `ozma_client_create`.
-        let client = unsafe { &*client };
         let exchange = client.provider.exchange.expect("validated provider");
         let release = client.provider.release.expect("validated provider");
         let mut response_ptr = ptr::null_mut();
@@ -715,7 +715,12 @@ pub unsafe extern "C" fn ozma_client_destroy(client: *mut OzmaClient) {
 }
 
 fn operation_is_supported(code: u32) -> bool {
-    (1..=34).contains(&code)
+    (1..=36).contains(&code)
+}
+
+fn operation_is_supported_for_abi(code: u32, provider_abi: u32) -> bool {
+    operation_is_supported(code)
+        && (code <= 34 || (provider_abi >> 16 == 1 && provider_abi as u16 >= 12))
 }
 
 fn abi_version_supported(requested: u32) -> bool {
@@ -858,7 +863,18 @@ mod tests {
         assert!(operation_is_supported(32));
         assert!(operation_is_supported(33));
         assert!(operation_is_supported(34));
-        assert!(!operation_is_supported(35));
+        assert!(operation_is_supported(35));
+        assert!(operation_is_supported(36));
+        assert!(!operation_is_supported(37));
+    }
+
+    #[test]
+    fn entry_operations_require_abi_1_12_provider() {
+        assert!(!operation_is_supported_for_abi(35, 0x0001_000b));
+        assert!(!operation_is_supported_for_abi(36, 0x0001_000b));
+        assert!(operation_is_supported_for_abi(35, 0x0001_000c));
+        assert!(operation_is_supported_for_abi(36, 0x0001_000c));
+        assert!(!operation_is_supported_for_abi(37, 0x0001_000c));
     }
 
     #[test]
@@ -871,7 +887,8 @@ mod tests {
         assert!(abi_version_supported(0x0001_0009));
         assert!(abi_version_supported(0x0001_000a));
         assert!(abi_version_supported(0x0001_000b));
-        assert!(!abi_version_supported(0x0001_000c));
+        assert!(abi_version_supported(0x0001_000c));
+        assert!(!abi_version_supported(0x0001_000d));
         assert!(!abi_version_supported(0x0002_0000));
         assert!(!abi_version_supported(0x0000_0000));
     }

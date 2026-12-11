@@ -31,7 +31,7 @@ if [[ -n "$NEGATIVE_CASE" && -z "$CANDIDATE" ]]; then
   echo '2B negative status cases require the candidate bundle' >&2
   exit 2
 fi
-if [[ -n "$NEGATIVE_CASE" && ! "$NEGATIVE_CASE" =~ ^(wrong-pin|revoked-pin|stale-policy|unauthorized-profile)$ ]]; then
+if [[ -n "$NEGATIVE_CASE" && ! "$NEGATIVE_CASE" =~ ^(wrong-pin|wrong-identity|revoked-pin|stale-policy|unauthorized-profile)$ ]]; then
   echo "unsupported OZMA_2B_APP_STATUS_CASE: $NEGATIVE_CASE" >&2
   exit 2
 fi
@@ -198,12 +198,16 @@ if [[ -n "$CANDIDATE" ]]; then
   PIN="$(openssl x509 -in "$WORK/2b-server-cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')"
   NOW_MS="$(date +%s%3N)"
   POLICY_PIN="$PIN"
+  POLICY_IDENTITY="spki-sha256:$PIN"
   REVOKED_PINS='[]'
   VALID_FROM_MS="$((NOW_MS-86400000))"
   VALID_UNTIL_MS="$((NOW_MS+86400000))"
   case "$NEGATIVE_CASE" in
     wrong-pin)
       if [[ "${PIN:0:1}" == 0 ]]; then POLICY_PIN="1${PIN:1}"; else POLICY_PIN="0${PIN:1}"; fi
+      ;;
+    wrong-identity)
+      if [[ "${PIN:0:1}" == 0 ]]; then POLICY_IDENTITY="spki-sha256:1${PIN:1}"; else POLICY_IDENTITY="spki-sha256:0${PIN:1}"; fi
       ;;
     revoked-pin) REVOKED_PINS="[\"$PIN\"]" ;;
     stale-policy)
@@ -216,7 +220,7 @@ if [[ -n "$CANDIDATE" ]]; then
 {"format":1,"mode":"kernel","policy_path":"/etc/ozma/kernel-quic-status.json"}
 CONFIG
   cat > "$ROOTFS/etc/ozma/kernel-quic-status.json" <<POLICY
-{"format":1,"classification":"development-only","qualification":"none","mode":"development-kernel-quic-status","endpoint_ipv4":"192.168.77.2","endpoint_port":4444,"profile":"org.ozma.indicators/1","service_id":"status-peer-development","trusted_peer_identity":"status-peer-development","trusted_server_name":"server.test","trusted_peer_pin_sha256":"$POLICY_PIN","revocation":{"mode":"development-test-fixture","valid_from_ms":$VALID_FROM_MS,"valid_until_ms":$VALID_UNTIL_MS,"revoked_peer_pins_sha256":$REVOKED_PINS}}
+{"format":1,"classification":"development-only","qualification":"none","mode":"development-kernel-quic-status","endpoint_ipv4":"192.168.77.2","endpoint_port":4444,"profile":"org.ozma.indicators/1","service_id":"status-peer-development","trusted_peer_identity":"$POLICY_IDENTITY","trusted_server_name":"server.test","trusted_peer_pin_sha256":"$POLICY_PIN","revocation":{"mode":"development-test-fixture","valid_from_ms":$VALID_FROM_MS,"valid_until_ms":$VALID_UNTIL_MS,"revoked_peer_pins_sha256":$REVOKED_PINS}}
 POLICY
   if [[ -n "$NEGATIVE_CASE" ]]; then
     cat > "$ROOTFS/etc/ozma/2b-status-case.json" <<CASE
@@ -255,7 +259,7 @@ CASE
 echo status_peer_network_configured=passed
 if [ -f /negative-case ]; then NEGATIVE_CASE="$(/bin/busybox cat /negative-case)"; else NEGATIVE_CASE=""; fi
 case "$NEGATIVE_CASE" in
-  wrong-pin|revoked-pin|stale-policy) OZMA_STATUS_EXPECT_NO_REQUEST=1 /status-server ;;
+  wrong-pin|wrong-identity|revoked-pin|stale-policy) OZMA_STATUS_EXPECT_NO_REQUEST=1 /status-server ;;
   unauthorized-profile) OZMA_STATUS_EXPECT_NO_CONNECTION=1 /status-server ;;
   *) OZMA_STATUS_MAX_REQUESTS=3 OZMA_STATUS_FLAGS_V1=5 /status-server ;;
 esac
@@ -725,7 +729,7 @@ if [[ -n "$CANDIDATE" ]]; then
     grep -Fq 'status_peer_response_sent=passed request_index=3' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer responses missing' >&2; exit 1; }
   else
     expected_fault=backend_unavailable
-    case "$NEGATIVE_CASE" in unauthorized-profile) expected_fault=denied ;; esac
+    case "$NEGATIVE_CASE" in unauthorized-profile|wrong-identity) expected_fault=denied ;; esac
     grep -Fq "ozmaos-2b-app-status-denied case=$NEGATIVE_CASE fault=$expected_fault payload=none" "$QEMU_LOG" || { echo 'catalog-authorized app did not observe the expected empty denial' >&2; cat "$QEMU_LOG" >&2; exit 1; }
     grep -Fq 'ozmad-broker: forced kernel status handler installed (development-only)' "$QEMU_LOG" || { echo 'forced kernel route was not installed' >&2; exit 1; }
     grep -Fq 'ozmad-broker: forced kernel status selected; userspace fallback is disabled' "$QEMU_LOG" || { echo 'forced mode did not report fallback disabled' >&2; exit 1; }
@@ -743,6 +747,11 @@ if [[ -n "$CANDIDATE" ]]; then
         grep -Fq 'status_peer_handshake=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'revocation case did not authenticate the peer before denial' >&2; exit 1; }
         grep -Fq 'kernel_quic_status_stage=authenticated_lease fault=BackendUnavailable' "$QEMU_LOG" || { echo 'revoked pin did not fail during authenticated lease issuance before token delivery' >&2; exit 1; }
         grep -Fq 'status_peer_no_status_request=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'revoked peer received a StatusRead request' >&2; exit 1; }
+        ;;
+      wrong-identity)
+        grep -Fq 'status_peer_handshake=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'wrong identity case did not authenticate the peer before denial' >&2; exit 1; }
+        grep -Fq 'kernel_quic_status_stage=authenticated_lease fault=Denied' "$QEMU_LOG" || { echo 'wrong peer identity was not denied during authenticated lease issuance' >&2; exit 1; }
+        grep -Fq 'status_peer_no_status_request=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'wrong identity peer received a StatusRead request' >&2; exit 1; }
         ;;
       wrong-pin)
         if ! grep -Eq 'status_peer_(handshake_aborted=observed|handshake=passed)' "$OUT/2b-status-peer-qemu.log"; then echo 'wrong-pin peer attempt was not observed' >&2; exit 1; fi
@@ -916,10 +925,11 @@ if candidate is not None:
         "peer": "quic-go TLS 1.3 ozma-status/1; development test certificate and fixture revocation policy",
     }
     if negative_case:
-        expected_fault = "denied" if negative_case == "unauthorized-profile" else "backend_unavailable"
+        expected_fault = "denied" if negative_case in {"unauthorized-profile", "wrong-identity"} else "backend_unavailable"
         peer_expectation = {
             "unauthorized-profile": "no_connection",
             "wrong-pin": "connection_attempted_no_status_stream",
+            "wrong-identity": "authenticated_handshake_no_status_stream",
             "revoked-pin": "authenticated_handshake_no_status_stream",
             "stale-policy": "authenticated_handshake_no_status_stream",
         }[negative_case]
@@ -929,6 +939,7 @@ if candidate is not None:
             "failure_stage": {
                 "unauthorized-profile": "broker_profile_authorization",
                 "wrong-pin": "authenticated_lease",
+                "wrong-identity": "authenticated_lease",
                 "revoked-pin": "authenticated_lease",
                 "stale-policy": "authenticated_lease",
             }[negative_case],
@@ -942,6 +953,7 @@ if candidate is not None:
         }
         forced_status["limitations"] = [
             "provisional candidate kernel/module and development peer identity/pin",
+            "peer identity is bound to the development SPKI fingerprint; the certificate is test-only",
             "development revocation fixture is not a live authority",
             "negative-case evidence does not establish production authority, provenance, or 2B qualification",
         ]

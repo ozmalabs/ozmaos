@@ -55,6 +55,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$OUT/inputs/server-ke
   -out "$OUT/inputs/server-cert.pem" -subj '/CN=server.test' \
   -addext 'subjectAltName=DNS:server.test' >/dev/null 2>&1
 PIN="$(openssl x509 -in "$OUT/inputs/server-cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')"
+PEER_IDENTITY="spki-sha256:$PIN"
 cat /etc/ssl/certs/ca-certificates.crt "$OUT/inputs/server-cert.pem" > "$OUT/inputs/ca-certificates.crt"
 NOW_MS="$(date +%s%3N)"
 # QEMU's emulated RTC may trail the host wall clock. Keep the explicitly
@@ -73,7 +74,7 @@ cat > "$OUT/client-root/etc/ozma/kernel-quic-status.json" <<POLICY
   "endpoint_port": 4444,
   "profile": "org.ozma.indicators/1",
   "service_id": "status-peer-development",
-  "trusted_peer_identity": "status-peer-development",
+  "trusted_peer_identity": "$PEER_IDENTITY",
   "trusted_server_name": "server.test",
   "trusted_peer_pin_sha256": "$PIN",
   "revocation": {

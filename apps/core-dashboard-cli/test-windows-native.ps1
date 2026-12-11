@@ -111,6 +111,49 @@ try {
       -not $BrokerLog.Contains("session-revocation-denied child_exited=true peer_pid=$ProbePid bound_child_pid=$ChildPid")) {
     throw 'Broker did not deny the post-exit pipe reconnect from the distinct probe process'
   }
+
+  # Receipt scope is the broker instance: a new process must reject the same
+  # request ID after the first broker committed it and dropped its reply.
+  $RestartSettings = Join-Path $env:TEMP "ozmaos-restart-settings-$([guid]::NewGuid().ToString('N')).txt"
+  $RestartPipeA = "\\.\pipe\ozmaos-restart-a-$([guid]::NewGuid().ToString('N'))"
+  $RestartPipeB = "\\.\pipe\ozmaos-restart-b-$([guid]::NewGuid().ToString('N'))"
+  $RestartLogA = Join-Path $env:TEMP "ozmaos-restart-a-$([guid]::NewGuid().ToString('N')).log"
+  $RestartLogB = Join-Path $env:TEMP "ozmaos-restart-b-$([guid]::NewGuid().ToString('N')).log"
+  $RestartErrA = "$RestartLogA.err"
+  $RestartErrB = "$RestartLogB.err"
+  $BrokerA = Start-Process -FilePath $AuthenticatedBroker -ArgumentList @(
+    $RestartPipeA, "`"$Dashboard`"", "`"$Manifest`"", "`"$RestartSettings`"", $DashboardSha256,
+    '--settings-lost-reply') -PassThru -NoNewWindow `
+    -RedirectStandardOutput $RestartLogA -RedirectStandardError $RestartErrA
+  if (-not $BrokerA.WaitForExit(15000) -or $BrokerA.ExitCode -ne 0) {
+    throw 'First receipt-scope broker failed to commit and drop its reply'
+  }
+  $BrokerB = Start-Process -FilePath $AuthenticatedBroker -ArgumentList @(
+    $RestartPipeB, "`"$Dashboard`"", "`"$Manifest`"", "`"$RestartSettings`"", $DashboardSha256,
+    '--settings-cross-instance-replay') -PassThru -NoNewWindow `
+    -RedirectStandardOutput $RestartLogB -RedirectStandardError $RestartErrB
+  if (-not $BrokerB.WaitForExit(15000) -or $BrokerB.ExitCode -ne 0) {
+    throw 'Second receipt-scope broker failed to deny the cross-instance replay'
+  }
+  $RestartA = Get-Content -LiteralPath $RestartLogA -Raw
+  $RestartB = Get-Content -LiteralPath $RestartLogB -Raw
+  $RestartChildA = [regex]::Match($RestartA, 'child-launched pid=(\d+)')
+  $RestartChildB = [regex]::Match($RestartB, 'child-launched pid=(\d+)')
+  $InstanceMatchA = [regex]::Match($RestartA, 'broker-instance-id=([0-9a-f]{64})')
+  $InstanceMatchB = [regex]::Match($RestartB, 'broker-instance-id=([0-9a-f]{64})')
+  $RequestA = [regex]::Match($RestartA, 'commit-lost-reply result=committed request_id=([0-9a-f]{64})')
+  $RequestB = [regex]::Match($RestartB, 'cross-instance-receipt-denied request_id=([0-9a-f]{64})')
+  if (-not $InstanceMatchA.Success -or -not $InstanceMatchB.Success -or
+      $InstanceMatchA.Groups[1].Value -eq $InstanceMatchB.Groups[1].Value -or
+      -not $RestartChildA.Success -or -not $RestartChildB.Success -or
+      $BrokerA.Id -eq $BrokerB.Id -or
+      $RestartChildA.Groups[1].Value -eq $RestartChildB.Groups[1].Value -or
+      -not $RequestA.Success -or -not $RequestB.Success -or
+      $RequestA.Groups[1].Value -ne $RequestB.Groups[1].Value -or
+      -not $RestartA.Contains('settings-lost-reply-probe: unavailable-without-receipt') -or
+      -not $RestartB.Contains('settings-cross-instance-probe: denied-without-receipt')) {
+    throw 'Cross-instance receipt denial evidence did not bind distinct instances and the same request'
+  }
   $ReportObject = [ordered]@{
     report_version = 3
     evidence_level = 'native-host-tested'
@@ -138,8 +181,22 @@ try {
       namespace = 'org.ozma.core-dashboard-cli.private'
       namespace_from_request = $false
       backend = 'development file record using Win32 CreateFileW, WriteFile, FlushFileBuffers, close and reopen'
-      crash_model = 'reply loss and same-process backend close/reopen; broker restart and power loss not tested'
+      crash_model = 'broker restart and power loss not tested for general settings recovery; cross-instance receipt denial after broker restart tested'
       state_sha256 = Get-Sha256Hex $SettingsFile
+    }
+    host_restart_instance_denial = [ordered]@{
+      result = 'different-instance-receipt-denial-after-host-restart'
+      scope = 'development fixture broker-issued instance ID stored with the shared flat-file receipt'
+      first_instance_id = $InstanceMatchA.Groups[1].Value
+      second_instance_id = $InstanceMatchB.Groups[1].Value
+      first_child_process_id = [int]$RestartChildA.Groups[1].Value
+      second_child_process_id = [int]$RestartChildB.Groups[1].Value
+      first_broker_process_id = [int]$BrokerA.Id
+      second_broker_process_id = [int]$BrokerB.Id
+      first_request_id = $RequestA.Groups[1].Value
+      second_request_id = $RequestB.Groups[1].Value
+      first_result = 'committed-reply-lost'
+      second_result = 'denied-without-receipt'
     }
     bounded_log = [ordered]@{
       result = 'passed'
@@ -185,9 +242,10 @@ try {
       'available-and-unavailable-optional-capabilities-reported', 'status_read',
       'server-owned-read-only-process-observation',
       'settings-commit-reopen', 'lost-reply-receipt-lookup-and-exact-retry',
-      'bounded-log-quota-and-drop-report', 'typed-denial', 'child-exit-session-revocation'
+      'bounded-log-quota-and-drop-report', 'typed-denial', 'child-exit-session-revocation',
+      'different-instance-receipt-denial-after-host-restart'
     )
-    open_contract_cases = @('host-process-restart-settings-recovery', 'host-restart-instance-continuity-policy', 'host-restart-different-instance-receipt-denial', 'power-loss-durability', 'process-tree-containment-and-mutation', 'general-storage-capability-adapter', 'compact-binding-packet-schedule')
+    open_contract_cases = @('host-process-restart-settings-recovery', 'host-restart-instance-continuity-policy', 'power-loss-durability', 'process-tree-containment-and-mutation', 'general-storage-capability-adapter', 'compact-binding-packet-schedule')
     native_windows_qualification = $false
     production_authority_claim = $false
     app_sha256 = Get-Sha256Hex $Dashboard

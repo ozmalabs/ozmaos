@@ -296,7 +296,8 @@ static int serve_workload_get(const wchar_t *pipe, HANDLE child, PSID sid,
 }
 
 static int request_settings_put(const wchar_t *pipe, HANDLE child, PSID sid,
-                                const wchar_t *state_path, int *replayed) {
+                                const wchar_t *state_path, int *replayed,
+                                const char *instance_id) {
     Request req;
     if (!begin_request(pipe, child, sid, "settings_put", &req, NULL)) return 0;
     const char *body = (const char *)req.body;
@@ -316,17 +317,27 @@ static int request_settings_put(const wchar_t *pipe, HANDLE child, PSID sid,
     } else if (!state) {
         char record[512];
         int n = snprintf(record, sizeof(record),
-            "request_id=%s\nrevision=1\nkey=dashboard.view\nvalue={\"density\":\"compact\"}\n",
-            req.request_id);
+            "instance_id=%s\nrequest_id=%s\nrevision=1\nkey=dashboard.view\nvalue={\"density\":\"compact\"}\n",
+            instance_id ? instance_id : "same-instance", req.request_id);
         ok = n > 0 && (size_t)n < sizeof(record) && write_text_file(state_path, record);
-        printf("fixture-settings-put=commit-lost-reply result=%s error=%lu\n", ok ? "committed" : "failed", (unsigned long)GetLastError());
+        printf("fixture-settings-put=commit-lost-reply result=%s request_id=%s error=%lu\n", ok ? "committed" : "failed", req.request_id, (unsigned long)GetLastError());
         fflush(stdout);
         /* Deliberately drop this committed reply; the child must retry exactly. */
         *replayed = 0;
     } else {
         char expected[96];
         int n = snprintf(expected, sizeof(expected), "request_id=%s\n", req.request_id);
-        if (n > 0 && (size_t)n < sizeof(expected) && strncmp(state, expected, (size_t)n) == 0) {
+        char instance_line[96];
+        int m = snprintf(instance_line, sizeof(instance_line), "instance_id=%s\n",
+                         instance_id ? instance_id : "same-instance");
+        if (n > 0 && m > 0 && (size_t)n < sizeof(expected) &&
+            (size_t)m < sizeof(instance_line) &&
+            strncmp(state, instance_line, (size_t)m) != 0 &&
+            strstr(state, expected)) {
+            ok = respond(&req, "{\"Err\":\"denied\"}");
+            printf("fixture-settings-put=cross-instance-receipt-denied request_id=%s\n", req.request_id);
+            fflush(stdout);
+        } else if (n > 0 && (size_t)n < sizeof(expected) && strstr(state, expected)) {
             char result[256];
             n = snprintf(result, sizeof(result),
                 "{\"Ok\":{\"request_id\":\"%s\",\"revision\":1}}", req.request_id);
@@ -459,7 +470,7 @@ static int launch_revocation_probe(const wchar_t *dashboard,
 }
 
 int wmain(int argc, wchar_t **argv) {
-    if (argc != 6) return 2; /* pipe, dashboard, manifest, settings file, app digest */
+    if (argc != 6 && argc != 7) return 2; /* optional receipt-scope mode */
     const wchar_t *pipe_name = argv[1];
     const wchar_t *manifest_path = argv[3];
     const wchar_t *settings_path = argv[4];
@@ -493,10 +504,33 @@ int wmain(int argc, wchar_t **argv) {
     }
     artifact_digest[64] = 0;
 
-    size_t cmd_size = wcslen(argv[2]) + wcslen(pipe_name) + 8;
+    const wchar_t *probe_arg = NULL;
+    char instance_id_storage[65] = {0};
+    const char *instance_id = NULL;
+    int cross_instance = 0;
+    int lost_reply = 0;
+    if (argc == 7) {
+        if (wcscmp(argv[6], L"--settings-lost-reply") == 0) lost_reply = 1;
+        else if (wcscmp(argv[6], L"--settings-cross-instance-replay") == 0) cross_instance = 1;
+        else return 2;
+        unsigned long long tick = (unsigned long long)GetTickCount64();
+        unsigned long pid = (unsigned long)GetCurrentProcessId();
+        int id_len = snprintf(instance_id_storage, sizeof(instance_id_storage),
+            "%016llx%016llx%016llx%016llx", tick, (unsigned long long)pid,
+            tick ^ 0x9e3779b97f4a7c15ULL, (unsigned long long)pid ^ tick);
+        if (id_len != 64) return 2;
+        instance_id = instance_id_storage;
+        printf("broker-instance-id=%s\n", instance_id);
+        fflush(stdout);
+        probe_arg = lost_reply ? L"--settings-lost-reply-probe" : L"--settings-cross-instance-probe";
+    }
+    size_t cmd_size = wcslen(argv[2]) + wcslen(pipe_name) + 96;
     wchar_t *command = calloc(cmd_size, sizeof(wchar_t));
     if (!command) return 2;
-    _snwprintf_s(command, cmd_size, _TRUNCATE, L"\"%s\" \"%s\"", argv[2], pipe_name);
+    if (probe_arg)
+        _snwprintf_s(command, cmd_size, _TRUNCATE, L"\"%s\" %s \"%s\"", argv[2], probe_arg, pipe_name);
+    else
+        _snwprintf_s(command, cmd_size, _TRUNCATE, L"\"%s\" \"%s\"", argv[2], pipe_name);
     STARTUPINFOW si = {0}; PROCESS_INFORMATION pi = {0};
     si.cb = (DWORD)sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
@@ -517,11 +551,25 @@ int wmain(int argc, wchar_t **argv) {
     printf("capability-negotiation optional_available=org.ozma.workload.get\n");
     fflush(stdout);
 
-    int ok = serve_status(pipe_name, pi.hProcess, sid);
+    int ok = 1;
+    if (argc == 7) {
+        int replay = 0;
+        ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replay, instance_id);
+        if (ok && lost_reply) ok = !replay;
+        if (ok && cross_instance) ok = WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0;
+        if (ok && lost_reply) ok = WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0;
+        if (ok) {
+            DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+            ok = code == 0;
+        }
+        free(sid); CloseHandle(pi.hProcess);
+        return ok ? 0 : 1;
+    }
+    ok = serve_status(pipe_name, pi.hProcess, sid);
     if (ok) ok = serve_workload_get(pipe_name, pi.hProcess, sid, artifact_digest);
     int replayed = 0;
-    if (ok) ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replayed);
-    if (ok) ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replayed);
+    if (ok) ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replayed, NULL);
+    if (ok) ok = request_settings_put(pipe_name, pi.hProcess, sid, settings_path, &replayed, NULL);
     if (ok) ok = replayed && serve_settings_get(pipe_name, pi.hProcess, sid, settings_path);
     unsigned char log_storage[LOG_QUOTA_BYTES] = {0};
     DWORD used = 0, accepted1 = 0, dropped1 = 0, accepted2 = 0, dropped2 = 0;

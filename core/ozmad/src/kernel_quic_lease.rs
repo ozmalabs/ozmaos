@@ -383,6 +383,8 @@ impl KernelQuicConnectionLease {
         if evidence.tls_version != REQUIRED_TLS_VERSION
             || evidence.alpn != REQUIRED_ALPN
             || evidence.server_name != binding.trusted_server_name
+            || binding.trusted_peer_identity
+                != authenticated_peer_identity(&evidence.peer_spki_sha256)
             || evidence.peer_spki_sha256 == [0; 32]
             || evidence.tls_exporter == [0; 32]
             || !constant_time_eq(
@@ -589,12 +591,83 @@ fn decode_sha256_pin(pin: &str) -> Result<[u8; 32], BrokerFault> {
     Ok(digest)
 }
 
+/// A v1 authenticated peer identity is the canonical lowercase SHA-256 of the
+/// peer's authenticated SPKI. Display names and policy-supplied labels alone
+/// are not identities because a caller could otherwise bind a friendly string
+/// to a different key.
+fn authenticated_peer_identity(peer_spki_sha256: &[u8; 32]) -> String {
+    let digest = peer_spki_sha256
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("spki-sha256:{digest}")
+}
+
 fn hex_nibble(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding(identity: String, pin: String) -> StatusBinding {
+        StatusBinding {
+            attachment_id: "session-1".into(),
+            service_id: "status-service".into(),
+            caller_id: "app-instance-1".into(),
+            profile: "org.ozma.indicators/1".into(),
+            required_capability: "org.ozma.status.read".into(),
+            mapping_digest: "a".repeat(64),
+            trusted_peer_identity: identity,
+            trusted_server_name: "server.test".into(),
+            trusted_peer_pin_sha256: pin,
+            now_ms: 100,
+            max_revocation_age_ms: MAX_REVOCATION_AGE_MS,
+        }
+    }
+
+    #[test]
+    fn authenticated_peer_identity_must_match_the_pinned_spki() {
+        let peer_spki_sha256 = [0x42; 32];
+        let identity = authenticated_peer_identity(&peer_spki_sha256);
+        let pin = identity.strip_prefix("spki-sha256:").unwrap().to_owned();
+        let app = AppSessionContext {
+            app_instance: "app-instance-1".into(),
+            session: "session-1".into(),
+            owner: "owner-1".into(),
+            artifact_sha256: None,
+            settings: None,
+        };
+        let evidence = AuthenticatedHandshakeEvidence {
+            peer_spki_sha256,
+            tls_exporter: [0x24; 32],
+            tls_version: REQUIRED_TLS_VERSION.into(),
+            alpn: REQUIRED_ALPN.into(),
+            server_name: "server.test".into(),
+        };
+
+        let mismatched = binding("spki-sha256:".to_owned() + &"00".repeat(32), pin.clone());
+        assert!(matches!(
+            KernelQuicConnectionLease::issue_for_cookie(
+                7,
+                &app,
+                &mismatched,
+                evidence.clone(),
+                100
+            ),
+            Err(BrokerFault::Denied)
+        ));
+
+        let matching = binding(identity, pin);
+        assert!(
+            KernelQuicConnectionLease::issue_for_cookie(7, &app, &matching, evidence, 100).is_ok()
+        );
     }
 }
 

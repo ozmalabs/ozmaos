@@ -1,37 +1,37 @@
 {
   "contract_version": 1,
   "abi_version": {
-    "current": 65547,
+    "current": 65548,
     "cases": [
       {
         "requested": 65536,
         "status": "ok",
-        "supported": 65547
+        "supported": 65548
       },
       {
         "requested": 65543,
         "status": "ok",
-        "supported": 65547
+        "supported": 65548
       },
       {
         "requested": 65544,
         "status": "ok",
-        "supported": 65547
+        "supported": 65548
       },
       {
         "requested": 65545,
         "status": "ok",
-        "supported": 65547
+        "supported": 65548
       },
       {
         "requested": 65546,
         "status": "ok",
-        "supported": 65547
+        "supported": 65548
       },
       {
         "requested": 65547,
         "status": "ok",
-        "supported": 65547
+        "supported": 65548
       },
       {
         "requested": 131072,
@@ -40,6 +40,11 @@
       },
       {
         "requested": 65548,
+        "status": "ok",
+        "supported": 65548
+      },
+      {
+        "requested": 65549,
         "status": "abi_mismatch",
         "supported": 0
       }
@@ -69,6 +74,8 @@
     "mapping_bootstrap": 31,
     "ozma_fs_residency_renew": 32,
     "ozma_fs_http_open": 33,
-    "ozma_fs_http_search": 34
+    "ozma_fs_http_search": 34,
+    "ozma_fs_entry_lookup": 35,
+    "ozma_fs_entry_feed": 36
   }
 }

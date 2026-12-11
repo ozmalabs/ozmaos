@@ -65,6 +65,20 @@ def report() -> dict:
             "server_denied_reconnect_after_child_exit": True,
             "client_result": "unavailable-without-payload",
         },
+        "host_restart_instance_denial": {
+            "result": "different-instance-receipt-denial-after-host-restart",
+            "scope": "development fixture broker-issued instance ID stored with the shared flat-file receipt",
+            "first_instance_id": "a" * 64,
+            "second_instance_id": "b" * 64,
+            "first_request_id": "c" * 64,
+            "second_request_id": "c" * 64,
+            "first_broker_process_id": 40,
+            "second_broker_process_id": 41,
+            "first_child_process_id": 42,
+            "second_child_process_id": 43,
+            "first_result": "committed-reply-lost",
+            "second_result": "denied-without-receipt",
+        },
         "process_storage_capability": {
             "process_observation": {
                 "status": "limited",
@@ -88,12 +102,12 @@ def report() -> dict:
             "settings-commit-reopen", "lost-reply-receipt-lookup-and-exact-retry",
             "bounded-log-quota-and-drop-report", "typed-denial",
             "child-exit-session-revocation",
+            "different-instance-receipt-denial-after-host-restart",
         ],
         "open_contract_cases": [
             "process-tree-containment-and-mutation", "general-storage-capability-adapter", "compact-binding-packet-schedule",
             "host-process-restart-settings-recovery",
             "host-restart-instance-continuity-policy",
-            "host-restart-different-instance-receipt-denial",
             "power-loss-durability",
         ],
         "app_sha256": HASH,
@@ -145,12 +159,24 @@ class WindowsNativeReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must remain unavailable"):
             self.validate_report(value)
 
-    def test_requires_instance_recovery_boundaries_to_remain_open(self) -> None:
+    def test_requires_general_instance_continuity_to_remain_open(self) -> None:
         value = report()
         value["open_contract_cases"].remove(
-            "host-restart-different-instance-receipt-denial"
+            "host-restart-instance-continuity-policy"
         )
         with self.assertRaisesRegex(ValueError, "required open 2C boundaries"):
+            self.validate_report(value)
+
+    def test_rejects_receipt_denial_for_a_different_request(self) -> None:
+        value = report()
+        value["host_restart_instance_denial"]["second_request_id"] = "d" * 64
+        with self.assertRaisesRegex(ValueError, "distinct broker/app instances to one request"):
+            self.validate_report(value)
+
+    def test_rejects_receipt_denial_without_distinct_instance_scope(self) -> None:
+        value = report()
+        value["host_restart_instance_denial"]["second_instance_id"] = "a" * 64
+        with self.assertRaisesRegex(ValueError, "distinct broker/app instances to one request"):
             self.validate_report(value)
 
 

@@ -1,7 +1,7 @@
 # OzmaOS C transport ABI (development scaffold)
 
 `include/ozmaos_sdk.h` is the versioned C consumer contract. The current
-version is `1.11`; the library accepts same-major requested versions at or
+version is `1.12`; the library accepts same-major requested versions at or
 below its minor version and reports the current version through
 `ozma_sdk_negotiate_abi`. Provider creation follows the same rule and still
 checks the provider struct size before reading its v1 fields.
@@ -11,7 +11,13 @@ Operation 30 (`status_read`) was added in ABI 1.7. Operation 31
 (`ozma_fs_http_open`) and 34 (`ozma_fs_http_search`) are mapped by ABI 1.11
 through Unix and Windows Named Pipe providers; they require the matching host
 HTTP broker route and grant. Older same-major ABI callers remain compatible
-but cannot request those operations.
+but cannot request those operations. ABI 1.12 maps operations 35–36 to
+metadata-only file-entry lookup and owner-scoped entry change feed. The Linux
+broker derives owner from trusted session context and enforces the read
+capability plus operation grant. Unix and Windows Named Pipe client mappings
+carry the requests. The C shim rejects operations 35–36 when the embedding
+provider negotiated ABI 1.11 or older. Windows server support remains
+unavailable.
 `examples/fake_settings_client.c`
 shows client creation, one exchange, response access, and handle destruction.
 Its provider is deliberately fake; it demonstrates the transport seam and is

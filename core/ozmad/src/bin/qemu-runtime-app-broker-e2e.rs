@@ -51,7 +51,11 @@ fn run() -> io::Result<()> {
             .ok_or_else(|| invalid("status-negative mode requires a case"))?;
         if !matches!(
             case,
-            "wrong-pin" | "revoked-pin" | "stale-policy" | "unauthorized-profile"
+            "wrong-pin"
+                | "wrong-identity"
+                | "revoked-pin"
+                | "stale-policy"
+                | "unauthorized-profile"
         ) {
             return Err(invalid("unsupported status-negative case"));
         }
@@ -74,7 +78,7 @@ fn run() -> io::Result<()> {
         if !forced_kernel {
             return Err(invalid("negative status case requires forced-kernel mode"));
         }
-        let expected_fault = if case == "unauthorized-profile" {
+        let expected_fault = if matches!(case, "unauthorized-profile" | "wrong-identity") {
             "denied"
         } else {
             "backend_unavailable"

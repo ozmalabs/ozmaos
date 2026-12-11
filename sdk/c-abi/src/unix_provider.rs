@@ -70,6 +70,8 @@ enum Operation {
     OzmaFsSessionClose,
     OzmaFsHttpOpen,
     OzmaFsHttpSearch,
+    OzmaFsEntryLookup,
+    OzmaFsEntryFeed,
 }
 
 #[derive(Serialize)]
@@ -492,6 +494,8 @@ fn operation_from_code(code: u32) -> Option<Operation> {
         32 => Some(Operation::OzmaFsResidencyRenew),
         33 => Some(Operation::OzmaFsHttpOpen),
         34 => Some(Operation::OzmaFsHttpSearch),
+        35 => Some(Operation::OzmaFsEntryLookup),
+        36 => Some(Operation::OzmaFsEntryFeed),
         _ => None,
     }
 }
@@ -600,6 +604,14 @@ mod tests {
             operation_from_code(34),
             Some(Operation::OzmaFsHttpSearch)
         ));
+        assert!(matches!(
+            operation_from_code(35),
+            Some(Operation::OzmaFsEntryLookup)
+        ));
+        assert!(matches!(
+            operation_from_code(36),
+            Some(Operation::OzmaFsEntryFeed)
+        ));
         assert_eq!(
             serde_json::to_string(&operation_from_code(13).unwrap()).unwrap(),
             "\"ozma_fs_snapshot\""
@@ -635,6 +647,14 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&operation_from_code(34).unwrap()).unwrap(),
             "\"ozma_fs_http_search\""
+        );
+        assert_eq!(
+            serde_json::to_string(&operation_from_code(35).unwrap()).unwrap(),
+            "\"ozma_fs_entry_lookup\""
+        );
+        assert_eq!(
+            serde_json::to_string(&operation_from_code(36).unwrap()).unwrap(),
+            "\"ozma_fs_entry_feed\""
         );
         assert!(matches!(
             operation_from_code(20),

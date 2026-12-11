@@ -315,6 +315,9 @@ residency renewal operation 32. ABI 1.11 maps public HTTP item open and
 delegated search as operations 33 and 34 through the Unix/macOS and Windows
 Named Pipe providers. Requests contain only an allowlisted origin ID and path
 or query; the host derives owner/caller scope and enforces the route grant.
+ABI 1.12 adds metadata-only file-entry lookup and owner-scoped change-feed
+operations 35 and 36. Providers advertising ABI 1.11 cannot issue these newer
+operations through the C shim; callers receive `unsupported_operation`.
 The helpers validate
 stream IDs and bounds, build the broker wire payload, and return owned response
 JSON; owner/caller scope remains broker-derived.
@@ -468,7 +471,7 @@ backend contract explicitly provides them.
 5. Add C ABI and application-language bindings with shared conformance tests.
 6. Require every build family to declare SDK contract versions and run broker/
    SDK conformance during image qualification. The current build-family matrix
-   pins C ABI 1.11 (`development`) and OzmaFS profile 1 (`draft`, SDK revision
+   pins C ABI 1.12 (`development`) and OzmaFS profile 1 (`draft`, SDK revision
    `292e4c2`); this machine-checked planning declaration is not family
    conformance evidence.
 

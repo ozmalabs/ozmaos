@@ -58,6 +58,8 @@ pub enum Operation {
     OzmaFsResidencyRenew,
     OzmaFsHttpOpen,
     OzmaFsHttpSearch,
+    OzmaFsEntryLookup,
+    OzmaFsEntryFeed,
     OzmaLogAppend,
     OzmaLogTail,
     OzmaLogExport,

@@ -60,6 +60,28 @@ def validate(path: Path) -> None:
     require("broker restart and power loss not tested" in settings.get("crash_model", ""),
             "settings crash boundary is not explicit")
 
+    restart_denial = report.get("host_restart_instance_denial", {})
+    require(restart_denial.get("result") ==
+            "different-instance-receipt-denial-after-host-restart" and
+            restart_denial.get("scope") ==
+            "development fixture broker-issued instance ID stored with the shared flat-file receipt" and
+            restart_denial.get("first_result") == "committed-reply-lost" and
+            restart_denial.get("second_result") == "denied-without-receipt",
+            "cross-instance restart denial evidence is missing")
+    for key in ("first_instance_id", "second_instance_id", "first_request_id",
+                "second_request_id"):
+        require(re.fullmatch(r"[0-9a-f]{64}", restart_denial.get(key, "")) is not None,
+                f"{key} is missing or malformed")
+    require(restart_denial["first_instance_id"] != restart_denial["second_instance_id"] and
+            restart_denial["first_request_id"] == restart_denial["second_request_id"] and
+            restart_denial.get("first_broker_process_id", 0) > 0 and
+            restart_denial.get("second_broker_process_id", 0) > 0 and
+            restart_denial["first_broker_process_id"] != restart_denial["second_broker_process_id"] and
+            restart_denial.get("first_child_process_id", 0) > 0 and
+            restart_denial.get("second_child_process_id", 0) > 0 and
+            restart_denial["first_child_process_id"] != restart_denial["second_child_process_id"],
+            "restart denial must bind distinct broker/app instances to one request")
+
     log = report.get("bounded_log", {})
     require(log.get("quota_bytes") == 1024 and
             log.get("first_append_accepted_bytes") == 700 and
@@ -110,6 +132,7 @@ def validate(path: Path) -> None:
         "settings-commit-reopen", "lost-reply-receipt-lookup-and-exact-retry",
         "bounded-log-quota-and-drop-report", "typed-denial",
         "child-exit-session-revocation",
+        "different-instance-receipt-denial-after-host-restart",
     }
     require(expected_completed <= completed,
             f"missing completed cases: {sorted(expected_completed - completed)}")
@@ -118,7 +141,6 @@ def validate(path: Path) -> None:
              "compact-binding-packet-schedule",
              "host-process-restart-settings-recovery",
              "host-restart-instance-continuity-policy",
-             "host-restart-different-instance-receipt-denial",
              "power-loss-durability"} <= open_cases,
             "report does not retain required open 2C boundaries")
 

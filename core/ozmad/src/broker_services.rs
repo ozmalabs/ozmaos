@@ -14,8 +14,8 @@ use crate::generation_management::{
 };
 use crate::ozma_log::{LocalLogStore, LogStoreError};
 use crate::ozmafs::{
-    DurableOpenLeaseManager, ItemValue, LocalItemStore, ObserveLeaseRequest, OpenLeaseRequest,
-    OpenLeaseToken, OpenMode, SnapshotCursor, StoreError,
+    DurableOpenLeaseManager, FileEntryFeedCursor, ItemValue, LocalItemStore, ObserveLeaseRequest,
+    OpenLeaseRequest, OpenLeaseToken, OpenMode, SnapshotCursor, StoreError,
 };
 use crate::ozmafs_collaboration::{
     CollaborationError, CollaborationOpenRequest, CollaborationSessions, CollaborationToken,
@@ -223,6 +223,19 @@ struct ItemCommittedFeedRequest {
 struct ItemIndexQueryRequest {
     prefix: String,
     cursor: Option<IndexCursor>,
+    limit: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileEntryLookupRequest {
+    path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileEntryFeedRequest {
+    cursor: Option<FileEntryFeedCursor>,
     limit: usize,
 }
 
@@ -1061,6 +1074,64 @@ where
                     .query(store, &body.prefix, body.cursor.as_ref(), body.limit)
                     .map_err(map_item_store_error)?;
                 serde_json::to_value(page).map_err(|_| BrokerFault::Unavailable)
+            }
+            Operation::OzmaFsEntryLookup => {
+                let body: FileEntryLookupRequest = parse_payload(request)?;
+                let owner = self.settings_policy.owner_for_item_store(context)?;
+                #[cfg(feature = "sqlite-provider")]
+                let entry = if let Some(store) = self.sqlite_item_store.as_deref() {
+                    store.lookup_file_entry(&owner, &body.path)
+                } else {
+                    self.item_store
+                        .as_deref()
+                        .ok_or(BrokerFault::Unavailable)?
+                        .lookup_file_entry(&owner, &body.path)
+                }
+                .map_err(map_item_store_error)?;
+                #[cfg(not(feature = "sqlite-provider"))]
+                let entry = self
+                    .item_store
+                    .as_deref()
+                    .ok_or(BrokerFault::Unavailable)?
+                    .lookup_file_entry(&owner, &body.path)
+                    .map_err(map_item_store_error)?;
+                serde_json::to_value(entry).map_err(|_| BrokerFault::Unavailable)
+            }
+            Operation::OzmaFsEntryFeed => {
+                let body: FileEntryFeedRequest = parse_payload(request)?;
+                if body.limit == 0 || body.limit > MAX_BROKER_VIEW_PAGE {
+                    return Err(BrokerFault::InvalidRequest);
+                }
+                let owner = self.settings_policy.owner_for_item_store(context)?;
+                let mut limit = body.limit;
+                loop {
+                    #[cfg(feature = "sqlite-provider")]
+                    let page = if let Some(store) = self.sqlite_item_store.as_deref() {
+                        store.file_entry_feed(&owner, body.cursor.as_ref(), limit)
+                    } else {
+                        self.item_store
+                            .as_deref()
+                            .ok_or(BrokerFault::Unavailable)?
+                            .file_entry_feed(&owner, body.cursor.as_ref(), limit)
+                    }
+                    .map_err(map_item_store_error)?;
+                    #[cfg(not(feature = "sqlite-provider"))]
+                    let page = self
+                        .item_store
+                        .as_deref()
+                        .ok_or(BrokerFault::Unavailable)?
+                        .file_entry_feed(&owner, body.cursor.as_ref(), limit)
+                        .map_err(map_item_store_error)?;
+                    let encoded =
+                        serde_json::to_vec(&page).map_err(|_| BrokerFault::Unavailable)?;
+                    if encoded.len() <= crate::broker::MAX_FRAME_BYTES / 2 {
+                        return serde_json::to_value(page).map_err(|_| BrokerFault::Unavailable);
+                    }
+                    if limit == 1 {
+                        return Err(BrokerFault::ResourceExhausted);
+                    }
+                    limit -= 1;
+                }
             }
             Operation::OzmaFsWarm => {
                 let body: ItemWarmRequest = parse_payload(request)?;
@@ -1911,6 +1982,13 @@ mod tests {
         let sqlite_open_leases = Arc::new(Mutex::new(
             crate::sqlite_item_store::SqliteOpenLeaseManager::new(16).unwrap(),
         ));
+        let alice_owner = format!("owner-{:x}", Sha256::digest("owner-alice"));
+        sqlite
+            .put(&alice_owner, "note", "sqlite-put", 0, b"ok")
+            .unwrap();
+        sqlite
+            .create_file_entry(&alice_owner, "/notes/note", "note", false)
+            .unwrap();
         let mut services = BrokerServices::<AppSessionContext, _, _>::new(
             &mut workloads,
             policy(),
@@ -1926,7 +2004,7 @@ mod tests {
             Operation::OzmaFsPut,
             json!({"item":"note","bytes":[111,107],"expected_revision":0}),
         );
-        assert_eq!(services.handle(&alice, &put).unwrap()["revision"], 1);
+        assert!(services.handle(&alice, &put).unwrap()["revision"].is_number());
         let get = request(
             "sqlite-get",
             Operation::OzmaFsGet,
@@ -1936,6 +2014,22 @@ mod tests {
             services.handle(&alice, &get).unwrap()["bytes"],
             json!([111, 107])
         );
+        let entry_lookup = request(
+            "sqlite-entry-lookup",
+            Operation::OzmaFsEntryLookup,
+            json!({"path":"/notes/note"}),
+        );
+        assert_eq!(
+            services.handle(&alice, &entry_lookup).unwrap()["item"],
+            "note"
+        );
+        let entry_feed = request(
+            "sqlite-entry-feed",
+            Operation::OzmaFsEntryFeed,
+            json!({"cursor":null,"limit":1}),
+        );
+        let entry_feed_page = services.handle(&alice, &entry_feed).unwrap();
+        assert_eq!(entry_feed_page["entries"].as_array().unwrap().len(), 1);
 
         let alice_second_item = request(
             "sqlite-put-notebook",
@@ -1946,6 +2040,15 @@ mod tests {
 
         let bob = context("owner-bob", "dashboard-bob");
         assert_eq!(services.handle(&bob, &get), Err(BrokerFault::NotFound));
+        let bob_entry_lookup = request(
+            "sqlite-bob-entry-lookup",
+            Operation::OzmaFsEntryLookup,
+            json!({"path":"/notes/note"}),
+        );
+        assert_eq!(
+            services.handle(&bob, &bob_entry_lookup),
+            Err(BrokerFault::NotFound)
+        );
         let forged_owner = request(
             "sqlite-forged-owner",
             Operation::OzmaFsGet,
@@ -3049,6 +3152,15 @@ mod tests {
             item_store
                 .put(&alpha_owner, "doc-two", "alpha-seed", 0, b"alpha second")
                 .unwrap();
+            item_store
+                .create_file_entry(&beta_owner, "/notes/private", "private", false)
+                .unwrap();
+            item_store
+                .create_file_entry(&alpha_owner, "/notes/doc-two", "doc-two", false)
+                .unwrap();
+            item_store
+                .create_file_entry(&alpha_owner, "/notes/doc-two-alias", "doc-two", false)
+                .unwrap();
             let mut services = BrokerServices::<AppSessionContext, _, _>::new(
                 &mut workloads,
                 policy(),
@@ -3504,6 +3616,24 @@ mod tests {
             ),
         );
         assert_eq!(index_without_grant["Err"], "denied");
+        let entry_lookup_without_grant = listener_rpc(
+            &socket,
+            &request(
+                "listener-entry-lookup-no-grant",
+                Operation::OzmaFsEntryLookup,
+                json!({"path":"/notes/doc-two"}),
+            ),
+        );
+        assert_eq!(entry_lookup_without_grant["Err"], "denied");
+        let entry_feed_without_grant = listener_rpc(
+            &socket,
+            &request(
+                "listener-entry-feed-no-grant",
+                Operation::OzmaFsEntryFeed,
+                json!({"cursor":null,"limit":8}),
+            ),
+        );
+        assert_eq!(entry_feed_without_grant["Err"], "denied");
 
         let mut alpha_view_context = context("app.alpha", "dashboard-alpha");
         alpha_view_context.settings = None;
@@ -3515,6 +3645,8 @@ mod tests {
                     Operation::OzmaFsSnapshot,
                     Operation::OzmaFsCommittedFeed,
                     Operation::OzmaFsIndexQuery,
+                    Operation::OzmaFsEntryLookup,
+                    Operation::OzmaFsEntryFeed,
                     Operation::OzmaFsPut,
                 ],
             )
@@ -3565,6 +3697,49 @@ mod tests {
         assert_eq!(alpha_index["Ok"]["entries"][0]["item"], "doc");
         let alpha_index_cursor = alpha_index["Ok"]["next"].clone();
         assert!(!alpha_index_cursor.is_null());
+        let alpha_entry = listener_rpc(
+            &socket,
+            &request(
+                "listener-alpha-entry-lookup",
+                Operation::OzmaFsEntryLookup,
+                json!({"path":"/notes/doc-two"}),
+            ),
+        );
+        assert_eq!(alpha_entry["Ok"]["path"], "/notes/doc-two");
+        assert_eq!(alpha_entry["Ok"]["item"], "doc-two");
+        assert!(alpha_entry["Ok"]["item_revision"].is_number());
+        assert!(alpha_entry["Ok"].get("bytes").is_none());
+        let alpha_entry_feed = listener_rpc(
+            &socket,
+            &request(
+                "listener-alpha-entry-feed",
+                Operation::OzmaFsEntryFeed,
+                json!({"cursor":null,"limit":1}),
+            ),
+        );
+        assert_eq!(
+            alpha_entry_feed["Ok"]["entries"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            alpha_entry_feed["Ok"]["entries"][0]["path"],
+            "/notes/doc-two"
+        );
+        let alpha_entry_cursor = alpha_entry_feed["Ok"]["next"].clone();
+        assert!(!alpha_entry_cursor.is_null());
+        let alpha_entry_feed_next = listener_rpc(
+            &socket,
+            &request(
+                "listener-alpha-entry-feed-next",
+                Operation::OzmaFsEntryFeed,
+                json!({"cursor":alpha_entry_cursor.clone(),"limit":1}),
+            ),
+        );
+        assert_eq!(
+            alpha_entry_feed_next["Ok"]["entries"][0]["path"],
+            "/notes/doc-two-alias"
+        );
+        assert!(alpha_entry_feed_next["Ok"]["next"].is_null());
         let observe_without_grant = listener_rpc(
             &socket,
             &request(
@@ -3612,6 +3787,8 @@ mod tests {
                     Operation::OzmaFsSnapshot,
                     Operation::OzmaFsCommittedFeed,
                     Operation::OzmaFsIndexQuery,
+                    Operation::OzmaFsEntryLookup,
+                    Operation::OzmaFsEntryFeed,
                 ],
             )
             .unwrap();
@@ -3645,6 +3822,33 @@ mod tests {
         );
         assert_eq!(beta_index["Ok"]["entries"].as_array().unwrap().len(), 0);
         assert!(beta_index["Ok"]["next"].is_null());
+        let beta_entry = listener_rpc(
+            &socket,
+            &request(
+                "listener-beta-entry-lookup",
+                Operation::OzmaFsEntryLookup,
+                json!({"path":"/notes/private"}),
+            ),
+        );
+        assert_eq!(beta_entry["Ok"]["item"], "private");
+        let beta_foreign_cursor = listener_rpc(
+            &socket,
+            &request(
+                "listener-beta-entry-foreign-cursor",
+                Operation::OzmaFsEntryFeed,
+                json!({"cursor":alpha_entry_cursor,"limit":1}),
+            ),
+        );
+        assert_eq!(beta_foreign_cursor["Err"], "invalid_request");
+        let beta_cross_owner_entry = listener_rpc(
+            &socket,
+            &request(
+                "listener-beta-cross-owner-entry-lookup",
+                Operation::OzmaFsEntryLookup,
+                json!({"path":"/notes/doc-two"}),
+            ),
+        );
+        assert_eq!(beta_cross_owner_entry["Err"], "not_found");
 
         sessions
             .bind_verified(

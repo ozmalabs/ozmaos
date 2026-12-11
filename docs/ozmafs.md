@@ -411,9 +411,20 @@ replacement, revision following, cursor invalidation, reopen, legacy catalog
 loading, and absence of payload duplication. Each provider caps entries at
 16,384 total and per owner, and entry changes at 65,536 total and per owner;
 feed pages use the existing 1–128 view limit. The local provider also remains
-subject to its 8 MiB catalog bound. These are internal provider APIs; broker
-routes and SDK operations do not expose file-entry operations, and no host
-directory or filesystem watcher is involved.
+subject to its 8 MiB catalog bound. The ABI 1.12 broker exposes metadata-only
+path lookup as operation 35 and the owner-scoped entry change feed as operation
+36. Both require the negotiated OzmaFS read capability and an explicit local
+operation grant; the broker derives owner only from trusted session context.
+Operation 35 accepts `{"path":"/canonical/logical/path"}` and returns the
+entry identity, path, item reference, and current item revision. Operation 36
+accepts `{"cursor":null,"limit":N}` or a returned cursor with its owner-local
+watermark; limits are 1–128. It returns the owner-local watermark, metadata
+events, and an optional continuation cursor. The broker shortens oversized
+pages to fit its response frame and rejects a single event that cannot fit.
+Entry lookup never duplicates item bytes. Unix
+and Windows Named Pipe SDK clients map these operations; the route is available
+in the Linux authorization server, while Windows server support remains
+unavailable. No host directory or filesystem watcher is involved.
 `scripts/run-file-entry-conformance.py` runs the focused migration and graph
 behavior selectors for both providers and can emit a JSON development report.
 The runner is included in `scripts/check.sh`; it does not change the internal
@@ -461,7 +472,7 @@ semantics. A digest proves content integrity, not origin authorization or
 failover safety; HTTPS trust-chain validation alone does not bind an OzmaOS
 peer identity.
 
-The public broker routes are callable by C ABI 1.11 applications through
+The public broker routes are callable by C ABI 1.12 applications through
 operation 33 (`ozma_fs_http_open`) and operation 34
 (`ozma_fs_http_search`). Item-open requests use
 `{"origin_id":"...","path":"...","expected_sha256":null}`; search
@@ -470,7 +481,7 @@ requests use `{"origin_id":"...","query":"...","cursor":null}`.
 derives caller and owner from authenticated app-session context, checks the
 manifest capability and local operation grant, and rejects search hits outside
 configured origins. Applications cannot supply URLs, credentials, owners, or
-caller IDs. The C ABI 1.11 maps these operation numbers through Unix/macOS and
+caller IDs. The C ABI 1.12 maps these operation numbers through Unix/macOS and
 Windows Named Pipe transports; this exposes the broker API and does not add
 host authorization or public-origin qualification. The residency mapping
 paragraph below refers to its separate operation family.
@@ -661,7 +672,8 @@ source bytes; the cache supports at most 64 item requests and five-minute
 leases. The current daemon creates a volatile in-memory cache with 64 MiB
 global capacity, 16 MiB per owner, and up to 1,024 leases. `SessionAuthority`
 releases an app instance's residency leases before unbinding it and on disable.
-C ABI v1.11 maps residency operations 17–19 and renewal operation 32 through
+Introduced in C ABI v1.11 and retained in the current 1.12 ABI, residency
+operations 17–19 and renewal operation 32 map through
 the Unix/macOS and Windows Named Pipe protocol layers, with typed C/C++ renewal
 helpers. The broker binds renewal to authenticated caller and owner context and
 requires the same read capability plus explicit operation grant as other
@@ -762,7 +774,7 @@ leased-read sequence counters are checked before cache mutation, so counter
 exhaustion does not partially evict, insert, or retouch cached entries. The
 warm preflights the digests of requested cached hits before mutating any batch
 entry, so corruption in a later hit cannot leave earlier batch items inserted.
-The broker routes have host listener tests and C ABI v1.11 transport mappings
+The broker routes have host listener tests and C ABI v1.12 transport mappings
 for operation IDs 17–19 and 32, with typed C and C++ request helpers. Renewal
 checks the active lease's authenticated caller/owner binding and TTL and
 returns its new deadline. Remote fetch through the cache, speculative
