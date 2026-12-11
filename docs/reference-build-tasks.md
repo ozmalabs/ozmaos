@@ -275,9 +275,12 @@ transitive development; keep qualification evidence separate.
    because the runner required `runtime-libraries/lib`; the candidate closure
    can be under `lib64`. Their Windows/macOS SDK and family jobs passed. The
    runner now accepts either directory and fails clearly if both are absent.
-   Hosted run `48714747023` on `4209d34` is exercising the fix and new 2B
-   scaffold. Do not claim the current branch green; capture Core Edge and QUIC
-   results before refreshing evidence.
+   Hosted run `48714747023` on `4209d34` failed Core local checks because three
+   existing assertions still accessed the provider field before its new wrapper;
+   run `48715045855` on `c4dda18` confirmed the same failure. Those references
+   and default-feature dead-code lint findings are fixed. Default and optional
+   feature compile/Clippy checks pass locally. Do not claim the branch green;
+   capture Core Edge and QUIC results from a rerun after the fix.
 2. The bounded [2N QEMU/EDK2 development profile](project-roadmap.md#2n-closure-boundary)
    is now passed as `guest-tested`, `qualification=none`. Anti-rollback and
    offline fallback are explicitly unsupported without trusted persistent

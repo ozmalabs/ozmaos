@@ -237,6 +237,7 @@ pub struct KernelQuicConnectionLease {
 /// source keeps that socket alive through the subsequent stream read.
 #[derive(Clone, Debug)]
 pub struct KernelQuicStatusToken {
+    #[allow(dead_code)] // Read by the optional Linux QUIC status-source composition.
     socket_cookie: u64,
     attachment_id: String,
     service_id: String,
@@ -248,10 +249,12 @@ pub struct KernelQuicStatusToken {
 }
 
 impl KernelQuicConnectionLease {
+    #[allow(dead_code)] // Read by the optional Linux status-source revocation checks.
     pub(crate) fn peer_spki_sha256(&self) -> [u8; 32] {
         self.peer_spki_sha256
     }
 
+    #[allow(dead_code)] // Used by the optional Linux status-source lease path.
     pub(crate) fn ensure_live_at(&self, now_ms: u64) -> Result<(), BrokerFault> {
         if now_ms >= self.expires_at_ms {
             return Err(BrokerFault::BackendUnavailable);
@@ -393,6 +396,7 @@ impl KernelQuicConnectionLease {
         Ok(())
     }
 
+    #[allow(dead_code)] // Used by the optional Linux status-source lease path.
     pub(crate) fn status_token(
         &self,
         socket: &impl AsRawFd,
@@ -415,10 +419,12 @@ impl KernelQuicConnectionLease {
 }
 
 impl KernelQuicStatusToken {
+    #[allow(dead_code)] // Read by the optional Linux status-source composition.
     pub(crate) fn socket_cookie(&self) -> u64 {
         self.socket_cookie
     }
 
+    #[allow(dead_code)] // Used by the optional Linux status-source lease path.
     pub(crate) fn authorizes_socket(&self, socket: &impl AsRawFd) -> Result<(), BrokerFault> {
         if socket_cookie(socket)? != self.socket_cookie {
             return Err(BrokerFault::BackendUnavailable);

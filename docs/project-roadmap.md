@@ -78,10 +78,14 @@ remain in scope.
    `inputs/runtime-libraries/lib` existed, while the candidate package may
    place the loader closure under `lib64`. Their Windows/macOS SDK and family
    jobs passed. The runner now copies either layout and rejects a package with
-   neither. Hosted run `48714747023` on `4209d34` is exercising the fix and the
-   new 2B scaffold; Core and Windows SDK jobs are still in progress. Do not
-   claim the branch green. Capture Core Edge and QUIC interop outcomes before
-   refreshing evidence.
+   neither. Hosted run `48714747023` on `4209d34` failed in Core local checks
+   because three existing assertions still referenced the provider field
+   before it was wrapped by the compatibility source. Run `48715045855` on
+   `c4dda18` confirmed the same failure. The references are fixed, and default
+   Clippy also exposed dead code in feature-gated lease helpers; narrow
+   documented allowances now cover those helpers. Default and feature-gated
+   Clippy/compile checks pass locally. Do not claim the branch green. Capture
+   Core Edge and QUIC interop outcomes from a rerun after these fixes.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.

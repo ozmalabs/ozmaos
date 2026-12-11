@@ -449,7 +449,7 @@ mod tests {
             service.handle(&(), &request()),
             Err(BrokerFault::BackendUnavailable)
         );
-        assert_eq!(service.provider.calls.get(), 0);
+        assert_eq!(service.provider.0.calls.get(), 0);
         assert_eq!(service.effects(), &SessionEffects::default());
     }
 
@@ -471,7 +471,7 @@ mod tests {
             service.handle(&(), &request()),
             Err(BrokerFault::BackendUnavailable)
         );
-        assert_eq!(service.provider.calls.get(), 0);
+        assert_eq!(service.provider.0.calls.get(), 0);
         assert_eq!(service.effects(), &SessionEffects::default());
     }
 
@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(response["sequence"], 11);
         assert_eq!(response["flags"]["online"], true);
         assert_eq!(response["flags"]["charging"], true);
-        assert_eq!(service.provider.calls.get(), 1);
+        assert_eq!(service.provider.0.calls.get(), 1);
         assert_eq!(
             service.effects(),
             &SessionEffects {
