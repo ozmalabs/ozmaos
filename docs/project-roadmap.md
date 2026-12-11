@@ -197,9 +197,22 @@ work, and keep each development result distinct from qualification.
    `f8a2402`, includes the reviewed Windows/Core composition; Windows jobs
    passed, Core remains in progress, and macOS is queued. Keep this pipeline
    evidence task separate from the 2B positive READY-to-StatusRead gate, which
-   is the next critical reference-path integration item. The current-schema
-   unavailable-kernel denial report is valid local development evidence, but
-   hosted confirmation and the positive guest report remain open. Continue
+   is the next critical reference-path integration item. Hosted run
+   `48834673865` shows the positive guest completed READY, StatusRead delivery,
+   and one QUIC peer response with peer exit 0, but its step failed because the
+   runner expected a generic denial marker while the guest emitted
+   `status denial` for this positive case. The guest now emits an explicit
+   mapping READY/StatusRead success marker. The report validator also now
+   requires one peer response for mapping-ready and three for the ordinary
+   positive signed-app case. Run `48851146044` on `aea05cc` stopped at Core
+   checks because the `enrollment-revocation-freshness` contract digest was
+   stale; the mapping guest step was skipped because its candidate bundle was
+   unavailable. It provides no evidence for the positive path or these fixes.
+   The digest has been refreshed and passes the contract validator locally. A
+   hosted rerun with an available candidate bundle is required before
+   retaining a closed positive report. The current-schema unavailable-kernel
+   denial report is valid local development evidence, but hosted confirmation
+   and the positive guest report remain open. Continue
    independent mesh and filesystem work while those gates run; provisional
    kernel and image inputs are allowed for transitive work.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
@@ -250,7 +263,23 @@ work, and keep each development result distinct from qualification.
    response only for mapping-ready (the ordinary positive scenario still
    expects three). Targeted tests, formatting, shell syntax, and diff checks
    pass. Keep this gate open until the hosted guest confirms READY-to-StatusRead
-   delivery and emits the report.
+   delivery and emits the report. Hosted run `48834673865` provides that guest
+   trace: it recorded mapping READY, delivered StatusRead, and a peer response
+   at index 1 with peer exit 0. The step stopped at its guest marker assertion
+   because it expected a denial marker while the guest mislabeled the positive
+   mapping-ready case as `status denial`; the guest and runner now use an
+   explicit READY/StatusRead success marker. The report validator also still
+   expected peer response index 3 for mapping-ready, so it now enforces index 1
+   for mapping-ready and index 3 for the ordinary positive path; focused
+   validator tests cover both counts and reject mismatches (11 passed). The
+   report for `48834673865` was therefore not emitted. Run `48851146044` on
+   `aea05cc` stopped at Core checks because the
+   `enrollment-revocation-freshness` contract digest was stale; its mapping
+   guest step was skipped because the candidate bundle was unavailable. It
+   cannot validate the fixes. The digest has been refreshed and passes the
+   contract validator locally. Keep the gate open until a hosted rerun with an
+   available candidate bundle validates the retained READY-to-StatusRead
+   report.
    Signed-app wrong-pin, mismatched-identity, revoked-pin, stale-policy, and
    unauthorized-profile, unauthorized-subscription, and unavailable-kernel
    cases passed. The no-common-profile case is corroborated by its retained
@@ -864,8 +893,13 @@ increments improve local recovery and model coverage; they do not qualify
 power-loss behavior, runtime app launching, persistent revocation sequence
 state, or live mesh transport. An opt-in revocation-anchor seam now requires an
 external monotonic store keyed to the pinned signer and exact canonical signed
-snapshot digest; only an in-memory fake exists, so filesystem rollback
-resistance and production revocation authority remain open.
+snapshot digest. An owner-private, single-writer file-backed development
+adapter now persists signer-scoped heads with atomic replacement and directory
+flush. Reopen tests reject lower sequences and conflicting equal-sequence
+digests, and recover a journal commit after the anchor advanced before restart.
+The anchor remains in the filesystem rollback domain, so filesystem rollback
+resistance, live revocation delivery, and production revocation authority
+remain open.
 
 These are foundations, not a completed reference Core. The development runtime
 catalog can populate the durable process-lifetime session registry and has

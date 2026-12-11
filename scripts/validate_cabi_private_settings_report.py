@@ -272,7 +272,7 @@ def validate(report_path: Path) -> None:
             sha256(peer_log_path) != forced_status.get("peer_log_sha256")
             or "status_peer_handshake=passed request_index=1" not in peer_log
             or "status_peer_request_validated=passed request_index=1" not in peer_log
-            or "status_peer_response_sent=passed request_index=3" not in peer_log
+            or "status_peer_response_sent=passed request_index=1" not in peer_log
         ):
             raise ValueError("mapping READY status peer delivery evidence is incomplete")
         auth_artifacts = mapping_ready.get("authorization_artifacts")
@@ -305,6 +305,16 @@ def validate(report_path: Path) -> None:
             "ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied",
             "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed",
         ))
+        if forced_status:
+            peer_log_path = bundle_file(root, "2b-status-peer-qemu.log", "peer_log")
+            peer_log = peer_log_path.read_text(encoding="utf-8", errors="replace")
+            if (
+                sha256(peer_log_path) != forced_status.get("peer_log_sha256")
+                or "status_peer_handshake=passed request_index=1" not in peer_log
+                or "status_peer_request_validated=passed request_index=1" not in peer_log
+                or "status_peer_response_sent=passed request_index=3" not in peer_log
+            ):
+                raise ValueError("ordinary signed-app StatusRead peer evidence must cover three authorized requests")
     elif negative is not None:
         case = negative.get("case")
         fault = negative.get("expected_typed_fault")

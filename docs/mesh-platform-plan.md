@@ -270,7 +270,13 @@ the anchor must atomically advance, reject lower sequences, and accept an equal
 sequence only for the identical digest. The helper verifies signature and
 validity before touching the anchor, then persists the local journal. A retry
 test proves that an anchor advance followed by local journal failure can recover
-with the identical signed head. Only an in-memory fake is implemented. No
+with the identical signed head. A bounded owner-private file-backed development
+adapter now persists signer-scoped heads using a single-writer lock, atomic
+replacement, file flush, and parent-directory flush. Reopen tests reject lower
+sequences and conflicting equal-sequence digests, and a restart test recovers a
+local journal commit after the anchor already advanced. This adapter remains in
+the same filesystem rollback domain: restoring a prior filesystem snapshot can
+restore an older anchor. It supplies development restart evidence only. No
 hardware, remote, rollback-resistant, or production anchor exists, and no live
 revocation feed is connected. The gate remains open until an external adapter
 with the stated atomic semantics is implemented and qualified.

@@ -617,6 +617,8 @@ echo 'ozmaos-dev-initramfs: starting ozmad (development image)'
       if [ ! -f /etc/ozma/2b-status-case.json ]; then
         echo 'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
         echo 'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
+      elif /bin/busybox grep -q '"case":"mapping-ready"' /etc/ozma/2b-status-case.json; then
+        echo 'ozmaos-app-e2e: mapping READY and StatusRead, settings, OzmaFS and FS7 checks passed'
       else
         echo 'ozmaos-app-e2e: status denial, settings, OzmaFS and FS7 checks passed'
       fi
@@ -759,7 +761,7 @@ if [[ -z "$NEGATIVE_CASE" ]]; then
   )
 elif [[ "$NEGATIVE_CASE" == mapping-ready ]]; then
   markers+=(
-    'ozmaos-app-e2e: settings, OzmaFS, FS7 collaboration and denial checks passed'
+    'ozmaos-app-e2e: mapping READY and StatusRead, settings, OzmaFS and FS7 checks passed'
     'ozmaos-2b-mapping-protocol descriptor_sha256='
     'ozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none'
     'ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19'

@@ -2,16 +2,16 @@
   "map_version": 1,
   "classification": "development-draft",
   "normative_source": "docs/mesh-platform-plan.md",
-  "normative_source_sha256": "7165a780a4e4b5ba0d5339cfd2315d1699aab5c6bf1eb9dea4b8820b6f79cb33",
+  "normative_source_sha256": "7e5955ddad379751892d70ab91b5c5513beced852b9a72df5bb2ee6be8982296",
   "contracts": [
     {
       "id": "revocation-rollback-anchor",
       "reuse": "local-model-only",
-      "issuer": "external monotonic anchor keyed by the exact pinned revocation signer (adapter not implemented)",
+      "issuer": "external monotonic anchor keyed by the exact pinned revocation signer (production adapter not implemented)",
       "enforcement_point": "RevocationSequenceAnchor::check_and_advance",
       "implementation_source": "core/ozmad/src/enrollment_revocation_anchor.rs",
-      "test_selector": "identical_head_retry_recovers_when_local_journal_commit_fails",
-      "gap": "Only an in-memory test anchor exists; no external rollback-resistant store or production adapter enforces this contract"
+      "test_selector": "durable_anchor_retry_completes_journal_after_process_reopen",
+      "gap": "A development file anchor survives process restart but remains in the filesystem rollback domain; no external rollback-resistant store or production adapter enforces this contract"
     },
     {
       "id": "membership-enrollment",

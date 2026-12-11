@@ -355,7 +355,7 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
             peer.write_text(
                 "status_peer_handshake=passed request_index=1\n"
                 "status_peer_request_validated=passed request_index=1\n"
-                "status_peer_response_sent=passed request_index=3\n"
+                "status_peer_response_sent=passed request_index=1\n"
             )
             manifest = {
                 "manifest_version": 1,
@@ -412,6 +412,25 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
                 + "ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19\n"
             )
             report["guest_log"]["sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            validate(report_path)
+
+            peer.write_text(
+                "status_peer_handshake=passed request_index=1\n"
+                "status_peer_request_validated=passed request_index=1\n"
+                "status_peer_response_sent=passed request_index=3\n"
+            )
+            report["forced_kernel_status"]["peer_log_sha256"] = artifact(peer)["sha256"]
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "status peer delivery evidence is incomplete"):
+                validate(report_path)
+
+            peer.write_text(
+                "status_peer_handshake=passed request_index=1\n"
+                "status_peer_request_validated=passed request_index=1\n"
+                "status_peer_response_sent=passed request_index=1\n"
+            )
+            report["forced_kernel_status"]["peer_log_sha256"] = artifact(peer)["sha256"]
             report_path.write_text(json.dumps(report), encoding="utf-8")
             validate(report_path)
 
@@ -491,6 +510,36 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
             report["forced_kernel_status"]["helper_test_stub"]["candidate_transport_used"] = True
             report_path.write_text(json.dumps(report), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "cannot claim candidate transport"):
+                validate(report_path)
+
+    def test_ordinary_positive_status_session_requires_three_peer_responses(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            peer = root / "2b-status-peer-qemu.log"
+            peer.write_text(
+                "status_peer_handshake=passed request_index=1\n"
+                "status_peer_request_validated=passed request_index=1\n"
+                "status_peer_response_sent=passed request_index=3\n",
+                encoding="utf-8",
+            )
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report["forced_kernel_status"] = {
+                "peer_log_sha256": hashlib.sha256(peer.read_bytes()).hexdigest(),
+                "status_sample": {"profile": "org.ozma.indicators/1", "generation": 7, "sequence": 19},
+            }
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            validate(report_path)
+
+            peer.write_text(
+                "status_peer_handshake=passed request_index=1\n"
+                "status_peer_request_validated=passed request_index=1\n"
+                "status_peer_response_sent=passed request_index=1\n",
+                encoding="utf-8",
+            )
+            report["forced_kernel_status"]["peer_log_sha256"] = hashlib.sha256(peer.read_bytes()).hexdigest()
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "three authorized requests"):
                 validate(report_path)
 
     def test_parent_directory_symlink_cannot_escape_bundle(self):
