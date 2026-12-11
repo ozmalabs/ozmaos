@@ -1832,12 +1832,13 @@ mod sqlite_private_settings_tests {
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 
     fn test_fixture_directory(prefix: &str) -> PathBuf {
-        let test_root = std::env::var_os("USERPROFILE")
+        let test_root = std::env::var_os("RUNNER_TEMP")
+            .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
-            .expect("Windows test account must provide USERPROFILE for test fixtures");
+            .expect("Windows tests require RUNNER_TEMP or USERPROFILE for fixtures");
         assert!(
             test_root.is_absolute(),
-            "USERPROFILE must be an absolute path: {}",
+            "Windows test fixture root must be absolute: {}",
             test_root.display()
         );
         let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);

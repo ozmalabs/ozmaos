@@ -127,14 +127,19 @@ work, and keep each development result distinct from qualification.
    the failed calls all opened `TestDatabase` fixtures under the general temp
    directory and received `Denied` during path preflight. The same fixture
    issue broke the Named Pipe test before its server started. The current
-   worktree creates a protected per-test DACL beneath `USERPROFILE` and prints
+   worktree creates a protected per-test DACL beneath `RUNNER_TEMP` (falling
+   back to `USERPROFILE` for local runs) and prints
    each ancestor's metadata, owner SID, and ACE details if path validation
    fails. All 23 Windows GNU tests pass under Wine. Hosted run `48833027133` on
    `23dd2f1` predates this ACL setup and still failed natively: 14 passed, 9
    failed, beginning at the fixture path-acceptance assertion; dependent SQLite
-   and Named Pipe tests then receive `Denied`. Native roundtrip verification
-   remains pending until the new diagnostic/fixture change runs on Windows.
-   Product ACL checks are unchanged. The earlier Windows
+   and Named Pipe tests then receive `Denied`. Run `48835781525` on `abe7c59`
+   added the diagnostics and confirmed the rejected ancestor was `C:\`: its
+   Authenticated Users ACE mask `0x4` grants subdirectory creation, which the
+   preflight correctly treats as write access. The test now uses hosted
+   `RUNNER_TEMP` (`D:\a\_temp`) to avoid that root; its full ancestor ACL has
+   not yet been checked natively. Product ACL checks are unchanged. Native
+   roundtrip verification remains pending. The earlier Windows
    failure on `3adbc43` cannot verify this change either.
    Follow-up run `48829611408` on `58e24f8` completed with failure. Dashboard and
    family SDK jobs passed; the native Windows host-boundary step failed again
@@ -151,9 +156,10 @@ work, and keep each development result distinct from qualification.
    suite passes 23/23 under Wine. Do not count candidate peer evidence from
    this run. Run `48826577062` on `09610fe` remains in progress, so its final
    Core and Windows results remain pending; it predates the current fixture
-   ACL setup. Run `48834673865` includes the mapping fix but not that fixture
-   setup. A subsequent run is required to verify native Windows and the full
-   pipeline with both current changes.
+   root change. Run `48834673865` includes the mapping fix but not that fixture
+   root change; `48835781525` includes the ACL diagnostics but still used
+   `USERPROFILE`. A subsequent run is required to verify native Windows and
+   the full pipeline with both current fixes.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
    app valid status, pin/revocation/staleness denials, unauthorized profile and
    subscription denials, forced-kernel-unavailable mode, and cross-app/service
@@ -300,10 +306,14 @@ work, and keep each development result distinct from qualification.
    authorized exact-revision item value to source-bound Document IR. The
    importer rejects unsupported package parts and XML constructs; the adapter
    verifies revision and digest before dispatching ODT or DOCX imports. Four
-   ODT tests and two adapter integration tests pass. The adapter does not add a
+   ODT tests and two adapter integration tests pass. `NativeEditorOpen` now
+   exposes an in-process read-only projection for its exact persisted revision,
+   follows clean revisions, and rejects dirty buffers; six focused editor-open
+   tests and two adapter integration tests pass. The adapter does not add a
    broker operation or change the SDK-owned `OzmaFsGet` contract, so runtime
-   clients still cannot request the projection through a broker route. Editor
-   integration and arbitrary third-party ODT preservation also remain open.
+   clients still cannot request the projection through a broker route. A
+   broker projection route and arbitrary third-party ODT preservation remain
+   open.
    Continue SDK/provider adapters, multi-node mesh, workload backends, and
    other unblocked project tracks with explicit local/simulated limits.
 6. **Promote only with named qualification evidence.** After development
