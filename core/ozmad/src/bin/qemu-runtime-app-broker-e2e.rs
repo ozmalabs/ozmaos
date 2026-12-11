@@ -49,7 +49,10 @@ fn run() -> io::Result<()> {
             .get(1)
             .map(String::as_str)
             .ok_or_else(|| invalid("status-negative mode requires a case"))?;
-        if !matches!(case, "wrong-pin" | "revoked-pin" | "stale-policy" | "unauthorized-profile") {
+        if !matches!(
+            case,
+            "wrong-pin" | "revoked-pin" | "stale-policy" | "unauthorized-profile"
+        ) {
             return Err(invalid("unsupported status-negative case"));
         }
         Some(case)
@@ -125,7 +128,6 @@ fn run() -> io::Result<()> {
 }
 
 fn run_after_status() -> io::Result<()> {
-
     let put_pending = exchange(
         "app-settings-put-pending",
         "settings_put",
@@ -833,7 +835,11 @@ fn wait_for_file(path: &str, seconds: u64) -> io::Result<()> {
 }
 
 fn exchange(request_id: &str, operation: &str, payload: Value) -> io::Result<Value> {
-    response_ok(exchange_envelope(request_id, operation, payload)?, operation, request_id)
+    response_ok(
+        exchange_envelope(request_id, operation, payload)?,
+        operation,
+        request_id,
+    )
 }
 
 fn exchange_envelope(request_id: &str, operation: &str, payload: Value) -> io::Result<Value> {
@@ -889,7 +895,11 @@ fn response_ok(response: Value, operation: &str, request_id: &str) -> io::Result
     }
 }
 
-fn validate_status_denial(response: &Value, request_id: &str, expected_fault: &str) -> io::Result<()> {
+fn validate_status_denial(
+    response: &Value,
+    request_id: &str,
+    expected_fault: &str,
+) -> io::Result<()> {
     if response.get("protocol_version").and_then(Value::as_u64) != Some(1)
         || response.get("request_id").and_then(Value::as_str) != Some(request_id)
     {
