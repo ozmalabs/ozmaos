@@ -58,12 +58,14 @@ remain in scope.
    Core because the wire-vector validator still expected only operations
    30–32. The validator now recognizes canonical ABI 1.11 operations 32–34
    and regenerates their header projections; direct validation passes.
-   Run `48707610986` on `2c9c928` failed earlier in Core local checks: the
-   checked-in Core Edge provenance pinned an old family-matrix digest. That
-   digest has been regenerated and its deterministic renderer check passes.
-   The failure occurred before Core Edge QEMU and the newly wired QUIC QEMU
-   step, so neither hosted evidence path ran. A hosted rerun is pending; do not
-   claim the branch green.
+   Run `48707610986` on `2c9c928` failed in Core local checks because the
+   checked-in Core Edge provenance pinned an old family-matrix digest; the
+   digest was regenerated. Run `48708833272` on `7968cd2` reached local checks
+   but failed because `docs/contracts/threat-contracts.json` still pinned the
+   previous `docs/ozmafs.md` digest. The reviewed source digest is refreshed
+   and the threat-contract validator passes. Neither run reached Core Edge
+   QEMU or the new QUIC QEMU interop step, so hosted evidence from those paths
+   remains pending. A hosted rerun is pending; do not claim the branch green.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
