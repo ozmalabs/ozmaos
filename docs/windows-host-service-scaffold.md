@@ -12,7 +12,7 @@ token SID and rechecks that the pipe PID and process handle are still live.
 correlate PID plus process creation time with a trusted launch record and
 verify the app catalog and policy. `UnavailableCatalogSessionAuthority`
 rejects every request; the crate has no positive default, synthetic catalog,
-signed-catalog verifier, persistent listener, app launcher, or settings
+signed-catalog verifier, production listener, app launcher, or settings
 backend. It provides a one-shot local named-pipe create/connect/authorize
 primitive using the service-selected security descriptor.
 
@@ -35,12 +35,21 @@ synchronous and cannot be preempted; both are checked against the same deadline
 after they return. The exchange does not write a response after expiry. The
 crate does not yet connect this callback to Core's broker runtime.
 
+`serve_authorized_listener_until` adds a bounded sequential listener scaffold:
+it polls for local clients in short overlapped accept windows, reuses the same
+authority, serves one request per authorized connection, and closes that
+connection before accepting the next. A caller-supplied shutdown callback is
+checked between polls and the outer deadline bounds the loop. Connection-level
+denials and timeouts are discarded so they cannot stop later clients; creation,
+configuration, and framing remain explicit failures. It is not a persistent
+service loop or native provider qualification.
+
 This is a contract and identity-collection scaffold, not a Windows broker or
 production provider. PID/path/SID evidence alone does not prove an app identity.
 The one-shot factory validates a present, non-null DACL, creates the first local
 pipe instance, rejects remote clients, handles the already-connected race, and
 returns the authorized connection only after the injected authority succeeds.
-It does not provide a persistent listener loop, Core runtime bridge, signed-catalog
+It does not provide a Core runtime bridge, signed-catalog
 verification, or a positive authority. The codec maps the frozen C ABI
 operation names to their numeric grants, but does not yet invoke Core's
 canonical `Operation` enum or runtime. A future host must keep session

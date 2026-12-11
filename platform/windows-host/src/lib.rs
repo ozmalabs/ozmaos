@@ -53,6 +53,7 @@ const MAX_BROKER_FRAME_BYTES: usize = 64 * 1024;
 const BROKER_PROTOCOL_VERSION: u16 = 1;
 const DEFAULT_PIPE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_PIPE_TIMEOUT: Duration = Duration::from_secs(30);
+const LISTENER_ACCEPT_POLL: Duration = Duration::from_millis(250);
 
 /// OS facts for the process connected to a Windows named pipe.
 ///
@@ -316,6 +317,16 @@ pub enum PipeExchangeError {
     DeadlineExpired,
     Io(u32),
     Frame(PipeFrameError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerError {
+    InvalidPipeName,
+    InvalidPipeTimeout,
+    InvalidServiceSecurityDescriptor,
+    PipeCreationFailed,
+    PipeConnectFailed,
+    PipeIo(PipeExchangeError),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -815,6 +826,72 @@ pub fn create_and_accept_authorized_pipe_with_timeout<A: VerifiedCatalogSessionA
         return Err(HostBoundaryError::PipeTimeout);
     }
     Ok(AuthorizedPipeConnection { pipe, session })
+}
+
+/// Run a bounded sequential listener. Each accepted client is authorized by
+/// the same injected authority, serves one request, and is then disconnected.
+/// Shutdown is polled between clients and during the short accept polls. A
+/// connection-level denial or timeout is discarded and the listener continues;
+/// configuration and pipe-creation failures stop it.
+pub fn serve_authorized_listener_until<A, S, F>(
+    pipe_name: &str,
+    security: &mut ServicePipeSecurity<'_>,
+    authority: &A,
+    deadline: Instant,
+    mut shutdown: S,
+    mut dispatch: F,
+) -> Result<usize, ListenerError>
+where
+    A: VerifiedCatalogSessionAuthority,
+    S: FnMut() -> bool,
+    F: FnMut(
+        &AuthorizedWindowsSession,
+        &str,
+        u32,
+        &Value,
+        Instant,
+    ) -> Result<Value, PipeBrokerFault>,
+{
+    let mut accepted = 0;
+    while !shutdown() && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let accept_timeout = remaining.min(LISTENER_ACCEPT_POLL);
+        match create_and_accept_authorized_pipe_with_timeout(
+            pipe_name,
+            security,
+            authority,
+            accept_timeout,
+        ) {
+            Ok(connection) => {
+                accepted += 1;
+                let _ = connection
+                    .serve_one_request_until(deadline, &mut dispatch)
+                    .map_err(ListenerError::PipeIo);
+            }
+            Err(HostBoundaryError::PipeTimeout) => continue,
+            Err(HostBoundaryError::AuthorityRejected)
+            | Err(HostBoundaryError::PeerPidUnavailable)
+            | Err(HostBoundaryError::PeerProcessUnavailable)
+            | Err(HostBoundaryError::PeerProcessExited)
+            | Err(HostBoundaryError::PeerIdentityUnavailable)
+            | Err(HostBoundaryError::ImpersonationUnavailable)
+            | Err(HostBoundaryError::PipeConnectFailed) => continue,
+            Err(HostBoundaryError::InvalidPipeName) => return Err(ListenerError::InvalidPipeName),
+            Err(HostBoundaryError::InvalidPipeTimeout) => {
+                return Err(ListenerError::InvalidPipeTimeout)
+            }
+            Err(HostBoundaryError::InvalidServiceSecurityDescriptor) => {
+                return Err(ListenerError::InvalidServiceSecurityDescriptor)
+            }
+            Err(HostBoundaryError::PipeCreationFailed) => {
+                return Err(ListenerError::PipeCreationFailed)
+            }
+            Err(HostBoundaryError::InvalidPipeHandle) => {
+                return Err(ListenerError::PipeConnectFailed)
+            }
+        }
+    }
+    Ok(accepted)
 }
 
 fn connect_pipe_until(pipe: HANDLE, deadline: Instant) -> Result<(), HostBoundaryError> {
