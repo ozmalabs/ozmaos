@@ -20,6 +20,8 @@ qemu = out / "inputs/qemu-system-x86_64"
 implementation_paths = (
     "core/ozmad/src/model/forced_kernel_status.rs",
     "core/ozmad/src/forced_kernel_status_broker.rs",
+    "core/ozmad/src/kernel_quic_status_source.rs",
+    "core/ozmad/src/broker_runtime.rs",
     "core/ozmad/src/model/mapping_bootstrap.rs",
     "core/ozmad/src/mapping_bootstrap_broker.rs",
     "core/ozmad/src/boot_integrity.rs",
@@ -62,12 +64,12 @@ report = {
     "phase_results": [
         {"phase": "0D-mapping-bootstrap", "result": "passed", "scope": "synthetic broker context and channel; capability and changed-binding denials"},
         {"phase": "0E-boot-appraisal", "result": "passed", "scope": "signed test evidence appraised and model-limited claim emitted"},
-        {"phase": "2B-forced-kernel", "result": "passed", "scope": "serve_one wire request traverses composed BrokerServices StatusRead dispatch and returns typed backend_unavailable with no result payload/effects/provider call and no fallback; authorizer and selector wrong-binding denial remain synthetic/model-probed"},
+        {"phase": "2B-forced-kernel", "result": "passed", "scope": "serve_one wire request traverses composed BrokerServices StatusRead dispatch; the RuntimeContext forced-handler adapter also fails typed backend_unavailable before provider access, with no result payload/effects/provider call and no fallback; authorizer and selector wrong-binding denial remain synthetic/model-probed"},
     ],
     "limitations": [
         "Channel, caller, policy, evidence, signer, revocation, and forced-kernel metadata are synthetic test fixtures.",
         "No authenticated carrier, independent firmware/TPM measured-boot source, production authority, or kernel QUIC backend is present.",
-        "The BrokerServices dispatch probe uses a synthetic forced-mode handler; it does not exercise an authenticated listener or a production kernel backend.",
+        "The BrokerServices and RuntimeContext adapter probes use synthetic forced-mode handlers; they do not exercise an authenticated listener or a production kernel backend.",
         "The probe does not pass or qualify 2B; qualification is none.",
     ],
 }

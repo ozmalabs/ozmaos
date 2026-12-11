@@ -401,7 +401,7 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
         return Err("wrong forced-kernel caller binding did not fail empty before effects");
     }
     use crate::app_session::{AppSessionContext, SessionSettingsScope};
-    use crate::broker::{PeerCredentials, RequestAuthorizer};
+    use crate::broker::{PeerCredentials, RequestAuthorizer, RequestHandler};
     use crate::broker_services::{BrokerServices, ContextPolicy};
     use crate::private_settings::{ManifestSettingsLimits, PrivateSettingsStore};
     use crate::workload::{LocalWorkloadStore, WorkloadRequirements};
@@ -476,7 +476,7 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
         .write_all(&(body.len() as u32).to_be_bytes())
         .and_then(|()| client.write_all(&body))
         .map_err(|_| "write broker probe request")?;
-    let mut authorizer = ProbeAuthorizer(ctx);
+    let mut authorizer = ProbeAuthorizer(ctx.clone());
     crate::broker::serve_one(&mut server, &mut authorizer, &mut services)
         .map_err(|_| "serve broker probe request")?;
     let mut prefix = [0; 4];
@@ -503,6 +503,29 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
         || response["result"].get("Ok").is_some()
     {
         return Err("broker StatusRead response was not typed or contained status payload");
+    }
+    // Exercise the runtime-context adapters used by the installed listener
+    // path. The synthetic source deliberately has no kernel token, so the
+    // forced handler must fail before consulting its snapshot provider.
+    let runtime_policy =
+        crate::broker_runtime::RuntimeForcedKernelStatusPolicy::new(QemuForcedStatusPolicy);
+    let runtime_source = crate::broker_runtime::RuntimeForcedKernelStatusSource::new(
+        crate::forced_kernel_status_broker::FixedForcedKernelStatusSource::new(
+            QemuCountingStatusProvider::new(provider_calls.clone()),
+        ),
+    );
+    let mut runtime_forced =
+        crate::forced_kernel_status_broker::ForcedKernelStatusBrokerService::with_source(
+            runtime_policy,
+            runtime_source,
+            5_000,
+        )
+        .map_err(|_| "construct runtime forced status service")?;
+    if runtime_forced.handle(&crate::broker_runtime::RuntimeContext::App(ctx), &request)
+        != Err(crate::broker::BrokerFault::BackendUnavailable)
+        || provider_calls.get() != 0
+    {
+        return Err("runtime forced handler adapter did not fail closed before provider");
     }
     let _ = std::fs::remove_dir_all(state_dir);
     Ok(())

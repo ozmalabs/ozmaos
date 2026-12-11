@@ -774,6 +774,10 @@ synthetic appraisal/authority and physical durability remain unqualified.
   session effects, no provider/fallback call, and no userspace route. This
   crosses `serve_one` framing and composed `BrokerServices` dispatch over a
   Unix socket pair; the authorizer and channel inputs remain synthetic. The
+  same probe now exercises the `RuntimeContext` forced-handler adapter and
+  verifies it fails before provider access. The closed report source bundle
+  includes `broker_runtime.rs` and `kernel_quic_status_source.rs`; this is
+  adapter evidence only and does not establish an authenticated listener. The
   local QEMU run used `/boot/vmlinuz-6.8.0-155-generic` provisionally; its
   closed report is `/tmp/ozmaos-0d-0e-2b-forced-service-2026-12-11/0d-0e-2b-guest-report.json`
   (SHA-256 `4df5db16879bcd191ad5d9ef266fc4e7d3b645dc7f14955e59a7591010bde940`).

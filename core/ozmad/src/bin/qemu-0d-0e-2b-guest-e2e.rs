@@ -241,6 +241,7 @@ fn run_forced_kernel_denials() -> Result<(), String> {
     println!("guest-marker=forced-kernel-unavailable-empty-no-fallback");
     println!("guest-marker=forced-kernel-wrong-binding-denied-zero-effects");
     println!("guest-marker=broker-status-read-backend-unavailable-empty-no-provider-fallback");
+    println!("guest-marker=runtime-forced-handler-adapter-fail-closed");
     Ok(())
 }
 

@@ -12,11 +12,14 @@ MARKERS = (
     "guest-marker=forced-kernel-unavailable-empty-no-fallback",
     "guest-marker=forced-kernel-wrong-binding-denied-zero-effects",
     "guest-marker=broker-status-read-backend-unavailable-empty-no-provider-fallback",
+    "guest-marker=runtime-forced-handler-adapter-fail-closed",
     "guest-result=passed qualification=none",
 )
 IMPLEMENTATION_SOURCES = (
     "core/ozmad/src/model/forced_kernel_status.rs",
     "core/ozmad/src/forced_kernel_status_broker.rs",
+    "core/ozmad/src/kernel_quic_status_source.rs",
+    "core/ozmad/src/broker_runtime.rs",
     "core/ozmad/src/model/mapping_bootstrap.rs",
     "core/ozmad/src/mapping_bootstrap_broker.rs",
     "core/ozmad/src/boot_integrity.rs",
@@ -79,7 +82,7 @@ def main():
     if len(report.get("phase_results", [])) != 3 or any(p.get("result") != "passed" for p in report["phase_results"]):
         fail("all three bounded phases must be marked passed")
     forced_scope = report["phase_results"][2].get("scope", "")
-    if "serve_one wire request" not in forced_scope or "BrokerServices StatusRead dispatch" not in forced_scope:
+    if "serve_one wire request" not in forced_scope or "BrokerServices StatusRead dispatch" not in forced_scope or "RuntimeContext forced-handler adapter" not in forced_scope:
         fail("2B probe scope does not identify broker wire and composed service dispatch")
     limitations = " ".join(report.get("limitations", [] )).lower()
     for phrase in ("synthetic", "authenticated listener", "authenticated carrier", "independent", "does not pass or qualify 2b"):
