@@ -135,7 +135,10 @@ remain in scope.
    same socket, and reads a bounded `StatusRead` response through it under an
    explicit root-owned development policy with a test revocation fixture.
    Runtime adapters now bridge app-session policy/source to `RuntimeContext`
-   and deny Health access, but `main` does not instantiate them. A standalone
+   and deny Health access. `main` now reads a root-owned
+   `/etc/ozma/forced-kernel-status.json` selector; `kernel` selection disables
+   the ordinary userspace provider and fails closed until the authenticated
+   source is composed, while a missing file remains unavailable. A standalone
    static-musl development probe now links a binary referencing
    `kernel-quic-helper` successfully; the resulting static PIE contains the
    authenticated-handshake, send, and receive symbols. This proves toolchain

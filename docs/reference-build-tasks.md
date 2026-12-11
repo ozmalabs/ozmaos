@@ -319,7 +319,10 @@ transitive development; keep qualification evidence separate.
    and leases its own candidate socket, then reads a bounded `StatusRead`
    response over that socket under an explicit root-owned policy and test
    revocation fixture. Runtime adapters bridge `AppSessionContext` to
-   `RuntimeContext` and deny Health, but `main` does not instantiate them. A
+   `RuntimeContext` and deny Health. `main` now reads a root-owned
+   `/etc/ozma/forced-kernel-status.json` selector; selecting `kernel` disables
+   the ordinary userspace provider and fails closed until the authenticated
+   source is composed, while a missing file remains unavailable. A
    standalone static-musl development probe now links a binary referencing
    `kernel-quic-helper` successfully and contains the authenticated-handshake,
    send, and receive symbols. This is linkage evidence only, not runtime-image
