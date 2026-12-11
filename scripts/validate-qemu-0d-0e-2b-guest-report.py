@@ -16,6 +16,7 @@ MARKERS = (
 )
 IMPLEMENTATION_SOURCES = (
     "core/ozmad/src/model/forced_kernel_status.rs",
+    "core/ozmad/src/forced_kernel_status_broker.rs",
     "core/ozmad/src/model/mapping_bootstrap.rs",
     "core/ozmad/src/mapping_bootstrap_broker.rs",
     "core/ozmad/src/boot_integrity.rs",

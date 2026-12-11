@@ -8,7 +8,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "qemu-smoke")]
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const MAX_CHANNEL_TRANSCRIPT_FIELD_BYTES: usize = 256;
@@ -135,19 +135,26 @@ pub enum ForcedKernelFault {
     Denied,
 }
 
-/// Forced-mode StatusRead adapter used by the provisional QEMU integration
-/// probe. It routes the broker operation through the selector before any
-/// provider access; this adapter has no fallback route.
-#[cfg(feature = "qemu-smoke")]
-pub struct QemuForcedStatusReadHandler {
-    selector: ForcedKernelStatusSelector,
-    provider: QemuCountingStatusProvider,
-}
-
 #[cfg(feature = "qemu-smoke")]
 struct QemuCountingStatusProvider {
     calls: std::cell::Cell<u64>,
     snapshot: crate::status_broker::StatusSnapshot,
+}
+
+#[cfg(feature = "qemu-smoke")]
+impl QemuCountingStatusProvider {
+    fn new() -> Self {
+        Self {
+            calls: std::cell::Cell::new(0),
+            snapshot: crate::status_broker::StatusSnapshot {
+                profile: "org.ozma.indicators/1".into(),
+                generation: 1,
+                sequence: 1,
+                captured_at_ms: 1,
+                flags_v1: vec![0x05],
+            },
+        }
+    }
 }
 
 #[cfg(feature = "qemu-smoke")]
@@ -165,64 +172,32 @@ impl crate::status_broker::StatusSnapshotProvider for QemuCountingStatusProvider
 }
 
 #[cfg(feature = "qemu-smoke")]
-impl QemuForcedStatusReadHandler {
-    pub fn new() -> Self {
-        Self {
-            selector: ForcedKernelStatusSelector::default(),
-            provider: QemuCountingStatusProvider {
-                calls: std::cell::Cell::new(0),
-                snapshot: crate::status_broker::StatusSnapshot {
-                    profile: "org.ozma.indicators/1".into(),
-                    generation: 1,
-                    sequence: 1,
-                    captured_at_ms: 1,
-                    flags_v1: vec![0x05],
-                },
-            },
-        }
-    }
-    pub fn provider_calls(&self) -> u64 {
-        self.provider.calls.get()
-    }
-    pub fn effects(&self) -> &SessionEffects {
-        self.selector.effects()
-    }
-}
+struct QemuForcedStatusPolicy;
 
 #[cfg(feature = "qemu-smoke")]
-impl Default for QemuForcedStatusReadHandler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(feature = "qemu-smoke")]
-impl crate::broker::RequestHandler<crate::app_session::AppSessionContext>
-    for QemuForcedStatusReadHandler
+impl
+    crate::forced_kernel_status_broker::ForcedKernelStatusPolicy<
+        crate::app_session::AppSessionContext,
+    > for QemuForcedStatusPolicy
 {
-    fn handle(
-        &mut self,
+    fn granted_capabilities(&self, _: &crate::app_session::AppSessionContext) -> &[String] {
+        static GRANTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        GRANTS.get_or_init(|| vec!["org.ozma.status.read".into()])
+    }
+
+    fn binding_for(
+        &self,
         context: &crate::app_session::AppSessionContext,
-        request: &crate::broker::BrokerRequest,
-    ) -> Result<Value, crate::broker::BrokerFault> {
-        if request.operation != crate::broker::Operation::StatusRead {
-            return Err(crate::broker::BrokerFault::Unsupported);
-        }
-        let selected_profile = "org.ozma.indicators/1";
-        let requested_profile = request
-            .payload
-            .0
-            .get("profile")
-            .and_then(Value::as_str)
-            .ok_or(crate::broker::BrokerFault::InvalidRequest)?;
-        if requested_profile != selected_profile {
+        requested_profile: &str,
+    ) -> Result<StatusBinding, crate::broker::BrokerFault> {
+        if requested_profile != "org.ozma.indicators/1" {
             return Err(crate::broker::BrokerFault::Denied);
         }
-        let binding = StatusBinding {
+        Ok(StatusBinding {
             attachment_id: context.session.clone(),
             service_id: "qemu-status-service".into(),
             caller_id: context.app_instance.clone(),
-            profile: selected_profile.into(),
+            profile: requested_profile.into(),
             required_capability: "org.ozma.status.read".into(),
             mapping_digest: "a".repeat(64),
             trusted_peer_identity: "status-peer".into(),
@@ -230,20 +205,14 @@ impl crate::broker::RequestHandler<crate::app_session::AppSessionContext>
             trusted_peer_pin_sha256: "0".repeat(64),
             now_ms: 1,
             max_revocation_age_ms: PROFILE_MAX_REVOCATION_AGE_MS,
-        };
-        // Validate forced transport before touching the configured provider.
-        // The provisional token source reports no enforcing kernel backend.
-        self.selector
-            .validate(&binding, None)
-            .map_err(map_forced_fault)?;
-        let payload = crate::status_broker::StatusSnapshotProvider::snapshot(&self.provider)?
-            .flags_v1
-            .clone();
-        let delivered = self
-            .selector
-            .read(&binding, None, &payload)
-            .map_err(map_forced_fault)?;
-        Ok(json!({"flags_v1": delivered}))
+        })
+    }
+
+    fn backend_token(
+        &self,
+        _: &crate::app_session::AppSessionContext,
+    ) -> Result<Option<BackendToken>, crate::broker::BrokerFault> {
+        Ok(None)
     }
 }
 
@@ -331,14 +300,6 @@ impl ForcedKernelStatusSelector {
         self.effects.status_payloads_delivered =
             self.effects.status_payloads_delivered.saturating_add(1);
         Ok(status_payload.to_vec())
-    }
-}
-
-#[cfg(feature = "qemu-smoke")]
-fn map_forced_fault(fault: ForcedKernelFault) -> crate::broker::BrokerFault {
-    match fault {
-        ForcedKernelFault::BackendUnavailable => crate::broker::BrokerFault::BackendUnavailable,
-        ForcedKernelFault::Denied => crate::broker::BrokerFault::Denied,
     }
 }
 
@@ -447,9 +408,16 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
             instance_continuity_authorized: true,
         }),
     };
-    let mut handler = QemuForcedStatusReadHandler::new();
+    let provider = QemuCountingStatusProvider::new();
+    let mut forced_status =
+        crate::forced_kernel_status_broker::ForcedKernelStatusBrokerService::with_provider(
+            QemuForcedStatusPolicy,
+            provider,
+            5_000,
+        )
+        .map_err(|_| "construct forced status service")?;
     let mut services = BrokerServices::new(&mut workloads, policy.clone(), &mut settings, policy)
-        .with_status_handler(&mut handler);
+        .with_status_handler(&mut forced_status);
     let request = crate::broker::BrokerRequest {
         protocol_version: 1,
         request_id: "forced-status-unavailable".into(),
@@ -493,8 +461,8 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
         serde_json::from_slice(&response_bytes).map_err(|_| "decode broker probe response")?;
     drop(services);
     if response["result"]["Err"] != "backend_unavailable"
-        || handler.effects() != &SessionEffects::default()
-        || handler.provider_calls() != 0
+        || forced_status.effects() != &SessionEffects::default()
+        || forced_status.provider().calls.get() != 0
     {
         return Err("broker StatusRead did not fail typed and empty before provider/effects");
     }

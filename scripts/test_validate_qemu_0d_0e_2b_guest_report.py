@@ -11,6 +11,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 VALIDATOR = ROOT / "scripts/validate-qemu-0d-0e-2b-guest-report.py"
 SOURCES = (
     "core/ozmad/src/model/forced_kernel_status.rs",
+    "core/ozmad/src/forced_kernel_status_broker.rs",
     "core/ozmad/src/model/mapping_bootstrap.rs",
     "core/ozmad/src/mapping_bootstrap_broker.rs",
     "core/ozmad/src/boot_integrity.rs",

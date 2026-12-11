@@ -38,19 +38,22 @@ or `unknown`, and state whether it is hard-enforced, best-effort, observed-only,
 or simulated. Never advertise a simulated adapter as a real authority or
 security boundary.
 
-## Delivery priority and scope freeze (2026-12-11)
+## Delivery priorities and parallel execution (2026-12-11)
 
 The project has broad development evidence. The bounded 2N QEMU profile and
 joined 3A/3B development slice have now passed; full qualification gates remain
-open. Stop starting new capability tracks, build families, storage providers,
-mesh slices, or model-only scaffolds until the following order is complete. A
-change that adds breadth without closing one of these items is out of scope for
-this phase.
-Maintenance, correctness fixes, and evidence repairs remain in scope.
+open. Prioritize the reference-path sequence below, while continuing independent
+project tracks in parallel toward end-to-end completion. A blocker applies to the
+dependent gate and its claims; it must not stall unrelated or transitive work.
+Use provisional kernel/image inputs where needed, and keep development evidence
+separate from qualification. Maintenance, correctness fixes, and evidence repairs
+remain in scope.
 
 1. **Keep the pipeline green.** Hosted run `48681172159` passed on commit
    `414a8e8`, including Core/QEMU, native Windows and macOS SDK, and family SDK
-   jobs. Keep regressions from blocking the next execution stages.
+   jobs. Run `48689949994` for `7d72a73` is still in progress; record its final
+   result before calling the current branch green. Keep regressions from blocking
+   the next execution stages.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
@@ -67,14 +70,23 @@ Maintenance, correctness fixes, and evidence repairs remain in scope.
    2C Windows broker slice now have hosted executable evidence and retained
    reports. Their production qualification and remaining contract cases stay
    open.
-5. **Advance 2B forced-kernel session integration next.** Exercise selection
-   through the existing QEMU/CI path with provisional inputs. When no enforcing
-   kernel transport is available, require typed `backend_unavailable`, zero
-   status payload, and no userspace fallback. Exact kernel/QUIC inputs, pin and
-   revocation authorities, and trust-profile enforcement remain qualification
-   requirements; model-only selection is not a 2B pass.
-6. **Resume breadth.** Only after the required reference gates close may new FS,
-   family, mesh, storage, or adapter work start.
+5. **Advance 2B forced-kernel session integration next.** Continue through the
+   existing QEMU/CI path using any reproducible provisional kernel/image inputs.
+   Exercise the pinned development QUIC candidate and real peer cases where
+   possible; where no enforcing backend is selected, require typed
+   `backend_unavailable`, zero status payload, and no userspace fallback.
+   Production kernel provenance, pin and revocation authorities, and enforced
+   trust policy remain qualification requirements, not prerequisites for
+   development integration. A local QEMU loopback run now passes the candidate
+   handshake and stream/datagram suite (details and digest in the [2B task
+   evidence](reference-build-tasks.md)); next
+   bind those inputs and results into the repeatable QEMU/CI lane, then exercise
+   separate endpoints and role swap.
+   Model-only selection is not a 2B pass.
+6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
+   and adapter work may proceed with provisional or simulated dependencies. Keep
+   their own evidence and qualification boundaries explicit; only work that
+   depends on a specific reference gate waits for that gate.
 
 ### 2N closure boundary
 
@@ -654,8 +666,8 @@ synthetic appraisal/authority and physical durability remain unqualified.
   crosses `serve_one` framing and composed `BrokerServices` dispatch over a
   Unix socket pair; the authorizer and channel inputs remain synthetic. The
   local QEMU run used `/boot/vmlinuz-6.8.0-155-generic` provisionally; its
-  closed report is `/tmp/ozmaos-0d-0e-2b-broker-wire-provider-2026-12-11/0d-0e-2b-guest-report.json`
-  (SHA-256 `03891642a24cb1cfd06c6a628a39ee11535c3e93d4e218fbda80c7b34a02a680`).
+  closed report is `/tmp/ozmaos-0d-0e-2b-forced-service-2026-12-11/0d-0e-2b-guest-report.json`
+  (SHA-256 `4df5db16879bcd191ad5d9ef266fc4e7d3b645dc7f14955e59a7591010bde940`).
   Four report-validator tests, broker-fault contract validation, Rust checks,
   and shell syntax validation pass. The C ABI maps this typed Rust fault to its
   existing `UNAVAILABLE` status. This is synthetic wire/dispatch evidence,

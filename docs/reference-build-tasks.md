@@ -24,7 +24,8 @@ by 2N. They are not prerequisites for the local dashboard slice, and no profile
 may assume local storage unless it declares that requirement.
 
 At task start, check prerequisites and record one of `ready`, `blocked` (with
-owner/dependency), or `passed`. Stop at blockers; do not replace a missing
+owner/dependency), or `passed`. Stop the blocked gate at its blocker; continue
+independent and transitive work with provisional inputs. Do not replace a missing
 security check with a skip or fallback. Every result includes exact host/guest
 versions, command, source revision, input fixture, artifact digest, expected and
 actual outcome, and retained evidence. Distinguish `model-tested`,
@@ -47,12 +48,12 @@ canonical SDK profile and [object-storage profile](https://github.com/ozmalabs/o
 for filesystem/object semantics. The old submodule gitlink may not contain this
 contract; pin/update it only through a reviewed Ozma dependency change. The
 2026-12-09 recheck below passes 0A contract/vector consumption. 1A/1B/2C still
-require provider, carrier or host qualification as detailed in the gate table. No
-linux-next commit/config,
-matching kernel QUIC module/helper, module signing pipeline, or QEMU Core image
-pipeline has been selected. Create owning issues and record URLs/revisions
-first. Recheck this list at each task start; do not report plan rows as executed
-merely because fixtures were written.
+require provider, carrier or host qualification as detailed in the gate table. No production-qualified kernel/QUIC tuple, trust policy, module-signing
+pipeline, or QEMU Core image pipeline has been selected. A pinned external QUIC
+candidate is under provisional QEMU development evaluation; it does not replace
+production provenance or security qualification. Record owning issues and
+revisions as they are selected. Recheck this list at each task start; do
+not report plan rows as executed merely because fixtures were written.
 
 **Recheck (2026-12-09): provisional development lane is active; qualification
 remains separate.** The initial repository audit at `0c38113` found the local
@@ -739,7 +740,7 @@ deferred claim.
 | ID | Owner / prerequisite | Deliverable and exact exit oracle |
 |---|---|---|
 | **0A — Consume canonical portable app contract** | SDK draft merged; pin canonical SDK snapshot | Bind this plan to the exact SDK commit/fixture digest. Do not fork the schema or invent settings namespace/delete semantics. Validate shared envelope vectors, then keep native-provider and host-security qualification as separate gates. Compact transport binding is not implied by `org.ozma.portable-app/1`. |
-| **0B — Kernel/image feasibility & trust profile** | Ozma transport + kernel/image owners | Record exact retrievable linux-next source URL, commit and hashes; patches; toolchain/container; config; UAPI; module/helper revisions; module signer/trust policy; update owner/cadence; and trust profile above. Test peer must support both endpoint roles. Prove forced-kernel selection fails closed if unsupported. Any pin/TLS/ALPN/revocation requirement without an enforcing adapter blocks 2K/2B; no user-space result substitutes. Retain build provenance and profile vectors. |
+| **0B — Kernel/image feasibility & trust profile** | Ozma transport + kernel/image owners | For development, use any reproducible provisional kernel/image/module/helper inputs to exercise the integration path and fail-closed behavior. For production qualification, record the exact retrievable kernel source URL, commit and hashes; patches; toolchain/container; config; UAPI; module/helper revisions; signer/trust policy; update owner/cadence; and trust profile above. Test peers must support both endpoint roles. Any pin/TLS/ALPN/revocation requirement without an enforcing adapter blocks a qualified 2B pass; no user-space result substitutes for that evidence. Retain build provenance and profile vectors. |
 | **0C — Consume generation-management contract** | SDK `0dfbc50`; workload broker and storage/backend owners | Pin generation-management contract, infrastructure profile and handoff vector by exact SDK commit/digest. Map operations to authenticated caller/binding scope and recoverable receipts; test replay, conflicting ID reuse, stale generation, lost reply/inspect and uncertain history. Prepared/released receipts do not prove ownership, fencing, I/O drain, reassignment or deletion; prove backend effects separately. SDK model vectors do not qualify a provider. |
 | **0D — Consume mapping bootstrap and transport graph** | SDK `0dfbc50`; transport owner | Pin mapping-bootstrap-v1 prose, transport-graph profile, byte-vector source and SDK commit. Select one immutable mapping descriptor. Prove the carrier is a fresh authenticated ordered/reliable bidirectional channel bound to attachment, service instance and caller. Test bounds, turns, timeout/EOF, mismatch and no payload before READY. This does not grant service authority or qualify data-plane delivery, peer-trust enforcement, or kernel QUIC. |
 | **0E — Consume boot-integrity evidence contract** | SDK `0dfbc50`; boot/image owner and trust-provider owner | Pin SDK commit `0dfbc50` (bytes unchanged from `5a99252`), schema and golden-vector digest. The local model-only producer now serializes a checked `AppraisedBoot` into the claim shape with explicit context and active generation evidence coverage. Still implement independent evidence-provider binding: subject/boot incarnation, current active versus trial/fallback generations, signer/digest, revocation freshness, Control revisions and transition receipts. Structural checks do not cryptographically appraise evidence. Test that self-report, stale/revoked evidence, trial-vs-active confusion, untrusted verifier/policy, uncertain transitions and unknown mode do not satisfy protected-mode Control. |
@@ -750,33 +751,58 @@ deferred claim.
 | **1E — Mode transition and data-duty model** | 0E; Control/data-lifecycle owner | The test-only [1E vectors](test-vectors/1e-mode-transition-model.md) are local `model-tested` progress. Use `transitions[]` fields `kind/from/to/base/status/requester/approval/decision/policies/receipts/duties`. Test mode change and image activation separately; reject no-op, stale-base and self-authorized transitions. Apply the pinned checker's transition-status and data-duty consistency rules; do not treat a structurally consistent record as proof that Control enforced the transition or that duty evidence is authentic. Model policy requiring local mode change, allowing retention/re-sealing, and denying. No global wipe is hard-coded. Returning to protected requires fresh appraised generation evidence, not a mode flag. The checker validates record consistency only; it is not the transition enforcer or cryptographic evidence verifier. |
 | **2A — Bootable, recoverable QEMU Core** | Image owner, reproducible inputs, guest boot layout and test signer ready | Passed at `guest-tested` in the provisional QEMU OVMF Secure Boot profile. The retained run builds and verifies signed A/B and recovery UKIs, boots each with `SecureBoot=1`, and proves firmware `Access Denied` for wrong-signer and tampered images. The test harness selects each ESP manually; durable update selection/rollback remains the separate 3A matrix. This gate and 3A can run without kernel QUIC. |
 | **2N — UEFI HTTPS boot and network install** | 2A for the signed image; 0E for appraisal; a firmware/CA trust profile; profile declaration of boot source, state store and offline behavior | Serve a signed UKI to UEFI HTTP Boot over HTTPS. Prove firmware fetches and executes it with Secure Boot enabled; unsigned/wrong-signer images are rejected before guest init; the declared HTTPS CA/hostname/redirect policy is enforced, or the profile records that the firmware cannot enforce it and does not claim confidentiality. Boot with no local disk and use only the declared state store. Test server unavailable, malformed/oversized image, and replay of an older signed generation: reject it only with a trusted monotonic counter/freshness source, otherwise report anti-rollback unsupported. Network install separately: a signed installer writes and verifies A/B on an empty disk, then local boot selects the installed generation. QEMU firmware evidence is guest-tested; physical firmware is a separate qualification. See [network boot and installation](network-boot-and-install.md). |
-| **2K — Kernel-enabled QEMU image** | 2A and 0B must pass | Build signed Core generation with exact kernel/module/helper tuple. Verify source/build hashes, booted generation, signature and signer enforcement. Negative install: unsigned, wrong-signer and ABI-mismatched module rejected. Socket-open check proves availability only, not transport/security qualification. If image pipeline or signing policy is not available, mark blocked. |
+| **2K — Kernel-enabled QEMU image** | 2A plus any reproducible provisional kernel/module/helper tuple for development; 0B production provenance and trust policy are needed only for qualification | Build a development Core generation with the selected provisional tuple and retain its source/artifact hashes, booted generation, and observed module behavior. Exercise unsigned, wrong-signer, and ABI-mismatch rejection when the development image supports those checks. Socket-open or module-load success proves availability only, not transport/security qualification. Keep production signer policy and the exact production tuple as qualification work; missing production inputs do not block provisional image integration. |
 
 The local bounded module probe is supporting development evidence only. Its
 negative case changes the `module_layout` symbol CRC and demonstrates that the
 tested kernel rejects that module. It does not prove a general ABI compatibility
 matrix, module signing or signer policy, Secure Boot module trust, kernel QUIC,
-UAPI compatibility, or transport behavior. Keep the 2K gate pending until its
-selected signed kernel/module/helper tuple and policy tests are available.
-| **2B — Forced-kernel trust/session gate** | 0B, 0D, 1A, 2K; trust-profile test peers available | In guest, run dashboard status profile with kernel QUIC forced on Core and userspace peer, then swap roles. First establish that the selected carrier supplies the fresh authenticated, ordered, reliable, bidirectional channel required by mapping bootstrap and binds attachment, service instance and caller scope. Correlate each test connection with runtime socket/backend evidence; fail if fallback or proxy handled it. Exercise stream/datagram delivery semantics separately from the bootstrap control exchange. Wrong pin, wrong identity, wrong service/caller binding, revoked peer, stale revocation, unauthorized subscription, wrong mapping digest/profile and unavailable kernel each produce expected denial and **zero delivered status payloads**. Record the selected descriptor digest, four bootstrap records, backend evidence and helper/UAPI digests. No generic echo-only pass. Portable-app conformance (0A) supplies app identity/capability context only; mapping negotiation does not grant service authority; generation-management receipts (0C) do not qualify transport. |
+UAPI compatibility, or transport behavior. Continue 2K development with a
+provisional tuple; qualify the selected production tuple and policy separately.
+| **2B — Forced-kernel trust/session gate** | Development integration: 0D/1A fixtures plus reproducible provisional inputs and test peers. Qualified pass: 0B provenance/trust evidence and enforcing backend. | In guest, run dashboard status profile with kernel QUIC forced on Core and userspace peer, then swap roles. First establish that the selected carrier supplies the fresh authenticated, ordered, reliable, bidirectional channel required by mapping bootstrap and binds attachment, service instance and caller scope. Correlate each test connection with runtime socket/backend evidence; fail if fallback or proxy handled it. Exercise stream/datagram delivery semantics separately from the bootstrap control exchange. Wrong pin, wrong identity, wrong service/caller binding, revoked peer, stale revocation, unauthorized subscription, wrong mapping digest/profile and unavailable kernel each produce expected denial and **zero delivered status payloads**. Record the selected descriptor digest, four bootstrap records, backend evidence and helper/UAPI digests. No generic echo-only pass. Portable-app conformance (0A) supplies app identity/capability context only; mapping negotiation does not grant service authority; generation-management receipts (0C) do not qualify transport. |
 | **2C — Windows 11 native provider; macOS host is a separate sequence** | Canonical SDK draft, 1B; pin OS version and settings backend before each host run | Build the same app source/manifest on each named host. Run all portable-app fixture cases: authenticated context, required/optional capability negotiation, settings commit/reopen/lost-reply lookup, bounded log/drop report and typed denial. Run compact binding/packet schedule only against its separately pinned SDK transport contract, not as part of `portable-app/1`. Record exact settings backend/API and only the tested crash model. Process termination cannot support a power-loss claim. Hosted run `48586321326` passed the configured native Windows pipe/client and Dashboard smoke plus the macOS Unix-provider C fake-broker smoke. These transport tests do not establish authenticated host authority or settings-backend conformance. |
 | **3A — Trial update/recovery matrix** | 1B, 0C, 1D, 2A; A/B layout, signing keys, recovery medium and offline policy decided | The local, synthetic [3A model vectors](test-vectors/3a-trial-rollback-model.md) now bound write receipts to 4,096, values to 1 MiB, and IDs to 256 bytes; exact replay still works at capacity and new writes fail before mutation. A fresh provisional QEMU run passed seed A, interrupted B, fallback A with receipt recovery, and manual recovery with reopened synthetic rejection. Closed report: `/tmp/ozmaos-bootcount-next-2026-12-11-60s/bootcount-trial-report.json` (SHA-256 `bfbe2c19bac4a05ca6617a16be4566c1a46dd43789ae5949231d23122c079909`). Image-recovery conformance verified 2A, both 3A bundles, provisional 2K and nine model selectors; report `/tmp/ozmaos-image-recovery-conformance-3a-write-bounds.json` (SHA-256 `1bfe32b21bd15fbb9871657ee20342fd40508d6ad641f29024e6fad4567a7bcd`). These are development-only model/guest results, not task completion. Full task: name boot slots A/B, durable journal records and every persistence boundary. For every boundary inject power-loss simulation before/after write+flush; record booted slot, verifier decision, data integrity and recovery path. Cover authority outage, candidate B approved, A revoked, fallback A still permitted, and neither permitted. Exercise receipt inspection after lost update/handoff replies; uncertainty must not trigger a second owner or broaden the measurement allowlist. Apply 0C's receipt rule only to generation-management mutations; settings receipt recovery follows the app-instance scope and continuity rules in 1B. Expected: boot only a currently permitted generation; if none, signed recovery while preserving ciphertext. QEMU is crash simulation, not hardware power-cut proof. |
 | **3B — End-to-end reference slice** | 0C, 0D, 0E, 1A–1E, 2A, 2K, 2B, 2C, 3A; real fencing backend only if shared storage is claimed | Seed setting `revision=r1,value=0x05`. Stage signed B; before image promotion, commit `r2/0x06` during trial and lose the reply. With fallback A permitted, require A booted and `r2/0x06` readable. Recover the original receipt only under an authorized same-instance continuity binding; otherwise retain `outcome_uncertain` and do not retry. Publish an SDK boot-integrity claim whose active generation is A after rollback, and preserve the failed activation/rollback transition with its reason; do not invent generation roles beyond the schema. The structural checker is not the appraiser. Require mode and generation appraisal under current Control before relying on protected status, keep the user vault locked, and require a fresh forced-kernel session passing 2B. If any claim or effect is uncertain, do not launch a replacement owner. When kernel transport is unavailable, expect typed `backend_unavailable`, **zero status payload**, no userspace fallback. If only fake fencing ran, label result `model-tested`, omit shared-volume support claim, and block shared storage promotion. Retain all child artifacts and one pass/blocked matrix. |
 
 The current 2B intermediate evidence includes a test-only synthetic carrier
-model and a provisional QEMU guest probe. The guest exercises mapping-bootstrap
-control records, signed test boot evidence and claim production. It now also
-sends a `StatusRead` through `serve_one` and composed `BrokerServices` with
-forced mode selected and no kernel token. The wire response contains typed
-`backend_unavailable`, no status result payload, zero session effects, and zero
-provider/fallback calls. Report
-`/tmp/ozmaos-0d-0e-2b-broker-wire-provider-2026-12-11/0d-0e-2b-guest-report.json`
-(SHA-256 `03891642a24cb1cfd06c6a628a39ee11535c3e93d4e218fbda80c7b34a02a680`)
+model and a provisional QEMU guest probe. Separately, the external experimental
+kernel QUIC candidate at
+[`lxin/quic@a8132140d1544fa3a9a0f14081153dda53a5b7d8`](https://github.com/lxin/quic/tree/a8132140d1544fa3a9a0f14081153dda53a5b7d8)
+built against local Linux 6.8.0-151 headers. Its UAPI SHA-256 is
+`d3bcb918aed140554561a9f4a2c204c107904b6726229706fadf0af46b6e7d36`; the
+built module SHA-256 is
+`760776abefa305843bfd35f86cfcfcb74bcaf35037c61d569534c4029d1d0b8c`. The
+module loads in a development QEMU guest after its UDP tunnel dependencies. A
+same-guest loopback run completed the candidate client/server handshake and all
+`func_test` stream and datagram cases under QEMU 8.2.2 TCG on Linux
+6.8.0-151-generic (kernel SHA-256
+`fc6f2a37b8dafff46ac1ff66361503b1f6eeab0e2df680447299235b7d6453be`). The
+closed console log is
+`/tmp/ozmaos-quic-module-boot/quic-peer-test-qemu.log` (SHA-256
+`dbd4447d292dbef9e6607108e32edf04c0cb318b8a832200acba7f8095684e3d`); the
+initramfs SHA-256 is
+`b24aa01e353d15a333a80167a841cd83e47ac395334da79f344ff84bd228db1c`. The
+`libquic.so.1.0.0` helper SHA-256 is
+`997f9377bfc1027e90d093d40eed694f9463962d5c155c9224a07a0e458c882b`; the
+`func_test` binary SHA-256 is
+`e02aa79e628fef8d37a6b1e8873168ff4427f07a18a4e24acdb037fac3359743`. This
+proves provisional same-guest loopback behavior with a PSK fixture only.
+Separate endpoints, role swap, production peer trust, broker StatusRead
+correlation, and production provenance remain open. The unsigned out-of-tree
+module taints the test kernel; the candidate is not a production selection or
+qualification.
+
+The guest also exercises mapping-bootstrap control records and signed test boot
+evidence, then sends a `StatusRead` through `serve_one` and composed
+`BrokerServices` with forced mode selected and no kernel token. The wire
+response contains typed `backend_unavailable`, no status result payload, zero
+session effects, and zero provider/fallback calls. Report
+`/tmp/ozmaos-0d-0e-2b-forced-service-2026-12-11/0d-0e-2b-guest-report.json`
+(SHA-256 `4df5db16879bcd191ad5d9ef266fc4e7d3b645dc7f14955e59a7591010bde940`)
 explicitly says `qualification=none`. This uses a synthetic authorizer and
 channel inputs; it does not pass or qualify 2B. An authenticated listener,
-production kernel QUIC backend, independent boot authority, pin/revocation
-authority, role swap, runtime connection correlation, and transport
-stream/datagram evidence remain absent.
+independent boot authority, pin/revocation authority, role swap, runtime
+connection correlation, and production transport trust remain open.
 
 ### Instance recovery cases (1B and 2C)
 
