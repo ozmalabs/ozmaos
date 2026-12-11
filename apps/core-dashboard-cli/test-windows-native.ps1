@@ -187,7 +187,7 @@ try {
       'settings-commit-reopen', 'lost-reply-receipt-lookup-and-exact-retry',
       'bounded-log-quota-and-drop-report', 'typed-denial', 'child-exit-session-revocation'
     )
-    open_contract_cases = @('host-process-restart-settings-recovery', 'power-loss-durability', 'process-tree-containment-and-mutation', 'general-storage-capability-adapter', 'compact-binding-packet-schedule')
+    open_contract_cases = @('host-process-restart-settings-recovery', 'host-restart-instance-continuity-policy', 'host-restart-different-instance-receipt-denial', 'power-loss-durability', 'process-tree-containment-and-mutation', 'general-storage-capability-adapter', 'compact-binding-packet-schedule')
     native_windows_qualification = $false
     production_authority_claim = $false
     app_sha256 = Get-Sha256Hex $Dashboard

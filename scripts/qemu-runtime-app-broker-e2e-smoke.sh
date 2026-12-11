@@ -26,6 +26,15 @@ MEMORY="${OZMA_QEMU_MEMORY:-1024}"
 CPUS="${OZMA_QEMU_CPUS:-2}"
 CANDIDATE=""
 if [[ "$#" -eq 5 ]]; then CANDIDATE="$(realpath "$5")"; fi
+NEGATIVE_CASE="${OZMA_2B_APP_STATUS_CASE:-}"
+if [[ -n "$NEGATIVE_CASE" && -z "$CANDIDATE" ]]; then
+  echo '2B negative status cases require the candidate bundle' >&2
+  exit 2
+fi
+if [[ -n "$NEGATIVE_CASE" && ! "$NEGATIVE_CASE" =~ ^(wrong-pin|revoked-pin|stale-policy|unauthorized-profile)$ ]]; then
+  echo "unsupported OZMA_2B_APP_STATUS_CASE: $NEGATIVE_CASE" >&2
+  exit 2
+fi
 
 [[ "$BOOT_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo 'OZMA_QEMU_BOOT_SECONDS must be positive.' >&2; exit 2; }
 command -v "$QEMU" >/dev/null || { echo "missing QEMU executable: $QEMU" >&2; exit 2; }
@@ -188,13 +197,33 @@ if [[ -n "$CANDIDATE" ]]; then
   chmod 0644 "$ROOTFS/etc/ssl/certs/ca-certificates.crt"
   PIN="$(openssl x509 -in "$WORK/2b-server-cert.pem" -pubkey -noout | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')"
   NOW_MS="$(date +%s%3N)"
+  POLICY_PIN="$PIN"
+  REVOKED_PINS='[]'
+  VALID_FROM_MS="$((NOW_MS-86400000))"
+  VALID_UNTIL_MS="$((NOW_MS+86400000))"
+  case "$NEGATIVE_CASE" in
+    wrong-pin)
+      if [[ "${PIN:0:1}" == 0 ]]; then POLICY_PIN="1${PIN:1}"; else POLICY_PIN="0${PIN:1}"; fi
+      ;;
+    revoked-pin) REVOKED_PINS="[\"$PIN\"]" ;;
+    stale-policy)
+      VALID_FROM_MS="$((NOW_MS-172800000))"
+      VALID_UNTIL_MS="$((NOW_MS-86400000))"
+      ;;
+  esac
   mkdir -p "$ROOTFS/etc/ozma" "$ROOTFS/lib/modules"
   cat > "$ROOTFS/etc/ozma/forced-kernel-status.json" <<'CONFIG'
 {"format":1,"mode":"kernel","policy_path":"/etc/ozma/kernel-quic-status.json"}
 CONFIG
   cat > "$ROOTFS/etc/ozma/kernel-quic-status.json" <<POLICY
-{"format":1,"classification":"development-only","qualification":"none","mode":"development-kernel-quic-status","endpoint_ipv4":"192.168.77.2","endpoint_port":4444,"profile":"org.ozma.indicators/1","service_id":"status-peer-development","trusted_peer_identity":"status-peer-development","trusted_server_name":"server.test","trusted_peer_pin_sha256":"$PIN","revocation":{"mode":"development-test-fixture","valid_from_ms":$((NOW_MS-86400000)),"valid_until_ms":$((NOW_MS+86400000)),"revoked_peer_pins_sha256":[]}}
+{"format":1,"classification":"development-only","qualification":"none","mode":"development-kernel-quic-status","endpoint_ipv4":"192.168.77.2","endpoint_port":4444,"profile":"org.ozma.indicators/1","service_id":"status-peer-development","trusted_peer_identity":"status-peer-development","trusted_server_name":"server.test","trusted_peer_pin_sha256":"$POLICY_PIN","revocation":{"mode":"development-test-fixture","valid_from_ms":$VALID_FROM_MS,"valid_until_ms":$VALID_UNTIL_MS,"revoked_peer_pins_sha256":$REVOKED_PINS}}
 POLICY
+  if [[ -n "$NEGATIVE_CASE" ]]; then
+    cat > "$ROOTFS/etc/ozma/2b-status-case.json" <<CASE
+{"format":1,"classification":"development-only","qualification":"none","case":"$NEGATIVE_CASE"}
+CASE
+    chmod 0600 "$ROOTFS/etc/ozma/2b-status-case.json"
+  fi
   chmod 0600 "$ROOTFS/etc/ozma/forced-kernel-status.json" "$ROOTFS/etc/ozma/kernel-quic-status.json"
   module_root="/lib/modules/$KERNEL_RELEASE"
   for module in e1000 udp_tunnel ip6_udp_tunnel; do
@@ -212,6 +241,9 @@ POLICY
   install -m 0644 "$WORK/2b-server-cert.pem" "$WORK/peer-root/server-cert.pem"
   install -m 0644 "$WORK/2b-server-key.pem" "$WORK/peer-root/server-key.pem"
   install -m 0644 "$ROOTFS/e1000.ko" "$WORK/peer-root/e1000.ko"
+  if [[ -n "$NEGATIVE_CASE" ]]; then
+    printf '%s\n' "$NEGATIVE_CASE" > "$WORK/peer-root/negative-case"
+  fi
   cat > "$WORK/peer-root/init" <<'PEERINIT'
 #!/bin/sh
 /bin/busybox mount -t proc proc /proc
@@ -221,7 +253,12 @@ POLICY
 /bin/busybox ifconfig eth0 192.168.77.2 netmask 255.255.255.0 up || exit 12
 /bin/busybox sleep 2
 echo status_peer_network_configured=passed
-OZMA_STATUS_MAX_REQUESTS=3 OZMA_STATUS_FLAGS_V1=5 /status-server
+if [ -f /negative-case ]; then NEGATIVE_CASE="$(/bin/busybox cat /negative-case)"; else NEGATIVE_CASE=""; fi
+case "$NEGATIVE_CASE" in
+  wrong-pin|revoked-pin|stale-policy) OZMA_STATUS_EXPECT_NO_REQUEST=1 /status-server ;;
+  unauthorized-profile) OZMA_STATUS_EXPECT_NO_CONNECTION=1 /status-server ;;
+  *) OZMA_STATUS_MAX_REQUESTS=3 OZMA_STATUS_FLAGS_V1=5 /status-server ;;
+esac
 rc=$?
 echo status_peer_server_rc=$rc
 /bin/busybox poweroff -f
@@ -369,7 +406,7 @@ DASHBOARD_ENVELOPE="$WORK/dashboard-cli-envelope.json"
 DASHBOARD_SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$DASHBOARD_MANIFEST" "$DASHBOARD_APP" "$KEY" "$DASHBOARD_ENVELOPE")"
 grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$DASHBOARD_SIGN_OUTPUT"
 
-python3 - "$ROOTFS/etc/ozma/apps-v1.json" "$PUBLIC_KEY" "$ENVELOPE" "$PEER_ENVELOPE" "$C_ABI_ENVELOPE" "$C_ABI_SETTINGS_ENVELOPE" "$DASHBOARD_ENVELOPE" <<'PY'
+python3 - "$ROOTFS/etc/ozma/apps-v1.json" "$PUBLIC_KEY" "$ENVELOPE" "$PEER_ENVELOPE" "$C_ABI_ENVELOPE" "$C_ABI_SETTINGS_ENVELOPE" "$DASHBOARD_ENVELOPE" "$NEGATIVE_CASE" <<'PY'
 import json
 import pathlib
 import sys
@@ -381,6 +418,7 @@ peer_envelope = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8")
 c_abi_envelope = json.loads(pathlib.Path(sys.argv[5]).read_text(encoding="utf-8"))
 settings_envelope = json.loads(pathlib.Path(sys.argv[6]).read_text(encoding="utf-8"))
 dashboard_envelope = json.loads(pathlib.Path(sys.argv[7]).read_text(encoding="utf-8"))
+negative_case = sys.argv[8]
 catalog = {
     "format": 1,
     "signer_public_key_hex": public_key,
@@ -397,7 +435,7 @@ catalog = {
         "app_id": "org.ozmaos.qemu-broker-e2e",
         "executable": "/bin/qemu-runtime-app-broker-e2e",
         "executable_sha256": "".join(f"{byte:02x}" for byte in envelope["executable_sha256"]),
-        "arguments": [],
+        "arguments": ["status-negative", negative_case] if negative_case else [],
         "environment": {},
         "manifest": envelope,
         "allowed_operations": ["health", "status_read", "settings_get", "settings_put", "ozma_fs_get", "ozma_fs_put", "ozma_fs_open", "ozma_fs_read", "ozma_fs_renew", "ozma_fs_release", "ozma_fs_snapshot", "ozma_fs_committed_feed", "ozma_fs_index_query", "ozma_fs_observe", "ozma_fs_warm", "ozma_fs_residency_read", "ozma_fs_residency_renew", "ozma_fs_session_open", "ozma_fs_session_join", "ozma_fs_session_propose", "ozma_fs_session_observe", "ozma_fs_session_observe_payloads", "ozma_fs_session_revoke", "ozma_fs_session_close", "ozma_log_append", "ozma_log_tail", "ozma_log_export"],
@@ -419,7 +457,7 @@ catalog = {
         "environment": {},
         "owner": "owner:qemu-cabi-status",
         "app_instance": "org.ozmaos.qemu-cabi-status.initramfs",
-        "autostart": True,
+        "autostart": not negative_case,
     }, {
         "app_id": "org.ozmaos.qemu-cabi-settings",
         "executable": "/bin/ozmaos-cabi-settings",
@@ -451,7 +489,7 @@ catalog = {
             "limits": {"max_value_bytes": 4096, "max_total_bytes": 8192},
             "instance_continuity_authorized": False,
         },
-        "autostart": True,
+        "autostart": not negative_case,
     }, {
         "app_id": "org.ozmaos.qemu-broker-e2e-peer",
         "executable": "/bin/qemu-runtime-app-broker-e2e",
@@ -513,15 +551,27 @@ echo 'ozmaos-dev-initramfs: starting ozmad (development image)'
   tries=0
   while [ "$tries" -lt 20 ]; do
     if /bin/busybox test -f /tmp/ozmafs-broker-e2e-passed && \
-       /bin/busybox test -f /tmp/ozmaos-cabi-status-passed && \
        /bin/busybox test -f /tmp/ozmaos-cabi-settings-passed && \
-       /bin/busybox test -f /tmp/ozmaos-dashboard-cli-passed && \
-       { [ ! -f /etc/ozma/forced-kernel-status.json ] || /bin/busybox test -f /tmp/ozmaos-2b-app-status-delivered; }; then
-      echo 'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
+       { [ -f /etc/ozma/2b-status-case.json ] || { \
+           /bin/busybox test -f /tmp/ozmaos-cabi-status-passed && \
+           /bin/busybox test -f /tmp/ozmaos-dashboard-cli-passed && \
+           { [ ! -f /etc/ozma/forced-kernel-status.json ] || /bin/busybox test -f /tmp/ozmaos-2b-app-status-delivered; }; \
+         }; } && \
+       { [ ! -f /etc/ozma/2b-status-case.json ] || /bin/busybox test -f /tmp/ozmaos-2b-app-status-denied; }; then
+      if [ -f /etc/ozma/2b-status-case.json ]; then
+        echo -n 'ozmaos-2b-app-status-denied '
+        /bin/busybox cat /tmp/ozmaos-2b-app-status-denied
+      else
+        echo 'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
+      fi
       echo 'ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed'
-      echo 'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
-      echo 'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
-      if [ -f /etc/ozma/forced-kernel-status.json ]; then
+      if [ ! -f /etc/ozma/2b-status-case.json ]; then
+        echo 'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
+        echo 'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
+      else
+        echo 'ozmaos-app-e2e: status denial, settings, OzmaFS and FS7 checks passed'
+      fi
+      if [ -f /etc/ozma/forced-kernel-status.json ] && [ ! -f /etc/ozma/2b-status-case.json ]; then
         echo -n 'ozmaos-2b-app-status-delivered '
         /bin/busybox cat /tmp/ozmaos-2b-app-status-delivered
       fi
@@ -553,8 +603,23 @@ if [ -f /etc/ozma/forced-kernel-status.json ]; then
   /bin/busybox insmod /e1000.ko || exit 21
   /bin/busybox ifconfig eth0 192.168.77.1 netmask 255.255.255.0 up || exit 22
   /bin/busybox sleep 2
-  /bin/busybox ping -c 1 -W 5 192.168.77.2 || { echo '2B status peer ping failed'; exit 26; }
-  echo '2B status peer ping passed'
+  peer_ping_passed=0
+  for attempt in 1 2 3 4 5; do
+    if /bin/busybox ping -c 1 -W 1 192.168.77.2; then
+      echo "2B status peer ping passed attempt=$attempt"
+      peer_ping_passed=1
+      break
+    fi
+    /bin/busybox sleep 1
+  done
+  if [ "$peer_ping_passed" -ne 1 ]; then
+    if [ -f /etc/ozma/2b-status-case.json ]; then
+      echo '2B status peer ping readiness=not_observed attempts=5'
+    else
+      echo '2B status peer ping failed after 5 attempts'
+      exit 26
+    fi
+  fi
   /bin/busybox insmod /udp_tunnel.ko || exit 23
   /bin/busybox insmod /ip6_udp_tunnel.ko || exit 24
   /bin/busybox insmod /quic.ko || exit 25
@@ -603,6 +668,12 @@ if [[ -n "$CANDIDATE" ]]; then
     sleep .1
   done
   grep -Fq status_peer_listening=passed "$OUT/2b-status-peer-qemu.log" || { echo '2B status peer did not start' >&2; exit 1; }
+  for _ in $(seq 1 100); do
+    grep -Fq 'eth0 NIC Link is Up' "$OUT/2b-status-peer-qemu.log" && break
+    kill -0 "$PEER_PID" 2>/dev/null || { cat "$OUT/2b-status-peer-qemu.log" >&2; exit 1; }
+    sleep .1
+  done
+  grep -Fq 'eth0 NIC Link is Up' "$OUT/2b-status-peer-qemu.log" || { echo '2B status peer network link did not become ready' >&2; exit 1; }
   QEMU_NET_ARGS=(-netdev "socket,id=peer,connect=127.0.0.1:$PEER_PORT" -device e1000,netdev=peer,mac=52:54:00:12:34:01)
 fi
 set +e
@@ -626,22 +697,63 @@ if [[ "$QEMU_STATUS" -ne 124 ]]; then
 fi
 markers=(
   'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozmaos.qemu-broker-e2e'
-  'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozmaos.qemu-cabi-status'
   'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozmaos.qemu-cabi-settings'
-  'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozma.core-dashboard-cli'
-  'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
   'ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed'
-  'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
-  'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
 )
+if [[ -z "$NEGATIVE_CASE" ]]; then
+  markers+=(
+    'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozmaos.qemu-cabi-status'
+    'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozma.core-dashboard-cli'
+    'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
+    'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
+    'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
+  )
+else
+  markers+=(
+    'ozmaos-app-e2e: status denial, settings, OzmaFS and FS7 checks passed'
+    "ozmaos-2b-app-status-denied case=$NEGATIVE_CASE"
+  )
+fi
 for marker in "${markers[@]}"; do
   grep -Fq "$marker" "$QEMU_LOG" || { echo "guest log missing marker: $marker" >&2; cat "$QEMU_LOG" >&2; exit 1; }
 done
 if [[ -n "$CANDIDATE" ]]; then
-  grep -Fq 'ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19' "$QEMU_LOG" || { echo 'catalog-authorized app did not log candidate peer sample' >&2; cat "$QEMU_LOG" >&2; exit 1; }
-  grep -Fq 'status_peer_handshake=passed' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer handshake missing' >&2; exit 1; }
-  grep -Fq 'status_peer_request_validated=passed' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer request missing' >&2; exit 1; }
-  grep -Fq 'status_peer_response_sent=passed' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer response missing' >&2; exit 1; }
+  if [[ -z "$NEGATIVE_CASE" ]]; then
+    grep -Fq 'ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19' "$QEMU_LOG" || { echo 'catalog-authorized app did not log candidate peer sample' >&2; cat "$QEMU_LOG" >&2; exit 1; }
+    grep -Fq 'status_peer_handshake=passed request_index=1' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer handshake missing' >&2; exit 1; }
+    grep -Fq 'status_peer_request_validated=passed request_index=1' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer request missing' >&2; exit 1; }
+    grep -Fq 'status_peer_response_sent=passed request_index=3' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer responses missing' >&2; exit 1; }
+  else
+    expected_fault=backend_unavailable
+    case "$NEGATIVE_CASE" in unauthorized-profile) expected_fault=denied ;; esac
+    grep -Fq "ozmaos-2b-app-status-denied case=$NEGATIVE_CASE fault=$expected_fault payload=none" "$QEMU_LOG" || { echo 'catalog-authorized app did not observe the expected empty denial' >&2; cat "$QEMU_LOG" >&2; exit 1; }
+    grep -Fq 'ozmad-broker: forced kernel status handler installed (development-only)' "$QEMU_LOG" || { echo 'forced kernel route was not installed' >&2; exit 1; }
+    grep -Fq 'ozmad-broker: forced kernel status selected; userspace fallback is disabled' "$QEMU_LOG" || { echo 'forced mode did not report fallback disabled' >&2; exit 1; }
+    if grep -Fq 'ozmad-broker: simulated status provider snapshot accessed by StatusRead request' "$QEMU_LOG"; then
+      echo 'userspace status provider was accessed in forced mode' >&2; exit 1
+    fi
+    if grep -Fq 'ozmaos-2b-app-status-delivered' "$QEMU_LOG" || grep -Fq 'status_peer_request_validated=' "$OUT/2b-status-peer-qemu.log" || grep -Fq 'status_peer_response_sent=' "$OUT/2b-status-peer-qemu.log"; then
+      echo 'negative 2B case delivered a status payload' >&2; exit 1
+    fi
+    case "$NEGATIVE_CASE" in
+      unauthorized-profile)
+        grep -Fq 'status_peer_no_connection=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'unauthorized profile reached the peer' >&2; exit 1; }
+        ;;
+      revoked-pin)
+        grep -Fq 'status_peer_handshake=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'revocation case did not authenticate the peer before denial' >&2; exit 1; }
+        grep -Fq 'kernel_quic_status_stage=authenticated_lease fault=BackendUnavailable' "$QEMU_LOG" || { echo 'revoked pin did not fail during authenticated lease issuance before token delivery' >&2; exit 1; }
+        grep -Fq 'status_peer_no_status_request=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'revoked peer received a StatusRead request' >&2; exit 1; }
+        ;;
+      wrong-pin)
+        if ! grep -Eq 'status_peer_(handshake_aborted=observed|handshake=passed)' "$OUT/2b-status-peer-qemu.log"; then echo 'wrong-pin peer attempt was not observed' >&2; exit 1; fi
+        grep -Fq 'status_peer_no_status_request=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'wrong-pin peer received a StatusRead request' >&2; exit 1; }
+        ;;
+      stale-policy)
+        grep -Fq 'status_peer_handshake=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'stale policy case did not authenticate the peer before denial' >&2; exit 1; }
+        grep -Fq 'status_peer_no_status_request=passed' "$OUT/2b-status-peer-qemu.log" || { echo 'stale policy peer received a StatusRead request' >&2; exit 1; }
+        ;;
+    esac
+  fi
   grep -Fq 'forced kernel status handler installed (development-only)' "$QEMU_LOG" || { echo 'runtime rejected or did not install root-owned forced status policy' >&2; cat "$QEMU_LOG" >&2; exit 1; }
   python3 - "$ROOTFS/etc/ozma/forced-kernel-status.json" "$ROOTFS/etc/ozma/kernel-quic-status.json" <<'PY'
 import json, os, pathlib, sys
@@ -658,7 +770,7 @@ PY
   sha256sum "$OUT/2b-status-peer-qemu.log" "$OUT/2b-peer-initramfs.cpio" "$ROOTFS/etc/ozma/forced-kernel-status.json" "$ROOTFS/etc/ozma/kernel-quic-status.json" "$ROOTFS/etc/ssl/certs/ca-certificates.crt" > "$OUT/2b-app-status-artifact-sha256.txt"
 fi
 
-python3 - "$OUT" "$KERNEL" "$OZMAD" "$BUSYBOX" "$APP" "$C_ABI_APP" "$C_ABI_SETTINGS_APP" "$QEMU" "$BOOT_SECONDS" "$QEMU_STATUS" "$RUNNER" "$MEMORY" "$CPUS" "$DASHBOARD_APP" "$CANDIDATE" "$ROOTFS" <<'PY'
+python3 - "$OUT" "$KERNEL" "$OZMAD" "$BUSYBOX" "$APP" "$C_ABI_APP" "$C_ABI_SETTINGS_APP" "$QEMU" "$BOOT_SECONDS" "$QEMU_STATUS" "$RUNNER" "$MEMORY" "$CPUS" "$DASHBOARD_APP" "$CANDIDATE" "$ROOTFS" "$NEGATIVE_CASE" <<'PY'
 import hashlib
 import json
 import os
@@ -673,6 +785,7 @@ memory, cpus = sys.argv[12:14]
 dashboard_app = pathlib.Path(sys.argv[14]).resolve()
 candidate = pathlib.Path(sys.argv[15]).resolve() if sys.argv[15] else None
 rootfs = pathlib.Path(sys.argv[16]).resolve()
+negative_case = sys.argv[17]
 
 def digest(path):
     h = hashlib.sha256()
@@ -788,27 +901,59 @@ report = {
     },
 }
 if candidate is not None:
-    report["forced_kernel_status"] = {
+    forced_status = {
         "evidence": "guest-tested",
         "classification": "development-only",
         "qualification": "none",
         "passed_gate": False,
         "runtime_session": "signed root-catalog-authorized app launched by ozmad; app-session context derived by broker",
         "runtime_path": "app Unix broker request -> catalog/session authorization -> ForcedKernelStatusBrokerService -> DevelopmentKernelQuicStatusSource -> candidate QUIC peer",
-        "status_sample": {"profile": "org.ozma.indicators/1", "generation": 7, "sequence": 19},
         "candidate_report_sha256": digest(candidate / "kernel-quic-candidate-report.json"),
         "candidate_bundle_validation": os.environ.get("OZMA_2B_CANDIDATE_VALIDATION", "not-validated-by-runner"),
         "peer_log_sha256": digest(out / "2b-status-peer-qemu.log"),
         "peer_initramfs_sha256": digest(out / "2b-peer-initramfs.cpio"),
         "guest_ca_bundle_sha256": digest(rootfs / "etc/ssl/certs/ca-certificates.crt"),
         "peer": "quic-go TLS 1.3 ozma-status/1; development test certificate and fixture revocation policy",
-        "limitations": [
+    }
+    if negative_case:
+        expected_fault = "denied" if negative_case == "unauthorized-profile" else "backend_unavailable"
+        peer_expectation = {
+            "unauthorized-profile": "no_connection",
+            "wrong-pin": "connection_attempted_no_status_stream",
+            "revoked-pin": "authenticated_handshake_no_status_stream",
+            "stale-policy": "authenticated_handshake_no_status_stream",
+        }[negative_case]
+        forced_status["negative_case"] = {
+            "case": negative_case,
+            "expected_typed_fault": expected_fault,
+            "failure_stage": {
+                "unauthorized-profile": "broker_profile_authorization",
+                "wrong-pin": "authenticated_lease",
+                "revoked-pin": "authenticated_lease",
+                "stale-policy": "authenticated_lease",
+            }[negative_case],
+            "payload_delivered": False,
+            "fallback_provider_accessed": False,
+            "network_ping_readiness": (
+                "passed" if "2B status peer ping passed attempt=" in log.read_text(encoding="utf-8", errors="replace")
+                else "not_observed"
+            ),
+            "peer_expectation": peer_expectation,
+        }
+        forced_status["limitations"] = [
+            "provisional candidate kernel/module and development peer identity/pin",
+            "development revocation fixture is not a live authority",
+            "negative-case evidence does not establish production authority, provenance, or 2B qualification",
+        ]
+    else:
+        forced_status["status_sample"] = {"profile": "org.ozma.indicators/1", "generation": 7, "sequence": 19}
+        forced_status["limitations"] = [
             "provisional candidate kernel/module and development peer identity/pin",
             "development revocation fixture is not a live authority",
             "negative peer identity/pin, revocation race, and production provenance remain open",
             "this positive session delivery does not pass or qualify 2B",
-        ],
-    }
+        ]
+    report["forced_kernel_status"] = forced_status
 report_path = out / "runtime-app-broker-e2e-report.json"
 report_path.write_text(json.dumps(report, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 print(f"guest_log_sha256={report['guest_log']['sha256']}")

@@ -51,6 +51,11 @@ mod development {
     const MAX_POLICY_BYTES: u64 = 16 * 1024;
     const MAX_REQUEST_BYTES: usize = 4096;
     const MAX_RESPONSE_BYTES: usize = 8192;
+    // Until mapping bootstrap is composed, the development route carries a
+    // fixed sentinel. This binds the local lease consistently but is not a
+    // negotiated descriptor digest and cannot qualify mapping selection.
+    const DEVELOPMENT_MAPPING_DIGEST: &str =
+        "0000000000000000000000000000000000000000000000000000000000000000";
     const IPPROTO_QUIC: libc::c_int = 261;
     const SOL_QUIC: libc::c_int = 288;
     const QUIC_SOCKOPT_TRANSPORT_PARAM: libc::c_int = 8;
@@ -243,7 +248,7 @@ mod development {
                 caller_id: context.app_instance.clone(),
                 profile: requested_profile.to_owned(),
                 required_capability: "org.ozma.status.read".to_owned(),
-                mapping_digest: "0".repeat(64),
+                mapping_digest: DEVELOPMENT_MAPPING_DIGEST.to_owned(),
                 trusted_peer_identity: self.policy.trusted_peer_identity.clone(),
                 trusted_server_name: self.policy.trusted_server_name.clone(),
                 trusted_peer_pin_sha256: self.policy.trusted_peer_pin_sha256.clone(),
@@ -320,6 +325,7 @@ mod development {
                 || binding.service_id != self.policy.service_id
                 || binding.trusted_peer_identity != self.policy.trusted_peer_identity
                 || binding.trusted_server_name != self.policy.trusted_server_name
+                || binding.mapping_digest != DEVELOPMENT_MAPPING_DIGEST
                 || !binding
                     .trusted_peer_pin_sha256
                     .eq_ignore_ascii_case(&self.policy.trusted_peer_pin_sha256)
@@ -784,6 +790,73 @@ mod development {
 
     fn hex(value: &[u8]) -> String {
         value.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn source() -> DevelopmentKernelQuicStatusSource {
+            let policy = DevelopmentPolicy {
+                format: 1,
+                classification: "development-only".into(),
+                qualification: "none".into(),
+                mode: "development-kernel-quic-status".into(),
+                endpoint_ipv4: "192.0.2.1".into(),
+                endpoint_port: 4444,
+                profile: "org.ozma.indicators/1".into(),
+                service_id: "status-peer-development".into(),
+                trusted_peer_identity: "status-peer-development".into(),
+                trusted_server_name: "server.test".into(),
+                trusted_peer_pin_sha256: "a".repeat(64),
+                revocation: DevelopmentRevocation {
+                    mode: "development-test-fixture".into(),
+                    valid_from_ms: 1,
+                    valid_until_ms: 2,
+                    revoked_peer_pins_sha256: Vec::new(),
+                },
+            };
+            DevelopmentKernelQuicStatusSource {
+                policy,
+                connector: LibquicAuthenticatedKernelConnector::new(
+                    DevelopmentFixtureRevocationAuthority {
+                        path: PathBuf::from("unused-test-policy"),
+                        owner_uid: 0,
+                    },
+                ),
+                pending: None,
+                last_clock_ms: 0,
+            }
+        }
+
+        fn binding(mapping_digest: &str) -> StatusBinding {
+            StatusBinding {
+                attachment_id: "session-1".into(),
+                service_id: "status-peer-development".into(),
+                caller_id: "app-1".into(),
+                profile: "org.ozma.indicators/1".into(),
+                required_capability: "org.ozma.status.read".into(),
+                mapping_digest: mapping_digest.into(),
+                trusted_peer_identity: "status-peer-development".into(),
+                trusted_server_name: "server.test".into(),
+                trusted_peer_pin_sha256: "a".repeat(64),
+                now_ms: 1,
+                max_revocation_age_ms: 5_000,
+            }
+        }
+
+        #[test]
+        fn mapping_digest_mismatch_is_denied_before_socket_use() {
+            let source = source();
+            assert_eq!(
+                source.validate_binding(&binding(DEVELOPMENT_MAPPING_DIGEST)),
+                Ok(())
+            );
+            assert_eq!(
+                source.validate_binding(&binding(&"b".repeat(64))),
+                Err(BrokerFault::Denied)
+            );
+        }
     }
 }
 

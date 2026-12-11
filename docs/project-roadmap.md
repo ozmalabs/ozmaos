@@ -118,8 +118,10 @@ remain in scope.
    provisional kernel/image inputs for transitive scaffolding; exact production
    kernel/QUIC inputs do not block this work. The 0B provider seam and bounded
    2C Windows broker slice now have hosted executable evidence and retained
-   reports. Their production qualification and remaining contract cases stay
-   open.
+   reports. The Windows report validator now requires host-restart instance
+   continuity and cross-instance receipt denial to remain explicitly open;
+   this records missing behavior rather than claiming it is implemented. Their
+   production qualification and remaining contract cases stay open.
 5. **Advance 2B forced-kernel session integration next.** Continue through the
    existing QEMU/CI path using any reproducible provisional kernel/image inputs.
    Exercise the pinned development QUIC candidate and real peer cases where
@@ -225,10 +227,20 @@ remain in scope.
    provisional kernel/module inputs, a test peer identity and synthetic
    revocation policy. Hosted run `48762177232` on `7ae593e` passed the combined
    Core step; its report records full candidate bundle validation and remains
-   `qualification=none`, `passed_gate=false`. Next, cover wrong pin/identity/binding, revoked or
-   stale peers, unauthorized subscription, wrong profile/mapping, and
-   unavailable kernel; each denial must deliver zero status payload and must
-   not fall back to userspace. Production authority, trust policy, live
+   `qualification=none`, `passed_gate=false`. A signed-app negative QEMU mode
+   now covers wrong pin, revoked pin, stale policy, and unauthorized profile;
+   CI runs each mode and uploads separate evidence. Closed local reports for
+   revoked pin (`9a1858c670df6e0eb8870d75ad7cae668d095c7e9eff850d478516c34af5610a`),
+   stale policy (`a67d32218f2c80db81a4da60fcf1ba13d94a2d7fc12932f4a3604b615e753a77`),
+   and unauthorized profile (`2eedd668d02e22b092bfde6fe4ebf4641cd190992c7dbf8d629fd3dbade6164d`)
+   validate with zero payload and no fallback. A wrong-pin run passed, but its
+   matching guest log was overwritten by a later network-flaky retry, so there
+   is no currently closed local report for that case; the new CI run must
+   produce it. A development mapping sentinel now rejects mutation before
+   socket use, but no SDK descriptor negotiation is exercised. Continue with
+   wrong identity/service binding, an independently unauthorized subscription,
+   negotiated mapping mismatch/profile cases, unavailable-kernel denial through
+   the signed app, and a closed wrong-pin bundle. Production authority, live
    revocation, ordinary image integration, production provenance, and 2B
    qualification remain open.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,

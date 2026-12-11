@@ -136,6 +136,8 @@ impl<C, P: StatusReadPolicy<C>, S: StatusSnapshotProvider> RequestHandler<C>
         if !grants.iter().any(|grant| grant == STATUS_READ_CAPABILITY) {
             return Err(BrokerFault::Denied);
         }
+        #[cfg(feature = "qemu-smoke")]
+        eprintln!("ozmad-broker: simulated status provider snapshot accessed by StatusRead request");
         let snapshot = self.provider.snapshot()?;
         let selected = self.policy.selected_profile(context)?;
         if !valid_profile(&body.profile)

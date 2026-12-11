@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -38,6 +39,57 @@ func main() {
 	}
 	fmt.Println("status_peer_listening=passed")
 	defer listener.Close()
+	if os.Getenv("OZMA_STATUS_EXPECT_NO_CONNECTION") == "1" && os.Getenv("OZMA_STATUS_EXPECT_NO_REQUEST") == "1" {
+		log.Fatal("no-connection and no-request expectations are mutually exclusive")
+	}
+	if os.Getenv("OZMA_STATUS_EXPECT_NO_CONNECTION") == "1" {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		connection, acceptErr := listener.Accept(ctx)
+		if acceptErr == nil {
+			_ = connection.CloseWithError(1, "unexpected connection")
+			log.Fatal("unexpected QUIC connection for pre-connect profile denial")
+		}
+		if ctx.Err() == nil {
+			log.Fatalf("peer accept failed before bounded no-connection observation: %v", acceptErr)
+		}
+		fmt.Println("status_peer_no_connection=passed")
+		return
+	}
+	if os.Getenv("OZMA_STATUS_EXPECT_NO_REQUEST") == "1" {
+		acceptCtx, acceptCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer acceptCancel()
+		connection, acceptErr := listener.Accept(acceptCtx)
+		if acceptErr != nil {
+			if acceptCtx.Err() != nil {
+				log.Fatal("no QUIC handshake observed for post-connect denial")
+			}
+			// A wrong pin may cause the client to abort during TLS verification.
+			fmt.Printf("status_peer_handshake_aborted=observed error=%q\n", acceptErr.Error())
+			fmt.Println("status_peer_no_status_request=passed")
+			return
+		}
+		fmt.Println("status_peer_handshake=passed")
+		streamCtx, streamCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer streamCancel()
+		stream, streamErr := connection.AcceptStream(streamCtx)
+		if streamErr == nil {
+			_ = stream.Close()
+			_ = connection.CloseWithError(1, "unexpected status request")
+			log.Fatal("unexpected StatusRead stream for denied peer")
+		}
+		if streamCtx.Err() == nil {
+			var appErr *quic.ApplicationError
+			if errors.As(streamErr, &appErr) && appErr.ErrorCode == quic.ApplicationErrorCode(quic.NoError) {
+				fmt.Println("status_peer_no_status_request=passed reason=peer_closed_without_stream")
+				return
+			}
+			log.Fatalf("status stream failed without reaching the bounded deadline: %v", streamErr)
+		}
+		_ = connection.CloseWithError(0, "no status request expected")
+		fmt.Println("status_peer_no_status_request=passed")
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	flagsV1 := []int{1}

@@ -116,7 +116,10 @@ def validate(path: Path) -> None:
     open_cases = set(report.get("open_contract_cases", []))
     require({"process-tree-containment-and-mutation", "general-storage-capability-adapter",
              "compact-binding-packet-schedule",
-             "host-process-restart-settings-recovery", "power-loss-durability"} <= open_cases,
+             "host-process-restart-settings-recovery",
+             "host-restart-instance-continuity-policy",
+             "host-restart-different-instance-receipt-denial",
+             "power-loss-durability"} <= open_cases,
             "report does not retain required open 2C boundaries")
 
     for key in ("app_sha256", "provider_dll_sha256", "fixture_sha256",

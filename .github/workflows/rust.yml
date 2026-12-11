@@ -395,6 +395,86 @@ jobs:
             "$busybox" \
             "$RUNNER_TEMP/ozmaos-2b-runtime-app-broker" \
             "$RUNNER_TEMP/ozmaos-quic-candidate"
+      - name: Deny forced-kernel app StatusRead with a wrong peer pin
+        if: ${{ !cancelled() }}
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '60'
+          OZMA_2B_RUNTIME_QEMU_SECONDS: '90'
+          OZMA_2B_RUNTIME_PORT: '35557'
+          OZMA_2B_APP_STATUS_CASE: wrong-pin
+          OZMA_QEMU_CPU: max
+        run: |
+          set -euo pipefail
+          if [[ ! -s "$RUNNER_TEMP/ozmaos-quic-candidate/kernel-quic-candidate-report.json" || ! -x target/x86_64-unknown-linux-musl/release/ozmad ]]; then
+            echo 'candidate or ozmad unavailable; skipping wrong-pin evidence'
+            exit 0
+          fi
+          scripts/qemu-runtime-app-broker-e2e-smoke.sh \
+            "$RUNNER_TEMP/ozmaos-provisional-vmlinuz" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$(command -v busybox)" \
+            "$RUNNER_TEMP/ozmaos-2b-runtime-app-wrong-pin" \
+            "$RUNNER_TEMP/ozmaos-quic-candidate"
+      - name: Deny forced-kernel app StatusRead with a revoked peer pin
+        if: ${{ !cancelled() }}
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '60'
+          OZMA_2B_RUNTIME_QEMU_SECONDS: '90'
+          OZMA_2B_RUNTIME_PORT: '35558'
+          OZMA_2B_APP_STATUS_CASE: revoked-pin
+          OZMA_QEMU_CPU: max
+        run: |
+          set -euo pipefail
+          if [[ ! -s "$RUNNER_TEMP/ozmaos-quic-candidate/kernel-quic-candidate-report.json" || ! -x target/x86_64-unknown-linux-musl/release/ozmad ]]; then
+            echo 'candidate or ozmad unavailable; skipping revoked-pin evidence'
+            exit 0
+          fi
+          scripts/qemu-runtime-app-broker-e2e-smoke.sh \
+            "$RUNNER_TEMP/ozmaos-provisional-vmlinuz" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$(command -v busybox)" \
+            "$RUNNER_TEMP/ozmaos-2b-runtime-app-revoked-pin" \
+            "$RUNNER_TEMP/ozmaos-quic-candidate"
+      - name: Deny forced-kernel app StatusRead with a stale trust policy
+        if: ${{ !cancelled() }}
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '60'
+          OZMA_2B_RUNTIME_QEMU_SECONDS: '90'
+          OZMA_2B_RUNTIME_PORT: '35559'
+          OZMA_2B_APP_STATUS_CASE: stale-policy
+          OZMA_QEMU_CPU: max
+        run: |
+          set -euo pipefail
+          if [[ ! -s "$RUNNER_TEMP/ozmaos-quic-candidate/kernel-quic-candidate-report.json" || ! -x target/x86_64-unknown-linux-musl/release/ozmad ]]; then
+            echo 'candidate or ozmad unavailable; skipping stale-policy evidence'
+            exit 0
+          fi
+          scripts/qemu-runtime-app-broker-e2e-smoke.sh \
+            "$RUNNER_TEMP/ozmaos-provisional-vmlinuz" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$(command -v busybox)" \
+            "$RUNNER_TEMP/ozmaos-2b-runtime-app-stale-policy" \
+            "$RUNNER_TEMP/ozmaos-quic-candidate"
+      - name: Deny forced-kernel app StatusRead for an unauthorized profile
+        if: ${{ !cancelled() }}
+        env:
+          OZMA_QEMU_BOOT_SECONDS: '60'
+          OZMA_2B_RUNTIME_QEMU_SECONDS: '90'
+          OZMA_2B_RUNTIME_PORT: '35560'
+          OZMA_2B_APP_STATUS_CASE: unauthorized-profile
+          OZMA_QEMU_CPU: max
+        run: |
+          set -euo pipefail
+          if [[ ! -s "$RUNNER_TEMP/ozmaos-quic-candidate/kernel-quic-candidate-report.json" || ! -x target/x86_64-unknown-linux-musl/release/ozmad ]]; then
+            echo 'candidate or ozmad unavailable; skipping unauthorized-profile evidence'
+            exit 0
+          fi
+          scripts/qemu-runtime-app-broker-e2e-smoke.sh \
+            "$RUNNER_TEMP/ozmaos-provisional-vmlinuz" \
+            target/x86_64-unknown-linux-musl/release/ozmad \
+            "$(command -v busybox)" \
+            "$RUNNER_TEMP/ozmaos-2b-runtime-app-unauthorized-profile" \
+            "$RUNNER_TEMP/ozmaos-quic-candidate"
       - name: Boot a signed runtime app catalog in QEMU
         env:
           OZMA_QEMU_BOOT_SECONDS: '30'
@@ -572,6 +652,38 @@ jobs:
         with:
           name: ozmaos-2b-runtime-app-session-development-evidence
           path: ${{ runner.temp }}/ozmaos-2b-runtime-app-broker/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload wrong-pin app StatusRead denial evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-2b-runtime-app-wrong-pin-development-evidence
+          path: ${{ runner.temp }}/ozmaos-2b-runtime-app-wrong-pin/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload revoked-pin app StatusRead denial evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-2b-runtime-app-revoked-pin-development-evidence
+          path: ${{ runner.temp }}/ozmaos-2b-runtime-app-revoked-pin/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload stale-policy app StatusRead denial evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-2b-runtime-app-stale-policy-development-evidence
+          path: ${{ runner.temp }}/ozmaos-2b-runtime-app-stale-policy/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload unauthorized-profile app StatusRead denial evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-2b-runtime-app-unauthorized-profile-development-evidence
+          path: ${{ runner.temp }}/ozmaos-2b-runtime-app-unauthorized-profile/
           if-no-files-found: warn
           retention-days: 7
       - name: Upload cgroup v2 QEMU evidence

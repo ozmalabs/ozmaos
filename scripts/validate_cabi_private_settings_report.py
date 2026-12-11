@@ -226,11 +226,37 @@ def validate(report_path: Path) -> None:
     if sha256(guest_log_path) != guest_log.get("sha256"):
         raise ValueError("guest log is missing or changed")
     log = guest_log_path.read_text(encoding="utf-8", errors="replace")
-    for marker in (
+    markers = [
         "ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed",
-        "ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied",
-        "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed",
-    ):
+    ]
+    forced_status = report.get("forced_kernel_status", {})
+    negative = forced_status.get("negative_case")
+    if negative is None:
+        markers.extend((
+            "ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied",
+            "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed",
+        ))
+    else:
+        case = negative.get("case")
+        fault = negative.get("expected_typed_fault")
+        expected_cases = {
+            "unauthorized-profile": ("denied", "no_connection", "broker_profile_authorization"),
+            "wrong-pin": ("backend_unavailable", "connection_attempted_no_status_stream", "authenticated_lease"),
+            "revoked-pin": ("backend_unavailable", "authenticated_handshake_no_status_stream", "authenticated_lease"),
+            "stale-policy": ("backend_unavailable", "authenticated_handshake_no_status_stream", "authenticated_lease"),
+        }
+        expected = expected_cases.get(case)
+        if (expected is None
+                or fault != expected[0]
+                or negative.get("peer_expectation") != expected[1]
+                or negative.get("failure_stage") != expected[2]
+                or negative.get("network_ping_readiness") not in ("passed", "not_observed")
+                or (case != "unauthorized-profile" and negative.get("network_ping_readiness") != "passed")
+                or negative.get("payload_delivered") is not False
+                or negative.get("fallback_provider_accessed") is not False):
+            raise ValueError("negative forced-kernel status evidence is incomplete")
+        markers.append(f"ozmaos-2b-app-status-denied case={case} fault={fault} payload=none")
+    for marker in markers:
         if marker not in log:
             raise ValueError(f"guest log is missing marker: {marker}")
 

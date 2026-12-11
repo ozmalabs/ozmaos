@@ -91,7 +91,10 @@ def report() -> dict:
         ],
         "open_contract_cases": [
             "process-tree-containment-and-mutation", "general-storage-capability-adapter", "compact-binding-packet-schedule",
-            "host-process-restart-settings-recovery", "power-loss-durability",
+            "host-process-restart-settings-recovery",
+            "host-restart-instance-continuity-policy",
+            "host-restart-different-instance-receipt-denial",
+            "power-loss-durability",
         ],
         "app_sha256": HASH,
         "provider_dll_sha256": HASH,
@@ -140,6 +143,14 @@ class WindowsNativeReportTests(unittest.TestCase):
         value = report()
         value["process_storage_capability"]["arbitrary_paths_accepted"] = True
         with self.assertRaisesRegex(ValueError, "must remain unavailable"):
+            self.validate_report(value)
+
+    def test_requires_instance_recovery_boundaries_to_remain_open(self) -> None:
+        value = report()
+        value["open_contract_cases"].remove(
+            "host-restart-different-instance-receipt-denial"
+        )
+        with self.assertRaisesRegex(ValueError, "required open 2C boundaries"):
             self.validate_report(value)
 
 

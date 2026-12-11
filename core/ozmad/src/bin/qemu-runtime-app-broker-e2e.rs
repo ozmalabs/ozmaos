@@ -43,12 +43,46 @@ fn run() -> io::Result<()> {
         return Err(invalid("unexpected app health response"));
     }
 
-    let status = exchange(
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let status_negative_case = if args.first().map(String::as_str) == Some("status-negative") {
+        let case = args
+            .get(1)
+            .map(String::as_str)
+            .ok_or_else(|| invalid("status-negative mode requires a case"))?;
+        if !matches!(case, "wrong-pin" | "revoked-pin" | "stale-policy" | "unauthorized-profile") {
+            return Err(invalid("unsupported status-negative case"));
+        }
+        Some(case)
+    } else {
+        None
+    };
+    let profile = if status_negative_case == Some("unauthorized-profile") {
+        "org.ozma.indicators/unauthorized"
+    } else {
+        "org.ozma.indicators/1"
+    };
+    let status_response = exchange_envelope(
         "app-status-read",
         "status_read",
-        json!({"profile": "org.ozma.indicators/1"}),
+        json!({"profile": profile}),
     )?;
     let forced_kernel = std::path::Path::new("/etc/ozma/forced-kernel-status.json").exists();
+    if let Some(case) = status_negative_case {
+        if !forced_kernel {
+            return Err(invalid("negative status case requires forced-kernel mode"));
+        }
+        let expected_fault = if case == "unauthorized-profile" {
+            "denied"
+        } else {
+            "backend_unavailable"
+        };
+        validate_status_denial(&status_response, "app-status-read", expected_fault)?;
+        let evidence = format!("case={case} fault={expected_fault} payload=none\n");
+        std::fs::write("/tmp/ozmaos-2b-app-status-denied", evidence)?;
+        println!("ozmaos-2b-app-status-denied case={case} fault={expected_fault} payload=none");
+        return run_after_status();
+    }
+    let status = response_ok(status_response, "status_read", "app-status-read")?;
     let expected_generation = if forced_kernel { 7 } else { 4 };
     let expected_sequence = if forced_kernel { 19 } else { 9 };
     if status.get("profile").and_then(Value::as_str) != Some("org.ozma.indicators/1")
@@ -86,6 +120,11 @@ fn run() -> io::Result<()> {
         println!("ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation={expected_generation} sequence={expected_sequence}");
     }
     wait_for_file("/tmp/ozmafs-status-peer-denied", 10)?;
+
+    run_after_status()
+}
+
+fn run_after_status() -> io::Result<()> {
 
     let put_pending = exchange(
         "app-settings-put-pending",
@@ -794,6 +833,10 @@ fn wait_for_file(path: &str, seconds: u64) -> io::Result<()> {
 }
 
 fn exchange(request_id: &str, operation: &str, payload: Value) -> io::Result<Value> {
+    response_ok(exchange_envelope(request_id, operation, payload)?, operation, request_id)
+}
+
+fn exchange_envelope(request_id: &str, operation: &str, payload: Value) -> io::Result<Value> {
     let request = json!({
         "protocol_version": 1,
         "request_id": request_id,
@@ -827,6 +870,10 @@ fn exchange(request_id: &str, operation: &str, payload: Value) -> io::Result<Val
     {
         return Err(invalid("broker response binding mismatch"));
     }
+    Ok(response)
+}
+
+fn response_ok(response: Value, operation: &str, request_id: &str) -> io::Result<Value> {
     match response.get("result") {
         Some(Value::Object(result)) => match result.get("Ok") {
             Some(value) => Ok(value.clone()),
@@ -840,6 +887,31 @@ fn exchange(request_id: &str, operation: &str, payload: Value) -> io::Result<Val
         },
         _ => Err(invalid("broker response has no result")),
     }
+}
+
+fn validate_status_denial(response: &Value, request_id: &str, expected_fault: &str) -> io::Result<()> {
+    if response.get("protocol_version").and_then(Value::as_u64) != Some(1)
+        || response.get("request_id").and_then(Value::as_str) != Some(request_id)
+    {
+        return Err(invalid("status denial response binding mismatch"));
+    }
+    let result = response
+        .get("result")
+        .and_then(Value::as_object)
+        .ok_or_else(|| invalid("status denial response omitted result envelope"))?;
+    if result.len() != 1
+        || result.get("Err").and_then(Value::as_str) != Some(expected_fault)
+        || response.get("status").is_some()
+        || response.get("profile").is_some()
+        || response.get("generation").is_some()
+        || response.get("sequence").is_some()
+        || response.get("flags").is_some()
+    {
+        return Err(invalid_owned(format!(
+            "status denial did not return only typed {expected_fault} with zero payload"
+        )));
+    }
+    Ok(())
 }
 
 fn expect_rejected(
