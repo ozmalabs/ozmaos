@@ -251,8 +251,9 @@ and dispatch callbacks cannot be preempted, and the exchange sends no late
 response. The listener polls accepts until shutdown or a caller deadline,
 reuses the injected authority, and continues after connection-level denials or
 timeouts. Windows GNU/MSVC compile checks and GNU Clippy pass locally. There is
-still no Core runtime bridge, positive catalog authority, signed-catalog
-verifier, or settings backend. This remains a scaffold, not 2C conformance.
+still no Core runtime bridge, production catalog authority, catalog lifecycle,
+or settings backend. The opt-in signed development catalog verifier does not
+establish production key provisioning or 2C conformance.
 
 ## Current project status (2026-12-11)
 

@@ -553,6 +553,7 @@ dependencies = [
 name = "ozmaos-windows-host"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "ozmaos-session-contracts",
  "serde",
  "serde_json",

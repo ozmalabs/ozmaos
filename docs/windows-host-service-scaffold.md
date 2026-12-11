@@ -51,13 +51,20 @@ ID, operation, payload, and deadline, then dispatches it. The supplied
 `UnavailableCanonicalRuntimeBridge` denies every request; no runtime bridge is
 installed by default.
 
+`SignedCatalogSessionAuthority` provides a bounded development verifier for a
+root-selected Ed25519-signed catalog. The signature covers the canonical
+catalog payload, and an entry must match process ID, process creation time,
+token SID, and executable path before its session context and grants are
+returned. It is opt-in and does not establish production key provisioning,
+catalog rotation, revocation, or settings persistence.
+
 This is a contract and identity-collection scaffold, not a Windows broker or
 production provider. PID/path/SID evidence alone does not prove an app identity.
 The one-shot factory validates a present, non-null DACL, creates the first local
 pipe instance, rejects remote clients, handles the already-connected race, and
 returns the authorized connection only after the injected authority succeeds.
-It does not provide a Core runtime bridge, signed-catalog
-verification, or a positive authority. The codec maps the frozen C ABI
+It does not provide a production Core runtime bridge, catalog lifecycle or
+settings backend. The codec maps the frozen C ABI
 operation names to their numeric grants, but does not yet invoke Core's
 canonical `Operation` enum or runtime. A future host must keep session
 revocation synchronized with process lifetime. Core's runtime registry and

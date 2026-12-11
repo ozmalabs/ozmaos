@@ -6,18 +6,21 @@
 //! identity from a PID, executable path, or user SID by itself. The default
 //! authority denies every session. A one-shot accept primitive and a bounded
 //! authorized-frame codec/dispatcher and a one-shot deadline-bounded exchange
-//! are provided; no persistent listener loop, runtime broker bridge, app launcher,
-//! signed-catalog verifier, or settings backend exists yet.
+//! are provided; the signed-catalog authority is an explicitly injected
+//! development seam, not a production policy or settings backend.
 
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use ozmaos_session_contracts::AppSessionContext;
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::io::{self, Write};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStringExt;
+use std::path::Path;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
@@ -125,6 +128,139 @@ impl VerifiedCatalogSessionAuthority for UnavailableCatalogSessionAuthority {
     ) -> Result<AuthorizedWindowsSession, AuthorityDenied> {
         Err(AuthorityDenied)
     }
+}
+
+const MAX_SIGNED_CATALOG_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedCatalogPayload {
+    pub revision: String,
+    pub entries: Vec<SignedCatalogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedCatalogEntry {
+    pub process_id: u32,
+    pub process_created_filetime: u64,
+    pub token_user_sid_hex: String,
+    pub executable_path: String,
+    pub context: AppSessionContext,
+    pub granted_capabilities: Vec<String>,
+    pub allowed_operations: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedCatalogEnvelope {
+    format: u32,
+    payload: SignedCatalogPayload,
+    signature_hex: String,
+}
+
+/// Root-selected catalog authority for development and host integration.
+/// The catalog signature covers the canonical serde representation of its
+/// payload; peer facts must match an entry exactly before a session is minted.
+/// No instance is created by default, so an unconfigured host still denies.
+pub struct SignedCatalogSessionAuthority {
+    payload: SignedCatalogPayload,
+    verifying_key: VerifyingKey,
+}
+
+impl SignedCatalogSessionAuthority {
+    pub fn from_signed_file(
+        path: impl AsRef<Path>,
+        verifying_key: VerifyingKey,
+    ) -> Result<Self, AuthorityDenied> {
+        let path = path.as_ref();
+        let metadata = std::fs::symlink_metadata(path).map_err(|_| AuthorityDenied)?;
+        if !metadata.is_file() || metadata.len() > MAX_SIGNED_CATALOG_BYTES {
+            return Err(AuthorityDenied);
+        }
+        let file = File::open(path).map_err(|_| AuthorityDenied)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_SIGNED_CATALOG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| AuthorityDenied)?;
+        if bytes.len() as u64 > MAX_SIGNED_CATALOG_BYTES {
+            return Err(AuthorityDenied);
+        }
+        let envelope: SignedCatalogEnvelope =
+            serde_json::from_slice(&bytes).map_err(|_| AuthorityDenied)?;
+        if envelope.format != 1 || envelope.payload.revision.is_empty() {
+            return Err(AuthorityDenied);
+        }
+        let signature_bytes = decode_hex(&envelope.signature_hex).ok_or(AuthorityDenied)?;
+        let signature = Signature::from_slice(&signature_bytes).map_err(|_| AuthorityDenied)?;
+        let signed_bytes = serde_json::to_vec(&envelope.payload).map_err(|_| AuthorityDenied)?;
+        verifying_key
+            .verify(&signed_bytes, &signature)
+            .map_err(|_| AuthorityDenied)?;
+        if envelope.payload.entries.is_empty()
+            || envelope.payload.entries.len() > 4096
+            || envelope.payload.entries.iter().any(|entry| {
+                entry.context.validate_contract().is_err()
+                    || entry.token_user_sid_hex.is_empty()
+                    || entry.token_user_sid_hex.len() % 2 != 0
+                    || decode_hex(&entry.token_user_sid_hex).is_none()
+                    || entry.executable_path.is_empty()
+                    || entry.allowed_operations.is_empty()
+                    || entry.allowed_operations.contains(&0)
+            })
+        {
+            return Err(AuthorityDenied);
+        }
+        Ok(Self {
+            payload: envelope.payload,
+            verifying_key,
+        })
+    }
+
+    pub fn verifying_key(&self) -> &VerifyingKey {
+        &self.verifying_key
+    }
+}
+
+impl VerifiedCatalogSessionAuthority for SignedCatalogSessionAuthority {
+    fn authorize(
+        &self,
+        peer: &WindowsPeerIdentity,
+    ) -> Result<AuthorizedWindowsSession, AuthorityDenied> {
+        let sid = hex_encode(&peer.token_user_sid);
+        let entry = self
+            .payload
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.process_id == peer.process_id
+                    && entry.process_created_filetime == peer.process_created_filetime
+                    && entry.token_user_sid_hex.eq_ignore_ascii_case(&sid)
+                    && peer.executable_path == OsStr::new(&entry.executable_path)
+            })
+            .ok_or(AuthorityDenied)?;
+        let session = AuthorizedWindowsSession {
+            context: entry.context.clone(),
+            granted_capabilities: entry.granted_capabilities.iter().cloned().collect(),
+            allowed_operations: entry.allowed_operations.iter().copied().collect(),
+        };
+        session.validate().map_err(|_| AuthorityDenied)?;
+        Ok(session)
+    }
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if !value.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&value[index..index + 2], 16).ok())
+        .collect()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
