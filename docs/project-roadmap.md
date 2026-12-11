@@ -127,14 +127,17 @@ in-memory SQLite provider for file-entry lookup/feed/snapshot operations 35–37
 its settings database remains separate, and the default provider remains
 fail-closed. Signed-catalog Named Pipe fixtures exercise owner binding,
 pagination, and denial before provider access. Windows GNU compilation and
-36/36 Windows-host tests under Wine pass. This is local development evidence:
-operation 37 has not passed native hosted CI on this change, the in-memory
-provider makes no durability claim, and the route is not a production Core
-store or complete Windows `BrokerServices` composition. Run `48883812145`
+36/36 Windows-host tests under Wine pass. The native Windows host-test job also
+passed the operations 35–37 cases in run `48890849836`. The in-memory provider
+makes no durability claim, and the route is not a production Core store or
+complete Windows `BrokerServices` composition. Run `48883812145`
 still exercises the earlier commit and remains in progress; record its final
-result separately. Hosted run `48890849836` on `3b990c2` is in progress to
-exercise this increment; at the latest check its Core job was installing the
-provisional QEMU inputs, so native operation 37 evidence remains pending.
+result separately. In hosted run `48890849836` on `3b990c2`, the native Windows
+job passed the `ozmaos-windows-host` tests (including operations 35–37),
+target-neutral runtime-services tests, live Named Pipe smoke, Dashboard pipe
+smoke, and report validation. The overall workflow remains in progress in its
+Core QEMU job at provisional input installation. This supplies native Windows
+test evidence for the route, not full 2C qualification or production authority.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
