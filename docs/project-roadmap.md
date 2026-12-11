@@ -38,7 +38,61 @@ or `unknown`, and state whether it is hard-enforced, best-effort, observed-only,
 or simulated. Never advertise a simulated adapter as a real authority or
 security boundary.
 
-## Delivery priorities and parallel execution (2026-12-11)
+## Current execution plan (2026-12-12)
+
+This checkpoint supersedes older "next" statements below; their detailed
+reports remain historical evidence. The objective is full OzmaOS project
+completion, not closure of the bounded dashboard reference slice alone.
+Continue using provisional kernel and image inputs for transitive development.
+Do not let a missing production kernel, image, or authority block unrelated
+work, and keep each development result distinct from qualification.
+
+1. **Finish and record the current pipeline run.** Commit `951b25b`
+   (`Exercise subscription denial and broker restart continuity`) is on
+   `main` and `origin/main`. Hosted run `48791617376` is still in progress;
+   macOS SDK and family build jobs have passed, the Core Dashboard Windows
+   cross-build has passed, and Windows native SDK and Core QEMU jobs are still
+   running. Record the final job results before treating this revision as a
+   green baseline.
+2. **Close the remaining 2B development integration cases.** The signed-app
+   valid status path, wrong-pin, revoked-pin, stale-policy, unauthorized
+   profile, and independent unauthorized-subscription cases have executable
+   development evidence. The latest subscription denial returns typed
+   `denied` before peer connection, with zero payload and no fallback. Next,
+   add/finish a composed-source service/caller binding regression, exercise
+   mapping/profile negotiation mismatch and unavailable-kernel denial through
+   the signed app, and diagnose wrong-identity denial only when the run reaches
+   authenticated handshake. Keep the current wrong-identity attempt classified
+   as inconclusive because it failed before a QUIC handshake. Preserve
+   `qualification=none` until production trust/revocation authority,
+   authenticated app launch, ordinary image helper integration, and enforcing
+   transport provenance exist.
+3. **Advance 2C beyond fixture-only recovery.** The Windows development
+   harness now tests cross-instance receipt denial and same-instance continuity
+   after broker restart using explicit fixture authorization. Await hosted
+   native execution of that expanded fixture. Then prioritize a reusable,
+   native Windows settings/provider boundary and authenticated host authority;
+   the current file-backed fixture and signed development catalog are not
+   production settings or authority providers. Keep process/storage adapters,
+   general continuity policy, power-loss behavior, and host qualification open.
+4. **Progress 0B/2K as transitive development work.** Continue the provider and
+   kernel-enabled image scaffolds with reproducible provisional inputs. Record
+   provenance and exercise build/load/runtime boundaries where available, but
+   do not wait for a production kernel tuple or treat a successful module load
+   as transport qualification.
+5. **Run independent project tracks concurrently.** Continue OzmaFS/storage,
+   build-family and SDK conformance, workload lifecycle, mesh/placement, and
+   adapter work against local or simulated boundaries where needed. For each
+   slice, implement an executable vertical path, retain a report, update its
+   owning plan and ledger, and state unresolved provider/authority limits.
+6. **Promote only with named qualification evidence.** After development
+   integration, close production boot/update authority, provider semantics,
+   transport trust/revocation, platform adapters, and physical-profile gates
+   for each advertised family/capability. Keep unsupported and simulated
+   capabilities explicit; do not treat passing development CI as project
+   completion.
+
+## Delivery priorities and parallel execution (2026-12-12)
 
 The project has broad development evidence. The bounded 2N QEMU profile and
 joined 3A/3B development slice have now passed; full qualification gates remain
@@ -117,11 +171,11 @@ remain in scope.
 4. **Advance 0B and 2C through executable integration gates.** Use arbitrary
    provisional kernel/image inputs for transitive scaffolding; exact production
    kernel/QUIC inputs do not block this work. The 0B provider seam and bounded
-   2C Windows broker slice now have hosted executable evidence and retained
-   reports. The Windows report validator now requires host-restart instance
-   continuity and cross-instance receipt denial to remain explicitly open;
-   this records missing behavior rather than claiming it is implemented. Their
-   production qualification and remaining contract cases stay open.
+   2C Windows broker slice now have executable development evidence and
+   retained reports. The Windows fixture exercises same-instance continuity
+   with explicit authorization and cross-instance receipt denial; native
+   execution of the expanded fixture is pending run `48791617376`. Production
+   provider qualification and broader contract cases stay open.
 5. **Advance 2B forced-kernel session integration next.** Continue through the
    existing QEMU/CI path using any reproducible provisional kernel/image inputs.
    Exercise the pinned development QUIC candidate and real peer cases where
@@ -237,11 +291,12 @@ remain in scope.
    stale policy `bcdc5131957cf5c0e87c8613af5f469fcc96a14a40381c53c2b725473984be11`,
    and unauthorized profile `4c0df5928d8ce8347ade02384cc8e8ce50dfe2c250035c713d902d0569f10824`.
    A development mapping sentinel now rejects mutation before socket use, but
-   no SDK descriptor negotiation is exercised. Continue with wrong
-   identity/service binding, an independently unauthorized subscription,
-   negotiated mapping mismatch/profile cases, and unavailable-kernel denial
-   through the signed app. Production authority, live revocation, ordinary
-   image integration, production provenance, and 2B qualification remain open.
+   no SDK descriptor negotiation is exercised. The independent
+   unauthorized-subscription case has since been added and locally validated.
+   Continue with composed service/caller binding, negotiated mapping/profile
+   mismatch, and unavailable-kernel denial through the signed app. Production
+   authority, live revocation, ordinary image integration, production
+   provenance, and 2B qualification remain open.
 6. **Continue independent project tracks in parallel.** FS, family, mesh, storage,
    and adapter work may proceed with provisional or simulated dependencies. Keep
    their own evidence and qualification boundaries explicit; only work that
