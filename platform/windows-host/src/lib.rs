@@ -61,8 +61,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
+    ImpersonateNamedPipeClient, PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess,
@@ -3627,9 +3627,11 @@ pub fn create_and_accept_authorized_pipe<A: VerifiedCatalogSessionAuthority>(
 }
 
 /// Create, accept, and authorize one local pipe connection under `timeout`.
-/// No request data is read before peer identity and app-session authority pass.
-/// A synchronous authority that outlives the deadline is checked after it
-/// returns and its connection is discarded; the authority is not preempted.
+/// Before impersonation, the helper uses `PeekNamedPipe` to wait for client
+/// data without consuming it. No request bytes are read before peer identity
+/// and app-session authority pass. A synchronous authority that outlives the
+/// deadline is checked after it returns and its connection is discarded; the
+/// authority is not preempted.
 pub fn create_and_accept_authorized_pipe_with_timeout<A: VerifiedCatalogSessionAuthority>(
     pipe_name: &str,
     security: &mut ServicePipeSecurity<'_>,
@@ -3666,12 +3668,38 @@ pub fn create_and_accept_authorized_pipe_with_timeout<A: VerifiedCatalogSessionA
     let pipe = OwnedPipeHandle(pipe);
 
     connect_pipe_until(pipe.0, deadline)?;
+    wait_for_pipe_data_ready(pipe.0, deadline)?;
 
     let session = authorize_connected_pipe(pipe.0, authority)?;
     if Instant::now() >= deadline {
         return Err(HostBoundaryError::PipeTimeout);
     }
     Ok(AuthorizedPipeConnection { pipe, session })
+}
+
+/// ImpersonationNamedPipeClient requires an active client I/O context. Poll
+/// for queued client data without consuming any request bytes so peer identity
+/// and authorization still precede request parsing or dispatch.
+fn wait_for_pipe_data_ready(pipe: HANDLE, deadline: Instant) -> Result<(), HostBoundaryError> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(HostBoundaryError::PipeTimeout);
+        }
+        let mut available = 0_u32;
+        if unsafe { PeekNamedPipe(pipe, null_mut(), 0, null_mut(), &mut available, null_mut()) }
+            == 0
+        {
+            let error = unsafe { GetLastError() };
+            #[cfg(test)]
+            eprintln!("PeekNamedPipe failed before peer authentication: Win32 error {error}");
+            let _ = error;
+            return Err(HostBoundaryError::PipeConnectFailed);
+        }
+        if available > 0 {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// Run a bounded sequential listener. Each accepted client is authorized by
@@ -3882,6 +3910,10 @@ fn process_image_path(process: HANDLE) -> Result<OsString, HostBoundaryError> {
 
 fn impersonated_pipe_user_sid(pipe: HANDLE) -> Result<Vec<u8>, HostBoundaryError> {
     if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
+        let error = unsafe { GetLastError() };
+        #[cfg(test)]
+        eprintln!("ImpersonateNamedPipeClient failed: Win32 error {error}");
+        let _ = error;
         return Err(HostBoundaryError::ImpersonationUnavailable);
     }
 

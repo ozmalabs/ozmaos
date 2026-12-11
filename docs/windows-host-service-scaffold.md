@@ -21,6 +21,13 @@ The peer token query is scoped so `RevertToSelf` runs before authority dispatch.
 If reversion fails, the service process aborts because returning to caller code
 under the peer's impersonation would be unsafe.
 
+The accept path uses a deadline-bounded `PeekNamedPipe` readiness probe before
+impersonating the client. This establishes that the client has begun pipe I/O
+without consuming or parsing request bytes; the full frame remains unread until
+peer identity and catalog/session authorization pass. This probe is not an
+authorization step and does not replace PID, process-token, impersonation-token,
+or trusted-launch-record checks.
+
 An authorized connection also exposes a bounded one-frame codec and dispatch
 callback. It checks the 4-byte big-endian length prefix, protocol version,
 request ID digest, duplicate JSON keys, known operation mapping, and the

@@ -144,10 +144,17 @@ work, and keep each development result distinct from qualification.
    directory ancestor; it continues to reject file creation, DELETE_CHILD,
    ACL/owner writes, and all additional write rights. Fixtures use
    `USERPROFILE`, whose C drive root is owned by TrustedInstaller. The focused
-   GNU/Wine suite passes 25/25. Hosted native verification is pending; runs
-   `48834673865`, `48835781525`, `48836743256`, and `48836999404` all predate
-   this final directory-right classifier and `USERPROFILE` selection.
-   Product ACL checks remain fail-closed. The earlier Windows
+   GNU/Wine suite passes 25/25. Hosted run `48839466998` on `6c9dc81` verifies
+   the native path and SQLite cases: 24 tests passed, including database
+   open/reopen and symlink cases. The only failure is the Named Pipe settings
+   roundtrip, where peer impersonation returns `ImpersonationUnavailable` and
+   the client sees pipe error 233. The accept path now waits for client I/O via
+   a deadline-bounded `PeekNamedPipe` without consuming request bytes; PID,
+   process/token matching, and session authorization still precede frame reads.
+   After the peek fix, the Windows GNU/Wine suite passes 25/25; a native rerun
+   is pending. Product ACL checks remain fail-closed. Runs `48834673865`,
+   `48835781525`, `48836743256`, and `48836999404` predate the final directory-
+   right classifier and `USERPROFILE` selection. The earlier Windows
    failure on `3adbc43` cannot verify this change either.
    Follow-up run `48829611408` on `58e24f8` completed with failure. Dashboard and
    family SDK jobs passed; the native Windows host-boundary step failed again
@@ -161,7 +168,7 @@ work, and keep each development result distinct from qualification.
    source digest; the validator and all eight contract selectors pass locally,
    and a full `scripts/check.sh` rerun passed. The Windows test fixtures were
    moved under protected `USERPROFILE` directories and their Windows GNU test
-   suite passes 23/23 under Wine. Do not count candidate peer evidence from
+   suite passes 25/25 under Wine. Do not count candidate peer evidence from
    this run. Run `48826577062` on `09610fe` remains in progress, so its final
    Core and Windows results remain pending; it predates the current fixture
    root change. Run `48834673865` includes the mapping fix but not that fixture
