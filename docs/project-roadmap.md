@@ -73,14 +73,15 @@ remain in scope.
    `chunks_exact` decode. The scaffold now documents narrow dead-code allowances
    until runtime composition and decodes fixed-width pin pairs without that
    lint; formatting and workspace Clippy pass locally.
-   Run `48711005119` on `698668b` completed with failure in the independent-peer
-   QUIC QEMU step: the runner assumed `inputs/runtime-libraries/lib` existed,
-   while the candidate package may place the loader closure under `lib64`. Its
-   Windows/macOS SDK and family jobs passed. The runner now copies either
-   layout and rejects a package with neither. Run `48711760446` on `ff8d350`
-   remains in progress; its Core result will still exercise the pre-fix runner.
-   Do not claim the branch green. Capture Core Edge and QUIC interop outcomes
-   and rerun CI after the packaging fix is committed.
+   Runs `48711005119` on `698668b` and `48711760446` on `ff8d350` both failed
+   in the independent-peer QUIC QEMU step: the runner assumed
+   `inputs/runtime-libraries/lib` existed, while the candidate package may
+   place the loader closure under `lib64`. Their Windows/macOS SDK and family
+   jobs passed. The runner now copies either layout and rejects a package with
+   neither. Hosted run `48714747023` on `4209d34` is exercising the fix and the
+   new 2B scaffold; Core and Windows SDK jobs are still in progress. Do not
+   claim the branch green. Capture Core Edge and QUIC interop outcomes before
+   refreshing evidence.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.

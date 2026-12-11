@@ -270,14 +270,14 @@ transitive development; keep qualification evidence separate.
 1. Hosted run `48699955566` on `1720c3e` and `48702220931` on `166229e`
    passed. Run `48704925423` on `e8e9185` failed in the
    ABI tests on a stale 1.11 expectation and in Core checks on stale normative
-   source digests. Those fixes are committed. Run `48711005119` on `698668b`
-   Run `48711005119` on `698668b` failed in the independent-peer QUIC QEMU
-   step because its runner required `runtime-libraries/lib`; the candidate
-   closure can be under `lib64`. Windows/macOS SDK and family jobs passed. The
+   source digests. Those fixes are committed. Runs `48711005119` on `698668b`
+   and `48711760446` on `ff8d350` both failed in independent-peer QUIC QEMU
+   because the runner required `runtime-libraries/lib`; the candidate closure
+   can be under `lib64`. Their Windows/macOS SDK and family jobs passed. The
    runner now accepts either directory and fails clearly if both are absent.
-   Run `48711760446` on `ff8d350` remains in progress and still contains the
-   pre-fix runner. Do not claim the current branch green; capture Core Edge and
-   QUIC results, then rerun CI with the fix.
+   Hosted run `48714747023` on `4209d34` is exercising the fix and new 2B
+   scaffold. Do not claim the current branch green; capture Core Edge and QUIC
+   results before refreshing evidence.
 2. The bounded [2N QEMU/EDK2 development profile](project-roadmap.md#2n-closure-boundary)
    is now passed as `guest-tested`, `qualification=none`. Anti-rollback and
    offline fallback are explicitly unsupported without trusted persistent
