@@ -230,12 +230,14 @@ const MAX_FORCED_KERNEL_STATUS_CONFIG_BYTES: u64 = 4096;
 struct ForcedKernelStatusConfig {
     format: u32,
     mode: String,
+    #[serde(default)]
+    policy_path: Option<std::path::PathBuf>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum ForcedKernelStatusMode {
     Unavailable,
-    Kernel,
+    Kernel { policy_path: std::path::PathBuf },
 }
 
 fn read_forced_kernel_status_mode(
@@ -314,7 +316,14 @@ fn read_forced_kernel_status_mode(
         "unavailable" => Ok(ForcedKernelStatusMode::Unavailable),
         // Selection is intentionally fail-closed until an authenticated
         // runtime source is composed. It must never fall back to userspace.
-        "kernel" => Ok(ForcedKernelStatusMode::Kernel),
+        "kernel" => Ok(ForcedKernelStatusMode::Kernel {
+            policy_path: config.policy_path.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "kernel mode requires a root-owned policy_path",
+                )
+            })?,
+        }),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "forced status mode must be unavailable or kernel",
@@ -1903,10 +1912,26 @@ fn run_supervisor() -> io::Result<()> {
                     eprintln!(
                         "ozmad-broker: forced status selection rejected; status route unavailable: {error}"
                     );
-                    ForcedKernelStatusMode::Kernel
+                    ForcedKernelStatusMode::Kernel {
+                        policy_path: Path::new("/etc/ozma/kernel-quic-status.json").to_path_buf(),
+                    }
                 }
             };
-            if forced_status_mode == ForcedKernelStatusMode::Kernel {
+            if let ForcedKernelStatusMode::Kernel { policy_path } = forced_status_mode {
+                #[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+                match ozmad::broker_runtime::load_development_kernel_status_source(
+                    policy_path,
+                    unsafe { libc::geteuid() },
+                ) {
+                    Ok(_) => eprintln!(
+                        "ozmad-broker: development kernel status source validated but runtime composition is disabled"
+                    ),
+                    Err(error) => eprintln!(
+                        "ozmad-broker: development kernel status source unavailable: {error:?}"
+                    ),
+                }
+                #[cfg(not(all(feature = "kernel-quic-helper", target_os = "linux")))]
+                let _ = policy_path;
                 // The runtime source is not composed yet. Selecting kernel
                 // mode therefore disables the ordinary provider and fails
                 // closed instead of silently falling back to userspace.

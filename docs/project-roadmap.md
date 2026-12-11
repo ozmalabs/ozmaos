@@ -143,7 +143,10 @@ remain in scope.
    `kernel-quic-helper` successfully; the resulting static PIE contains the
    authenticated-handshake, send, and receive symbols. This proves toolchain
    linkage only: it is not runtime image integration or hosted `StatusRead`
-   execution, and the helper is not yet wired into the Core image. The source uses one IPv4
+   execution, and the helper is not yet wired into the Core image. A root-owned
+   `forced-kernel-status.json` selector can now validate a development policy
+   path when the helper feature is present; selection still disables the normal
+   userspace status provider and does not install the source. The source uses one IPv4
    endpoint and client role only. A final pre-delivery hook now rechecks the
    socket lease and fixture revocation with a refreshed Unix clock, rejecting
    clock rollback. The candidate UAPI confirms the stream/datagram flags. A

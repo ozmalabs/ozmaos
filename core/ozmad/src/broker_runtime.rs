@@ -118,6 +118,27 @@ impl<S> RuntimeForcedKernelStatusSource<S> {
     }
 }
 
+/// Validate and adapt the development QUIC source selected by a root-owned
+/// policy file. The returned source is intentionally not installed by the
+/// default listener: runtime authority and connection composition must be
+/// supplied before this can deliver status.
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+pub fn load_development_kernel_status_source(
+    path: impl Into<std::path::PathBuf>,
+    owner_uid: u32,
+) -> Result<
+    RuntimeForcedKernelStatusSource<
+        crate::kernel_quic_status_source::DevelopmentKernelQuicStatusSource,
+    >,
+    BrokerFault,
+> {
+    Ok(RuntimeForcedKernelStatusSource::new(
+        crate::kernel_quic_status_source::DevelopmentKernelQuicStatusSource::load_root_owned(
+            path, owner_uid,
+        )?,
+    ))
+}
+
 impl<S: crate::forced_kernel_status_broker::ForcedKernelStatusSource<AppSessionContext>>
     crate::forced_kernel_status_broker::ForcedKernelStatusSource<RuntimeContext>
     for RuntimeForcedKernelStatusSource<S>

@@ -327,7 +327,10 @@ transitive development; keep qualification evidence separate.
    `kernel-quic-helper` successfully and contains the authenticated-handshake,
    send, and receive symbols. This is linkage evidence only, not runtime-image
    integration or hosted `StatusRead` execution; the helper is not yet wired
-   into the Core image. The source uses client role with one IPv4 endpoint. A final pre-delivery hook rechecks the lease and
+   into the Core image. A root-owned forced-status selector can validate the
+   development policy path when the helper feature is present, but selection
+   still leaves the source uninstalled and disables userspace fallback. The
+   source uses client role with one IPv4 endpoint. A final pre-delivery hook rechecks the lease and
    fixture revocation with a refreshed Unix clock and rejects clock rollback;
    the candidate UAPI confirms the stream/datagram flag values. A residual
    revocation race remains after the fixture check because there are no
