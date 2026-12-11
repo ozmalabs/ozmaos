@@ -51,9 +51,11 @@ remain in scope.
 
 1. **Keep the pipeline green.** The last fully recorded green baseline is hosted
    run `48681172159` on `414a8e8`. Newer run `48699955566` on `1720c3e` passed.
-   Latest run `48702220931` on pushed commit `166229e` is still in progress; the
-   completed platform SDK and Windows build jobs passed, and Core is exercising
-   joined 3B. Do not claim the current branch green until this run concludes.
+   Run `48702220931` on `166229e` passed. Run `48704925423` on `e8e9185`
+   failed: the Windows/macOS ABI test retained the old 1.11 rejection,
+   and Core rejected stale normative digests after SDK/OzmaFS documentation
+   changed. The expectation and reviewed source hashes are corrected in the
+   current worktree; hosted rerun is pending. Do not claim the branch green.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
@@ -90,16 +92,16 @@ remain in scope.
    bidirectional stream and datagram checks with both processes exiting 0.
    Both directions remain development-only: logs are under
    `/tmp/ozmaos-quic-user-peer/socket-peer/`, and the test trust anchor does
-   not establish production peer trust. The pinned-candidate GnuTLS helper now
-   returns peer SPKI and exporter evidence only after chain, hostname, TLS 1.3,
-   ALPN and root-supplied pin checks; the current PSK QEMU lane builds but does
-   not exercise this API. Next wire it to a socket-bound, app-session-scoped
-   lease scaffold now binds `AppSessionContext` and `StatusBinding` to a Linux
-   socket cookie and fails closed without fresh revocation evidence; its default
-   source returns no lease. Next implement trusted helper-to-Core evidence
-   handoff, revocation authority and authenticated server-role handling, then
-   compose the lease source into broker `StatusRead`. Keep the broker fail-closed
-   until that runtime composition exists. Hosted run `48695794265` on commit
+   not establish production peer trust. The pinned-candidate GnuTLS helper returns
+   peer SPKI and exporter evidence after chain, hostname, TLS 1.3, ALPN and
+   root-supplied pin checks; the PSK QEMU lane builds but does not exercise the
+   API. `KernelQuicConnectionLease` binds trusted app/status scope to a Linux
+   socket cookie with a one-second lease and fail-closed revocation freshness.
+   The optional Linux `kernel-quic-helper` FFI connector translates helper
+   output, and its default revocation authority denies issuance. Remaining work
+   is runtime socket creation/ownership, a live revocation feed, authenticated
+   server-role handling, helper linkage, and composition with broker
+   `StatusRead`; keep the broker fail-closed until that path is real. Hosted run `48695794265` on commit
    `70f50c0` passed the Core lane and uploaded the closed candidate report
    (SHA-256 `640c8096f956478abba03670d496346199ad536eb0451787c4bcfa69b153b06c`,
    `qualification=none`). Keep peer trust, production provenance, and

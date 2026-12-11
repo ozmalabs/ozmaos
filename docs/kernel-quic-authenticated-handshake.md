@@ -23,11 +23,21 @@ accepted by this API.
 
 This is a client-side handshake primitive, not a complete transport adapter.
 It does not refresh or validate revocation data, authenticate a client to a
-server when roles are reversed, bind the socket to an app session, issue a
-connection lease, or feed `StatusRead`. The development QEMU lane builds and
-records the helper symbol but continues to run the existing PSK functional
-suite; it does not exercise this authenticated API. No 2B pass, production
-trust claim, or qualification is implied.
+server when roles are reversed, create the socket, or feed `StatusRead`. The
+development QEMU lane builds and records the helper symbol but continues to
+run the existing PSK functional suite; it does not exercise this authenticated
+API.
+
+Core has an optional Linux `kernel-quic-helper` FFI bridge. It calls the
+authenticated helper on the same descriptor whose `SO_COOKIE` it captures
+before and after handshake and revocation lookup. The resulting uncomposed
+`KernelQuicConnectionLease` binds that socket identity to trusted
+`AppSessionContext` and `StatusBinding` fields and expires after one second.
+The lease source currently returns no lease by default, and the unavailable
+revocation authority refuses issuance. Runtime socket creation/ownership, a
+trusted live revocation provider, authenticated server-role handling, helper
+link packaging, and broker `StatusRead` composition remain open. These
+scaffolds do not pass 2B or imply production trust or qualification.
 
 The patch is pinned to candidate commit
 `a8132140d1544fa3a9a0f14081153dda53a5b7d8`. `scripts/qemu-kernel-quic-candidate.sh`

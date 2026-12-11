@@ -267,10 +267,11 @@ models, and adapters in parallel. A blocked gate blocks only work and claims
 that depend on it. Use reproducible provisional kernel/image inputs for
 transitive development; keep qualification evidence separate.
 
-1. Hosted run `48699955566` on `1720c3e` passed. Current check `48702220931`
-   on pushed commit `166229e` remains in progress: completed platform SDK and
-   Windows build jobs passed, while Core is exercising joined 3B. Do not claim
-   the current branch green until the run concludes.
+1. Hosted run `48699955566` on `1720c3e` and `48702220931` on `166229e`
+   passed. Run `48704925423` on `e8e9185` failed in the
+   ABI tests on a stale 1.11 expectation and in Core checks on stale normative
+   source digests. Those fixes are in the current worktree; a hosted rerun is
+   pending. Do not claim the current branch green.
 2. The bounded [2N QEMU/EDK2 development profile](project-roadmap.md#2n-closure-boundary)
    is now passed as `guest-tested`, `qualification=none`. Anti-rollback and
    offline fallback are explicitly unsupported without trusted persistent
@@ -299,9 +300,11 @@ transitive development; keep qualification evidence separate.
    API. `core/ozmad/src/kernel_quic_lease.rs` now contains an uncomposed
    fail-closed lease scaffold binding app/session scope, status profile, helper
    evidence, Linux socket cookie and revocation freshness. The default source
-   returns no lease. Next implement trusted helper-to-Core handoff, revocation
-   authority, authenticated server-role handling and `StatusRead` composition.
-   Preserve typed
+   returns no lease. The optional Linux `kernel-quic-helper` FFI connector
+   translates the patched helper output, and its default revocation authority
+   denies issuance. Remaining work is runtime socket creation and ownership, a
+   live revocation source, authenticated server-role handling, helper linkage,
+   and `StatusRead` composition. Preserve typed
    `backend_unavailable`, zero status payload, and no userspace fallback when
    the enforcing path is unavailable. Production kernel/QUIC provenance, pin,
    revocation authority, and trust profile remain qualification work.

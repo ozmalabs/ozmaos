@@ -7,8 +7,8 @@ below its minor version and reports the current version through
 checks the provider struct size before reading its v1 fields.
 Operation 30 (`status_read`) was added in ABI 1.7. Operation 31
 (`mapping_bootstrap`) is available only with ABI 1.8. Operation 32
-(`ozmafs_residency_renew`) is available with ABI 1.10. Operations 33
-(`ozmafs_http_open`) and 34 (`ozmafs_http_search`) are mapped by ABI 1.11
+(`ozma_fs_residency_renew`) is available with ABI 1.10. Operations 33
+(`ozma_fs_http_open`) and 34 (`ozma_fs_http_search`) are mapped by ABI 1.11
 through Unix and Windows Named Pipe providers; they require the matching host
 HTTP broker route and grant. Older same-major ABI callers remain compatible
 but cannot request those operations.

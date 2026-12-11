@@ -541,6 +541,14 @@ mod tests {
             Operation::from_code(32),
             Some(Operation::OzmaFsResidencyRenew)
         ));
+        assert!(matches!(
+            Operation::from_code(33),
+            Some(Operation::OzmaFsHttpOpen)
+        ));
+        assert!(matches!(
+            Operation::from_code(34),
+            Some(Operation::OzmaFsHttpSearch)
+        ));
         assert_eq!(
             serde_json::to_string(&Operation::from_code(17).unwrap()).unwrap(),
             "\"ozma_fs_warm\""
@@ -552,6 +560,14 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Operation::from_code(32).unwrap()).unwrap(),
             "\"ozma_fs_residency_renew\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Operation::from_code(33).unwrap()).unwrap(),
+            "\"ozma_fs_http_open\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Operation::from_code(34).unwrap()).unwrap(),
+            "\"ozma_fs_http_search\""
         );
         assert_eq!(
             serde_json::to_string(&Operation::from_code(19).unwrap()).unwrap(),

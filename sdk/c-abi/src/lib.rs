@@ -856,6 +856,9 @@ mod tests {
         assert!(operation_is_supported(30));
         assert!(operation_is_supported(31));
         assert!(operation_is_supported(32));
+        assert!(operation_is_supported(33));
+        assert!(operation_is_supported(34));
+        assert!(!operation_is_supported(35));
     }
 
     #[test]
@@ -867,7 +870,8 @@ mod tests {
         assert!(abi_version_supported(0x0001_0008));
         assert!(abi_version_supported(0x0001_0009));
         assert!(abi_version_supported(0x0001_000a));
-        assert!(!abi_version_supported(0x0001_000b));
+        assert!(abi_version_supported(0x0001_000b));
+        assert!(!abi_version_supported(0x0001_000c));
         assert!(!abi_version_supported(0x0002_0000));
         assert!(!abi_version_supported(0x0000_0000));
     }

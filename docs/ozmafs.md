@@ -458,8 +458,8 @@ failover safety; HTTPS trust-chain validation alone does not bind an OzmaOS
 peer identity.
 
 The public broker routes are callable by C ABI 1.11 applications through
-operation 33 (`ozmafs_http_open`) and operation 34
-(`ozmafs_http_search`). Item-open requests use
+operation 33 (`ozma_fs_http_open`) and operation 34
+(`ozma_fs_http_search`). Item-open requests use
 `{"origin_id":"...","path":"...","expected_sha256":null}`; search
 requests use `{"origin_id":"...","query":"...","cursor":null}`.
 `origin_id` resolves only through the root-owned host allowlist. The broker

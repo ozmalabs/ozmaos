@@ -29,6 +29,11 @@
         "supported": 65547
       },
       {
+        "requested": 65547,
+        "status": "ok",
+        "supported": 65547
+      },
+      {
         "requested": 131072,
         "status": "abi_mismatch",
         "supported": 0
@@ -62,8 +67,8 @@
   "broker_operations": {
     "status_read": 30,
     "mapping_bootstrap": 31,
-    "ozmafs_residency_renew": 32,
-    "ozmafs_http_open": 33,
-    "ozmafs_http_search": 34
+    "ozma_fs_residency_renew": 32,
+    "ozma_fs_http_open": 33,
+    "ozma_fs_http_search": 34
   }
 }

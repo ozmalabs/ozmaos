@@ -9,6 +9,9 @@ description = "Minimal OzmaOS Core init-loop and Supervisor reference"
 [features]
 qemu-smoke = []
 sqlite-provider = ["dep:rusqlite"]
+# Optional link to the pinned-candidate libquic helper. This is development
+# scaffolding until the socket owner and revocation authority are composed.
+kernel-quic-helper = []
 
 [[bin]]
 name = "ozmad"

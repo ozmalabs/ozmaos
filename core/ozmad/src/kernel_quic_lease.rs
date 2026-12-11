@@ -49,6 +49,149 @@ pub(crate) trait AuthenticatedKernelQuicConnector {
     ) -> Result<u64, BrokerFault>;
 }
 
+/// Trusted revocation source used by the optional libquic connector. A real
+/// implementation must verify freshness and policy authority for this exact
+/// pinned peer; the default implementation below always denies issuance.
+pub(crate) trait KernelQuicRevocationAuthority {
+    fn checked_at_ms(
+        &mut self,
+        peer_spki_sha256: &[u8; 32],
+        binding: &StatusBinding,
+        now_ms: u64,
+    ) -> Result<u64, BrokerFault>;
+}
+
+/// Fail-closed revocation authority until a signed/current feed is composed.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UnavailableKernelQuicRevocationAuthority;
+
+impl KernelQuicRevocationAuthority for UnavailableKernelQuicRevocationAuthority {
+    fn checked_at_ms(
+        &mut self,
+        _: &[u8; 32],
+        _: &StatusBinding,
+        _: u64,
+    ) -> Result<u64, BrokerFault> {
+        Err(BrokerFault::BackendUnavailable)
+    }
+}
+
+/// Adapter for the pinned candidate's authenticated GnuTLS helper. The caller
+/// must pass an already-connected candidate QUIC socket; this adapter never
+/// opens arbitrary network sockets or reads peer policy from app requests.
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+pub(crate) struct LibquicAuthenticatedKernelConnector<R> {
+    revocation: R,
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+impl<R> LibquicAuthenticatedKernelConnector<R> {
+    pub(crate) fn new(revocation: R) -> Self {
+        Self { revocation }
+    }
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+#[repr(C)]
+struct RawAuthenticatedPeerEvidence {
+    version: u32,
+    peer_spki_sha256: [u8; 32],
+    exporter: [u8; 32],
+    tls_version: [libc::c_char; 16],
+    alpn: [libc::c_char; 64],
+    server_name: [libc::c_char; 256],
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+#[link(name = "quic")]
+unsafe extern "C" {
+    fn quic_client_authenticated_handshake(
+        socket_fd: libc::c_int,
+        hostname: *const libc::c_char,
+        expected_alpn: *const libc::c_char,
+        expected_spki_sha256: *const u8,
+        evidence: *mut RawAuthenticatedPeerEvidence,
+    ) -> libc::c_int;
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+impl<R: KernelQuicRevocationAuthority> AuthenticatedKernelQuicConnector
+    for LibquicAuthenticatedKernelConnector<R>
+{
+    fn authenticate_socket(
+        &mut self,
+        socket_fd: RawFd,
+        binding: &StatusBinding,
+    ) -> Result<AuthenticatedHandshakeEvidence, BrokerFault> {
+        use std::ffi::CString;
+
+        if binding.trusted_server_name.is_empty()
+            || binding.trusted_server_name.len() > 255
+            || binding.trusted_server_name.as_bytes().contains(&0)
+        {
+            return Err(BrokerFault::Denied);
+        }
+        let hostname = CString::new(binding.trusted_server_name.as_str())
+            .map_err(|_| BrokerFault::Denied)?;
+        let alpn = CString::new(REQUIRED_ALPN).expect("constant ALPN has no NUL");
+        let pin = decode_sha256_pin(&binding.trusted_peer_pin_sha256)?;
+        // All fields are fixed-width integers or byte arrays. The C helper
+        // clears this object on failure and returns evidence only on success.
+        let mut raw: RawAuthenticatedPeerEvidence = unsafe { std::mem::zeroed() };
+        // SAFETY: the helper accepts a borrowed socket fd, NUL-terminated
+        // policy strings, a 32-byte pin, and a writable fixed-layout result.
+        // The selected optional feature requires the patched libquic symbol.
+        let result = unsafe {
+            quic_client_authenticated_handshake(
+                socket_fd,
+                hostname.as_ptr(),
+                alpn.as_ptr(),
+                pin.as_ptr(),
+                &mut raw,
+            )
+        };
+        if result != 0 || raw.version != 1 {
+            return Err(BrokerFault::BackendUnavailable);
+        }
+        let evidence = AuthenticatedHandshakeEvidence {
+            peer_spki_sha256: raw.peer_spki_sha256,
+            tls_exporter: raw.exporter,
+            tls_version: bounded_c_string(&raw.tls_version).ok_or(BrokerFault::Denied)?,
+            alpn: bounded_c_string(&raw.alpn).ok_or(BrokerFault::Denied)?,
+            server_name: bounded_c_string(&raw.server_name).ok_or(BrokerFault::Denied)?,
+        };
+        if evidence.tls_version != REQUIRED_TLS_VERSION
+            || evidence.alpn != REQUIRED_ALPN
+            || evidence.server_name != binding.trusted_server_name
+            || !constant_time_eq(&evidence.peer_spki_sha256, &pin)
+            || evidence.tls_exporter == [0; 32]
+        {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(evidence)
+    }
+
+    fn check_revocation(
+        &mut self,
+        evidence: &AuthenticatedHandshakeEvidence,
+        binding: &StatusBinding,
+        now_ms: u64,
+    ) -> Result<u64, BrokerFault> {
+        self.revocation
+            .checked_at_ms(&evidence.peer_spki_sha256, binding, now_ms)
+    }
+}
+
+#[cfg(all(feature = "kernel-quic-helper", target_os = "linux"))]
+fn bounded_c_string<const N: usize>(value: &[libc::c_char; N]) -> Option<String> {
+    let bytes = unsafe { std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), N) };
+    let end = bytes.iter().position(|byte| *byte == 0)?;
+    if end == 0 {
+        return None;
+    }
+    std::str::from_utf8(&bytes[..end]).ok().map(str::to_owned)
+}
+
 /// A short-lived, app-session-scoped claim about one already authenticated
 /// kernel QUIC socket. The socket cookie prevents a lease from being replayed
 /// against another descriptor, even if the numeric file descriptor is reused.
