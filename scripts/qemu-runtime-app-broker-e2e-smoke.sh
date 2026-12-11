@@ -264,6 +264,7 @@ if [ -f /negative-case ]; then NEGATIVE_CASE="$(/bin/busybox cat /negative-case)
 case "$NEGATIVE_CASE" in
   wrong-pin|wrong-identity|revoked-pin|stale-policy) OZMA_STATUS_EXPECT_NO_REQUEST=1 /status-server ;;
   unauthorized-profile|unauthorized-subscription|unavailable-kernel|mapping-no-common-profile) OZMA_STATUS_EXPECT_NO_CONNECTION=1 /status-server ;;
+  mapping-ready) OZMA_STATUS_MAX_REQUESTS=1 OZMA_STATUS_FLAGS_V1=5 /status-server ;;
   *) OZMA_STATUS_MAX_REQUESTS=3 OZMA_STATUS_FLAGS_V1=5 /status-server ;;
 esac
 rc=$?
@@ -754,10 +755,15 @@ for marker in "${markers[@]}"; do
 done
 if [[ -n "$CANDIDATE" ]]; then
   if [[ -z "$NEGATIVE_CASE" || "$NEGATIVE_CASE" == mapping-ready ]]; then
+    expected_peer_response_index=3
+    if [[ "$NEGATIVE_CASE" == mapping-ready ]]; then
+      # Only the signed app's per-caller READY binding reaches the source.
+      expected_peer_response_index=1
+    fi
     grep -Fq 'ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19' "$QEMU_LOG" || { echo 'catalog-authorized app did not log candidate peer sample' >&2; cat "$QEMU_LOG" >&2; exit 1; }
     grep -Fq 'status_peer_handshake=passed request_index=1' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer handshake missing' >&2; exit 1; }
     grep -Fq 'status_peer_request_validated=passed request_index=1' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer request missing' >&2; exit 1; }
-    grep -Fq 'status_peer_response_sent=passed request_index=3' "$OUT/2b-status-peer-qemu.log" || { echo '2B peer responses missing' >&2; exit 1; }
+    grep -Fq "status_peer_response_sent=passed request_index=$expected_peer_response_index" "$OUT/2b-status-peer-qemu.log" || { echo '2B peer responses missing for the authorized request count' >&2; exit 1; }
     if [[ "$NEGATIVE_CASE" == mapping-ready ]]; then
       grep -Fq 'ozmaos-2b-mapping-protocol descriptor_sha256=' "$QEMU_LOG" || { echo 'signed app did not complete mapping READY' >&2; exit 1; }
       grep -Fq 'ozmaos-2b-mapping-ready synthetic_responder=READY status_read=delivered carrier_negotiation=none' "$QEMU_LOG" || { echo 'mapping-ready result did not disclose its synthetic responder limitation' >&2; exit 1; }

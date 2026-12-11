@@ -91,6 +91,37 @@ mod development {
         }
     }
 
+    /// Append one QUIC stream receive event. The UAPI may report stream FIN as
+    /// a zero length event after the final data event; accept that orderly EOF
+    /// while still rejecting empty nonterminal reads, datagrams, and another
+    /// stream's data.
+    fn append_response_chunk(
+        response: &mut Vec<u8>,
+        buffer: &[u8],
+        read: isize,
+        received_stream_id: i64,
+        expected_stream_id: i64,
+        flags: u32,
+    ) -> Result<bool, BrokerFault> {
+        if read < 0 || received_stream_id != expected_stream_id || flags & MSG_QUIC_DATAGRAM != 0 {
+            return Err(BrokerFault::BackendUnavailable);
+        }
+        if read == 0 {
+            return if flags & MSG_QUIC_STREAM_FIN != 0 {
+                Ok(true)
+            } else {
+                Err(BrokerFault::BackendUnavailable)
+            };
+        }
+
+        let length = usize::try_from(read).map_err(|_| BrokerFault::BackendUnavailable)?;
+        if length > buffer.len() || response.len().saturating_add(length) > MAX_RESPONSE_BYTES {
+            return Err(BrokerFault::ResourceExhausted);
+        }
+        response.extend_from_slice(&buffer[..length]);
+        Ok(flags & MSG_QUIC_STREAM_FIN != 0)
+    }
+
     #[repr(C)]
     struct QuicTransportParam {
         remote: u8,
@@ -735,15 +766,15 @@ mod development {
                         &mut flags,
                     )
                 };
-                if read <= 0 || stream_id != self.stream_id || flags & MSG_QUIC_DATAGRAM != 0 {
-                    return Err(BrokerFault::BackendUnavailable);
-                }
-                let read = read as usize;
-                if response.len().saturating_add(read) > MAX_RESPONSE_BYTES {
-                    return Err(BrokerFault::ResourceExhausted);
-                }
-                response.extend_from_slice(&buffer[..read]);
-                finished = flags & MSG_QUIC_STREAM_FIN != 0;
+                finished = append_response_chunk(
+                    &mut response,
+                    &buffer,
+                    read,
+                    stream_id,
+                    self.stream_id,
+                    flags,
+                )
+                .inspect_err(|error| debug_stage("status_response_stream", error))?;
             }
             let response: StatusResponse =
                 serde_json::from_slice(&response).map_err(|_| BrokerFault::InvalidRequest)?;
@@ -894,6 +925,37 @@ mod development {
         use std::net::UdpSocket;
         use std::os::fd::OwnedFd;
         use std::time::Duration;
+
+        #[test]
+        fn status_response_accepts_fin_only_after_stream_data() {
+            let mut response = Vec::new();
+            assert_eq!(
+                append_response_chunk(&mut response, b"{\"ok\":true}", 11, 0, 0, 0),
+                Ok(false)
+            );
+            assert_eq!(
+                append_response_chunk(&mut response, &[], 0, 0, 0, MSG_QUIC_STREAM_FIN),
+                Ok(true)
+            );
+            assert_eq!(response, b"{\"ok\":true}");
+        }
+
+        #[test]
+        fn status_response_rejects_empty_nonterminal_reads_and_wrong_streams() {
+            let mut response = Vec::new();
+            assert_eq!(
+                append_response_chunk(&mut response, &[], 0, 0, 0, 0),
+                Err(BrokerFault::BackendUnavailable)
+            );
+            assert_eq!(
+                append_response_chunk(&mut response, b"x", 1, 4, 0, 0),
+                Err(BrokerFault::BackendUnavailable)
+            );
+            assert_eq!(
+                append_response_chunk(&mut response, b"x", 1, 0, 0, MSG_QUIC_DATAGRAM),
+                Err(BrokerFault::BackendUnavailable)
+            );
+        }
 
         fn source() -> DevelopmentKernelQuicStatusSource {
             let policy = DevelopmentPolicy {

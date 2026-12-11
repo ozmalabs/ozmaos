@@ -107,23 +107,33 @@ work, and keep each development result distinct from qualification.
    fault from `DevelopmentKernelQuicStatusSource::snapshot_for` while making
    the QUIC request. The peer log records a handshake, validated request, and
    response at request index 1, then exits nonzero because its smoke expects
-   request index 3. Diagnose stream/datagram framing and peer request sequence /
-   connection lifetime; this is a runtime source/peer integration failure, not
-   a reporting-only defect. Update the hosted baseline from retained artifacts.
+   request index 3. The QUIC receive path treated a zero-length stream-FIN event
+   as `BackendUnavailable`; it now accepts orderly FIN after response data and
+   continues to reject empty nonterminal reads, wrong streams, and datagrams.
+   The mapping-ready caller is the only app with that session-bound READY grant,
+   so its peer budget is one; ordinary positive mode still requires three. Two
+   focused receive-event tests, formatting, shell syntax, and diff checks pass.
+   A hosted rerun is still required. This is a runtime source/peer integration
+   failure, not a reporting-only defect.
    Run `48826577062` on `09610fe` remains in progress and may provide another
    observation of these signed-app paths. It predates the current Windows
    fixture and mesh-plan digest fixes, so it cannot verify the updated full
    pipeline. Run `48829611408` did not reach these guest gates. Continue this
    2B diagnosis independently of the full-pipeline rerun.
    The reviewed broker/importer changes were pushed as `09610fe` and hosted run
-   `48826577062` is now executing against that commit, including the native
+   `48826577062` was launched against that commit, including the native
    Windows host tests. Its native Windows job failed 9 of 23 SQLite host tests;
    the failed calls all opened `TestDatabase` fixtures under the general temp
    directory and received `Denied` during path preflight. The same fixture
    issue broke the Named Pipe test before its server started. The worktree now
    puts fixtures under unique `USERPROFILE` directories without weakening
-   product ACL checks; all 23 Windows GNU tests pass under Wine. Native
-   roundtrip verification remains pending. The earlier Windows
+   product ACL checks; all 23 Windows GNU tests pass under Wine. Hosted run
+   `48833027133` on `23dd2f1` shows this path change is insufficient on native
+   Windows: the host step again has 14 passed and 9 failed, beginning with the
+   USERPROFILE fixture path-acceptance assertion; dependent SQLite and Named
+   Pipe tests then receive `Denied`. Diagnose the actual owner/DACL on the
+   profile ancestors and arrange a secure test fixture ACL without weakening
+   product policy. Native roundtrip verification remains pending. The earlier Windows
    failure on `3adbc43` cannot verify this change either.
    Follow-up run `48829611408` on `58e24f8` completed with failure. Dashboard and
    family SDK jobs passed; the native Windows host-boundary step failed again
@@ -140,8 +150,8 @@ work, and keep each development result distinct from qualification.
    suite passes 23/23 under Wine. Do not count candidate peer evidence from
    this run. Run `48826577062` on `09610fe` remains in progress, so its final
    Core and Windows results remain pending; it predates both current worktree
-   fixes. A new run after both fixes is required to verify native Windows and
-   the full pipeline.
+   fixes. A new run after the mapping and native fixture fixes is required to
+   verify native Windows and the full pipeline.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
    app valid status, pin/revocation/staleness denials, unauthorized profile and
    subscription denials, forced-kernel-unavailable mode, and cross-app/service
@@ -183,10 +193,14 @@ work, and keep each development result distinct from qualification.
    `backend_unavailable`; its guest report was never emitted. The fault occurs
    in `DevelopmentKernelQuicStatusSource::snapshot_for` during the QUIC request
    path after binding and lease checks. The peer log records a handshake,
-   validated request, and response at index 1, then exits nonzero because the
-   harness expects request index 3. Diagnose request framing and peer
-   sequence/connection lifetime before changing assertions or expected
-   outcomes.
+   validated request, and response at index 1; its nonzero exit came from the
+   mapping-ready harness incorrectly waiting for three authorized callers.
+   The local fix handles a valid zero-length QUIC stream-FIN after response
+   data, adds two fail-closed receive-event regressions, and expects one peer
+   response only for mapping-ready (the ordinary positive scenario still
+   expects three). Targeted tests, formatting, shell syntax, and diff checks
+   pass. Keep this gate open until the hosted guest confirms READY-to-StatusRead
+   delivery and emits the report.
    Signed-app wrong-pin, mismatched-identity, revoked-pin, stale-policy, and
    unauthorized-profile, unauthorized-subscription, and unavailable-kernel
    cases passed. The no-common-profile case is corroborated by its retained
