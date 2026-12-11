@@ -159,10 +159,11 @@ struct SignedCatalogEnvelope {
     signature_hex: String,
 }
 
-/// Root-selected catalog authority for development and host integration.
+/// Host-selected catalog authority for development and host integration.
 /// The catalog signature covers the canonical serde representation of its
 /// payload; peer facts must match an entry exactly before a session is minted.
-/// No instance is created by default, so an unconfigured host still denies.
+/// The caller must protect the catalog path and verifying key. No instance is
+/// created by default, so an unconfigured host still denies.
 pub struct SignedCatalogSessionAuthority {
     payload: SignedCatalogPayload,
     verifying_key: VerifyingKey,

@@ -52,7 +52,8 @@ ID, operation, payload, and deadline, then dispatches it. The supplied
 installed by default.
 
 `SignedCatalogSessionAuthority` provides a bounded development verifier for a
-root-selected Ed25519-signed catalog. The signature covers the canonical
+host-selected Ed25519-signed catalog. The caller must protect the catalog path
+and verifying key. The signature covers the canonical
 catalog payload, and an entry must match process ID, process creation time,
 token SID, and executable path before its session context and grants are
 returned. It is opt-in and does not establish production key provisioning,
