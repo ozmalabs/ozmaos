@@ -67,3 +67,44 @@ python3 -m unittest discover -s scripts -p 'test_kernel_image_module_link_report
 CI runs it before the 2K QEMU module-loader and signed-image jobs. The tests
 validate the reporting boundary; they do not replace those guest runs or
 strengthen their qualification level.
+
+## Runtime-tested provisional QUIC module in signed UKIs
+
+On 2026-12-12, a retained provisional kernel QUIC candidate report was linked
+to a new OVMF Secure Boot A/B/recovery image run. The candidate report recorded
+the unsigned experimental module loading in a separate direct-QEMU guest and
+passing its PSK loopback stream/datagram suite. The image run then packaged
+those exact kernel and `quic.ko` bytes with BusyBox into the signed development
+UKIs. A, B, and recovery booted with Secure Boot enabled, reported the QUIC
+module payload present, and ran Core reconciliation; wrong-signer and tampered
+images were rejected before guest startup.
+
+The self-contained link report and child artifacts are at
+`/tmp/ozmaos-0b-quic-uki-payload-2026-12-12-rerun/kernel-quic-uki-link-report.json`
+(SHA-256 `e2fda14422bc52e5883e6d02a5e84f053990d96407d8e886282c3f3dcfba9077`).
+The report links kernel SHA-256
+`3d8ba4b1c3db27ba6cc078e00c9e05884cc1133f6ddead9908b9c2b8dd75d580` and QUIC
+module SHA-256
+`ac16793fd8593ff30c7e354db48af0b7bfb99d93bdf4748d85309c978da5f043` across
+the runtime probe and signed UKI manifest. Run
+`python3 scripts/kernel_quic_image_link_report.py --validate IMAGE_DIR` to
+revalidate the closed bundle. CI now repeats this sequence with runner-provided
+provisional kernel inputs and uploads the linked bundle.
+
+This joins one experimental module build/load/runtime result to its signed
+image payload. The module is not loaded inside Secure Boot guests; those guests
+check payload presence. The peer is a same-guest PSK fixture, the bundled image
+helper is BusyBox rather than the candidate `libquic`, and no production
+provenance, signer policy, peer trust, QUIC qualification, or hardware result
+is established. `qualification=none`.
+
+The candidate-to-UKI report has focused tests for CLI validation, source-report
+closure, exact module linkage, and artifact mutation rejection:
+
+```sh
+python3 -m unittest discover -s scripts -p 'test_kernel_quic_image_link_report.py'
+```
+
+Both `scripts/check.sh` and the hosted workflow run this test. The QEMU workflow
+also exercises the candidate module before packaging its exact kernel and
+module bytes in the signed UKIs.

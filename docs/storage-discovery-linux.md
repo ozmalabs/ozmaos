@@ -59,6 +59,18 @@ Run the focused fixture tests with:
 cargo test -p ozmad linux_storage_discovery --lib
 ```
 
+Run the closed fixture-only discovery and two-sample rate suite with:
+
+```sh
+python3 scripts/run-storage-discovery-conformance.py --report /tmp/ozmaos-storage-discovery.json
+```
+
+The runner requires every named selector to match and pass, and records source
+and fixture hashes, commands, counts, and limits. It is also part of
+`scripts/check.sh`. This remains fixture evidence: it does not inspect host
+storage or make production observer, workload-attribution, quota, or hardware
+qualification claims.
+
 The configured collector tests verify that mount preflight completes before
 the fake statvfs source is called, block and pressure records are included,
 and missing, unreadable, malformed, or oversized pressure files remain

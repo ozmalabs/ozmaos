@@ -47,26 +47,25 @@ Continue using provisional kernel and image inputs for transitive development.
 Do not let a missing production kernel, image, or authority block unrelated
 work, and keep each development result distinct from qualification.
 
-1. **Finish and record current pipeline runs.** The current working tree passed
-   `scripts/check.sh`, including its 562 Core library tests, workspace tests,
-   workspace Clippy, focused report/conformance checks, and provisional musl
-   builds. Feature-gated 2B Clippy also passes. Hosted run `48793031160` on
-   `c14daf9` failed Core local checks because its test-only handshake fixture
-   was unused by default Clippy when `kernel-quic-helper` was off. The fixture
-   is now compiled only with that feature, and feature-path diagnostics use
-   `inspect_err` to satisfy the current Clippy lint; local default and
-   feature-gated Clippy plus focused 2B tests pass. This correction is not yet
-   hosted. Run `48794605201` on `3ce6004` also failed at the same default
-   Clippy check before reaching QEMU. Commit `de3470c` applies the feature gate
-   and `inspect_err` fixes; hosted run `48795571213` remains in progress with
-   its Core job running. Windows and macOS SDK, family conformance and Core
-   Dashboard Windows build jobs passed. Run `48796233197` on `f93c90c` also has
-   its Core job running; Windows host-boundary tests, Windows/macOS SDK,
-   dashboard and family jobs passed. Latest run `48797807745` on `269cda4` has
-   its Core job running; its Windows/macOS SDK, dashboard and family jobs
-   passed. Earlier run `48791617376` on `951b25b` remains in progress. Do not
-   treat any of these as a green baseline until final Core job results are
-   recorded.
+1. **Finish and record current pipeline runs.** At `a82e75d`, local
+   `scripts/check.sh` passed, including 562 Core library tests, workspace
+   tests and Clippy, focused report/conformance checks, and provisional musl
+   builds. Since that checkpoint, the provisional 0B/2K signed-UKI linkage
+   report and fixture-only Linux storage discovery suite were added; the full
+   `scripts/check.sh` passed again with both sets of checks included. The
+   storage report is `/tmp/ozmaos-storage-discovery-2026-12-12.json` (SHA-256
+   `a69e7ab33bcdf4e7735409cdd56eb8de0500b89536bab5952b142f1581d96e70`), and
+   the provisional QUIC-to-UKI report is `/tmp/ozmaos-0b-quic-uki-payload-2026-12-12-rerun/kernel-quic-uki-link-report.json`
+   (SHA-256 `e2fda14422bc52e5883e6d02a5e84f053990d96407d8e886282c3f3dcfba9077`).
+   Feature-gated 2B Clippy and focused mapping tests also passed. Hosted run
+   `48806760174` is the current run for this checkpoint. Its family SDK
+   conformance and Core Dashboard Windows build jobs passed; its native Windows
+   host-boundary test step failed, the macOS SDK job passed, and the Core job
+   was still running at the latest poll. The Windows failure log is unavailable
+   until the run completes. Record the final Core result, inspect and repair
+   the Windows failure, and rerun before calling this a green hosted baseline.
+   Earlier run IDs below are historical pipeline evidence, not the current
+   run.
 2. **Complete signed-app 2B mapping and status integration.** Existing signed-
    app valid status, pin/revocation/staleness denials, unauthorized profile and
    subscription denials, forced-kernel-unavailable mode, and cross-app/service
@@ -115,13 +114,16 @@ work, and keep each development result distinct from qualification.
    Trusted catalog/service configuration lifecycle, process/storage adapters,
    and physical power-loss qualification also remain open. WAL and Wine tests
    do not establish power-loss durability.
-4. **Progress 0B/2K as transitive development work.** The 2K report-link
-   validator now checks exact kernel/module tuple linkage, closed-report source
-   files, and rejection of digest mutation; 17 related local tests pass and CI
-   runs the focused validator before the QEMU guest jobs. Hosted execution is
-   pending. Continue with reproducible provisional inputs and exercise
-   build/load/runtime boundaries; do not wait for a production kernel tuple or
-   treat a successful module load as transport qualification.
+4. **Progress 0B/2K as transitive development work.** Local QEMU now links the
+   experimental candidate QUIC module's runtime evidence to its exact kernel
+   and module bytes packaged in Secure Boot A/B/recovery UKIs. The closed report
+   verifies each child bundle and records payload presence, signature rejection,
+   and Core startup while explicitly keeping `qualification=none`. Focused
+   report-link tests also pass, and CI is wired to repeat and upload the linked
+   bundle; hosted execution is pending. The module is not loaded in the signed
+   image guests, and the runtime peer remains a same-guest PSK fixture. Continue
+   with reproducible provisional inputs; do not wait for a production kernel
+   tuple or treat module load as transport qualification.
 5. **Run independent project tracks concurrently.** Continue OzmaFS/storage,
    build-family and SDK conformance, workload lifecycle, mesh/placement, and
    adapter work against local or simulated boundaries where needed. For each

@@ -392,7 +392,13 @@ major/minor, with provenance/freshness and explicit unknowns for missing or
 invalid fields. One counter sample does not establish I/O rates or workload
 attribution. Fixture tests do not inspect the current host's devices or mounts. See
 the [Linux storage discovery scaffold](storage-discovery-linux.md) for its API,
-fixture command and remaining work.
+fixture command and remaining work. The fixture-only discovery and two-sample
+host-device rate selectors now run through
+`scripts/run-storage-discovery-conformance.py`, including in `scripts/check.sh`;
+the retained report is `/tmp/ozmaos-storage-discovery-2026-12-12.json` (SHA-256
+`a69e7ab33bcdf4e7735409cdd56eb8de0500b89536bab5952b142f1581d96e70`, 16
+selectors passed). This adds repeatable development evidence, not host inventory
+or production qualification.
 
 A second fixture-only slice provides independent, injected read-only probes for
 configured service reachability and workload-namespace access. Credential,

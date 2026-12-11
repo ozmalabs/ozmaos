@@ -56,6 +56,40 @@ adapter. `open_sqlite` supplies the SQLite provider for this composition. The
 `UnavailableCanonicalRuntimeBridge` still denies all non-settings requests,
 and no Core-specific concrete adapter is installed by default.
 
+The remaining composition is an architecture gap rather than a missing
+conversion function. Core exposes `broker::BrokerRequest`, `Operation`, and
+`broker_runtime::RuntimeContext`, and `RuntimeContext::App` can carry the same
+target-neutral `AppSessionContext` as the Windows session. However, those
+broker APIs live in `ozmad`, whose library unconditionally builds Unix-only
+transport, session-registry, storage, launcher, and runtime modules. The
+reproducible check `cargo check -p ozmad --target x86_64-pc-windows-gnu --lib`
+currently fails with 426 errors, starting with
+`std::os::unix`/`std::os::fd` imports in `admission.rs`, `app_session.rs`,
+`broker.rs`, `broker_listener.rs`, and `broker_runtime.rs`, followed by Unix
+`libc` APIs such as `flock` and `prctl`. In addition, `BrokerServices` stores a
+concrete Linux `PrivateSettingsStore`; its settings route has no injectable
+provider trait implemented by the Windows SQLite backend. The host's generic
+`CanonicalRuntimeBridge` cannot call the Core handler until these seams are
+made target-neutral.
+
+There is also an authority-context mismatch: `AuthorizedWindowsSession` carries
+capability and operation grants, while Core's `RuntimeContext::App` carries
+only `AppSessionContext`. Core's normal `RequestAuthorizer` derives that
+context from the Unix `SessionAuthority` and peer credentials. A Windows
+adapter that drops those grants or fabricates a Core context would bypass the
+authority boundary. The shared bridge context must preserve the authorized
+grants and provide a typed conversion path used by the settings handler.
+
+Executable next step: extract Core's wire types (`Operation`,
+`BrokerRequest`/`StrictJson`, `BrokerFault`, and the handler interface) into a
+target-neutral broker-contract crate; factor settings storage behind a Core
+provider trait and add a small target-neutral settings route that accepts a
+shared authorized context containing `AppSessionContext` plus validated host
+grants; then implement the Windows adapter against those exact types and run
+the signed Windows pipe settings path. Keep the Linux Unix
+listener/session-registry modules behind Linux cfgs. This avoids treating the
+current host-local JSON dispatcher as proof of Core integration.
+
 The private-settings dispatch seam accepts an `AuthorizedWindowsSession`, the
 settings operation number, the verified request ID, payload, and an injected
 `PrivateSettingsBackend`. It derives app ID, namespace, app-instance ID, value
@@ -70,7 +104,7 @@ the same app instance when trusted continuity policy permits it. The backend
 trait defines get, put, and receipt lookup with typed errors. The SQLite
 development provider implements atomic revision and receipt transactions,
 scope isolation, replay checks and fail-closed schema/integrity validation.
-Twelve Windows-target tests passed under Wine, including bridge composition,
+Eighteen Windows-target tests passed under Wine, including bridge composition,
 database reopen, lost-reply replay and cross-instance denial. These results do
 not qualify native Windows behavior or power-loss durability. The configured
 database path remains trusted service input. The SQLite constructor

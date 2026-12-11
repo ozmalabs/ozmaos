@@ -365,6 +365,32 @@ jobs:
             "$headers" \
             "$(command -v busybox)" \
             "$RUNNER_TEMP/ozmaos-quic-candidate"
+      - name: Validate provisional QUIC-to-UKI report linkage
+        run: python3 -m unittest discover -s scripts -p 'test_kernel_quic_image_link_report.py'
+      - name: Package the runtime-tested QUIC module into Secure Boot UKIs
+        env:
+          CANDIDATE_DIR: ${{ runner.temp }}/ozmaos-quic-candidate
+          OZMA_QEMU_KERNEL: ${{ runner.temp }}/ozmaos-quic-candidate/inputs/provisional-vmlinuz
+          OZMA_QEMU_KERNEL_MODULE: ${{ runner.temp }}/ozmaos-quic-candidate/inputs/quic.ko
+          OZMA_QEMU_KERNEL_HELPER: ${{ runner.temp }}/ozmaos-quic-candidate/inputs/busybox
+          OZMA_SECUREBOOT_OUT: ${{ runner.temp }}/ozmaos-quic-secureboot-image
+          OZMA_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd
+          OZMA_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd
+          OZMA_SECUREBOOT_TEST_KEY: /usr/share/ovmf/PkKek-1-snakeoil.key
+          OZMA_SECUREBOOT_TEST_CERT: /usr/share/ovmf/PkKek-1-snakeoil.pem
+          OZMA_UKIFY: /usr/bin/ukify
+          OZMA_UKI_STUB: /usr/lib/systemd/boot/efi/linuxx64.efi.stub
+          OZMA_PEFILE_PATH: /usr/lib/python3/dist-packages
+          OZMA_QEMU_BOOT_SECONDS: '20'
+        run: |
+          set -euo pipefail
+          python3 scripts/qemu_kernel_quic_candidate_report.py validate \
+            "$CANDIDATE_DIR/kernel-quic-candidate-report.json" --verify-files
+          scripts/qemu-secureboot-slots-dev.sh
+          python3 scripts/kernel_quic_image_link_report.py \
+            "$OZMA_SECUREBOOT_OUT" --candidate-dir "$CANDIDATE_DIR"
+          python3 scripts/kernel_quic_image_link_report.py \
+            --validate "$OZMA_SECUREBOOT_OUT"
       - name: Test feature-gated 2B mapping and READY authorization
         env:
           LD_LIBRARY_PATH: ${{ runner.temp }}/ozmaos-quic-candidate/root/libquic
@@ -732,6 +758,14 @@ jobs:
         with:
           name: ozmaos-2k-module-loader-development-evidence
           path: ${{ runner.temp }}/ozmaos-qemu-2k-module-loader/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload signed QUIC kernel payload linkage evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-0b-provisional-quic-signed-image-link-evidence
+          path: ${{ runner.temp }}/ozmaos-quic-secureboot-image/
           if-no-files-found: warn
           retention-days: 7
       - name: Upload provisional 2K kernel/module linked evidence
