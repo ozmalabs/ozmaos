@@ -8,8 +8,8 @@
 //! The manifest limits value type is shared from the target-neutral session
 //! contracts crate; this file provider remains Linux/Core-local.
 
-use serde::{Deserialize, Serialize};
 pub use ozmaos_session_contracts::ManifestSettingsLimits;
+use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
 use serde_json::Value;

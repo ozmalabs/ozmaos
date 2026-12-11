@@ -32,7 +32,6 @@ pub mod enrollment_runtime;
 #[path = "model/forced_kernel_status.rs"]
 pub mod forced_kernel_status;
 pub mod forced_kernel_status_broker;
-pub mod kernel_quic_lease;
 pub mod generation;
 pub mod generation_management;
 #[path = "model/git_graph.rs"]
@@ -40,6 +39,7 @@ pub mod git_graph;
 pub mod git_loose_object;
 pub mod git_pack;
 pub mod git_repository;
+pub mod kernel_quic_lease;
 pub mod linux_resource_observer;
 pub mod linux_storage_discovery;
 pub mod local_lease_coordinator;

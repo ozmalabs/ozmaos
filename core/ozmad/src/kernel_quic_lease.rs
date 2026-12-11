@@ -131,8 +131,8 @@ impl<R: KernelQuicRevocationAuthority> AuthenticatedKernelQuicConnector
         {
             return Err(BrokerFault::Denied);
         }
-        let hostname = CString::new(binding.trusted_server_name.as_str())
-            .map_err(|_| BrokerFault::Denied)?;
+        let hostname =
+            CString::new(binding.trusted_server_name.as_str()).map_err(|_| BrokerFault::Denied)?;
         let alpn = CString::new(REQUIRED_ALPN).expect("constant ALPN has no NUL");
         let pin = decode_sha256_pin(&binding.trusted_peer_pin_sha256)?;
         // All fields are fixed-width integers or byte arrays. The C helper
@@ -334,8 +334,7 @@ impl KernelQuicConnectionLease {
             || self.peer_spki_sha256 == [0; 32]
             || self.tls_exporter == [0; 32]
             || self.revocation_checked_at_ms > now_ms
-            || now_ms.saturating_sub(self.revocation_checked_at_ms)
-                > binding.max_revocation_age_ms
+            || now_ms.saturating_sub(self.revocation_checked_at_ms) > binding.max_revocation_age_ms
             || binding.max_revocation_age_ms == 0
             || binding.max_revocation_age_ms > MAX_REVOCATION_AGE_MS
             || now_ms >= self.expires_at_ms
@@ -425,6 +424,8 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
     left.iter()
         .zip(right)
-        .fold(0_u8, |difference, (left, right)| difference | (left ^ right))
+        .fold(0_u8, |difference, (left, right)| {
+            difference | (left ^ right)
+        })
         == 0
 }
