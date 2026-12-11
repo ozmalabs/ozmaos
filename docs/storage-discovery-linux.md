@@ -88,9 +88,11 @@ below; no protocol backend or namespace-entry adapter is implemented. There is
 no persistent observation store, graph CLI, host-facing inventory API, or peer
 publication/redaction layer. Pool admission consumes only fresh statvfs values
 for exact root-configured mountpoints and remains `ObserveOnly`; it does not
-enforce quotas. Mount aliases and bind mounts are not canonicalized into
-backing-pool identity. Missing, malformed, or stale observations clear prior
-capacity samples and fail storage admission closed.
+enforce quotas. A conservative duplicate guard rejects distinct mount paths
+with the same major/minor and filesystem type, but does not resolve arbitrary
+backing-pool aliases or prove that different device IDs have independent
+physical pools. Missing, malformed, or stale observations clear prior capacity
+samples and fail storage admission closed.
 
 ## Read-only reachability interface
 
@@ -118,13 +120,16 @@ reopen until the existing recovery protocol resolves them. Monotonic pool
 observations are discarded on reopen, so storage admissions require a fresh
 observation after restart.
 
-The Linux snapshot provider also rejects a policy batch that assigns the same
-mountpoint to multiple accounting pool IDs. This prevents one observed
-filesystem capacity from being counted more than once in a single observation
-set. Policy mountpoints must use a single lexical spelling (no repeated or
-trailing separators), so textual aliases cannot evade that check. This does
-not canonicalize bind mounts or prove distinct mountpoints have independent
-backing pools.
+The Linux snapshot provider rejects a policy batch that assigns the same
+mountpoint to multiple accounting pool IDs. It also rejects distinct configured
+mount paths whose mount records share the same parsed major/minor and filesystem
+type, since their `statvfs` capacity may describe the same backing filesystem.
+This prevents recognizable bind/mount aliases from being separately counted.
+Policy mountpoints must use a single lexical spelling (no repeated or trailing
+separators), so textual aliases cannot evade the check. This is a conservative
+duplicate guard, not general topology canonicalization: different device IDs
+may still share hidden backing pools, and independent subvolume quotas are not
+observed or admitted as separate pools.
 
 Focused model tests cover headroom, overcommit, volume exclusivity, stale and
 unknown observations, and reservation recovery. The coordinator binds the

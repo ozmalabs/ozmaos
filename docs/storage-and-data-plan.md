@@ -414,8 +414,12 @@ retains the specific `StorageVolumeBusy` reason. The guest's temporary 64 MiB
 tmpfs and read-only `statvfs` observation provide capacity input only. Runtime
 can sample configured mountpoints, but storage claims use `ObserveOnly`: this
 demonstrates reservation accounting and lifecycle behavior, not filesystem
-quota enforcement. Mount aliases are not canonicalized to backing-pool
-identity, and the evidence is development-only (`qualification=none`).
+quota enforcement. The read-only provider now rejects distinct configured mount
+paths with the same parsed major/minor and filesystem type instead of treating
+their reported free capacity as independent. This is a conservative duplicate
+guard; it does not resolve arbitrary backing-pool aliases or observe
+independent subvolume quotas. The evidence remains development-only
+(`qualification=none`).
 
 Not in first scope: automatic RAID/ZFS/LVM assembly, filesystem repair, remote
 formatting, arbitrary network filesystem support, global deduplication,

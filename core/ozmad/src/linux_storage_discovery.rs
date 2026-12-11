@@ -29,6 +29,10 @@ pub enum StoragePoolObservationError {
     InvalidPolicy,
     DuplicatePool(String),
     DuplicateMountpoint(String),
+    DuplicateFilesystemBacking {
+        first_mountpoint: String,
+        duplicate_mountpoint: String,
+    },
     MissingMount(String),
     AmbiguousMount(String),
     CapacityUnknown(String),
@@ -257,6 +261,7 @@ impl StoragePoolObservationProvider for LinuxSnapshotStoragePoolProvider<'_> {
         }
         let mut seen = BTreeSet::new();
         let mut seen_mountpoints = BTreeSet::new();
+        let mut seen_filesystem_backings = BTreeMap::<(u32, u32, String), String>::new();
         let mut observations = Vec::with_capacity(policies.len());
         for policy in policies {
             if !valid_pool_id(&policy.accounting_pool_id)
@@ -291,6 +296,28 @@ impl StoragePoolObservationProvider for LinuxSnapshotStoragePoolProvider<'_> {
                     policy.mountpoint.clone(),
                 ));
             }
+            let Some((major, minor)) = parse_major_minor(&mount.major_minor) else {
+                return Err(StoragePoolObservationError::CapacityUnknown(
+                    policy.mountpoint.clone(),
+                ));
+            };
+            if mount.filesystem_type.is_empty() {
+                return Err(StoragePoolObservationError::CapacityUnknown(
+                    policy.mountpoint.clone(),
+                ));
+            }
+            // Different mount paths can still expose the same superblock
+            // capacity (for example a bind mount). Without an independently
+            // observed quota/fencing boundary, admitting them as distinct pools
+            // could count one filesystem's free space more than once.
+            let backing = (major, minor, mount.filesystem_type.clone());
+            if let Some(first_mountpoint) = seen_filesystem_backings.get(&backing) {
+                return Err(StoragePoolObservationError::DuplicateFilesystemBacking {
+                    first_mountpoint: first_mountpoint.clone(),
+                    duplicate_mountpoint: policy.mountpoint.clone(),
+                });
+            }
+            seen_filesystem_backings.insert(backing, policy.mountpoint.clone());
             let (Some(total), Some(available)) =
                 (mount.total_bytes.value, mount.available_bytes.value)
             else {
@@ -344,6 +371,13 @@ impl StoragePoolObservationProvider for LinuxSnapshotStoragePoolProvider<'_> {
         }
         Ok(observations)
     }
+}
+
+fn parse_major_minor(value: &str) -> Option<(u32, u32)> {
+    let Some((major, minor)) = value.split_once(':') else {
+        return None;
+    };
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
 fn valid_pool_id(value: &str) -> bool {
@@ -1708,6 +1742,48 @@ mod tests {
             ),
             Err(StoragePoolObservationError::InvalidPolicy)
         ));
+    }
+
+    #[test]
+    fn statvfs_provider_rejects_distinct_mount_paths_for_same_filesystem_capacity() {
+        let mut snapshot = fixture_snapshot(122_000, 5_000);
+        let first = snapshot
+            .mounts
+            .iter()
+            .find(|mount| mount.mountpoint == "/data with space")
+            .unwrap()
+            .clone();
+        let alias = snapshot
+            .mounts
+            .iter_mut()
+            .find(|mount| mount.mountpoint == "/run")
+            .unwrap();
+        alias.major_minor = first.major_minor.clone();
+        alias.filesystem_type = first.filesystem_type.clone();
+        alias.total_bytes = first.total_bytes.clone();
+        alias.available_bytes = first.available_bytes.clone();
+
+        let policies = [
+            StoragePoolPolicy {
+                accounting_pool_id: "pool-data".into(),
+                mountpoint: "/data with space".into(),
+                reserved_headroom_bytes: 0,
+                max_observation_age_ms: 5_000,
+            },
+            StoragePoolPolicy {
+                accounting_pool_id: "pool-run".into(),
+                mountpoint: "/run".into(),
+                reserved_headroom_bytes: 0,
+                max_observation_age_ms: 5_000,
+            },
+        ];
+        assert_eq!(
+            LinuxSnapshotStoragePoolProvider::new(&snapshot).observe_pools(&policies, 123_000, 80),
+            Err(StoragePoolObservationError::DuplicateFilesystemBacking {
+                first_mountpoint: "/data with space".into(),
+                duplicate_mountpoint: "/run".into(),
+            })
+        );
     }
 
     #[test]
