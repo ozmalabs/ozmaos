@@ -76,6 +76,14 @@ mod development {
         }
     }
 
+    fn debug_snapshot_time(captured_at_ms: u64, observed_at_ms: u64) {
+        if std::env::var_os("OZMA_QUIC_STATUS_DEBUG").is_some() {
+            eprintln!(
+                "kernel_quic_status_snapshot_time captured_at_ms={captured_at_ms} observed_at_ms={observed_at_ms}"
+            );
+        }
+    }
+
     #[repr(C)]
     struct QuicTransportParam {
         remote: u8,
@@ -410,6 +418,7 @@ mod development {
                     error
                 })?;
             let after_io_ms = Self::trusted_now_ms(&mut self.last_clock_ms, now_ms)?;
+            debug_snapshot_time(snapshot.captured_at_ms, after_io_ms);
             if snapshot.captured_at_ms > after_io_ms {
                 return Err(BrokerFault::Denied);
             }

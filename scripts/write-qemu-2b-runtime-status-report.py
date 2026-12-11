@@ -70,6 +70,8 @@ def main() -> int:
         "status_peer_handshake=passed",
         "status_peer_request_validated=passed",
         "status_peer_response_sent=passed",
+        "status_peer_clock_ms=",
+        "status_peer_captured_at_ms=",
     ]:
         if marker not in (out / "status-server-qemu.log").read_text(errors="replace"):
             raise SystemExit(f"missing peer marker: {marker}")
@@ -113,6 +115,7 @@ def main() -> int:
             "provisional candidate kernel/module and development test certificate",
             "development fixture revocation policy is not a live authority",
             "session context is synthetic and does not exercise host catalog authentication",
+            "the development peer reports its synthetic sample timestamp five seconds behind its wall clock to tolerate inter-QEMU scheduling skew; it does not establish production clock synchronization or sample freshness",
             "negative peer, invalid pin, live revocation, and authority race cases remain open",
             "production kernel provenance, trust policy, and qualification remain open",
         ],

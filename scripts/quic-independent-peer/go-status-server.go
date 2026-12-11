@@ -56,6 +56,10 @@ func main() {
 	if err := json.Unmarshal(payload, &req); err != nil || req.ProtocolVersion != 1 || req.Operation != "status_read" || req.Payload.Profile != "org.ozma.indicators/1" || req.RequestID == "" {
 		log.Fatalf("invalid StatusRead request: %s", payload)
 	}
+	peerTime := time.Now()
+	capturedAt := peerTime.Add(-5 * time.Second)
+	fmt.Printf("status_peer_clock_ms=%d\n", peerTime.UnixMilli())
+	fmt.Printf("status_peer_captured_at_ms=%d offset_ms=5000\n", capturedAt.UnixMilli())
 	response := map[string]any{
 		"protocol_version": 1,
 		"request_id":       req.RequestID,
@@ -63,7 +67,7 @@ func main() {
 			"profile":        req.Payload.Profile,
 			"generation":     7,
 			"sequence":       19,
-			"captured_at_ms": time.Now().UnixMilli(),
+			"captured_at_ms": capturedAt.UnixMilli(),
 			"flags_v1":       []int{1},
 		},
 	}

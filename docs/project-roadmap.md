@@ -163,15 +163,23 @@ remain in scope.
    app launch remain open; keep the default broker fail-closed. A local,
    two-guest development probe now exercises one positive `StatusRead` through
    `ForcedKernelStatusBrokerService`, `RuntimeContext::App`, and the candidate
-   source. Its report `/tmp/ozmaos-2b-runtime-status-e2e-run15/2b-runtime-status-report.json`
-   has SHA-256 `f575d9e85aa642aed67e6b281cb5ed08cbc1d12b87bbcd3ba0d1ece154107114`.
+   source. Its report `/tmp/ozmaos-2b-runtime-status-clockfix/2b-runtime-status-report.json`
+   has SHA-256 `d5d4b61152288280f23d8c2188fdfba8f4d116b4525d34dda2d29a1b6cfaacd0`.
    It uses a synthetic session authority and local composite candidate inputs;
-   it is `guest-tested`, development-only, and `qualification=none`. The report
+   the peer sample timestamp is set five seconds before peer wall clock to tolerate
+   inter-guest scheduling skew, while source future-time rejection stays active.
+   It is `guest-tested`, development-only, and `qualification=none`. The report
    records provisional kernel hash `fc6f2a37b8dafff46ac1ff66361503b1f6eeab0e2df680447299235b7d6453be`,
    module hash `760776abefa305843bfd35f86cfcfcb74bcaf35037c61d569534c4029d1d0b8c`,
    and helper hash `3e80d654c755303034c026622c4863ec708180db8e924f522e8ba659919be851`.
    The CI step now validates its candidate bundle and uploads this separate
-   evidence; hosted execution is pending. Hosted run `48695794265` on commit
+   evidence. Hosted run `48741027851` passed the candidate QUIC and bidirectional
+   independent-peer lanes but failed this new positive runtime step because the
+   synthetic peer timestamp was ahead of the client's post-response clock under
+   inter-guest TCG skew. The development peer now logs both times and reports a
+   sample timestamp five seconds before its wall clock; local QEMU run
+   `2b-runtime-status-clockfix` passes with future-time rejection intact. A
+   hosted rerun is pending. Hosted run `48695794265` on commit
    `70f50c0` passed the Core lane and uploaded the closed candidate report
    (SHA-256 `640c8096f956478abba03670d496346199ad536eb0451787c4bcfa69b153b06c`,
    `qualification=none`). Keep peer trust, production provenance, and
