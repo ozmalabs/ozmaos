@@ -156,7 +156,7 @@ static int run_dashboard(ozma_client_t *client) {
 #if defined(_WIN32)
 static int run_windows_session_revocation_probe(const uint8_t *pipe_name,
                                                 size_t pipe_name_len) {
-    static const uint8_t settings_request[] = "{\"key\":\"dashboard.view\"}";
+    static const uint8_t probe_settings_request[] = "{\"key\":\"dashboard.view\"}";
     ozma_windows_pipe_provider_t *transport = NULL;
     ozma_status_t status = ozma_windows_pipe_provider_create(
         pipe_name, pipe_name_len, 5000, &transport);
@@ -169,7 +169,7 @@ static int run_windows_session_revocation_probe(const uint8_t *pipe_name,
     }
     ozma_buffer_t *response = NULL;
     status = ozma_client_exchange_json(client, OZMA_OPERATION_SETTINGS_GET,
-        settings_request, sizeof(settings_request) - 1, &response);
+        probe_settings_request, sizeof(probe_settings_request) - 1, &response);
     int revoked = status == OZMA_STATUS_UNAVAILABLE && response == NULL;
     ozma_buffer_destroy(response);
     ozma_client_destroy(client);
