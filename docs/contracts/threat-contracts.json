@@ -24,9 +24,9 @@
       "test_selector": "unmapped_manifest_capability_cannot_create_an_operation_grant",
       "status": "partial",
       "limitations": [
-        "Development manifest and signer policy are not production authority"
+        "Development manifest and signer policy are not production authority. ABI 1.13 collaboration helpers bind existing operation numbers and request shapes; they do not create capabilities or operation grants, and host authorization remains required."
       ],
-      "normative_source_sha256": "675b8137ec51d08d955c53e1b16f2dbc0192b2df057dc8204290bd22e07bc19b"
+      "normative_source_sha256": "c64b60d9d1a45571b43f870cb22d1ba2fd98915b163adbd28fa5b195d9a6d6bb"
     },
     {
       "id": "persistence-receipts",
@@ -37,9 +37,9 @@
       "test_selector": "put_publication_cut_matrix_recovers_receipt_or_allows_exact_retry",
       "status": "partial",
       "limitations": [
-        "Interruption after completed syscalls and process reopen are tested; partial writes, power loss, and hardware durability are not"
+        "Interruption after completed syscalls and process reopen are tested; partial writes, power loss, and hardware durability are not. Collaboration proposal events remain volatile and are not revision receipts."
       ],
-      "normative_source_sha256": "332f4fc542cb6b5c96b72f0411bd5c099ba8126a543ceab9981064b244915bcb"
+      "normative_source_sha256": "5815092d5f97f36707446d6373b0426f55700667fe8aee1c355c4273b6360632"
     },
     {
       "id": "provider-fencing",
@@ -52,7 +52,7 @@
       "limitations": [
         "No qualified provider enforces distributed writer fencing or writable relocation"
       ],
-      "normative_source_sha256": "332f4fc542cb6b5c96b72f0411bd5c099ba8126a543ceab9981064b244915bcb"
+      "normative_source_sha256": "5815092d5f97f36707446d6373b0426f55700667fe8aee1c355c4273b6360632"
     },
     {
       "id": "workload-containment",

@@ -259,7 +259,7 @@ def validate(report_path: Path) -> None:
         markers.extend((
             "ozmaos-app-e2e: settings, OzmaFS, FS7 collaboration and denial checks passed",
             f"ozmaos-2b-mapping-protocol descriptor_sha256={descriptor['sha256']} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true",
-            "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none",
+            "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=delivered carrier_negotiation=none",
             "ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19",
         ))
         sequence_markers = markers[-3:]

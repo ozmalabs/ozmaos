@@ -763,7 +763,7 @@ elif [[ "$NEGATIVE_CASE" == mapping-ready ]]; then
   markers+=(
     'ozmaos-app-e2e: mapping READY and StatusRead, settings, OzmaFS and FS7 checks passed'
     'ozmaos-2b-mapping-protocol descriptor_sha256='
-    'ozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none'
+    'ozmaos-2b-mapping-ready synthetic_responder=READY status_read=delivered carrier_negotiation=none'
     'ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19'
   )
 else

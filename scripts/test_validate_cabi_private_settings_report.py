@@ -408,12 +408,32 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
                 log.read_text(encoding="utf-8")
                 + "ozmaos-app-e2e: settings, OzmaFS, FS7 collaboration and denial checks passed\n"
                 + f"ozmaos-2b-mapping-protocol descriptor_sha256={descriptor_digest} records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true\n"
-                + "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none\n"
+                + "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=delivered carrier_negotiation=none\n"
                 + "ozmaos-2b-app-status-delivered profile=org.ozma.indicators/1 generation=7 sequence=19\n"
             )
             report["guest_log"]["sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
             report_path.write_text(json.dumps(report), encoding="utf-8")
             validate(report_path)
+
+            log.write_text(
+                log.read_text(encoding="utf-8").replace(
+                    "status_read=delivered", "status_read=pending"
+                ),
+                encoding="utf-8",
+            )
+            report["guest_log"]["sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "mapping READY and subsequent StatusRead guest markers are out of order"):
+                validate(report_path)
+
+            log.write_text(
+                log.read_text(encoding="utf-8").replace(
+                    "status_read=pending", "status_read=delivered"
+                ),
+                encoding="utf-8",
+            )
+            report["guest_log"]["sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+            report_path.write_text(json.dumps(report), encoding="utf-8")
 
             peer.write_text(
                 "status_peer_handshake=passed request_index=1\n"
@@ -446,7 +466,7 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
                 + "ozmaos-2b-mapping-protocol descriptor_sha256="
                 + descriptor_digest
                 + " records=OFFER,SELECT,CONFIRM,READY ready=true synthetic_responder=true\n"
-                + "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=pending carrier_negotiation=none\n"
+                + "ozmaos-2b-mapping-ready synthetic_responder=READY status_read=delivered carrier_negotiation=none\n"
             )
             report["guest_log"]["sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
             report_path.write_text(json.dumps(report), encoding="utf-8")

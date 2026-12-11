@@ -210,7 +210,13 @@ work, and keep each development result distinct from qualification.
    unavailable. It provides no evidence for the positive path or these fixes.
    The digest has been refreshed and passes the contract validator locally. A
    hosted rerun with an available candidate bundle is required before
-   retaining a closed positive report. The current-schema unavailable-kernel
+   retaining a closed positive report. Run `48860132603` on `48748d0` also
+   stopped at Core local checks because the `capability-grants` contract digest
+   for the SDK plan was stale; the reviewed digest is refreshed locally. It
+   provides no evidence for guest gates. The subsequent local check also found
+   stale `persistence-receipts` and `provider-fencing` digests for the updated
+   OzmaFS plan; both were reviewed and refreshed, and `scripts/check.sh` now
+   passes. The current-schema unavailable-kernel
    denial report is valid local development evidence, but hosted confirmation
    and the positive guest report remain open. Continue
    independent mesh and filesystem work while those gates run; provisional
@@ -275,10 +281,15 @@ work, and keep each development result distinct from qualification.
    report for `48834673865` was therefore not emitted. Run `48851146044` on
    `aea05cc` stopped at Core checks because the
    `enrollment-revocation-freshness` contract digest was stale; its mapping
-   guest step was skipped because the candidate bundle was unavailable. It
-   cannot validate the fixes. The digest has been refreshed and passes the
-   contract validator locally. Keep the gate open until a hosted rerun with an
-   available candidate bundle validates the retained READY-to-StatusRead
+   guest step was skipped because the candidate bundle was unavailable. The
+   digest has since been refreshed and passes the contract validator locally.
+   Hosted runs `48853435756` and `48854340258` reached the mapping gate; each
+   guest completed READY and StatusRead, emitted `status_read=delivered`, and
+   the peer succeeded, but the smoke step rejected the guest log because its
+   required marker still said `status_read=pending`. The smoke marker and
+   closed-report validator now require `delivered`; the validator regression
+   accepts `delivered` and rejects `pending`. Keep the gate open until a hosted
+   rerun on these corrections validates the retained READY-to-StatusRead
    report.
    Signed-app wrong-pin, mismatched-identity, revoked-pin, stale-policy, and
    unauthorized-profile, unauthorized-subscription, and unavailable-kernel
