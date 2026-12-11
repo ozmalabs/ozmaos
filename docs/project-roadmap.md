@@ -48,31 +48,33 @@ change that adds breadth without closing one of these items is out of scope for
 this phase.
 Maintenance, correctness fixes, and evidence repairs remain in scope.
 
-1. **Keep the pipeline green.** Run `48656090441` passed on commit `377c6f8`;
-   keep regressions from blocking the next execution stages.
+1. **Keep the pipeline green.** Hosted run `48681172159` passed on commit
+   `414a8e8`, including Core/QEMU, native Windows and macOS SDK, and family SDK
+   jobs. Keep regressions from blocking the next execution stages.
 2. **Bounded 2N passed.** The pinned QEMU/EDK2 matrix is complete at
    `guest-tested`, `qualification=none`; do not add firmware variants in this
    phase.
-3. **The bounded 3A/3B development slice passed.** Hosted run `48656090441`
-   validated the signed trial, fallback, recovery, settings receipt, and local
-   joined app path in one repeatable run. Keep production authority and forced
-   kernel transport separate.
-4. **Advance 0B and 2C next through executable integration gates.** Use
-   arbitrary provisional kernel/image inputs for transitive scaffolding and
-   integration; exact production kernel/QUIC inputs do not block this work.
-   The 0B provider seam must be exercised by the existing QEMU/CI path and its
-   report must identify simulated, static, or unavailable data explicitly.
-   This is integration evidence only: the exact production kernel/QUIC tuple
-   and enforcing trust profile remain separate qualification work. The 2C
-   Windows broker prototype has run in hosted native Windows CI and retains a
-   report with passed and open contract cases. Its current settings, logging,
-   negotiation, and denial slice does not close 2C. Continue against the open
-   cases and preserve the CI report, then select the next work from remaining
-   project gates; do not resume unrelated breadth just because scaffolding
-   exists.
-5. **Resume breadth.** Only after 2N and the bounded 3A/3B slice close, and 0B
-   and 2C have named owners and concrete artifacts, may new FS, family, mesh,
-   storage, or adapter work start.
+3. **The bounded 3A/3B development slice passed.** Hosted run `48681172159`
+   on `414a8e8` validated the six-boot signed trial, fallback, recovery,
+   settings receipt, joined app path, and runtime-emitted
+   `simulated-development` status provider. Its report SHA-256 is
+   `a362d4e46c529a6be631059ada079ad8116c194a3a1d0dbf9331ff275c646b83`; it
+   retains `transport=none` and `qualification=none`. Keep production authority
+   and forced-kernel transport separate.
+4. **Advance 0B and 2C through executable integration gates.** Use arbitrary
+   provisional kernel/image inputs for transitive scaffolding; exact production
+   kernel/QUIC inputs do not block this work. The 0B provider seam and bounded
+   2C Windows broker slice now have hosted executable evidence and retained
+   reports. Their production qualification and remaining contract cases stay
+   open.
+5. **Advance 2B forced-kernel session integration next.** Exercise selection
+   through the existing QEMU/CI path with provisional inputs. When no enforcing
+   kernel transport is available, require typed `backend_unavailable`, zero
+   status payload, and no userspace fallback. Exact kernel/QUIC inputs, pin and
+   revocation authorities, and trust-profile enforcement remain qualification
+   requirements; model-only selection is not a 2B pass.
+6. **Resume breadth.** Only after the required reference gates close may new FS,
+   family, mesh, storage, or adapter work start.
 
 ### 2N closure boundary
 
@@ -121,16 +123,18 @@ that launches the dashboard and binds requests to the child PID and token SID.
 Its development contract slice now includes host-side required/optional
 capability intersection (including missing-required denial before launch),
 file-backed settings commit/reopen and exact lost-reply receipt retry, a
-bounded log/drop report, and typed denial. Hosted run `48674080436` passed the
-native Windows development broker and report validator; its report keeps
-broker-restart and power-loss settings recovery, process/storage adapters,
-child-exit revocation, and compact transport open. The current working tree adds
-a distinct-process post-exit reconnect denial and an observed-only `workload_get`
-for the single server-launched dashboard; these new cases still require hosted
-Windows execution. The report sets `native_windows_qualification=false` and
-does not claim production authority. These artifacts are integration evidence,
-not 0B or full 2C closure. Keep work on both tracks focused on their CI-backed
-open contract cases; do not create detached model-only variants.
+bounded log/drop report, and typed denial. Hosted run `48681172159` on
+`414a8e8` passed the expanded native Windows fixture and report validator. Its
+report artifact SHA-256 is
+`c9d6e4401dc522ec8c177a356d2393bd7c4c7ebe119162ac9cfc65172b08e545`. It adds
+denial of a distinct-process reconnect after child exit and a server-owned,
+read-only `workload_get` observation for the launched dashboard. The report
+sets `native_windows_qualification=false`; process mutation/tree containment,
+general storage, broker-restart and power-loss settings recovery, compact
+transport, and production authority remain open. These are integration
+artifacts, not 0B or full 2C closure. Continue on the CI-backed open cases while
+advancing the next critical 2B integration gate; do not create detached
+model-only variants.
 
 ## Current project status (2026-12-11)
 
@@ -421,18 +425,17 @@ stage.
 
 ### Bounded 3A/3B joined slice checkpoint (2026-12-11)
 
-The existing six-boot joined runner now passes in hosted CI run `48656090441` on
-commit `377c6f8`. Its report
-`/tmp/ozmaos-ci-48656090441-3b/3b-joined-settings-report.json` (SHA-256
-`fbf5f5742aab6de5a3b98ca53e91a7102e7ebcd43b462b450baccb7b80bc9f2f`) validates
-with all report artifacts. It records `source_revision=377c6f8` and
-`worktree_dirty=false`. The single invocation covers signed trial B, interrupted
-trial, fallback to A, settings value and exact receipt recovery, the local app
-status/generation path, and recovery boot with a test-signed claim. The bounded
-3A/3B development slice therefore passes as `guest-tested`,
-`qualification=none`. Full 3B remains blocked on 2B forced-kernel transport and
-2C native Windows provider; synthetic appraisal/authority and physical
-durability remain unqualified.
+The six-boot joined runner passed in hosted CI run `48681172159` on commit
+`414a8e8`. Its report SHA-256 is
+`a362d4e46c529a6be631059ada079ad8116c194a3a1d0dbf9331ff275c646b83`; the
+validator accepted all artifacts, including the runtime-emitted
+`simulated-development` status-provider marker. The invocation covers signed
+trial B, interruption, fallback to A, settings value and exact receipt recovery,
+the local app status/generation path, and recovery boot with a test-signed
+claim. It records `transport=none` and `qualification=none`. The bounded
+3A/3B development slice therefore passes as `guest-tested`. Full 3B remains
+blocked on the 2B forced-kernel session and full 2C native Windows provider;
+synthetic appraisal/authority and physical durability remain unqualified.
 
 ### Historical development evidence (2026-12-10)
 
