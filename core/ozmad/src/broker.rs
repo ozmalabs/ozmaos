@@ -193,6 +193,7 @@ pub enum BrokerFault {
     NotFound,
     ResourceExhausted,
     Unavailable,
+    BackendUnavailable,
     Uncertain,
 }
 

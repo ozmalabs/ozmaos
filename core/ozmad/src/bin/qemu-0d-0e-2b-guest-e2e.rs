@@ -240,6 +240,7 @@ fn run_forced_kernel_denials() -> Result<(), String> {
         .map_err(|error| format!("forced-kernel denial probe failed: {error}"))?;
     println!("guest-marker=forced-kernel-unavailable-empty-no-fallback");
     println!("guest-marker=forced-kernel-wrong-binding-denied-zero-effects");
+    println!("guest-marker=broker-status-read-backend-unavailable-empty-no-provider-fallback");
     Ok(())
 }
 

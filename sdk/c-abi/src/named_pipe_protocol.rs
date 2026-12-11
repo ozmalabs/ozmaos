@@ -99,6 +99,7 @@ enum BrokerFault {
     NotFound,
     ResourceExhausted,
     Unavailable,
+    BackendUnavailable,
     Uncertain,
 }
 
@@ -185,6 +186,7 @@ pub(crate) fn exchange<P: PipeIo>(
         BrokerFault::NotFound => OzmaStatus::NotFound,
         BrokerFault::ResourceExhausted => OzmaStatus::ResourceExhausted,
         BrokerFault::Unavailable => OzmaStatus::Unavailable,
+        BrokerFault::BackendUnavailable => OzmaStatus::Unavailable,
         BrokerFault::Uncertain => OzmaStatus::Uncertain,
     })
 }

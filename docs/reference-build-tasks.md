@@ -765,13 +765,18 @@ selected signed kernel/module/helper tuple and policy tests are available.
 
 The current 2B intermediate evidence includes a test-only synthetic carrier
 model and a provisional QEMU guest probe. The guest exercises mapping-bootstrap
-control records, signed test boot evidence and claim production, plus forced
-kernel unavailable/wrong-binding denial with zero payload/effects and no
-fallback. Report `/tmp/ozmaos-0d-0e-2b-guest-final-2026-12-10/0d-0e-2b-guest-report.json`
-validates after relocation and explicitly says `qualification=none`. This does
-not pass or qualify 2B: the carrier is synthetic and there is no authenticated
-transport, independent boot authority, kernel QUIC backend, or trust-profile
-evidence.
+control records, signed test boot evidence and claim production. It now also
+sends a `StatusRead` through a forced-mode broker request handler with no
+kernel token and observes the typed `backend_unavailable` fault, no result
+payload, zero session effects, and zero provider/fallback calls. The local
+closed report is
+`/tmp/ozmaos-0d-0e-2b-broker-status-2026-12-11/0d-0e-2b-guest-report.json`
+(SHA-256 `839846dd2a416fd7841326d93328c3eb56541031aba8bf186ec6bacb02b03fe5`);
+it explicitly says `qualification=none`. This is synthetic request-handler
+evidence only and does not pass or qualify 2B: no authenticated broker listener,
+production kernel QUIC backend, independent boot authority, pin/revocation
+authority, role swap, runtime connection correlation, or transport
+stream/datagram evidence is present.
 
 ### Instance recovery cases (1B and 2C)
 

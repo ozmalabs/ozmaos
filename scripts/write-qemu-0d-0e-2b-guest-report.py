@@ -23,8 +23,12 @@ implementation_paths = (
     "core/ozmad/src/mapping_bootstrap_broker.rs",
     "core/ozmad/src/boot_integrity.rs",
     "core/ozmad/src/boot_integrity_claim.rs",
+    "core/ozmad/src/broker.rs",
     "core/ozmad/src/lib.rs",
     "core/ozmad/Cargo.toml",
+    "sdk/c-abi/src/unix_provider.rs",
+    "sdk/c-abi/src/named_pipe_protocol.rs",
+    "sdk/c-abi/contracts/broker-faults-v1.json",
     "Cargo.toml",
     "Cargo.lock",
 )
@@ -56,11 +60,12 @@ report = {
     "phase_results": [
         {"phase": "0D-mapping-bootstrap", "result": "passed", "scope": "synthetic broker context and channel; capability and changed-binding denials"},
         {"phase": "0E-boot-appraisal", "result": "passed", "scope": "signed test evidence appraised and model-limited claim emitted"},
-        {"phase": "2B-forced-kernel", "result": "passed", "scope": "unavailable and wrong-binding errors return no payload/effects and use no fallback"},
+        {"phase": "2B-forced-kernel", "result": "passed", "scope": "broker StatusRead request handler returns typed backend_unavailable with no payload/effects/provider call and no fallback; selector wrong-binding denial remains model-probed"},
     ],
     "limitations": [
         "Channel, caller, policy, evidence, signer, revocation, and forced-kernel metadata are synthetic test fixtures.",
         "No authenticated carrier, independent firmware/TPM measured-boot source, production authority, or kernel QUIC backend is present.",
+        "The broker-dispatch probe is a synthetic forced-mode handler; it does not exercise an authenticated listener or a production kernel backend.",
         "The probe does not pass or qualify 2B; qualification is none.",
     ],
 }

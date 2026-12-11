@@ -15,8 +15,12 @@ SOURCES = (
     "core/ozmad/src/mapping_bootstrap_broker.rs",
     "core/ozmad/src/boot_integrity.rs",
     "core/ozmad/src/boot_integrity_claim.rs",
+    "core/ozmad/src/broker.rs",
     "core/ozmad/src/lib.rs",
     "core/ozmad/Cargo.toml",
+    "sdk/c-abi/src/unix_provider.rs",
+    "sdk/c-abi/src/named_pipe_protocol.rs",
+    "sdk/c-abi/contracts/broker-faults-v1.json",
     "Cargo.toml",
     "Cargo.lock",
 )
@@ -26,6 +30,7 @@ MARKERS = (
     "guest-marker=signed-test-evidence-appraised-claim-emitted",
     "guest-marker=forced-kernel-unavailable-empty-no-fallback",
     "guest-marker=forced-kernel-wrong-binding-denied-zero-effects",
+    "guest-marker=broker-status-read-backend-unavailable-empty-no-provider-fallback",
     "guest-result=passed qualification=none",
 )
 

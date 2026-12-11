@@ -7,6 +7,7 @@
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const MAX_CHANNEL_TRANSCRIPT_FIELD_BYTES: usize = 256;
@@ -131,6 +132,71 @@ pub enum BackendToken {
 pub enum ForcedKernelFault {
     BackendUnavailable,
     Denied,
+}
+
+/// Forced-mode StatusRead adapter used by the provisional QEMU integration
+/// probe. It routes the broker operation through the selector before any
+/// provider access; this adapter has no fallback route.
+#[cfg(feature = "qemu-smoke")]
+pub struct QemuForcedStatusReadHandler {
+    selector: ForcedKernelStatusSelector,
+    provider_calls: u64,
+}
+
+#[cfg(feature = "qemu-smoke")]
+impl QemuForcedStatusReadHandler {
+    pub fn new() -> Self {
+        Self {
+            selector: ForcedKernelStatusSelector::default(),
+            provider_calls: 0,
+        }
+    }
+    pub fn provider_calls(&self) -> u64 {
+        self.provider_calls
+    }
+    pub fn effects(&self) -> &SessionEffects {
+        self.selector.effects()
+    }
+}
+
+#[cfg(feature = "qemu-smoke")]
+impl crate::broker::RequestHandler<()> for QemuForcedStatusReadHandler {
+    fn handle(
+        &mut self,
+        _: &(),
+        request: &crate::broker::BrokerRequest,
+    ) -> Result<Value, crate::broker::BrokerFault> {
+        if request.operation != crate::broker::Operation::StatusRead {
+            return Err(crate::broker::BrokerFault::Unsupported);
+        }
+        let binding = StatusBinding {
+            attachment_id: "qemu-attachment".into(),
+            service_id: "qemu-status-service".into(),
+            caller_id: "qemu-dashboard".into(),
+            profile: "org.ozma.indicators/1".into(),
+            required_capability: "org.ozma.status.read".into(),
+            mapping_digest: "a".repeat(64),
+            trusted_peer_identity: "status-peer".into(),
+            trusted_server_name: "status.invalid".into(),
+            trusted_peer_pin_sha256: "0".repeat(64),
+            now_ms: 1,
+            max_revocation_age_ms: PROFILE_MAX_REVOCATION_AGE_MS,
+        };
+        // The provider call is deliberately after selection and remains zero
+        // when the forced kernel backend token is absent.
+        let payload = [0x05];
+        let delivered =
+            self.selector
+                .read(&binding, None, &payload)
+                .map_err(|fault| match fault {
+                    ForcedKernelFault::BackendUnavailable => {
+                        crate::broker::BrokerFault::BackendUnavailable
+                    }
+                    ForcedKernelFault::Denied => crate::broker::BrokerFault::Denied,
+                })?;
+        self.provider_calls = self.provider_calls.saturating_add(1);
+        Ok(json!({"flags_v1": delivered}))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -275,6 +341,25 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
         || wrong_binding_selector.effects() != &SessionEffects::default()
     {
         return Err("wrong forced-kernel caller binding did not fail empty before effects");
+    }
+    let mut handler = QemuForcedStatusReadHandler::new();
+    let request = crate::broker::BrokerRequest {
+        protocol_version: 1,
+        request_id: "forced-status-unavailable".into(),
+        operation: crate::broker::Operation::StatusRead,
+        payload: crate::broker::StrictJson(serde_json::json!({"profile":"org.ozma.indicators/1"})),
+    };
+    let result = crate::broker::RequestHandler::handle(&mut handler, &(), &request);
+    if result != Err(crate::broker::BrokerFault::BackendUnavailable)
+        || handler.effects() != &SessionEffects::default()
+        || handler.provider_calls() != 0
+    {
+        return Err("broker StatusRead did not fail typed and empty before provider/effects");
+    }
+    let encoded =
+        serde_json::to_string(&result).map_err(|_| "broker fault serialization failed")?;
+    if !encoded.contains("backend_unavailable") || encoded.contains("flags_v1") {
+        return Err("broker StatusRead fault was not typed or contained payload data");
     }
     Ok(())
 }

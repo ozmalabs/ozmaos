@@ -647,16 +647,19 @@ synthetic appraisal/authority and physical durability remain unqualified.
   selectors and verifies 2A, 3A and provisional 2K artifacts. The 3A synthetic
   write model also matches local settings bounds for receipt count, value size,
   and identifiers. These results remain unqualified development evidence.
-- A provisional QEMU guest probe now runs the local 0D mapping-bootstrap
-  broker with synthetic channel/caller inputs, appraises signed test evidence
-  into a model-limited 0E claim, and checks the forced-kernel 2B unavailable
-  and wrong-binding denial paths with zero effects/payload and no fallback.
-  Report `/tmp/ozmaos-0d-0e-2b-guest-final-2026-12-10/0d-0e-2b-guest-report.json`
-  (SHA-256 `e24d9948f75dd5d4e0a1bd099c7b45e2e9e6b734aa86f2565940b8b8beb91bd5`)
-  validates after relocation. CI now builds/runs this synthetic probe and
-  uploads its closed bundle. This is guest-tested evidence with
-  `qualification=none`; there is no authenticated carrier, independent boot
-  authority, or kernel QUIC backend, and it does not pass 2B.
+- The provisional QEMU 0D/0E/2B probe now sends a `StatusRead` request through
+  a forced-mode broker `RequestHandler`. With no enforcing kernel token, it
+  returns the wire fault `backend_unavailable`, with no status result, no
+  session effects, no provider/fallback call, and no userspace route. The local
+  QEMU run used `/boot/vmlinuz-6.8.0-155-generic` as a provisional input; its
+  closed report is `/tmp/ozmaos-0d-0e-2b-broker-status-2026-12-11/0d-0e-2b-guest-report.json`
+  (SHA-256 `839846dd2a416fd7841326d93328c3eb56541031aba8bf186ec6bacb02b03fe5`).
+  Four report-validator tests, broker-fault contract validation, Rust checks,
+  and shell syntax validation pass. The C ABI maps this typed Rust fault to its
+  existing `UNAVAILABLE` status. This remains synthetic handler evidence, not
+  broker-listener or authenticated transport evidence, and does not pass 2B;
+  the existing production input, peer trust, revocation, role-swap, runtime
+  connection-correlation, and stream/datagram requirements remain open.
 - The 2K development image runner now stages arbitrary kernel, module, and
   helper inputs into signed Secure Boot UKIs, checks A/B/recovery payload
   presence, and rejects wrong-signer and tampered images. Its closed manifest

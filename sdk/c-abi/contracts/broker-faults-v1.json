@@ -9,6 +9,7 @@
     "not_found": "NOT_FOUND",
     "resource_exhausted": "RESOURCE_EXHAUSTED",
     "unavailable": "UNAVAILABLE",
+    "backend_unavailable": "UNAVAILABLE",
     "uncertain": "UNCERTAIN"
   }
 }

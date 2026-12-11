@@ -28,7 +28,7 @@ install -m 0644 "$ROOT/scripts/qemu-0d-0e-2b-guest-smoke.sh" "$OUT/inputs/runner
 install -m 0644 "$ROOT/scripts/write-qemu-0d-0e-2b-guest-report.py" "$OUT/inputs/write-report.py"
 install -m 0644 "$ROOT/scripts/validate-qemu-0d-0e-2b-guest-report.py" "$OUT/inputs/validate-report.py"
 install -m 0644 "$ROOT/core/ozmad/src/bin/qemu-0d-0e-2b-guest-e2e.rs" "$OUT/inputs/helper.rs"
-for source in core/ozmad/src/model/forced_kernel_status.rs core/ozmad/src/model/mapping_bootstrap.rs core/ozmad/src/mapping_bootstrap_broker.rs core/ozmad/src/boot_integrity.rs core/ozmad/src/boot_integrity_claim.rs core/ozmad/src/lib.rs core/ozmad/Cargo.toml Cargo.toml Cargo.lock; do
+for source in core/ozmad/src/model/forced_kernel_status.rs core/ozmad/src/model/mapping_bootstrap.rs core/ozmad/src/mapping_bootstrap_broker.rs core/ozmad/src/boot_integrity.rs core/ozmad/src/boot_integrity_claim.rs core/ozmad/src/broker.rs core/ozmad/src/lib.rs core/ozmad/Cargo.toml sdk/c-abi/src/unix_provider.rs sdk/c-abi/src/named_pipe_protocol.rs sdk/c-abi/contracts/broker-faults-v1.json Cargo.toml Cargo.lock; do
   install -D -m 0644 "$ROOT/$source" "$OUT/inputs/sources/$source"
 done
 RUSTFLAGS='-C target-feature=+crt-static' cargo build --manifest-path "$ROOT/Cargo.toml" -p ozmad --release --target "$TARGET" --features qemu-smoke --bin qemu-0d-0e-2b-guest-e2e
@@ -42,7 +42,7 @@ timeout "$TIMEOUT_SECONDS" "$OUT/inputs/qemu-system-x86_64" -machine q35,accel=t
   -kernel "$OUT/inputs/provisional-vmlinuz" -initrd "$OUT/guest.initrd" \
   -append 'console=ttyS0 rdinit=/init panic=-1' -nographic -no-reboot > "$OUT/guest.qemu.log" 2>&1 || rc=$?
 if [[ "$rc" != 124 && "$rc" != 0 ]]; then echo "QEMU exited unexpectedly: $rc" >&2; cat "$OUT/guest.qemu.log" >&2; exit 1; fi
-for marker in mapping-bootstrap-synthetic-channel-ready mapping-bootstrap-wrong-binding-denied signed-test-evidence-appraised-claim-emitted forced-kernel-unavailable-empty-no-fallback forced-kernel-wrong-binding-denied-zero-effects 'guest-result=passed qualification=none'; do
+for marker in mapping-bootstrap-synthetic-channel-ready mapping-bootstrap-wrong-binding-denied signed-test-evidence-appraised-claim-emitted forced-kernel-unavailable-empty-no-fallback forced-kernel-wrong-binding-denied-zero-effects broker-status-read-backend-unavailable-empty-no-provider-fallback 'guest-result=passed qualification=none'; do
   grep -Fq "$marker" "$OUT/guest.qemu.log" || { echo "missing guest marker: $marker" >&2; exit 1; }
 done
 python3 "$ROOT/scripts/write-qemu-0d-0e-2b-guest-report.py" "$ROOT" "$OUT" "$TIMEOUT_SECONDS"

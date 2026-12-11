@@ -97,6 +97,7 @@ enum BrokerFault {
     NotFound,
     ResourceExhausted,
     Unavailable,
+    BackendUnavailable,
     Uncertain,
 }
 
@@ -494,6 +495,7 @@ fn map_fault(fault: BrokerFault) -> OzmaStatus {
     match fault {
         BrokerFault::Denied => OzmaStatus::Denied,
         BrokerFault::Unavailable => OzmaStatus::Unavailable,
+        BrokerFault::BackendUnavailable => OzmaStatus::Unavailable,
         BrokerFault::Uncertain => OzmaStatus::Uncertain,
         BrokerFault::InvalidRequest => OzmaStatus::InvalidArgument,
         BrokerFault::Unsupported => OzmaStatus::UnsupportedOperation,
