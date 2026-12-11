@@ -1759,7 +1759,7 @@ mod tests {
         };
         let provider = LinuxSnapshotStoragePoolProvider::new(&snapshot);
         let observations = provider
-            .observe_pools(&[policy.clone()], 123_500, 77)
+            .observe_pools(std::slice::from_ref(&policy), 123_500, 77)
             .unwrap();
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].capacity_bytes, 4_096_000);
@@ -1770,7 +1770,8 @@ mod tests {
         assert_eq!(observations[0].observed_at_ms, 77);
         assert_eq!(observations[0].max_age_ms, 2000);
 
-        let summary = summarize_storage_capabilities(&snapshot, &[policy.clone()], 123_500, 77);
+        let summary =
+            summarize_storage_capabilities(&snapshot, std::slice::from_ref(&policy), 123_500, 77);
         assert_eq!(
             summary.enforcement,
             StorageCapabilityEnforcement::ObserveOnly
