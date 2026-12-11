@@ -518,6 +518,7 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "libc",
+ "ozmaos-session-contracts",
  "quick-xml",
  "rusqlite",
  "rustls",
@@ -539,6 +540,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "ozmaos-session-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

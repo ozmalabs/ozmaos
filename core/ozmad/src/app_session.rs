@@ -1,14 +1,17 @@
-//! Local app/session authority binding scaffold for the Linux broker.
+//! Local app/session authority registry scaffold for the Linux broker.
 //!
 //! A trusted launcher or policy authority must establish the binding before
 //! calling `bind_verified`. Unix UID/PID credentials alone never mint an app
 //! identity here. The registry supports in-memory fixtures and durable
 //! single-writer local persistence. `SessionAuthority` shares one durable
 //! registry between the trusted launcher and broker authorizer; runtime startup
-//! does not instantiate the launcher or supply production policy.
+//! does not instantiate the launcher or supply production policy. Its context
+//! value types are re-exported from the target-neutral session contracts crate.
 
 use crate::broker::{BrokerFault, BrokerRequest, Operation, PeerCredentials, RequestAuthorizer};
-use crate::private_settings::ManifestSettingsLimits;
+pub use ozmaos_session_contracts::{
+    AppSessionContext, ManifestSettingsLimits, SessionSettingsScope,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -20,62 +23,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_REGISTRY_BYTES: u64 = 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AppSessionContext {
-    pub app_instance: String,
-    pub session: String,
-    pub owner: String,
-    /// Digest established by the verified launch policy. `None` is retained
-    /// when loading older session journals and must fail closed for workload
-    /// admission.
-    #[serde(default)]
-    pub artifact_sha256: Option<String>,
-    #[serde(default)]
-    pub settings: Option<SessionSettingsScope>,
-}
-
-/// Trusted per-session private-settings scope carried in the durable binding.
-/// It is minted by host policy and never read from a broker request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionSettingsScope {
-    /// Portable app identity from verified manifest and local host policy.
-    #[serde(default)]
-    pub app_id: String,
-    pub namespace: String,
-    pub limits: ManifestSettingsLimits,
-    pub instance_continuity_authorized: bool,
-}
-
-impl SessionSettingsScope {
-    fn validate(&self) -> Result<(), BrokerFault> {
-        let app_id = self.app_id.as_bytes();
-        if app_id.is_empty()
-            || app_id.len() > 256
-            || !app_id[0].is_ascii_alphanumeric()
-            || !app_id.iter().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b':' | b'/' | b'-')
-            })
-        {
-            return Err(BrokerFault::InvalidRequest);
-        }
-        let bytes = self.namespace.as_bytes();
-        if bytes.is_empty()
-            || bytes.len() > 256
-            || !bytes[0].is_ascii_alphanumeric()
-            || !bytes.iter().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b':' | b'/' | b'-')
-            })
-        {
-            return Err(BrokerFault::InvalidRequest);
-        }
-        self.limits
-            .validate()
-            .map_err(|_| BrokerFault::InvalidRequest)
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -578,7 +525,9 @@ impl SessionRegistry {
             return Err(BrokerFault::InvalidRequest);
         }
         if let Some(settings) = &context.settings {
-            settings.validate()?;
+            settings
+                .validate_contract()
+                .map_err(|_| BrokerFault::InvalidRequest)?;
             if !allowed.iter().any(|operation| {
                 matches!(operation, Operation::SettingsGet | Operation::SettingsPut)
             }) {
@@ -822,18 +771,9 @@ impl RequestAuthorizer for SessionAuthority {
 }
 
 fn validate_context(context: &AppSessionContext) -> Result<(), BrokerFault> {
-    for value in [&context.app_instance, &context.session, &context.owner] {
-        if value.is_empty()
-            || value.len() > 128
-            || value.bytes().any(|b| b.is_ascii_control() || b == 0)
-        {
-            return Err(BrokerFault::InvalidRequest);
-        }
-    }
-    if let Some(settings) = &context.settings {
-        settings.validate()?;
-    }
-    Ok(())
+    context
+        .validate_contract()
+        .map_err(|_| BrokerFault::InvalidRequest)
 }
 
 /// Linux `/proc/<pid>/stat` field 22 binds a session to one process lifetime,

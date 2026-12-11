@@ -5,8 +5,11 @@
 //! wired into the `ozmad` runtime. Its durability declaration is limited to
 //! process-crash recovery on a local filesystem that honors file and directory
 //! sync; host-restart and power-loss qualification are not claimed.
+//! The manifest limits value type is shared from the target-neutral session
+//! contracts crate; this file provider remains Linux/Core-local.
 
 use serde::{Deserialize, Serialize};
+pub use ozmaos_session_contracts::ManifestSettingsLimits;
 #[cfg(test)]
 use serde_json::json;
 use serde_json::Value;
@@ -19,8 +22,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const SETTINGS_CAPABILITY: &str = "org.ozma.app.settings.private";
-const MAX_VALUE_LIMIT: usize = 1_048_576;
-const MAX_TOTAL_LIMIT: usize = 16_777_216;
 const MAX_RECEIPTS: usize = 4096;
 const MAX_ID_BYTES: usize = 256;
 const STATE_FORMAT: u32 = 1;
@@ -38,32 +39,6 @@ pub enum DurabilityLevel {
 /// for an unqualified filesystem/device stack.
 #[allow(dead_code)]
 pub const DECLARED_DURABILITY: DurabilityLevel = DurabilityLevel::ProcessCrash;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManifestSettingsLimits {
-    pub max_value_bytes: usize,
-    pub max_total_bytes: Option<usize>,
-}
-
-impl ManifestSettingsLimits {
-    pub fn validate(&self) -> Result<(), SettingsError> {
-        if self.max_value_bytes == 0 || self.max_value_bytes > MAX_VALUE_LIMIT {
-            return Err(SettingsError::InvalidRequest);
-        }
-        if self
-            .max_total_bytes
-            .is_some_and(|limit| limit == 0 || limit > MAX_TOTAL_LIMIT)
-        {
-            return Err(SettingsError::InvalidRequest);
-        }
-        Ok(())
-    }
-
-    fn total_limit(&self) -> usize {
-        self.max_total_bytes.unwrap_or(MAX_TOTAL_LIMIT)
-    }
-}
 
 /// Values are provided by the trusted host/runtime boundary. Requests contain
 /// no namespace field and therefore cannot redirect themselves to another
@@ -91,7 +66,9 @@ impl HostBinding {
         let app_id = app_id.into();
         let namespace = namespace.into();
         let instance_id = instance_id.into();
-        limits.validate()?;
+        limits
+            .validate()
+            .map_err(|_| SettingsError::InvalidRequest)?;
         if !valid_id(&app_id) || !valid_id(&namespace) || !valid_id(&instance_id) {
             return Err(SettingsError::InvalidRequest);
         }

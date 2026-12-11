@@ -1,0 +1,9 @@
+[package]
+name = "ozmaos-session-contracts"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Platform-neutral OzmaOS app session and settings scope value types"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
