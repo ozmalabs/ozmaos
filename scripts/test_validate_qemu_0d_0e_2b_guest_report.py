@@ -16,6 +16,7 @@ SOURCES = (
     "core/ozmad/src/boot_integrity.rs",
     "core/ozmad/src/boot_integrity_claim.rs",
     "core/ozmad/src/broker.rs",
+    "core/ozmad/src/broker_services.rs",
     "core/ozmad/src/lib.rs",
     "core/ozmad/Cargo.toml",
     "sdk/c-abi/src/unix_provider.rs",
@@ -62,8 +63,8 @@ class GuestReportTests(unittest.TestCase):
         initrd = self.write("guest.initrd", b"initrd")
         log = self.write("guest.qemu.log", ("\n".join(MARKERS) + "\n").encode())
         self.report["artifacts"] = {"inputs/helper": self.record(helper), "guest.initrd": self.record(initrd), "guest.qemu.log": self.record(log)}
-        self.report["phase_results"] = [{"result": "passed"} for _ in range(3)]
-        self.report["limitations"] = ["Synthetic inputs; no authenticated carrier, independent appraisal; this does not pass or qualify 2B."]
+        self.report["phase_results"] = [{"result": "passed"}, {"result": "passed"}, {"result": "passed", "scope": "serve_one wire request; BrokerServices StatusRead dispatch"}]
+        self.report["limitations"] = ["Synthetic inputs; no authenticated listener or authenticated carrier, independent appraisal; this does not pass or qualify 2B."]
         self.report_path = self.base / "report.json"
         self.save()
 

@@ -141,7 +141,27 @@ pub enum ForcedKernelFault {
 #[cfg(feature = "qemu-smoke")]
 pub struct QemuForcedStatusReadHandler {
     selector: ForcedKernelStatusSelector,
-    provider_calls: u64,
+    provider: QemuCountingStatusProvider,
+}
+
+#[cfg(feature = "qemu-smoke")]
+struct QemuCountingStatusProvider {
+    calls: std::cell::Cell<u64>,
+    snapshot: crate::status_broker::StatusSnapshot,
+}
+
+#[cfg(feature = "qemu-smoke")]
+impl crate::status_broker::StatusSnapshotProvider for QemuCountingStatusProvider {
+    fn snapshot(
+        &self,
+    ) -> Result<&crate::status_broker::StatusSnapshot, crate::broker::BrokerFault> {
+        self.calls.set(self.calls.get().saturating_add(1));
+        Ok(&self.snapshot)
+    }
+
+    fn classification(&self) -> &'static str {
+        "simulated-development"
+    }
 }
 
 #[cfg(feature = "qemu-smoke")]
@@ -149,11 +169,20 @@ impl QemuForcedStatusReadHandler {
     pub fn new() -> Self {
         Self {
             selector: ForcedKernelStatusSelector::default(),
-            provider_calls: 0,
+            provider: QemuCountingStatusProvider {
+                calls: std::cell::Cell::new(0),
+                snapshot: crate::status_broker::StatusSnapshot {
+                    profile: "org.ozma.indicators/1".into(),
+                    generation: 1,
+                    sequence: 1,
+                    captured_at_ms: 1,
+                    flags_v1: vec![0x05],
+                },
+            },
         }
     }
     pub fn provider_calls(&self) -> u64 {
-        self.provider_calls
+        self.provider.calls.get()
     }
     pub fn effects(&self) -> &SessionEffects {
         self.selector.effects()
@@ -168,20 +197,32 @@ impl Default for QemuForcedStatusReadHandler {
 }
 
 #[cfg(feature = "qemu-smoke")]
-impl crate::broker::RequestHandler<()> for QemuForcedStatusReadHandler {
+impl crate::broker::RequestHandler<crate::app_session::AppSessionContext>
+    for QemuForcedStatusReadHandler
+{
     fn handle(
         &mut self,
-        _: &(),
+        context: &crate::app_session::AppSessionContext,
         request: &crate::broker::BrokerRequest,
     ) -> Result<Value, crate::broker::BrokerFault> {
         if request.operation != crate::broker::Operation::StatusRead {
             return Err(crate::broker::BrokerFault::Unsupported);
         }
+        let selected_profile = "org.ozma.indicators/1";
+        let requested_profile = request
+            .payload
+            .0
+            .get("profile")
+            .and_then(Value::as_str)
+            .ok_or(crate::broker::BrokerFault::InvalidRequest)?;
+        if requested_profile != selected_profile {
+            return Err(crate::broker::BrokerFault::Denied);
+        }
         let binding = StatusBinding {
-            attachment_id: "qemu-attachment".into(),
+            attachment_id: context.session.clone(),
             service_id: "qemu-status-service".into(),
-            caller_id: "qemu-dashboard".into(),
-            profile: "org.ozma.indicators/1".into(),
+            caller_id: context.app_instance.clone(),
+            profile: selected_profile.into(),
             required_capability: "org.ozma.status.read".into(),
             mapping_digest: "a".repeat(64),
             trusted_peer_identity: "status-peer".into(),
@@ -190,19 +231,18 @@ impl crate::broker::RequestHandler<()> for QemuForcedStatusReadHandler {
             now_ms: 1,
             max_revocation_age_ms: PROFILE_MAX_REVOCATION_AGE_MS,
         };
-        // The provider call is deliberately after selection and remains zero
-        // when the forced kernel backend token is absent.
-        let payload = [0x05];
-        let delivered =
-            self.selector
-                .read(&binding, None, &payload)
-                .map_err(|fault| match fault {
-                    ForcedKernelFault::BackendUnavailable => {
-                        crate::broker::BrokerFault::BackendUnavailable
-                    }
-                    ForcedKernelFault::Denied => crate::broker::BrokerFault::Denied,
-                })?;
-        self.provider_calls = self.provider_calls.saturating_add(1);
+        // Validate forced transport before touching the configured provider.
+        // The provisional token source reports no enforcing kernel backend.
+        self.selector
+            .validate(&binding, None)
+            .map_err(map_forced_fault)?;
+        let payload = crate::status_broker::StatusSnapshotProvider::snapshot(&self.provider)?
+            .flags_v1
+            .clone();
+        let delivered = self
+            .selector
+            .read(&binding, None, &payload)
+            .map_err(map_forced_fault)?;
         Ok(json!({"flags_v1": delivered}))
     }
 }
@@ -223,18 +263,14 @@ impl ForcedKernelStatusSelector {
         &self.effects
     }
 
-    /// Select the forced kernel route and deliver a status payload only after
-    /// the channel token covers every request binding and transport property.
-    ///
-    /// Errors carry no payload. The only unavailable fault emitted by this
-    /// forced path is the typed `backend_unavailable` condition. This method
-    /// deliberately has no userspace fallback parameter or execution path.
-    pub fn read(
-        &mut self,
+    /// Validate forced-route selection without producing or touching a
+    /// status payload. This lets broker adapters defer provider access until
+    /// after transport eligibility is established.
+    pub fn validate(
+        &self,
         binding: &StatusBinding,
         token: Option<&BackendToken>,
-        status_payload: &[u8],
-    ) -> Result<Vec<u8>, ForcedKernelFault> {
+    ) -> Result<(), ForcedKernelFault> {
         let metadata = match token {
             None | Some(BackendToken::UserspaceQuic) => {
                 return Err(ForcedKernelFault::BackendUnavailable)
@@ -274,6 +310,22 @@ impl ForcedKernelStatusSelector {
         {
             return Err(ForcedKernelFault::Denied);
         }
+        Ok(())
+    }
+
+    /// Select the forced kernel route and deliver a status payload only after
+    /// the channel token covers every request binding and transport property.
+    ///
+    /// Errors carry no payload. The only unavailable fault emitted by this
+    /// forced path is the typed `backend_unavailable` condition. This method
+    /// deliberately has no userspace fallback parameter or execution path.
+    pub fn read(
+        &mut self,
+        binding: &StatusBinding,
+        token: Option<&BackendToken>,
+        status_payload: &[u8],
+    ) -> Result<Vec<u8>, ForcedKernelFault> {
+        self.validate(binding, token)?;
 
         self.effects.sessions_started = self.effects.sessions_started.saturating_add(1);
         self.effects.status_payloads_delivered =
@@ -282,9 +334,17 @@ impl ForcedKernelStatusSelector {
     }
 }
 
+#[cfg(feature = "qemu-smoke")]
+fn map_forced_fault(fault: ForcedKernelFault) -> crate::broker::BrokerFault {
+    match fault {
+        ForcedKernelFault::BackendUnavailable => crate::broker::BrokerFault::BackendUnavailable,
+        ForcedKernelFault::Denied => crate::broker::BrokerFault::Denied,
+    }
+}
+
 /// Exercise the forced-route failure contract inside the provisional guest.
 /// The signed metadata is synthetic and exists only in qemu-smoke builds.
-#[cfg(feature = "qemu-smoke")]
+#[cfg(all(feature = "qemu-smoke", target_os = "linux"))]
 pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
     use ed25519_dalek::{Signer, SigningKey};
 
@@ -350,25 +410,103 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
     {
         return Err("wrong forced-kernel caller binding did not fail empty before effects");
     }
+    use crate::app_session::{AppSessionContext, SessionSettingsScope};
+    use crate::broker::{PeerCredentials, RequestAuthorizer};
+    use crate::broker_services::{BrokerServices, ContextPolicy};
+    use crate::private_settings::{ManifestSettingsLimits, PrivateSettingsStore};
+    use crate::workload::{LocalWorkloadStore, WorkloadRequirements};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    let state_dir = std::env::temp_dir().join(format!("ozma-2b-broker-{}", std::process::id()));
+    std::fs::create_dir_all(&state_dir).map_err(|_| "create broker probe state directory")?;
+    let mut workloads = LocalWorkloadStore::open(state_dir.join("workloads.json"))
+        .map_err(|_| "open broker probe workload store")?;
+    let mut settings = PrivateSettingsStore::open(state_dir.join("settings.json"))
+        .map_err(|_| "open broker probe settings store")?;
+    let limits = ManifestSettingsLimits {
+        max_value_bytes: 4096,
+        max_total_bytes: Some(16384),
+    };
+    let policy = ContextPolicy {
+        workload_requirements: WorkloadRequirements::default(),
+        policy_revision: 1,
+        settings_limits: limits.clone(),
+        settings_capability_granted: true,
+        settings_instance_continuity: true,
+    };
+    let ctx = AppSessionContext {
+        app_instance: "qemu-dashboard".into(),
+        session: "qemu-session".into(),
+        owner: "qemu-owner".into(),
+        artifact_sha256: None,
+        settings: Some(SessionSettingsScope {
+            app_id: "org.ozma.dashboard".into(),
+            namespace: "org.ozma.dashboard.private".into(),
+            limits,
+            instance_continuity_authorized: true,
+        }),
+    };
     let mut handler = QemuForcedStatusReadHandler::new();
+    let mut services = BrokerServices::new(&mut workloads, policy.clone(), &mut settings, policy)
+        .with_status_handler(&mut handler);
     let request = crate::broker::BrokerRequest {
         protocol_version: 1,
         request_id: "forced-status-unavailable".into(),
         operation: crate::broker::Operation::StatusRead,
         payload: crate::broker::StrictJson(serde_json::json!({"profile":"org.ozma.indicators/1"})),
     };
-    let result = crate::broker::RequestHandler::handle(&mut handler, &(), &request);
-    if result != Err(crate::broker::BrokerFault::BackendUnavailable)
+    struct ProbeAuthorizer(AppSessionContext);
+    impl RequestAuthorizer for ProbeAuthorizer {
+        type Context = AppSessionContext;
+        fn authorize(
+            &mut self,
+            _: PeerCredentials,
+            request: &crate::broker::BrokerRequest,
+        ) -> Result<Self::Context, crate::broker::BrokerFault> {
+            if request.operation == crate::broker::Operation::StatusRead {
+                Ok(self.0.clone())
+            } else {
+                Err(crate::broker::BrokerFault::Denied)
+            }
+        }
+    }
+
+    let (mut server, mut client) = UnixStream::pair().map_err(|_| "create broker probe stream")?;
+    let body = serde_json::to_vec(&request).map_err(|_| "encode broker probe request")?;
+    client
+        .write_all(&(body.len() as u32).to_be_bytes())
+        .and_then(|()| client.write_all(&body))
+        .map_err(|_| "write broker probe request")?;
+    let mut authorizer = ProbeAuthorizer(ctx);
+    crate::broker::serve_one(&mut server, &mut authorizer, &mut services)
+        .map_err(|_| "serve broker probe request")?;
+    let mut prefix = [0; 4];
+    client
+        .read_exact(&mut prefix)
+        .map_err(|_| "read broker probe response length")?;
+    let mut response_bytes = vec![0; u32::from_be_bytes(prefix) as usize];
+    client
+        .read_exact(&mut response_bytes)
+        .map_err(|_| "read broker probe response")?;
+    let response: Value =
+        serde_json::from_slice(&response_bytes).map_err(|_| "decode broker probe response")?;
+    drop(services);
+    if response["result"]["Err"] != "backend_unavailable"
         || handler.effects() != &SessionEffects::default()
         || handler.provider_calls() != 0
     {
         return Err("broker StatusRead did not fail typed and empty before provider/effects");
     }
     let encoded =
-        serde_json::to_string(&result).map_err(|_| "broker fault serialization failed")?;
-    if !encoded.contains("backend_unavailable") || encoded.contains("flags_v1") {
-        return Err("broker StatusRead fault was not typed or contained payload data");
+        serde_json::to_string(&response).map_err(|_| "broker response serialization failed")?;
+    if !encoded.contains("backend_unavailable")
+        || response.get("result").is_none()
+        || response["result"].get("Ok").is_some()
+    {
+        return Err("broker StatusRead response was not typed or contained status payload");
     }
+    let _ = std::fs::remove_dir_all(state_dir);
     Ok(())
 }
 

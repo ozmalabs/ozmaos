@@ -650,14 +650,16 @@ synthetic appraisal/authority and physical durability remain unqualified.
 - The provisional QEMU 0D/0E/2B probe now sends a `StatusRead` request through
   a forced-mode broker `RequestHandler`. With no enforcing kernel token, it
   returns the wire fault `backend_unavailable`, with no status result, no
-  session effects, no provider/fallback call, and no userspace route. The local
-  QEMU run used `/boot/vmlinuz-6.8.0-155-generic` as a provisional input; its
-  closed report is `/tmp/ozmaos-0d-0e-2b-broker-status-2026-12-11/0d-0e-2b-guest-report.json`
-  (SHA-256 `839846dd2a416fd7841326d93328c3eb56541031aba8bf186ec6bacb02b03fe5`).
+  session effects, no provider/fallback call, and no userspace route. This
+  crosses `serve_one` framing and composed `BrokerServices` dispatch over a
+  Unix socket pair; the authorizer and channel inputs remain synthetic. The
+  local QEMU run used `/boot/vmlinuz-6.8.0-155-generic` provisionally; its
+  closed report is `/tmp/ozmaos-0d-0e-2b-broker-wire-provider-2026-12-11/0d-0e-2b-guest-report.json`
+  (SHA-256 `03891642a24cb1cfd06c6a628a39ee11535c3e93d4e218fbda80c7b34a02a680`).
   Four report-validator tests, broker-fault contract validation, Rust checks,
   and shell syntax validation pass. The C ABI maps this typed Rust fault to its
-  existing `UNAVAILABLE` status. This remains synthetic handler evidence, not
-  broker-listener or authenticated transport evidence, and does not pass 2B;
+  existing `UNAVAILABLE` status. This is synthetic wire/dispatch evidence,
+  not an authenticated listener or transport run, and does not pass 2B;
   the existing production input, peer trust, revocation, role-swap, runtime
   connection-correlation, and stream/datagram requirements remain open.
 - The 2K development image runner now stages arbitrary kernel, module, and

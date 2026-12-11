@@ -21,6 +21,7 @@ IMPLEMENTATION_SOURCES = (
     "core/ozmad/src/boot_integrity.rs",
     "core/ozmad/src/boot_integrity_claim.rs",
     "core/ozmad/src/broker.rs",
+    "core/ozmad/src/broker_services.rs",
     "core/ozmad/src/lib.rs",
     "core/ozmad/Cargo.toml",
     "sdk/c-abi/src/unix_provider.rs",
@@ -76,8 +77,11 @@ def main():
         fail("guest reported a failed probe")
     if len(report.get("phase_results", [])) != 3 or any(p.get("result") != "passed" for p in report["phase_results"]):
         fail("all three bounded phases must be marked passed")
+    forced_scope = report["phase_results"][2].get("scope", "")
+    if "serve_one wire request" not in forced_scope or "BrokerServices StatusRead dispatch" not in forced_scope:
+        fail("2B probe scope does not identify broker wire and composed service dispatch")
     limitations = " ".join(report.get("limitations", [] )).lower()
-    for phrase in ("synthetic", "authenticated carrier", "independent", "does not pass or qualify 2b"):
+    for phrase in ("synthetic", "authenticated listener", "authenticated carrier", "independent", "does not pass or qualify 2b"):
         if phrase not in limitations:
             fail(f"missing required limitation: {phrase}")
     print(f"valid 0D/0E/2B guest report: {report_path}")

@@ -28,7 +28,7 @@ install -m 0644 "$ROOT/scripts/qemu-0d-0e-2b-guest-smoke.sh" "$OUT/inputs/runner
 install -m 0644 "$ROOT/scripts/write-qemu-0d-0e-2b-guest-report.py" "$OUT/inputs/write-report.py"
 install -m 0644 "$ROOT/scripts/validate-qemu-0d-0e-2b-guest-report.py" "$OUT/inputs/validate-report.py"
 install -m 0644 "$ROOT/core/ozmad/src/bin/qemu-0d-0e-2b-guest-e2e.rs" "$OUT/inputs/helper.rs"
-for source in core/ozmad/src/model/forced_kernel_status.rs core/ozmad/src/model/mapping_bootstrap.rs core/ozmad/src/mapping_bootstrap_broker.rs core/ozmad/src/boot_integrity.rs core/ozmad/src/boot_integrity_claim.rs core/ozmad/src/broker.rs core/ozmad/src/lib.rs core/ozmad/Cargo.toml sdk/c-abi/src/unix_provider.rs sdk/c-abi/src/named_pipe_protocol.rs sdk/c-abi/contracts/broker-faults-v1.json Cargo.toml Cargo.lock; do
+for source in core/ozmad/src/model/forced_kernel_status.rs core/ozmad/src/model/mapping_bootstrap.rs core/ozmad/src/mapping_bootstrap_broker.rs core/ozmad/src/boot_integrity.rs core/ozmad/src/boot_integrity_claim.rs core/ozmad/src/broker.rs core/ozmad/src/broker_services.rs core/ozmad/src/lib.rs core/ozmad/Cargo.toml sdk/c-abi/src/unix_provider.rs sdk/c-abi/src/named_pipe_protocol.rs sdk/c-abi/contracts/broker-faults-v1.json Cargo.toml Cargo.lock; do
   install -D -m 0644 "$ROOT/$source" "$OUT/inputs/sources/$source"
 done
 RUSTFLAGS='-C target-feature=+crt-static' cargo build --manifest-path "$ROOT/Cargo.toml" -p ozmad --release --target "$TARGET" --features qemu-smoke --bin qemu-0d-0e-2b-guest-e2e
