@@ -54,6 +54,7 @@ pub enum Operation {
     OzmaFsHttpSearch,
     OzmaFsEntryLookup,
     OzmaFsEntryFeed,
+    OzmaFsEntrySnapshot,
     OzmaLogAppend,
     OzmaLogTail,
     OzmaLogExport,

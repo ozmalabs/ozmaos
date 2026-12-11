@@ -37,7 +37,7 @@ static void fake_release(void *user_data, std::uint8_t *response, std::size_t) {
 int main() {
     fake_state state;
     const ozma_provider_v1_t provider{
-        UINT32_C(0x0001000d),
+        UINT32_C(0x0001000f),
         static_cast<std::uint32_t>(sizeof(ozma_provider_v1_t)),
         &state,
         fake_exchange,
@@ -68,5 +68,19 @@ int main() {
         auto response = client.ozmafs_entry_feed(&cursor, 4, status);
         assert(status == OZMA_STATUS_OK && response.size() != 0);
     }
-    assert(state.calls == 3 && state.releases == 3);
+    state.expected_operation = OZMA_OPERATION_OZMAFS_ENTRY_SNAPSHOT;
+    state.expected_request = "{\"cursor\":null,\"limit\":16}";
+    {
+        auto response = client.ozmafs_entry_snapshot(nullptr, 16, status);
+        assert(status == OZMA_STATUS_OK && response.size() != 0);
+    }
+    const ozmaos::file_entry_snapshot_cursor snapshot_cursor{
+        "alice", 9, 14, "/docs/a.txt"};
+    state.expected_request =
+        "{\"cursor\":{\"after_path\":\"/docs/a.txt\",\"content_sequence\":14,\"entry_sequence\":9,\"owner\":\"alice\"},\"limit\":4}";
+    {
+        auto response = client.ozmafs_entry_snapshot(&snapshot_cursor, 4, status);
+        assert(status == OZMA_STATUS_OK && response.size() != 0);
+    }
+    assert(state.calls == 5 && state.releases == 5);
 }

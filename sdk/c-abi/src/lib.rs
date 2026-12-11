@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-pub const ABI_VERSION: u32 = 0x0001_000e;
+pub const ABI_VERSION: u32 = 0x0001_000f;
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LOG_STREAM_BYTES: usize = 128;
 const MAX_LOG_RECORD_BYTES: usize = 8 * 1024;
@@ -112,6 +112,18 @@ pub struct OzmaFileEntryCursor {
     pub owner_len: usize,
     pub watermark: u64,
     pub after_sequence: u64,
+}
+
+/// Owner-scoped continuation for operation 37; all fields are copied exactly
+/// into the request and must come from a prior snapshot response.
+#[repr(C)]
+pub struct OzmaFileEntrySnapshotCursor {
+    pub owner: *const u8,
+    pub owner_len: usize,
+    pub entry_sequence: u64,
+    pub content_sequence: u64,
+    pub after_path: *const u8,
+    pub after_path_len: usize,
 }
 
 unsafe fn residency_string<'a>(ptr: *const u8, len: usize) -> Result<&'a str, OzmaStatus> {
@@ -244,6 +256,25 @@ unsafe fn file_entry_cursor(cursor: *const OzmaFileEntryCursor) -> Result<Value,
         "owner": owner,
         "watermark": cursor.watermark,
         "after_sequence": cursor.after_sequence
+    }))
+}
+
+unsafe fn file_entry_snapshot_cursor(
+    cursor: *const OzmaFileEntrySnapshotCursor,
+) -> Result<Value, OzmaStatus> {
+    if cursor.is_null() {
+        return Ok(Value::Null);
+    }
+    // SAFETY: caller supplies a readable cursor for this call.
+    let cursor = unsafe { &*cursor };
+    // SAFETY: both strings are caller-owned readable byte ranges.
+    let owner = unsafe { residency_string(cursor.owner, cursor.owner_len) }?;
+    let after_path = unsafe { residency_string(cursor.after_path, cursor.after_path_len) }?;
+    Ok(serde_json::json!({
+        "owner": owner,
+        "entry_sequence": cursor.entry_sequence,
+        "content_sequence": cursor.content_sequence,
+        "after_path": after_path
     }))
 }
 
@@ -910,6 +941,43 @@ pub unsafe extern "C" fn ozma_ozmafs_entry_feed(
     })
 }
 
+/// Read a bounded current file-entry snapshot page through broker operation 37.
+/// A null cursor requests the first page; preserve all returned cursor fields.
+#[no_mangle]
+/// # Safety
+/// `client`, `out_response`, and any non-null cursor and string ranges must be
+/// valid for this call.
+pub unsafe extern "C" fn ozma_ozmafs_entry_snapshot(
+    client: *mut OzmaClient,
+    cursor: *const OzmaFileEntrySnapshotCursor,
+    limit: u32,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if out_response.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        unsafe { *out_response = ptr::null_mut() };
+        if limit == 0 || limit > 128 {
+            return OzmaStatus::InvalidArgument;
+        }
+        // SAFETY: caller supplies an optional cursor and its string ranges.
+        let cursor = match unsafe { file_entry_snapshot_cursor(cursor) } {
+            Ok(cursor) => cursor,
+            Err(error) => return error,
+        };
+        // SAFETY: request is valid for the synchronous provider exchange.
+        unsafe {
+            typed_exchange(
+                client,
+                37,
+                serde_json::json!({"cursor": cursor, "limit": limit}),
+                out_response,
+            )
+        }
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn ozma_sdk_abi_version() -> u32 {
     ABI_VERSION
@@ -1126,12 +1194,14 @@ pub unsafe extern "C" fn ozma_client_destroy(client: *mut OzmaClient) {
 }
 
 fn operation_is_supported(code: u32) -> bool {
-    (1..=36).contains(&code)
+    (1..=37).contains(&code)
 }
 
 fn operation_is_supported_for_abi(code: u32, provider_abi: u32) -> bool {
     operation_is_supported(code)
-        && (code <= 34 || (provider_abi >> 16 == 1 && provider_abi as u16 >= 12))
+        && (code <= 34
+            || ((35..=36).contains(&code) && provider_abi >> 16 == 1 && provider_abi as u16 >= 12)
+            || (code == 37 && provider_abi >> 16 == 1 && provider_abi as u16 >= 15))
 }
 
 fn abi_version_supported(requested: u32) -> bool {
@@ -1276,7 +1346,8 @@ mod tests {
         assert!(operation_is_supported(34));
         assert!(operation_is_supported(35));
         assert!(operation_is_supported(36));
-        assert!(!operation_is_supported(37));
+        assert!(operation_is_supported(37));
+        assert!(!operation_is_supported(38));
     }
 
     #[test]
@@ -1288,6 +1359,8 @@ mod tests {
         assert!(operation_is_supported_for_abi(35, 0x0001_000d));
         assert!(operation_is_supported_for_abi(36, 0x0001_000d));
         assert!(!operation_is_supported_for_abi(37, 0x0001_000c));
+        assert!(!operation_is_supported_for_abi(37, 0x0001_000e));
+        assert!(operation_is_supported_for_abi(37, 0x0001_000f));
     }
 
     #[test]
@@ -1303,8 +1376,9 @@ mod tests {
         assert!(abi_version_supported(0x0001_000c));
         assert!(abi_version_supported(0x0001_000d));
         assert!(abi_version_supported(0x0001_000e));
-        assert_eq!(ABI_VERSION, 0x0001_000e);
-        assert!(!abi_version_supported(0x0001_000f));
+        assert!(abi_version_supported(0x0001_000f));
+        assert_eq!(ABI_VERSION, 0x0001_000f);
+        assert!(!abi_version_supported(0x0001_0010));
         assert!(!abi_version_supported(0x0002_0000));
         assert!(!abi_version_supported(0x0000_0000));
     }

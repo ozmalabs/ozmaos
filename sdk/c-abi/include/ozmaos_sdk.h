@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define OZMA_SDK_ABI_VERSION UINT32_C(0x0001000e)
+#define OZMA_SDK_ABI_VERSION UINT32_C(0x0001000f)
 #define OZMA_LOG_MAX_STREAM_BYTES 128
 #define OZMA_LOG_MAX_RECORD_BYTES 8192
 #define OZMA_LOG_MAX_PAGE 16
@@ -52,6 +52,16 @@ typedef struct ozma_file_entry_cursor {
     uint64_t watermark;
     uint64_t after_sequence;
 } ozma_file_entry_cursor_t;
+
+/* Owner-scoped current snapshot continuation returned by operation 37. */
+typedef struct ozma_file_entry_snapshot_cursor {
+    const uint8_t *owner;
+    size_t owner_len;
+    uint64_t entry_sequence;
+    uint64_t content_sequence;
+    const uint8_t *after_path;
+    size_t after_path_len;
+} ozma_file_entry_snapshot_cursor_t;
 
 typedef enum ozma_status {
     OZMA_STATUS_OK = 0,
@@ -108,7 +118,8 @@ typedef enum ozma_operation {
     OZMA_OPERATION_OZMAFS_HTTP_OPEN = 33,
     OZMA_OPERATION_OZMAFS_HTTP_SEARCH = 34,
     OZMA_OPERATION_OZMAFS_ENTRY_LOOKUP = 35,
-    OZMA_OPERATION_OZMAFS_ENTRY_FEED = 36
+    OZMA_OPERATION_OZMAFS_ENTRY_FEED = 36,
+    OZMA_OPERATION_OZMAFS_ENTRY_SNAPSHOT = 37
 } ozma_operation_t;
 
 /*
@@ -234,13 +245,16 @@ ozma_status_t ozma_ozmafs_session_observe_payloads(
     ozma_client_t *client, const ozma_collaboration_token_t *token,
     uint64_t after_sequence, uint32_t limit, ozma_buffer_t **out_response);
 
-/* Typed metadata-only file-entry helpers map to existing operations 35–36.
+/* Typed metadata-only file-entry helpers map to operations 35–37.
  * The broker still derives owner scope and enforces read policy/grants. */
 ozma_status_t ozma_ozmafs_entry_lookup(
     ozma_client_t *client, const uint8_t *path, size_t path_len,
     ozma_buffer_t **out_response);
 ozma_status_t ozma_ozmafs_entry_feed(
     ozma_client_t *client, const ozma_file_entry_cursor_t *cursor,
+    uint32_t limit, ozma_buffer_t **out_response);
+ozma_status_t ozma_ozmafs_entry_snapshot(
+    ozma_client_t *client, const ozma_file_entry_snapshot_cursor_t *cursor,
     uint32_t limit, ozma_buffer_t **out_response);
 
 const uint8_t *ozma_buffer_data(const ozma_buffer_t *buffer);

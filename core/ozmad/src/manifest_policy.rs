@@ -34,7 +34,7 @@ pub const OZMA_LOG_READ_CAPABILITY: &str = "org.ozma.log.read";
 pub const OZMA_LOG_APPEND_CAPABILITY: &str = "org.ozma.log.append";
 pub const GENERATION_MANAGEMENT_CAPABILITY: &str = "org.ozma.generation.manage";
 
-const OPERATIONS: [Operation; 43] = [
+const OPERATIONS: [Operation; 44] = [
     Operation::Health,
     Operation::StatusRead,
     Operation::WorkloadSubmit,
@@ -67,6 +67,7 @@ const OPERATIONS: [Operation; 43] = [
     Operation::OzmaFsHttpSearch,
     Operation::OzmaFsEntryLookup,
     Operation::OzmaFsEntryFeed,
+    Operation::OzmaFsEntrySnapshot,
     Operation::OzmaLogAppend,
     Operation::OzmaLogTail,
     Operation::OzmaLogExport,
@@ -350,7 +351,9 @@ fn required_capability(operation: Operation) -> &'static str {
         | Operation::OzmaFsResidencyRead
         | Operation::OzmaFsResidencyRelease
         | Operation::OzmaFsResidencyRenew => OZMAFS_READ_CAPABILITY,
-        Operation::OzmaFsEntryLookup | Operation::OzmaFsEntryFeed => OZMAFS_READ_CAPABILITY,
+        Operation::OzmaFsEntryLookup
+        | Operation::OzmaFsEntryFeed
+        | Operation::OzmaFsEntrySnapshot => OZMAFS_READ_CAPABILITY,
         Operation::OzmaFsHttpOpen | Operation::OzmaFsHttpSearch => OZMAFS_HTTP_READ_CAPABILITY,
         Operation::OzmaFsPut => OZMAFS_WRITE_CAPABILITY,
         Operation::OzmaLogAppend => OZMA_LOG_APPEND_CAPABILITY,
@@ -725,6 +728,9 @@ mod tests {
                 Operation::Health,
                 Operation::OzmaFsGet,
                 Operation::OzmaFsPut,
+                Operation::OzmaFsEntryLookup,
+                Operation::OzmaFsEntryFeed,
+                Operation::OzmaFsEntrySnapshot,
                 Operation::OzmaLogAppend,
                 Operation::OzmaLogTail,
                 Operation::OzmaLogExport,
@@ -767,6 +773,9 @@ mod tests {
                 Operation::Health,
                 Operation::OzmaFsGet,
                 Operation::OzmaFsPut,
+                Operation::OzmaFsEntryLookup,
+                Operation::OzmaFsEntryFeed,
+                Operation::OzmaFsEntrySnapshot,
                 Operation::OzmaLogAppend,
                 Operation::OzmaLogTail,
                 Operation::OzmaLogExport,
@@ -819,6 +828,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(without_local_fs.operations, vec![Operation::Health]);
+        assert!(!without_local_fs
+            .operations
+            .contains(&Operation::OzmaFsEntrySnapshot));
     }
 
     #[test]

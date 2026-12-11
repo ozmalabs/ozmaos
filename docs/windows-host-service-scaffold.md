@@ -72,7 +72,7 @@ and handler/authorizer traits without changing their existing Core paths. The
 Windows host depends on the same crate. `PipeRequestFrame::canonical_request`
 maps the Windows ABI operation number to the shared enum and checks the
 authorized session's operation grant and settings capability before returning
-the request. Operations 35–36 now map to the shared entry lookup/feed
+the request. Operations 35–37 now map to the shared entry lookup/feed/snapshot
 operations and also require `org.ozma.fs.read`. Their payloads, including the
 owner-bound feed cursor, pass unchanged to the supplied Core adapter. A live
 Named Pipe fixture exercises this authorized forwarding with a fake Core

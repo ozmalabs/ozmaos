@@ -72,6 +72,7 @@ enum Operation {
     OzmaFsHttpSearch,
     OzmaFsEntryLookup,
     OzmaFsEntryFeed,
+    OzmaFsEntrySnapshot,
 }
 
 #[derive(Serialize)]
@@ -496,6 +497,7 @@ fn operation_from_code(code: u32) -> Option<Operation> {
         34 => Some(Operation::OzmaFsHttpSearch),
         35 => Some(Operation::OzmaFsEntryLookup),
         36 => Some(Operation::OzmaFsEntryFeed),
+        37 => Some(Operation::OzmaFsEntrySnapshot),
         _ => None,
     }
 }
@@ -611,6 +613,10 @@ mod tests {
         assert!(matches!(
             operation_from_code(36),
             Some(Operation::OzmaFsEntryFeed)
+        ));
+        assert!(matches!(
+            operation_from_code(37),
+            Some(Operation::OzmaFsEntrySnapshot)
         ));
         assert_eq!(
             serde_json::to_string(&operation_from_code(13).unwrap()).unwrap(),

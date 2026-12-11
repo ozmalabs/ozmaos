@@ -33,6 +33,13 @@ struct file_entry_cursor final {
     std::uint64_t after_sequence = 0;
 };
 
+struct file_entry_snapshot_cursor final {
+    std::string owner;
+    std::uint64_t entry_sequence = 0;
+    std::uint64_t content_sequence = 0;
+    std::string after_path;
+};
+
 class response final {
 public:
     response() = default;
@@ -291,6 +298,25 @@ public:
         }
         ozma_buffer_t *buffer = nullptr;
         status = ozma_ozmafs_entry_feed(client_, encoded_ptr, limit, &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_entry_snapshot(const file_entry_snapshot_cursor *cursor,
+                                   std::uint32_t limit,
+                                   ozma_status_t &status) const noexcept {
+        ozma_file_entry_snapshot_cursor_t encoded{};
+        const ozma_file_entry_snapshot_cursor_t *encoded_ptr = nullptr;
+        if (cursor != nullptr) {
+            encoded.owner = reinterpret_cast<const std::uint8_t *>(cursor->owner.data());
+            encoded.owner_len = cursor->owner.size();
+            encoded.entry_sequence = cursor->entry_sequence;
+            encoded.content_sequence = cursor->content_sequence;
+            encoded.after_path = reinterpret_cast<const std::uint8_t *>(cursor->after_path.data());
+            encoded.after_path_len = cursor->after_path.size();
+            encoded_ptr = &encoded;
+        }
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_entry_snapshot(client_, encoded_ptr, limit, &buffer);
         return response(buffer);
     }
 

@@ -70,16 +70,20 @@ validation; and shared Unix peer credentials are included in that baseline.
 The macOS helper cross-compiles and its native CI test passed on this run; full
 Core macOS runtime integration remains open.
 
-Uncommitted follow-up slices add owner-scoped paged file-entry snapshots to
-both Rust and SQLite stores, a draft federated placement dispatcher, and a
-target-neutral Core settings/health router composed with the Windows Named
-Pipe-to-SQLite path. Their focused checks pass (storage 32/32, mesh 6 tests,
-Core router 2/2, health 4/4, Windows under Wine 33/33). The combined tree also
-passes `scripts/check.sh`, including workspace tests/Clippy, release and musl
-builds, optional SQLite tests/Clippy, all 32 storage checks, and feature-gated
-guest helper builds. The dispatcher still delegates opaque proof checks to its
-adapter and is not connected to live authority, transport, or local admission;
-the file-entry API has no broker/SDK route.
+Commit `0350694` adds owner-scoped paged file-entry snapshots to both Rust and
+SQLite stores, a draft federated placement dispatcher, and a target-neutral
+Core settings/health router composed with the Windows Named Pipe-to-SQLite
+path. Its combined `scripts/check.sh` passed workspace tests/Clippy, release
+and musl builds, optional SQLite tests/Clippy, all 32 storage checks, and
+feature-gated guest helper builds. Follow-up work now exposes the snapshot
+through broker operation 37 and ABI 1.15 with session-derived owner scope,
+provider-version gating, and typed C/C++ cursor helpers. The expanded
+`scripts/check.sh` passes, including workspace tests/Clippy, release and musl
+builds, optional SQLite tests/Clippy, storage conformance, and guest helper
+builds. Focused Windows GNU bridge tests pass under Wine. Hosted CI for
+operation 37 remains pending. The dispatcher rejects expired and future-issued
+remote leases, but delegates opaque proof checks to its adapter and is not
+connected to live authority, transport, or local admission.
 
 These increments remain development evidence. File anchors are rollbackable,
 the new Windows composition currently covers settings and health only, and

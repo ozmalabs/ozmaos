@@ -47,7 +47,7 @@ class WireVectorValidationTests(unittest.TestCase):
 
     def test_boolean_and_float_abi_versions_are_rejected(self) -> None:
         cases = (
-            ('"current": 65550', '"current": true', "invalid current ABI version"),
+            ('"current": 65551', '"current": true', "invalid current ABI version"),
             ('"requested": 65536', '"requested": true', "invalid requested ABI version"),
             ('"requested": 65536', '"requested": 65536.0', "invalid requested ABI version"),
         )

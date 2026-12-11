@@ -381,9 +381,7 @@ commit makes it stale and requires a fresh query. C ABI operation 15 carries
 the request over Unix and named-pipe client providers. The route is available
 through the Linux authorization server; Windows has no server implementation.
 No persisted index is maintained. The file-entry graph is available from both
-local providers, as described below, and its metadata-only lookup and owner-scoped
-feed routes are exposed to C/C++ applications through the ABI 1.14 typed client
-helpers. Arbitrary predicates and an independent leakage conformance suite are
+local providers, as described below, and its metadata-only lookup, owner-scoped feed, and current snapshot routes are exposed to C/C++ applications through ABI 1.15 typed client helpers. Arbitrary predicates and an independent leakage conformance suite are
 not integrated.
 Callers must authorize the owner before using the core index API.
 
@@ -414,8 +412,9 @@ loading, and absence of payload duplication. Each provider caps entries at
 feed pages use the existing 1–128 view limit. The local provider also remains
 subject to its 8 MiB catalog bound. The ABI 1.12 broker exposes metadata-only
 path lookup as operation 35 and the owner-scoped entry change feed as operation
-36. Both require the negotiated OzmaFS read capability and an explicit local
-operation grant; the broker derives owner only from trusted session context.
+36. ABI 1.15 adds operation 37, a paged view of current path-to-item edges
+whose cursor binds entry and content sequences. All three require the negotiated
+OzmaFS read capability and an explicit local operation grant; the broker derives owner only from trusted session context.
 Operation 35 accepts `{"path":"/canonical/logical/path"}` and returns the
 entry identity, path, item reference, and current item revision. Operation 36
 accepts `{"cursor":null,"limit":N}` or a returned cursor with its owner-local
@@ -424,11 +423,13 @@ events, and an optional continuation cursor. The broker shortens oversized
 pages to fit its response frame and rejects a single event that cannot fit.
 Entry lookup never duplicates item bytes. Unix
 and Windows Named Pipe SDK clients map these operations. ABI 1.14 adds typed C
-and C++17 client helpers with exact `path` and `{cursor, limit}` requests; the
-feed cursor retains its owner, watermark, and after-sequence unchanged. These
-helpers do not add authorization. The route is available
+and C++17 helpers with exact `path` and `{cursor, limit}` requests for lookup/feed.
+ABI 1.15 adds the snapshot helper with a cursor binding owner, entry sequence,
+content sequence, and last path. Entry IDs are provider-local and not portable
+identities. The broker checks cursor owner scope and shortens oversized pages.
+These helpers do not add authorization. The route is available
 in the Linux authorization server. The Windows Named Pipe server now maps
-operations 35–36, checks each operation grant plus `org.ozma.fs.read`, and
+operations 35–37, checks each operation grant plus `org.ozma.fs.read`, and
 forwards the unchanged request through its authorized `CanonicalRuntimeBridge`.
 Its live fixture uses a fake Core bridge; a concrete Windows `ozmad`
 `BrokerServices` and item-store composition remains unavailable because the

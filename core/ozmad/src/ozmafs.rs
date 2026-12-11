@@ -3917,7 +3917,7 @@ mod tests {
             manager
                 .acquire(
                     &store,
-                    lease_request(caller, "app-a", "doc", OpenMode::Pinned, now_ms, 50),
+                    lease_request(caller, "app-a", "doc", OpenMode::Pinned, now_ms, 60_000),
                 )
                 .unwrap()
         };

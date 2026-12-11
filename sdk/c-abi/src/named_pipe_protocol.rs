@@ -39,6 +39,7 @@ pub(crate) enum Operation {
     OzmaFsHttpSearch,
     OzmaFsEntryLookup,
     OzmaFsEntryFeed,
+    OzmaFsEntrySnapshot,
     OzmaLogAppend,
     OzmaLogTail,
     OzmaLogExport,
@@ -92,6 +93,7 @@ impl Operation {
             34 => Some(Self::OzmaFsHttpSearch),
             35 => Some(Self::OzmaFsEntryLookup),
             36 => Some(Self::OzmaFsEntryFeed),
+            37 => Some(Self::OzmaFsEntrySnapshot),
             _ => None,
         }
     }
@@ -580,6 +582,10 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Operation::from_code(36).unwrap()).unwrap(),
             "\"ozma_fs_entry_feed\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Operation::from_code(37).unwrap()).unwrap(),
+            "\"ozma_fs_entry_snapshot\""
         );
         assert_eq!(
             serde_json::to_string(&Operation::from_code(19).unwrap()).unwrap(),

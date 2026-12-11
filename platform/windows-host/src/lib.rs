@@ -2265,6 +2265,7 @@ mod sqlite_private_settings_tests {
             6 => "settings_put",
             35 => "ozma_fs_entry_lookup",
             36 => "ozma_fs_entry_feed",
+            37 => "ozma_fs_entry_snapshot",
             _ => panic!("unexpected test operation"),
         };
         let body = serde_json::to_vec(&json!({
@@ -2287,6 +2288,7 @@ mod sqlite_private_settings_tests {
             6 => "settings_put",
             35 => "ozma_fs_entry_lookup",
             36 => "ozma_fs_entry_feed",
+            37 => "ozma_fs_entry_snapshot",
             _ => panic!("unexpected test operation"),
         };
         hex_encode(&Sha256::digest(
@@ -3415,7 +3417,9 @@ impl PipeRequestFrame {
                     .contains(PRIVATE_SETTINGS_CAPABILITY))
             || (matches!(
                 operation,
-                Operation::OzmaFsEntryLookup | Operation::OzmaFsEntryFeed
+                Operation::OzmaFsEntryLookup
+                    | Operation::OzmaFsEntryFeed
+                    | Operation::OzmaFsEntrySnapshot
             ) && !session
                 .granted_capabilities
                 .contains(OZMAFS_READ_CAPABILITY))
@@ -3471,6 +3475,7 @@ fn operation_from_pipe_code(code: u32) -> Option<Operation> {
         34 => Operation::OzmaFsHttpSearch,
         35 => Operation::OzmaFsEntryLookup,
         36 => Operation::OzmaFsEntryFeed,
+        37 => Operation::OzmaFsEntrySnapshot,
         _ => return None,
     })
 }
@@ -3613,7 +3618,7 @@ mod broker_contract_bridge_tests {
             Err(PipeBrokerFault::Denied)
         );
 
-        let mut session = authorized(false, &[35, 36]);
+        let mut session = authorized(false, &[35, 36, 37]);
         session
             .granted_capabilities
             .insert(OZMAFS_READ_CAPABILITY.to_owned());
@@ -3624,6 +3629,14 @@ mod broker_contract_bridge_tests {
         let request = feed.canonical_request(&session).unwrap();
         assert_eq!(request.operation, Operation::OzmaFsEntryFeed);
         assert_eq!(request.payload, StrictJson(feed_payload));
+        let snapshot = PipeRequestFrame {
+            operation: 37,
+            ..feed
+        };
+        assert_eq!(
+            snapshot.canonical_request(&session).unwrap().operation,
+            Operation::OzmaFsEntrySnapshot
+        );
     }
 }
 
@@ -3654,6 +3667,7 @@ enum PipeOperation {
     OzmaFsHttpSearch,
     OzmaFsEntryLookup,
     OzmaFsEntryFeed,
+    OzmaFsEntrySnapshot,
     OzmaLogAppend,
     OzmaLogTail,
     OzmaLogExport,
@@ -3707,6 +3721,7 @@ impl PipeOperation {
             Self::OzmaFsHttpSearch => 34,
             Self::OzmaFsEntryLookup => 35,
             Self::OzmaFsEntryFeed => 36,
+            Self::OzmaFsEntrySnapshot => 37,
         }
     }
 }

@@ -142,6 +142,7 @@ if operations != {
     "ozma_fs_http_search": 34,
     "ozma_fs_entry_lookup": 35,
     "ozma_fs_entry_feed": 36,
+    "ozma_fs_entry_snapshot": 37,
 }:
     fail("broker operation codes do not match the status/bootstrap/OzmaFS contract")
 
@@ -174,6 +175,7 @@ header = f'''#ifndef OZMAOS_WIRE_VECTORS_V1_H
 #define OZMA_VECTOR_OPERATION_OZMAFS_HTTP_SEARCH UINT32_C({operations["ozma_fs_http_search"]})
 #define OZMA_VECTOR_OPERATION_OZMAFS_ENTRY_LOOKUP UINT32_C({operations["ozma_fs_entry_lookup"]})
 #define OZMA_VECTOR_OPERATION_OZMAFS_ENTRY_FEED UINT32_C({operations["ozma_fs_entry_feed"]})
+#define OZMA_VECTOR_OPERATION_OZMAFS_ENTRY_SNAPSHOT UINT32_C({operations["ozma_fs_entry_snapshot"]})
 #define OZMA_VECTOR_OPERATION_CODE UINT32_C({broker["operation_code"]})
 #define OZMA_VECTOR_OPERATION_NAME "{broker["operation"]}"
 #define OZMA_VECTOR_PAYLOAD_JSON "{broker["payload_json"].replace(chr(34), chr(92) + chr(34))}"
