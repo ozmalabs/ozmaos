@@ -132,8 +132,9 @@ operation 37 has not passed native hosted CI on this change, the in-memory
 provider makes no durability claim, and the route is not a production Core
 store or complete Windows `BrokerServices` composition. Run `48883812145`
 still exercises the earlier commit and remains in progress; record its final
-result separately. Hosted run `48890849836` on `3b990c2` is queued to exercise
-this increment; its native operation 37 evidence is pending.
+result separately. Hosted run `48890849836` on `3b990c2` is in progress to
+exercise this increment; at the latest check its Core job was installing the
+provisional QEMU inputs, so native operation 37 evidence remains pending.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
