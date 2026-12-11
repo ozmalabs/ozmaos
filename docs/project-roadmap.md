@@ -112,14 +112,27 @@ remote leases, but delegates opaque proof checks to its adapter and is not
 connected to live authority, transport, or local admission.
 
 These increments remain development evidence. File anchors are rollbackable,
-the new Windows composition currently covers settings and health only, and
-broader cross-platform provider behavior remains open. The workflow includes
-a native Windows run for the composed Core runtime services. Keep provider
-authority and rollback-resistant revocation, complete Core service
-composition, storage broker/SDK integration and external providers, live mesh
-authority/transport/fencing, and qualified build-family and recovery paths in
-`ready` while the 2C gate is active. The 2B development pass remains a
-reference-path milestone, not project completion.
+the Windows settings/health composition and optional file-entry route are
+development paths, and broader cross-platform provider behavior remains open.
+The workflow includes a native Windows run for the composed Core runtime
+services. Keep provider authority and rollback-resistant revocation, complete
+Core service composition, storage broker/SDK integration and external
+providers, live mesh authority/transport/fencing, and qualified build-family
+and recovery paths in `ready` while the 2C gate is active. The 2B development
+pass remains a reference-path milestone, not project completion.
+
+The 2026-12-12 2C increment extracts reusable target-neutral StatusRead and
+file-entry handlers. The Windows Core bridge now has an explicitly injected,
+in-memory SQLite provider for file-entry lookup/feed/snapshot operations 35–37;
+its settings database remains separate, and the default provider remains
+fail-closed. Signed-catalog Named Pipe fixtures exercise owner binding,
+pagination, and denial before provider access. Windows GNU compilation and
+36/36 Windows-host tests under Wine pass. This is local development evidence:
+operation 37 has not passed native hosted CI on this change, the in-memory
+provider makes no durability claim, and the route is not a production Core
+store or complete Windows `BrokerServices` composition. Run `48883812145`
+still exercises the earlier commit and remains in progress; record its final
+result separately.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh

@@ -550,6 +550,7 @@ dependencies = [
  "ozmaos-broker-contracts",
  "ozmaos-core-settings-broker",
  "ozmaos-session-contracts",
+ "serde",
  "serde_json",
 ]
 

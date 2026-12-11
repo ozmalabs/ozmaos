@@ -10,6 +10,18 @@ use ozmaos_core_settings_broker::{CoreSettingsHandler, SettingsProvider};
 use ozmaos_session_contracts::AppSessionContext;
 use serde_json::{json, Value};
 
+pub mod file_entry_broker;
+pub mod status_broker;
+pub mod status_profile;
+
+pub use file_entry_broker::{
+    CoreFileEntryReadHandler, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
+    FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor, FileEntrySnapshotPage,
+    MAX_FILE_ENTRY_PAGE,
+};
+pub use status_broker::{StatusProfileBrokerService, StatusReadPolicy, StatusSnapshot};
+pub use status_profile::{DecodeError, IndicatorFlags};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HealthSnapshot {
     pub supervisor_generation: u64,
@@ -22,6 +34,71 @@ pub struct HealthSnapshot {
 pub struct CoreHealthHandler {
     snapshot: HealthSnapshot,
 }
+
+/// Host policy for choosing a StatusRead profile and wall-clock value. The
+/// capability grant is always taken from the request-bound authorization
+/// context, so this policy cannot widen the caller's grants.
+pub trait CoreStatusReadPolicy {
+    fn selected_profile(&self, session: &AppSessionContext) -> Result<String, BrokerFault>;
+    fn now_ms(&self, session: &AppSessionContext) -> Result<u64, BrokerFault>;
+}
+
+struct BoundStatusReadPolicy<P> {
+    policy: P,
+    status_grant: Vec<String>,
+}
+
+impl<P: CoreStatusReadPolicy> StatusReadPolicy<AuthorizedRequestContext<AppSessionContext>>
+    for BoundStatusReadPolicy<P>
+{
+    fn granted_capabilities(
+        &self,
+        _context: &AuthorizedRequestContext<AppSessionContext>,
+    ) -> &[String] {
+        &self.status_grant
+    }
+
+    fn selected_profile(
+        &self,
+        context: &AuthorizedRequestContext<AppSessionContext>,
+    ) -> Result<String, BrokerFault> {
+        self.policy.selected_profile(context.session())
+    }
+
+    fn now_ms(
+        &self,
+        context: &AuthorizedRequestContext<AppSessionContext>,
+    ) -> Result<u64, BrokerFault> {
+        self.policy.now_ms(context.session())
+    }
+}
+
+struct AuthorizedStatusReadRoute<P, S> {
+    service: StatusProfileBrokerService<BoundStatusReadPolicy<P>, S>,
+}
+
+impl<P: CoreStatusReadPolicy, S: status_broker::StatusSnapshotProvider>
+    RequestHandler<AuthorizedRequestContext<AppSessionContext>>
+    for AuthorizedStatusReadRoute<P, S>
+{
+    fn handle(
+        &mut self,
+        context: &AuthorizedRequestContext<AppSessionContext>,
+        request: &BrokerRequest,
+    ) -> Result<Value, BrokerFault> {
+        context.authorize_request(request)?;
+        if !context
+            .capability_grants()
+            .iter()
+            .any(|grant| grant == STATUS_READ_CAPABILITY)
+        {
+            return Err(BrokerFault::Denied);
+        }
+        self.service.handle(context, request)
+    }
+}
+
+const STATUS_READ_CAPABILITY: &str = "org.ozma.status.read";
 
 impl CoreHealthHandler {
     pub fn new(snapshot: HealthSnapshot) -> Self {
@@ -55,12 +132,14 @@ impl RequestHandler<AuthorizedRequestContext<AppSessionContext>> for CoreHealthH
     }
 }
 
-/// Small fail-closed Core composition for Windows and other hosts that cannot
-/// build the Linux-oriented `ozmad::BrokerServices` implementation. Settings
-/// and health use real Core handlers; every other operation is unsupported.
+/// Fail-closed Core composition for hosts that cannot build the Linux-oriented
+/// `ozmad::BrokerServices` implementation. StatusRead and OzmaFS file-entry
+/// routes must be installed explicitly with host-authorized providers.
 pub struct CoreRuntimeServices<P> {
     settings: CoreSettingsHandler<P>,
     health: CoreHealthHandler,
+    status: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
+    file_entries: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
 }
 
 impl<P: SettingsProvider> CoreRuntimeServices<P> {
@@ -68,7 +147,35 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
         Self {
             settings: CoreSettingsHandler::with_session_policy(settings),
             health: CoreHealthHandler::new(health),
+            status: None,
+            file_entries: None,
         }
+    }
+
+    /// Install the optional typed StatusRead route with a host-selected
+    /// provider and profile/clock policy. Without this route StatusRead
+    /// returns Unavailable; it never falls back to another provider.
+    pub fn with_status_route<R, S>(
+        mut self,
+        policy: R,
+        provider: S,
+        max_age_ms: u64,
+    ) -> Result<Self, BrokerFault>
+    where
+        R: CoreStatusReadPolicy + 'static,
+        S: status_broker::StatusSnapshotProvider + 'static,
+    {
+        self.status = Some(Box::new(AuthorizedStatusReadRoute {
+            service: StatusProfileBrokerService::with_provider(
+                BoundStatusReadPolicy {
+                    policy,
+                    status_grant: vec![STATUS_READ_CAPABILITY.to_owned()],
+                },
+                provider,
+                max_age_ms,
+            )?,
+        }));
+        Ok(self)
     }
 
     pub fn settings_provider(&self) -> &P {
@@ -77,6 +184,16 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
 
     pub fn settings_provider_mut(&mut self) -> &mut P {
         self.settings.provider_mut()
+    }
+
+    /// Install read-only OzmaFS file-entry operations 35–37 using an explicit
+    /// provider. No default provider or alternate service is consulted.
+    pub fn with_file_entry_read_provider<R: FileEntryReadProvider + 'static>(
+        mut self,
+        provider: R,
+    ) -> Self {
+        self.file_entries = Some(Box::new(CoreFileEntryReadHandler::new(provider)));
+        self
     }
 }
 
@@ -90,6 +207,36 @@ impl<P: SettingsProvider> RequestHandler<AuthorizedRequestContext<AppSessionCont
     ) -> Result<Value, BrokerFault> {
         match request.operation {
             Operation::Health => self.health.handle(context, request),
+            Operation::StatusRead => {
+                context.authorize_request(request)?;
+                if !context
+                    .capability_grants()
+                    .iter()
+                    .any(|grant| grant == STATUS_READ_CAPABILITY)
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                self.status
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Unavailable)?
+                    .handle(context, request)
+            }
+            Operation::OzmaFsEntryLookup
+            | Operation::OzmaFsEntryFeed
+            | Operation::OzmaFsEntrySnapshot => {
+                context.authorize_request(request)?;
+                if !context
+                    .capability_grants()
+                    .iter()
+                    .any(|grant| grant == file_entry_broker::FILE_ENTRY_READ_CAPABILITY)
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                self.file_entries
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Unavailable)?
+                    .handle(context, request)
+            }
             Operation::SettingsGet | Operation::SettingsPut => {
                 self.settings.handle(context, request)
             }
@@ -109,7 +256,9 @@ mod tests {
     };
     use ozmaos_session_contracts::{ManifestSettingsLimits, SessionSettingsScope};
     use serde_json::json;
+    use std::cell::Cell;
     use std::collections::BTreeMap;
+    use std::rc::Rc;
 
     #[derive(Default)]
     struct MemorySettings {
@@ -205,6 +354,106 @@ mod tests {
         .unwrap()
     }
 
+    fn status_context(
+        request: &BrokerRequest,
+        status_granted: bool,
+    ) -> AuthorizedRequestContext<AppSessionContext> {
+        let capabilities = status_granted
+            .then(|| STATUS_READ_CAPABILITY.to_owned())
+            .into_iter();
+        AuthorizedRequestContext::authorize(
+            session(),
+            request,
+            [Operation::StatusRead],
+            capabilities,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn file_entry_route_checks_capability_before_optional_unavailable() {
+        let request = request(
+            Operation::OzmaFsEntryLookup,
+            "file-entry-1",
+            json!({"path":"/a"}),
+        );
+        let mut services = CoreRuntimeServices::new(
+            MemorySettings::default(),
+            HealthSnapshot {
+                supervisor_generation: 1,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+        );
+        let make_context = |granted: bool| {
+            AuthorizedRequestContext::authorize(
+                session(),
+                &request,
+                [Operation::OzmaFsEntryLookup],
+                granted.then(|| file_entry_broker::FILE_ENTRY_READ_CAPABILITY.to_owned()),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            services.handle(&make_context(false), &request),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            services.handle(&make_context(true), &request),
+            Err(BrokerFault::Unavailable)
+        );
+    }
+
+    struct StatusPolicy {
+        profile: String,
+        now_ms: u64,
+    }
+
+    impl CoreStatusReadPolicy for StatusPolicy {
+        fn selected_profile(&self, _session: &AppSessionContext) -> Result<String, BrokerFault> {
+            Ok(self.profile.clone())
+        }
+
+        fn now_ms(&self, _session: &AppSessionContext) -> Result<u64, BrokerFault> {
+            Ok(self.now_ms)
+        }
+    }
+
+    struct CountingStatusProvider {
+        calls: Rc<Cell<usize>>,
+        snapshot: Option<StatusSnapshot>,
+    }
+
+    impl status_broker::StatusSnapshotProvider for CountingStatusProvider {
+        fn snapshot(&self) -> Result<&StatusSnapshot, BrokerFault> {
+            self.calls.set(self.calls.get() + 1);
+            self.snapshot.as_ref().ok_or(BrokerFault::Unavailable)
+        }
+
+        fn classification(&self) -> &'static str {
+            if self.snapshot.is_some() {
+                "counting-test"
+            } else {
+                "unavailable"
+            }
+        }
+    }
+
+    fn status_request(profile: &str) -> BrokerRequest {
+        request(
+            Operation::StatusRead,
+            "status-read-1",
+            json!({"profile":profile}),
+        )
+    }
+
+    fn status_policy(profile: &str) -> StatusPolicy {
+        StatusPolicy {
+            profile: profile.into(),
+            now_ms: 1000,
+        }
+    }
+
     #[test]
     fn routes_authorized_settings_to_real_core_handler_and_keeps_scope_from_session() {
         let mut services = CoreRuntimeServices::new(
@@ -255,5 +504,100 @@ mod tests {
             services.handle(&context(&unrelated, [Operation::StatusRead]), &health),
             Err(BrokerFault::Denied)
         );
+    }
+
+    #[test]
+    fn status_route_checks_request_capability_and_profile_before_provider_access() {
+        let calls = Rc::new(Cell::new(0));
+        let provider = CountingStatusProvider {
+            calls: Rc::clone(&calls),
+            snapshot: Some(StatusSnapshot {
+                profile: "org.ozma.indicators/1".into(),
+                generation: 4,
+                sequence: 9,
+                captured_at_ms: 900,
+                flags_v1: vec![5],
+            }),
+        };
+        let mut services = CoreRuntimeServices::new(
+            MemorySettings::default(),
+            HealthSnapshot {
+                supervisor_generation: 4,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+        )
+        .with_status_route(status_policy("org.ozma.indicators/1"), provider, 500)
+        .unwrap();
+        assert_eq!(calls.get(), 0, "route setup must not probe provider");
+
+        let status = status_request("org.ozma.indicators/1");
+        assert_eq!(
+            services.handle(&status_context(&status, false), &status),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(calls.get(), 0, "missing capability must not probe provider");
+
+        let unselected = status_request("org.ozma.other/1");
+        assert_eq!(
+            services.handle(&status_context(&unselected, true), &unselected),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(calls.get(), 0, "unselected profile must not probe provider");
+
+        assert_eq!(
+            services
+                .handle(&status_context(&status, true), &status)
+                .unwrap(),
+            json!({
+                "profile":"org.ozma.indicators/1", "generation":4, "sequence":9,
+                "captured_at_ms":900,
+                "flags":{"online":true,"muted":false,"charging":true}
+            })
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn status_route_is_optional_and_unavailable_provider_never_falls_back() {
+        let mut no_route = CoreRuntimeServices::new(
+            MemorySettings::default(),
+            HealthSnapshot {
+                supervisor_generation: 1,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+        );
+        let request = status_request("org.ozma.indicators/1");
+        assert_eq!(
+            no_route.handle(&status_context(&request, false), &request),
+            Err(BrokerFault::Denied),
+            "missing route must still check the real capability grant"
+        );
+        assert_eq!(
+            no_route.handle(&status_context(&request, true), &request),
+            Err(BrokerFault::Unavailable)
+        );
+
+        let calls = Rc::new(Cell::new(0));
+        let unavailable = CountingStatusProvider {
+            calls: Rc::clone(&calls),
+            snapshot: None,
+        };
+        let mut configured_unavailable = CoreRuntimeServices::new(
+            MemorySettings::default(),
+            HealthSnapshot {
+                supervisor_generation: 1,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+        )
+        .with_status_route(status_policy("org.ozma.indicators/1"), unavailable, 500)
+        .unwrap();
+        assert_eq!(
+            configured_unavailable.handle(&status_context(&request, true), &request),
+            Err(BrokerFault::Unavailable)
+        );
+        assert_eq!(calls.get(), 1);
     }
 }

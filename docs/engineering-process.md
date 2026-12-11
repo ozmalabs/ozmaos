@@ -9,7 +9,7 @@ local/hosted environment differences, startup-order races, and adding breadth
 faster than gates close. This process makes those failures cheap to catch and
 hard to repeat.
 
-It complements the [delivery priority and scope freeze](project-roadmap.md#delivery-priority-and-scope-freeze-2026-12-11).
+It complements the [delivery priority and scope freeze](project-roadmap.md#delivery-priority-and-scope-freeze-2026-12-12).
 The freeze defines **what** to work on; this document defines **how** work is
 accepted.
 

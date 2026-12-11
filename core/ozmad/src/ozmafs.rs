@@ -20,6 +20,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+pub use ozmaos_core_runtime_services::{
+    FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor, FileEntryFeedPage,
+    FileEntrySnapshotCursor, FileEntrySnapshotPage,
+};
+
 const FORMAT: u32 = 1;
 const MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ITEM_BYTES: usize = 1024 * 1024;
@@ -165,78 +170,6 @@ pub struct FeedPage {
     pub entries: Vec<FeedEntry>,
     pub next_sequence: u64,
     pub has_more: bool,
-}
-
-/// Logical file entry separate from authoritative item bytes. Entry identity
-/// survives path moves; reads resolve the referenced item's current head.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileEntry {
-    /// Provider-local edge identifier. It is stable within this store but is
-    /// not a cross-provider identity; portable views use owner/path/item.
-    pub entry_id: u64,
-    pub path: String,
-    pub item: String,
-    pub item_revision: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FileEntryChangeKind {
-    Created,
-    Moved,
-    Replaced,
-}
-
-/// Metadata-only event; payload bytes remain in immutable item revisions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileEntryChange {
-    pub sequence: u64,
-    pub kind: FileEntryChangeKind,
-    pub entry_id: u64,
-    pub old_path: Option<String>,
-    pub path: String,
-    pub item: String,
-    pub item_revision: u64,
-    pub replaced_entry_id: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileEntryFeedCursor {
-    pub owner: String,
-    pub watermark: u64,
-    pub after_sequence: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileEntryFeedPage {
-    pub watermark: u64,
-    pub entries: Vec<FileEntryChange>,
-    pub next: Option<FileEntryFeedCursor>,
-}
-
-/// Cursor for a bounded owner-scoped view of current path-to-item edges.
-/// Both sequences must match: entry mutations and item revisions invalidate
-/// pages so callers cannot combine different graph/content snapshots.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileEntrySnapshotCursor {
-    pub owner: String,
-    pub entry_sequence: u64,
-    pub content_sequence: u64,
-    pub after_path: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileEntrySnapshotPage {
-    pub entry_sequence: u64,
-    pub content_sequence: u64,
-    pub entries: Vec<FileEntry>,
-    pub next: Option<FileEntrySnapshotCursor>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

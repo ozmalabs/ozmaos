@@ -14,7 +14,11 @@ use ozmaos_broker_contracts::{
     AuthorizedRequestContext, BrokerRequest, Operation, RequestHandler, StrictJson,
     PROTOCOL_VERSION,
 };
-use ozmaos_core_runtime_services::{CoreRuntimeServices, HealthSnapshot};
+use ozmaos_core_runtime_services::{
+    CoreRuntimeServices, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
+    FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor, FileEntrySnapshotPage,
+    HealthSnapshot, MAX_FILE_ENTRY_PAGE,
+};
 use ozmaos_core_settings_broker::{
     CoreSettingsHandler, SettingValue, SettingsBinding, SettingsProvider, SettingsPut,
     SettingsReceipt,
@@ -34,6 +38,8 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER,
@@ -407,7 +413,7 @@ impl AuthorizedPipeConnection {
             return Err(PipeFrameError::DeadlineExpired);
         }
         let operation_granted = self.session.allowed_operations.contains(&request.operation);
-        let capability_granted = !matches!(request.operation, 35 | 36)
+        let capability_granted = !matches!(request.operation, 35 | 36 | 37)
             || self
                 .session
                 .granted_capabilities
@@ -1863,6 +1869,7 @@ mod private_settings_dispatch_tests {
 #[cfg(test)]
 mod sqlite_private_settings_tests {
     use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
     use ozmaos_session_contracts::{ManifestSettingsLimits, SessionSettingsScope};
     use serde_json::json;
     use std::path::PathBuf;
@@ -1980,6 +1987,146 @@ mod sqlite_private_settings_tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn current_process_catalog_entry(session: AuthorizedWindowsSession) -> SignedCatalogEntry {
+        let process = unsafe { GetCurrentProcess() };
+        let image_path = process_image_path(process)
+            .unwrap()
+            .into_string()
+            .expect("test executable path must be representable as Unicode");
+        SignedCatalogEntry {
+            process_id: std::process::id(),
+            process_created_filetime: process_creation_time(process).unwrap(),
+            token_user_sid_hex: hex_encode(&process_user_sid(process).unwrap()),
+            executable_path: image_path,
+            context: session.context,
+            granted_capabilities: session.granted_capabilities.into_iter().collect(),
+            allowed_operations: session.allowed_operations.into_iter().collect(),
+        }
+    }
+
+    fn signed_test_catalog_authority(
+        entry: SignedCatalogEntry,
+    ) -> (SignedCatalogSessionAuthority, TestDirectory) {
+        // This deterministic private key is test-only. It exercises signature
+        // verification and exact peer binding, not production catalog custody
+        // or launch lifecycle.
+        let directory = TestDirectory::new();
+        let payload = SignedCatalogPayload {
+            revision: "test-catalog-development-only".into(),
+            entries: vec![entry],
+        };
+        let signing_key = SigningKey::from_bytes(&[0x5a; 32]);
+        let signature = signing_key.sign(&serde_json::to_vec(&payload).unwrap());
+        let envelope = SignedCatalogEnvelope {
+            format: 1,
+            payload,
+            signature_hex: hex_encode(&signature.to_bytes()),
+        };
+        let catalog_path = directory.path().join("signed-catalog.json");
+        fs::write(&catalog_path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        let authority = SignedCatalogSessionAuthority::from_signed_file(
+            catalog_path,
+            signing_key.verifying_key(),
+        )
+        .expect("test-signed catalog should verify");
+        (authority, directory)
+    }
+
+    fn seeded_file_entry_provider() -> DevelopmentSqliteFileEntryReadProvider {
+        let provider = DevelopmentSqliteFileEntryReadProvider::in_memory().unwrap();
+        let connection = provider.connection.lock().unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA query_only=OFF;
+                 BEGIN;
+                 INSERT INTO revisions(revision,owner,item,digest,payload) VALUES
+                   (1,'owner-sqlite-test','image','image-v1',x'01'),
+                   (2,'owner-sqlite-test','doc','doc-v1',x'02'),
+                   (3,'owner-other-test','secret','secret-v1',x'03');
+                 INSERT INTO heads(owner,item,revision) VALUES
+                   ('owner-sqlite-test','image',1),
+                   ('owner-sqlite-test','doc',2),
+                   ('owner-other-test','secret',3);
+                 INSERT INTO file_entries(entry_id,owner,path,item) VALUES
+                   (1,'owner-sqlite-test','/tree/alpha.png','image'),
+                   (2,'owner-sqlite-test','/tree/zeta.txt','doc'),
+                   (3,'owner-other-test','/tree/private.txt','secret');
+                 INSERT INTO file_entry_changes(
+                   owner,sequence,kind,entry_id,old_path,path,item,item_revision
+                 ) VALUES
+                   ('owner-sqlite-test',1,'created',1,NULL,'/tree/alpha.png','image',1),
+                   ('owner-sqlite-test',2,'created',2,NULL,'/tree/zeta.txt','doc',2),
+                   ('owner-other-test',1,'created',3,NULL,'/tree/private.txt','secret',3);
+                 COMMIT;
+                 PRAGMA query_only=ON;",
+            )
+            .unwrap();
+        drop(connection);
+        provider
+    }
+
+    fn spawn_signed_core_file_entry_server(
+        pipe_name: String,
+        authority: SignedCatalogSessionAuthority,
+        mut bridge: CoreServicesRuntimeBridge<
+            SqlitePrivateSettingsBackend,
+            DevelopmentSqliteFileEntryReadProvider,
+        >,
+        requests: usize,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            let _descriptor = SecurityDescriptorAllocation(descriptor);
+            let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
+            let mut security =
+                unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
+            for _ in 0..requests {
+                serve_pipe_request(&pipe_name, &authority, &mut security, &mut bridge);
+            }
+        })
+    }
+
+    fn signed_file_entry_exchange(
+        database_path: &Path,
+        provider: DevelopmentSqliteFileEntryReadProvider,
+        authorized: AuthorizedWindowsSession,
+        operation: u32,
+        payload: Value,
+    ) -> Value {
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-file-entry-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let bridge = CoreServicesRuntimeBridge::open_sqlite_with_file_entry_read_provider(
+            database_path,
+            HealthSnapshot {
+                supervisor_generation: 4,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+            provider,
+        )
+        .unwrap();
+        let server = spawn_signed_core_file_entry_server(pipe_name.clone(), authority, bridge, 1);
+        let response = named_pipe_exchange(&pipe_name, operation, payload);
+        server.join().unwrap();
+        response
     }
 
     fn make_symbolic_link(target: &Path, link: &Path, directory: bool) -> bool {
@@ -2444,9 +2591,9 @@ mod sqlite_private_settings_tests {
         serde_json::from_slice(&body).unwrap()
     }
 
-    fn serve_pipe_request(
+    fn serve_pipe_request<A: VerifiedCatalogSessionAuthority>(
         name: &str,
-        authority: &PipeTestAuthority,
+        authority: &A,
         security: &mut ServicePipeSecurity<'_>,
         bridge: &mut impl CanonicalRuntimeBridge,
     ) {
@@ -2467,7 +2614,8 @@ mod sqlite_private_settings_tests {
         let database = TestDatabase::new();
         let mut authorized = session("app-instance-pipe-e2e", true);
         authorized.allowed_operations.insert(1);
-        let authority = PipeTestAuthority(authorized);
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
         let pipe_name = format!(
             r"\\.\pipe\ozmaos-settings-e2e-{}",
             NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
@@ -2531,6 +2679,278 @@ mod sqlite_private_settings_tests {
         assert_eq!(health["result"]["Ok"]["caller"], "app-instance-pipe-e2e");
         server.join().unwrap();
         let _ = fs::remove_file(database.path());
+    }
+
+    #[test]
+    fn signed_named_pipe_file_entry_routes_use_session_owner_and_sqlite_pages() {
+        let settings_database = TestDatabase::new();
+        let provider = seeded_file_entry_provider();
+        let query_counter = provider.clone();
+        let mut authorized = session("app-instance-file-entry-pipe-e2e", true);
+        authorized.allowed_operations = BTreeSet::from([35, 36, 37]);
+        authorized
+            .granted_capabilities
+            .insert(OZMAFS_READ_CAPABILITY.to_owned());
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-file-entry-read-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let bridge = CoreServicesRuntimeBridge::open_sqlite_with_file_entry_read_provider(
+            settings_database.path(),
+            HealthSnapshot {
+                supervisor_generation: 4,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+            provider,
+        )
+        .unwrap();
+        let server = spawn_signed_core_file_entry_server(pipe_name.clone(), authority, bridge, 5);
+
+        let lookup = named_pipe_exchange(&pipe_name, 35, json!({"path":"/tree/alpha.png"}));
+        assert_eq!(
+            lookup["result"]["Ok"],
+            json!({
+                "entry_id":1,
+                "path":"/tree/alpha.png",
+                "item":"image",
+                "item_revision":1
+            })
+        );
+        let feed = named_pipe_exchange(&pipe_name, 36, json!({"cursor":null,"limit":1}));
+        assert_eq!(feed["result"]["Ok"]["watermark"], 2);
+        assert_eq!(
+            feed["result"]["Ok"]["entries"][0]["path"],
+            "/tree/alpha.png"
+        );
+        assert_eq!(
+            feed["result"]["Ok"]["next"],
+            json!({"owner":"owner-sqlite-test","watermark":2,"after_sequence":1})
+        );
+
+        let first = named_pipe_exchange(&pipe_name, 37, json!({"cursor":null,"limit":1}));
+        assert_eq!(first["result"]["Ok"]["entry_sequence"], 2);
+        assert_eq!(first["result"]["Ok"]["content_sequence"], 2);
+        assert_eq!(
+            first["result"]["Ok"]["entries"][0]["path"],
+            "/tree/alpha.png"
+        );
+        let next = first["result"]["Ok"]["next"].clone();
+        assert_eq!(
+            next,
+            json!({
+                "owner":"owner-sqlite-test",
+                "entry_sequence":2,
+                "content_sequence":2,
+                "after_path":"/tree/alpha.png"
+            })
+        );
+        let second = named_pipe_exchange(&pipe_name, 37, json!({"cursor":next,"limit":1}));
+        assert_eq!(
+            second["result"]["Ok"]["entries"][0]["path"],
+            "/tree/zeta.txt"
+        );
+        assert!(second["result"]["Ok"]["next"].is_null());
+
+        let other_owner = named_pipe_exchange(&pipe_name, 35, json!({"path":"/tree/private.txt"}));
+        assert_eq!(other_owner["result"]["Err"], "not_found");
+        assert_eq!(server.join().unwrap(), ());
+        assert_eq!(query_counter.query_count(), 5);
+    }
+
+    #[test]
+    fn signed_named_pipe_file_entry_denials_precede_provider_effects() {
+        let settings_database = TestDatabase::new();
+        let provider = seeded_file_entry_provider();
+        let base_session = || {
+            let mut authorized = session("app-instance-file-entry-denial", false);
+            authorized.allowed_operations = BTreeSet::from([35, 36, 37]);
+            authorized
+                .granted_capabilities
+                .insert(OZMAFS_READ_CAPABILITY.to_owned());
+            authorized
+        };
+
+        let mut missing_operation = base_session();
+        missing_operation.allowed_operations = BTreeSet::from([35]);
+        let denied = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            missing_operation,
+            37,
+            json!({"cursor":null,"limit":1}),
+        );
+        assert_eq!(denied["result"]["Err"], "denied");
+        assert_eq!(provider.query_count(), 0);
+
+        let mut missing_capability = base_session();
+        missing_capability
+            .granted_capabilities
+            .remove(OZMAFS_READ_CAPABILITY);
+        let denied = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            missing_capability,
+            37,
+            json!({"cursor":null,"limit":1}),
+        );
+        assert_eq!(denied["result"]["Err"], "denied");
+        assert_eq!(provider.query_count(), 0);
+
+        let foreign_cursor = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            base_session(),
+            37,
+            json!({
+                "cursor":{
+                    "owner":"owner-other-test",
+                    "entry_sequence":1,
+                    "content_sequence":1,
+                    "after_path":"/tree/private.txt"
+                },
+                "limit":1
+            }),
+        );
+        assert_eq!(foreign_cursor["result"]["Err"], "invalid_request");
+        assert_eq!(provider.query_count(), 0);
+
+        for limit in [0, MAX_FILE_ENTRY_PAGE + 1] {
+            let invalid_limit = signed_file_entry_exchange(
+                settings_database.path(),
+                provider.clone(),
+                base_session(),
+                37,
+                json!({"cursor":null,"limit":limit}),
+            );
+            assert_eq!(invalid_limit["result"]["Err"], "invalid_request");
+            assert_eq!(provider.query_count(), 0);
+        }
+
+        let before = provider.connection.lock().unwrap().total_changes();
+        let stale_cursor = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            base_session(),
+            37,
+            json!({
+                "cursor":{
+                    "owner":"owner-sqlite-test",
+                    "entry_sequence":1,
+                    "content_sequence":2,
+                    "after_path":"/tree/alpha.png"
+                },
+                "limit":1
+            }),
+        );
+        assert_eq!(stale_cursor["result"]["Err"], "invalid_request");
+        assert_eq!(provider.query_count(), 1);
+        assert_eq!(
+            provider.connection.lock().unwrap().total_changes(),
+            before,
+            "stale-cursor validation must not mutate the development database"
+        );
+    }
+
+    #[test]
+    fn named_pipe_signed_catalog_denies_mismatched_process_before_core_or_sqlite_effects() {
+        let database = TestDatabase::new();
+        let mut authorized = session("app-instance-pipe-mismatched-peer", true);
+        authorized.allowed_operations.insert(1);
+        let mut entry = current_process_catalog_entry(authorized);
+        entry.process_created_filetime = entry.process_created_filetime.saturating_add(1);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-settings-peer-denial-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let name_for_server = pipe_name.clone();
+        let database_for_server = database.path().to_owned();
+        let server = thread::spawn(move || {
+            let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            let _descriptor = SecurityDescriptorAllocation(descriptor);
+            let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
+            let mut security =
+                unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
+            match create_and_accept_authorized_pipe_with_timeout(
+                &name_for_server,
+                &mut security,
+                &authority,
+                Duration::from_secs(5),
+            ) {
+                Ok(connection) => {
+                    let mut bridge = CoreServicesRuntimeBridge::open_sqlite(
+                        &database_for_server,
+                        HealthSnapshot {
+                            supervisor_generation: 1,
+                            desired_workloads: 0,
+                            workload_backend: "unconfigured".into(),
+                        },
+                    )
+                    .unwrap();
+                    connection
+                        .serve_one_request_with_bridge(
+                            Instant::now() + Duration::from_secs(5),
+                            &mut bridge,
+                        )
+                        .unwrap();
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        });
+
+        let mut pipe = open_test_pipe(&pipe_name);
+        // The accept boundary consumes one zero length-prefix byte before
+        // impersonation so Windows can impersonate this client reliably. It
+        // must reject the mismatched process creation time before dispatching
+        // this valid settings mutation. If accepted, the server would route it
+        // through CoreSettingsHandler into the real SQLite provider.
+        let mutation = pipe_request(
+            6,
+            json!({"key":"theme","value":"must-not-commit","expected_revision":0}),
+        );
+        assert_eq!(mutation[0], 0);
+        pipe.write_all(&mutation[..1]).unwrap();
+        // The server may close immediately after the authority rejects this
+        // client, so a broken-pipe write is also an expected denial outcome.
+        let _ = pipe.write_all(&mutation[1..]);
+        assert_eq!(
+            server.join().unwrap(),
+            Some(HostBoundaryError::AuthorityRejected)
+        );
+        drop(pipe);
+
+        let mut backend = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+        let scope = PrivateSettingsScope {
+            app_id: "org.ozma.sqlite-test".into(),
+            namespace: "org.ozma.sqlite-test.private".into(),
+            app_instance: "app-instance-pipe-mismatched-peer".into(),
+            limits: ManifestSettingsLimits {
+                max_value_bytes: 64,
+                max_total_bytes: Some(256),
+            },
+            instance_continuity_authorized: true,
+        };
+        assert_eq!(
+            backend.get(&scope, "theme"),
+            Err(PrivateSettingsBackendError::NotFound),
+            "mismatched peer must be denied before settings provider effects"
+        );
     }
 
     #[test]
@@ -3296,32 +3716,409 @@ where
     }
 }
 
-/// Windows bridge to the target-neutral Core service composition. It starts
-/// with host-authorized session state, converts the Named Pipe operation into
-/// the shared request contract, and dispatches Core's settings and health
-/// handlers. Other Core operations remain unsupported until their providers
-/// have target-neutral implementations.
-pub struct CoreServicesRuntimeBridge<B> {
-    settings: B,
-    health: HealthSnapshot,
-}
+/// Fail-closed file-entry provider used until the host installs a selected
+/// provider. It never falls back to another host or filesystem service.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableFileEntryReadProvider;
 
-impl<B> CoreServicesRuntimeBridge<B> {
-    pub fn new(settings: B, health: HealthSnapshot) -> Self {
-        Self { settings, health }
+impl FileEntryReadProvider for UnavailableFileEntryReadProvider {
+    fn lookup(&mut self, _owner: &str, _path: &str) -> Result<FileEntry, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
+
+    fn feed(
+        &mut self,
+        _owner: &str,
+        _cursor: Option<&FileEntryFeedCursor>,
+        _limit: usize,
+    ) -> Result<FileEntryFeedPage, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
+
+    fn snapshot(
+        &mut self,
+        _owner: &str,
+        _cursor: Option<&FileEntrySnapshotCursor>,
+        _limit: usize,
+    ) -> Result<FileEntrySnapshotPage, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
     }
 }
 
-impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend> {
+const DEVELOPMENT_FILE_ENTRY_SQLITE_MAX_VALUE_BYTES: i32 = 2 * 1024 * 1024;
+
+/// Bounded in-memory SQLite provider for Windows Core route development. It
+/// is read-only after construction and has no persistence or durability
+/// claim. The host must select and inject it explicitly; bridge defaults stay
+/// fail-closed.
+#[derive(Clone)]
+pub struct DevelopmentSqliteFileEntryReadProvider {
+    connection: Arc<Mutex<Connection>>,
+    query_count: Arc<AtomicU64>,
+}
+
+impl DevelopmentSqliteFileEntryReadProvider {
+    pub fn in_memory() -> Result<Self, PipeBrokerFault> {
+        let connection = Connection::open_in_memory().map_err(|_| PipeBrokerFault::Unavailable)?;
+        connection
+            .busy_timeout(Duration::from_millis(250))
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        connection
+            .set_limit(
+                SqliteLimit::SQLITE_LIMIT_LENGTH,
+                DEVELOPMENT_FILE_ENTRY_SQLITE_MAX_VALUE_BYTES,
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 PRAGMA trusted_schema=OFF;
+                 CREATE TABLE revisions (
+                   revision INTEGER PRIMARY KEY AUTOINCREMENT,
+                   owner TEXT NOT NULL,
+                   item TEXT NOT NULL,
+                   digest TEXT NOT NULL,
+                   payload BLOB NOT NULL,
+                   UNIQUE(owner,item,revision)
+                 );
+                 CREATE TABLE heads (
+                   owner TEXT NOT NULL,
+                   item TEXT NOT NULL,
+                   revision INTEGER NOT NULL,
+                   PRIMARY KEY(owner,item),
+                   FOREIGN KEY(owner,item,revision) REFERENCES revisions(owner,item,revision)
+                 );
+                 CREATE TABLE file_entries (
+                   entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   owner TEXT NOT NULL,
+                   path TEXT NOT NULL,
+                   item TEXT NOT NULL,
+                   UNIQUE(owner,path),
+                   UNIQUE(owner,entry_id),
+                   FOREIGN KEY(owner,item) REFERENCES heads(owner,item)
+                 );
+                 CREATE TABLE file_entry_changes (
+                   owner TEXT NOT NULL,
+                   sequence INTEGER NOT NULL,
+                   kind TEXT NOT NULL,
+                   entry_id INTEGER NOT NULL,
+                   old_path TEXT,
+                   path TEXT NOT NULL,
+                   item TEXT NOT NULL,
+                   item_revision INTEGER NOT NULL,
+                   replaced_entry_id INTEGER,
+                   PRIMARY KEY(owner,sequence),
+                   FOREIGN KEY(owner,item,item_revision)
+                     REFERENCES revisions(owner,item,revision)
+                 );
+                 PRAGMA query_only=ON;",
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+            query_count: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    pub fn query_count(&self) -> u64 {
+        self.query_count.load(Ordering::Relaxed)
+    }
+
+    fn begin_query(&self) -> Result<std::sync::MutexGuard<'_, Connection>, PipeBrokerFault> {
+        self.query_count.fetch_add(1, Ordering::Relaxed);
+        self.connection
+            .lock()
+            .map_err(|_| PipeBrokerFault::Unavailable)
+    }
+}
+
+impl FileEntryReadProvider for DevelopmentSqliteFileEntryReadProvider {
+    fn lookup(&mut self, owner: &str, path: &str) -> Result<FileEntry, PipeBrokerFault> {
+        validate_development_entry_path(path)?;
+        let connection = self.begin_query()?;
+        connection
+            .query_row(
+                "SELECT e.entry_id,e.path,e.item,h.revision FROM file_entries e \
+                 JOIN heads h ON h.owner=e.owner AND h.item=e.item \
+                 WHERE e.owner=?1 AND e.path=?2",
+                params![owner, path],
+                |row| {
+                    Ok(FileEntry {
+                        entry_id: row.get(0)?,
+                        path: row.get(1)?,
+                        item: row.get(2)?,
+                        item_revision: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|_| PipeBrokerFault::Unavailable)?
+            .ok_or(PipeBrokerFault::NotFound)
+    }
+
+    fn feed(
+        &mut self,
+        owner: &str,
+        cursor: Option<&FileEntryFeedCursor>,
+        limit: usize,
+    ) -> Result<FileEntryFeedPage, PipeBrokerFault> {
+        validate_development_entry_page(limit)?;
+        let mut connection = self.begin_query()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let watermark: u64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM file_entry_changes WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let after = if let Some(cursor) = cursor {
+            if cursor.owner != owner
+                || cursor.watermark != watermark
+                || cursor.after_sequence > watermark
+            {
+                return Err(PipeBrokerFault::InvalidRequest);
+            }
+            cursor.after_sequence
+        } else {
+            0
+        };
+        let mut statement = transaction
+            .prepare(
+                "SELECT sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id \
+                 FROM file_entry_changes WHERE owner=?1 AND sequence>?2 AND sequence<=?3 \
+                 ORDER BY sequence LIMIT ?4",
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let mut rows = statement
+            .query(params![owner, after, watermark, (limit + 1) as u64])
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(|_| PipeBrokerFault::Unavailable)? {
+            entries.push(FileEntryChange {
+                sequence: row.get(0).map_err(|_| PipeBrokerFault::Unavailable)?,
+                kind: parse_development_entry_change_kind(
+                    &row.get::<_, String>(1)
+                        .map_err(|_| PipeBrokerFault::Unavailable)?,
+                )?,
+                entry_id: row.get(2).map_err(|_| PipeBrokerFault::Unavailable)?,
+                old_path: row.get(3).map_err(|_| PipeBrokerFault::Unavailable)?,
+                path: row.get(4).map_err(|_| PipeBrokerFault::Unavailable)?,
+                item: row.get(5).map_err(|_| PipeBrokerFault::Unavailable)?,
+                item_revision: row.get(6).map_err(|_| PipeBrokerFault::Unavailable)?,
+                replaced_entry_id: row.get(7).map_err(|_| PipeBrokerFault::Unavailable)?,
+            });
+        }
+        drop(rows);
+        drop(statement);
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        let next = if has_more {
+            entries.last().map(|entry| FileEntryFeedCursor {
+                owner: owner.to_owned(),
+                watermark,
+                after_sequence: entry.sequence,
+            })
+        } else {
+            None
+        };
+        transaction
+            .commit()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        Ok(FileEntryFeedPage {
+            watermark,
+            entries,
+            next,
+        })
+    }
+
+    fn snapshot(
+        &mut self,
+        owner: &str,
+        cursor: Option<&FileEntrySnapshotCursor>,
+        limit: usize,
+    ) -> Result<FileEntrySnapshotPage, PipeBrokerFault> {
+        validate_development_entry_page(limit)?;
+        let mut connection = self.begin_query()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let entry_sequence: u64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM file_entry_changes WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let content_sequence: u64 = transaction
+            .query_row(
+                "SELECT count(*) FROM revisions WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let after_path = if let Some(cursor) = cursor {
+            if cursor.owner != owner
+                || cursor.entry_sequence != entry_sequence
+                || cursor.content_sequence != content_sequence
+                || validate_development_entry_path(&cursor.after_path).is_err()
+            {
+                return Err(PipeBrokerFault::InvalidRequest);
+            }
+            Some(cursor.after_path.as_str())
+        } else {
+            None
+        };
+        let mut statement = transaction
+            .prepare(
+                "SELECT e.entry_id,e.path,e.item,h.revision \
+                 FROM file_entries e JOIN heads h ON h.owner=e.owner AND h.item=e.item \
+                 WHERE e.owner=?1 AND (?2 IS NULL OR e.path>?2) \
+                 ORDER BY e.path LIMIT ?3",
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let mut rows = statement
+            .query(params![owner, after_path, (limit + 1) as u64])
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(|_| PipeBrokerFault::Unavailable)? {
+            entries.push(FileEntry {
+                entry_id: row.get(0).map_err(|_| PipeBrokerFault::Unavailable)?,
+                path: row.get(1).map_err(|_| PipeBrokerFault::Unavailable)?,
+                item: row.get(2).map_err(|_| PipeBrokerFault::Unavailable)?,
+                item_revision: row.get(3).map_err(|_| PipeBrokerFault::Unavailable)?,
+            });
+        }
+        drop(rows);
+        drop(statement);
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        let next = if has_more {
+            entries.last().map(|entry| FileEntrySnapshotCursor {
+                owner: owner.to_owned(),
+                entry_sequence,
+                content_sequence,
+                after_path: entry.path.clone(),
+            })
+        } else {
+            None
+        };
+        transaction
+            .commit()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        Ok(FileEntrySnapshotPage {
+            entry_sequence,
+            content_sequence,
+            entries,
+            next,
+        })
+    }
+}
+
+fn validate_development_entry_page(limit: usize) -> Result<(), PipeBrokerFault> {
+    if (1..=MAX_FILE_ENTRY_PAGE).contains(&limit) {
+        Ok(())
+    } else {
+        Err(PipeBrokerFault::InvalidRequest)
+    }
+}
+
+fn validate_development_entry_path(path: &str) -> Result<(), PipeBrokerFault> {
+    if path.len() > 4096
+        || path == "/"
+        || !path.starts_with('/')
+        || path
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == b'\\')
+        || path[1..].split('/').any(|component| {
+            component.is_empty() || component == "." || component == ".." || component.len() > 255
+        })
+    {
+        return Err(PipeBrokerFault::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn parse_development_entry_change_kind(
+    value: &str,
+) -> Result<FileEntryChangeKind, PipeBrokerFault> {
+    match value {
+        "created" => Ok(FileEntryChangeKind::Created),
+        "moved" => Ok(FileEntryChangeKind::Moved),
+        "replaced" => Ok(FileEntryChangeKind::Replaced),
+        _ => Err(PipeBrokerFault::Unavailable),
+    }
+}
+
+/// Windows bridge to the target-neutral Core service composition. It starts
+/// with host-authorized session state, converts the Named Pipe operation into
+/// the shared request contract, and dispatches Core's settings and health
+/// handlers and an optional file-entry provider. Other Core operations remain
+/// unsupported until their providers have target-neutral implementations.
+pub struct CoreServicesRuntimeBridge<B, F = UnavailableFileEntryReadProvider> {
+    settings: B,
+    health: HealthSnapshot,
+    file_entries: F,
+}
+
+impl<B> CoreServicesRuntimeBridge<B, UnavailableFileEntryReadProvider> {
+    pub fn new(settings: B, health: HealthSnapshot) -> Self {
+        Self {
+            settings,
+            health,
+            file_entries: UnavailableFileEntryReadProvider,
+        }
+    }
+}
+
+impl<B, F> CoreServicesRuntimeBridge<B, F> {
+    /// Construct the bridge with an explicitly selected read-only file-entry
+    /// provider. The provider and settings database are separate dependencies.
+    pub fn with_file_entry_read_provider(
+        settings: B,
+        health: HealthSnapshot,
+        file_entries: F,
+    ) -> Self {
+        Self {
+            settings,
+            health,
+            file_entries,
+        }
+    }
+}
+
+impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, UnavailableFileEntryReadProvider> {
     pub fn open_sqlite(
         database_path: impl AsRef<Path>,
         health: HealthSnapshot,
     ) -> Result<Self, PrivateSettingsBackendError> {
-        SqlitePrivateSettingsBackend::open(database_path).map(|settings| Self { settings, health })
+        SqlitePrivateSettingsBackend::open(database_path).map(|settings| Self {
+            settings,
+            health,
+            file_entries: UnavailableFileEntryReadProvider,
+        })
     }
 }
 
-impl<B: PrivateSettingsBackend> CanonicalRuntimeBridge for CoreServicesRuntimeBridge<B> {
+impl<F: FileEntryReadProvider> CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, F> {
+    pub fn open_sqlite_with_file_entry_read_provider(
+        database_path: impl AsRef<Path>,
+        health: HealthSnapshot,
+        file_entries: F,
+    ) -> Result<Self, PrivateSettingsBackendError> {
+        SqlitePrivateSettingsBackend::open(database_path).map(|settings| Self {
+            settings,
+            health,
+            file_entries,
+        })
+    }
+}
+
+impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + Clone + 'static> CanonicalRuntimeBridge
+    for CoreServicesRuntimeBridge<B, F>
+{
     type RuntimeContext = AuthorizedWindowsSession;
     type BrokerRequest = (AuthorizedRequestContext<AppSessionContext>, BrokerRequest);
 
@@ -3374,7 +4171,8 @@ impl<B: PrivateSettingsBackend> CanonicalRuntimeBridge for CoreServicesRuntimeBr
         let mut services = CoreRuntimeServices::new(
             WindowsSettingsProvider(&mut self.settings),
             self.health.clone(),
-        );
+        )
+        .with_file_entry_read_provider(self.file_entries.clone());
         let value = services.handle(&request.0, &request.1)?;
         if Instant::now() >= deadline {
             return Err(PipeBrokerFault::Unavailable);

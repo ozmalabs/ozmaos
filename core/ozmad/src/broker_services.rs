@@ -2419,18 +2419,36 @@ mod tests {
         let dir = temp_dir();
         let mut workloads = LocalWorkloadStore::open(dir.join("workloads.json")).unwrap();
         let mut settings = PrivateSettingsStore::open(dir.join("settings.json")).unwrap();
+        let status_snapshot = StatusSnapshot {
+            profile: "org.ozma.indicators/1".into(),
+            generation: 4,
+            sequence: 9,
+            captured_at_ms: 900,
+            flags_v1: vec![5],
+        };
+        let status_request = request(
+            "status-read",
+            Operation::StatusRead,
+            json!({"profile":"org.ozma.indicators/1"}),
+        );
+        let status_context = context("app.status", "dashboard-status");
+        let mut direct = StatusProfileBrokerService::new(
+            TestStatusPolicy {
+                granted: true,
+                profile: "org.ozma.indicators/1".into(),
+            },
+            status_snapshot.clone(),
+            500,
+        )
+        .unwrap();
+        let direct_response = direct.handle(&status_context, &status_request).unwrap();
+        drop(direct);
         let mut status = StatusProfileBrokerService::new(
             TestStatusPolicy {
                 granted: true,
                 profile: "org.ozma.indicators/1".into(),
             },
-            StatusSnapshot {
-                profile: "org.ozma.indicators/1".into(),
-                generation: 4,
-                sequence: 9,
-                captured_at_ms: 900,
-                flags_v1: vec![5],
-            },
+            status_snapshot,
             500,
         )
         .unwrap();
@@ -2441,16 +2459,8 @@ mod tests {
             policy(),
         )
         .with_status_handler(&mut status);
-        let response = services
-            .handle(
-                &context("app.status", "dashboard-status"),
-                &request(
-                    "status-read",
-                    Operation::StatusRead,
-                    json!({"profile":"org.ozma.indicators/1"}),
-                ),
-            )
-            .unwrap();
+        let response = services.handle(&status_context, &status_request).unwrap();
+        assert_eq!(response, direct_response);
         assert_eq!(response["flags"]["online"], true);
         assert_eq!(response["flags"]["muted"], false);
         assert_eq!(response["flags"]["charging"], true);
