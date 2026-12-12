@@ -283,7 +283,12 @@ because `RtlGetLastNtStatus` reports the thread's last status and may not be
 the direct cause. Next, compare documented `CreateProcessAsUserW` using the
 same restricted token and suspended job containment; do not grant the absent
 `SeIncreaseQuotaPrivilege` for this diagnostic. Keep production launch denied
-until a documented API succeeds with the restricted token.
+until a documented API succeeds with the restricted token. Run `49003679275`
+on `4146fb1` did not reach that comparison: the SCM test pipe helper treated
+`INVALID_HANDLE_VALUE` from `CreateFileW` as a valid handle, then reported the
+subsequent `WriteFile` error as invalid handle during OzmaFS. The helper now
+checks the Win32 failure sentinel; native rerun must establish whether an
+underlying pipe-open error remains and continue to WorkloadSubmit.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop

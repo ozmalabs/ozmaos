@@ -306,6 +306,13 @@ environment, and suspended job containment. The service lacks
 `SeIncreaseQuotaPrivilege`; do not grant it for the diagnostic. Treat
 `RtlGetLastNtStatus` as secondary evidence rather than a proven root cause.
 
+Run `49003679275` on `4146fb1` reached service Running and authorized the pipe
+client but failed the OzmaFS request write with `ERROR_INVALID_HANDLE` before
+WorkloadSubmit. The SCM test helper checked `CreateFileW` for null, although
+Win32 returns `INVALID_HANDLE_VALUE` on failure. The helper now checks the
+documented sentinel and retains the original open error; native rerun is needed
+to verify pipe setup and reach the `CreateProcessAsUserW` control.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
