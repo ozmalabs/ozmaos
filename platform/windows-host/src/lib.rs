@@ -2485,11 +2485,39 @@ mod sqlite_private_settings_tests {
         assert_eq!(status, 0, "SetNamedSecurityInfoW failed: {status}");
     }
 
-    fn grant_creator_owner_inherit_only_write(path: &Path) {
-        let sddl: Vec<u16> = "D:P(A;OICIIO;FA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+    fn grant_creator_owner_inherit_only_write(path: &Path, allow_child_creation: bool) {
+        let service_sid = process_user_sid(unsafe { GetCurrentProcess() }).unwrap();
+        let mut service_sid_text = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertSidToStringSidW(
+                    service_sid.as_ptr().cast_mut().cast(),
+                    &mut service_sid_text,
+                )
+            },
+            0
+        );
+        let _service_sid_text = SecurityDescriptorAllocation(service_sid_text.cast());
+        let service_sid_length = unsafe {
+            (0..MAX_SID_BYTES)
+                .position(|index| *service_sid_text.add(index) == 0)
+                .expect("service SID text is NUL terminated")
+        };
+        let service_sid_text = String::from_utf16(unsafe {
+            std::slice::from_raw_parts(service_sid_text, service_sid_length)
+        })
+        .unwrap();
+        // Grant the test identity only FILE_ADD_FILE while materializing the
+        // child. The final ACL removes that direct parent right, leaving only
+        // the inherit-only CREATOR OWNER ACE on the parent.
+        let child_create_ace = if allow_child_creation {
+            format!("(A;;WD;;;{service_sid_text})")
+        } else {
+            String::new()
+        };
+        let sddl =
+            format!("D:P(A;OICIIO;FA;;;CO){child_create_ace}(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
         let mut descriptor = null_mut();
         assert_ne!(
             unsafe {
@@ -4037,7 +4065,11 @@ mod sqlite_private_settings_tests {
     fn settings_acl_ignores_inherit_only_write_ace_on_parent_but_checks_child() {
         let directory = TestDirectory::new();
         let service_sid = process_user_sid(unsafe { GetCurrentProcess() }).unwrap();
-        grant_creator_owner_inherit_only_write(directory.path());
+        grant_creator_owner_inherit_only_write(directory.path(), true);
+
+        let database = directory.path().join("settings.sqlite");
+        fs::write(&database, b"fixture").unwrap();
+        grant_creator_owner_inherit_only_write(directory.path(), false);
 
         // CREATOR OWNER is not an active writer of the parent object. On the
         // child, Windows substitutes the actual creator SID and the ACE is
@@ -4046,8 +4078,6 @@ mod sqlite_private_settings_tests {
             validate_windows_object_security(directory.path(), &service_sid, true),
             Ok(())
         );
-        let database = directory.path().join("settings.sqlite");
-        fs::write(&database, b"fixture").unwrap();
         assert_eq!(
             validate_windows_object_security(&database, &service_sid, false),
             Ok(())

@@ -295,15 +295,9 @@ fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
         return Err(last_error());
     }
     let process_token = OwnedHandle(process_token);
-    let mut token = null_mut();
-    if unsafe { DuplicateToken(process_token.0, SecurityImpersonation, &mut token) } == 0
-        || token.is_null()
-    {
-        return Err(last_error());
-    }
-    let token = OwnedHandle(token);
-
-    let user = token_information(token.0, TokenUser)?;
+    // TokenElevation applies to a primary token. Inspect the primary token
+    // that CreateProcessW will inherit, then duplicate it only for AccessCheck.
+    let user = token_information(process_token.0, TokenUser)?;
     if user.byte_len < size_of::<TOKEN_USER>() {
         return Err(BrokerFault::Denied);
     }
@@ -317,7 +311,7 @@ fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
         return Err(BrokerFault::Denied);
     }
 
-    let groups = token_information(token.0, TokenGroups)?;
+    let groups = token_information(process_token.0, TokenGroups)?;
     if groups.byte_len
         < std::mem::offset_of!(TOKEN_GROUPS, Groups)
             + size_of::<windows_sys::Win32::Security::SID_AND_ATTRIBUTES>()
@@ -353,13 +347,13 @@ fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
         }
     }
 
-    let elevation = token_information(token.0, TokenElevation)?;
+    let elevation = token_information(process_token.0, TokenElevation)?;
     if elevation.byte_len < size_of::<TOKEN_ELEVATION>() {
         return Err(BrokerFault::Denied);
     }
     let elevation = unsafe { &*elevation.words.as_ptr().cast::<TOKEN_ELEVATION>() };
 
-    let privilege_information = token_information(token.0, TokenPrivileges)?;
+    let privilege_information = token_information(process_token.0, TokenPrivileges)?;
     if privilege_information.byte_len < std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges) {
         return Err(BrokerFault::Denied);
     }
@@ -390,6 +384,13 @@ fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
         })
         .collect::<Vec<_>>();
     validate_launch_token_privileges(elevation.TokenIsElevated != 0, &privilege_records)?;
+    let mut token = null_mut();
+    if unsafe { DuplicateToken(process_token.0, SecurityImpersonation, &mut token) } == 0
+        || token.is_null()
+    {
+        return Err(last_error());
+    }
+    let token = OwnedHandle(token);
     Ok(token)
 }
 

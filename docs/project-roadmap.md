@@ -248,6 +248,12 @@ crate still has no composed Windows service that configures this root, and
 2C.5 recovery, 2C.6 durable OzmaFS, and 2C.7 service lifecycle remain open.
 This is development evidence and does not change 2C status.
 
+Hosted run `48954032290` on `bcdff93` exposed two native standard-user test
+assumptions, now corrected locally: elevation is queried on the primary process
+token before creating an impersonation token for `AccessCheck`, and the
+inherit-only ACL fixture creates its child before removing the parent's narrow
+file-create permission. The native rerun is pending; see the failure log.
+
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
    observation-to-admission path and enrollment-to-membership bridge, bounded
