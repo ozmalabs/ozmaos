@@ -612,8 +612,15 @@ returned `Lost` with no failure code; Core rejected that response as
 artifact digest
 `sha256:c47645f49315484e3f853685ea47bde8cf6eb93685e209fdd7c2285de40cb1ed`.
 The local fix maps recovered Lost workloads to `ProcessExited` and adds a
-regression test. Native confirmation and the remaining Stop, recovery, removal,
-and ACE cleanup cases remain open.
+regression test. Hosted run `49034542658` confirmed Submit/Get, restart,
+durable replay, Lost recovery, Stop, and stopped Get. Crash-recovery verification
+hit a harness wait failure because the process handle lacked `SYNCHRONIZE`.
+Report SHA-256
+`1320c59dc30c8bc977755f0eee02e47161e699e16c18c5260e2371f21c012e85`; SCM
+artifact digest
+`sha256:b06047780b788a69a2aff9524fda400aaf40e6ba310354c5ce6b9ce4fa8f52a2`.
+The harness now requests that right and distinguishes wait failure from timeout;
+crash recovery, service stop/removal, and station/desktop ACE cleanup remain open.
 
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required

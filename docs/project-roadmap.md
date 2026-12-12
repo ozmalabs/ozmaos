@@ -596,7 +596,16 @@ artifact digest `sha256:c47645f49315484e3f853685ea47bde8cf6eb93685e209fdd7c2285d
 
 The local provider now maps persisted `Lost` to `ProcessExited` and includes a
 regression test plus a SQLite-reopen assertion. Native confirmation is pending.
-After WorkloadGet passes, complete Stop, crash recovery, service removal, and
+Hosted run `49034542658` on `0ba26fd` confirmed Submit/Get Running, restart,
+Settings/OzmaFS durable replay, Lost recovery, replay idempotency, Stop, and
+stopped Get. Crash recovery then failed in the harness after it terminated the
+service process: its process handle lacked `SYNCHRONIZE`, so
+`WaitForSingleObject` could not verify termination. Report SHA-256
+`1320c59dc30c8bc977755f0eee02e47161e699e16c18c5260e2371f21c012e85`; SCM
+artifact digest `sha256:b06047780b788a69a2aff9524fda400aaf40e6ba310354c5ce6b9ce4fa8f52a2`.
+
+The local harness now requests `SYNCHRONIZE` and reports failed waits separately
+from timeouts. Rerun crash recovery, then complete service stop/removal and
 window-station/desktop ACE cleanup. Keep normal production token construction
 unchanged and 2C `in_progress`.
 

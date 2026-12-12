@@ -23,13 +23,13 @@ use windows_service::service::{ServiceAccess, ServiceState};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
     GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
@@ -1029,7 +1029,7 @@ fn terminate_isolated_service(name: &OsStr, expected_image: &Path) -> Result<u32
     }
     let process = unsafe {
         OpenProcess(
-            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
             0,
             pid,
         )
@@ -1047,8 +1047,13 @@ fn terminate_isolated_service(name: &OsStr, expected_image: &Path) -> Result<u32
     if unsafe { TerminateProcess(process, 137) } == 0 {
         return Err(last_error("terminate isolated service process"));
     }
-    if unsafe { WaitForSingleObject(process, 15_000) } != WAIT_OBJECT_0 {
-        return Err("terminated service process did not exit within 15 seconds".into());
+    match unsafe { WaitForSingleObject(process, 15_000) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => {
+            return Err("terminated service process did not exit within 15 seconds".into())
+        }
+        WAIT_FAILED => return Err(last_error("wait for terminated service process")),
+        result => return Err(format!("unexpected service process wait result: {result}")),
     }
     Ok(pid)
 }
