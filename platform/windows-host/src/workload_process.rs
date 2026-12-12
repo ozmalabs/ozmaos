@@ -109,6 +109,12 @@ unsafe extern "system" {
     ) -> u32;
 }
 
+#[cfg(debug_assertions)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetLastNtStatus() -> i32;
+}
+
 const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 1;
 const WORKLOAD_SQLITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const WORKLOAD_SQLITE_MAX_ROW_BYTES: i32 = 1_100_000;
@@ -3731,8 +3737,11 @@ fn create_contained_suspended(
         }
     };
     if created == 0 {
+        let ntstatus = unsafe { RtlGetLastNtStatus() } as u32;
         let error = unsafe { GetLastError() };
-        observe(&format!("process:create:error:win32={error}"));
+        observe(&format!(
+            "process:create:error:win32={error}:ntstatus={ntstatus:#010x}"
+        ));
         if let Some(token) = root.workload_token.as_ref() {
             let access = observe_window_object_process_access(
                 token.handle(),
@@ -3742,6 +3751,10 @@ fn create_contained_suspended(
             observe(&format!(
                 "process:create:window-object-access:after-create-failure={access}"
             ));
+            #[cfg(debug_assertions)]
+            probe_service_token_process_creation(
+                job.0, launch, &image, &directory, &startup, observe,
+            );
         }
         return Err(map_win32_error(error));
     }
@@ -3774,6 +3787,75 @@ fn create_contained_suspended(
         thread: Some(thread),
         job: Some(job),
     })
+}
+
+#[cfg(debug_assertions)]
+fn probe_service_token_process_creation(
+    job: HANDLE,
+    launch: &NativeProcessLaunch,
+    image: &[u16],
+    directory: &[u16],
+    startup: &STARTUPINFOW,
+    observe: &mut impl FnMut(&str),
+) {
+    let mut caller_token = null_mut();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+            &mut caller_token,
+        )
+    } == 0
+        || caller_token.is_null()
+    {
+        observe(&format!(
+            "process:create:service-token-control:open-error:{}",
+            unsafe { GetLastError() }
+        ));
+        return;
+    }
+    let caller_token = OwnedHandle(caller_token);
+    let mut command = make_command_line(&launch.image, &launch.arguments);
+    let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    observe("process:create:service-token-control:start");
+    if unsafe {
+        CreateProcessWithTokenW(
+            caller_token.0,
+            0,
+            image.as_ptr(),
+            command.as_mut_ptr(),
+            CREATE_SUSPENDED,
+            null(),
+            directory.as_ptr(),
+            startup,
+            &mut info,
+        )
+    } == 0
+    {
+        let ntstatus = unsafe { RtlGetLastNtStatus() } as u32;
+        let error = unsafe { GetLastError() };
+        observe(&format!(
+            "process:create:service-token-control:error:win32={error}:ntstatus={ntstatus:#010x}"
+        ));
+        return;
+    }
+    let process = OwnedHandle(info.hProcess);
+    let thread = OwnedHandle(info.hThread);
+    observe("process:create:service-token-control:created-suspended");
+    if unsafe { AssignProcessToJobObject(job, process.0) } == 0 {
+        let error = unsafe { GetLastError() };
+        observe(&format!(
+            "process:create:service-token-control:job-assign-error:win32={error}"
+        ));
+    } else {
+        observe("process:create:service-token-control:job-assigned");
+    }
+    let terminated = unsafe { TerminateProcess(process.0, 1) } != 0;
+    let waited = unsafe { WaitForSingleObject(process.0, 30_000) } == WAIT_OBJECT_0;
+    observe(&format!(
+        "process:create:service-token-control:terminated={terminated}:waited={waited}"
+    ));
+    drop(thread);
 }
 
 fn observe_window_object_process_access(

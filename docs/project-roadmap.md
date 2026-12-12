@@ -256,8 +256,12 @@ granting the target user and restricting SIDs, to isolate the API's automatic
 ACL update. Run `48995492341` on `9cf9cf6` did not reach workload submission:
 SettingsPut succeeded, then the initial OzmaFsPut pipe response closed with
 Win32 233. The harness now captures operation context, service status, and its
-runtime trace on that path. The per-service full-access ACEs added to the
-inherited window station and desktop
+runtime trace on that path. Run `48996100996` on `bc5d0e0` then passed
+Settings/OzmaFS and reached WorkloadSubmit; explicit station/desktop binding
+did not change Win32 5 even though restricted-token AccessCheck passed for both
+full masks. The current debug probe records NTSTATUS and compares a suspended
+launch with the source service token, terminated in the same job. The
+per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy
 before closing 2C.
 
