@@ -66,6 +66,11 @@ use windows_sys::Win32::Security::{
     SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
+#[cfg(any(debug_assertions, test))]
+use windows_sys::Win32::Security::{
+    GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, SetSecurityDescriptorGroup,
+    SetSecurityDescriptorOwner, TokenOwner, TokenPrimaryGroup, TOKEN_OWNER, TOKEN_PRIMARY_GROUP,
+};
 #[cfg(debug_assertions)]
 use windows_sys::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -2021,6 +2026,31 @@ fn observe_candidate_pipe_access(
             return;
         }
     };
+    let mut server_token = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut server_token) } == 0
+        || server_token.is_null()
+    {
+        observe(&format!(
+            "process:create:candidate-boundary:{candidate}:pipe:service={}:sddl-sha256={sddl_sha256}:owner-group-token-error={}",
+            context.service_name,
+            unsafe { GetLastError() }
+        ));
+        return;
+    }
+    let server_token = OwnedHandle(server_token);
+    let _owner_group = match supply_missing_descriptor_owner_group_from_token(
+        absolute.descriptor(),
+        server_token.0,
+    ) {
+        Ok(owner_group) => owner_group,
+        Err(error) => {
+            observe(&format!(
+                "process:create:candidate-boundary:{candidate}:pipe:service={}:sddl-sha256={sddl_sha256}:owner-group-error={error:?}",
+                context.service_name
+            ));
+            return;
+        }
+    };
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
         GenericWrite: FILE_GENERIC_WRITE,
@@ -2242,6 +2272,57 @@ struct AbsoluteSecurityDescriptor {
     _sacl: AlignedSecurityBuffer,
     _owner: AlignedSecurityBuffer,
     _group: AlignedSecurityBuffer,
+}
+
+#[cfg(any(debug_assertions, test))]
+fn supply_missing_descriptor_owner_group_from_token(
+    descriptor: *mut core::ffi::c_void,
+    token: HANDLE,
+) -> Result<(Vec<u8>, Vec<u8>), BrokerFault> {
+    let mut owner = null_mut();
+    let mut owner_defaulted = 0;
+    if unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, &mut owner_defaulted) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let owner_bytes = if owner.is_null() {
+        let information = token_information(token, TokenOwner)?;
+        if information.byte_len < size_of::<TOKEN_OWNER>() {
+            return Err(BrokerFault::Denied);
+        }
+        let token_owner = unsafe { &*information.words.as_ptr().cast::<TOKEN_OWNER>() };
+        let bytes = copied_sid(token_owner.Owner)?;
+        if unsafe { SetSecurityDescriptorOwner(descriptor, bytes.as_ptr().cast_mut().cast(), 0) }
+            == 0
+        {
+            return Err(BrokerFault::Denied);
+        }
+        bytes
+    } else {
+        Vec::new()
+    };
+
+    let mut group = null_mut();
+    let mut group_defaulted = 0;
+    if unsafe { GetSecurityDescriptorGroup(descriptor, &mut group, &mut group_defaulted) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let group_bytes = if group.is_null() {
+        let information = token_information(token, TokenPrimaryGroup)?;
+        if information.byte_len < size_of::<TOKEN_PRIMARY_GROUP>() {
+            return Err(BrokerFault::Denied);
+        }
+        let token_group = unsafe { &*information.words.as_ptr().cast::<TOKEN_PRIMARY_GROUP>() };
+        let bytes = copied_sid(token_group.PrimaryGroup)?;
+        if unsafe { SetSecurityDescriptorGroup(descriptor, bytes.as_ptr().cast_mut().cast(), 0) }
+            == 0
+        {
+            return Err(BrokerFault::Denied);
+        }
+        bytes
+    } else {
+        Vec::new()
+    };
+    Ok((owner_bytes, group_bytes))
 }
 
 impl AbsoluteSecurityDescriptor {
@@ -6325,6 +6406,49 @@ mod tests {
             unsafe { IsValidSecurityDescriptor(absolute.descriptor()) },
             0
         );
+        let mut process_token = null_mut();
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY | TOKEN_DUPLICATE,
+                    &mut process_token,
+                )
+            },
+            0
+        );
+        let process_token = OwnedHandle(process_token);
+        let _owner_group = supply_missing_descriptor_owner_group_from_token(
+            absolute.descriptor(),
+            process_token.0,
+        )
+        .expect("ownerless descriptors should use the creating token owner/group");
+        let mut impersonation_token = null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateToken(
+                    process_token.0,
+                    SecurityImpersonation,
+                    &mut impersonation_token,
+                )
+            },
+            0
+        );
+        let impersonation_token = OwnedHandle(impersonation_token);
+        let mapping = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ,
+            GenericWrite: FILE_GENERIC_WRITE,
+            GenericExecute: FILE_GENERIC_EXECUTE,
+            GenericAll: 0x001f_01ff,
+        };
+        let outcome = access_check_outcome(
+            absolute.descriptor(),
+            impersonation_token.0,
+            &mapping,
+            FILE_READ_DATA,
+        );
+        assert!(outcome.api_succeeded, "AccessCheck error {}", outcome.error);
+        assert!(outcome.allowed);
 
         let mut null_dacl_storage = [0u64; 16];
         let null_dacl_descriptor = null_dacl_storage.as_mut_ptr().cast();

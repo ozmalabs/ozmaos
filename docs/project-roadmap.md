@@ -444,6 +444,19 @@ digest `sha256:6e197445b42983de3772d646e9026c9f200085a8526632126ea6a4ee5a56f4ea`
 Fix owner/group-free descriptor conversion and record manager-connect denial,
 then rerun native service lifecycle. 2C stays `in_progress`.
 
+Hosted run `49023367487` on `41b7bb7` confirmed that conversion alone is
+insufficient: candidate pipe read/write `AccessCheck` both failed with Win32 1338
+because the configured D:P descriptor has no owner/group. Candidate SCM
+`CONNECT` denial and blocked control rights were correctly recorded. WorkloadGet
+still saw exit `0xc0000022`, so lifecycle acceptance and report validation remain
+failed. Report SHA-256
+`8e48c47487013d1bc596847dc4c819102bf12322e9ac3643e646b5f9e57da65d`; SCM artifact
+digest `sha256:825cf5594a60e06c3e8b3cb799616ce655b39ed0291f55bb8358812b89a374ed`.
+The diagnostic now supplies missing descriptor owner/group from the creating
+service token while preserving explicitly configured fields and the DACL. Its
+focused Wine AccessCheck passes; native confirmation and workload-loader diagnosis
+remain open. 2C stays `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

@@ -492,6 +492,20 @@ digest `sha256:6e197445b42983de3772d646e9026c9f200085a8526632126ea6a4ee5a56f4ea`
 Next support valid owner/group-free DACL conversion and represent SCM connect
 denial as a boundary result, then rerun native SCM.
 
+Hosted run `49023367487` on `41b7bb7` ran the corrected SCM boundary report on
+Windows Server 2025 build 26100. The BUILTIN Users candidate retained both
+restricting SIDs; launch image/directory and journal/state checks passed, and
+SCM `CONNECT` denial (Win32 5) explicitly blocked all six service-control opens.
+The pipe DACL converted, but both AccessCheck calls failed with Win32 1338
+(`ERROR_INVALID_SECURITY_DESCR`) because the SDDL omitted owner/group. WorkloadGet
+still observed `Stopped / ProcessExited` with `0xc0000022`, so lifecycle report
+validation rejected the deferred cases. Report SHA-256
+`8e48c47487013d1bc596847dc4c819102bf12322e9ac3643e646b5f9e57da65d`; SCM artifact
+digest `sha256:825cf5594a60e06c3e8b3cb799616ce655b39ed0291f55bb8358812b89a374ed`.
+The debug-only probe now fills only missing owner/group fields from the service
+token before AccessCheck and preserves the configured DACL; a focused Wine check
+passes. Native confirmation remains required.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
