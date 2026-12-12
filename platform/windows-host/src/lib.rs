@@ -7836,6 +7836,37 @@ fn peer_identity(pipe: HANDLE) -> Result<WindowsPeerIdentity, HostBoundaryError>
         return Err(HostBoundaryError::PeerPidUnavailable);
     }
 
+    if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
+        let error = unsafe { GetLastError() };
+        #[cfg(test)]
+        eprintln!("ImpersonateNamedPipeClient failed: Win32 error {error}");
+        let _ = error;
+        return Err(HostBoundaryError::ImpersonationUnavailable);
+    }
+
+    // Process-object access is checked against the effective thread token.
+    // Query the caller's own process while impersonating that pipe client,
+    // then always restore the service identity before catalog authorization.
+    let identity = peer_identity_as_pipe_client(pipe, process_id);
+    if unsafe { RevertToSelf() } == 0 {
+        // Continuing under an un-reverted client identity could corrupt the
+        // service security boundary; terminate rather than return to callers.
+        std::process::abort();
+    }
+    identity
+}
+
+fn peer_identity_as_pipe_client(
+    pipe: HANDLE,
+    process_id: u32,
+) -> Result<WindowsPeerIdentity, HostBoundaryError> {
+    let mut thread_token = null_mut();
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut thread_token) } == 0 {
+        return Err(HostBoundaryError::PeerIdentityUnavailable);
+    }
+    let thread_token = OwnedHandle(thread_token);
+    let token_user_sid = token_sid(thread_token.0)?;
+
     let process = unsafe {
         OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
@@ -7853,7 +7884,6 @@ fn peer_identity(pipe: HANDLE) -> Result<WindowsPeerIdentity, HostBoundaryError>
 
     let process_created_filetime = process_creation_time(process.0)?;
     let executable_path = process_image_path(process.0)?;
-    let token_user_sid = impersonated_pipe_user_sid(pipe)?;
     if process_user_sid(process.0)? != token_user_sid {
         return Err(HostBoundaryError::PeerIdentityUnavailable);
     }
@@ -7899,34 +7929,6 @@ fn process_image_path(process: HANDLE) -> Result<OsString, HostBoundaryError> {
     }
     path.truncate(length as usize);
     Ok(OsString::from_wide(&path))
-}
-
-fn impersonated_pipe_user_sid(pipe: HANDLE) -> Result<Vec<u8>, HostBoundaryError> {
-    if unsafe { ImpersonateNamedPipeClient(pipe) } == 0 {
-        let error = unsafe { GetLastError() };
-        #[cfg(test)]
-        eprintln!("ImpersonateNamedPipeClient failed: Win32 error {error}");
-        let _ = error;
-        return Err(HostBoundaryError::ImpersonationUnavailable);
-    }
-
-    // Keep all fallible token work in this closure so every ordinary return
-    // path reaches RevertToSelf before the authority can be called.
-    let token_result = (|| {
-        let mut token = null_mut();
-        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } == 0 {
-            return Err(HostBoundaryError::PeerIdentityUnavailable);
-        }
-        let token = OwnedHandle(token);
-        token_sid(token.0)
-    })();
-
-    if unsafe { RevertToSelf() } == 0 {
-        // Windows recommends terminating the process if impersonation cannot
-        // be reverted. Returning would let caller code continue as the peer.
-        std::process::abort();
-    }
-    token_result
 }
 
 fn process_user_sid(process: HANDLE) -> Result<Vec<u8>, HostBoundaryError> {

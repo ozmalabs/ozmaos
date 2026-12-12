@@ -43,6 +43,8 @@ list at gate closure.
 
 | 2026-12-12 | `ec69571` / `48974840480` | SCM service started and remained Running, but its first pipe request was closed before a response; all host boundary and service configuration tests passed | Service trace reached `pipe-security:validated` then reported `peer-identity-rejected`; the listener had not recorded which Windows peer identity API failed | Preserve the concrete `HostBoundaryError` variant in peer rejection trace; native rerun will identify the exact failing identity check | Keep peer identity failures typed through the listener diagnostic boundary; do not collapse PID, process, SID, and impersonation failures into one trace label |
 
+| 2026-12-12 | `0256452` / `48975183288` | Native Windows SCM first pipe request still failed; service remained Running with peer rejected | Exact trace was `PeerProcessUnavailable`: the virtual service account attempted `OpenProcess` on the runner client before impersonating it, and the process DACL denied that cross-account query | Impersonate the authenticated pipe client before opening/querying its PID-bound process; capture SID, creation time, and image, verify PID/liveness, then `RevertToSelf` before invoking catalog authority | Perform process-object inspection under the identity that owns the process; preserve an unconditional revert before any policy callback |
+
 
 ## Patterns to watch
 

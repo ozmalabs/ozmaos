@@ -171,13 +171,15 @@ Hosted run `48974101593` on `e18303f` passed the Windows host boundary suite
 (97 passed, 5 ignored) and service configuration tests; the SCM report shows
 service start reached Running. The first Settings request then failed reading
 the pipe with Win32 233, so settings, workload, restart, and removal cases were
-deferred. The report lacked the service state and runtime trace at that point.
-The current diagnostic increment records service runtime/pipe authorization
-outcomes and captures SCM status plus trace on first pipe failure. Run
-`48974840480` on `ec69571` showed the service remained Running, validated its pipe
-security descriptor, then rejected the peer identity before responding. The
-listener currently collapses the exact peer identity API failure; the newest
-revision retains its typed error. This is not lifecycle pass evidence.
+deferred. The report lacked the service state and runtime trace at that point. The
+current diagnostic increment records service runtime/pipe authorization outcomes
+and captures SCM status plus trace on first pipe failure. Run `48974840480` on
+`ec69571` showed the service remained Running, validated its pipe security
+descriptor, then rejected the peer identity. Run `48975183288` identified
+`PeerProcessUnavailable`: the virtual service account could not open the runner
+process before impersonation. The current fix queries the PID-bound process while
+impersonating the pipe client, then reverts before catalog authorization. Native
+SCM rerun remains required; this is not lifecycle pass evidence.
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
