@@ -252,7 +252,9 @@ Hosted run `48954032290` on `bcdff93` exposed two native standard-user test
 assumptions, now corrected locally: elevation is queried on the primary process
 token before creating an impersonation token for `AccessCheck`, and the
 inherit-only ACL fixture creates its child before removing the parent's narrow
-file-create permission. The native rerun is pending; see the failure log.
+file-create permission. Run `48955072075` on `34e79b0` still failed at token
+validation and child creation, so the next increment adds API-stage/error and
+ACL diagnostics. The next native rerun is pending; see the failure log.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh

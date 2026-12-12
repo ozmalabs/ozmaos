@@ -292,12 +292,16 @@ fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
     } == 0
         || process_token.is_null()
     {
-        return Err(last_error());
+        return Err(win32_failure("OpenProcessToken"));
     }
     let process_token = OwnedHandle(process_token);
+    #[cfg(test)]
+    eprintln!("launch token stage: OpenProcessToken succeeded");
     // TokenElevation applies to a primary token. Inspect the primary token
     // that CreateProcessW will inherit, then duplicate it only for AccessCheck.
     let user = token_information(process_token.0, TokenUser)?;
+    #[cfg(test)]
+    eprintln!("launch token stage: TokenUser queried");
     if user.byte_len < size_of::<TOKEN_USER>() {
         return Err(BrokerFault::Denied);
     }
@@ -312,6 +316,8 @@ fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
     }
 
     let groups = token_information(process_token.0, TokenGroups)?;
+    #[cfg(test)]
+    eprintln!("launch token stage: TokenGroups queried");
     if groups.byte_len
         < std::mem::offset_of!(TOKEN_GROUPS, Groups)
             + size_of::<windows_sys::Win32::Security::SID_AND_ATTRIBUTES>()
@@ -348,12 +354,16 @@ fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
     }
 
     let elevation = token_information(process_token.0, TokenElevation)?;
+    #[cfg(test)]
+    eprintln!("launch token stage: TokenElevation queried");
     if elevation.byte_len < size_of::<TOKEN_ELEVATION>() {
         return Err(BrokerFault::Denied);
     }
     let elevation = unsafe { &*elevation.words.as_ptr().cast::<TOKEN_ELEVATION>() };
 
     let privilege_information = token_information(process_token.0, TokenPrivileges)?;
+    #[cfg(test)]
+    eprintln!("launch token stage: TokenPrivileges queried");
     if privilege_information.byte_len < std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges) {
         return Err(BrokerFault::Denied);
     }
@@ -383,14 +393,27 @@ fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
             )
         })
         .collect::<Vec<_>>();
-    validate_launch_token_privileges(elevation.TokenIsElevated != 0, &privilege_records)?;
+    let policy =
+        validate_launch_token_privileges(elevation.TokenIsElevated != 0, &privilege_records);
+    #[cfg(test)]
+    eprintln!(
+        "launch token policy: elevation={}, privilege LUIDs={:?}, result={policy:?}",
+        elevation.TokenIsElevated,
+        privilege_records
+            .iter()
+            .map(|(low, high, attributes)| (low, high, attributes))
+            .collect::<Vec<_>>()
+    );
+    policy?;
     let mut token = null_mut();
     if unsafe { DuplicateToken(process_token.0, SecurityImpersonation, &mut token) } == 0
         || token.is_null()
     {
-        return Err(last_error());
+        return Err(win32_failure("DuplicateToken"));
     }
     let token = OwnedHandle(token);
+    #[cfg(test)]
+    eprintln!("launch token stage: DuplicateToken succeeded");
     Ok(token)
 }
 
@@ -439,8 +462,14 @@ struct AlignedTokenInformation {
 
 fn token_information(token: HANDLE, class: i32) -> Result<AlignedTokenInformation, BrokerFault> {
     let mut required = 0;
-    unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut required) };
+    let _initial_query = unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut required) };
     if required == 0 || required > 1024 * 1024 {
+        #[cfg(test)]
+        eprintln!(
+            "GetTokenInformation(class={class}) sizing failed: returned={}, required={required}, Win32={}",
+            _initial_query,
+            unsafe { GetLastError() }
+        );
         return Err(BrokerFault::Denied);
     }
     let mut words = vec![0u64; (required as usize).div_ceil(size_of::<u64>())];
@@ -456,7 +485,18 @@ fn token_information(token: HANDLE, class: i32) -> Result<AlignedTokenInformatio
     } == 0
         || written > required
     {
-        return Err(last_error());
+        let class_name = if class == TokenUser {
+            "GetTokenInformation(TokenUser)"
+        } else if class == TokenGroups {
+            "GetTokenInformation(TokenGroups)"
+        } else if class == TokenElevation {
+            "GetTokenInformation(TokenElevation)"
+        } else if class == TokenPrivileges {
+            "GetTokenInformation(TokenPrivileges)"
+        } else {
+            "GetTokenInformation(other class)"
+        };
+        return Err(win32_failure(class_name));
     }
     words.truncate((written as usize).div_ceil(size_of::<u64>()));
     Ok(AlignedTokenInformation {
@@ -472,7 +512,7 @@ fn copied_sid(sid: *mut core::ffi::c_void) -> Result<Vec<u8>, BrokerFault> {
     }
     let mut bytes = vec![0; length];
     if unsafe { CopySid(length as u32, bytes.as_mut_ptr().cast(), sid) } == 0 {
-        return Err(last_error());
+        return Err(win32_failure("CopySid"));
     }
     Ok(bytes)
 }
@@ -3011,6 +3051,13 @@ fn mutation_response(
 
 fn last_error() -> BrokerFault {
     map_win32_error(unsafe { GetLastError() })
+}
+
+fn win32_failure(_stage: &str) -> BrokerFault {
+    let error = unsafe { GetLastError() };
+    #[cfg(test)]
+    eprintln!("{_stage} failed with Win32 error {error}");
+    map_win32_error(error)
 }
 
 fn map_win32_error(error: u32) -> BrokerFault {

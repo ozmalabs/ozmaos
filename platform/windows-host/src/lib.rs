@@ -4068,7 +4068,23 @@ mod sqlite_private_settings_tests {
         grant_creator_owner_inherit_only_write(directory.path(), true);
 
         let database = directory.path().join("settings.sqlite");
-        fs::write(&database, b"fixture").unwrap();
+        let mut child = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&database)
+            .unwrap_or_else(|error| {
+                panic!(
+                    "create child failed: {error:?}; parent ACL: {}",
+                    settings_object_acl_diagnostic(directory.path())
+                )
+            });
+        child.write_all(b"fixture").unwrap_or_else(|error| {
+            panic!(
+                "write child failed: {error:?}; child ACL: {}",
+                settings_object_acl_diagnostic(&database)
+            )
+        });
+        drop(child);
         grant_creator_owner_inherit_only_write(directory.path(), false);
 
         // CREATOR OWNER is not an active writer of the parent object. On the

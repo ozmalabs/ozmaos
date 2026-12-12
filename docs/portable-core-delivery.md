@@ -119,8 +119,10 @@ durable OzmaFS, and service lifecycle remain open. These results do not close
 
 Hosted run `48954032290` found a primary-versus-impersonation token query error
 and a settings ACL test fixture that relied on Administrator bypass. Both are
-corrected locally; native validation on the exact commit is pending, as recorded
-in the [failure log](failure-log.md).
+being investigated after run `48955072075` still failed during token validation
+and child creation. The next increment logs API stages and ACL state; native
+validation on that exact commit is pending, as recorded in the
+[failure log](failure-log.md).
 
 1. Reserve the scoped request and revisions under a short lock. Serialize
    conflicting work per workload and expose starting or stopping observations.
