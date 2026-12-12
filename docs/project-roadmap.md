@@ -260,7 +260,12 @@ runtime trace on that path. Run `48996100996` on `bc5d0e0` then passed
 Settings/OzmaFS and reached WorkloadSubmit; explicit station/desktop binding
 did not change Win32 5 even though restricted-token AccessCheck passed for both
 full masks. The current debug probe records NTSTATUS and compares a suspended
-launch with the source service token, terminated in the same job. The
+launch with the source service token, terminated in the same job. Run
+`48996753593` on `bbfc8f2` showed both restricted and source-service-token
+`CreateProcessWithTokenW` calls failing with Win32 5 and reported NTSTATUS
+`0xC0000023`; neither control created a child. The next diagnostic also tries
+inherited-token `CreateProcessW` with the same launch input, desktop, and job.
+The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy
 before closing 2C.

@@ -3755,6 +3755,8 @@ fn create_contained_suspended(
             probe_service_token_process_creation(
                 job.0, launch, &image, &directory, &startup, observe,
             );
+            #[cfg(debug_assertions)]
+            probe_inherited_process_creation(job.0, launch, &image, &directory, &startup, observe);
         }
         return Err(map_win32_error(error));
     }
@@ -3854,6 +3856,59 @@ fn probe_service_token_process_creation(
     let waited = unsafe { WaitForSingleObject(process.0, 30_000) } == WAIT_OBJECT_0;
     observe(&format!(
         "process:create:service-token-control:terminated={terminated}:waited={waited}"
+    ));
+    drop(thread);
+}
+
+#[cfg(debug_assertions)]
+fn probe_inherited_process_creation(
+    job: HANDLE,
+    launch: &NativeProcessLaunch,
+    image: &[u16],
+    directory: &[u16],
+    startup: &STARTUPINFOW,
+    observe: &mut impl FnMut(&str),
+) {
+    let mut command = make_command_line(&launch.image, &launch.arguments);
+    let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    observe("process:create:inherited-token-control:start");
+    if unsafe {
+        CreateProcessW(
+            image.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_SUSPENDED,
+            null(),
+            directory.as_ptr(),
+            startup,
+            &mut info,
+        )
+    } == 0
+    {
+        let ntstatus = unsafe { RtlGetLastNtStatus() } as u32;
+        let error = unsafe { GetLastError() };
+        observe(&format!(
+            "process:create:inherited-token-control:error:win32={error}:ntstatus={ntstatus:#010x}"
+        ));
+        return;
+    }
+    let process = OwnedHandle(info.hProcess);
+    let thread = OwnedHandle(info.hThread);
+    observe("process:create:inherited-token-control:created-suspended");
+    if unsafe { AssignProcessToJobObject(job, process.0) } == 0 {
+        let error = unsafe { GetLastError() };
+        observe(&format!(
+            "process:create:inherited-token-control:job-assign-error:win32={error}"
+        ));
+    } else {
+        observe("process:create:inherited-token-control:job-assigned");
+    }
+    let terminated = unsafe { TerminateProcess(process.0, 1) } != 0;
+    let waited = unsafe { WaitForSingleObject(process.0, 30_000) } == WAIT_OBJECT_0;
+    observe(&format!(
+        "process:create:inherited-token-control:terminated={terminated}:waited={waited}"
     ));
     drop(thread);
 }
