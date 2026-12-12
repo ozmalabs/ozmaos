@@ -39,6 +39,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const SERVICE_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-service");
+const WORKLOAD_FIXTURE: &str = env!("CARGO_BIN_EXE_ozmaos-windows-workload-fixture");
 const ACL_SCRIPT: &str = r#"
 param(
     [Parameter(Mandatory=$true)][string]$Root,
@@ -118,7 +119,7 @@ foreach ($leaf in @(
 )) {
     Set-FixtureAcl $leaf $false $read
 }
-Set-FixtureAcl (Join-Path $Root 'launch\ping.exe') $false $read 'ReadAndExecute'
+Set-FixtureAcl (Join-Path $Root 'launch\workload-fixture.exe') $false $read 'ReadAndExecute'
 "service_sid=$($service.Value)"
 "workload_sid=$WorkloadSid"
 "service_identity=$($service.Value)"
@@ -589,11 +590,8 @@ fn create_fixture(
         .map_err(|error| format!("copy service executable: {error}"))?;
     let service_sha = sha256_file(&service_exe)?;
     evidence.service_binary_sha256 = Some(service_sha.clone());
-    let source_ping = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot is missing")?)
-        .join("System32")
-        .join("ping.exe");
-    let launch_image = launch_root.join("ping.exe");
-    fs::copy(&source_ping, &launch_image)
+    let launch_image = launch_root.join("workload-fixture.exe");
+    fs::copy(WORKLOAD_FIXTURE, &launch_image)
         .map_err(|error| format!("copy launch fixture: {error}"))?;
     let artifact_sha256 = sha256_file(&launch_image)?;
     evidence.launch_artifact_sha256 = Some(artifact_sha256.clone());
@@ -687,7 +685,7 @@ fn create_fixture(
         "launches": [{
             "artifact_sha256":artifact_sha256,
             "image":launch_image,
-            "arguments":["-t","127.0.0.1"],
+            "arguments":["--ozmaos-workload-fixture"],
             "working_directory":null,
             "resources":{"cpu_rate_basis_points":10000,"job_memory_limit_bytes":67108864,"active_process_limit":1}
         }]

@@ -352,6 +352,19 @@ exchange timeout. Hosted native SCM verification is still required. Run report
 SHA-256 `360b692d0fe5f24cebb2db09ee1db5e7c3c99ce823c13446f6c1f00b74a87104`;
 artifact SHA-256 `46f6420882af506728c7f0074e6cf2ccf6a2b023f25c910bbd237c44e82ac0e1`.
 
+Run `49008887279` on `24ef2a7` passed the Settings/OzmaFS stage and returned a
+Submit receipt after process creation, job assignment and journal commit. The
+Get provider trace now shows the record was found and observed as
+`Stopped / ProcessExited`; the request path succeeded, but the child had
+already exited, so Running acceptance still failed. Inspection found the SCM
+fixture copied Windows `ping.exe` but passed it the unrelated
+`--ozmaos-workload-fixture` option. The local test now builds and launches a
+dedicated native wait-loop executable with that argument, avoiding network and
+interactive-session dependencies. Its Windows target and SCM test compile;
+hosted native verification is pending. Run report SHA-256
+`ac744d8d0182ff949871cc5c31ee810fa82ad65ee79c36ee4b94fe650691ef33`; artifact
+SHA-256 `4fc4fc0888bc1e181919f4e8121b1918ad65ab321efea973fa878a390d06f78d`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

@@ -312,9 +312,14 @@ so the response could expire during synchronous provider work; the hosted
 report contains no elapsed-time measurement, so this remains a code-supported
 diagnosis. The service now uses a separate 30-second request timeout while
 polling accepts for shutdown every 250 ms. A delayed-dispatch regression passes
-under Wine. Native SCM rerun must confirm Settings/OzmaFS, then provide the
-WorkloadGet provider trace if Get still fails. Actual Submit/Get/Stop and
-recovery remain unproven, so 2C stays `in_progress`.
+under Wine. Run `49008887279` on `24ef2a7` confirmed Settings/OzmaFS and
+returned a Submit receipt after child creation, job assignment, and journal
+commit. The repaired Get trace found the record and observed
+`Stopped / ProcessExited`: the SCM test copied `ping.exe` but invoked it with
+the unsupported `--ozmaos-workload-fixture` option. The fixture now uses a
+dedicated native wait-loop executable, built as part of the Windows host test
+targets. Native verification is pending. Actual Running, Stop, restart/replay,
+and recovery remain unproven, so 2C stays `in_progress`.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop
