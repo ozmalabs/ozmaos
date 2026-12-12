@@ -256,6 +256,12 @@ file-create permission. Run `48955072075` on `34e79b0` still failed at token
 validation and child creation, so the next increment adds API-stage/error and
 ACL diagnostics. The next native rerun is pending; see the failure log.
 
+Run `48956075872` on `948d884` then identified both concrete errors: the token
+query passed an 8-byte padded capacity for a 4-byte elevation record, and SDDL
+`WD` granted `WRITE_DAC` rather than `FILE_ADD_FILE`. The current fix passes
+the exact required token-information length and uses the exact directory
+add-file mask; focused Wine checks pass, with native rerun pending.
+
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
    observation-to-admission path and enrollment-to-membership bridge, bounded

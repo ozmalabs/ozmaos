@@ -124,6 +124,12 @@ and child creation. The next increment logs API stages and ACL state; native
 validation on that exact commit is pending, as recorded in the
 [failure log](failure-log.md).
 
+Diagnostics from `48956075872` identified the exact issues: a padded token
+buffer length and an SDDL `WD` right that meant `WRITE_DAC`, not `FILE_ADD_FILE`.
+The current fix passes the API's required byte length and grants only directory
+mask `0x00000002` during fixture setup. Focused Wine checks pass; native Windows
+validation remains pending.
+
 1. Reserve the scoped request and revisions under a short lock. Serialize
    conflicting work per workload and expose starting or stopping observations.
 2. Verify and launch or stop outside the global lock with a bounded deadline.

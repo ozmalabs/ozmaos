@@ -2511,7 +2511,7 @@ mod sqlite_private_settings_tests {
         // child. The final ACL removes that direct parent right, leaving only
         // the inherit-only CREATOR OWNER ACE on the parent.
         let child_create_ace = if allow_child_creation {
-            format!("(A;;WD;;;{service_sid_text})")
+            format!("(A;;0x00000002;;;{service_sid_text})")
         } else {
             String::new()
         };

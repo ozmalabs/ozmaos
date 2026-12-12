@@ -479,7 +479,7 @@ fn token_information(token: HANDLE, class: i32) -> Result<AlignedTokenInformatio
             token,
             class,
             words.as_mut_ptr().cast(),
-            (words.len() * size_of::<u64>()) as u32,
+            required,
             &mut written,
         )
     } == 0
@@ -3127,6 +3127,39 @@ mod tests {
             validate_launch_token_privileges(true, &[]),
             Err(BrokerFault::Denied)
         );
+    }
+
+    #[test]
+    fn primary_token_elevation_query_accepts_exact_required_buffer_length() {
+        let mut process_token = null_mut();
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_QUERY | TOKEN_DUPLICATE,
+                    &mut process_token,
+                )
+            },
+            0
+        );
+        let process_token = OwnedHandle(process_token);
+        let information = token_information(process_token.0, TokenElevation)
+            .expect("query elevation from the primary process token");
+        assert_eq!(information.byte_len, size_of::<TOKEN_ELEVATION>());
+
+        let mut impersonation_token = null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateToken(
+                    process_token.0,
+                    SecurityImpersonation,
+                    &mut impersonation_token,
+                )
+            },
+            0
+        );
+        assert!(!impersonation_token.is_null());
+        drop(OwnedHandle(impersonation_token));
     }
 
     #[test]
