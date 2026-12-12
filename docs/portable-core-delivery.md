@@ -322,6 +322,13 @@ uses `CreateProcessAsUserW` with the same restricted token and an explicit
 minimal `SystemRoot` environment instead of inheriting the service environment.
 Native SCM validation must prove Submit/Get/Stop, durable replay, and recovery.
 
+Run `49005084549` on `1d14534` exercised the production API switch: the
+WorkloadSubmit receipt was returned, but the test never received a WorkloadGet
+response matching Running during its 30-second wait. It discarded each query
+error and did not attach service status or submit trace, so the cause remains
+unknown. The harness now preserves the last query error and attaches those
+diagnostics on timeout. No workload-running acceptance is claimed.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

@@ -330,7 +330,23 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "running",
             "running",
             Duration::from_secs(30),
-        )?;
+        )
+        .map_err(|error| {
+            let startup_trace = fs::read_to_string(
+                fixture.root.join("state").join("workload.startup-trace"),
+            )
+            .unwrap_or_else(|read_error| format!("unavailable: {read_error}"));
+            let submit_trace = fs::read_to_string(
+                fixture.root.join("state").join("workload.submit-trace"),
+            )
+            .unwrap_or_else(|read_error| format!("unavailable: {read_error}"));
+            let status = query_status(&fixture.service_name)
+                .map(|status| format!("{status:?}"))
+                .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
+            format!(
+                "{error}; service startup trace: {startup_trace:?}; workload submit trace: {submit_trace:?}; SCM status: {status}"
+            )
+        })?;
         evidence.cases.insert(
             "workload_submit_running".into(),
             json!({
@@ -985,23 +1001,27 @@ fn wait_workload_phase(
 ) -> Result<Value, String> {
     let deadline = Instant::now() + timeout;
     let mut last = Value::Null;
+    let mut last_error = None;
     while Instant::now() < deadline {
-        if let Ok(response) = pipe_request(
+        match pipe_request(
             pipe_name,
             "workload_get",
             json!({"workload_id":"lifecycle-ping"}),
         ) {
-            if response["desired"]["phase"] == desired_phase
-                && response["observed"]["phase"] == observed_phase
-            {
-                return Ok(response);
+            Ok(response) => {
+                if response["desired"]["phase"] == desired_phase
+                    && response["observed"]["phase"] == observed_phase
+                {
+                    return Ok(response);
+                }
+                last = response;
             }
-            last = response;
+            Err(error) => last_error = Some(error),
         }
         thread::sleep(Duration::from_millis(250));
     }
     Err(format!(
-        "workload did not reach desired={desired_phase}, observed={observed_phase}: {last}"
+        "workload did not reach desired={desired_phase}, observed={observed_phase}: last_response={last}, last_error={last_error:?}"
     ))
 }
 

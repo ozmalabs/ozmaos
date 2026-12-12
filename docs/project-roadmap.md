@@ -295,8 +295,11 @@ WorkloadSubmit reached process creation. The restricted-token
 same job, terminated it and waited successfully even though the service token
 lacks `SeIncreaseQuotaPrivilege`. Production now uses that documented API with
 the same restricted token and a minimal explicit `SystemRoot` environment;
-native validation must prove actual Submit/Get/Stop and recovery before 2C
-advances.
+run `49005084549` on `1d14534` returned the WorkloadSubmit receipt but could
+not observe the workload as Running. The SCM test discarded every WorkloadGet
+error and omitted service status/submit trace; diagnostics now retain those
+facts on timeout. Actual Submit/Get/Stop and recovery remain unproven, so 2C
+remains `in_progress`.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop
