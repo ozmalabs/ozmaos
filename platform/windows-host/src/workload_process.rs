@@ -35,7 +35,7 @@ use std::ptr::{null, null_mut};
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, SetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows_sys::Win32::Security::{
@@ -43,10 +43,10 @@ use windows_sys::Win32::Security::{
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl,
     IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, SecurityImpersonation, TokenElevation,
     TokenGroups, TokenPrivileges, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, INHERIT_ONLY_ACE,
-    LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES,
-    SE_DACL_PROTECTED, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES,
-    TOKEN_QUERY, TOKEN_USER,
+    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
+    INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+    SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -602,15 +602,16 @@ fn validate_handle_security(
     context: &str,
 ) -> Result<(), BrokerFault> {
     let mut owner = null_mut();
+    let mut group = null_mut();
     let mut dacl = null_mut();
     let mut descriptor = null_mut();
     let status = unsafe {
         GetSecurityInfo(
             handle,
             1, // SE_FILE_OBJECT
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
-            null_mut(),
+            &mut group,
             &mut dacl,
             null_mut(),
             &mut descriptor,
@@ -635,18 +636,21 @@ fn validate_handle_security(
     let _descriptor = Descriptor(descriptor);
     if unsafe { IsValidSecurityDescriptor(descriptor) } == 0
         || owner.is_null()
+        || group.is_null()
         || dacl.is_null()
         || unsafe { IsValidAcl(dacl) } == 0
     {
         #[cfg(test)]
         eprintln!(
-            "launch object {context}: invalid security descriptor (owner_null={}, dacl_null={})",
+            "launch object {context}: invalid security descriptor (owner_null={}, group_null={}, dacl_null={})",
             owner.is_null(),
+            group.is_null(),
             dacl.is_null()
         );
         return Err(BrokerFault::Denied);
     }
     let owner_sid = copied_sid(owner)?;
+    let _group_sid = copied_sid(group)?;
     if configured_root && owner_sid != SYSTEM_SID && owner_sid != TRUSTED_INSTALLER_SID {
         #[cfg(test)]
         eprintln!("launch root {context}: rejected owner SID {owner_sid:02x?}");
@@ -849,7 +853,8 @@ fn check_access_denied(
     let mut privilege_storage = [0u64; 64];
     let mut privilege_length = size_of_val(&privilege_storage) as u32;
     let mut granted = 0;
-    let mut allowed = 0;
+    let mut allowed = 0i32;
+    unsafe { SetLastError(0) };
     let success = unsafe {
         AccessCheck(
             descriptor,
