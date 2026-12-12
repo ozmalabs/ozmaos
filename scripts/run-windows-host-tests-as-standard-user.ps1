@@ -68,11 +68,15 @@ $credential = $null
 $userSid = $null
 $accountCreated = $false
 $process = $null
-$accountRoot = Join-Path $runnerTemp "ozmaos-windows-host-$suffix"
+$protectedParent = $env:ProgramFiles
+if ([string]::IsNullOrWhiteSpace($protectedParent) -or !(Test-Path -LiteralPath $protectedParent -PathType Container)) {
+    throw 'ProgramFiles must name an existing protected directory on the Windows runner.'
+}
+$accountRoot = Join-Path $protectedParent "OzmaOSWindowsHost-$suffix"
 $binaryRoot = Join-Path $accountRoot 'bin'
 $workRoot = Join-Path $accountRoot 'work'
 $rootRenamed = "$accountRoot.renamed"
-$rootWriteProbe = Join-Path $runnerTemp "ozmaos-windows-host-$suffix-write-probe.txt"
+$rootWriteProbe = Join-Path $accountRoot 'write-probe.txt'
 $stdoutPath = Join-Path $runnerTemp "ozmaos-windows-host-$suffix.stdout.log"
 $stderrPath = Join-Path $runnerTemp "ozmaos-windows-host-$suffix.stderr.log"
 $scriptExitCode = 0
@@ -187,21 +191,21 @@ $createProbe = $WriteProbe
 try {
     [System.IO.File]::WriteAllText($createProbe, 'must not be writable')
 } catch [System.UnauthorizedAccessException] {
-    Write-Output 'Verified: the temporary test identity cannot create files in RUNNER_TEMP.'
+    Write-Output 'Verified: the temporary test identity cannot create files in the protected test root.'
 } catch [System.IO.IOException] {
-    Write-Error "The RUNNER_TEMP write probe failed unexpectedly: $_"
+    Write-Error "The protected test-root write probe failed unexpectedly: $_"
     exit 94
 }
 if (Test-Path -LiteralPath $createProbe) {
-    Write-Error 'The temporary test identity can create files in RUNNER_TEMP.'
+    Write-Error 'The temporary test identity can create files in the protected test root.'
     exit 93
 }
 try {
     [System.IO.Directory]::Move($ProtectedRoot, "$ProtectedRoot.renamed")
 } catch [System.UnauthorizedAccessException] {
-    Write-Output 'Verified: the temporary test identity cannot rename entries in RUNNER_TEMP.'
+    Write-Output 'Verified: the temporary test identity cannot rename the protected test root.'
 } catch [System.IO.IOException] {
-    Write-Error "The RUNNER_TEMP rename probe failed unexpectedly: $_"
+    Write-Error "The protected test-root rename probe failed unexpectedly: $_"
     exit 96
 }
 if (Test-Path -LiteralPath "$ProtectedRoot.renamed") {
