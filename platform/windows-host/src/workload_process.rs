@@ -61,9 +61,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
-    FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC,
-    WRITE_OWNER,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING,
+    READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
 };
 #[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::{
@@ -1322,6 +1322,163 @@ fn access_check_outcome(
         allowed: allowed != 0,
         granted,
         error,
+    }
+}
+
+#[cfg(debug_assertions)]
+fn observe_restricted_system_dll_access(
+    target_primary_token: HANDLE,
+    expected_restricting_sid: &WorkloadRestrictingSid,
+    observe: &mut impl FnMut(&str),
+) {
+    let target_token = match validate_launch_token(
+        target_primary_token,
+        Some(expected_restricting_sid),
+        &mut |_| {},
+    ) {
+        Ok(token) => token,
+        Err(error) => {
+            observe(&format!(
+                "process:create:system-dll-access:token-error={error:?}"
+            ));
+            return;
+        }
+    };
+    let mut service_primary = null_mut();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut service_primary,
+        )
+    } == 0
+        || service_primary.is_null()
+    {
+        observe("process:create:system-dll-access:service-token-unavailable");
+        return;
+    }
+    let service_primary = OwnedHandle(service_primary);
+    let mut service_token = null_mut();
+    if unsafe { DuplicateToken(service_primary.0, SecurityImpersonation, &mut service_token) } == 0
+        || service_token.is_null()
+    {
+        observe("process:create:system-dll-access:service-impersonation-unavailable");
+        return;
+    }
+    let service_token = OwnedHandle(service_token);
+
+    let mut capacity = 260usize;
+    let system_root = loop {
+        let mut buffer = vec![0u16; capacity];
+        let written = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), capacity as u32) };
+        if written == 0 {
+            observe(&format!(
+                "process:create:system-dll-access:windows-directory-error={}",
+                unsafe { GetLastError() }
+            ));
+            return;
+        }
+        if written < capacity as u32 {
+            buffer.truncate(written as usize);
+            break OsString::from_wide(&buffer);
+        }
+        capacity = (written as usize).saturating_add(1);
+        if capacity > 32_767 {
+            observe("process:create:system-dll-access:windows-directory-too-long");
+            return;
+        }
+    };
+
+    for name in ["ntdll.dll", "kernelbase.dll", "kernel32.dll"] {
+        let path = Path::new(&system_root).join("System32").join(name);
+        let wide = path
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES | READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                null_mut(),
+            )
+        };
+        if handle.is_null() || handle == -1isize as HANDLE {
+            observe(&format!(
+                "process:create:system-dll-access:{name}:open-error={}",
+                unsafe { GetLastError() }
+            ));
+            continue;
+        }
+        let handle = OwnedHandle(handle);
+        let mut owner = null_mut();
+        let mut group = null_mut();
+        let mut dacl = null_mut();
+        let mut descriptor = null_mut();
+        let status = unsafe {
+            GetSecurityInfo(
+                handle.0,
+                1, // SE_FILE_OBJECT
+                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                &mut group,
+                &mut dacl,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if status != 0 || descriptor.is_null() {
+            observe(&format!(
+                "process:create:system-dll-access:{name}:descriptor-error={status}"
+            ));
+            if !descriptor.is_null() {
+                unsafe { LocalFree(descriptor) };
+            }
+            continue;
+        }
+        let descriptor = LocalSecurityDescriptor(descriptor);
+        let absolute = match absolute_security_descriptor(descriptor.0, name) {
+            Ok(absolute) => absolute,
+            Err(error) => {
+                observe(&format!(
+                    "process:create:system-dll-access:{name}:absolute-error={error:?}"
+                ));
+                continue;
+            }
+        };
+        let mapping = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ,
+            GenericWrite: FILE_GENERIC_WRITE,
+            GenericExecute: FILE_GENERIC_EXECUTE,
+            GenericAll: 0x001f_01ff,
+        };
+        let target = access_check_outcome(
+            absolute.descriptor(),
+            target_token.0,
+            &mapping,
+            FILE_READ_DATA | FILE_EXECUTE,
+        );
+        let service = access_check_outcome(
+            absolute.descriptor(),
+            service_token.0,
+            &mapping,
+            FILE_READ_DATA | FILE_EXECUTE,
+        );
+        observe(&format!(
+            "process:create:system-dll-access:{name}:restricted=(api={},allowed={},granted={:#010x},error={}):service=(api={},allowed={},granted={:#010x},error={})",
+            target.api_succeeded,
+            target.allowed,
+            target.granted,
+            target.error,
+            service.api_succeeded,
+            service.allowed,
+            service.granted,
+            service.error,
+        ));
     }
 }
 
@@ -3799,6 +3956,8 @@ fn create_contained_suspended(
             observe("process:create:window-object-access:preflight-denied");
             return Err(BrokerFault::Denied);
         }
+        #[cfg(debug_assertions)]
+        observe_restricted_system_dll_access(token.handle(), &token.restricting_sid, observe);
         unsafe {
             CreateProcessAsUserW(
                 token.handle(),

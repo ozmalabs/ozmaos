@@ -391,6 +391,14 @@ under the single private restricting SID. Before changing token policy, add nati
 diagnostics for restricted-token access to the actual system DLLs and isolate loader
 initialization from desktop/profile/environment setup. Keep 2C `in_progress`.
 
+Hosted run `49012832664` on `2ab4cac` repeated the failure: process creation, Job
+assignment, and journal commit passed, but the static `/MT` C child exited with
+`STATUS_ACCESS_DENIED`; station/desktop AccessCheck passed. Report SHA-256
+`3923a4eaa0ef8116cbab1dfd95c40fa753417663c8c3d53803d777e1258875e1`; artifact ZIP
+SHA-256 `6b2ee56c6ce8fef08b43a26030e0189764b5e74c3902a03d0caab548ebf79a02`. The next
+revision adds debug-only token-access comparisons for System32 runtime DLLs. Keep
+2C `in_progress` until native workload and remaining service lifecycle evidence passes.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

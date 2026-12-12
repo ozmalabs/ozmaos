@@ -341,6 +341,17 @@ artifact SHA-256 is `9d7f6c70903c044ebcaa4f3f9bb2aa78aae6c7c80327afe945cb28f913c
 Workload Running/Stop, replay/restart/recovery, service restart/removal, and window
 station/desktop ACE lifetime remain unproven; 2C remains `in_progress`.
 
+Hosted run `49012832664` on `2ab4cac` repeated the same post-create failure on
+Windows Server 2025 build 26100. Host-boundary/configuration, service
+install/start, Settings/OzmaFS, and Submit creation, Job assignment, and journal
+commit passed. Get observed `Stopped / ProcessExited` with `0xc0000022`; full
+station/desktop AccessCheck still passed. Report SHA-256
+`3923a4eaa0ef8116cbab1dfd95c40fa753417663c8c3d53803d777e1258875e1`; artifact ZIP
+SHA-256 `6b2ee56c6ce8fef08b43a26030e0189764b5e74c3902a03d0caab548ebf79a02`. A
+debug-only probe now compares the restricted and service tokens' access to the
+three Windows runtime DLLs before changing any token policy. Lifecycle acceptance
+remains open; 2C stays `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy
