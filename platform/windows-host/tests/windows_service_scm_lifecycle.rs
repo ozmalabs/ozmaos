@@ -384,19 +384,24 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         );
 
         set_stage(&mut evidence, "restart_and_durable_replay");
+        set_stage(&mut evidence, "restart_service");
         run_service_cli(fixture, "restart")?;
+        set_stage(&mut evidence, "restart_wait_for_new_pid");
         let restart_pid = wait_running(
             &fixture.service_name,
             Some(first_pid),
             Duration::from_secs(45),
         )?;
+        set_stage(&mut evidence, "restart_settings_receipt_replay");
         let replay = pipe_request(&fixture.pipe_name, "settings_put", settings_put.clone())?;
         expect_revision(&replay, 1, "SettingsPut receipt replay after restart")?;
         expect_request_id(&replay, "settings_put", &settings_put)?;
+        set_stage(&mut evidence, "restart_ozmafs_receipt_replay");
         let item_replay = pipe_request(&fixture.pipe_name, "ozma_fs_put", item_put.clone())?;
         expect_revision(&item_replay, 1, "OzmaFsPut receipt replay after restart")?;
         expect_request_id(&item_replay, "ozma_fs_put", &item_put)?;
         expect_item_outcome(&item_replay)?;
+        set_stage(&mut evidence, "restart_settings_read");
         let setting = pipe_request(
             &fixture.pipe_name,
             "settings_get",
@@ -405,6 +410,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if setting["value"] != "blue" || setting["revision"] != 1 {
             return Err(format!("settings did not survive restart: {setting}"));
         }
+        set_stage(&mut evidence, "restart_ozmafs_read");
         let item = pipe_request(
             &fixture.pipe_name,
             "ozma_fs_get",
@@ -413,8 +419,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if item["revision"] != 1 || item["bytes"] != json!([111, 122, 109, 97]) {
             return Err(format!("OzmaFS item did not survive restart: {item}"));
         }
-        let lost_workload = pipe_request(
-            &fixture.pipe_name,
+        set_stage(&mut evidence, "restart_workload_get_lost");
+        let lost_workload = pipe_request_with_workload_trace(
+            fixture,
+            "restart_workload_get_lost",
             "workload_get",
             json!({"workload_id":"lifecycle-ping"}),
         )?;
@@ -425,6 +433,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "running workload did not recover as Lost: {lost_workload}"
             ));
         }
+        set_stage(&mut evidence, "restart_workload_submit_replay");
         let submit_replay = pipe_request(
             &fixture.pipe_name,
             "workload_submit",
@@ -435,8 +444,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "WorkloadSubmit replay changed the committed record: {submit_replay}"
             ));
         }
-        let after_submit_replay = pipe_request(
-            &fixture.pipe_name,
+        set_stage(&mut evidence, "restart_workload_get_after_replay");
+        let after_submit_replay = pipe_request_with_workload_trace(
+            fixture,
+            "restart_workload_get_after_replay",
             "workload_get",
             json!({"workload_id":"lifecycle-ping"}),
         )?;
@@ -449,6 +460,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "workload_id":"lifecycle-ping",
             "expected_workload_revision":1
         });
+        set_stage(&mut evidence, "restart_workload_stop_lost");
         let stopped_workload =
             pipe_request(&fixture.pipe_name, "workload_stop", stop_payload.clone())?;
         if stopped_workload["workload_revision"] != 2 || stopped_workload["store_revision"] != 2 {
@@ -456,8 +468,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "Stop did not commit Lost workload: {stopped_workload}"
             ));
         }
-        let stopped_state = pipe_request(
-            &fixture.pipe_name,
+        set_stage(&mut evidence, "restart_workload_get_stopped");
+        let stopped_state = pipe_request_with_workload_trace(
+            fixture,
+            "restart_workload_get_stopped",
             "workload_get",
             json!({"workload_id":"lifecycle-ping"}),
         )?;
@@ -1074,6 +1088,41 @@ fn pipe_request(pipe_name: &str, operation_name: &str, payload: Value) -> Result
         Some(Value::Object(result)) if result.contains_key("Ok") => Ok(result["Ok"].clone()),
         Some(error) => Err(format!("pipe operation {operation_name} failed: {error}")),
         None => Err("pipe response has no result".into()),
+    }
+}
+
+fn pipe_request_with_workload_trace(
+    fixture: &Fixture,
+    stage: &str,
+    operation_name: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    pipe_request(&fixture.pipe_name, operation_name, payload).map_err(|error| {
+        let get_trace = read_trace_tail(fixture.root.join("state/workload.get-trace"));
+        let submit_trace = read_trace_tail(fixture.root.join("state/workload.submit-trace"));
+        let startup_trace = read_trace_tail(fixture.root.join("state/workload.startup-trace"));
+        let status = query_status(&fixture.service_name)
+            .map(|status| format!("{status:?}"))
+            .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
+        format!(
+            "stage={stage}: {error}; workload get trace tail: {get_trace:?}; workload submit trace tail: {submit_trace:?}; service startup trace tail: {startup_trace:?}; SCM status: {status}"
+        )
+    })
+}
+
+fn read_trace_tail(path: impl AsRef<Path>) -> String {
+    const MAX_TRACE_TAIL_BYTES: usize = 16 * 1024;
+    match fs::read(path) {
+        Ok(bytes) => {
+            let start = bytes.len().saturating_sub(MAX_TRACE_TAIL_BYTES);
+            let prefix = if start == 0 {
+                ""
+            } else {
+                "[earlier trace omitted] "
+            };
+            format!("{prefix}{}", String::from_utf8_lossy(&bytes[start..]))
+        }
+        Err(error) => format!("unavailable: {error}"),
     }
 }
 

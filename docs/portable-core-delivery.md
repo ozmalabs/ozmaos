@@ -598,9 +598,15 @@ private-SID-only token. Report SHA-256
 `78b0ac4b16500863857711dba5d7ad0ad4a9347be0c3118f6de7725f58915c6b`; SCM
 artifact digest
 `sha256:4d9364fadbcbc261e609f640f5b1f10c460f742f47b0fc2623d201577ffbaad2`.
-The next diagnostic uses the measured combined candidate for the actual workload
-launch without changing normal production token construction, then verifies
-Get/Stop and service recovery.
+Hosted run `49033388042` used the measured combined candidate for the diagnostic
+workload launch. Submit/Get observed Running, but a Get during restart and
+durable replay returned `Unavailable`; recovery and later service lifecycle
+cases were deferred. Report SHA-256
+`8f41cbbef075000e572d0bab4a740241558b5b496f6cbfcdb1b1425b6b16c3d7`; SCM
+artifact digest
+`sha256:41e5aea0eb579964446cc00d871f5567c5e090bdfc1d9a14395693df2f7dd4ec`.
+The next run captures workload Get/Submit traces and SCM status at each
+post-restart Get failure so recovery can be fixed before lifecycle qualification.
 
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required

@@ -579,12 +579,19 @@ exited `0xc0000022` because it used the existing private-SID-only token. Report
 SHA-256 `78b0ac4b16500863857711dba5d7ad0ad4a9347be0c3118f6de7725f58915c6b`; SCM
 artifact digest `sha256:4d9364fadbcbc261e609f640f5b1f10c460f742f47b0fc2623d201577ffbaad2`.
 
-The next debug-only SCM run uses the just-measured combined candidate token for
-the same actual workload launch while keeping production token construction
-unchanged. It must retain all file, KnownDll, state, pipe, window/desktop and
-SCM boundary results, then prove WorkloadGet/Stop and full service recovery. If
-this image still fails under the combined token, use the GUI-subsystem control
-before enabling loader snaps. 2C remains `in_progress`.
+Hosted run `49033388042` on `12e8c58` used the combined candidate for the
+diagnostic workload itself. The console-subsystem fixture reached Running and
+the initial WorkloadGet passed. During restart and durable replay, a later
+WorkloadGet returned `Unavailable`, leaving recovery, Stop, service removal,
+and station/desktop ACE cleanup incomplete. Report SHA-256
+`8f41cbbef075000e572d0bab4a740241558b5b496f6cbfcdb1b1425b6b16c3d7`; SCM
+artifact digest `sha256:41e5aea0eb579964446cc00d871f5567c5e090bdfc1d9a14395693df2f7dd4ec`.
+
+The next native rerun now retains `workload.get-trace`, `workload.submit-trace`,
+and SCM status when any post-restart WorkloadGet fails. Use that trace to correct
+restart recovery, then finish Stop, crash recovery, removal, and window-station/
+desktop ACE cleanup. Keep normal production token construction unchanged and 2C
+`in_progress`.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop
