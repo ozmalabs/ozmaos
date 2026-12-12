@@ -170,7 +170,7 @@ grants and validates strict request bodies before constructing a provider;
 routes remain unavailable by default. The manager binds records to owner,
 app-instance, and session, uses revision CAS and request replay receipts, and
 masks foreign IDs. Focused local validation passed 27/27 target-neutral runtime
-service tests, Windows GNU compilation, and 47/47 executed Windows-host tests
+service tests, Windows GNU compilation, and 54/54 executed Windows-host tests
 under Wine (two child-fixture tests are intentionally ignored). Signed
 Named-Pipe tests cover submit/get/stop, denial before effects, strict rejection
 of caller-selected process fields, unknown and mismatched launch records,
@@ -183,13 +183,24 @@ job's active-process count for observation and bounded stop completion; its
 focused natural-exit regression passes under Wine. Hosted run `48919010263`
 on `8b84dea` passed the native Windows host suite, target-neutral Core runtime
 tests, live Named Pipe and Dashboard smokes, report validation, the full Core
-`scripts/check.sh`, all QEMU guest cases, and evidence uploads. This validates
-the development slice on native Windows; it does not close 2C because
-persistent process state and production authority remain open.
+`scripts/check.sh`, all QEMU guest cases, and evidence uploads. That run
+predates the SQLite journal increment below; native hosted validation of the
+persistent version remains pending.
 The image path can still be replaced between verification and `CreateProcessW`,
-which accepts a path rather than the verified handle. This is development-only
-in-memory state; persistent storage and native production authority remain
-separate open 2C requirements.
+which accepts a path rather than the verified handle. A separate
+service-owned SQLite journal now persists desired records, revisions, and
+replay receipts; it uses the existing Windows path/ACL checks, bounded size and
+row counts, schema/integrity validation, WAL and FULL sync. Reopening fails
+closed on invalid state, marks prior Running records Lost, and never relaunches
+them; Stop can commit a Lost record without claiming an OS process effect. A
+single-manager lock prevents concurrent reopen from marking live jobs Lost.
+Receipt and record capacity are each bounded at 4096 and are not pruned, so a
+full journal fails closed. Windows GNU/Wine tests cover reopen, no-relaunch
+replay, revision/CAS, exclusive open, malformed and unknown schemas, commit
+before resume, and retry after injected Submit/Stop journal failures. These are
+development-state and Wine results only; WAL/FULL does not qualify physical
+power loss. Persistent process recovery/adoption and native production
+authority remain open 2C requirements.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
