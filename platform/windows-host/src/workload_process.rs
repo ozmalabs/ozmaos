@@ -251,6 +251,22 @@ struct WorkloadRestrictingSid([u8; SECURITY_MAX_SID_SIZE as usize]);
 struct RestrictionProbeSid([u8; 16]);
 
 #[cfg(debug_assertions)]
+struct CandidateRestrictionProbeToken {
+    primary: OwnedHandle,
+    impersonation: OwnedHandle,
+}
+
+#[cfg(debug_assertions)]
+struct CandidateLaunchProbeContext<'a> {
+    job: HANDLE,
+    image: &'a [u16],
+    command_line: &'a [u16],
+    directory: &'a [u16],
+    startup: &'a STARTUPINFOW,
+    environment: &'a [u16],
+}
+
+#[cfg(debug_assertions)]
 impl RestrictionProbeSid {
     fn as_bytes(&self) -> &[u8] {
         &self.0[..8 + usize::from(self.0[1]) * size_of::<u32>()]
@@ -1444,7 +1460,7 @@ fn create_restriction_probe_token(
     expected_private_sid: &WorkloadRestrictingSid,
     candidate_name: &str,
     observe: &mut impl FnMut(&str),
-) -> Result<OwnedHandle, u32> {
+) -> Result<CandidateRestrictionProbeToken, u32> {
     if unsafe { IsValidSid(sid.0.as_ptr().cast_mut().cast()) } == 0 {
         return Err(0);
     }
@@ -1530,7 +1546,10 @@ fn create_restriction_probe_token(
     {
         return Err(unsafe { GetLastError() });
     }
-    Ok(OwnedHandle(impersonation))
+    Ok(CandidateRestrictionProbeToken {
+        primary: restricted_primary,
+        impersonation: OwnedHandle(impersonation),
+    })
 }
 
 #[cfg(debug_assertions)]
@@ -1541,6 +1560,7 @@ fn observe_restricted_system_dll_access(
     launch_directory: &Path,
     workload_journal_path: Option<&Path>,
     boundary_probe: Option<&CandidateBoundaryProbeContext>,
+    launch_probe: Option<&CandidateLaunchProbeContext<'_>>,
     observe: &mut impl FnMut(&str),
 ) {
     let target_token = match validate_launch_token(
@@ -1705,7 +1725,7 @@ fn observe_restricted_system_dll_access(
             .map(|(candidate, probe_token)| {
                 let outcome = access_check_outcome(
                     absolute.descriptor(),
-                    probe_token.0,
+                    probe_token.impersonation.0,
                     &mapping,
                     FILE_READ_DATA | FILE_EXECUTE,
                 );
@@ -1731,10 +1751,10 @@ fn observe_restricted_system_dll_access(
     }
 
     for (candidate, candidate_token) in &restriction_probes {
-        observe_candidate_window_object_access(candidate, candidate_token.0, observe);
+        observe_candidate_window_object_access(candidate, candidate_token.impersonation.0, observe);
         observe_candidate_trusted_path_access(
             candidate,
-            candidate_token.0,
+            candidate_token.impersonation.0,
             "launch-image",
             &launch.image,
             false,
@@ -1742,7 +1762,7 @@ fn observe_restricted_system_dll_access(
         );
         observe_candidate_trusted_path_access(
             candidate,
-            candidate_token.0,
+            candidate_token.impersonation.0,
             "launch-directory",
             launch_directory,
             true,
@@ -1751,7 +1771,7 @@ fn observe_restricted_system_dll_access(
         if let Some(journal_path) = workload_journal_path {
             observe_candidate_trusted_path_access(
                 candidate,
-                candidate_token.0,
+                candidate_token.impersonation.0,
                 "workload-journal-file",
                 journal_path,
                 false,
@@ -1760,7 +1780,7 @@ fn observe_restricted_system_dll_access(
             if let Some(parent) = journal_path.parent() {
                 observe_candidate_trusted_path_access(
                     candidate,
-                    candidate_token.0,
+                    candidate_token.impersonation.0,
                     "workload-journal-parent",
                     parent,
                     true,
@@ -1773,10 +1793,15 @@ fn observe_restricted_system_dll_access(
             ));
         }
         if let Some(context) = boundary_probe {
-            observe_candidate_pipe_access(candidate, candidate_token.0, context, observe);
+            observe_candidate_pipe_access(
+                candidate,
+                candidate_token.impersonation.0,
+                context,
+                observe,
+            );
             observe_candidate_service_control_access(
                 candidate,
-                candidate_token.0,
+                candidate_token.impersonation.0,
                 context,
                 observe,
             );
@@ -1785,6 +1810,111 @@ fn observe_restricted_system_dll_access(
                 "process:create:candidate-boundary:{candidate}:context-unavailable"
             ));
         }
+        if *candidate == "builtin-users" {
+            if let Some(launch_probe) = launch_probe {
+                observe_candidate_process_launch(
+                    candidate,
+                    candidate_token.primary.0,
+                    launch_probe,
+                    observe,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn observe_candidate_process_launch(
+    candidate: &str,
+    token: HANDLE,
+    context: &CandidateLaunchProbeContext<'_>,
+    observe: &mut impl FnMut(&str),
+) {
+    let mut command_line = context.command_line.to_vec();
+    let mut information: PROCESS_INFORMATION = unsafe { zeroed() };
+    if unsafe {
+        CreateProcessAsUserW(
+            token,
+            context.image.as_ptr(),
+            command_line.as_mut_ptr(),
+            null_mut(),
+            null_mut(),
+            0,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            context.environment.as_ptr().cast(),
+            context.directory.as_ptr(),
+            context.startup,
+            &mut information,
+        )
+    } == 0
+    {
+        let error = unsafe { GetLastError() };
+        observe(&format!(
+            "process:create:candidate-boundary:{candidate}:launch=(expected=alive,actual=create-failed,create-error={error},job-assigned=false,resumed=false,wait=not-run,exit-code=none,terminated=false,waited=false)"
+        ));
+        return;
+    }
+    let process = OwnedHandle(information.hProcess);
+    let thread = OwnedHandle(information.hThread);
+    let assigned = unsafe { AssignProcessToJobObject(context.job, process.0) } != 0;
+    if !assigned {
+        let error = unsafe { GetLastError() };
+        let terminated = unsafe { TerminateProcess(process.0, 1) } != 0;
+        let waited = unsafe { WaitForSingleObject(process.0, 30_000) } == WAIT_OBJECT_0;
+        if !terminated || !waited {
+            std::process::abort();
+        }
+        observe(&format!(
+            "process:create:candidate-boundary:{candidate}:launch=(expected=alive,actual=job-assign-failed,create-error=0,job-assigned=false,job-error={error},resumed=false,wait=not-run,exit-code=none,terminated={terminated},waited={waited})"
+        ));
+        return;
+    }
+    let resume_count = unsafe { ResumeThread(thread.0) };
+    if resume_count != 1 {
+        let error = if resume_count == u32::MAX {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        let terminated = unsafe { TerminateProcess(process.0, 1) } != 0;
+        let waited = unsafe { WaitForSingleObject(process.0, 30_000) } == WAIT_OBJECT_0;
+        if !terminated || !waited {
+            std::process::abort();
+        }
+        observe(&format!(
+            "process:create:candidate-boundary:{candidate}:launch=(expected=alive,actual=resume-failed,create-error=0,job-assigned=true,resumed=false,resume-count={resume_count},resume-error={error},wait=not-run,exit-code=none,terminated={terminated},waited={waited})"
+        ));
+        return;
+    }
+
+    let wait = unsafe { WaitForSingleObject(process.0, 2_000) };
+    if wait == WAIT_TIMEOUT {
+        let mut exit_code = 0;
+        let exit_query = unsafe { GetExitCodeProcess(process.0, &mut exit_code) } != 0;
+        let terminated = unsafe { TerminateProcess(process.0, 1) } != 0;
+        let waited = unsafe { WaitForSingleObject(process.0, 30_000) } == WAIT_OBJECT_0;
+        if !terminated || !waited {
+            std::process::abort();
+        }
+        observe(&format!(
+            "process:create:candidate-boundary:{candidate}:launch=(expected=alive,actual=alive,create-error=0,job-assigned=true,resumed=true,wait=timeout,exit-query={exit_query},exit-code={exit_code},terminated={terminated},waited={waited})"
+        ));
+    } else if wait == WAIT_OBJECT_0 {
+        let mut exit_code = 0;
+        let exit_query = unsafe { GetExitCodeProcess(process.0, &mut exit_code) } != 0;
+        observe(&format!(
+            "process:create:candidate-boundary:{candidate}:launch=(expected=alive,actual=exited,create-error=0,job-assigned=true,resumed=true,wait=signaled,exit-query={exit_query},exit-code={exit_code},terminated=false,waited=true)"
+        ));
+    } else {
+        let error = unsafe { GetLastError() };
+        let terminated = unsafe { TerminateProcess(process.0, 1) } != 0;
+        let waited = unsafe { WaitForSingleObject(process.0, 30_000) } == WAIT_OBJECT_0;
+        if !terminated || !waited {
+            std::process::abort();
+        }
+        observe(&format!(
+            "process:create:candidate-boundary:{candidate}:launch=(expected=alive,actual=wait-failed,create-error=0,job-assigned=true,resumed=true,wait=error,wait-error={error},exit-query=false,exit-code=none,terminated={terminated},waited={waited})"
+        ));
     }
 }
 
@@ -4887,6 +5017,19 @@ fn create_contained_suspended(
             return Err(BrokerFault::Denied);
         }
         #[cfg(debug_assertions)]
+        let candidate_launch_probe = boundary_probe.and_then(|_| {
+            workload_environment
+                .as_ref()
+                .map(|environment| CandidateLaunchProbeContext {
+                    job: job.0,
+                    image: &image,
+                    command_line: &command,
+                    directory: &directory,
+                    startup: &startup,
+                    environment,
+                })
+        });
+        #[cfg(debug_assertions)]
         observe_restricted_system_dll_access(
             token.handle(),
             &token.restricting_sid,
@@ -4894,6 +5037,7 @@ fn create_contained_suspended(
             launch.working_directory.as_deref().unwrap_or(root.path()),
             workload_journal_path,
             boundary_probe,
+            candidate_launch_probe.as_ref(),
             observe,
         );
         unsafe {

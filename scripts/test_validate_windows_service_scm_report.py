@@ -100,6 +100,9 @@ def candidate_probe() -> dict:
             f"process:create:candidate-boundary:builtin-users:{object_name}=(expected=allow,actual=allowed,api=true,allowed=true,granted=0x000f01ff,error=0,met=true):object=WinSta0\\Default"
         )
     lines.append(
+        "process:create:candidate-boundary:builtin-users:launch=(expected=alive,actual=alive,create-error=0,job-assigned=true,resumed=true,wait=timeout,exit-query=true,exit-code=259,terminated=true,waited=true)"
+    )
+    lines.append(
         "process:create:candidate-boundary:builtin-users:pipe:service=OzmaScm123:sddl-sha256="
         + "a" * 64
         + ":read=(expected=denied,api=true,allowed=false,granted=0x00000000,error=0,met=true):write=(expected=denied,api=true,allowed=false,granted=0x00000000,error=0,met=true)"
@@ -363,6 +366,22 @@ class WindowsServiceReportTests(unittest.TestCase):
                 }
                 with self.assertRaisesRegex(ValueError, f"must pass {object_name} access"):
                     VALIDATOR.validate(value)
+
+    def test_candidate_probe_rejects_child_that_does_not_remain_alive(self) -> None:
+        value = report()
+        probe = candidate_probe()
+        probe["raw_trace_lines"] = [
+            line.replace("actual=alive", "actual=exited")
+            if ":builtin-users:launch=" in line
+            else line
+            for line in probe["raw_trace_lines"]
+        ]
+        value["cases"]["workload_submit_running"] = {
+            "status": "passed",
+            "candidate_sid_probe": probe,
+        }
+        with self.assertRaisesRegex(ValueError, "must launch, stay alive, and be reaped"):
+            VALIDATOR.validate(value)
 
     def test_candidate_probe_rejects_unexpected_allow_on_each_boundary_class(self) -> None:
         mutations = {

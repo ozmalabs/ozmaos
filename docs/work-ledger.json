@@ -1020,7 +1020,8 @@
         "/tmp/ozmaos-run-49017763124-artifacts/ozmaos-windows-service-scm-lifecycle/ozmaos-windows-service-scm.json",
         "/tmp/ozmaos-run-49021849467-artifacts/ozmaos-windows-service-scm-lifecycle/ozmaos-windows-service-scm.json",
         "/tmp/ozmaos-run-49024783341/ozmaos-windows-service-scm.json",
-        "/tmp/ozmaos-run-49025386347/ozmaos-windows-service-scm.json"
+        "/tmp/ozmaos-run-49025386347/ozmaos-windows-service-scm.json",
+        "/tmp/ozmaos-run-49026098031/ozmaos-windows-service-scm.json"
       ],
       "limitations": [
         "Critical path owner: windows-host (assigned 2026-12-11). Deliver a native Windows app host with authenticated app-session authority, a native settings backend, process/storage capability adapters, and a hosted report. Named Pipe and Wine transport evidence is supporting only; 3B cannot pass without this.",

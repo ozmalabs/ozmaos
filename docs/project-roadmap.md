@@ -481,6 +481,19 @@ Authenticated Users and records each candidate's inherited window-station and
 desktop AccessCheck, to determine whether these objects explain the token's
 startup failure. Native rerun required; 2C remains `in_progress`.
 
+Hosted run `49026098031` on `7a8eaf0` produced the candidate matrix. BUILTIN
+Users passed DLL read/execute, launch and state ACLs, window-station/desktop
+AccessChecks, pipe read/write denial, and SCM manager-connect denial. The narrower
+Authenticated Users SID passed station/desktop access but failed all three
+System32 DLL read/execute checks. WorkloadGet still observed exit `0xc0000022`;
+report SHA-256
+`d17916e4fc42b7f557344c817793397b585bc47376a8048a97bbee0fc6562fc2`; artifact
+digest `sha256:aacef01b80cd3fe0ab6dc12bc33f874d991efbd5dca59030c10ab778ac3d1867`.
+The debug probe now launches the static fixture under the Users candidate in the
+existing constrained job, waits two seconds, then terminates and reaps that exact
+process before production launch. Production token policy remains unchanged until
+this proves the candidate starts. 2C remains `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

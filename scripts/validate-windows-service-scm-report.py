@@ -237,6 +237,15 @@ def validate_candidate_sid_probe(
         ):
             raise ValueError(f"BUILTIN\\Users candidate must pass {object_name} access")
 
+    launch_prefix = f"process:create:candidate-boundary:{candidate}:launch="
+    launch_line = _require_single_trace(lines, launch_prefix, "candidate workload launch")
+    if not re.search(
+        r"\(expected=alive,actual=alive,create-error=0,job-assigned=true,resumed=true,"
+        r"wait=timeout,exit-query=true,exit-code=259,terminated=true,waited=true\)$",
+        launch_line,
+    ):
+        raise ValueError("BUILTIN\\Users candidate must launch, stay alive, and be reaped")
+
     pipe_prefix = f"process:create:candidate-boundary:{candidate}:pipe:"
     pipe_line = _require_single_trace(lines, pipe_prefix, "configured pipe access")
     pipe_match = re.search(

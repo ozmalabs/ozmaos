@@ -518,6 +518,18 @@ Next screen Authenticated Users as a narrower restricting SID and launch the
 static fixture diagnostically under candidate tokens. Window station/desktop
 candidate access and ACE cleanup are still unproven; keep 2C `in_progress`.
 
+Hosted run `49026098031` on `7a8eaf0` confirmed the full BUILTIN Users candidate
+boundary, including station/desktop access, pipe denial, journal/state denial,
+and SCM connection denial. Authenticated Users failed the three System32 DLL
+read/execute checks, so it cannot replace Users for the observed loader access.
+The production child still exited `0xc0000022`, and Get/Stop/recovery remained
+deferred. Report SHA-256
+`d17916e4fc42b7f557344c817793397b585bc47376a8048a97bbee0fc6562fc2`; artifact
+digest `sha256:aacef01b80cd3fe0ab6dc12bc33f874d991efbd5dca59030c10ab778ac3d1867`.
+The next debug run launches the static fixture under the Users candidate and
+reaps it before production launch. Shared station/desktop ACE cleanup and
+production-token selection remain open.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
