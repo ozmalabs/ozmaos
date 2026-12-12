@@ -42,6 +42,7 @@ pub use service_control::{
     ServiceTimeouts, WindowsServiceRuntime,
 };
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -7715,6 +7716,7 @@ where
     B: CanonicalRuntimeBridge,
     O: FnMut(&str),
 {
+    let observer = RefCell::new(observe);
     serve_authorized_listener_until_with_observer(
         pipe_name,
         security,
@@ -7722,16 +7724,24 @@ where
         deadline,
         shutdown,
         |session, request_id, operation, payload, request_deadline| {
-            dispatch_core_runtime_bridge(
+            (observer.borrow_mut())(&format!("dispatch:start:operation={operation}"));
+            let result = dispatch_core_runtime_bridge(
                 bridge,
                 session,
                 request_id,
                 operation,
                 payload,
                 request_deadline,
-            )
+            );
+            match &result {
+                Ok(_) => (observer.borrow_mut())(&format!("dispatch:ready:operation={operation}")),
+                Err(error) => (observer.borrow_mut())(&format!(
+                    "dispatch:error:operation={operation}:{error:?}"
+                )),
+            }
+            result
         },
-        observe,
+        |stage| (observer.borrow_mut())(&format!("pipe-listener:{stage}")),
     )
 }
 

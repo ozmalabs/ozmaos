@@ -1658,6 +1658,23 @@ impl WindowsWorkloadProcessManager {
         let _ = stage;
     }
 
+    fn get_trace(&self, stage: &str) {
+        #[cfg(debug_assertions)]
+        if let Some(path) = self.journal_path.as_deref() {
+            let trace_path = path.with_extension("get-trace");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(trace_path)
+            {
+                use std::io::Write;
+                let _ = writeln!(file, "{stage}");
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = stage;
+    }
+
     fn scoped_to_authorized_session(&self, session: &super::AuthorizedWindowsSession) -> Self {
         let mut scoped = self.clone();
         let entries = session
@@ -3201,13 +3218,29 @@ impl WorkloadGetProvider for WindowsWorkloadProcessManager {
         session: &AppSessionContext,
         workload_id: &str,
     ) -> Result<WorkloadGetResponse, BrokerFault> {
-        let binding = Binding::try_from(session)?;
-        let state = self.state.lock().map_err(|_| BrokerFault::Unavailable)?;
+        self.get_trace("get:start");
+        let binding = match Binding::try_from(session) {
+            Ok(binding) => binding,
+            Err(error) => {
+                self.get_trace(&format!("get:binding:error:{error:?}"));
+                return Err(error);
+            }
+        };
+        let state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                self.get_trace("get:state-lock:error");
+                return Err(BrokerFault::Unavailable);
+            }
+        };
+        self.get_trace("get:state-lock:ready");
         let store_revision = state.store_revision;
         let snapshot = if let Some(record) = state.records.get(workload_id) {
             if record.binding != binding {
+                self.get_trace("get:record:binding-denied");
                 return Err(BrokerFault::NotFound);
             }
+            self.get_trace("get:record:found");
             GetSnapshot {
                 desired: record.desired.clone(),
                 observation: record.observation,
@@ -3215,11 +3248,25 @@ impl WorkloadGetProvider for WindowsWorkloadProcessManager {
                 process_group: record.process_group.clone(),
             }
         } else if let Some(key) = state.reserved_workloads.get(workload_id) {
-            let reservation = state.reservations.get(key).ok_or(BrokerFault::Uncertain)?;
+            let reservation = match state.reservations.get(key) {
+                Some(reservation) => reservation,
+                None => {
+                    self.get_trace("get:reservation:missing");
+                    return Err(BrokerFault::Uncertain);
+                }
+            };
             if reservation.binding != binding {
+                self.get_trace("get:reservation:binding-denied");
                 return Err(BrokerFault::NotFound);
             }
-            let desired = reservation.desired.clone().ok_or(BrokerFault::NotFound)?;
+            let desired = match reservation.desired.clone() {
+                Some(desired) => desired,
+                None => {
+                    self.get_trace("get:reservation:desired-missing");
+                    return Err(BrokerFault::NotFound);
+                }
+            };
+            self.get_trace("get:reservation:found");
             GetSnapshot {
                 desired,
                 observation: PersistedObservation::Active,
@@ -3227,18 +3274,29 @@ impl WorkloadGetProvider for WindowsWorkloadProcessManager {
                 process_group: None,
             }
         } else {
+            self.get_trace("get:record:missing");
             return Err(BrokerFault::NotFound);
         };
         drop(state);
+        self.get_trace("get:snapshot:ready");
         let (phase, failure) = if let Some(phase) = snapshot.transient_phase {
             (phase, None)
         } else {
-            observe_parts(snapshot.observation, snapshot.process_group.as_deref())?
+            match observe_parts(snapshot.observation, snapshot.process_group.as_deref()) {
+                Ok(observation) => observation,
+                Err(error) => {
+                    self.get_trace(&format!("get:observation:error:{error:?}"));
+                    return Err(error);
+                }
+            }
         };
+        self.get_trace(&format!(
+            "get:observation:phase={phase:?}:failure={failure:?}"
+        ));
         let applied_revision = (phase == WorkloadObservedPhase::Running
             && snapshot.desired.phase == WorkloadDesiredPhase::Running)
             .then_some(snapshot.desired.revision);
-        Ok(WorkloadGetResponse {
+        let response = WorkloadGetResponse {
             store_revision,
             desired: snapshot.desired,
             observed: WorkloadGetObserved {
@@ -3246,7 +3304,9 @@ impl WorkloadGetProvider for WindowsWorkloadProcessManager {
                 applied_revision,
                 failure,
             },
-        })
+        };
+        self.get_trace("get:ready");
+        Ok(response)
     }
 }
 
