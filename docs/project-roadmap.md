@@ -171,8 +171,12 @@ Hosted run `48918541603` on initial commit `3babd31` failed only the native
 natural-exit case: the fixture child exited, but waiting on the Job Object
 handle did not yield the expected observation. The provider now queries the
 job's active-process count for observation and bounded stop completion; its
-focused natural-exit regression passes under Wine. The full native Windows
-rerun is pending.
+focused natural-exit regression passes under Wine. Hosted run `48919010263`
+on `8b84dea` passed the native Windows host suite, target-neutral Core runtime
+tests, live Named Pipe and Dashboard smokes, report validation, the full Core
+`scripts/check.sh`, all QEMU guest cases, and evidence uploads. This validates
+the development slice on native Windows; it does not close 2C because
+persistent process state and production authority remain open.
 The image path can still be replaced between verification and `CreateProcessW`,
 which accepts a path rather than the verified handle. This is development-only
 in-memory state; persistent storage and native production authority remain
