@@ -1,5 +1,11 @@
 # Windows host service boundary scaffold
 
+The [Windows acceptance plan](portable-core-delivery.md#windows-acceptance)
+separates the Dashboard exercise from service qualification and specifies
+workload concurrency, retention and recovery tests for the process manager.
+
+## Requirement and scope
+
 `platform/windows-host` is a Windows-target-only identity boundary for a
 connected Named Pipe handle. It obtains the client PID from the pipe, reads the
 client user SID while impersonating that pipe peer, reverts to the service

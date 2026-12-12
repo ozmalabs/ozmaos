@@ -1,5 +1,14 @@
 # Bounded reference-build plan: dashboard to recovered Core
 
+## 2C acceptance breakdown
+
+Use the [seven Windows milestones](portable-core-delivery.md#windows-acceptance)
+to track progress inside 2C. Retain the existing gate dependencies, including
+full 2C before full 3B. Earlier run notes below describe their original
+evidence. For restart denial and replay, consult the
+[current report validator](../scripts/validate-windows-native-report.py)
+and distinguish the tested Dashboard broker from the complete host service.
+
 ## Scope and execution rules
 
 Prove one narrow slice: a dashboard app with a compact status protocol and one

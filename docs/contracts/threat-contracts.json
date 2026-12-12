@@ -26,7 +26,7 @@
       "limitations": [
         "Development manifest and signer policy are not production authority. ABI 1.13 collaboration helpers, ABI 1.14 file-entry lookup/feed helpers, and ABI 1.15 snapshot helper bind operation numbers and request shapes; they do not create capabilities or operation grants, and host authorization remains required."
       ],
-      "normative_source_sha256": "ca57e80be3fe88e4e6353f897f0c48ffb0123d17907a69410bf41b6e52e7dc20"
+      "normative_source_sha256": "69231c7cc1ffd038f418e1f606b2a99924bc536794bb7693568b540838138e37"
     },
     {
       "id": "persistence-receipts",

@@ -47,6 +47,15 @@ Continue using provisional kernel and image inputs for transitive development.
 Do not let a missing production kernel, image, or authority block unrelated
 work, and keep each development result distinct from qualification.
 
+## Delivery sequence from the December 12 review
+
+Use the [portable Core delivery plan](portable-core-delivery.md) for 2C
+acceptance, runtime architecture, performance experiments and later expansion.
+The [engineering backlog](engineering-process.md#development-efficiency-backlog)
+covers validation and planning improvements. These are proposed work items
+within the existing priority rules. No ledger status or qualification changes
+follow from this review.
+
 ## Delivery priority and scope freeze (2026-12-12)
 
 The full OzmaOS completion objective remains active. To close gates reliably,

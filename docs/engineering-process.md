@@ -28,10 +28,8 @@ accepted.
 4. **Work-in-progress limit.** At most two gates may be actively worked at
    once. Everything else is `ready`, `blocked`, or explicitly paused. The
    ledger is not a list of everything that could be done.
-   The ledger currently carries many `in_progress` entries from the broad
-   phase. At the next checkpoint, triage them: `in_progress` means actively
-   being worked, not merely partially implemented. Move the rest to `ready`,
-   `blocked`, or a documented paused state.
+   Derive active work from the ledger at each checkpoint. Apply any tighter
+   limit in the current roadmap.
 5. **Review the failure log** at the start and end of a gate. Add an entry for
    every red CI run that required a fix.
 
@@ -124,6 +122,72 @@ Every red run that requires a fix gets an entry in
 [the failure log](failure-log.md): symptom, root cause, fix, and prevention.
 At gate closure, review the open patterns and update this process or the
 preflight.
+
+## Development efficiency backlog
+
+These changes are planned. Keep the existing preflight, full checks and
+hosted closure rules until replacement checks demonstrate equivalent coverage.
+
+### Make readiness computable
+
+At `c55b0af`, 86 ledger entries comprised 4 passed, 1 active, 80 ready and
+1 blocked. Of the ready entries, 72 had at least one unpassed prerequisite.
+Two passed entries also had open prerequisites. The active Windows gate
+depends on 1B, recorded as ready. Provisional development can be intentional.
+
+Version the ledger and validator together. Separate implementation and
+qualification status, development and qualification prerequisites, evidence
+level, provisional inputs, exceptions and acceptance tests. Migrate each
+existing dependency with owner review. Check missing IDs, cycles, WIP limits,
+required evidence and unsatisfied qualification dependencies. Test that a
+provisional input allows the intended development test while leaving the
+qualification blocked. Preserve historical results and their limitations.
+
+Generate active work, executable tasks, blockers, critical path, evidence
+coverage, contract impact and roadmap tables from the ledger and validated
+reports. Keep design rationale in architecture documents, decisions in short
+decision records and historical runs in immutable reports and release notes.
+Replace duplicate status paragraphs as generated views become available.
+A new engineer should find the current objective and next test in five minutes.
+
+### Reduce repeated CI work
+
+1. Cover `contracts/**`, `transport/**`, `.cargo/**` and `scripts/**` in both
+   push and PR triggers. Test path selection with single-file changes in
+   broker, transport and Cargo configuration. Always run a small required job.
+   Use dependency-aware selection for expensive jobs and full coverage when
+   impact is unknown. Check unstaged, staged and merge-base diffs for whitespace.
+2. Give the check orchestrator fast, unit, contracts, integration, guest and
+   full stages. Keep the current no-argument full command. Run family,
+   threat and mesh validation and selector suites once per input revision.
+   Preserve zero-match failures and ensure skipping local selectors cannot
+   skip full verification. Compare test inventories and timings before merging.
+3. Isolate shared process state, environment, port and filesystem fixtures.
+   Run independent tests concurrently and evaluate cargo-nextest grouping,
+   partitioning and timing. Report original failures even when retrying.
+
+| Proposed CI tier | Trigger | Initial time objective |
+|---|---|---|
+| Formatting, schemas and dependencies | Every change | Under 1 minute |
+| Affected unit and contract suites | Every PR | Under 5 minutes |
+| Native integration | Affected PRs | Under 10 minutes |
+| Reference QEMU | Relevant PRs and main | Under 20 minutes |
+| Full matrix and recovery | Nightly | Record baseline separately |
+| Qualification | Gate closure and release | All required evidence |
+
+Measure queue time, cold and warm cache duration, repeated tests and flaky
+failures. Review trends by commit before enforcing time budgets.
+
+### Reproducible tasks for engineers and agents
+
+Generate each task from its gate ID, contract revision, permitted scope,
+source paths, dependencies, prior evidence, acceptance commands, required
+failure cases, deferred claims and closure criteria. Proposed commands are
+`./scripts/task.py show <gate>`, `verify <gate>` and `evidence <gate>`.
+The first should explain the next executable step, the second run the named
+checks and the third collect provenance and limitations for review. Keep
+approval of qualification claims separate. Supporting tests, tooling and
+contract work must stay within the active gate and existing WIP rules.
 
 ## Checklist
 

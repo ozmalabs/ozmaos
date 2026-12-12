@@ -1,0 +1,168 @@
+# Portable Core delivery plan
+
+Reviewed OzmaOS `c55b0af` and SDK `0dfbc50` on 2026-12-12. The
+[roadmap](project-roadmap.md) controls sequencing and the
+[ledger](work-ledger.json) records status. This plan defines proposed
+acceptance tests and experiments. It closes no gates.
+
+The first demonstration is a Dashboard built from the same application source
+and public manifest for QEMU Core and Windows. Show who authenticated it,
+which services were granted, how settings survive restart, how logging behaves
+at quota and how the application recovers a lost reply.
+
+Retain Linux, Rust, immutable recoverable Core images, explicit build families,
+capability grants, desired and observed state, item-based storage and the C ABI.
+Continue provisional kernel development with separate qualification evidence.
+Keep native providers available independently of an OzmaOS installation.
+
+## Windows acceptance
+
+Track these checkpoints inside the single active 2C gate. Reuse existing
+evidence where its scope matches. Record the exact Windows edition and build,
+runner image, backend/API, provider revision, executable and fixture hashes,
+command, result, limitations and crash model. A hosted Windows runner establishes
+results for its recorded environment. Test Windows 11 separately if it differs.
+
+| Checkpoint | Evidence required |
+|---|---|
+| 2C.1 Identity and IPC | Exercise a live Named Pipe with authenticated process, instance and session. Deny substituted, stale and unauthorized peers before effects. |
+| 2C.2 Manifest | Validate the real Dashboard with the pinned public SDK, build both native targets and compare negotiated capabilities and limits. Exercise missing required, absent optional and incompatible versions. |
+| 2C.3 Settings | Commit and reopen durable state. Lose the reply, query and replay the same request after restart, conflict on changed content and deny another instance. Identify which component restarted. |
+| 2C.4 Logs and failures | Check record, byte and rate quotas, drop reporting, typed errors and explicit unavailable providers. |
+| 2C.5 Workloads | Exercise submit, get, stop, resource limits, child cleanup, concurrency and recovery through the authorized bridge. Record effective enforcement. |
+| 2C.6 OzmaFS | Reopen durable owner-scoped items and file entries. Check paging, stale cursors, authorization changes and interruption during writes. |
+| 2C.7 Service | Install, start, restart, recover and remove the composed service. Verify authority and storage survive the declared restart model and run the full provider suite. |
+
+Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
+and existing gate requirements visible until full closure. Keep compact
+transport tests separate. Dashboard fixture evidence cannot qualify production
+authority, physical power loss or the complete service.
+
+### Manifest migration
+
+The [internal parser](../core/ozmad/src/portable_app.rs) accepts a different
+shape from the SDK. At review time the public validator rejected the
+[Dashboard manifest](../apps/core-dashboard-cli/app-manifest.json). Use the
+[SDK migration matrix](https://github.com/ozmalabs/ozma-sdk/blob/86be6a6/docs/portable-app-roadmap.md)
+to move authoring to one public manifest. Keep platform deployment metadata in
+a reviewed, versioned envelope. Resolve the signed package index and digest
+semantics before claiming byte-identical authoring inputs across targets.
+
+In downstream CI, obtain the pinned SDK and run its validator against the
+actual app. Compare normalized fields through signing, admission and session
+negotiation. Reject lost quotas, ambiguous capability aliases, duplicate keys,
+altered target metadata and unsupported required semantics. Bind identity to
+host evidence. Run identical behavioral vectors on both hosts and retain
+per-case results, including typed denials. Keep SDK code independent of Core.
+
+Generate a compatibility report from full SDK revisions and individual profile,
+schema and fixture digests. Include package, ABI, service, provider and transport
+versions separately. Preserve the reviewed FS0 baseline at `292e4c2` until
+migration. Compare exact JSON number handling, pinned and following opens and
+stream gaps against `0dfbc50` before advancing that pin.
+
+### Workload responsiveness and recovery
+
+The [process manager](../platform/windows-host/src/workload_process.rs) holds
+shared state during image hashing, launch and termination waits. The process
+wait can be unbounded before the 30-second job drain. Records and replay
+receipts accumulate for the manager lifetime.
+
+1. Reserve the scoped request and revisions under a short lock. Serialize
+   conflicting work per workload and expose starting or stopping observations.
+2. Verify and launch or stop outside the global lock with a bounded deadline.
+   Preserve image verification, job containment and process identity checks.
+3. Commit against the reservation. Reconcile a timeout, crash or conflicting
+   revision against observed effects before allowing another launch.
+4. Define receipt age and capacity limits, terminal record collection and
+   handle release. Preserve retry safety after expiry and across provider
+   restart with durable reconciliation where promised.
+
+Delay one stop and hash a large image while reading another workload. Require
+the unrelated read to complete before releasing the delay. Race identical and
+conflicting retries, interrupt each phase and check for duplicate children,
+orphaned jobs, leaked handles and unbounded memory during repeated cycles.
+
+## Shared runtime architecture
+
+Extend [runtime services](../core/runtime-services) as a second provider
+needs each function. Avoid a bulk crate split. These are candidate boundaries.
+
+| Component | Shared responsibility |
+|---|---|
+| Contracts and runtime | Wire types, validation, negotiation, routing, errors and service composition |
+| Identity and policy | Session context, capability decisions and accounting using native evidence |
+| Receipts | Scoped request replay, revisions, conflicts and uncertain outcomes |
+| Workloads and storage | Desired state, observations, recovery and domain-specific guarantees |
+| Events | Scoped subscriptions, snapshots, resume and delivery limits |
+| ozmad and platform providers | Assembly, supervision, native identity, persistence and enforcement mechanisms |
+
+For settings, storage, leases, workloads and generations evaluate a common
+mutation context containing authenticated scope, operation, request ID, expected
+revision and normalized payload digest. Preserve each service's key scope.
+Test committed, replayed, conflict, denied, unavailable and uncertain outcomes.
+Commit transactional effects and receipts together where possible. External
+effects such as process creation require observation and reconciliation.
+
+Use snapshot plus cursor for workload, resource, storage, collaboration, app,
+mesh and health updates. Specify monotonic scope, bounded replay and queues,
+backpressure, explicit gaps, authorization on resume and delivery, and prompt
+revocation. Multiplex compatible watchers. Test slow consumers, reconnects
+and resnapshot after eviction without leaking another scope's changes.
+
+## Performance experiments
+
+These are starting hypotheses for reference hardware. Establish baselines
+before adopting regression limits. Record commit, build profile, hardware,
+OS, enabled providers, data set, concurrency, repetitions and latency
+distributions. Separate kernel, Core userspace, optional services and graphics.
+
+| Proposed measure | Embedded | Edge | Desktop/TV |
+|---|---:|---:|---:|
+| Idle Core userspace memory | 32 MiB | 128 MiB | 256 MiB |
+| Idle CPU | <1% | <1% | <1% |
+| Local broker p95 | 5 ms | 2 ms | 1 ms |
+| Idle connections sustained | 16 | 128 | 512 |
+| State recovery | 5 s | 5 s | 10 s |
+
+- Measure cold boot to usable broker, settings commit and recovery, launch
+  and stop, lookup and snapshot paging, subscription fan-out, mesh reconnect
+  and long-running memory and handle growth.
+- Compare equivalent operations over in-process simulation, Unix sockets,
+  Named Pipes, userspace networking and kernel transport where supported.
+  Track setup, concurrency, CPU, memory per connection, recovery and small
+  and large payload throughput. Keep required kernel QUIC qualification paths
+  intact. Use the measurements to prioritize further specialization.
+- Exercise OzmaFS at 1,000, 100,000 and one million items with background
+  indexing. Compare keyset paging, bounded snapshots, incremental indexing,
+  shared subscriptions, streamed content, deduplication, cache limits and
+  batching within declared durability guarantees. Report foreground impact.
+- Generate family dependency graphs and measure incremental image size and
+  runtime cost. Test minimal builds without desktop, Git graph, media,
+  collaboration, full search, unused workload backends or federation.
+
+## Sequence and expansion
+
+The time ranges are planning estimates contingent on available engineering
+capacity and host access. Advance on evidence.
+
+1. **Stabilize 2C, estimated 1–2 weeks.** Establish the manifest regression,
+   workload concurrency tests and baseline measurements. Take the
+   [CI and ledger improvements](engineering-process.md#development-efficiency-backlog)
+   in isolated changes under the roadmap's scope rules.
+2. **Portable integration, estimated 2–4 further weeks.** Join native settings,
+   receipt recovery, logs and shared handlers on both hosts. Publish the bounded
+   result, then finish remaining 2C service and provider work before full 3B.
+3. **Recovered Core.** Join startup and persistent state, interrupt an update,
+   demonstrate rollback and readback, retain reproducible images and reports.
+4. **Adoption.** Prioritize the Rust client, simulated developer runtime,
+   application inspector, diagnostics and unified packaging with the SDK.
+   Exercise macOS separately. Evaluate resource-aware placement, offline sync,
+   WASI workloads and distributed installation before larger desktop shell
+   and hardware investments. Select those investments using measured demand.
+
+For the first distributed demonstration use two physical machines and one
+application. Separate presentation from compute, place storage explicitly,
+disconnect one machine and demonstrate bounded local operation, reconnect,
+conflict handling and recovery. Later expand to a TV interface, workstation
+compute, home storage and edge resources, with independent capability grants.

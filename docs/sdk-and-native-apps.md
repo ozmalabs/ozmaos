@@ -1,5 +1,13 @@
 # OzmaOS SDK and native application contract
 
+## Portable contract alignment
+
+Follow the [SDK delivery plan](https://github.com/ozmalabs/ozma-sdk/blob/86be6a6/docs/portable-app-roadmap.md)
+and [Core integration plan](portable-core-delivery.md) for the proposed
+manifest migration and provider test matrix. The current internal manifest
+requires translation. Keep the existing SDK evidence pins until the migration
+has passed a reviewed compatibility check.
+
 ## Requirement
 
 OzmaOS capabilities that native applications are expected to use must be
