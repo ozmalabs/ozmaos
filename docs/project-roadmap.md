@@ -235,12 +235,15 @@ The current fix requires the per-service restricting-SID ACE and caller
 `WRITE_DAC` before process creation, then checks target access after the API
 returns. Run `48991567362` on `17de5d3` confirmed both restricting-SID ACEs
 read back successfully, but `CreateProcessWithTokenW` still returned Win32 5.
-The next diagnostic records the effective thread-token privilege and target
-access after a failed API call. Native confirmation and later
+Run `48992385967` on `e9c6e55` then confirmed the effective thread has no
+impersonation token and enabled `SeImpersonatePrivilege`; target access remained
+false with only the restricting-SID ACE. The current change grants and verifies
+both the virtual-service user SID and restricting SID and checks restricted
+target access before creation. Native confirmation and later
 restart/recovery/removal cases remain open; 2C stays `in_progress`. The
-per-service full-access ACE added to the
-inherited window station and desktop is currently persistent; define and verify
-its lifetime/cleanup policy before closing 2C.
+per-service full-access ACEs added to the inherited window station and desktop
+are currently persistent; define and verify their lifetime/cleanup policy
+before closing 2C.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.

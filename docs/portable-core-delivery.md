@@ -236,16 +236,17 @@ those rights present. The caller's `SeImpersonatePrivilege` was enabled, and the
 target remained a restricted primary token in session 0. A remaining documented
 boundary is `CreateProcessWithTokenW`'s NULL `lpDesktop` behavior: it adds user
 permission to the inherited window station and desktop. Require the exact
-service-specific restricting-SID ACE and caller `WRITE_DAC` before calling it,
+virtual-service user SID and service-specific restricting-SID ACE, caller
+`WRITE_DAC`, and a passing restricted-token access check before calling it,
 then verify target-token access after the API returns; terminate the suspended
 child if the post-creation check fails. The current diagnostic increment checks
 target-token read/execute on the image and traversal on the launch directories,
 and records caller `SeIncreaseQuotaPrivilege`. Do not grant BUILTIN Users broad
 access to shared window-station objects or demand target `GENERIC_ALL` before
 the API has applied its documented user ACE. The current helper adds the
-service-specific ACE to the inherited station and desktop and does not restore
-their prior DACLs; the lifetime and cleanup policy for those shared-object ACEs
-remains an open 2C security item.
+virtual-service user and service-specific restricting-SID ACEs to the inherited
+station and desktop and does not restore their prior DACLs; their lifetime and
+cleanup policy remains an open 2C security item.
 
 Run `48979894855` on `5e92896` confirmed that the restricted token passes
 positive image read/execute and launch-directory checks, yet

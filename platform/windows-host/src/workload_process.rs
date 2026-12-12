@@ -3655,9 +3655,12 @@ fn create_contained_suspended(
         observe(&format!(
             "process:create:token-state:caller-seimpersonate={caller_privilege:?}:caller-thread-token-present={caller_thread_token_present}:caller-effective-seimpersonate={caller_thread_seimpersonate:?}:caller-seincreasequota={caller_quota_privilege:?}:target-type={target_type:?}:target-session={target_session:?}:target-restricted={target_restricted}"
         ));
-        if let Err(error) =
-            grant_workload_sid_to_inherited_window_objects(&token.restricting_sid, observe)
-        {
+        let user_sid = token_user_sid(token.handle())?;
+        if let Err(error) = grant_workload_sid_to_inherited_window_objects(
+            &user_sid,
+            &token.restricting_sid,
+            observe,
+        ) {
             observe(&format!(
                 "process:create:workload-window-sid-grant:error:{error:?}"
             ));
@@ -3669,6 +3672,10 @@ fn create_contained_suspended(
         // WRITE_DAC authority; target GENERIC_ALL is checked after the API
         // applies its documented user ACE.
         observe("process:create:window-object-access:preflight-ready");
+        if !observe_window_object_process_access(token.handle(), &token.restricting_sid, observe) {
+            observe("process:create:window-object-access:preflight-denied");
+            return Err(BrokerFault::Denied);
+        }
         unsafe {
             CreateProcessWithTokenW(
                 token.handle(),
@@ -3781,6 +3788,7 @@ fn observe_window_object_process_access(
 }
 
 fn grant_workload_sid_to_inherited_window_objects(
+    user_sid: &[u8],
     restricting_sid: &WorkloadRestrictingSid,
     observe: &mut impl FnMut(&str),
 ) -> Result<(), BrokerFault> {
@@ -3794,6 +3802,7 @@ fn grant_workload_sid_to_inherited_window_objects(
         station.0,
         "window-station",
         0x000f_016f,
+        user_sid,
         restricting_sid,
         observe,
     )?;
@@ -3804,7 +3813,14 @@ fn grant_workload_sid_to_inherited_window_objects(
         return Err(BrokerFault::Denied);
     }
     let desktop = open_user_object_for_security(inherited_desktop, true, "desktop")?;
-    grant_workload_sid_to_user_object(desktop.0, "desktop", 0x000f_01ff, restricting_sid, observe)?;
+    grant_workload_sid_to_user_object(
+        desktop.0,
+        "desktop",
+        0x000f_01ff,
+        user_sid,
+        restricting_sid,
+        observe,
+    )?;
     Ok(())
 }
 
@@ -3877,6 +3893,7 @@ fn grant_workload_sid_to_user_object(
     object: HANDLE,
     label: &str,
     generic_all_mapping: u32,
+    user_sid: &[u8],
     restricting_sid: &WorkloadRestrictingSid,
     observe: &mut impl FnMut(&str),
 ) -> Result<(), BrokerFault> {
@@ -3897,8 +3914,23 @@ fn grant_workload_sid_to_user_object(
         label,
     )?;
 
-    let mut new_dacl = null_mut();
-    if !dacl_has_workload_sid_allow(dacl, restricting_sid, generic_all_mapping)? {
+    let mut entries = Vec::new();
+    if !dacl_has_sid_allow(dacl, user_sid, generic_all_mapping)? {
+        let trustee = TRUSTEE_W {
+            pMultipleTrustee: null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: user_sid.as_ptr().cast_mut().cast(),
+        };
+        entries.push(EXPLICIT_ACCESS_W {
+            grfAccessPermissions: generic_all_mapping,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: 0,
+            Trustee: trustee,
+        });
+    }
+    if !dacl_has_sid_allow(dacl, restricting_sid.as_bytes(), generic_all_mapping)? {
         let trustee = TRUSTEE_W {
             pMultipleTrustee: null_mut(),
             MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
@@ -3906,13 +3938,18 @@ fn grant_workload_sid_to_user_object(
             TrusteeType: TRUSTEE_IS_UNKNOWN,
             ptstrName: restricting_sid.as_ptr().cast(),
         };
-        let entry = EXPLICIT_ACCESS_W {
+        entries.push(EXPLICIT_ACCESS_W {
             grfAccessPermissions: generic_all_mapping,
             grfAccessMode: GRANT_ACCESS,
             grfInheritance: 0,
             Trustee: trustee,
+        });
+    }
+    let mut new_dacl = null_mut();
+    if !entries.is_empty() {
+        let status = unsafe {
+            SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), dacl, &mut new_dacl)
         };
-        let status = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut new_dacl) };
         if status != 0 || new_dacl.is_null() {
             if !new_dacl.is_null() {
                 unsafe { LocalFree(new_dacl.cast()) };
@@ -3940,10 +3977,17 @@ fn grant_workload_sid_to_user_object(
         }
     }
 
-    // Re-open the object security descriptor and require an explicit allow ACE
-    // for this exact private SID with all launch-required rights.
+    // Re-open the descriptor and require both the unique virtual-service user
+    // SID and the private workload restricting SID to have launch rights. A
+    // restricted-token access check must pass for both SID sets.
     let (_readback_descriptor, readback_dacl) = get_user_object_security_descriptor(object, label)?;
-    if !dacl_has_workload_sid_allow(readback_dacl, restricting_sid, generic_all_mapping)? {
+    if !dacl_has_sid_allow(readback_dacl, user_sid, generic_all_mapping)?
+        || !dacl_has_sid_allow(
+            readback_dacl,
+            restricting_sid.as_bytes(),
+            generic_all_mapping,
+        )?
+    {
         observe(&format!(
             "process:create:{label}:restricted-sid-acl-readback=missing"
         ));
@@ -4003,9 +4047,9 @@ fn get_user_object_security_descriptor(
     Ok((LocalSecurityDescriptor(descriptor), dacl))
 }
 
-fn dacl_has_workload_sid_allow(
+fn dacl_has_sid_allow(
     dacl: *mut ACL,
-    restricting_sid: &WorkloadRestrictingSid,
+    expected_sid: &[u8],
     required_mask: u32,
 ) -> Result<bool, BrokerFault> {
     let mut information = ACL_SIZE_INFORMATION {
@@ -4043,13 +4087,23 @@ fn dacl_has_workload_sid_allow(
         if unsafe { IsValidSid(sid) } == 0 {
             return Err(BrokerFault::Denied);
         }
-        if ace.Mask & required_mask == required_mask
-            && copied_sid(sid)? == restricting_sid.as_bytes()
-        {
+        if ace.Mask & required_mask == required_mask && copied_sid(sid)? == expected_sid {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn token_user_sid(token: HANDLE) -> Result<Vec<u8>, BrokerFault> {
+    let information = token_information(token, TokenUser)?;
+    if information.byte_len < size_of::<TOKEN_USER>() {
+        return Err(BrokerFault::Denied);
+    }
+    let user = unsafe { &*information.words.as_ptr().cast::<TOKEN_USER>() };
+    if user.User.Sid.is_null() || unsafe { IsValidSid(user.User.Sid) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    copied_sid(user.User.Sid)
 }
 
 fn open_current_impersonation_token() -> Result<OwnedHandle, BrokerFault> {
