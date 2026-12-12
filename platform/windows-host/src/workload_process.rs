@@ -212,16 +212,28 @@ impl TrustedLaunchRoot {
         let mut handles = Vec::with_capacity(candidates.len());
         let mut final_root = None;
         for (index, candidate) in candidates.iter().enumerate() {
+            let context = candidate.to_string_lossy().into_owned();
+            #[cfg(test)]
+            eprintln!("launch root component: opening {context}");
             let handle = open_directory_component(candidate)?;
             validate_directory_handle(
                 handle.0,
                 index + 1 == candidates.len(),
                 index + 1 == candidates.len(),
+                &context,
             )?;
-            let final_path = final_path_for_handle(handle.0)?;
+            let final_path = final_path_for_handle(handle.0).map_err(|error| {
+                #[cfg(test)]
+                eprintln!("launch root component {context}: final-path query failed: {error:?}");
+                error
+            })?;
             if !same_windows_path(candidate, &final_path) {
+                #[cfg(test)]
+                eprintln!("launch root component {context}: final path mismatch: {final_path:?}");
                 return Err(BrokerFault::Denied);
             }
+            #[cfg(test)]
+            eprintln!("launch root component {context}: file info, ACL, and final path accepted");
             if index + 1 == candidates.len() {
                 final_root = Some(final_path);
             }
@@ -230,11 +242,15 @@ impl TrustedLaunchRoot {
         let path = final_root.ok_or(BrokerFault::Denied)?;
         let normalized = windows_path_units(&path);
         if normalized.len() < 3 {
+            #[cfg(test)]
+            eprintln!("launch root final path too short: {path:?}");
             return Err(BrokerFault::Denied);
         }
         let drive_letter = (b'a' as u16..=b'z' as u16).contains(&normalized[0])
             || (b'A' as u16..=b'Z' as u16).contains(&normalized[0]);
         if !drive_letter || normalized[1] != b':' as u16 || normalized[2] != b'\\' as u16 {
+            #[cfg(test)]
+            eprintln!("launch root is not a local drive path: {path:?}");
             return Err(BrokerFault::Denied);
         }
         Ok(Self {
@@ -261,9 +277,19 @@ impl TrustedLaunchRoot {
             .ok_or(BrokerFault::Denied)?;
         for (index, handle) in self._components.iter().enumerate() {
             let is_root = index == last;
-            validate_directory_handle(handle.0, is_root, is_root)?;
-            if is_root && !same_windows_path(&self.path, &final_path_for_handle(handle.0)?) {
-                return Err(BrokerFault::Denied);
+            let context = format!("{} (retained component {index})", self.path.display());
+            validate_directory_handle(handle.0, is_root, is_root, &context)?;
+            if is_root {
+                let final_path = final_path_for_handle(handle.0).map_err(|error| {
+                    #[cfg(test)]
+                    eprintln!("launch root {context}: final-path query failed: {error:?}");
+                    error
+                })?;
+                if !same_windows_path(&self.path, &final_path) {
+                    #[cfg(test)]
+                    eprintln!("launch root {context}: final path mismatch: {final_path:?}");
+                    return Err(BrokerFault::Denied);
+                }
             }
         }
         Ok(())
@@ -535,7 +561,8 @@ fn open_directory_component(path: &Path) -> Result<OwnedHandle, BrokerFault> {
         )
     };
     if handle.is_null() || handle == -1isize as HANDLE {
-        return Err(last_error());
+        let context = format!("CreateFileW directory {}", path.display());
+        return Err(win32_failure(&context));
     }
     Ok(OwnedHandle(handle))
 }
@@ -544,15 +571,26 @@ fn validate_directory_handle(
     handle: HANDLE,
     strict_content: bool,
     configured_root: bool,
+    context: &str,
 ) -> Result<(), BrokerFault> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
-    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0
-        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        let error = unsafe { GetLastError() };
+        #[cfg(test)]
+        eprintln!("launch directory {context}: GetFileInformationByHandle failed Win32={error}");
+        return Err(map_win32_error(error));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
         || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
     {
+        #[cfg(test)]
+        eprintln!(
+            "launch directory {context}: rejected attributes={:#010x}",
+            info.dwFileAttributes
+        );
         return Err(BrokerFault::Denied);
     }
-    validate_handle_security(handle, true, strict_content, configured_root)
+    validate_handle_security(handle, true, strict_content, configured_root, context)
 }
 
 fn validate_handle_security(
@@ -560,6 +598,7 @@ fn validate_handle_security(
     directory: bool,
     strict_content: bool,
     configured_root: bool,
+    context: &str,
 ) -> Result<(), BrokerFault> {
     let mut owner = null_mut();
     let mut dacl = null_mut();
@@ -577,6 +616,11 @@ fn validate_handle_security(
         )
     };
     if status != 0 || descriptor.is_null() {
+        #[cfg(test)]
+        eprintln!(
+            "launch object {context}: GetSecurityInfo failed status={status}, descriptor_null={}",
+            descriptor.is_null()
+        );
         return Err(BrokerFault::Denied);
     }
     struct Descriptor(*mut core::ffi::c_void);
@@ -593,34 +637,52 @@ fn validate_handle_security(
         || dacl.is_null()
         || unsafe { IsValidAcl(dacl) } == 0
     {
+        #[cfg(test)]
+        eprintln!(
+            "launch object {context}: invalid security descriptor (owner_null={}, dacl_null={})",
+            owner.is_null(),
+            dacl.is_null()
+        );
         return Err(BrokerFault::Denied);
     }
     let owner_sid = copied_sid(owner)?;
     if configured_root && owner_sid != SYSTEM_SID && owner_sid != TRUSTED_INSTALLER_SID {
+        #[cfg(test)]
+        eprintln!("launch root {context}: rejected owner SID {owner_sid:02x?}");
         return Err(BrokerFault::Denied);
     }
     let mut present = 0;
     let mut descriptor_dacl = null_mut();
     let mut defaulted = 0;
-    if unsafe {
+    let dacl_success = unsafe {
         GetSecurityDescriptorDacl(
             descriptor,
             &mut present,
             &mut descriptor_dacl,
             &mut defaulted,
         )
-    } == 0
-        || present == 0
-        || descriptor_dacl.is_null()
-    {
+    };
+    if dacl_success == 0 || present == 0 || descriptor_dacl.is_null() {
+        #[cfg(test)]
+        eprintln!(
+            "launch object {context}: missing DACL (api_success={}, present={present}, dacl_null={})",
+            dacl_success != 0,
+            descriptor_dacl.is_null()
+        );
         return Err(BrokerFault::Denied);
     }
-    validate_no_untrusted_mutation_aces(descriptor_dacl, directory, strict_content)?;
+    validate_no_untrusted_mutation_aces(descriptor_dacl, directory, strict_content, context)?;
     let mut control = 0u16;
     let mut revision = 0u32;
-    if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0
-        || (configured_root && control & SE_DACL_PROTECTED == 0)
-    {
+    let control_success =
+        unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) };
+    if control_success == 0 || (configured_root && control & SE_DACL_PROTECTED == 0) {
+        #[cfg(test)]
+        eprintln!(
+            "launch object {context}: invalid DACL protection success={}, control={control:#06x}, revision={revision}, configured_root={configured_root}, win32={}",
+            control_success != 0,
+            if control_success == 0 { unsafe { GetLastError() } } else { 0 }
+        );
         return Err(BrokerFault::Denied);
     }
 
@@ -638,7 +700,7 @@ fn validate_handle_security(
         }
         rights.push(FILE_DELETE_CHILD);
         for right in rights {
-            check_access_denied(descriptor, token.0, &mapping, right)?;
+            check_access_denied(descriptor, token.0, &mapping, right, context)?;
         }
     } else {
         for right in [
@@ -650,7 +712,7 @@ fn validate_handle_security(
             WRITE_DAC,
             WRITE_OWNER,
         ] {
-            check_access_denied(descriptor, token.0, &mapping, right)?;
+            check_access_denied(descriptor, token.0, &mapping, right, context)?;
         }
     }
     Ok(())
@@ -661,12 +723,13 @@ fn check_access_denied(
     token: HANDLE,
     mapping: &GENERIC_MAPPING,
     desired: u32,
+    _context: &str,
 ) -> Result<(), BrokerFault> {
     let mut privilege_storage = [0u64; 64];
     let mut privilege_length = size_of_val(&privilege_storage) as u32;
     let mut granted = 0;
     let mut allowed = 0;
-    if unsafe {
+    let success = unsafe {
         AccessCheck(
             descriptor,
             token,
@@ -677,9 +740,19 @@ fn check_access_denied(
             &mut granted,
             &mut allowed,
         )
-    } == 0
-        || allowed != 0
-    {
+    };
+    let _error = if success == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    #[cfg(test)]
+    eprintln!(
+        "launch AccessCheck object={_context} desired={desired:#010x} success={} win32={_error} granted={granted:#010x} allowed={allowed} privilege_buffer_capacity={} privilege_buffer_result={privilege_length}",
+        success != 0,
+        size_of_val(&privilege_storage)
+    );
+    if success == 0 || allowed != 0 {
         return Err(BrokerFault::Denied);
     }
     Ok(())
@@ -689,22 +762,28 @@ fn validate_no_untrusted_mutation_aces(
     dacl: *mut ACL,
     directory: bool,
     strict_content: bool,
+    _context: &str,
 ) -> Result<(), BrokerFault> {
     let mut stats = ACL_SIZE_INFORMATION {
         AceCount: 0,
         AclBytesInUse: 0,
         AclBytesFree: 0,
     };
-    if unsafe {
+    let acl_info_success = unsafe {
         GetAclInformation(
             dacl,
             (&mut stats as *mut ACL_SIZE_INFORMATION).cast(),
             size_of::<ACL_SIZE_INFORMATION>() as u32,
             AclSizeInformation,
         )
-    } == 0
-        || stats.AceCount > 4096
-    {
+    };
+    if acl_info_success == 0 || stats.AceCount > 4096 {
+        #[cfg(test)]
+        eprintln!(
+            "launch object {_context}: GetAclInformation failed success={}, ace_count={}",
+            acl_info_success != 0,
+            stats.AceCount
+        );
         return Err(BrokerFault::Denied);
     }
     let mut mutation = DELETE | WRITE_DAC | WRITE_OWNER | 0x1000_0000; // GENERIC_ALL
@@ -723,6 +802,8 @@ fn validate_no_untrusted_mutation_aces(
     for index in 0..stats.AceCount {
         let mut raw = null_mut();
         if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
+            #[cfg(test)]
+            eprintln!("launch object {_context}: GetAce({index}) failed");
             return Err(BrokerFault::Denied);
         }
         let header = unsafe { &*raw.cast::<ACE_HEADER>() };
@@ -730,6 +811,10 @@ fn validate_no_untrusted_mutation_aces(
             let ace_size = usize::from(header.AceSize);
             let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
             if ace_size < sid_offset + 8 {
+                #[cfg(test)]
+                eprintln!(
+                    "launch object {_context}: allow ACE {index} is truncated (ace_size={ace_size})"
+                );
                 return Err(BrokerFault::Denied);
             }
             let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
@@ -742,16 +827,33 @@ fn validate_no_untrusted_mutation_aces(
             let subauthorities = unsafe { *sid.cast::<u8>().add(1) } as usize;
             let sid_size = 8usize.saturating_add(subauthorities.saturating_mul(size_of::<u32>()));
             if sid_size > ace_size - sid_offset || unsafe { IsValidSid(sid) } == 0 {
+                #[cfg(test)]
+                eprintln!(
+                    "launch object {_context}: allow ACE {index} has invalid SID (ace_size={ace_size}, sid_size={sid_size})"
+                );
                 return Err(BrokerFault::Denied);
             }
             let sid = copied_sid(sid)?;
             if sid != SYSTEM_SID && sid != ADMINISTRATORS_SID && sid != TRUSTED_INSTALLER_SID {
+                #[cfg(test)]
+                eprintln!(
+                    "launch object {_context}: untrusted allow ACE {index} grants mutation mask={:#010x} flags={:#04x} SID={sid:02x?} mutation_mask={mutation:#010x}",
+                    ace.Mask,
+                    header.AceFlags
+                );
                 return Err(BrokerFault::Denied);
             }
         } else if header.AceType != 1 {
             // Only standard allow and deny ACEs are understood here. Reject
             // object, callback, audit, mandatory-label, and other ACE forms
             // rather than risk missing a conditional or object-scoped grant.
+            #[cfg(test)]
+            eprintln!(
+                "launch object {_context}: unsupported ACE type={} index={index} flags={:#04x} size={}",
+                header.AceType,
+                header.AceFlags,
+                header.AceSize
+            );
             return Err(BrokerFault::Denied);
         }
     }
@@ -769,7 +871,21 @@ fn final_path_for_handle(handle: HANDLE) -> Result<PathBuf, BrokerFault> {
         )
     };
     if count == 0 || count as usize >= wide.len() {
-        return Err(BrokerFault::Denied);
+        let error = if count == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        #[cfg(test)]
+        eprintln!(
+            "GetFinalPathNameByHandleW failed: returned={count}, buffer_capacity={}",
+            wide.len()
+        );
+        return Err(if error == 0 {
+            BrokerFault::Denied
+        } else {
+            map_win32_error(error)
+        });
     }
     wide.truncate(count as usize);
     Ok(PathBuf::from(OsString::from_wide(&wide)))
@@ -2809,7 +2925,8 @@ fn verify_image_digest(
         return Err(BrokerFault::Denied);
     }
     if !root.test_acl_bypass() {
-        validate_handle_security(raw, false, false, false)?;
+        let context = launch.image.to_string_lossy();
+        validate_handle_security(raw, false, false, false, &context)?;
     }
     #[cfg(test)]
     if let Some(gate) = gate {
@@ -2859,7 +2976,8 @@ fn protect_directory_tree(
             current.push(part);
             let handle = open_directory_component(&current)?;
             if !root.test_acl_bypass() {
-                validate_directory_handle(handle.0, true, false)?;
+                let context = current.to_string_lossy();
+                validate_directory_handle(handle.0, true, false, &context)?;
             } else {
                 let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
                 if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0
@@ -3581,7 +3699,7 @@ mod tests {
         );
         assert_ne!(present, 0);
         assert_eq!(
-            validate_no_untrusted_mutation_aces(dacl, true, true),
+            validate_no_untrusted_mutation_aces(dacl, true, true, "broad-write test fixture"),
             Err(BrokerFault::Denied)
         );
     }
@@ -3618,7 +3736,12 @@ mod tests {
             assert!(!raw.is_null());
             unsafe { (*raw.cast::<ACE_HEADER>()).AceType = ace_type };
             assert_eq!(
-                validate_no_untrusted_mutation_aces(dacl, true, true),
+                validate_no_untrusted_mutation_aces(
+                    dacl,
+                    true,
+                    true,
+                    "unsupported-ACE test fixture"
+                ),
                 Err(BrokerFault::Denied),
                 "ACE form {ace_type} was accepted without decoding"
             );
@@ -3685,7 +3808,7 @@ mod tests {
             }
         };
         assert_eq!(
-            validate_directory_handle(handle.0, true, false),
+            validate_directory_handle(handle.0, true, false, "directory-reparse test fixture"),
             Err(BrokerFault::Denied)
         );
         let _ = std::fs::remove_dir_all(&base);

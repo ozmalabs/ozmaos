@@ -130,6 +130,11 @@ The current fix passes the API's required byte length and grants only directory
 mask `0x00000002` during fixture setup. Focused Wine checks pass; native Windows
 validation remains pending.
 
+Hosted run `48956690522` confirms those token and settings ACL paths now pass,
+but safe launch-root construction still returns `Denied`, leaving 22 workload
+tests failed. Per-component ACL, path, and AccessCheck diagnostics are being
+added for the next native rerun.
+
 1. Reserve the scoped request and revisions under a short lock. Serialize
    conflicting work per workload and expose starting or stopping observations.
 2. Verify and launch or stop outside the global lock with a bounded deadline.

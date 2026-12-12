@@ -262,6 +262,13 @@ query passed an 8-byte padded capacity for a 4-byte elevation record, and SDDL
 the exact required token-information length and uses the exact directory
 add-file mask; focused Wine checks pass, with native rerun pending.
 
+Run `48956690522` on `f918d02` verified the standard-user token policy,
+elevation query, duplication, settings ACL fixture, and explicit unsafe,
+untrusted, and reparse denials. Safe trusted-root construction still returns
+Denied and causes 22 workload tests to fail. The current diagnostic increment
+logs each component, DACL/ACE, path comparison, and AccessCheck right for the
+next native rerun; see the failure log.
+
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
    observation-to-admission path and enrollment-to-membership bridge, bounded
