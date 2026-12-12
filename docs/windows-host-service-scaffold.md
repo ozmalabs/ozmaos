@@ -69,6 +69,16 @@ provides a bounded serving entry point for `CoreServicesRuntimeBridge`; it does
 not install or supervise a Windows Service Control Manager service, define
 restart recovery, or qualify durable OzmaFS storage.
 
+`CoreServicesRuntimeBridge::open_sqlite_with_native_workloads` now opens the
+settings database and workload journal as separate service-owned stores,
+attaches `WindowsWorkloadProcessManager`, and rejects a registry without a
+validated `TrustedLaunchRoot`. It also rejects identical database paths. A
+focused Windows host test covers valid composition and both configuration
+denials. This connects the durable workload manager to the live Core bridge;
+the signed session authority and pipe security policy remain explicit caller
+inputs. Restart recovery, native service installation, and full provider
+composition are still open.
+
 `CanonicalRuntimeBridge` is the explicit Core integration seam. A host adapter
 binds its associated types to Core's `RuntimeContext` and `BrokerRequest`,
 constructs the canonical request from the authorized session, original request

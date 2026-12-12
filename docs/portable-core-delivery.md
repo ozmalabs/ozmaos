@@ -127,13 +127,17 @@ report validation. The full Core/QEMU job remains in progress. This confirms
 the current native launch-root checks; it does not close 2C.5 or the broader
 2C service, recovery, OzmaFS, and lifecycle requirements.
 
-The next service-composition increment adds `serve_core_runtime_listener_until`
+The current service-composition increment adds `serve_core_runtime_listener_until`
 to carry the authorized session and original request values through a
 `CanonicalRuntimeBridge` for each sequential listener request. It shares its
 dispatch path with the one-connection bridge and has a focused forwarding test.
-This is a bounded Core-serving entry point; native SCM installation, restart
-recovery, durable OzmaFS, and full 2C acceptance remain open. Cross-target
-compilation and the native Windows rerun are pending for this increment.
+`CoreServicesRuntimeBridge::open_sqlite_with_native_workloads` now opens
+separate durable settings and workload databases, attaches the Windows
+workload manager, and requires a configured `TrustedLaunchRoot`. The focused
+composition test passes under Wine, and Windows cross-target library and test
+harness compilation pass. This is a bounded Core-serving entry point; native
+SCM installation, restart recovery, durable OzmaFS, and full 2C acceptance
+remain open. Hosted native validation of the composition is pending.
 
 Hosted run `48954032290` found a primary-versus-impersonation token query error
 and a settings ACL test fixture that relied on Administrator bypass. Both are

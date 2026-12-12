@@ -1017,7 +1017,7 @@ fn final_path_for_handle(handle: HANDLE) -> Result<PathBuf, BrokerFault> {
     Ok(PathBuf::from(OsString::from_wide(&wide)))
 }
 
-fn same_windows_path(left: &Path, right: &Path) -> bool {
+pub(super) fn same_windows_path(left: &Path, right: &Path) -> bool {
     let left = trim_windows_trailing_separator(windows_path_units(left));
     let right = trim_windows_trailing_separator(windows_path_units(right));
     ordinal_windows_equal(&left, &right)
@@ -1041,6 +1041,10 @@ impl NativeProcessLaunchRegistry {
         let mut registry = Self::new(entries);
         registry.trusted_root = Some(root);
         registry
+    }
+
+    pub fn has_trusted_root(&self) -> bool {
+        self.trusted_root.is_some()
     }
 
     pub fn insert(&mut self, artifact_digest: String, launch: NativeProcessLaunch) {

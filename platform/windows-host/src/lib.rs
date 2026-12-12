@@ -3317,6 +3317,50 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn windows_core_sqlite_composition_opens_both_stores_and_requires_launch_root() {
+        let settings = TestDatabase::new();
+        let workload = TestDatabase::new();
+        let health = HealthSnapshot {
+            supervisor_generation: 1,
+            desired_workloads: 0,
+            workload_backend: "native_process_development".into(),
+        };
+
+        assert!(matches!(
+            CoreServicesRuntimeBridge::open_sqlite_with_native_workloads(
+                settings.path(),
+                workload.path(),
+                health.clone(),
+                NativeProcessLaunchRegistry::new([]),
+            ),
+            Err(CoreServicesOpenError::MissingTrustedLaunchRoot)
+        ));
+
+        let registry = NativeProcessLaunchRegistry::with_trusted_root(
+            workload_process::configured_test_launch_root(),
+            [],
+        );
+        assert!(matches!(
+            CoreServicesRuntimeBridge::open_sqlite_with_native_workloads(
+                settings.path(),
+                settings.path(),
+                health.clone(),
+                registry.clone(),
+            ),
+            Err(CoreServicesOpenError::SharedSettingsAndWorkloadDatabase)
+        ));
+
+        let bridge = CoreServicesRuntimeBridge::open_sqlite_with_native_workloads(
+            settings.path(),
+            workload.path(),
+            health,
+            registry,
+        )
+        .expect("open the settings and workload stores as one Core composition");
+        drop(bridge);
+    }
+
+    #[test]
     fn signed_named_pipe_workload_submit_get_stop_uses_host_owned_launch_record() {
         let database = TestDatabase::new();
         let (launch, digest) = development_ping_launch();
@@ -4992,6 +5036,14 @@ pub struct CoreServicesRuntimeBridge<B, F = UnavailableFileEntryReadProvider> {
     workload_lifecycle_factory: Option<Box<dyn WindowsWorkloadLifecycleProviderFactory>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreServicesOpenError {
+    MissingTrustedLaunchRoot,
+    SharedSettingsAndWorkloadDatabase,
+    Settings(PrivateSettingsBackendError),
+    WorkloadJournal(PipeBrokerFault),
+}
+
 impl<B> CoreServicesRuntimeBridge<B, UnavailableFileEntryReadProvider> {
     pub fn new(settings: B, health: HealthSnapshot) -> Self {
         Self {
@@ -5057,6 +5109,35 @@ impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, UnavailableFileEntr
             workload_get_factory: None,
             workload_lifecycle_factory: None,
         })
+    }
+
+    /// Open one Windows Core composition with durable settings and workload
+    /// state. The paths are trusted service configuration, and the workload
+    /// registry must carry a previously validated TrustedLaunchRoot. Each
+    /// database gets its own writer guard and must be stored at a different
+    /// path. The returned bridge is ready for
+    /// `serve_core_runtime_listener_until` with the host's authenticated
+    /// catalog authority and pipe security policy.
+    pub fn open_sqlite_with_native_workloads(
+        settings_database_path: impl AsRef<Path>,
+        workload_database_path: impl AsRef<Path>,
+        health: HealthSnapshot,
+        registry: NativeProcessLaunchRegistry,
+    ) -> Result<Self, CoreServicesOpenError> {
+        if !registry.has_trusted_root() {
+            return Err(CoreServicesOpenError::MissingTrustedLaunchRoot);
+        }
+        if workload_process::same_windows_path(
+            settings_database_path.as_ref(),
+            workload_database_path.as_ref(),
+        ) {
+            return Err(CoreServicesOpenError::SharedSettingsAndWorkloadDatabase);
+        }
+        let manager = WindowsWorkloadProcessManager::open_sqlite(workload_database_path, registry)
+            .map_err(CoreServicesOpenError::WorkloadJournal)?;
+        let bridge = Self::open_sqlite(settings_database_path, health)
+            .map_err(CoreServicesOpenError::Settings)?;
+        Ok(bridge.with_workload_lifecycle_provider_factory(manager))
     }
 }
 

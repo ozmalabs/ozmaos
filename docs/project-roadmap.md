@@ -254,10 +254,14 @@ image/parent replacement while handles remain open. The Windows GNU test
 harness compiles, focused privilege-policy and DACL-form tests pass under Wine,
 and the full local `scripts/check.sh` passes. Wine permits
 the parent-directory rename and cannot exercise the hosted ACL/reparse fixture;
-the standard-user native Windows run is required for those results. The host
-crate still has no composed Windows service that configures this root, and
-2C.5 recovery, 2C.6 durable OzmaFS, and 2C.7 service lifecycle remain open.
-This is development evidence and does not change 2C status.
+hosted run `48959127957` on `87c5d43` passed the native standard-user host
+boundary suite, including the previously failing trusted-root workload tests.
+The bridge now has a bounded listener entry point and a composition constructor
+that opens separate SQLite settings/workload stores and requires a configured
+trusted root. The new constructor is locally tested; native hosted validation
+is pending. Workload recovery, durable OzmaFS, SCM install/restart/removal, and
+full 2C acceptance remain open. These are development results and do not
+change 2C status.
 
 Hosted run `48954032290` on `bcdff93` exposed two native standard-user test
 assumptions, now corrected locally: elevation is queried on the primary process
