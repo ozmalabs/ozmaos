@@ -11,6 +11,7 @@ use ozmaos_session_contracts::AppSessionContext;
 use serde_json::{json, Value};
 
 pub mod file_entry_broker;
+pub mod item_store;
 pub mod status_broker;
 pub mod status_profile;
 pub mod workload_get;
@@ -20,6 +21,11 @@ pub use file_entry_broker::{
     CoreFileEntryReadHandler, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
     FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor, FileEntrySnapshotPage,
     MAX_FILE_ENTRY_PAGE,
+};
+pub use item_store::{
+    CoreItemStoreHandler, ItemGetRequest, ItemGetResponse, ItemPutOutcome, ItemPutReceipt,
+    ItemPutRequest, ItemStoreProvider, StoredItem, ITEM_GET_CAPABILITY, ITEM_PUT_CAPABILITY,
+    MAX_BROKER_ITEM_BYTES,
 };
 pub use status_broker::{StatusProfileBrokerService, StatusReadPolicy, StatusSnapshot};
 pub use status_profile::{DecodeError, IndicatorFlags};
@@ -147,14 +153,15 @@ impl RequestHandler<AuthorizedRequestContext<AppSessionContext>> for CoreHealthH
 }
 
 /// Fail-closed Core composition for hosts that cannot build the Linux-oriented
-/// `ozmad::BrokerServices` implementation. StatusRead, OzmaFS file-entry, and
-/// workload Get/Submit/Stop routes must be installed explicitly with
-/// host-authorized providers.
+/// `ozmad::BrokerServices` implementation. StatusRead, OzmaFS item and
+/// file-entry, and workload Get/Submit/Stop routes must be installed
+/// explicitly with host-authorized providers.
 pub struct CoreRuntimeServices<P> {
     settings: CoreSettingsHandler<P>,
     health: CoreHealthHandler,
     status: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     file_entries: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
+    item_store: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     workload_get: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     workload_submit: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     workload_stop: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
@@ -167,6 +174,7 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
             health: CoreHealthHandler::new(health),
             status: None,
             file_entries: None,
+            item_store: None,
             workload_get: None,
             workload_submit: None,
             workload_stop: None,
@@ -214,6 +222,12 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
         provider: R,
     ) -> Self {
         self.file_entries = Some(Box::new(CoreFileEntryReadHandler::new(provider)));
+        self
+    }
+
+    /// Install the optional target-neutral OzmaFS Get/Put item routes.
+    pub fn with_item_store_provider<R: ItemStoreProvider + 'static>(mut self, provider: R) -> Self {
+        self.item_store = Some(Box::new(CoreItemStoreHandler::new(provider)));
         self
     }
 
@@ -284,6 +298,25 @@ impl<P: SettingsProvider> RequestHandler<AuthorizedRequestContext<AppSessionCont
                     return Err(BrokerFault::Denied);
                 }
                 self.file_entries
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Unavailable)?
+                    .handle(context, request)
+            }
+            Operation::OzmaFsGet | Operation::OzmaFsPut => {
+                context.authorize_request(request)?;
+                let capability = if request.operation == Operation::OzmaFsGet {
+                    ITEM_GET_CAPABILITY
+                } else {
+                    ITEM_PUT_CAPABILITY
+                };
+                if !context
+                    .capability_grants()
+                    .iter()
+                    .any(|grant| grant == capability)
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                self.item_store
                     .as_deref_mut()
                     .ok_or(BrokerFault::Unavailable)?
                     .handle(context, request)
@@ -484,6 +517,36 @@ mod tests {
                 &request,
                 [Operation::OzmaFsEntryLookup],
                 granted.then(|| file_entry_broker::FILE_ENTRY_READ_CAPABILITY.to_owned()),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            services.handle(&make_context(false), &request),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            services.handle(&make_context(true), &request),
+            Err(BrokerFault::Unavailable)
+        );
+    }
+
+    #[test]
+    fn item_store_route_checks_capability_before_optional_unavailable() {
+        let request = request(Operation::OzmaFsGet, "item-get-1", json!({"item":"a"}));
+        let mut services = CoreRuntimeServices::new(
+            MemorySettings::default(),
+            HealthSnapshot {
+                supervisor_generation: 1,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+        );
+        let make_context = |granted: bool| {
+            AuthorizedRequestContext::authorize(
+                session(),
+                &request,
+                [Operation::OzmaFsGet],
+                granted.then(|| ITEM_GET_CAPABILITY.to_owned()),
             )
             .unwrap()
         };
