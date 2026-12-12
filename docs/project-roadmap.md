@@ -96,11 +96,11 @@ boundary. Keep that boundary closed and use a separate restricted workload
 token. The current local fix removes all child privileges except
 `SeChangeNotifyPrivilege`, restricts access checks with BUILTIN\Users, and
 limits the fixture Users ACE to launch read/execute objects. Service pipe
-descriptor validation rejects BUILTIN\Users allow ACEs and complex ACE forms. Hosted run `48972993914` showed `CreateRestrictedToken` returning Win32 87
-for the virtual service account with `LUA_TOKEN`; the current revision drops
-that flag and retains explicit privilege deletion plus `DISABLE_MAX_PRIVILEGE`.
-Native SCM validation of the corrected token and lifecycle remains pending; 2C
-stays `in_progress`.
+descriptor validation rejects BUILTIN\Users allow ACEs and complex ACE forms. Hosted runs `48972993914` and `48973673874` found `CreateRestrictedToken`
+returning Win32 87. The current revision follows the API contract: restricting
+SID attributes are zero, flags are zero so the explicit deletion list is used,
+and only `SeChangeNotifyPrivilege` remains. Native SCM validation remains
+pending; 2C stays `in_progress`.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.

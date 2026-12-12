@@ -45,10 +45,10 @@ use windows_sys::Win32::Security::{
     IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, SecurityImpersonation, TokenElevation,
     TokenGroups, TokenPrivileges, TokenRestrictedSids, TokenUser, WinBuiltinUsersSid,
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-    DISABLE_MAX_PRIVILEGE, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
-    LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES,
-    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-    TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES,
+    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+    SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -258,13 +258,13 @@ impl RestrictedWorkloadLaunchToken {
         }
         let restricting_sid = SID_AND_ATTRIBUTES {
             Sid: users_sid.as_mut_ptr().cast(),
-            Attributes: 0x0000_0004, // SE_GROUP_ENABLED
+            Attributes: 0, // Restricted SIDs are always enabled; API requires zero.
         };
         let mut restricted_token = null_mut();
         if unsafe {
             CreateRestrictedToken(
                 source_token.0,
-                DISABLE_MAX_PRIVILEGE,
+                0,
                 0,
                 null(),
                 delete_privileges.len() as u32,

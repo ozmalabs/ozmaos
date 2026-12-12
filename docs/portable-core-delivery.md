@@ -156,10 +156,12 @@ validation rejects BUILTIN\Users allow ACEs and non-basic ACE forms so the
 workload restricting SID cannot satisfy a broad pipe grant. A code review found and
 fixed a restricting-SID byte constant that had represented Administrators
 instead of Users. Windows GNU all-target compilation and `scripts/preflight.sh`
-pass after the correction. Hosted run `48972993914` then found `CreateRestrictedToken`
-returning Win32 87 because `LUA_TOKEN` is invalid for this virtual service
-account; the current revision removes that flag while preserving explicit
-privilege deletion and `DISABLE_MAX_PRIVILEGE`. Native Windows SCM validation must still show start
+pass after the correction. Hosted runs `48972993914` and `48973673874` both found `CreateRestrictedToken`
+returning Win32 87. The first fix removed `LUA_TOKEN` but did not resolve it.
+The API documentation identifies the actual parameter errors: restricting SID
+attributes must be zero, and `DISABLE_MAX_PRIVILEGE` ignores the explicit deletion
+list. The current revision uses flags 0 and deletes every source privilege except
+`SeChangeNotifyPrivilege`. Native Windows SCM validation must still show start
 reaching workload launch and exercise the complete lifecycle; Wine does not
 implement the restricted-SID information query and is not qualification.
 
