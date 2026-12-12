@@ -47,6 +47,74 @@ param(
     [switch]$Cleanup
 )
 $ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class OzmaAclNative {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TRUSTEE {
+        public IntPtr pMultipleTrustee;
+        public int MultipleTrusteeOperation;
+        public int TrusteeForm;
+        public int TrusteeType;
+        public IntPtr ptstrName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct EXPLICIT_ACCESS {
+        public uint grfAccessPermissions;
+        public int grfAccessMode;
+        public uint grfInheritance;
+        public TRUSTEE Trustee;
+    }
+
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, EntryPoint="ConvertStringSidToSidW", SetLastError=true)]
+    private static extern bool ConvertStringSidToSid(string value, out IntPtr sid);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, EntryPoint="GetNamedSecurityInfoW")]
+    private static extern uint GetNamedSecurityInfo(string path, int objectType, uint securityInfo,
+        out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
+    [DllImport("advapi32.dll", EntryPoint="SetEntriesInAclW")]
+    private static extern uint SetEntriesInAcl(uint count, ref EXPLICIT_ACCESS entries, IntPtr oldAcl, out IntPtr newAcl);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, EntryPoint="SetNamedSecurityInfoW")]
+    private static extern uint SetNamedSecurityInfo(string path, int objectType, uint securityInfo,
+        IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);
+    [DllImport("kernel32.dll", EntryPoint="LocalFree")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+
+    public static void Update(string path, string sidText, uint rights, bool remove) {
+        IntPtr sid = IntPtr.Zero, owner, group, dacl, sacl, descriptor = IntPtr.Zero, updated = IntPtr.Zero;
+        try {
+            if (!ConvertStringSidToSid(sidText, out sid))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "ConvertStringSidToSidW");
+            uint status = GetNamedSecurityInfo(path, 1, 4, out owner, out group, out dacl, out sacl, out descriptor);
+            if (status != 0) throw new Win32Exception((int)status, "GetNamedSecurityInfoW");
+            if (dacl == IntPtr.Zero) throw new InvalidOperationException("GetNamedSecurityInfoW returned a null DACL");
+            var entry = new EXPLICIT_ACCESS {
+                grfAccessPermissions = rights,
+                grfAccessMode = remove ? 4 : 1,
+                grfInheritance = 0,
+                Trustee = new TRUSTEE {
+                    pMultipleTrustee = IntPtr.Zero,
+                    MultipleTrusteeOperation = 0,
+                    TrusteeForm = 0,
+                    TrusteeType = 0,
+                    ptstrName = sid
+                }
+            };
+            status = SetEntriesInAcl(1, ref entry, dacl, out updated);
+            if (status != 0) throw new Win32Exception((int)status, "SetEntriesInAclW");
+            status = SetNamedSecurityInfo(path, 1, 4, IntPtr.Zero, IntPtr.Zero, updated, IntPtr.Zero);
+            if (status != 0) throw new Win32Exception((int)status, "SetNamedSecurityInfoW");
+        } finally {
+            if (updated != IntPtr.Zero) LocalFree(updated);
+            if (descriptor != IntPtr.Zero) LocalFree(descriptor);
+            if (sid != IntPtr.Zero) LocalFree(sid);
+        }
+    }
+}
+"@
 $system = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
 $admins = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
 $service = $null
@@ -55,28 +123,14 @@ if ($AfterInstall) {
 }
 
 function Update-WorkloadAncestorTraversal([string]$Path, [string]$Sid, [bool]$Remove) {
-    $identity = [System.Security.Principal.SecurityIdentifier]::new($Sid)
     $current = [System.IO.DirectoryInfo]::new($Path)
     while ($null -ne $current) {
         [Console]::Out.WriteLine("acl:ancestor:begin:$($current.FullName):remove=$Remove")
         [Console]::Out.Flush()
-        [Console]::Out.WriteLine("acl:ancestor:get:begin:$($current.FullName)")
+        [Console]::Out.WriteLine("acl:ancestor:native-set:begin:$($current.FullName)")
         [Console]::Out.Flush()
-        $acl = Get-Acl -LiteralPath $current.FullName
-        [Console]::Out.WriteLine("acl:ancestor:get:done:$($current.FullName)")
-        [Console]::Out.Flush()
-        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
-            $identity,
-            [System.Security.AccessControl.FileSystemRights]::Traverse -bor [System.Security.AccessControl.FileSystemRights]::ReadAttributes,
-            [System.Security.AccessControl.InheritanceFlags]::None,
-            [System.Security.AccessControl.PropagationFlags]::None,
-            [System.Security.AccessControl.AccessControlType]::Allow
-        )
-        if ($Remove) { $acl.RemoveAccessRuleSpecific($rule) } else { $acl.SetAccessRule($rule) }
-        [Console]::Out.WriteLine("acl:ancestor:set:begin:$($current.FullName)")
-        [Console]::Out.Flush()
-        Set-Acl -LiteralPath $current.FullName -AclObject $acl
-        [Console]::Out.WriteLine("acl:ancestor:set:done:$($current.FullName)")
+        [OzmaAclNative]::Update($current.FullName, $Sid, 0xA0, $Remove)
+        [Console]::Out.WriteLine("acl:ancestor:native-set:done:$($current.FullName)")
         [Console]::Out.Flush()
         [Console]::Out.WriteLine("acl:ancestor:done:$($current.FullName)")
         [Console]::Out.Flush()

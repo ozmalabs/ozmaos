@@ -212,10 +212,13 @@ remains open; 2C stays `in_progress`.
 Hosted run `48988041816` on `b7c622d` passed native host-boundary and service
 configuration tests. The ACL trace shows the fixture and fixture-root ACEs
 complete, then stalls while handling `C:\Program Files`; cleanup also fails
-there, and the now fail-fast report validator rejects the run. Per-operation
-Get-Acl/Set-Acl markers are being added to identify the blocking API call before
-changing how the restricted workload token receives ancestor access. 2C remains
-`in_progress`.
+there, and the now fail-fast report validator rejects the run. Hosted run
+`48988712284` on `75cd5e1` then proved `Get-Acl` succeeds and PowerShell
+`Set-Acl` blocks on the shared `C:\Program Files` directory for both grant and
+cleanup. The current increment replaces only ancestor ACE changes with direct
+`SetEntriesInAclW` and `SetNamedSecurityInfoW` calls inside the bounded helper;
+the same per-service SID and exact noninheriting rights remain. Native rerun is
+required; 2C stays `in_progress`.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
