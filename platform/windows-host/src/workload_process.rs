@@ -827,6 +827,14 @@ fn has_expected_restricting_sid(
     token: HANDLE,
     expected_sid: &WorkloadRestrictingSid,
 ) -> Result<bool, BrokerFault> {
+    has_restricting_sid_bytes(token, expected_sid.as_bytes())
+}
+
+fn has_restriction_probe_sid(token: HANDLE, expected_sid: &[u8]) -> Result<bool, BrokerFault> {
+    has_restricting_sid_bytes(token, expected_sid)
+}
+
+fn has_restricting_sid_bytes(token: HANDLE, expected_sid: &[u8]) -> Result<bool, BrokerFault> {
     let restricted = token_information(token, TokenRestrictedSids)?;
     if restricted.byte_len < std::mem::offset_of!(TOKEN_GROUPS, Groups) {
         return Err(BrokerFault::Denied);
@@ -855,8 +863,7 @@ fn has_expected_restricting_sid(
         if entry.Sid.is_null() || unsafe { IsValidSid(entry.Sid) } == 0 {
             return Err(BrokerFault::Denied);
         }
-        if entry.Attributes & 0x0000_0004 != 0 && copied_sid(entry.Sid)? == expected_sid.as_bytes()
-        {
+        if entry.Attributes & 0x0000_0004 != 0 && copied_sid(entry.Sid)? == expected_sid {
             return Ok(true);
         }
     }
@@ -1350,6 +1357,7 @@ fn access_check_outcome(
 fn create_restriction_probe_token(
     source_primary_token: HANDLE,
     sid: &RestrictionProbeSid,
+    expected_private_sid: &WorkloadRestrictingSid,
 ) -> Result<OwnedHandle, u32> {
     if unsafe { IsValidSid(sid.0.as_ptr().cast_mut().cast()) } == 0 {
         return Err(0);
@@ -1377,6 +1385,11 @@ fn create_restriction_probe_token(
         return Err(unsafe { GetLastError() });
     }
     let restricted_primary = OwnedHandle(restricted_primary);
+    if !has_expected_restricting_sid(restricted_primary.0, expected_private_sid).unwrap_or(false)
+        || !has_restriction_probe_sid(restricted_primary.0, &sid.0).unwrap_or(false)
+    {
+        return Err(0);
+    }
     let mut impersonation = null_mut();
     if unsafe {
         DuplicateToken(
@@ -1435,8 +1448,12 @@ fn observe_restricted_system_dll_access(
     let service_token = OwnedHandle(service_token);
     let restriction_probes = RESTRICTION_PROBE_SIDS
         .iter()
-        .filter_map(
-            |(name, sid)| match create_restriction_probe_token(service_primary.0, sid) {
+        .filter_map(|(name, sid)| {
+            match create_restriction_probe_token(
+                target_primary_token,
+                sid,
+                expected_restricting_sid,
+            ) {
                 Ok(token) => Some((*name, token)),
                 Err(error) => {
                     observe(&format!(
@@ -1444,8 +1461,8 @@ fn observe_restricted_system_dll_access(
                     ));
                     None
                 }
-            },
-        )
+            }
+        })
         .collect::<Vec<_>>();
 
     let mut capacity = 260usize;
