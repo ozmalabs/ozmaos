@@ -165,6 +165,17 @@ list. The current revision uses flags 0 and deletes every source privilege excep
 reaching workload launch and exercise the complete lifecycle; Wine does not
 implement the restricted-SID information query and is not qualification.
 
+
+
+Hosted run `48974101593` on `e18303f` passed the Windows host boundary suite
+(97 passed, 5 ignored) and service configuration tests; the SCM report shows
+service start reached Running. The first Settings request then failed reading
+the pipe with Win32 233, so settings, workload, restart, and removal cases were
+deferred. The report lacked the service state and runtime trace at that point.
+The current diagnostic increment records service runtime/pipe authorization
+outcomes and captures SCM status plus trace on first pipe failure. The actual
+pipe rejection/closure cause remains unresolved; do not treat this as lifecycle
+pass evidence.
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

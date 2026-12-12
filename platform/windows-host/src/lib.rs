@@ -7552,8 +7552,8 @@ pub fn serve_authorized_listener_until<A, S, F>(
     security: &mut ServicePipeSecurity<'_>,
     authority: &A,
     deadline: Instant,
-    mut shutdown: S,
-    mut dispatch: F,
+    shutdown: S,
+    dispatch: F,
 ) -> Result<usize, ListenerError>
 where
     A: VerifiedCatalogSessionAuthority,
@@ -7565,6 +7565,38 @@ where
         &Value,
         Instant,
     ) -> Result<Value, PipeBrokerFault>,
+{
+    serve_authorized_listener_until_with_observer(
+        pipe_name,
+        security,
+        authority,
+        deadline,
+        shutdown,
+        dispatch,
+        |_| {},
+    )
+}
+
+fn serve_authorized_listener_until_with_observer<A, S, F, O>(
+    pipe_name: &str,
+    security: &mut ServicePipeSecurity<'_>,
+    authority: &A,
+    deadline: Instant,
+    mut shutdown: S,
+    mut dispatch: F,
+    mut observe: O,
+) -> Result<usize, ListenerError>
+where
+    A: VerifiedCatalogSessionAuthority,
+    S: FnMut() -> bool,
+    F: FnMut(
+        &AuthorizedWindowsSession,
+        &str,
+        u32,
+        &Value,
+        Instant,
+    ) -> Result<Value, PipeBrokerFault>,
+    O: FnMut(&str),
 {
     let mut accepted = 0;
     while !shutdown() && Instant::now() < deadline {
@@ -7578,19 +7610,32 @@ where
         ) {
             Ok(connection) => {
                 accepted += 1;
-                let _ = connection
-                    .serve_one_request_until(deadline, &mut dispatch)
-                    .map_err(ListenerError::PipeIo);
+                observe("client-authorized");
+                if let Err(error) = connection.serve_one_request_until(deadline, &mut dispatch) {
+                    observe(&format!("client-exchange-error:{error:?}"));
+                }
             }
             Err(HostBoundaryError::PipeTimeout) => continue,
-            Err(HostBoundaryError::AuthorityRejected)
-            | Err(HostBoundaryError::PeerPidUnavailable)
+            Err(HostBoundaryError::AuthorityRejected) => {
+                observe("authority-rejected");
+                continue;
+            }
+            Err(HostBoundaryError::PeerPidUnavailable)
             | Err(HostBoundaryError::PeerProcessUnavailable)
             | Err(HostBoundaryError::PeerProcessExited)
             | Err(HostBoundaryError::PeerIdentityUnavailable)
-            | Err(HostBoundaryError::ImpersonationUnavailable)
-            | Err(HostBoundaryError::InvalidInitialFrameByte)
-            | Err(HostBoundaryError::PipeConnectFailed) => continue,
+            | Err(HostBoundaryError::ImpersonationUnavailable) => {
+                observe("peer-identity-rejected");
+                continue;
+            }
+            Err(HostBoundaryError::InvalidInitialFrameByte) => {
+                observe("client-frame-rejected");
+                continue;
+            }
+            Err(HostBoundaryError::PipeConnectFailed) => {
+                observe("pipe-connect-failed");
+                continue;
+            }
             Err(HostBoundaryError::InvalidPipeName) => return Err(ListenerError::InvalidPipeName),
             Err(HostBoundaryError::InvalidPipeTimeout) => {
                 return Err(ListenerError::InvalidPipeTimeout)
@@ -7626,7 +7671,33 @@ where
     S: FnMut() -> bool,
     B: CanonicalRuntimeBridge,
 {
-    serve_authorized_listener_until(
+    serve_core_runtime_listener_until_with_observer(
+        pipe_name,
+        security,
+        authority,
+        deadline,
+        shutdown,
+        bridge,
+        |_| {},
+    )
+}
+
+pub fn serve_core_runtime_listener_until_with_observer<A, S, B, O>(
+    pipe_name: &str,
+    security: &mut ServicePipeSecurity<'_>,
+    authority: &A,
+    deadline: Instant,
+    shutdown: S,
+    bridge: &mut B,
+    observe: O,
+) -> Result<usize, ListenerError>
+where
+    A: VerifiedCatalogSessionAuthority,
+    S: FnMut() -> bool,
+    B: CanonicalRuntimeBridge,
+    O: FnMut(&str),
+{
+    serve_authorized_listener_until_with_observer(
         pipe_name,
         security,
         authority,
@@ -7642,6 +7713,7 @@ where
                 request_deadline,
             )
         },
+        observe,
     )
 }
 

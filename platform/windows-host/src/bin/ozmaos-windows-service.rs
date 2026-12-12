@@ -19,10 +19,11 @@ mod windows_main {
     use ozmaos_core_runtime_services::HealthSnapshot;
     use ozmaos_windows_host as service_control;
     use ozmaos_windows_host::{
-        serve_core_runtime_listener_until, CoreServicesRuntimeBridge, NativeProcessLaunch,
-        NativeProcessLaunchRegistry, RestrictedWorkloadLaunchToken, ServicePipeSecurity,
-        ServiceStopReason, ServiceStopToken, ServiceTimeouts, SignedCatalogSessionAuthority,
-        TrustedLaunchRoot, WindowsJobResourceLimits, WindowsServiceRuntime,
+        serve_core_runtime_listener_until_with_observer, CoreServicesRuntimeBridge,
+        NativeProcessLaunch, NativeProcessLaunchRegistry, RestrictedWorkloadLaunchToken,
+        ServicePipeSecurity, ServiceStopReason, ServiceStopToken, ServiceTimeouts,
+        SignedCatalogSessionAuthority, TrustedLaunchRoot, WindowsJobResourceLimits,
+        WindowsServiceRuntime,
     };
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
@@ -158,24 +159,12 @@ mod windows_main {
         }
 
         fn startup_stage(&self, stage: &str) {
-            #[cfg(debug_assertions)]
-            {
-                use std::io::Write;
-                let path = self
-                    .config
-                    .stores
-                    .workload_database
-                    .with_extension("startup-trace");
-                if let Ok(mut file) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                {
-                    let _ = writeln!(file, "{stage}");
-                }
-            }
-            #[cfg(not(debug_assertions))]
-            let _ = stage;
+            let path = self
+                .config
+                .stores
+                .workload_database
+                .with_extension("startup-trace");
+            write_startup_stage(&path, stage);
         }
     }
 
@@ -191,6 +180,13 @@ mod windows_main {
         }
 
         fn run(&mut self, stop: ServiceStopToken) -> Result<(), String> {
+            let trace_path = self
+                .config
+                .stores
+                .workload_database
+                .with_extension("startup-trace");
+            write_startup_stage(&trace_path, "runtime-run:begin");
+            let pipe_name = self.config.pipe.name.clone();
             let authority = self
                 .authority
                 .as_ref()
@@ -205,21 +201,29 @@ mod windows_main {
                 .ok_or("pipe descriptor was not initialized")?;
             let raw_descriptor = unsafe { &mut *(descriptor.0 as *mut SECURITY_DESCRIPTOR) };
             let mut security = unsafe { ServicePipeSecurity::from_raw_descriptor(raw_descriptor) }
-                .map_err(|error| format!("configured pipe descriptor rejected: {error:?}"))?;
+                .map_err(|error| {
+                    write_startup_stage(&trace_path, &format!("pipe-security:error:{error:?}"));
+                    format!("configured pipe descriptor rejected: {error:?}")
+                })?;
+            write_startup_stage(&trace_path, "pipe-security:validated");
 
             while !stop.is_stop_requested() {
                 // The listener checks shutdown between bounded accepts. Keep
                 // each invocation short so SCM stop requests are observed.
                 let deadline = Instant::now() + Duration::from_millis(500);
-                serve_core_runtime_listener_until(
-                    &self.config.pipe.name,
+                serve_core_runtime_listener_until_with_observer(
+                    &pipe_name,
                     &mut security,
                     authority,
                     deadline,
                     || stop.is_stop_requested(),
                     bridge,
+                    |stage| write_startup_stage(&trace_path, &format!("pipe-listener:{stage}")),
                 )
-                .map_err(|error| format!("Core listener failed: {error:?}"))?;
+                .map_err(|error| {
+                    write_startup_stage(&trace_path, &format!("core-listener:error:{error:?}"));
+                    format!("Core listener failed: {error:?}")
+                })?;
             }
             Ok(())
         }
@@ -237,6 +241,22 @@ mod windows_main {
             self.descriptor = None;
             Ok(())
         }
+    }
+
+    fn write_startup_stage(path: &Path, stage: &str) {
+        #[cfg(debug_assertions)]
+        {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(file, "{stage}");
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = (path, stage);
     }
 
     fn launch_entry(spec: &LaunchSpec) -> (String, NativeProcessLaunch) {

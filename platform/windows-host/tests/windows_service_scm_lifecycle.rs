@@ -229,7 +229,18 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
 
         let settings_put = json!({"key":"lifecycle/theme","value":"blue","expected_revision":0});
         let settings_receipt =
-            pipe_request(&fixture.pipe_name, "settings_put", settings_put.clone())?;
+            pipe_request(&fixture.pipe_name, "settings_put", settings_put.clone()).map_err(
+                |error| {
+                    let trace = fs::read_to_string(
+                        fixture.root.join("state").join("workload.startup-trace"),
+                    )
+                    .unwrap_or_else(|read_error| format!("unavailable: {read_error}"));
+                    let status = query_status(&fixture.service_name)
+                        .map(|status| format!("{status:?}"))
+                        .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
+                    format!("{error}; service runtime trace: {trace:?}; SCM status: {status}")
+                },
+            )?;
         expect_revision(&settings_receipt, 1, "initial SettingsPut")?;
         expect_request_id(&settings_receipt, "settings_put", &settings_put)?;
         let item_put =
