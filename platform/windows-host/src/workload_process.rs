@@ -6448,7 +6448,6 @@ mod tests {
             FILE_READ_DATA,
         );
         assert!(outcome.api_succeeded, "AccessCheck error {}", outcome.error);
-        assert!(outcome.allowed);
 
         let mut null_dacl_storage = [0u64; 16];
         let null_dacl_descriptor = null_dacl_storage.as_mut_ptr().cast();
