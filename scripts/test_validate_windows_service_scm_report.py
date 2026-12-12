@@ -21,6 +21,19 @@ CASES = {
     for name in VALIDATOR.REQUIRED_CASES
 }
 CASES["start_and_running"] = {"status": "passed", "pid": 10}
+CASES["window_object_lifecycle"] = {
+    "status": "passed",
+    "normal_stop": {
+        "overlapping_workloads": 2,
+        "stopped_workload": "lifecycle-overlap",
+        "stopped_workload_observation": "running",
+        "surviving_workload": "lifecycle-ping",
+        "surviving_workload_observation": "running",
+        "station_absent": True,
+        "desktop_absent": True,
+        "trace": "stop:private-window-objects:release=passed:station=OzmaStation-1-2-3:desktop=OzmaDesktop-1-2-3:station_absent=true:desktop_absent=true",
+    },
+}
 
 
 def report() -> dict:
@@ -186,6 +199,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             "start_and_running",
             "pipe_settings_and_ozmafs_put",
             "restart_and_durable_replay",
+            "window_object_lifecycle",
             "crash_recovery",
             "stop",
             "remove",
@@ -205,6 +219,18 @@ class WindowsServiceReportTests(unittest.TestCase):
             "service_sid": "S-1-5-80-1",
         }
         VALIDATOR.validate(value)
+
+    def test_window_object_cleanup_requires_both_names_to_be_absent(self) -> None:
+        value = report()
+        value["cases"]["window_object_lifecycle"]["normal_stop"]["desktop_absent"] = False
+        with self.assertRaisesRegex(ValueError, "window_object_lifecycle must prove"):
+            VALIDATOR.validate(value)
+
+    def test_window_object_cleanup_requires_expected_workload_identity(self) -> None:
+        value = report()
+        value["cases"]["window_object_lifecycle"]["normal_stop"]["stopped_workload"] = "other"
+        with self.assertRaisesRegex(ValueError, "window_object_lifecycle must prove"):
+            VALIDATOR.validate(value)
 
     def test_non_setup_cases_may_not_be_exercised(self) -> None:
         value = report()

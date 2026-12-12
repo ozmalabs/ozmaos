@@ -17,6 +17,7 @@ use ozmaos_broker_contracts::{
 #[cfg(test)]
 use ozmaos_core_runtime_services::CoreWorkloadGetHandler;
 mod service_control;
+mod window_station;
 mod workload_process;
 use ozmaos_core_runtime_services::{
     CoreRuntimeServices, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
@@ -7783,7 +7784,10 @@ where
                     observe(&format!("client-exchange-error:{error:?}"));
                 }
             }
-            Err(HostBoundaryError::PipeTimeout) => continue,
+            Err(HostBoundaryError::PipeTimeout) => {
+                observe("accept-timeout");
+                continue;
+            }
             Err(HostBoundaryError::AuthorityRejected) => {
                 observe("authority-rejected");
                 continue;

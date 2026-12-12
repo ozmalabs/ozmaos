@@ -4,6 +4,9 @@
 //! supplied by host policy and is deliberately separate from signed pipe
 //! client catalogs. Requests select only a digest already present there.
 
+use super::window_station::{
+    lock_process_window_station, PrivateWindowObjects, ProcessWindowStationGuard,
+};
 use super::WindowsWorkloadLifecycleProviderFactory;
 use super::{
     check_settings_sidecar, map_private_settings_error, map_sqlite_error,
@@ -260,6 +263,7 @@ pub struct NativeProcessLaunchRegistry {
 struct CandidateBoundaryProbeContext {
     pipe_dacl_sddl: String,
     service_name: String,
+    private_window_objects: bool,
 }
 
 /// A host-configured, immutable namespace from which workload images may be
@@ -302,6 +306,8 @@ struct CandidateLaunchProbeContext<'a> {
     directory: &'a [u16],
     startup: &'a STARTUPINFOW,
     environment: &'a [u16],
+    station: HANDLE,
+    desktop: HANDLE,
 }
 
 /// Debug-only console ownership for the native SCM launch experiment. Service
@@ -1879,7 +1885,13 @@ fn observe_restricted_system_dll_access(
 
     for (candidate, candidate_token) in &restriction_probes {
         observe_candidate_known_dll_access(candidate, candidate_token.impersonation.0, observe);
-        observe_candidate_window_object_access(candidate, candidate_token.impersonation.0, observe);
+        observe_candidate_window_object_access(
+            candidate,
+            candidate_token.impersonation.0,
+            launch_probe.map(|probe| probe.station),
+            launch_probe.map(|probe| probe.desktop),
+            observe,
+        );
         observe_candidate_trusted_path_access(
             candidate,
             candidate_token.impersonation.0,
@@ -2134,10 +2146,13 @@ fn observe_candidate_process_launch(
 fn observe_candidate_window_object_access(
     candidate: &str,
     token: HANDLE,
+    station_override: Option<HANDLE>,
+    desktop_override: Option<HANDLE>,
     observe: &mut impl FnMut(&str),
 ) {
-    let station = unsafe { GetProcessWindowStation() };
-    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    let station = station_override.unwrap_or_else(|| unsafe { GetProcessWindowStation() });
+    let desktop =
+        desktop_override.unwrap_or_else(|| unsafe { GetThreadDesktop(GetCurrentThreadId()) });
     for (label, object, generic_all_mapping) in [
         ("window-station", station, WINDOW_STATION_ALL_ACCESS),
         ("desktop", desktop, DESKTOP_ALL_ACCESS),
@@ -3016,7 +3031,16 @@ impl NativeProcessLaunchRegistry {
         self.candidate_boundary_probe = Some(CandidateBoundaryProbeContext {
             pipe_dacl_sddl,
             service_name,
+            private_window_objects: false,
         });
+        self
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn with_private_window_objects_probe(mut self) -> Self {
+        if let Some(context) = &mut self.candidate_boundary_probe {
+            context.private_window_objects = true;
+        }
         self
     }
 
@@ -3109,10 +3133,15 @@ impl WindowsWorkloadProcessManager {
         };
         #[cfg(debug_assertions)]
         let registry = if let Some(context) = &self.registry.candidate_boundary_probe {
-            registry.with_candidate_boundary_probe(
+            let registry = registry.with_candidate_boundary_probe(
                 context.pipe_dacl_sddl.clone(),
                 context.service_name.clone(),
-            )
+            );
+            if context.private_window_objects {
+                registry.with_private_window_objects_probe()
+            } else {
+                registry
+            }
         } else {
             registry
         };
@@ -3673,7 +3702,51 @@ impl WindowsWorkloadProcessManager {
         )?;
         self.changed.notify_all();
         drop(retired_group);
+        #[cfg(debug_assertions)]
+        if let Some(group) = group.filter(|group| group._window_objects.is_some()) {
+            self.release_stopped_process_group(group);
+        }
         Ok(commit.response.clone())
+    }
+
+    #[cfg(debug_assertions)]
+    fn release_stopped_process_group(&self, group: Arc<ProcessGroup>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while Arc::strong_count(&group) > 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if Arc::strong_count(&group) > 1 {
+            self.submit_trace(
+                "stop:private-window-objects:release=deferred:process-group-referenced",
+            );
+            return;
+        }
+        let Ok(group) = Arc::try_unwrap(group) else {
+            self.submit_trace("stop:private-window-objects:release=deferred:process-group-unwrap");
+            return;
+        };
+        let ProcessGroup {
+            process,
+            job,
+            _window_objects,
+        } = group;
+        drop(process);
+        drop(job);
+        let Some(window_objects) = _window_objects else {
+            return;
+        };
+        let Ok(window_objects) = Arc::try_unwrap(window_objects) else {
+            self.submit_trace("stop:private-window-objects:release=deferred:object-referenced");
+            return;
+        };
+        match window_objects.close_and_verify() {
+            Ok((station, desktop)) => self.submit_trace(&format!(
+                "stop:private-window-objects:release=passed:station={station}:desktop={desktop}:station_absent=true:desktop_absent=true"
+            )),
+            Err(error) => self.submit_trace(&format!(
+                "stop:private-window-objects:release=failed:error={error}"
+            )),
+        }
     }
 }
 
@@ -4607,12 +4680,14 @@ struct OwnedHandle(HANDLE);
 struct ProcessGroup {
     process: OwnedHandle,
     job: OwnedHandle,
+    _window_objects: Option<Arc<PrivateWindowObjects>>,
 }
 
 struct StagedChild {
     process: Option<OwnedHandle>,
     thread: Option<OwnedHandle>,
     job: Option<OwnedHandle>,
+    window_objects: Option<Arc<PrivateWindowObjects>>,
 }
 
 impl StagedChild {
@@ -4620,6 +4695,7 @@ impl StagedChild {
         let group = Arc::new(ProcessGroup {
             process: self.process.take().unwrap(),
             job: self.job.take().unwrap(),
+            _window_objects: self.window_objects.take(),
         });
         (group, self.thread.take())
     }
@@ -5093,6 +5169,15 @@ fn create_contained_suspended(
         return Err(error);
     }
     observe("resource-policy:valid");
+    // Window-station selection is process-wide. Serialize restricted launches
+    // while they inspect or create station/desktop objects, including the
+    // private-station experiment's temporary process-station switch.
+    let _window_station_guard: Option<ProcessWindowStationGuard> = if root.workload_token.is_some()
+    {
+        Some(lock_process_window_station().map_err(|_| BrokerFault::Unavailable)?)
+    } else {
+        None
+    };
     let mut job_attributes: SECURITY_ATTRIBUTES = unsafe { zeroed() };
     job_attributes.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
     job_attributes.bInheritHandle = 0;
@@ -5127,17 +5212,53 @@ fn create_contained_suspended(
         .encode_wide()
         .chain(Some(0))
         .collect();
-    let mut explicit_desktop = if root.workload_token.is_some() {
-        let station = unsafe { GetProcessWindowStation() };
-        let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
-        if station.is_null() || desktop.is_null() {
-            return Err(BrokerFault::Denied);
+    #[cfg(debug_assertions)]
+    let private_window_objects = if root.workload_token.is_some()
+        && boundary_probe.is_some_and(|probe| probe.private_window_objects)
+    {
+        let token = root.workload_token.as_ref().ok_or(BrokerFault::Denied)?;
+        observe("process:create:private-window-objects:create:start");
+        match PrivateWindowObjects::create_locked(
+            token.restricting_sid.as_bytes(),
+            _window_station_guard
+                .as_ref()
+                .ok_or(BrokerFault::Unavailable)?,
+        ) {
+            Ok(objects) => {
+                observe(&format!(
+                    "process:create:private-window-objects:create:ready:station={}:desktop={}",
+                    objects.station_name(),
+                    objects.desktop_name()
+                ));
+                Some(Arc::new(objects))
+            }
+            Err(error) => {
+                observe(&format!(
+                    "process:create:private-window-objects:create:error:{error}"
+                ));
+                return Err(BrokerFault::Denied);
+            }
         }
-        let mut path = user_object_name(station, "window-station")?;
-        path.push('\\' as u16);
-        path.extend(user_object_name(desktop, "desktop")?);
-        path.push(0);
-        Some(path)
+    } else {
+        None
+    };
+    #[cfg(not(debug_assertions))]
+    let private_window_objects: Option<Arc<PrivateWindowObjects>> = None;
+    let mut explicit_desktop = if root.workload_token.is_some() {
+        if let Some(objects) = private_window_objects.as_deref() {
+            Some(objects.desktop_binding().to_vec())
+        } else {
+            let station = unsafe { GetProcessWindowStation() };
+            let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+            if station.is_null() || desktop.is_null() {
+                return Err(BrokerFault::Denied);
+            }
+            let mut path = user_object_name(station, "window-station")?;
+            path.push('\\' as u16);
+            path.extend(user_object_name(desktop, "desktop")?);
+            path.push(0);
+            Some(path)
+        }
     } else {
         None
     };
@@ -5145,7 +5266,11 @@ fn create_contained_suspended(
     startup.cb = size_of::<STARTUPINFOW>() as u32;
     if let Some(path) = explicit_desktop.as_mut() {
         startup.lpDesktop = path.as_mut_ptr();
-        observe("process:create:desktop-binding:explicit-inherited");
+        observe(if private_window_objects.is_some() {
+            "process:create:desktop-binding:explicit-private"
+        } else {
+            "process:create:desktop-binding:explicit-inherited"
+        });
     }
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
     let workload_environment = if root.workload_token.is_some() {
@@ -5218,22 +5343,30 @@ fn create_contained_suspended(
             return Err(BrokerFault::Denied);
         }
         let user_sid = token_user_sid(token.handle())?;
-        if let Err(error) = grant_workload_sid_to_inherited_window_objects(
-            &user_sid,
-            &token.restricting_sid,
-            observe,
-        ) {
-            observe(&format!(
-                "process:create:workload-window-sid-grant:error:{error:?}"
-            ));
-            return Err(error);
+        if private_window_objects.is_none() {
+            if let Err(error) = grant_workload_sid_to_inherited_window_objects(
+                &user_sid,
+                &token.restricting_sid,
+                observe,
+            ) {
+                observe(&format!(
+                    "process:create:workload-window-sid-grant:error:{error:?}"
+                ));
+                return Err(error);
+            }
         }
-        // The child uses the explicitly bound inherited station and desktop.
+        // The child uses either the experiment's private station/desktop or
+        // the inherited objects protected by the current production policy.
         // Verify the target token's access before process creation, while the
         // service-specific user/restricting SID ACEs remain scoped to those
         // objects and the trusted launch configuration.
         observe("process:create:window-object-access:preflight-ready");
-        if !observe_window_object_process_access(token.handle(), &token.restricting_sid, observe) {
+        if !observe_window_object_process_access(
+            token.handle(),
+            &token.restricting_sid,
+            private_window_objects.as_deref(),
+            observe,
+        ) {
             observe("process:create:window-object-access:preflight-denied");
             return Err(BrokerFault::Denied);
         }
@@ -5248,6 +5381,14 @@ fn create_contained_suspended(
                     directory: &directory,
                     startup: &startup,
                     environment,
+                    station: private_window_objects.as_deref().map_or_else(
+                        || unsafe { GetProcessWindowStation() },
+                        PrivateWindowObjects::station_handle,
+                    ),
+                    desktop: private_window_objects.as_deref().map_or_else(
+                        || unsafe { GetThreadDesktop(GetCurrentThreadId()) },
+                        PrivateWindowObjects::desktop_handle,
+                    ),
                 })
         });
         #[cfg(debug_assertions)]
@@ -5324,6 +5465,7 @@ fn create_contained_suspended(
             let access = observe_window_object_process_access(
                 token.handle(),
                 &token.restricting_sid,
+                private_window_objects.as_deref(),
                 observe,
             );
             observe(&format!(
@@ -5363,7 +5505,12 @@ fn create_contained_suspended(
     let process = OwnedHandle(info.hProcess);
     let thread = OwnedHandle(info.hThread);
     if let Some(token) = root.workload_token.as_ref() {
-        if !observe_window_object_process_access(token.handle(), &token.restricting_sid, observe) {
+        if !observe_window_object_process_access(
+            token.handle(),
+            &token.restricting_sid,
+            private_window_objects.as_deref(),
+            observe,
+        ) {
             observe("process:create:window-object-access:readback-denied");
             unsafe {
                 TerminateProcess(process.0, 1);
@@ -5387,6 +5534,7 @@ fn create_contained_suspended(
         process: Some(process),
         thread: Some(thread),
         job: Some(job),
+        window_objects: private_window_objects,
     })
 }
 
@@ -5701,10 +5849,15 @@ fn probe_inherited_process_creation(
 fn observe_window_object_process_access(
     target_primary_token: HANDLE,
     expected_restricting_sid: &WorkloadRestrictingSid,
+    private_objects: Option<&PrivateWindowObjects>,
     observe: &mut impl FnMut(&str),
 ) -> bool {
-    let station = unsafe { GetProcessWindowStation() };
-    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    let station = private_objects
+        .map(PrivateWindowObjects::station_handle)
+        .unwrap_or_else(|| unsafe { GetProcessWindowStation() });
+    let desktop = private_objects
+        .map(PrivateWindowObjects::desktop_handle)
+        .unwrap_or_else(|| unsafe { GetThreadDesktop(GetCurrentThreadId()) });
     let station_access = if station.is_null() {
         observe("process:create:window-station:unavailable");
         false

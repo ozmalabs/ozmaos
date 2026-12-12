@@ -31,6 +31,10 @@ mod config_impl {
         pub health: HealthSpec,
         pub timeouts: TimeoutSpec,
         pub launches: Vec<LaunchSpec>,
+        /// Enables the native private station/desktop experiment. Release
+        /// services reject this diagnostic-only setting.
+        #[serde(default)]
+        pub diagnostic_private_window_objects: bool,
     }
 
     #[derive(Clone, Debug, Deserialize)]
@@ -180,6 +184,11 @@ mod config_impl {
         pub fn validate(&self) -> Result<(), String> {
             if self.format_version != 1 {
                 return Err("unsupported configuration format_version".into());
+            }
+            if self.diagnostic_private_window_objects && !cfg!(debug_assertions) {
+                return Err(
+                    "diagnostic private window objects are unavailable in release services".into(),
+                );
             }
             if self.service.name.is_empty()
                 || self.service.display_name.is_empty()

@@ -123,6 +123,12 @@ mod windows_main {
                 self.config.pipe.dacl_sddl.clone(),
                 self.config.service.name.clone(),
             );
+            #[cfg(debug_assertions)]
+            let registry = if self.config.diagnostic_private_window_objects {
+                registry.with_private_window_objects_probe()
+            } else {
+                registry
+            };
             let health = HealthSnapshot {
                 supervisor_generation: self.config.health.supervisor_generation,
                 desired_workloads: self.config.health.desired_workloads as usize,
@@ -215,6 +221,7 @@ mod windows_main {
                 })?;
             write_startup_stage(&trace_path, "pipe-security:validated");
 
+            let mut consecutive_accept_timeouts = 0u64;
             while !stop.is_stop_requested() {
                 // Poll accepts briefly so SCM stop requests are observed;
                 // each accepted exchange receives its own bounded deadline.
@@ -227,7 +234,27 @@ mod windows_main {
                     CORE_REQUEST_TIMEOUT,
                     || stop.is_stop_requested(),
                     bridge,
-                    |stage| write_startup_stage(&trace_path, &format!("pipe-listener:{stage}")),
+                    |stage| {
+                        if stage == "pipe-listener:accept-timeout" {
+                            consecutive_accept_timeouts += 1;
+                            if consecutive_accept_timeouts == 1
+                                || consecutive_accept_timeouts % 10 == 0
+                            {
+                                write_startup_stage(
+                                    &trace_path,
+                                    &format!(
+                                        "pipe-listener:accept-timeout:consecutive={consecutive_accept_timeouts}"
+                                    ),
+                                );
+                            }
+                        } else {
+                            consecutive_accept_timeouts = 0;
+                            write_startup_stage(
+                                &trace_path,
+                                &format!("pipe-listener:{stage}"),
+                            );
+                        }
+                    },
                 )
                 .map_err(|error| {
                     write_startup_stage(&trace_path, &format!("core-listener:error:{error:?}"));

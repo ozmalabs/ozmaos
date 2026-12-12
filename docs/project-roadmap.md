@@ -629,6 +629,45 @@ call, so `Drop` can retry after an explicit cleanup error instead of being
 disabled by a one-shot flag. Windows GNU harness compilation and preflight
 pass; hosted native validation is pending.
 
+Hosted run `49035854717` on `ff86626` then passed the full native SCM lifecycle
+and report validation, including the previously failing post-crash recovery
+check. Its report SHA-256 is
+`bcd0cf0f0d16c95924c52777cc343132745fcc8742f4e396609f7b5f739e65a5`. A later
+run `49036300729` on `8c0fbd0` passed service install/start and fixture cleanup
+but the first Settings pipe read closed with Win32 233 while SCM still reported
+Running and exit code 0; no workload/ACE evidence was reached. Its report
+SHA-256 is `f8f82926bdd0fa1e8cbf846fe55a52d25de9917db7b9414579df980b5bac0d97`.
+The failure log now tracks this separately from the cleanup implementation.
+
+The shared station/desktop ACE approach cannot safely recover after a service
+crash with unnamed Job Objects: startup cannot prove all descendants drained
+from a recorded PID alone. A debug-only private WindowStation/Desktop experiment
+is now wired into the SCM fixture. It creates per-workload objects with explicit
+service/restricting-SID DACLs, binds them through `STARTUPINFOW.lpDesktop`, and
+retains the handles in the process group. The experiment is opt-in through the
+debug service config, holds a process-station serialization guard across launch,
+and leaves release builds on the existing path. Windows GNU debug/release
+harnesses and service binaries cross-compile. Hosted session-0 creation,
+console startup, handle lifetime, and object cleanup remain unproven; do not
+promote this diagnostic path or close 2C until native results establish them.
+
+Latest-main research in `docs/windows-restricted-workload-startup.md` confirms
+that console ownership is the first startup discriminator. The native run on
+`d1ddd00` already showed `AllocConsole` succeeding and the combined candidate
+reaching the bounded Running state; `12e8c58` then reached Running with the
+combined token on the actual workload path. Treat private station/desktop work
+as ACE-lifetime cleanup only, not as a renewed startup diagnosis. First rerun
+the native SCM lifecycle after the separate Settings pipe disconnect on
+`8c0fbd0`, retaining service dispatch/peer failure traces. The current fixture
+opts into private objects, so its run is cleanup evidence and cannot be called a
+shared-station baseline. If the private-object path has a new startup failure,
+rerun with the diagnostic flag off before attributing it to the combined token.
+The `49036300729` report currently has no listener-stage events at all; the
+service now records the first and every tenth consecutive accept timeout to
+make a missing connection distinguishable from peer or dispatch rejection.
+Do not add GUI-subsystem or loader-snaps probes unless a shared-station run
+again fails during child initialization.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

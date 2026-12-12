@@ -213,6 +213,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "start_and_running",
         "pipe_settings_and_ozmafs_put",
         "workload_submit_running",
+        "window_object_lifecycle",
         "workload_recovery_lost_stop",
         "restart_and_durable_replay",
         "crash_recovery",
@@ -353,6 +354,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         );
         let running_workload = wait_workload_phase(
             &fixture.pipe_name,
+            "lifecycle-ping",
             "running",
             "running",
             Duration::from_secs(30),
@@ -385,6 +387,78 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "workload_revision":running_workload["desired"]["revision"],
                 "observation":running_workload["observed"]["phase"],
                 "candidate_sid_probe":candidate_sid_probe,
+            }),
+        );
+
+        let overlap_submit = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            json!({
+                "workload_id":"lifecycle-overlap",
+                "expected_store_revision":1,
+                "backend":"native_process",
+                "artifact_digest":fixture.artifact_sha256
+            }),
+        )?;
+        if overlap_submit["store_revision"] != 2 || overlap_submit["workload_revision"] != 1 {
+            return Err(format!(
+                "unexpected overlapping WorkloadSubmit receipt: {overlap_submit}"
+            ));
+        }
+        let overlap_running = wait_workload_phase(
+            &fixture.pipe_name,
+            "lifecycle-overlap",
+            "running",
+            "running",
+            Duration::from_secs(30),
+        )?;
+        let overlap_stop = pipe_request(
+            &fixture.pipe_name,
+            "workload_stop",
+            json!({
+                "workload_id":"lifecycle-overlap",
+                "expected_workload_revision":1
+            }),
+        )?;
+        if overlap_stop["store_revision"] != 3 || overlap_stop["workload_revision"] != 2 {
+            return Err(format!(
+                "unexpected overlapping WorkloadStop receipt: {overlap_stop}"
+            ));
+        }
+        let original_still_running = wait_workload_phase(
+            &fixture.pipe_name,
+            "lifecycle-ping",
+            "running",
+            "running",
+            Duration::from_secs(30),
+        )?;
+        let submit_trace = fs::read_to_string(fixture.root.join("state/workload.submit-trace"))
+            .unwrap_or_default();
+        let object_release = submit_trace
+            .lines()
+            .find(|line| line.starts_with("stop:private-window-objects:release=passed:"))
+            .ok_or_else(|| {
+                format!("private station/desktop cleanup evidence missing from submit trace: {submit_trace:?}")
+            })?;
+        if !object_release.contains(":station_absent=true:desktop_absent=true") {
+            return Err(format!(
+                "private station/desktop cleanup was incomplete: {object_release}"
+            ));
+        }
+        evidence.cases.insert(
+            "window_object_lifecycle".into(),
+            json!({
+                "status":"passed",
+                "normal_stop": {
+                    "overlapping_workloads":2,
+                    "stopped_workload":"lifecycle-overlap",
+                    "stopped_workload_observation":overlap_running["observed"]["phase"],
+                    "surviving_workload":"lifecycle-ping",
+                    "surviving_workload_observation":original_still_running["observed"]["phase"],
+                    "station_absent":true,
+                    "desktop_absent":true,
+                    "trace":object_release
+                }
             }),
         );
 
@@ -468,7 +542,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         set_stage(&mut evidence, "restart_workload_stop_lost");
         let stopped_workload =
             pipe_request(&fixture.pipe_name, "workload_stop", stop_payload.clone())?;
-        if stopped_workload["workload_revision"] != 2 || stopped_workload["store_revision"] != 2 {
+        if stopped_workload["workload_revision"] != 2 || stopped_workload["store_revision"] != 4 {
             return Err(format!(
                 "Stop did not commit Lost workload: {stopped_workload}"
             ));
@@ -715,6 +789,7 @@ fn create_fixture(
         },
         "health": {"supervisor_generation":1,"desired_workloads":0,"workload_backend":"native_process"},
         "timeouts": {"startup_millis":30000,"shutdown_millis":30000},
+        "diagnostic_private_window_objects": true,
         "launches": [{
             "artifact_sha256":artifact_sha256,
             "image":launch_image,
@@ -1137,6 +1212,7 @@ fn read_trace_tail(path: impl AsRef<Path>) -> String {
 
 fn wait_workload_phase(
     pipe_name: &str,
+    workload_id: &str,
     desired_phase: &str,
     observed_phase: &str,
     timeout: Duration,
@@ -1148,7 +1224,7 @@ fn wait_workload_phase(
         match pipe_request(
             pipe_name,
             "workload_get",
-            json!({"workload_id":"lifecycle-ping"}),
+            json!({"workload_id":workload_id}),
         ) {
             Ok(response) => {
                 if response["desired"]["phase"] == desired_phase
