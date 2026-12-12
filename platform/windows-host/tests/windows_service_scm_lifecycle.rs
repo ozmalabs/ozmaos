@@ -60,7 +60,11 @@ function Update-WorkloadAncestorTraversal([string]$Path, [string]$Sid, [bool]$Re
     while ($null -ne $current) {
         [Console]::Out.WriteLine("acl:ancestor:begin:$($current.FullName):remove=$Remove")
         [Console]::Out.Flush()
+        [Console]::Out.WriteLine("acl:ancestor:get:begin:$($current.FullName)")
+        [Console]::Out.Flush()
         $acl = Get-Acl -LiteralPath $current.FullName
+        [Console]::Out.WriteLine("acl:ancestor:get:done:$($current.FullName)")
+        [Console]::Out.Flush()
         $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
             $identity,
             [System.Security.AccessControl.FileSystemRights]::Traverse -bor [System.Security.AccessControl.FileSystemRights]::ReadAttributes,
@@ -69,7 +73,11 @@ function Update-WorkloadAncestorTraversal([string]$Path, [string]$Sid, [bool]$Re
             [System.Security.AccessControl.AccessControlType]::Allow
         )
         if ($Remove) { $acl.RemoveAccessRuleSpecific($rule) } else { $acl.SetAccessRule($rule) }
+        [Console]::Out.WriteLine("acl:ancestor:set:begin:$($current.FullName)")
+        [Console]::Out.Flush()
         Set-Acl -LiteralPath $current.FullName -AclObject $acl
+        [Console]::Out.WriteLine("acl:ancestor:set:done:$($current.FullName)")
+        [Console]::Out.Flush()
         [Console]::Out.WriteLine("acl:ancestor:done:$($current.FullName)")
         [Console]::Out.Flush()
         $current = $current.Parent

@@ -209,6 +209,13 @@ current increment writes per-operation ACL markers, places the partial fixture
 in the report/cleanup path before ACL setup, caps cleanup helper time, and makes
 the workflow stop on report-validation failure. Native SCM lifecycle acceptance
 remains open; 2C stays `in_progress`.
+Hosted run `48988041816` on `b7c622d` passed native host-boundary and service
+configuration tests. The ACL trace shows the fixture and fixture-root ACEs
+complete, then stalls while handling `C:\Program Files`; cleanup also fails
+there, and the now fail-fast report validator rejects the run. Per-operation
+Get-Acl/Set-Acl markers are being added to identify the blocking API call before
+changing how the restricted workload token receives ancestor access. 2C remains
+`in_progress`.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
