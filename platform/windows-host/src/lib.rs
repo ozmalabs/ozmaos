@@ -66,10 +66,11 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    AclSizeInformation, CopySid, GetAce, GetAclInformation, GetLengthSid,
-    GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl, IsValidSecurityDescriptor,
-    IsValidSid, RevertToSelf, TokenUser, ACCESS_ALLOWED_ACE, ACL_SIZE_INFORMATION,
-    INHERIT_ONLY_ACE, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    AclSizeInformation, CopySid, CreateWellKnownSid, EqualSid, GetAce, GetAclInformation,
+    GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl,
+    IsValidSecurityDescriptor, IsValidSid, RevertToSelf, TokenUser, WinBuiltinUsersSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, INHERIT_ONLY_ACE, SECURITY_ATTRIBUTES,
+    SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
 };
 #[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::{
@@ -438,7 +439,9 @@ pub struct ServicePipeSecurity<'a> {
 }
 
 impl<'a> ServicePipeSecurity<'a> {
-    /// Validate an explicit, non-null DACL from service policy.
+    /// Validate an explicit DACL from service policy. Because restricted
+    /// workloads carry BUILTIN\\Users as a restricting SID, this rejects
+    /// BUILTIN\\Users allow ACEs and non-basic ACE forms.
     ///
     /// # Safety
     /// `descriptor` and any pointers it contains must refer to valid writable
@@ -470,7 +473,112 @@ impl<'a> ServicePipeSecurity<'a> {
         {
             return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
         }
+        if pipe_dacl_grants_builtin_users(dacl)? {
+            return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
+        }
         Ok(Self { descriptor })
+    }
+}
+
+/// A restricted workload token carries BUILTIN\\Users as a restricting SID
+/// so host-owned launch files can grant read/execute. Do not let that same
+/// broad group satisfy the second access check for the service pipe.
+fn pipe_dacl_grants_builtin_users(
+    dacl: *mut windows_sys::Win32::Security::ACL,
+) -> Result<bool, HostBoundaryError> {
+    let mut users_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut users_sid_len = users_sid.len() as u32;
+    if unsafe {
+        CreateWellKnownSid(
+            WinBuiltinUsersSid,
+            null_mut(),
+            users_sid.as_mut_ptr().cast(),
+            &mut users_sid_len,
+        )
+    } == 0
+    {
+        return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
+    }
+    let mut information = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+        || information.AceCount > MAX_ACL_ACE_COUNT
+    {
+        return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
+    }
+    for index in 0..information.AceCount {
+        let mut raw_ace = null_mut();
+        if unsafe { GetAce(dacl, index, &mut raw_ace) } == 0 || raw_ace.is_null() {
+            return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
+        }
+        let header = unsafe { &*raw_ace.cast::<ACE_HEADER>() };
+        match header.AceType {
+            0 => {
+                let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                let ace_size = usize::from(header.AceSize);
+                if ace_size < sid_offset + 8 {
+                    return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
+                }
+                let ace = unsafe { &*raw_ace.cast::<ACCESS_ALLOWED_ACE>() };
+                let sid = (&ace.SidStart as *const u32)
+                    .cast_mut()
+                    .cast::<core::ffi::c_void>();
+                if unsafe { IsValidSid(sid) } == 0 {
+                    return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
+                }
+                let sid_len = unsafe { GetLengthSid(sid) } as usize;
+                if sid_len > ace_size - sid_offset {
+                    return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
+                }
+                if unsafe { EqualSid(sid, users_sid.as_mut_ptr().cast()) } != 0 {
+                    return Ok(true);
+                }
+            }
+            1 => {} // ACCESS_DENIED_ACE_TYPE cannot grant pipe access.
+            // Object, callback, audit, and unknown ACE forms make this
+            // security boundary harder to evaluate; service pipes use only
+            // explicit basic allow/deny ACEs.
+            _ => return Err(HostBoundaryError::InvalidServiceSecurityDescriptor),
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod restricted_workload_pipe_acl_tests {
+    use super::*;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+
+    #[test]
+    fn service_pipe_rejects_builtin_users_allow_ace() {
+        let sddl: Vec<u16> = "D:P(A;;GRGW;;;BU)".encode_utf16().chain(Some(0)).collect();
+        let mut raw_descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut raw_descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let _descriptor = SecurityDescriptorAllocation(raw_descriptor);
+        let descriptor = unsafe { &mut *raw_descriptor.cast::<SECURITY_DESCRIPTOR>() };
+        assert!(unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor) }.is_err());
     }
 }
 

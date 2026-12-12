@@ -151,7 +151,9 @@ policy strict: the current increment creates a separate primary restricted
 workload token, removes every source-token privilege except
 `SeChangeNotifyPrivilege`, and adds BUILTIN\Users as a restricting SID. The
 fixture grants that SID read/execute on launch objects only; service state and
-control/configuration files remain outside that grant. A code review found and
+control/configuration files remain outside that grant. Service pipe descriptor
+validation rejects BUILTIN\Users allow ACEs and non-basic ACE forms so the
+workload restricting SID cannot satisfy a broad pipe grant. A code review found and
 fixed a restricting-SID byte constant that had represented Administrators
 instead of Users. Windows GNU all-target compilation and `scripts/preflight.sh`
 pass after the correction. Native Windows SCM validation must still show start

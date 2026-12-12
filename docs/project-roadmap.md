@@ -95,7 +95,8 @@ of the elevated virtual-service token at the strict workload launch-token
 boundary. Keep that boundary closed and use a separate restricted workload
 token. The current local fix removes all child privileges except
 `SeChangeNotifyPrivilege`, restricts access checks with BUILTIN\Users, and
-limits the fixture Users ACE to launch read/execute objects. Native SCM
+limits the fixture Users ACE to launch read/execute objects. Service pipe
+descriptor validation rejects BUILTIN\Users allow ACEs and complex ACE forms. Native SCM
 validation of the corrected token and the lifecycle remains pending; 2C stays
 `in_progress`.
 
