@@ -80,17 +80,21 @@ mod windows_main {
         }
 
         fn initialize(&mut self) -> Result<(), String> {
+            self.startup_stage("catalog:start");
             let key_bytes = decode_hex_32(&self.config.catalog.public_key_hex)?;
             let key = VerifyingKey::from_bytes(&key_bytes)
                 .map_err(|error| format!("invalid catalog verifying key: {error}"))?;
             let authority =
                 SignedCatalogSessionAuthority::from_signed_file(&self.config.catalog.path, key)
                     .map_err(|_| "signed catalog verification failed".to_owned())?;
+            self.startup_stage("catalog:ready");
 
+            self.startup_stage("trusted-launch-root:start");
             let root = Arc::new(
                 TrustedLaunchRoot::open(&self.config.trusted_launch_root)
                     .map_err(|error| format!("trusted launch root rejected: {error:?}"))?,
             );
+            self.startup_stage("trusted-launch-root:ready");
             let entries = self
                 .config
                 .launches
@@ -103,6 +107,7 @@ mod windows_main {
                 desired_workloads: self.config.health.desired_workloads as usize,
                 workload_backend: self.config.health.workload_backend.clone(),
             };
+            self.startup_stage("sqlite-composition:start");
             let bridge = CoreServicesRuntimeBridge::open_sqlite_with_native_workloads_and_ozmafs(
                 &self.config.stores.settings_database,
                 &self.config.stores.ozmafs_database,
@@ -111,7 +116,9 @@ mod windows_main {
                 registry,
             )
             .map_err(|error| format!("Core runtime composition failed: {error:?}"))?;
+            self.startup_stage("sqlite-composition:ready");
 
+            self.startup_stage("pipe-security:start");
             let sddl = self
                 .config
                 .pipe
@@ -134,16 +141,41 @@ mod windows_main {
             self.descriptor = Some(SecurityDescriptorAllocation(descriptor));
             self.authority = Some(authority);
             self.bridge = Some(bridge);
+            self.startup_stage("pipe-security:ready");
             Ok(())
+        }
+
+        fn startup_stage(&self, stage: &str) {
+            #[cfg(debug_assertions)]
+            {
+                use std::io::Write;
+                let path = self
+                    .config
+                    .stores
+                    .workload_database
+                    .with_extension("startup-trace");
+                if let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(file, "{stage}");
+                }
+            }
+            #[cfg(not(debug_assertions))]
+            let _ = stage;
         }
     }
 
     impl WindowsServiceRuntime for RunningRuntime {
         fn start(&mut self, stop: ServiceStopToken, deadline: Instant) -> Result<(), String> {
+            self.startup_stage("runtime-start:begin");
             if stop.is_stop_requested() || Instant::now() >= deadline {
                 return Err("service startup deadline expired".into());
             }
-            self.initialize()
+            self.initialize()?;
+            self.startup_stage("runtime-start:ready");
+            Ok(())
         }
 
         fn run(&mut self, stop: ServiceStopToken) -> Result<(), String> {

@@ -201,7 +201,15 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({"status":"exercised","service_sid":service_sid,"pipe_server_acl":"explicit"}),
         );
 
-        run_service_cli(fixture, "start")?;
+        run_service_cli(fixture, "start").map_err(|error| {
+            let trace_path = fixture.root.join("state").join("workload.startup-trace");
+            let trace = fs::read_to_string(trace_path)
+                .unwrap_or_else(|read_error| format!("unavailable: {read_error}"));
+            let status = query_status(&fixture.service_name)
+                .map(|status| format!("{status:?}"))
+                .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
+            format!("{error}; service startup trace: {trace:?}; SCM status: {status}")
+        })?;
         let first_pid = wait_running(&fixture.service_name, None, Duration::from_secs(45))?;
         evidence.cases.insert(
             "start_and_running".into(),

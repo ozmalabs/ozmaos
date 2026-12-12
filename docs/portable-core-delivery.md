@@ -178,6 +178,13 @@ full provider suite, concurrency
 limits, power-loss durability, and the SQLite path-reopen race open. 2C.7 and
 2C stay `in_progress` until the native workflow result is reviewed.
 
+Hosted run `48969791018` confirms the recovery-action access fix: service
+installation and service-account ACL setup passed. Start then remained pending
+for the configured 30-second deadline, so no pipe or lifecycle cases ran. The
+next harness revision records debug startup stages in the private state
+directory and captures SCM status on start failure; native rerun is required
+to identify and fix the initialization stall.
+
 Hosted run `48954032290` found a primary-versus-impersonation token query error
 and a settings ACL test fixture that relied on Administrator bypass. Both are
 being investigated after run `48955072075` still failed during token validation
