@@ -181,9 +181,12 @@ limits, power-loss durability, and the SQLite path-reopen race open. 2C.7 and
 Hosted run `48969791018` confirms the recovery-action access fix: service
 installation and service-account ACL setup passed. Start then remained pending
 for the configured 30-second deadline, so no pipe or lifecycle cases ran. The
-next harness revision records debug startup stages in the private state
-directory and captures SCM status on start failure; native rerun is required
-to identify and fix the initialization stall.
+next run `48970466973` retained the debug trace and SCM status: catalog
+verification completed, but `TrustedLaunchRoot::open` did not reach its ready
+marker. Three configured SCM retries ended with the service Stopped and
+service-specific exit 1. The trusted-root validator now reports token policy
+and each directory open, ACL, and final-path stage to the trace. A native rerun
+is required to identify and fix the failing check.
 
 Hosted run `48954032290` found a primary-versus-impersonation token query error
 and a settings ACL test fixture that relied on Administrator bypass. Both are

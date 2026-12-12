@@ -90,10 +90,16 @@ mod windows_main {
             self.startup_stage("catalog:ready");
 
             self.startup_stage("trusted-launch-root:start");
-            let root = Arc::new(
-                TrustedLaunchRoot::open(&self.config.trusted_launch_root)
-                    .map_err(|error| format!("trusted launch root rejected: {error:?}"))?,
-            );
+            let trusted_root_path = self.config.trusted_launch_root.clone();
+            let root = match TrustedLaunchRoot::open_with_observer(&trusted_root_path, |stage| {
+                self.startup_stage(&format!("trusted-launch-root:{stage}"))
+            }) {
+                Ok(root) => Arc::new(root),
+                Err(error) => {
+                    self.startup_stage(&format!("trusted-launch-root:error:{error:?}"));
+                    return Err(format!("trusted launch root rejected: {error:?}"));
+                }
+            };
             self.startup_stage("trusted-launch-root:ready");
             let entries = self
                 .config

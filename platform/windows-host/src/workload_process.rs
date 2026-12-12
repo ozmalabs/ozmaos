@@ -192,7 +192,18 @@ impl TrustedLaunchRoot {
     /// the inherited service token must be unprivileged and unable to mutate
     /// any ancestor or the root itself.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, BrokerFault> {
+        Self::open_with_observer(path, |_| {})
+    }
+
+    /// Open a trusted root while reporting bounded startup stages to a
+    /// caller-owned diagnostic sink. The observer receives only stage labels
+    /// and security token metadata; it cannot affect authorization decisions.
+    pub fn open_with_observer(
+        path: impl AsRef<Path>,
+        mut observe: impl FnMut(&str),
+    ) -> Result<Self, BrokerFault> {
         let path = path.as_ref();
+        observe("path-check:start");
         if !path.is_absolute()
             || path.components().any(|part| {
                 matches!(
@@ -203,7 +214,12 @@ impl TrustedLaunchRoot {
         {
             return Err(BrokerFault::Denied);
         }
-        reject_privileged_inherited_token()?;
+        observe("token-check:start");
+        reject_privileged_inherited_token_with_observer(&mut observe).map_err(|error| {
+            observe(&format!("token-check:error:{error:?}"));
+            error
+        })?;
+        observe("token-check:ready");
 
         let mut candidates = path
             .ancestors()
@@ -214,16 +230,27 @@ impl TrustedLaunchRoot {
         let mut final_root = None;
         for (index, candidate) in candidates.iter().enumerate() {
             let context = candidate.to_string_lossy().into_owned();
+            observe(&format!("component-{index}:open:start"));
             #[cfg(test)]
             eprintln!("launch root component: opening {context}");
-            let handle = open_directory_component(candidate)?;
+            let handle = open_directory_component(candidate).map_err(|error| {
+                observe(&format!("component-{index}:open:error:{error:?}"));
+                error
+            })?;
+            observe(&format!("component-{index}:open:ready"));
             validate_directory_handle(
                 handle.0,
                 index + 1 == candidates.len(),
                 index + 1 == candidates.len(),
                 &context,
-            )?;
+            )
+            .map_err(|error| {
+                observe(&format!("component-{index}:security:error:{error:?}"));
+                error
+            })?;
+            observe(&format!("component-{index}:security:ready"));
             let final_path = final_path_for_handle(handle.0).map_err(|error| {
+                observe(&format!("component-{index}:final-path:error:{error:?}"));
                 #[cfg(test)]
                 eprintln!("launch root component {context}: final-path query failed: {error:?}");
                 error
@@ -240,6 +267,7 @@ impl TrustedLaunchRoot {
             }
             handles.push(handle);
         }
+        observe("path-check:complete");
         let path = final_root.ok_or(BrokerFault::Denied)?;
         let normalized = windows_path_units(&path);
         if normalized.len() < 3 {
@@ -309,6 +337,12 @@ impl TrustedLaunchRoot {
 }
 
 fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
+    reject_privileged_inherited_token_with_observer(&mut |_| {})
+}
+
+fn reject_privileged_inherited_token_with_observer(
+    observe: &mut impl FnMut(&str),
+) -> Result<OwnedHandle, BrokerFault> {
     let mut process_token = null_mut();
     if unsafe {
         OpenProcessToken(
@@ -422,6 +456,10 @@ fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
         .collect::<Vec<_>>();
     let policy =
         validate_launch_token_privileges(elevation.TokenIsElevated != 0, &privilege_records);
+    observe(&format!(
+        "token-policy:elevated={}:privileges={privilege_records:?}:result={policy:?}",
+        elevation.TokenIsElevated
+    ));
     #[cfg(test)]
     eprintln!(
         "launch token policy: elevation={}, privilege LUIDs={:?}, result={policy:?}",
