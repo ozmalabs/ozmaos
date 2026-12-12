@@ -47,7 +47,7 @@ use windows_sys::Win32::Security::{
     AccessCheck, AclSizeInformation, AdjustTokenPrivileges, CopySid, CreateRestrictedToken,
     DuplicateToken, DuplicateTokenEx, GetAce, GetAclInformation, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetTokenInformation, IsTokenRestricted, IsValidAcl,
-    IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, SecurityImpersonation,
+    IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, MapGenericMask, SecurityImpersonation,
     SetSecurityDescriptorDacl, SetUserObjectSecurity, TokenElevation, TokenGroups, TokenPrimary,
     TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenType, TokenUser, ACCESS_ALLOWED_ACE,
     ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
@@ -1276,6 +1276,8 @@ fn access_check_outcome(
     mapping: &GENERIC_MAPPING,
     desired: u32,
 ) -> AccessCheckOutcome {
+    let mut mapped_desired = desired;
+    unsafe { MapGenericMask(&mut mapped_desired, mapping) };
     let mut privilege_storage = [0u64; 64];
     let mut privilege_length = size_of_val(&privilege_storage) as u32;
     let mut granted = 0;
@@ -1285,7 +1287,7 @@ fn access_check_outcome(
         AccessCheck(
             descriptor,
             token,
-            desired,
+            mapped_desired,
             mapping,
             privilege_storage.as_mut_ptr().cast::<PRIVILEGE_SET>(),
             &mut privilege_length,
@@ -1300,7 +1302,7 @@ fn access_check_outcome(
     };
     #[cfg(test)]
     eprintln!(
-        "launch AccessCheck desired={desired:#010x} success={} win32={error} granted={granted:#010x} allowed={allowed}",
+        "launch AccessCheck desired={desired:#010x} mapped={mapped_desired:#010x} success={} win32={error} granted={granted:#010x} allowed={allowed}",
         success != 0
     );
     AccessCheckOutcome {
@@ -1422,35 +1424,16 @@ fn check_access_denied(
     desired: u32,
     _context: &str,
 ) -> Result<(), BrokerFault> {
-    let mut privilege_storage = [0u64; 64];
-    let mut privilege_length = size_of_val(&privilege_storage) as u32;
-    let mut granted = 0;
-    let mut allowed = 0i32;
-    unsafe { SetLastError(0) };
-    let success = unsafe {
-        AccessCheck(
-            descriptor,
-            token,
-            desired,
-            mapping,
-            privilege_storage.as_mut_ptr().cast::<PRIVILEGE_SET>(),
-            &mut privilege_length,
-            &mut granted,
-            &mut allowed,
-        )
-    };
-    let _error = if success == 0 {
-        unsafe { GetLastError() }
-    } else {
-        0
-    };
+    let outcome = access_check_outcome(descriptor, token, mapping, desired);
     #[cfg(test)]
     eprintln!(
-        "launch AccessCheck object={_context} desired={desired:#010x} success={} win32={_error} granted={granted:#010x} allowed={allowed} privilege_buffer_capacity={} privilege_buffer_result={privilege_length}",
-        success != 0,
-        size_of_val(&privilege_storage)
+        "launch AccessCheck denial object={_context} desired={desired:#010x} api={} win32={} granted={:#010x} allowed={}",
+        outcome.api_succeeded,
+        outcome.error,
+        outcome.granted,
+        outcome.allowed
     );
-    if success == 0 || allowed != 0 {
+    if !outcome.api_succeeded || outcome.allowed {
         return Err(BrokerFault::Denied);
     }
     Ok(())
@@ -3625,8 +3608,26 @@ fn create_contained_suspended(
         .encode_wide()
         .chain(Some(0))
         .collect();
+    let mut explicit_desktop = if root.workload_token.is_some() {
+        let station = unsafe { GetProcessWindowStation() };
+        let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+        if station.is_null() || desktop.is_null() {
+            return Err(BrokerFault::Denied);
+        }
+        let mut path = user_object_name(station, "window-station")?;
+        path.push('\\' as u16);
+        path.extend(user_object_name(desktop, "desktop")?);
+        path.push(0);
+        Some(path)
+    } else {
+        None
+    };
     let mut startup: STARTUPINFOW = unsafe { zeroed() };
     startup.cb = size_of::<STARTUPINFOW>() as u32;
+    if let Some(path) = explicit_desktop.as_mut() {
+        startup.lpDesktop = path.as_mut_ptr();
+        observe("process:create:desktop-binding:explicit-inherited");
+    }
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
     observe("process:create:start");
     let created = if let Some(token) = root.workload_token.as_ref() {
@@ -3853,6 +3854,21 @@ fn open_user_object_for_security(
     desktop: bool,
     label: &str,
 ) -> Result<UserObjectHandle, BrokerFault> {
+    let mut name = user_object_name(inherited_object, label)?;
+    name.push(0);
+    let desired_access = READ_CONTROL | WRITE_DAC;
+    let handle = if desktop {
+        unsafe { OpenDesktopW(name.as_ptr(), 0, 0, desired_access) }
+    } else {
+        unsafe { OpenWindowStationW(name.as_ptr(), 0, desired_access) }
+    };
+    if handle.is_null() {
+        return Err(win32_failure(&format!("open {label} with WRITE_DAC")));
+    }
+    Ok(UserObjectHandle(handle, desktop))
+}
+
+fn user_object_name(inherited_object: HANDLE, label: &str) -> Result<Vec<u16>, BrokerFault> {
     let mut required = 0;
     let _ = unsafe {
         GetUserObjectInformationW(inherited_object, UOI_NAME, null_mut(), 0, &mut required)
@@ -3884,17 +3900,8 @@ fn open_user_object_for_security(
     if terminator == 0 {
         return Err(BrokerFault::Denied);
     }
-    let name = &name[..=terminator];
-    let desired_access = READ_CONTROL | WRITE_DAC;
-    let handle = if desktop {
-        unsafe { OpenDesktopW(name.as_ptr(), 0, 0, desired_access) }
-    } else {
-        unsafe { OpenWindowStationW(name.as_ptr(), 0, desired_access) }
-    };
-    if handle.is_null() {
-        return Err(win32_failure(&format!("open {label} with WRITE_DAC")));
-    }
-    Ok(UserObjectHandle(handle, desktop))
+    name.truncate(terminator);
+    Ok(name)
 }
 
 struct UserObjectHandle(HANDLE, bool);

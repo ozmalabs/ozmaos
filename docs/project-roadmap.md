@@ -247,8 +247,13 @@ being present. Review found the window-station `GENERIC_ALL` mapping omitted
 the SDK full-access mask and records missing rights plus deny ACEs. Run
 `48993793685` on `6eaf3e4` still failed the combined check even though every
 individual access bit passed and no deny ACEs were present. The latest
-diagnostic compares generic and explicit full masks and records raw AccessCheck
-results. The
+run `48994389699` on `94dab5b` proved the explicit full station and desktop
+masks pass, but `CreateProcessWithTokenW` still returns Win32 5. Its generic
+AccessCheck error (1360) was a diagnostic defect: `AccessCheck` requires the
+desired generic mask to be mapped first. The current change maps those rights
+and supplies the exact inherited `station\desktop` through `lpDesktop` after
+granting the target user and restricting SIDs, to isolate the API's automatic
+ACL update. The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy
 before closing 2C.

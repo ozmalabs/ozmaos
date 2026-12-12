@@ -233,17 +233,18 @@ but `CreateProcessWithTokenW` also requires `TOKEN_ASSIGN_PRIMARY`. The current
 fix duplicates the already restricted token with those exact launch rights;
 however, hosted run `48978663793` on `d14abca` still returned Win32 5 with
 those rights present. The caller's `SeImpersonatePrivilege` was enabled, and the
-target remained a restricted primary token in session 0. A remaining documented
-boundary is `CreateProcessWithTokenW`'s NULL `lpDesktop` behavior: it adds user
-permission to the inherited window station and desktop. Require the exact
+target remained a restricted primary token in session 0. With a null
+`lpDesktop`, `CreateProcessWithTokenW` adds the target user's permission to the
+inherited window station and desktop; with an explicit desktop name, the caller
+must add it. The launch provider now uses the exact inherited `station\desktop`
+name after provisioning its ACLs. Require the exact
 virtual-service user SID and service-specific restricting-SID ACE, caller
 `WRITE_DAC`, and a passing restricted-token access check before calling it,
 then verify target-token access after the API returns; terminate the suspended
 child if the post-creation check fails. The current diagnostic increment checks
 target-token read/execute on the image and traversal on the launch directories,
 and records caller `SeIncreaseQuotaPrivilege`. Do not grant BUILTIN Users broad
-access to shared window-station objects or demand target `GENERIC_ALL` before
-the API has applied its documented user ACE. Map station `GENERIC_ALL` to
+access to shared window-station objects. Map station `GENERIC_ALL` to
 `WINSTA_ALL_ACCESS` (`0xF037F`) and desktop `GENERIC_ALL` to `0xF01FF`. The
 current helper adds the virtual-service user and service-specific restricting-SID ACEs to the inherited
 station and desktop and does not restore their prior DACLs; their lifetime and
