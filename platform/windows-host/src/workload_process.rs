@@ -43,12 +43,12 @@ use windows_sys::Win32::Security::{
     DuplicateToken, GetAce, GetAclInformation, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetTokenInformation, IsTokenRestricted, IsValidAcl,
     IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, SecurityImpersonation, TokenElevation,
-    TokenGroups, TokenPrivileges, TokenRestrictedSids, TokenUser, WinBuiltinUsersSid,
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-    GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES,
-    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
-    SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    TokenGroups, TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenType, TokenUser,
+    WinBuiltinUsersSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+    LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES,
+    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -3320,6 +3320,23 @@ fn create_contained_suspended(
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
     observe("process:create:start");
     let created = if let Some(token) = root.workload_token.as_ref() {
+        let mut caller_token = null_mut();
+        let caller_privilege = if unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut caller_token)
+        } != 0
+            && !caller_token.is_null()
+        {
+            let caller_token = OwnedHandle(caller_token);
+            token_privilege_presence_enabled(caller_token.0, 29, 0)
+        } else {
+            None
+        };
+        let target_type = token_scalar_information(token.0, TokenType);
+        let target_session = token_scalar_information(token.0, TokenSessionId);
+        let target_restricted = unsafe { IsTokenRestricted(token.0) } != 0;
+        observe(&format!(
+            "process:create:token-state:caller-seimpersonate={caller_privilege:?}:target-type={target_type:?}:target-session={target_session:?}:target-restricted={target_restricted}"
+        ));
         unsafe {
             CreateProcessWithTokenW(
                 token.0,
@@ -3372,6 +3389,44 @@ fn create_contained_suspended(
         process: Some(process),
         thread: Some(thread),
         job: Some(job),
+    })
+}
+
+fn token_scalar_information(token: HANDLE, class: i32) -> Option<u32> {
+    let information = token_information(token, class).ok()?;
+    if information.byte_len < size_of::<u32>() {
+        return None;
+    }
+    Some(unsafe { *information.words.as_ptr().cast::<u32>() })
+}
+
+fn token_privilege_presence_enabled(
+    token: HANDLE,
+    luid_low: u32,
+    luid_high: i32,
+) -> Option<(bool, bool)> {
+    let information = token_information(token, TokenPrivileges).ok()?;
+    if information.byte_len < std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges) {
+        return None;
+    }
+    let privileges = unsafe { &*information.words.as_ptr().cast::<TOKEN_PRIVILEGES>() };
+    let count = privileges.PrivilegeCount as usize;
+    let required = count
+        .checked_mul(size_of::<LUID_AND_ATTRIBUTES>())?
+        .checked_add(std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges))?;
+    if required > information.byte_len {
+        return None;
+    }
+    let privileges = unsafe { std::slice::from_raw_parts(privileges.Privileges.as_ptr(), count) };
+    let privilege = privileges.iter().find(|privilege| {
+        privilege.Luid.LowPart == luid_low && privilege.Luid.HighPart == luid_high
+    });
+    Some(match privilege {
+        Some(privilege) => (
+            true,
+            privilege.Attributes & windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED != 0,
+        ),
+        None => (false, false),
     })
 }
 

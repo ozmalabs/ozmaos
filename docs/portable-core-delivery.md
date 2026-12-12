@@ -217,6 +217,14 @@ limit setup, `CreateProcessWithTokenW`, and process-to-job assignment. Native
 Windows evidence is still required to identify the failure and exercise the
 remaining lifecycle cases.
 
+Run `48977759084` on `1ea605a` showed Job Object creation and resource-limit
+configuration/readback succeed, then `CreateProcessWithTokenW` returns Win32 5
+(`ERROR_ACCESS_DENIED`); assignment is not reached. The new trace records the
+caller process's `SeImpersonatePrivilege` presence/enabled state and the target
+token's type, session, and restricted status. This error alone does not identify
+the failing access check. Keep the restricted token policy intact pending the
+native diagnostic rerun.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

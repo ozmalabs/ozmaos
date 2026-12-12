@@ -151,6 +151,15 @@ Running. The current increment records job creation and resource-limit setup,
 required to identify the process-creation failure and continue lifecycle
 acceptance; 2C remains `in_progress`.
 
+Hosted run `48977759084` on `1ea605a` showed job creation and resource-limit
+readback pass, then `CreateProcessWithTokenW` returned Win32 5
+(`ERROR_ACCESS_DENIED`); job assignment was not reached. The native report does
+not yet establish which token or API access check caused the denial. The current
+diagnostic increment records whether the caller has enabled
+`SeImpersonatePrivilege` and the target token type, session, and restricted
+state. Keep the child token and ACL policy unchanged until native evidence
+isolates the failing check; 2C remains `in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 
