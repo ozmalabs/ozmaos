@@ -46,7 +46,7 @@ use windows_sys::Win32::Security::{
     TokenGroups, TokenPrivileges, TokenRestrictedSids, TokenUser, WinBuiltinUsersSid,
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
     DISABLE_MAX_PRIVILEGE, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
-    LUA_TOKEN, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES,
+    LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES,
     SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_ELEVATION,
     TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
@@ -264,7 +264,7 @@ impl RestrictedWorkloadLaunchToken {
         if unsafe {
             CreateRestrictedToken(
                 source_token.0,
-                DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
+                DISABLE_MAX_PRIVILEGE,
                 0,
                 null(),
                 delete_privileges.len() as u32,
