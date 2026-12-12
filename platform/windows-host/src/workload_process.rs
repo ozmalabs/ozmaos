@@ -34,11 +34,21 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
+#[cfg(debug_assertions)]
+use windows_service::service::ServiceAccess;
+#[cfg(debug_assertions)]
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+#[cfg(debug_assertions)]
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, SetLastError, ERROR_NO_TOKEN, HANDLE, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+#[cfg(debug_assertions)]
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
 use windows_sys::Win32::Security::Authorization::{
     SetEntriesInAclW, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_WINDOW_OBJECT,
     TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
@@ -56,19 +66,23 @@ use windows_sys::Win32::Security::{
     SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
+#[cfg(debug_assertions)]
+use windows_sys::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING,
-    READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC,
+    WRITE_OWNER,
 };
 #[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateSymbolicLinkW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
 };
+#[cfg(debug_assertions)]
+use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_WRITE};
 #[cfg(debug_assertions)]
 use windows_sys::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
 use windows_sys::Win32::System::JobObjects::{
@@ -194,6 +208,15 @@ pub struct NativeProcessLaunchRegistry {
     entries: BTreeMap<String, NativeProcessLaunch>,
     ambiguous_digests: BTreeSet<String>,
     trusted_root: Option<Arc<TrustedLaunchRoot>>,
+    #[cfg(debug_assertions)]
+    candidate_boundary_probe: Option<CandidateBoundaryProbeContext>,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Debug)]
+struct CandidateBoundaryProbeContext {
+    pipe_dacl_sddl: String,
+    service_name: String,
 }
 
 /// A host-configured, immutable namespace from which workload images may be
@@ -841,6 +864,7 @@ fn has_expected_restricting_sid(
     has_restricting_sid_bytes(token, expected_sid.as_bytes())
 }
 
+#[cfg(debug_assertions)]
 fn has_restriction_probe_sid(token: HANDLE, expected_sid: &[u8]) -> Result<bool, BrokerFault> {
     has_restricting_sid_bytes(token, expected_sid)
 }
@@ -1504,6 +1528,10 @@ fn create_restriction_probe_token(
 fn observe_restricted_system_dll_access(
     target_primary_token: HANDLE,
     expected_restricting_sid: &WorkloadRestrictingSid,
+    launch: &NativeProcessLaunch,
+    launch_directory: &Path,
+    workload_journal_path: Option<&Path>,
+    boundary_probe: Option<&CandidateBoundaryProbeContext>,
     observe: &mut impl FnMut(&str),
 ) {
     let target_token = match validate_launch_token(
@@ -1692,6 +1720,473 @@ fn observe_restricted_system_dll_access(
             candidates,
         ));
     }
+
+    for (candidate, candidate_token) in &restriction_probes {
+        observe_candidate_trusted_path_access(
+            candidate,
+            candidate_token.0,
+            "launch-image",
+            &launch.image,
+            false,
+            observe,
+        );
+        observe_candidate_trusted_path_access(
+            candidate,
+            candidate_token.0,
+            "launch-directory",
+            launch_directory,
+            true,
+            observe,
+        );
+        if let Some(journal_path) = workload_journal_path {
+            observe_candidate_trusted_path_access(
+                candidate,
+                candidate_token.0,
+                "workload-journal-file",
+                journal_path,
+                false,
+                observe,
+            );
+            if let Some(parent) = journal_path.parent() {
+                observe_candidate_trusted_path_access(
+                    candidate,
+                    candidate_token.0,
+                    "workload-journal-parent",
+                    parent,
+                    true,
+                    observe,
+                );
+            }
+        } else {
+            observe(&format!(
+                "process:create:system-dll-access:{candidate}:workload-journal-path-unavailable"
+            ));
+        }
+        if let Some(context) = boundary_probe {
+            observe_candidate_pipe_access(candidate, candidate_token.0, context, observe);
+            observe_candidate_service_control_access(
+                candidate,
+                candidate_token.0,
+                context,
+                observe,
+            );
+        } else {
+            observe(&format!(
+                "process:create:candidate-boundary:{candidate}:context-unavailable"
+            ));
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn observe_candidate_trusted_path_access(
+    candidate: &str,
+    token: HANDLE,
+    object_name: &str,
+    path: &Path,
+    is_directory: bool,
+    observe: &mut impl FnMut(&str),
+) {
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if is_directory {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            flags,
+            null_mut(),
+        )
+    };
+    if handle.is_null() || handle == -1isize as HANDLE {
+        observe(&format!(
+            "process:create:system-dll-access:{candidate}:{object_name}:open-error={}",
+            unsafe { GetLastError() }
+        ));
+        return;
+    }
+    let handle = OwnedHandle(handle);
+    let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    if unsafe { GetFileInformationByHandle(handle.0, &mut file_info) } == 0 {
+        observe(&format!(
+            "process:create:system-dll-access:{candidate}:{object_name}:metadata-error={}",
+            unsafe { GetLastError() }
+        ));
+        return;
+    }
+    if (file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != is_directory
+        || file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        observe(&format!(
+            "process:create:system-dll-access:{candidate}:{object_name}:unexpected-file-type-or-reparse"
+        ));
+        return;
+    }
+    let final_path = final_path_for_handle(handle.0)
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|error| format!("unavailable:{error:?}"));
+    let file_identity = format!(
+        "volume={:08x},index={:08x}{:08x}",
+        file_info.dwVolumeSerialNumber, file_info.nFileIndexHigh, file_info.nFileIndexLow
+    );
+    let mut owner = null_mut();
+    let mut group = null_mut();
+    let mut dacl = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle.0,
+            1, // SE_FILE_OBJECT
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 || descriptor.is_null() {
+        observe(&format!(
+            "process:create:system-dll-access:{candidate}:{object_name}:descriptor-error={status}"
+        ));
+        if !descriptor.is_null() {
+            unsafe { LocalFree(descriptor) };
+        }
+        return;
+    }
+    let descriptor = LocalSecurityDescriptor(descriptor);
+    let absolute = match absolute_security_descriptor(descriptor.0, object_name) {
+        Ok(absolute) => absolute,
+        Err(error) => {
+            observe(&format!(
+                "process:create:system-dll-access:{candidate}:{object_name}:absolute-error={error:?}"
+            ));
+            return;
+        }
+    };
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: 0x001f_01ff,
+    };
+    let (expected_allowed, expected_denied): (&[(&str, u32)], &[(&str, u32)]) = match object_name {
+        "launch-image" => (
+            &[("read-data", FILE_READ_DATA), ("execute", FILE_EXECUTE)],
+            &[
+                ("write-data", FILE_WRITE_DATA),
+                ("append-data", FILE_APPEND_DATA),
+                ("write-attributes", FILE_WRITE_ATTRIBUTES),
+                ("write-ea", FILE_WRITE_EA),
+                ("delete", DELETE),
+                ("write-dac", WRITE_DAC),
+                ("write-owner", WRITE_OWNER),
+            ],
+        ),
+        "launch-directory" => (
+            &[
+                ("traverse", FILE_TRAVERSE),
+                ("read-attributes", FILE_READ_ATTRIBUTES),
+            ],
+            &[
+                ("write-attributes", FILE_WRITE_ATTRIBUTES),
+                ("add-file", FILE_ADD_FILE),
+                ("add-subdirectory", FILE_ADD_SUBDIRECTORY),
+                ("delete-child", FILE_DELETE_CHILD),
+                ("delete", DELETE),
+                ("write-dac", WRITE_DAC),
+                ("write-owner", WRITE_OWNER),
+            ],
+        ),
+        "workload-journal-file" => (
+            &[],
+            &[
+                ("read-data", FILE_READ_DATA),
+                ("write-data", FILE_WRITE_DATA),
+                ("append-data", FILE_APPEND_DATA),
+                ("write-attributes", FILE_WRITE_ATTRIBUTES),
+                ("write-ea", FILE_WRITE_EA),
+                ("delete", DELETE),
+                ("write-dac", WRITE_DAC),
+                ("write-owner", WRITE_OWNER),
+            ],
+        ),
+        _ => (
+            &[],
+            &[
+                // FILE_READ_DATA is FILE_LIST_DIRECTORY for directories.
+                ("list-directory", FILE_READ_DATA),
+                ("write-attributes", FILE_WRITE_ATTRIBUTES),
+                ("write-ea", FILE_WRITE_EA),
+                ("add-file", FILE_ADD_FILE),
+                ("add-subdirectory", FILE_ADD_SUBDIRECTORY),
+                ("delete-child", FILE_DELETE_CHILD),
+                ("delete", DELETE),
+                ("write-dac", WRITE_DAC),
+                ("write-owner", WRITE_OWNER),
+            ],
+        ),
+    };
+    let summarize = |label: &str, desired: u32, should_allow: bool| {
+        let outcome = access_check_outcome(absolute.descriptor(), token, &mapping, desired);
+        let met = access_expectation_met(&outcome, should_allow);
+        (
+            format!(
+                "{label}=(expected={},api={},allowed={},granted={:#010x},error={},met={met})",
+                if should_allow { "allow" } else { "deny" },
+                outcome.api_succeeded,
+                outcome.allowed,
+                outcome.granted,
+                outcome.error
+            ),
+            met,
+        )
+    };
+    let mut checks = expected_allowed
+        .iter()
+        .map(|(label, desired)| summarize(label, *desired, true))
+        .collect::<Vec<_>>();
+    checks.extend(
+        expected_denied
+            .iter()
+            .map(|(label, desired)| summarize(label, *desired, false)),
+    );
+    observe(&format!(
+        "process:create:system-dll-access:{candidate}:{object_name}:path={final_path}:identity={file_identity}:expectations-met={}:{}",
+        checks.iter().all(|(_, met)| *met),
+        checks
+            .into_iter()
+            .map(|(summary, _)| summary)
+            .collect::<Vec<_>>()
+            .join(",")
+    ));
+}
+
+#[cfg(debug_assertions)]
+fn observe_candidate_pipe_access(
+    candidate: &str,
+    token: HANDLE,
+    context: &CandidateBoundaryProbeContext,
+    observe: &mut impl FnMut(&str),
+) {
+    let sddl_sha256 = Sha256::digest(context.pipe_dacl_sddl.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let wide = context
+        .pipe_dacl_sddl
+        .encode_utf16()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let mut descriptor = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+        || descriptor.is_null()
+    {
+        observe(&format!(
+            "process:create:candidate-boundary:{candidate}:pipe:service={}:sddl-sha256={sddl_sha256}:descriptor-error={}",
+            context.service_name,
+            unsafe { GetLastError() }
+        ));
+        if !descriptor.is_null() {
+            unsafe { LocalFree(descriptor) };
+        }
+        return;
+    }
+    let descriptor = LocalSecurityDescriptor(descriptor);
+    let absolute = match absolute_security_descriptor(descriptor.0, "configured service pipe") {
+        Ok(absolute) => absolute,
+        Err(error) => {
+            observe(&format!(
+                "process:create:candidate-boundary:{candidate}:pipe:service={}:sddl-sha256={sddl_sha256}:absolute-error={error:?}",
+                context.service_name
+            ));
+            return;
+        }
+    };
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: 0x001f_01ff,
+    };
+    let read = access_check_outcome(absolute.descriptor(), token, &mapping, FILE_READ_DATA);
+    let write = access_check_outcome(absolute.descriptor(), token, &mapping, FILE_WRITE_DATA);
+    let read_met = access_expectation_met(&read, false);
+    let write_met = access_expectation_met(&write, false);
+    observe(&format!(
+        "process:create:candidate-boundary:{candidate}:pipe:service={}:sddl-sha256={sddl_sha256}:read=(expected=denied,api={},allowed={},granted={:#010x},error={},met={read_met}):write=(expected=denied,api={},allowed={},granted={:#010x},error={},met={write_met})",
+        context.service_name,
+        read.api_succeeded,
+        read.allowed,
+        read.granted,
+        read.error,
+        write.api_succeeded,
+        write.allowed,
+        write.granted,
+        write.error
+    ));
+}
+
+#[cfg(debug_assertions)]
+fn candidate_scm_control_denial_met(open_succeeded: bool, error: Option<i32>) -> bool {
+    !open_succeeded && error == Some(ERROR_ACCESS_DENIED as i32)
+}
+
+#[cfg(debug_assertions)]
+fn windows_service_error_code(error: &windows_service::Error) -> Option<i32> {
+    match error {
+        windows_service::Error::Winapi(error) => error.raw_os_error(),
+        _ => None,
+    }
+}
+
+#[cfg(debug_assertions)]
+fn observe_candidate_service_control_access(
+    candidate: &str,
+    token: HANDLE,
+    context: &CandidateBoundaryProbeContext,
+    observe: &mut impl FnMut(&str),
+) {
+    if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
+        observe(&format!(
+            "process:create:candidate-boundary:{candidate}:scm:service={}:impersonation=failed,error={}",
+            context.service_name,
+            unsafe { GetLastError() }
+        ));
+        return;
+    }
+    let mut observations = Vec::new();
+    let manager_result =
+        ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT);
+    let manager = match manager_result {
+        Ok(manager) => {
+            observations.push(format!(
+                "process:create:candidate-boundary:{candidate}:scm:connect=(expected=record,actual=allowed,error=0):service={}",
+                context.service_name
+            ));
+            Some(manager)
+        }
+        Err(error) => {
+            let raw = windows_service_error_code(&error);
+            let actual = if raw == Some(ERROR_ACCESS_DENIED as i32) {
+                "access-denied"
+            } else {
+                "error"
+            };
+            observations.push(format!(
+                "process:create:candidate-boundary:{candidate}:scm:connect=(expected=record,actual={actual},error={raw:?}):service={}",
+                context.service_name
+            ));
+            None
+        }
+    };
+    if let Some(manager) = manager.as_ref() {
+        for (label, access, expected_denied) in [
+            ("query-status", ServiceAccess::QUERY_STATUS, false),
+            ("query-config", ServiceAccess::QUERY_CONFIG, false),
+            ("read-control", ServiceAccess::READ_CONTROL, false),
+            ("stop", ServiceAccess::STOP, true),
+            ("start", ServiceAccess::START, true),
+            ("change-config", ServiceAccess::CHANGE_CONFIG, true),
+            ("delete", ServiceAccess::DELETE, true),
+            ("write-dac", ServiceAccess::WRITE_DAC, true),
+            ("write-owner", ServiceAccess::WRITE_OWNER, true),
+        ] {
+            match manager.open_service(&context.service_name, access) {
+                Ok(_service) => observations.push(format!(
+                    "process:create:candidate-boundary:{candidate}:scm:{label}=(expected={},actual=allowed,error=0):service={}",
+                    if expected_denied { "denied" } else { "record" },
+                    context.service_name
+                )),
+                Err(error) => {
+                    let raw = windows_service_error_code(&error);
+                    let actual = if raw == Some(ERROR_ACCESS_DENIED as i32) {
+                        "access-denied"
+                    } else {
+                        "error"
+                    };
+                    let met = if expected_denied {
+                        candidate_scm_control_denial_met(false, raw)
+                    } else {
+                        false
+                    };
+                    observations.push(format!(
+                        "process:create:candidate-boundary:{candidate}:scm:{label}=(expected={},actual={actual},error={raw:?},met={met}):service={}",
+                        if expected_denied { "denied" } else { "record" },
+                        context.service_name
+                    ));
+                }
+            }
+        }
+    } else {
+        for label in [
+            "query-status",
+            "query-config",
+            "read-control",
+            "stop",
+            "start",
+            "change-config",
+            "delete",
+            "write-dac",
+            "write-owner",
+        ] {
+            observations.push(format!(
+                "process:create:candidate-boundary:{candidate}:scm:{label}=(expected=denied,actual=not-attempted,met=false,reason=manager-connect-failed):service={}",
+                context.service_name
+            ));
+        }
+    }
+    drop(manager);
+    let reverted = unsafe { RevertToSelf() } != 0;
+    if !reverted {
+        // Continuing on this service thread with the candidate token active
+        // could lose diagnostics or run later listener work under that token.
+        std::process::abort();
+    }
+    observations.push(format!(
+        "process:create:candidate-boundary:{candidate}:scm:revert-to-self=true:service={}",
+        context.service_name
+    ));
+    let flushed = emit_candidate_observations_after_revert(observations, true, observe);
+    debug_assert!(flushed);
+}
+
+#[cfg(debug_assertions)]
+fn emit_candidate_observations_after_revert(
+    observations: Vec<String>,
+    reverted: bool,
+    observe: &mut impl FnMut(&str),
+) -> bool {
+    if !reverted {
+        return false;
+    }
+    for observation in observations {
+        observe(&observation);
+    }
+    true
+}
+
+#[cfg(debug_assertions)]
+fn access_expectation_met(outcome: &AccessCheckOutcome, should_allow: bool) -> bool {
+    outcome.api_succeeded && outcome.allowed == should_allow
 }
 
 struct AlignedSecurityBuffer(Vec<u64>);
@@ -1979,6 +2474,22 @@ impl NativeProcessLaunchRegistry {
         registry
     }
 
+    /// Attach diagnostic-only candidate-token boundary inputs. These values
+    /// are not consulted by production launch policy and exist only in debug
+    /// builds to compare candidate tokens with the configured pipe/SCM ACLs.
+    #[cfg(debug_assertions)]
+    pub fn with_candidate_boundary_probe(
+        mut self,
+        pipe_dacl_sddl: String,
+        service_name: String,
+    ) -> Self {
+        self.candidate_boundary_probe = Some(CandidateBoundaryProbeContext {
+            pipe_dacl_sddl,
+            service_name,
+        });
+        self
+    }
+
     pub fn has_trusted_root(&self) -> bool {
         self.trusted_root.is_some()
     }
@@ -2062,10 +2573,20 @@ impl WindowsWorkloadProcessManager {
             session.allowed_workload_artifact_digests.len(),
             entries.len()
         ));
-        scoped.registry = Arc::new(match &self.registry.trusted_root {
+        let registry = match &self.registry.trusted_root {
             Some(root) => NativeProcessLaunchRegistry::with_trusted_root(root.clone(), entries),
             None => NativeProcessLaunchRegistry::new(entries),
-        });
+        };
+        #[cfg(debug_assertions)]
+        let registry = if let Some(context) = &self.registry.candidate_boundary_probe {
+            registry.with_candidate_boundary_probe(
+                context.pipe_dacl_sddl.clone(),
+                context.service_name.clone(),
+            )
+        } else {
+            registry
+        };
+        scoped.registry = Arc::new(registry);
         scoped
     }
 
@@ -2454,9 +2975,14 @@ impl WindowsWorkloadProcessManager {
             }
         };
         self.submit_trace("submit:process-creation:start");
-        let staged = match create_contained_suspended(launch, root, &mut |stage| {
-            self.submit_trace(&format!("submit:process:{stage}"))
-        }) {
+        let staged = match create_contained_suspended(
+            launch,
+            root,
+            self.journal_path.as_deref(),
+            #[cfg(debug_assertions)]
+            self.registry.candidate_boundary_probe.as_ref(),
+            &mut |stage| self.submit_trace(&format!("submit:process:{stage}")),
+        ) {
             Ok(staged) => {
                 self.submit_trace("submit:process-creation:ready");
                 staged
@@ -4022,8 +4548,12 @@ fn query_job_resource_limits(job: HANDLE) -> Result<WindowsJobResourceLimits, Br
 fn create_contained_suspended(
     launch: &NativeProcessLaunch,
     root: &TrustedLaunchRoot,
+    workload_journal_path: Option<&Path>,
+    #[cfg(debug_assertions)] boundary_probe: Option<&CandidateBoundaryProbeContext>,
     observe: &mut impl FnMut(&str),
 ) -> Result<StagedChild, BrokerFault> {
+    #[cfg(not(debug_assertions))]
+    let _ = workload_journal_path;
     observe("resource-policy:validate");
     if let Err(error) = launch.resource_limits.validate() {
         observe(&format!("resource-policy:error:{error:?}"));
@@ -4169,7 +4699,15 @@ fn create_contained_suspended(
             return Err(BrokerFault::Denied);
         }
         #[cfg(debug_assertions)]
-        observe_restricted_system_dll_access(token.handle(), &token.restricting_sid, observe);
+        observe_restricted_system_dll_access(
+            token.handle(),
+            &token.restricting_sid,
+            launch,
+            launch.working_directory.as_deref().unwrap_or(root.path()),
+            workload_journal_path,
+            boundary_probe,
+            observe,
+        );
         unsafe {
             CreateProcessAsUserW(
                 token.handle(),
@@ -5658,6 +6196,45 @@ mod tests {
             (privilege.Luid.LowPart, privilege.Luid.HighPart) == (23, 0)
                 && privilege.Attributes & windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED != 0
         }));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn candidate_acl_diagnostic_requires_successful_expected_access_result() {
+        let outcome = |api_succeeded, allowed| AccessCheckOutcome {
+            api_succeeded,
+            allowed,
+            granted: 0,
+            error: 0,
+        };
+        assert!(access_expectation_met(&outcome(true, true), true));
+        assert!(access_expectation_met(&outcome(true, false), false));
+        assert!(!access_expectation_met(&outcome(true, true), false));
+        assert!(!access_expectation_met(&outcome(false, false), false));
+        assert!(candidate_scm_control_denial_met(
+            false,
+            Some(ERROR_ACCESS_DENIED as i32)
+        ));
+        assert!(!candidate_scm_control_denial_met(true, None));
+        assert!(!candidate_scm_control_denial_met(false, Some(1060)));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn candidate_scm_observations_are_buffered_until_after_revert() {
+        let mut emitted = Vec::new();
+        assert!(!emit_candidate_observations_after_revert(
+            vec!["scm:stop".to_owned()],
+            false,
+            &mut |line| emitted.push(line.to_owned()),
+        ));
+        assert!(emitted.is_empty());
+        assert!(emit_candidate_observations_after_revert(
+            vec!["scm:stop".to_owned(), "scm:revert=true".to_owned()],
+            true,
+            &mut |line| emitted.push(line.to_owned()),
+        ));
+        assert_eq!(emitted, ["scm:stop", "scm:revert=true"]);
     }
 
     #[test]

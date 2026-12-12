@@ -330,6 +330,22 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if submitted["store_revision"] != 1 || submitted["workload_revision"] != 1 {
             return Err(format!("unexpected WorkloadSubmit receipt: {submitted}"));
         }
+        let submit_trace =
+            fs::read_to_string(fixture.root.join("state").join("workload.submit-trace"))
+                .unwrap_or_default();
+        let candidate_sid_probe = json!({
+            "raw_trace_lines": submit_trace.lines().collect::<Vec<_>>(),
+            "boundary_checks": "diagnostic-only-unqualified",
+        });
+        evidence.cases.insert(
+            "workload_submit_running".into(),
+            json!({
+                "status":"exercised",
+                "store_revision":submitted["store_revision"],
+                "workload_revision":submitted["workload_revision"],
+                "candidate_sid_probe":candidate_sid_probe
+            }),
+        );
         let running_workload = wait_workload_phase(
             &fixture.pipe_name,
             "running",
@@ -362,7 +378,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "status":"passed",
                 "store_revision":running_workload["store_revision"],
                 "workload_revision":running_workload["desired"]["revision"],
-                "observation":running_workload["observed"]["phase"]
+                "observation":running_workload["observed"]["phase"],
+                "candidate_sid_probe":candidate_sid_probe,
             }),
         );
 

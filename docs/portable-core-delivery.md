@@ -457,6 +457,27 @@ probe now builds candidates from the original service token with both the privat
 SID and production privilege deletions, and logs the restricted SID entries. Keep
 2C `in_progress`.
 
+Hosted run `49017763124` on `d7b66c3` confirms the corrected candidate probe now
+builds from the service primary token in one call and records both the private
+SID and candidate SID. On Windows Server 2025 build 26100, the candidate BUILTIN
+Users token passes read/execute AccessCheck on `ntdll.dll`, `kernelbase.dll`, and
+`kernel32.dll`; the S-1-5-12 token is present but denied on all three, and both
+App Packages token creations return Win32 87. The production workload token
+remains unchanged and the child still exits with `0xc0000022` before Get observes
+Running. Settings/OzmaFS and Submit receipt pass; service remains Running. Report
+SHA-256 `552286c9249611b854ab4def5cbe8cc14f1350928463dd86b948a04680ab81be`;
+SCM artifact digest `sha256:4cc700afca75e989c0bca7fd3e1520c50ac13844b1e4d2e9a9baf61f326d383f`.
+The candidate result does not prove service pipe, control/config, state, or launch
+object safety. A debug-only probe now checks the candidate against the opened
+launch image and directory plus the workload journal file and parent, recording
+their final paths, file identities, and expected allow/deny AccessCheck results.
+Native evidence from that new probe is pending. The pipe validator rejects Users
+allow ACEs. The debug probe also checks read/write access against the configured
+pipe DACL and opens the service through SCM under each candidate token, recording
+query rights and requiring denied control/configuration rights. These new results
+still need native Windows evidence and report validation before any production
+token change. 2C remains `in_progress`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

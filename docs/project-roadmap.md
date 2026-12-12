@@ -416,6 +416,22 @@ call site now builds candidates from the original service token with both the
 private SID and production privilege deletions, and records the resulting SID list.
 2C remains `in_progress`.
 
+Hosted run `49017763124` on `d7b66c3` reached the corrected candidate probe on
+Windows Server 2025 build 26100. The Users candidate retained both SIDs and passed
+read/execute AccessCheck on the three System32 DLLs; S-1-5-12 was present but denied
+all three, and App Packages probes failed with Win32 87. The production token is
+unchanged. Settings/OzmaFS and Submit receipt passed, but the child still exited
+with `0xc0000022` before WorkloadGet observed Running, and later lifecycle cases
+were deferred. Report SHA-256
+`552286c9249611b854ab4def5cbe8cc14f1350928463dd86b948a04680ab81be`; SCM artifact
+digest `sha256:4cc700afca75e989c0bca7fd3e1520c50ac13844b1e4d2e9a9baf61f326d383f`.
+The current debug-only probe checks the Users candidate against the opened launch
+image and directory, workload journal file and parent, configured pipe DACL, and
+SCM service control opens. It records paths, file identities, expected allow/deny
+results, and requires control/configuration access to be denied. Native evidence
+and report validation for these checks are pending. No production token policy
+change is supported yet; 2C remains `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

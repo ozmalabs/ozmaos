@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 
@@ -27,6 +27,240 @@ REQUIRED_CASES = {
 SETUP_CASES = {"fixture_and_signed_catalog", "service_account_acl_setup"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+CANDIDATE_RESTRICTION_SIDS = {
+    "builtin-users": "01020000000000052000000021020000",
+    "all-application-packages": "010200000000000f0200000001000000",
+    "all-restricted-application-packages": "010200000000000f0200000002000000",
+    "nt-authority-restricted": "01010000000000050c000000",
+}
+SYSTEM_DLLS = {"ntdll.dll", "kernelbase.dll", "kernel32.dll"}
+OZMA_PRIVATE_SID_PREFIX = "01044f5a4d410001"
+
+
+def _trace_matches(lines: list[str], prefix: str) -> list[str]:
+    return [line for line in lines if line.startswith(prefix)]
+
+
+def _require_single_trace(lines: list[str], prefix: str, label: str) -> str:
+    matches = _trace_matches(lines, prefix)
+    if len(matches) != 1:
+        raise ValueError(f"candidate SID probe must contain one {label} result")
+    return matches[0]
+
+
+def _windows_path_parts(value: str) -> tuple[str, ...]:
+    normalized = value
+    if normalized.startswith("\\\\?\\"):
+        normalized = normalized[4:]
+    path = PureWindowsPath(normalized)
+    return tuple(part.casefold() for part in path.parts)
+
+
+def _path_is_within(path: str, root: str) -> bool:
+    path_parts = _windows_path_parts(path)
+    root_parts = _windows_path_parts(root)
+    return bool(root_parts) and len(path_parts) >= len(root_parts) and path_parts[: len(root_parts)] == root_parts
+
+
+def validate_candidate_sid_probe(
+    value: Any,
+    require_complete_boundaries: bool = False,
+    fixture_root: str | None = None,
+    service_name: str | None = None,
+) -> None:
+    if not isinstance(value, dict):
+        raise ValueError("candidate_sid_probe must be an object")
+    if value.get("boundary_checks") != "diagnostic-only-unqualified":
+        raise ValueError("candidate SID probe boundary_checks must remain diagnostic-only and unqualified")
+    lines = value.get("raw_trace_lines")
+    if not isinstance(lines, list) or any(not isinstance(line, str) for line in lines):
+        raise ValueError("candidate SID probe must retain raw_trace_lines")
+
+    # Failed/exercised cases keep whatever diagnostics they reached. Their
+    # lifecycle status rejects acceptance; require the full matrix only when
+    # the workload is reported Running.
+    if not require_complete_boundaries:
+        return
+    if not lines:
+        raise ValueError("passed candidate SID probe must contain raw trace lines")
+
+    candidate = "builtin-users"
+    users_sid = CANDIDATE_RESTRICTION_SIDS[candidate]
+    summary_prefix = (
+        f"process:create:system-dll-access:{candidate}:candidate-restricted-sids:entries="
+    )
+    summary = _require_single_trace(lines, summary_prefix, "BUILTIN\\Users token summary")
+    summary_entries = summary.removeprefix(summary_prefix).split(",")
+    restricted_sids: dict[str, int] = {}
+    for entry in summary_entries:
+        sid, separator, attributes = entry.partition(":")
+        if not separator or not re.fullmatch(r"0x[0-9a-fA-F]{8}", attributes):
+            raise ValueError("BUILTIN\\Users candidate token summary has malformed SID attributes")
+        restricted_sids[sid] = int(attributes, 16)
+    private_sids = [
+        sid
+        for sid in restricted_sids
+        if sid.startswith(OZMA_PRIVATE_SID_PREFIX)
+        and re.fullmatch(r"01044f5a4d410001(?:[0-9a-fA-F]{8}){4}", sid)
+    ]
+    if len(private_sids) != 1:
+        raise ValueError("BUILTIN\\Users candidate token summary omits the private Ozma SID")
+    if users_sid not in restricted_sids:
+        raise ValueError("BUILTIN\\Users candidate token summary omits the Users SID")
+    for sid in (private_sids[0], users_sid):
+        if restricted_sids[sid] & 0x7 != 0x7:
+            raise ValueError("BUILTIN\\Users candidate restriction SID is not enabled in TokenRestrictedSids")
+    if _trace_matches(
+        lines,
+        f"process:create:system-dll-access:{candidate}:candidate-token-error=",
+    ):
+        raise ValueError("BUILTIN\\Users candidate token membership probe reported an error")
+
+    for dll in SYSTEM_DLLS:
+        prefix = f"process:create:system-dll-access:{dll}:restricted="
+        line = _require_single_trace(lines, prefix, f"actual ACL result for {dll}")
+        match = re.search(
+            r"(?:^|[,\[])\s*builtin-users=\(api=(true|false),allowed=(true|false),"
+            r"granted=0x[0-9a-fA-F]{8},error=\d+\)",
+            line,
+        )
+        if match is None:
+            raise ValueError(f"BUILTIN\\Users AccessCheck output is missing for {dll}")
+        if match.group(1) != "true" or match.group(2) != "true":
+            raise ValueError(f"BUILTIN\\Users must have successful allowed AccessCheck for {dll}")
+
+    for object_name in (
+        "launch-image",
+        "launch-directory",
+        "workload-journal-file",
+        "workload-journal-parent",
+    ):
+        prefix = f"process:create:system-dll-access:{candidate}:{object_name}:"
+        line = _require_single_trace(lines, prefix, object_name)
+        path_identity = re.search(
+            r":path=(.+):identity=(volume=[0-9a-fA-F]{8},index=[0-9a-fA-F]{16}):expectations-met=(true|false):(.*)$",
+            line,
+        )
+        if path_identity is None or not path_identity.group(1).strip() or path_identity.group(3) != "true":
+            raise ValueError(f"{object_name} must record a path, identity, and passing access expectations")
+        if path_identity.group(1).startswith("unavailable:"):
+            raise ValueError(f"{object_name} final path is unavailable")
+        if not fixture_root:
+            raise ValueError("passed candidate SID probe requires fixture_root")
+        expected_root = (
+            str(PureWindowsPath(fixture_root) / "state")
+            if object_name.startswith("workload-journal-")
+            else fixture_root
+        )
+        if not _path_is_within(path_identity.group(1), expected_root):
+            raise ValueError(f"{object_name} path is outside its required fixture root")
+
+        expected_rights = {
+            "launch-image": {
+                "read-data": "allow",
+                "execute": "allow",
+                "write-data": "deny",
+                "append-data": "deny",
+                "write-attributes": "deny",
+                "write-ea": "deny",
+                "delete": "deny",
+                "write-dac": "deny",
+                "write-owner": "deny",
+            },
+            "launch-directory": {
+                "traverse": "allow",
+                "read-attributes": "allow",
+                "write-attributes": "deny",
+                "add-file": "deny",
+                "add-subdirectory": "deny",
+                "delete-child": "deny",
+                "delete": "deny",
+                "write-dac": "deny",
+                "write-owner": "deny",
+            },
+            "workload-journal-file": {
+                "read-data": "deny",
+                "write-data": "deny",
+                "append-data": "deny",
+                "write-attributes": "deny",
+                "write-ea": "deny",
+                "delete": "deny",
+                "write-dac": "deny",
+                "write-owner": "deny",
+            },
+            "workload-journal-parent": {
+                "list-directory": "deny",
+                "write-attributes": "deny",
+                "write-ea": "deny",
+                "add-file": "deny",
+                "add-subdirectory": "deny",
+                "delete-child": "deny",
+                "delete": "deny",
+                "write-dac": "deny",
+                "write-owner": "deny",
+            },
+        }[object_name]
+        actual_rights: dict[str, tuple[str, str, str, str]] = {}
+        rights_payload = path_identity.group(4)
+        right_pattern = re.compile(
+            r"([a-z-]+)=\(expected=(allow|deny),api=(true|false),allowed=(true|false),"
+            r"granted=0x[0-9a-fA-F]{8},error=\d+,met=(true|false)\)"
+        )
+        matches = list(right_pattern.finditer(rights_payload))
+        cursor = 0
+        for match in matches:
+            if cursor and rights_payload[cursor : match.start()] != ",":
+                raise ValueError(f"{object_name} contains malformed access-right separators")
+            if not cursor and match.start() != 0:
+                raise ValueError(f"{object_name} contains a malformed access-right result")
+            right, expected, api, allowed, met = match.groups()
+            if right in actual_rights:
+                raise ValueError(f"{object_name} contains duplicate access-right result {right}")
+            actual_rights[right] = (expected, api, allowed, met)
+            cursor = match.end()
+        if not matches or cursor != len(rights_payload):
+            raise ValueError(f"{object_name} contains a malformed access-right result")
+        if actual_rights.keys() != expected_rights.keys():
+            raise ValueError(f"{object_name} access-right results do not match the required policy")
+        for right, should in expected_rights.items():
+            expected, api, allowed, met = actual_rights[right]
+            if expected != should or api != "true" or allowed != ("true" if should == "allow" else "false") or met != "true":
+                raise ValueError(f"{object_name} access right {right} did not meet its expected {should} result")
+
+    pipe_prefix = f"process:create:candidate-boundary:{candidate}:pipe:"
+    pipe_line = _require_single_trace(lines, pipe_prefix, "configured pipe access")
+    pipe_match = re.search(
+        r":service=([^:]+):sddl-sha256=([0-9a-f]{64}):"
+        r"read=\(expected=denied,api=(true|false),allowed=(true|false),"
+        r"granted=0x[0-9a-fA-F]{8},error=\d+,met=(true|false)\):"
+        r"write=\(expected=denied,api=(true|false),allowed=(true|false),"
+        r"granted=0x[0-9a-fA-F]{8},error=\d+,met=(true|false)\)$",
+        pipe_line,
+    )
+    if pipe_match is None:
+        raise ValueError("configured pipe must report a valid SDDL SHA-256 and denied read/write checks")
+    if not service_name or pipe_match.group(1) != service_name:
+        raise ValueError("configured pipe boundary service identity does not match report service_name")
+    if any(value != "true" for value in (pipe_match.group(3), pipe_match.group(6))):
+        raise ValueError("configured pipe read/write checks must complete successfully")
+    if any(value != "false" for value in (pipe_match.group(4), pipe_match.group(7))):
+        raise ValueError("BUILTIN\\Users candidate must be denied configured pipe read/write access")
+    if any(value != "true" for value in (pipe_match.group(5), pipe_match.group(8))):
+        raise ValueError("configured pipe read/write denial expectations must be met")
+
+    service_actions = ("stop", "start", "change-config", "delete", "write-dac", "write-owner")
+    for action in service_actions:
+        prefix = f"process:create:candidate-boundary:{candidate}:scm:{action}="
+        line = _require_single_trace(lines, prefix, f"SCM {action} denial")
+        if not re.search(r"\(expected=denied,actual=access-denied,error=Some\(5\),met=true\):service=", line):
+            raise ValueError(f"BUILTIN\\Users SCM {action} access must be denied")
+        if not line.endswith(f":service={service_name}"):
+            raise ValueError(f"BUILTIN\\Users SCM {action} service identity does not match report service_name")
+    revert_prefix = f"process:create:candidate-boundary:{candidate}:scm:revert-to-self=true:service="
+    revert_line = _require_single_trace(lines, revert_prefix, "SCM revert-to-self")
+    if not service_name or not revert_line.endswith(f":service={service_name}"):
+        raise ValueError("SCM revert-to-self service identity does not match report service_name")
+
 
 
 def validate(report: Any) -> None:
@@ -70,6 +304,17 @@ def validate(report: Any) -> None:
     missing = REQUIRED_CASES - cases.keys()
     if missing:
         raise ValueError(f"missing required lifecycle cases: {', '.join(sorted(missing))}")
+    workload_case = cases["workload_submit_running"]
+    has_candidate_probe = (
+        isinstance(workload_case, dict) and "candidate_sid_probe" in workload_case
+    )
+    if has_candidate_probe:
+        validate_candidate_sid_probe(
+            workload_case["candidate_sid_probe"],
+            require_complete_boundaries=(workload_case.get("status") == "passed"),
+            fixture_root=report.get("fixture_root"),
+            service_name=report.get("service_name"),
+        )
     for name in REQUIRED_CASES:
         value = cases[name]
         if isinstance(value, str):
@@ -82,6 +327,8 @@ def validate(report: Any) -> None:
         if status not in allowed:
             expected = "passed or exercised" if name in SETUP_CASES else "passed"
             raise ValueError(f"case {name} must be {expected}, got {status!r}")
+    if isinstance(workload_case, dict) and workload_case.get("status") == "passed" and not has_candidate_probe:
+        raise ValueError("passed workload_submit_running case must retain candidate_sid_probe")
     deferred = report.get("deferred")
     if not isinstance(deferred, list) or any(not isinstance(item, str) or not item for item in deferred):
         raise ValueError("deferred must be a list of explicit acceptance limits")

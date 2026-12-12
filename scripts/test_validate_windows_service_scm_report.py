@@ -47,6 +47,72 @@ def report() -> dict:
     }
 
 
+def candidate_probe() -> dict:
+    candidate = "builtin-users"
+    private_sid = "01044f5a4d41000101000000020000000300000004000000:0x00000007"
+    users_sid = VALIDATOR.CANDIDATE_RESTRICTION_SIDS[candidate]
+    lines = [
+        f"process:create:system-dll-access:{candidate}:candidate-restricted-sids:entries={private_sid},{users_sid}:0x00000007"
+    ]
+    lines.extend(
+        f"process:create:system-dll-access:{dll}:restricted=(api=true,allowed=false,granted=0x00000000,error=0):service=(api=true,allowed=true,granted=0x00000020,error=0):candidate-restrictions=[{candidate}=(api=true,allowed=true,granted=0x00000021,error=0)]"
+        for dll in VALIDATOR.SYSTEM_DLLS
+    )
+    identity = "volume=12345678,index=1234567890abcdef"
+    paths = {
+        "launch-image": r"C:\Program Files\OzmaScmFixture-123\launch\workload-fixture.exe",
+        "launch-directory": r"C:\Program Files\OzmaScmFixture-123\launch",
+        "workload-journal-file": r"C:\Program Files\OzmaScmFixture-123\state\workload.sqlite",
+        "workload-journal-parent": r"C:\Program Files\OzmaScmFixture-123\state",
+    }
+    rights = {
+        "launch-image": {
+            "read-data": "allow", "execute": "allow", "write-data": "deny",
+            "append-data": "deny", "write-attributes": "deny", "write-ea": "deny",
+            "delete": "deny", "write-dac": "deny", "write-owner": "deny",
+        },
+        "launch-directory": {
+            "traverse": "allow", "read-attributes": "allow", "write-attributes": "deny",
+            "add-file": "deny", "add-subdirectory": "deny", "delete-child": "deny",
+            "delete": "deny", "write-dac": "deny", "write-owner": "deny",
+        },
+        "workload-journal-file": {
+            "read-data": "deny", "write-data": "deny", "append-data": "deny",
+            "write-attributes": "deny", "write-ea": "deny", "delete": "deny",
+            "write-dac": "deny", "write-owner": "deny",
+        },
+        "workload-journal-parent": {
+            "list-directory": "deny", "write-attributes": "deny", "write-ea": "deny",
+            "add-file": "deny", "add-subdirectory": "deny", "delete-child": "deny",
+            "delete": "deny", "write-dac": "deny", "write-owner": "deny",
+        },
+    }
+    for object_name, path in paths.items():
+        right_results = ",".join(
+            f"{right}=(expected={expected},api=true,allowed={'true' if expected == 'allow' else 'false'},granted=0x00000001,error=0,met=true)"
+            for right, expected in rights[object_name].items()
+        )
+        lines.append(
+            f"process:create:system-dll-access:{candidate}:{object_name}:path={path}:identity={identity}:expectations-met=true:{right_results}"
+        )
+    lines.append(
+        "process:create:candidate-boundary:builtin-users:pipe:service=OzmaScm123:sddl-sha256="
+        + "a" * 64
+        + ":read=(expected=denied,api=true,allowed=false,granted=0x00000000,error=0,met=true):write=(expected=denied,api=true,allowed=false,granted=0x00000000,error=0,met=true)"
+    )
+    lines.extend(
+        f"process:create:candidate-boundary:builtin-users:scm:{action}=(expected=denied,actual=access-denied,error=Some(5),met=true):service=OzmaScm123"
+        for action in ("stop", "start", "change-config", "delete", "write-dac", "write-owner")
+    )
+    lines.append(
+        "process:create:candidate-boundary:builtin-users:scm:revert-to-self=true:service=OzmaScm123"
+    )
+    return {
+        "raw_trace_lines": lines,
+        "boundary_checks": "diagnostic-only-unqualified",
+    }
+
+
 class WindowsServiceReportTests(unittest.TestCase):
     def test_accepts_complete_unqualified_report(self) -> None:
         VALIDATOR.validate(report())
@@ -111,6 +177,161 @@ class WindowsServiceReportTests(unittest.TestCase):
         value = report()
         value["cleanup"] = "failed"
         with self.assertRaisesRegex(ValueError, "cleanup did not pass"):
+            VALIDATOR.validate(value)
+
+    def test_accepts_retained_candidate_probe(self) -> None:
+        value = report()
+        value["cases"]["workload_submit_running"] = {
+            "status": "passed",
+            "candidate_sid_probe": candidate_probe(),
+        }
+        VALIDATOR.validate(value)
+
+    def test_passed_workload_requires_candidate_probe(self) -> None:
+        value = report()
+        value["cases"]["workload_submit_running"] = {"status": "passed"}
+        with self.assertRaisesRegex(ValueError, "must retain candidate_sid_probe"):
+            VALIDATOR.validate(value)
+
+    def test_failed_workload_can_retain_probe_but_remains_unaccepted(self) -> None:
+        value = report()
+        value["cases"]["workload_submit_running"] = {
+            "status": "exercised",
+            "candidate_sid_probe": candidate_probe(),
+        }
+        with self.assertRaisesRegex(ValueError, "case workload_submit_running must be passed"):
+            VALIDATOR.validate(value)
+
+    def test_candidate_probe_requires_private_sid_membership(self) -> None:
+        value = report()
+        probe = candidate_probe()
+        probe["raw_trace_lines"][0] = probe["raw_trace_lines"][0].replace(
+            "01044f5a4d41000101000000020000000300000004000000:", ""
+        )
+        value["cases"]["workload_submit_running"] = {
+            "status": "passed",
+            "candidate_sid_probe": probe,
+        }
+        with self.assertRaisesRegex(ValueError, "candidate token summary"):
+            VALIDATOR.validate(value)
+
+    def test_candidate_probe_requires_enabled_restriction_sid_attributes(self) -> None:
+        value = report()
+        probe = candidate_probe()
+        probe["raw_trace_lines"][0] = probe["raw_trace_lines"][0].replace(
+            ":0x00000007", ":0x00000000", 1
+        )
+        value["cases"]["workload_submit_running"] = {
+            "status": "passed",
+            "candidate_sid_probe": probe,
+        }
+        with self.assertRaisesRegex(ValueError, "not enabled in TokenRestrictedSids"):
+            VALIDATOR.validate(value)
+
+    def test_candidate_probe_requires_dll_access_outputs(self) -> None:
+        value = report()
+        probe = candidate_probe()
+        probe["raw_trace_lines"] = [
+            line for line in probe["raw_trace_lines"] if "kernelbase.dll" not in line
+        ]
+        value["cases"]["workload_submit_running"] = {
+            "status": "passed",
+            "candidate_sid_probe": probe,
+        }
+        with self.assertRaisesRegex(ValueError, "actual ACL result for kernelbase.dll"):
+            VALIDATOR.validate(value)
+
+    def test_candidate_probe_requires_all_boundary_check_classes(self) -> None:
+        mutations = {
+            "token summary": lambda lines: lines.__setitem__(
+                slice(None),
+                [line for line in lines if "candidate-restricted-sids" not in line],
+            ),
+            "launch image": lambda lines: lines.__setitem__(
+                slice(None), [line for line in lines if ":launch-image:" not in line]
+            ),
+            "journal parent": lambda lines: lines.__setitem__(
+                slice(None), [line for line in lines if ":workload-journal-parent:" not in line]
+            ),
+            "pipe": lambda lines: lines.__setitem__(
+                slice(None), [line for line in lines if ":pipe:" not in line]
+            ),
+            "SCM write owner": lambda lines: lines.__setitem__(
+                slice(None), [line for line in lines if ":scm:write-owner=" not in line]
+            ),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                value = report()
+                probe = candidate_probe()
+                mutate(probe["raw_trace_lines"])
+                value["cases"]["workload_submit_running"] = {
+                    "status": "passed",
+                    "candidate_sid_probe": probe,
+                }
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_candidate_probe_rejects_unexpected_allow_on_each_boundary_class(self) -> None:
+        mutations = {
+            "ntdll.dll": lambda line: line.replace("allowed=true", "allowed=false"),
+            "launch image access bit": lambda line: line.replace(
+                "execute=(expected=allow,api=true,allowed=true",
+                "execute=(expected=allow,api=true,allowed=false",
+            ),
+            "journal file": lambda line: line.replace("expectations-met=true", "expectations-met=false"),
+            "pipe read": lambda line: line.replace("read=(expected=denied,api=true,allowed=false", "read=(expected=denied,api=true,allowed=true"),
+            "SCM stop": lambda line: line.replace("actual=access-denied", "actual=allowed"),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                value = report()
+                probe = candidate_probe()
+                for index, line in enumerate(probe["raw_trace_lines"]):
+                    target = {
+                        "ntdll.dll": "ntdll.dll",
+                        "launch image access bit": ":launch-image:",
+                        "journal file": ":workload-journal-file:",
+                        "pipe read": ":pipe:",
+                        "SCM stop": ":scm:stop=",
+                    }[name]
+                    if target in line:
+                        probe["raw_trace_lines"][index] = mutate(line)
+                        break
+                value["cases"]["workload_submit_running"] = {
+                    "status": "passed",
+                    "candidate_sid_probe": probe,
+                }
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_failed_workload_keeps_partial_probe_without_full_boundary_matrix(self) -> None:
+        value = report()
+        value["cases"]["workload_submit_running"] = {
+            "status": "exercised",
+            "candidate_sid_probe": {
+                "raw_trace_lines": ["submit:process:creation-started"],
+                "boundary_checks": "diagnostic-only-unqualified",
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "case workload_submit_running must be passed"):
+            VALIDATOR.validate(value)
+
+    def test_candidate_probe_rejects_out_of_root_path(self) -> None:
+        value = report()
+        probe = candidate_probe()
+        for index, line in enumerate(probe["raw_trace_lines"]):
+            if ":launch-image:" in line:
+                probe["raw_trace_lines"][index] = line.replace(
+                    r"C:\Program Files\OzmaScmFixture-123\launch\workload-fixture.exe",
+                    r"C:\OtherRoot\workload-fixture.exe",
+                )
+                break
+        value["cases"]["workload_submit_running"] = {
+            "status": "passed",
+            "candidate_sid_probe": probe,
+        }
+        with self.assertRaisesRegex(ValueError, "outside its required fixture root"):
             VALIDATOR.validate(value)
 
 

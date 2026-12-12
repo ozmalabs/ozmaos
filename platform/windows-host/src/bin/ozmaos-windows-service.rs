@@ -118,6 +118,11 @@ mod windows_main {
                 .map(launch_entry)
                 .collect::<Vec<_>>();
             let registry = NativeProcessLaunchRegistry::with_trusted_root(root, entries);
+            #[cfg(debug_assertions)]
+            let registry = registry.with_candidate_boundary_probe(
+                self.config.pipe.dacl_sddl.clone(),
+                self.config.service.name.clone(),
+            );
             let health = HealthSnapshot {
                 supervisor_generation: self.config.health.supervisor_generation,
                 desired_workloads: self.config.health.desired_workloads as usize,
