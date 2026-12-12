@@ -344,11 +344,15 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 fixture.root.join("state").join("workload.submit-trace"),
             )
             .unwrap_or_else(|read_error| format!("unavailable: {read_error}"));
+            let get_trace = fs::read_to_string(
+                fixture.root.join("state").join("workload.get-trace"),
+            )
+            .unwrap_or_else(|read_error| format!("unavailable: {read_error}"));
             let status = query_status(&fixture.service_name)
                 .map(|status| format!("{status:?}"))
                 .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
             format!(
-                "{error}; service startup trace: {startup_trace:?}; workload submit trace: {submit_trace:?}; SCM status: {status}"
+                "{error}; service startup trace: {startup_trace:?}; workload submit trace: {submit_trace:?}; workload get trace: {get_trace:?}; SCM status: {status}"
             )
         })?;
         evidence.cases.insert(

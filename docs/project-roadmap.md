@@ -299,12 +299,13 @@ run `49005084549` on `1d14534` returned the WorkloadSubmit receipt but could
 not observe the workload as Running. The SCM test discarded every WorkloadGet
 error and omitted service status/submit trace; diagnostics now retain those
 facts on timeout. Actual Submit/Get/Stop and recovery remain unproven, so 2C
-remains `in_progress`. Run `49005757809` on `630f30a` shows every
-WorkloadGet response-header read failing with Win32 233 while the SCM service
-remains Running and the listener repeatedly authenticates the peer. The
-listener did not log an exchange error, and it did not record dispatch/provider
-stages. The next diagnostic adds those markers and traces job observation and
-response creation before changing workload semantics.
+remains `in_progress`. Run `49005757809` on `630f30a` showed repeated
+WorkloadGet response-header failures with Win32 233 while the SCM service
+remained Running. Run `49006792770` on `b6b16fc` added dispatch tracing and
+proved each Get reached the Core dispatch and returned `Unavailable`. The
+provider trace was not included in the timeout report due to a harness wiring
+error; that report path is fixed locally. The provider stage must identify why
+Get returns unavailable before changing workload or transport behavior.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop

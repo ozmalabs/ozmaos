@@ -329,14 +329,14 @@ error and did not attach service status or submit trace, so the cause remains
 unknown. The harness now preserves the last query error and attaches those
 diagnostics on timeout. No workload-running acceptance is claimed.
 
-Run `49005757809` on `630f30a` captured the last query error as Win32 233,
-`ERROR_PIPE_NOT_CONNECTED`, while the SCM service remained Running and the
-listener logged repeated client authorization. Submit reached process
-creation, station/desktop access readback, job assignment and durable commit.
-The listener did not report a pipe-exchange error, and no WorkloadGet dispatch
-or provider trace existed. New diagnostics record dispatch results and the
-provider's record/job-observation/response stages; child state remains
-unproven until Get returns a response.
+Run `49005757809` on `630f30a` captured Win32 233 while the SCM service remained
+Running. Run `49006792770` on `b6b16fc` then showed each WorkloadGet reached
+Core dispatch and returned `Unavailable`; Submit had passed creation, job
+assignment and durable commit. The provider trace was missing from the report
+because the SCM harness attached it to the wrong error path. The local harness
+now includes that trace for the WorkloadGet timeout, so the next native run can
+identify the failing provider stage. Child running state and Get remain
+unproven.
 
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
