@@ -113,6 +113,18 @@ PID/process/SID/image checks under pipe-client impersonation and reverts before
 catalog authorization; native validation remains pending, so 2C stays
 `in_progress`.
 
+Hosted run `48975591072` on `4247a2d` passed the native Windows host-boundary
+suite, service configuration checks, service install/start, and initial Settings
+and OzmaFS writes. WorkloadSubmit returned the intentionally masked
+`not_found` denial; restart and workload lifecycle cases were deferred, while
+cleanup passed. The retained report has no provider-stage detail. The current
+diagnostic increment records authorized-session digest scoping, launch-registry
+lookup, image verification, process creation, and journal commit in a private
+debug trace and includes that trace plus SCM status if WorkloadSubmit fails.
+Windows GNU all-target compilation, formatting, and `scripts/preflight.sh`
+pass; native rerun is required to identify and resolve the denial. 2C remains
+`in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 

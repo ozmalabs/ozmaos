@@ -263,7 +263,23 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             &fixture.pipe_name,
             "workload_submit",
             submit_payload.clone(),
-        )?;
+        )
+        .map_err(|error| {
+            let startup_trace = fs::read_to_string(
+                fixture.root.join("state").join("workload.startup-trace"),
+            )
+            .unwrap_or_else(|read_error| format!("unavailable: {read_error}"));
+            let submit_trace = fs::read_to_string(
+                fixture.root.join("state").join("workload.submit-trace"),
+            )
+            .unwrap_or_else(|read_error| format!("unavailable: {read_error}"));
+            let status = query_status(&fixture.service_name)
+                .map(|status| format!("{status:?}"))
+                .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
+            format!(
+                "{error}; service startup trace: {startup_trace:?}; workload submit trace: {submit_trace:?}; SCM status: {status}"
+            )
+        })?;
         if submitted["store_revision"] != 1 || submitted["workload_revision"] != 1 {
             return Err(format!("unexpected WorkloadSubmit receipt: {submitted}"));
         }

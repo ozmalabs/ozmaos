@@ -180,6 +180,18 @@ descriptor, then rejected the peer identity. Run `48975183288` identified
 process before impersonation. The current fix queries the PID-bound process while
 impersonating the pipe client, then reverts before catalog authorization. Native
 SCM rerun remains required; this is not lifecycle pass evidence.
+
+Run `48975591072` on `4247a2d` passed native host-boundary and service
+configuration tests, SCM install/start, and the Settings/OzmaFS pipe writes, but
+WorkloadSubmit returned `not_found`; subsequent workload and lifecycle cases were
+deferred. The public handler intentionally masks provider denials, and the report
+did not identify the provider stage. A debug-only private trace now records
+authorized-session digest scoping, registry lookup, image verification,
+process creation, and journal commit. The SCM harness includes this trace and
+service status on Submit failure. Windows GNU all-target compilation,
+formatting, and preflight pass; native Windows rerun is required. The diagnosis
+is pending and 2C.5–2C.7 remain open.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

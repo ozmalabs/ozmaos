@@ -1337,6 +1337,23 @@ pub struct WindowsWorkloadProcessManager {
 }
 
 impl WindowsWorkloadProcessManager {
+    fn submit_trace(&self, stage: &str) {
+        #[cfg(debug_assertions)]
+        if let Some(path) = self.journal_path.as_deref() {
+            let trace_path = path.with_extension("submit-trace");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(trace_path)
+            {
+                use std::io::Write;
+                let _ = writeln!(file, "{stage}");
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = stage;
+    }
+
     fn scoped_to_authorized_session(&self, session: &super::AuthorizedWindowsSession) -> Self {
         let mut scoped = self.clone();
         let entries = session
@@ -1350,6 +1367,11 @@ impl WindowsWorkloadProcessManager {
                     .map(|launch| (digest.clone(), launch))
             })
             .collect::<Vec<_>>();
+        self.submit_trace(&format!(
+            "session-scope:allowed-digests={},registry-matches={}",
+            session.allowed_workload_artifact_digests.len(),
+            entries.len()
+        ));
         scoped.registry = Arc::new(match &self.registry.trusted_root {
             Some(root) => NativeProcessLaunchRegistry::with_trusted_root(root.clone(), entries),
             None => NativeProcessLaunchRegistry::new(entries),
@@ -1696,16 +1718,23 @@ impl WindowsWorkloadProcessManager {
         reservation: &Reservation,
         request: &WorkloadSubmitRequest,
     ) -> Result<WorkloadMutationResponse, BrokerFault> {
-        let root = self
-            .registry
-            .trusted_root
-            .as_deref()
-            .ok_or(BrokerFault::Unavailable)?;
-        let launch = self
-            .registry
-            .entries
-            .get(&request.artifact_digest)
-            .ok_or(BrokerFault::Denied)?;
+        self.submit_trace(&format!("submit:start:digest={}", request.artifact_digest));
+        let root = match self.registry.trusted_root.as_deref() {
+            Some(root) => root,
+            None => {
+                self.submit_trace("submit:trusted-root:missing");
+                return Err(BrokerFault::Unavailable);
+            }
+        };
+        self.submit_trace("submit:trusted-root:ready");
+        let launch = match self.registry.entries.get(&request.artifact_digest) {
+            Some(launch) => launch,
+            None => {
+                self.submit_trace("submit:registry-entry:missing");
+                return Err(BrokerFault::Denied);
+            }
+        };
+        self.submit_trace("submit:registry-entry:found");
         // Validate host policy before opening or hashing the artifact.
         launch.resource_limits.validate()?;
         #[cfg(test)]
@@ -1716,14 +1745,34 @@ impl WindowsWorkloadProcessManager {
         self.test_hooks
             .image_verification_attempts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _verified_image = verify_image_digest(
+        self.submit_trace("submit:image-verification:start");
+        let _verified_image = match verify_image_digest(
             root,
             launch,
             &request.artifact_digest,
             #[cfg(test)]
             image_gate.as_deref(),
-        )?;
-        let staged = create_contained_suspended(launch, root)?;
+        ) {
+            Ok(image) => {
+                self.submit_trace("submit:image-verification:ready");
+                image
+            }
+            Err(error) => {
+                self.submit_trace(&format!("submit:image-verification:error:{error:?}"));
+                return Err(error);
+            }
+        };
+        self.submit_trace("submit:process-creation:start");
+        let staged = match create_contained_suspended(launch, root) {
+            Ok(staged) => {
+                self.submit_trace("submit:process-creation:ready");
+                staged
+            }
+            Err(error) => {
+                self.submit_trace(&format!("submit:process-creation:error:{error:?}"));
+                return Err(error);
+            }
+        };
         #[cfg(test)]
         self.test_hooks
             .launch_count
@@ -1744,6 +1793,10 @@ impl WindowsWorkloadProcessManager {
         } else {
             commit_memory_submit(&self.state, reservation, request)
         };
+        self.submit_trace(match &commit {
+            Ok(_) => "submit:journal-commit:ready",
+            Err(_) => "submit:journal-commit:error",
+        });
         let response = match commit {
             Ok(SubmitCommit::Committed(response)) => response,
             Ok(SubmitCommit::Replay(response)) => {
