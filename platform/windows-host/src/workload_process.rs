@@ -89,16 +89,17 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, CloseWindowStation, GetProcessWindowStation, GetThreadDesktop,
     GetUserObjectInformationW, OpenDesktopW, OpenWindowStationW, UOI_NAME,
 };
-#[cfg(debug_assertions)]
+use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
+#[cfg(debug_assertions)]
+use windows_sys::Win32::System::Threading::CreateProcessWithTokenW;
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
-#[cfg(debug_assertions)]
 use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, CreateProcessWithTokenW, GetCurrentProcess, GetCurrentThread,
-    GetCurrentThreadId, OpenProcessToken, OpenThreadToken, ResumeThread, TerminateProcess,
-    WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcessToken,
+    OpenThreadToken, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
+    PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 #[link(name = "advapi32")]
@@ -3640,6 +3641,11 @@ fn create_contained_suspended(
         observe("process:create:desktop-binding:explicit-inherited");
     }
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    let workload_environment = if root.workload_token.is_some() {
+        Some(workload_environment_block()?)
+    } else {
+        None
+    };
     observe("process:create:start");
     let created = if let Some(token) = root.workload_token.as_ref() {
         let mut caller_token = null_mut();
@@ -3691,6 +3697,13 @@ fn create_contained_suspended(
         observe(&format!(
             "process:create:token-state:caller-seimpersonate={caller_privilege:?}:caller-thread-token-present={caller_thread_token_present}:caller-effective-seimpersonate={caller_thread_seimpersonate:?}:caller-seincreasequota={caller_quota_privilege:?}:target-type={target_type:?}:target-session={target_session:?}:target-restricted={target_restricted}"
         ));
+        if target_type != Some(TokenPrimary as u32)
+            || target_session != Some(0)
+            || !target_restricted
+        {
+            observe("process:create:token-state:policy-denied");
+            return Err(BrokerFault::Denied);
+        }
         let user_sid = token_user_sid(token.handle())?;
         if let Err(error) = grant_workload_sid_to_inherited_window_objects(
             &user_sid,
@@ -3702,24 +3715,29 @@ fn create_contained_suspended(
             ));
             return Err(error);
         }
-        // CreateProcessWithTokenW adds the target user's access to the
-        // inherited window station and desktop when lpDesktop is null. The
-        // preflight above establishes both target SID ACEs and caller
-        // WRITE_DAC authority, then confirms full access for the restricted
-        // token using the Windows object-specific GENERIC_ALL mappings.
+        // The child uses the explicitly bound inherited station and desktop.
+        // Verify the target token's access before process creation, while the
+        // service-specific user/restricting SID ACEs remain scoped to those
+        // objects and the trusted launch configuration.
         observe("process:create:window-object-access:preflight-ready");
         if !observe_window_object_process_access(token.handle(), &token.restricting_sid, observe) {
             observe("process:create:window-object-access:preflight-denied");
             return Err(BrokerFault::Denied);
         }
         unsafe {
-            CreateProcessWithTokenW(
+            CreateProcessAsUserW(
                 token.handle(),
-                0,
                 image.as_ptr(),
                 command.as_mut_ptr(),
-                CREATE_SUSPENDED,
-                null(),
+                null_mut(),
+                null_mut(),
+                0,
+                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                workload_environment
+                    .as_ref()
+                    .expect("restricted workload token has a minimal environment")
+                    .as_ptr()
+                    .cast(),
                 directory.as_ptr(),
                 &startup,
                 &mut info,
@@ -3815,6 +3833,30 @@ fn create_contained_suspended(
         thread: Some(thread),
         job: Some(job),
     })
+}
+
+fn workload_environment_block() -> Result<Vec<u16>, BrokerFault> {
+    let mut capacity = 260usize;
+    let system_root = loop {
+        let mut buffer = vec![0u16; capacity];
+        let written = unsafe { GetWindowsDirectoryW(buffer.as_mut_ptr(), capacity as u32) };
+        if written == 0 {
+            return Err(last_error());
+        }
+        if written < capacity as u32 {
+            buffer.truncate(written as usize);
+            break buffer;
+        }
+        capacity = (written as usize).saturating_add(1);
+        if capacity > 32_767 {
+            return Err(BrokerFault::Unavailable);
+        }
+    };
+    let mut block = "SystemRoot=".encode_utf16().collect::<Vec<_>>();
+    block.extend(system_root);
+    block.push(0);
+    block.push(0);
+    Ok(block)
 }
 
 #[cfg(debug_assertions)]

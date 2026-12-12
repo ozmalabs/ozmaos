@@ -288,7 +288,15 @@ on `4146fb1` did not reach that comparison: the SCM test pipe helper treated
 `INVALID_HANDLE_VALUE` from `CreateFileW` as a valid handle, then reported the
 subsequent `WriteFile` error as invalid handle during OzmaFS. The helper now
 checks the Win32 failure sentinel; native rerun must establish whether an
-underlying pipe-open error remains and continue to WorkloadSubmit.
+underlying pipe-open error remains and continue to WorkloadSubmit. Run
+`49004101653` on `e65a354` confirmed the helper fix: Settings/OzmaFS passed and
+WorkloadSubmit reached process creation. The restricted-token
+`CreateProcessAsUserW` control created a suspended child, assigned it to the
+same job, terminated it and waited successfully even though the service token
+lacks `SeIncreaseQuotaPrivilege`. Production now uses that documented API with
+the same restricted token and a minimal explicit `SystemRoot` environment;
+native validation must prove actual Submit/Get/Stop and recovery before 2C
+advances.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop

@@ -313,6 +313,15 @@ Win32 returns `INVALID_HANDLE_VALUE` on failure. The helper now checks the
 documented sentinel and retains the original open error; native rerun is needed
 to verify pipe setup and reach the `CreateProcessAsUserW` control.
 
+Run `49004101653` on `e65a354` confirmed the pipe fix and passed Settings and
+OzmaFS, then reached WorkloadSubmit. `CreateProcessAsUserW` successfully
+created a suspended child with the restricted workload token, assigned it to
+the same job, terminated it, and waited; `CreateProcessWithTokenW` still
+returned Win32 5. This was a control, not an accepted workload. Production now
+uses `CreateProcessAsUserW` with the same restricted token and an explicit
+minimal `SystemRoot` environment instead of inheriting the service environment.
+Native SCM validation must prove Submit/Get/Stop, durable replay, and recovery.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
