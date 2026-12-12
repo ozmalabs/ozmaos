@@ -162,7 +162,15 @@ handle the same access mask as its input; the source handle had only
 `TOKEN_QUERY | TOKEN_DUPLICATE`, while `CreateProcessWithTokenW` also requires
 `TOKEN_ASSIGN_PRIMARY`. The current fix duplicates the restricted token with
 exactly the required launch rights and keeps the same restricted token policy.
-Native SCM rerun remains required; 2C stays `in_progress`.
+Hosted run `48978663793` on `d14abca` still returned Win32 5 with those rights
+present; the caller's `SeImpersonatePrivilege` was enabled and the target token
+was primary, session 0, and restricted. Microsoft documents that a NULL
+`STARTUPINFO.lpDesktop` causes `CreateProcessWithTokenW` to add user permission
+to the inherited window station and desktop, a possible remaining access
+boundary. The current diagnostics check target-token image read/execute and
+directory traversal and record caller `SeIncreaseQuotaPrivilege`; do not grant
+BUILTIN Users broad access to shared window-station objects. 2C remains
+`in_progress`.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.

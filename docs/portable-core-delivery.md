@@ -231,7 +231,15 @@ documents that `CreateRestrictedToken` returns a handle with the same access
 mask as the source handle. The source requested `TOKEN_QUERY | TOKEN_DUPLICATE`,
 but `CreateProcessWithTokenW` also requires `TOKEN_ASSIGN_PRIMARY`. The current
 fix duplicates the already restricted token with those exact launch rights;
-native SCM validation is pending.
+however, hosted run `48978663793` on `d14abca` still returned Win32 5 with
+those rights present. The caller's `SeImpersonatePrivilege` was enabled, and the
+target remained a restricted primary token in session 0. A remaining documented
+boundary is `CreateProcessWithTokenW`'s NULL `lpDesktop` behavior: it adds user
+permission to the inherited window station and desktop. The current diagnostic
+increment checks target-token read/execute on the image and traversal on the
+launch directories, and records caller `SeIncreaseQuotaPrivilege`. Do not grant
+BUILTIN Users broad access to shared window-station objects; diagnose the ACL
+before selecting another process API.
 
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required

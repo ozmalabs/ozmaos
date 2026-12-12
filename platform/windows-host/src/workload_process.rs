@@ -53,10 +53,11 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
     DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_EXECUTE, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
-    OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_READ, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+    FILE_WRITE_DATA, FILE_WRITE_EA, OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC,
+    WRITE_OWNER,
 };
 #[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::{
@@ -878,6 +879,7 @@ fn validate_directory_handle(
         configured_root,
         context,
         access_token,
+        &mut |_| {},
     )
 }
 
@@ -888,6 +890,7 @@ fn validate_handle_security(
     configured_root: bool,
     context: &str,
     access_token: HANDLE,
+    observe: &mut impl FnMut(&str),
 ) -> Result<(), BrokerFault> {
     let mut owner = null_mut();
     let mut group = null_mut();
@@ -990,6 +993,24 @@ fn validate_handle_security(
         GenericAll: 0x001f_01ff,
     };
     if directory {
+        for (stage, right) in [
+            ("directory-traverse-access", FILE_TRAVERSE),
+            ("directory-read-attributes-access", FILE_READ_ATTRIBUTES),
+        ] {
+            observe(&format!("{stage}:start"));
+            check_access_granted(
+                absolute_descriptor.descriptor(),
+                access_token,
+                &mapping,
+                right,
+                context,
+            )
+            .map_err(|error| {
+                observe(&format!("{stage}:denied:{error:?}"));
+                error
+            })?;
+            observe(&format!("{stage}:ready"));
+        }
         let mut rights = vec![FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER];
         if strict_content {
             rights.extend([FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY]);
@@ -1005,6 +1026,24 @@ fn validate_handle_security(
             )?;
         }
     } else {
+        for (stage, right) in [
+            ("image-read-access", FILE_READ_DATA),
+            ("image-execute-access", FILE_EXECUTE),
+        ] {
+            observe(&format!("{stage}:start"));
+            check_access_granted(
+                absolute_descriptor.descriptor(),
+                access_token,
+                &mapping,
+                right,
+                context,
+            )
+            .map_err(|error| {
+                observe(&format!("{stage}:denied:{error:?}"));
+                error
+            })?;
+            observe(&format!("{stage}:ready"));
+        }
         for right in [
             FILE_WRITE_DATA,
             FILE_APPEND_DATA,
@@ -1022,6 +1061,46 @@ fn validate_handle_security(
                 context,
             )?;
         }
+    }
+    Ok(())
+}
+
+fn check_access_granted(
+    descriptor: *mut core::ffi::c_void,
+    token: HANDLE,
+    mapping: &GENERIC_MAPPING,
+    desired: u32,
+    _context: &str,
+) -> Result<(), BrokerFault> {
+    let mut privilege_storage = [0u64; 64];
+    let mut privilege_length = size_of_val(&privilege_storage) as u32;
+    let mut granted = 0;
+    let mut allowed = 0i32;
+    unsafe { SetLastError(0) };
+    let success = unsafe {
+        AccessCheck(
+            descriptor,
+            token,
+            desired,
+            mapping,
+            privilege_storage.as_mut_ptr().cast::<PRIVILEGE_SET>(),
+            &mut privilege_length,
+            &mut granted,
+            &mut allowed,
+        )
+    };
+    let _error = if success == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    #[cfg(test)]
+    eprintln!(
+        "launch AccessCheck allowed object={_context} desired={desired:#010x} success={} win32={_error} granted={granted:#010x} allowed={allowed}",
+        success != 0
+    );
+    if success == 0 || allowed == 0 {
+        return Err(BrokerFault::Denied);
     }
     Ok(())
 }
@@ -3356,11 +3435,21 @@ fn create_contained_suspended(
         } else {
             None
         };
+        let mut quota_token = null_mut();
+        let caller_quota_privilege =
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut quota_token) } != 0
+                && !quota_token.is_null()
+            {
+                let quota_token = OwnedHandle(quota_token);
+                token_privilege_presence_enabled(quota_token.0, 5, 0)
+            } else {
+                None
+            };
         let target_type = token_scalar_information(token.0, TokenType);
         let target_session = token_scalar_information(token.0, TokenSessionId);
         let target_restricted = unsafe { IsTokenRestricted(token.0) } != 0;
         observe(&format!(
-            "process:create:token-state:caller-seimpersonate={caller_privilege:?}:target-type={target_type:?}:target-session={target_session:?}:target-restricted={target_restricted}"
+            "process:create:token-state:caller-seimpersonate={caller_privilege:?}:caller-seincreasequota={caller_quota_privilege:?}:target-type={target_type:?}:target-session={target_session:?}:target-restricted={target_restricted}"
         ));
         unsafe {
             CreateProcessWithTokenW(
@@ -3538,9 +3627,15 @@ fn verify_image_digest(
                 return Err(error);
             }
         };
-        if let Err(error) =
-            validate_handle_security(raw, false, false, false, &context, access_token.0)
-        {
+        if let Err(error) = validate_handle_security(
+            raw,
+            false,
+            false,
+            false,
+            &context,
+            access_token.0,
+            &mut |stage| observe(&format!("image-acl:{stage}")),
+        ) {
             observe(&format!("image-acl:error:{error:?}"));
             return Err(error);
         }
