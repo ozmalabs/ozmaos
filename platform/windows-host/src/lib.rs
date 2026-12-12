@@ -7620,12 +7620,14 @@ where
                 observe("authority-rejected");
                 continue;
             }
-            Err(HostBoundaryError::PeerPidUnavailable)
-            | Err(HostBoundaryError::PeerProcessUnavailable)
-            | Err(HostBoundaryError::PeerProcessExited)
-            | Err(HostBoundaryError::PeerIdentityUnavailable)
-            | Err(HostBoundaryError::ImpersonationUnavailable) => {
-                observe("peer-identity-rejected");
+            Err(
+                error @ (HostBoundaryError::PeerPidUnavailable
+                | HostBoundaryError::PeerProcessUnavailable
+                | HostBoundaryError::PeerProcessExited
+                | HostBoundaryError::PeerIdentityUnavailable
+                | HostBoundaryError::ImpersonationUnavailable),
+            ) => {
+                observe(&format!("peer-identity-rejected:{error:?}"));
                 continue;
             }
             Err(HostBoundaryError::InvalidInitialFrameByte) => {

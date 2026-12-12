@@ -41,6 +41,8 @@ list at gate closure.
 
 | 2026-12-12 | `e18303f` / `48974101593` | Native restricted-token tests passed (97/97) and SCM start reported Running, but the first settings request failed reading the named pipe with Win32 233; later lifecycle cases were deferred | The service lifecycle harness recorded the client-side pipe error but did not capture SCM status or the service-owned trace after a successful start, so it could not distinguish a service exit from a peer/authentication rejection | Add service runtime and pipe-listener event markers, and include the final SCM state plus startup trace in the report when the first pipe exchange fails | Retain diagnostics at the first client operation boundary, not only during SCM start timeouts; distinguish accepted/authenticated pipe clients from peer and authority denials |
 
+| 2026-12-12 | `ec69571` / `48974840480` | SCM service started and remained Running, but its first pipe request was closed before a response; all host boundary and service configuration tests passed | Service trace reached `pipe-security:validated` then reported `peer-identity-rejected`; the listener had not recorded which Windows peer identity API failed | Preserve the concrete `HostBoundaryError` variant in peer rejection trace; native rerun will identify the exact failing identity check | Keep peer identity failures typed through the listener diagnostic boundary; do not collapse PID, process, SID, and impersonation failures into one trace label |
+
 
 ## Patterns to watch
 

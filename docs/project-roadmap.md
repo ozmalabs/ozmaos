@@ -105,8 +105,10 @@ pending; 2C stays `in_progress`.
 Hosted run `48974101593` confirmed restricted-token creation and the general
 Windows host suite pass; SCM start reached Running, then the first pipe response
 closed with Win32 233. The report omitted service state and runtime trace at the
-first failure. The current increment adds pipe-listener and SCM diagnostics; the
-underlying pipe failure remains open, so 2C stays `in_progress`.
+first failure. Run `48974840480` traced the first failure to peer identity rejection while
+the SCM service stayed Running and the pipe security descriptor validated. The
+current increment retains the exact peer identity error variant for the next
+native run; 2C stays `in_progress`.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.

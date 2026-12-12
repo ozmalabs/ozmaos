@@ -173,9 +173,11 @@ service start reached Running. The first Settings request then failed reading
 the pipe with Win32 233, so settings, workload, restart, and removal cases were
 deferred. The report lacked the service state and runtime trace at that point.
 The current diagnostic increment records service runtime/pipe authorization
-outcomes and captures SCM status plus trace on first pipe failure. The actual
-pipe rejection/closure cause remains unresolved; do not treat this as lifecycle
-pass evidence.
+outcomes and captures SCM status plus trace on first pipe failure. Run
+`48974840480` on `ec69571` showed the service remained Running, validated its pipe
+security descriptor, then rejected the peer identity before responding. The
+listener currently collapses the exact peer identity API failure; the newest
+revision retains its typed error. This is not lifecycle pass evidence.
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
