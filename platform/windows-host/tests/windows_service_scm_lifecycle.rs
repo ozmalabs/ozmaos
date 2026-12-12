@@ -151,33 +151,38 @@ struct Fixture {
     client_sid: String,
     artifact_sha256: String,
     installed_or_attempted: bool,
-    cleanup_attempted: bool,
 }
 
 impl Fixture {
     fn cleanup(&mut self) -> Result<(), String> {
-        if self.cleanup_attempted {
-            return Ok(());
-        }
-        self.cleanup_attempted = true;
-        if self.installed_or_attempted {
+        if self.installed_or_attempted && service_exists(&self.service_name) {
             let timeout = Duration::from_secs(20);
-            let _ = stop_service(&self.service_name, timeout);
-        }
-        if self.installed_or_attempted {
-            let timeout = Duration::from_secs(20);
+            if let Err(error) = stop_service(&self.service_name, timeout) {
+                if service_exists(&self.service_name) {
+                    return Err(format!("SCM stop failed: {error}"));
+                }
+            }
             if let Err(error) = remove_service(&self.service_name, timeout) {
                 if service_exists(&self.service_name) {
                     return Err(format!("SCM remove failed: {error}"));
                 }
             }
-            self.installed_or_attempted = false;
         }
-        match fs::remove_dir_all(&self.root) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("could not remove fixture directory: {error}")),
-        }?;
+        if !service_exists(&self.service_name) {
+            self.installed_or_attempted = false;
+        } else {
+            return Err("SCM service still exists after cleanup".into());
+        }
+        if self.root.exists() {
+            match fs::remove_dir_all(&self.root) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("could not remove fixture directory: {error}")),
+            }
+        }
+        if self.root.exists() {
+            return Err("fixture directory still exists after cleanup".into());
+        }
         Ok(())
     }
 }
@@ -611,7 +616,6 @@ fn create_fixture(
         client_sid: String::new(),
         artifact_sha256: String::new(),
         installed_or_attempted: false,
-        cleanup_attempted: false,
     });
     for directory in [&bin_dir, &control_dir, &state_dir, &launch_root] {
         fs::create_dir_all(directory)

@@ -624,6 +624,11 @@ measure their removal. Add a safe ACE lifetime/recovery policy and native
 evidence before closing 2C. Keep normal production token construction unchanged
 and 2C `in_progress`.
 
+The SCM fixture cleanup path now checks service and fixture removal on every
+call, so `Drop` can retry after an explicit cleanup error instead of being
+disabled by a one-shot flag. Windows GNU harness compilation and preflight
+pass; hosted native validation is pending.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy
