@@ -3976,7 +3976,10 @@ fn observe_parts(
     group: Option<&ProcessGroup>,
 ) -> Result<(WorkloadObservedPhase, Option<WorkloadFailureCode>), BrokerFault> {
     match observation {
-        PersistedObservation::Lost => Ok((WorkloadObservedPhase::Lost, None)),
+        PersistedObservation::Lost => Ok((
+            WorkloadObservedPhase::Lost,
+            Some(WorkloadFailureCode::ProcessExited),
+        )),
         PersistedObservation::Failed => Ok((
             WorkloadObservedPhase::Failed,
             Some(WorkloadFailureCode::StartFailed),
@@ -6718,6 +6721,17 @@ mod tests {
     }
 
     #[test]
+    fn lost_observation_includes_failure_required_by_workload_get_contract() {
+        assert_eq!(
+            observe_parts(PersistedObservation::Lost, None).unwrap(),
+            (
+                WorkloadObservedPhase::Lost,
+                Some(WorkloadFailureCode::ProcessExited)
+            )
+        );
+    }
+
+    #[test]
     fn workload_restricting_sid_is_stable_normalized_and_service_specific() {
         let mixed_case = WorkloadRestrictingSid::for_service_name("Ozma.Service-1").unwrap();
         let lower_case = WorkloadRestrictingSid::for_service_name("ozma.service-1").unwrap();
@@ -7700,6 +7714,10 @@ mod tests {
         let recovered = reopened.get(&session, "durable-workload").unwrap();
         assert_eq!(recovered.desired.phase, WorkloadDesiredPhase::Running);
         assert_eq!(recovered.observed.phase, WorkloadObservedPhase::Lost);
+        assert_eq!(
+            recovered.observed.failure,
+            Some(WorkloadFailureCode::ProcessExited)
+        );
         assert!(
             reopened
                 .submit(&session, "durable-submit", &submit)

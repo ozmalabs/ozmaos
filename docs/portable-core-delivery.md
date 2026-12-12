@@ -605,8 +605,15 @@ cases were deferred. Report SHA-256
 `8f41cbbef075000e572d0bab4a740241558b5b496f6cbfcdb1b1425b6b16c3d7`; SCM
 artifact digest
 `sha256:41e5aea0eb579964446cc00d871f5567c5e090bdfc1d9a14395693df2f7dd4ec`.
-The next run captures workload Get/Submit traces and SCM status at each
-post-restart Get failure so recovery can be fixed before lifecycle qualification.
+Hosted run `49034030428` retained these traces and showed the Windows provider
+returned `Lost` with no failure code; Core rejected that response as
+`Unavailable` under its WorkloadGet contract. Report SHA-256
+`0d92028ecba51dbdb4f5fe128249adb3e0908ed9989baca5763e4bc91128c48a`; SCM
+artifact digest
+`sha256:c47645f49315484e3f853685ea47bde8cf6eb93685e209fdd7c2285de40cb1ed`.
+The local fix maps recovered Lost workloads to `ProcessExited` and adds a
+regression test. Native confirmation and the remaining Stop, recovery, removal,
+and ACE cleanup cases remain open.
 
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required

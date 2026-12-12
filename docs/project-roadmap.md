@@ -587,11 +587,18 @@ and station/desktop ACE cleanup incomplete. Report SHA-256
 `8f41cbbef075000e572d0bab4a740241558b5b496f6cbfcdb1b1425b6b16c3d7`; SCM
 artifact digest `sha256:41e5aea0eb579964446cc00d871f5567c5e090bdfc1d9a14395693df2f7dd4ec`.
 
-The next native rerun now retains `workload.get-trace`, `workload.submit-trace`,
-and SCM status when any post-restart WorkloadGet fails. Use that trace to correct
-restart recovery, then finish Stop, crash recovery, removal, and window-station/
-desktop ACE cleanup. Keep normal production token construction unchanged and 2C
-`in_progress`.
+Hosted run `49034030428` on `5d4f67c` retained those traces and isolated the
+failure. After restart, the provider returned `Lost` with `failure=None` and
+completed `get:ready`; Core rejected the response as `Unavailable` because its
+typed WorkloadGet contract requires a failure code for `Lost`. Report SHA-256
+`0d92028ecba51dbdb4f5fe128249adb3e0908ed9989baca5763e4bc91128c48a`; SCM
+artifact digest `sha256:c47645f49315484e3f853685ea47bde8cf6eb93685e209fdd7c2285de40cb1ed`.
+
+The local provider now maps persisted `Lost` to `ProcessExited` and includes a
+regression test plus a SQLite-reopen assertion. Native confirmation is pending.
+After WorkloadGet passes, complete Stop, crash recovery, service removal, and
+window-station/desktop ACE cleanup. Keep normal production token construction
+unchanged and 2C `in_progress`.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop
