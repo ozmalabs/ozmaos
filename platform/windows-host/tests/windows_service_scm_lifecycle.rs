@@ -276,7 +276,16 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         expect_request_id(&settings_receipt, "settings_put", &settings_put)?;
         let item_put =
             json!({"item":"lifecycle/item","bytes":[111,122,109,97],"expected_revision":0});
-        let item_receipt = pipe_request(&fixture.pipe_name, "ozma_fs_put", item_put.clone())?;
+        let item_receipt = pipe_request(&fixture.pipe_name, "ozma_fs_put", item_put.clone())
+            .map_err(|error| {
+                let trace =
+                    fs::read_to_string(fixture.root.join("state").join("workload.startup-trace"))
+                        .unwrap_or_else(|read_error| format!("unavailable: {read_error}"));
+                let status = query_status(&fixture.service_name)
+                    .map(|status| format!("{status:?}"))
+                    .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
+                format!("{error}; service runtime trace: {trace:?}; SCM status: {status}")
+            })?;
         expect_revision(&item_receipt, 1, "initial OzmaFsPut")?;
         expect_request_id(&item_receipt, "ozma_fs_put", &item_put)?;
         expect_item_outcome(&item_receipt)?;
@@ -943,15 +952,18 @@ fn pipe_request(pipe_name: &str, operation_name: &str, payload: Value) -> Result
     frame.extend_from_slice(&body);
     let handle = connect_pipe(pipe_name, Duration::from_secs(15))?;
     let _guard = Handle(handle);
-    write_all(handle, &frame)?;
+    write_all(handle, &frame)
+        .map_err(|error| format!("{operation_name} request write failed: {error}"))?;
     let mut prefix = [0u8; 4];
-    read_exact(handle, &mut prefix)?;
+    read_exact(handle, &mut prefix)
+        .map_err(|error| format!("{operation_name} response header read failed: {error}"))?;
     let length = u32::from_be_bytes(prefix) as usize;
     if length == 0 || length > 64 * 1024 {
         return Err(format!("invalid response frame size: {length}"));
     }
     let mut response = vec![0; length];
-    read_exact(handle, &mut response)?;
+    read_exact(handle, &mut response)
+        .map_err(|error| format!("{operation_name} response body read failed: {error}"))?;
     let envelope: Value = serde_json::from_slice(&response)
         .map_err(|error| format!("invalid pipe response JSON: {error}"))?;
     if envelope["request_id"] != request_id {

@@ -253,8 +253,11 @@ AccessCheck error (1360) was a diagnostic defect: `AccessCheck` requires the
 desired generic mask to be mapped first. The current change maps those rights
 and supplies the exact inherited `station\desktop` through `lpDesktop` after
 granting the target user and restricting SIDs, to isolate the API's automatic
-ACL update. The
-per-service full-access ACEs added to the inherited window station and desktop
+ACL update. Run `48995492341` on `9cf9cf6` did not reach workload submission:
+SettingsPut succeeded, then the initial OzmaFsPut pipe response closed with
+Win32 233. The harness now captures operation context, service status, and its
+runtime trace on that path. The per-service full-access ACEs added to the
+inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy
 before closing 2C.
 
