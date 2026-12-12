@@ -167,6 +167,12 @@ Named-Pipe tests cover submit/get/stop, denial before effects, strict rejection
 of caller-selected process fields, unknown and mismatched launch records,
 natural exit observation, and process-tree termination. Native Windows CI on
 the exact code commit remains required; Wine does not qualify native behavior.
+Hosted run `48918541603` on initial commit `3babd31` failed only the native
+natural-exit case: the fixture child exited, but waiting on the Job Object
+handle did not yield the expected observation. The provider now queries the
+job's active-process count for observation and bounded stop completion; its
+focused natural-exit regression passes under Wine. The full native Windows
+rerun is pending.
 The image path can still be replaced between verification and `CreateProcessW`,
 which accepts a path rather than the verified handle. This is development-only
 in-memory state; persistent storage and native production authority remain

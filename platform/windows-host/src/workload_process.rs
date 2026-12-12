@@ -25,17 +25,16 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
-use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
@@ -327,12 +326,11 @@ impl WorkloadStopProvider for WindowsWorkloadProcessManager {
             if TerminateJobObject(record.job.0, 1) == 0 {
                 return Err(BrokerFault::Unavailable);
             }
-            if WaitForSingleObject(record.job.0, INFINITE) != WAIT_OBJECT_0
-                || WaitForSingleObject(record.process.0, INFINITE) != WAIT_OBJECT_0
-            {
+            if WaitForSingleObject(record.process.0, INFINITE) != WAIT_OBJECT_0 {
                 return Err(BrokerFault::Uncertain);
             }
         }
+        wait_for_job_empty(record.job.0, std::time::Duration::from_secs(30))?;
         record.desired.revision = next_workload_revision;
         record.desired.phase = WorkloadDesiredPhase::Stopped;
         let response = mutation_response(next_store_revision, next_workload_revision, false);
@@ -355,9 +353,10 @@ fn observe(
         return Ok((WorkloadObservedPhase::Stopped, None));
     }
     // A workload is observed stopped only after its entire job tree exits;
-    // the leader can exit while descendants remain active.
-    let wait = unsafe { WaitForSingleObject(record.job.0, 0) };
-    if wait == WAIT_OBJECT_0 {
+    // the leader can exit while descendants remain active. Query the job's
+    // active-process count instead of relying on the Job Object wait signal,
+    // which is inconsistently implemented by some Windows-compatible hosts.
+    if job_active_processes(record.job.0)? == 0 {
         let mut exit_code = 0;
         if unsafe { GetExitCodeProcess(record.process.0, &mut exit_code) } == 0 {
             return Err(BrokerFault::Unavailable);
@@ -367,10 +366,37 @@ fn observe(
             Some(WorkloadFailureCode::ProcessExited),
         ));
     }
-    if wait == WAIT_TIMEOUT {
-        Ok((WorkloadObservedPhase::Running, None))
+    Ok((WorkloadObservedPhase::Running, None))
+}
+
+fn job_active_processes(job: HANDLE) -> Result<u32, BrokerFault> {
+    let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+    let queried = unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectBasicAccountingInformation,
+            &mut accounting as *mut _ as *mut _,
+            size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            null_mut(),
+        )
+    };
+    if queried == 0 {
+        Err(last_error())
     } else {
-        Err(BrokerFault::Unavailable)
+        Ok(accounting.ActiveProcesses)
+    }
+}
+
+fn wait_for_job_empty(job: HANDLE, timeout: std::time::Duration) -> Result<(), BrokerFault> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if job_active_processes(job)? == 0 {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(BrokerFault::Uncertain);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
@@ -448,9 +474,7 @@ fn launch_contained(
             BrokerFault::Unavailable
         };
         if unsafe { TerminateJobObject(job.0, 1) } != 0 {
-            unsafe {
-                WaitForSingleObject(job.0, INFINITE);
-            }
+            let _ = wait_for_job_empty(job.0, std::time::Duration::from_secs(30));
         } else {
             unsafe {
                 TerminateProcess(process.0, 1);
