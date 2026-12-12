@@ -178,9 +178,20 @@ Win32 5. The service caller has `SeImpersonatePrivilege` enabled but lacks
 `SeIncreaseQuotaPrivilege`, so `CreateProcessAsUserW` is not an available
 fallback under current authority. The current diagnostic performs read-only
 AccessCheck against the inherited window station and desktop: target-token
-`GENERIC_ALL` and caller `WRITE_DAC`. This will distinguish restricted-token
-desktop access from the caller's ability to apply the API's documented ACL
-update. 2C stays `in_progress`.
+`GENERIC_ALL` and caller `WRITE_DAC`. Hosted run `48980354984` on
+`1b208f62313076612343a5f7baace9a7d93724e2` confirmed `GENERIC_ALL` access is
+false for the restricted target on both inherited objects, while the service
+caller has `WRITE_DAC` on both; `CreateProcessWithTokenW` still returns Win32 5.
+The current local increment uses a distinct, deterministic service-specific
+Ozma workload SID as the restricted SID. It grants only the access needed on
+launch objects, noninheriting traversal/read-attributes on launch path
+ancestors, and the inherited station/desktop. The pipe ACL rejects this SID
+namespace; service state and control ACLs exclude it. Workloads belonging to
+the same service share this SID, so this does not establish isolation between
+workloads of that service. The SCM fixture provisions filesystem ACLs for its
+temporary launch tree; a general installer/provisioner for arbitrary trusted
+launch roots is still absent. Hosted native lifecycle validation remains
+required; keep 2C `in_progress`.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.

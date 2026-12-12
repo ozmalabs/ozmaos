@@ -245,10 +245,24 @@ Run `48979894855` on `5e92896` confirmed that the restricted token passes
 positive image read/execute and launch-directory checks, yet
 `CreateProcessWithTokenW` returns Win32 5. The caller lacks
 `SeIncreaseQuotaPrivilege`, so `CreateProcessAsUserW` is not available without
-an authority change. The current debug trace runs read-only AccessCheck against
-the service's inherited window station and desktop: it tests target-token
-`GENERIC_ALL` and caller `WRITE_DAC`, without changing either DACL. This will
-isolate the remaining native denial.
+an authority change. Hosted run `48980354984` on
+`1b208f62313076612343a5f7baace9a7d93724e2` (report SHA-256
+`a0390ef1c18514d2181268d4eb652a414d1ee0ca80114da161c17fc126f31617`)
+confirmed read-only AccessCheck returns false for target-token `GENERIC_ALL`
+on both the inherited window station and desktop, while caller `WRITE_DAC`
+returns true for both. `CreateProcessWithTokenW` still returns Win32 5.
+
+The current local increment replaces BUILTIN Users with a distinct,
+deterministic service-specific Ozma workload-only SID. It grants only
+noninheriting traversal/read-attributes on launch path ancestors,
+read/execute on launch objects, and the required access on the inherited
+station and desktop. The pipe ACL rejects this SID namespace; service state
+and service-control ACLs exclude it. Workloads of one service share this SID,
+so this design does not establish cross-workload isolation within that service.
+The SCM fixture provisions the filesystem ACEs for its temporary launch tree;
+a general installer/provisioner for arbitrary trusted launch roots is still
+absent. Native SCM launch and complete lifecycle validation remain required;
+2C stays `in_progress`.
 
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required

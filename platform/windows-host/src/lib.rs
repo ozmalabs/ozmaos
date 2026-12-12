@@ -66,11 +66,10 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    AclSizeInformation, CopySid, CreateWellKnownSid, EqualSid, GetAce, GetAclInformation,
-    GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl,
-    IsValidSecurityDescriptor, IsValidSid, RevertToSelf, TokenUser, WinBuiltinUsersSid,
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION, INHERIT_ONLY_ACE, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
+    AclSizeInformation, CopySid, GetAce, GetAclInformation, GetLengthSid,
+    GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl, IsValidSecurityDescriptor,
+    IsValidSid, RevertToSelf, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL_SIZE_INFORMATION,
+    INHERIT_ONLY_ACE, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
 };
 #[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::{
@@ -440,8 +439,9 @@ pub struct ServicePipeSecurity<'a> {
 
 impl<'a> ServicePipeSecurity<'a> {
     /// Validate an explicit DACL from service policy. Because restricted
-    /// workloads carry BUILTIN\\Users as a restricting SID, this rejects
-    /// BUILTIN\\Users allow ACEs and non-basic ACE forms.
+    /// workloads carry a per-service SID under Ozma's private workload SID
+    /// authority, this rejects that SID namespace in addition to non-basic
+    /// ACE forms.
     ///
     /// # Safety
     /// `descriptor` and any pointers it contains must refer to valid writable
@@ -473,32 +473,18 @@ impl<'a> ServicePipeSecurity<'a> {
         {
             return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
         }
-        if pipe_dacl_grants_builtin_users(dacl)? {
+        if pipe_dacl_grants_workload_sid(dacl)? {
             return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
         }
         Ok(Self { descriptor })
     }
 }
 
-/// A restricted workload token carries BUILTIN\\Users as a restricting SID
-/// so host-owned launch files can grant read/execute. Do not let that same
-/// broad group satisfy the second access check for the service pipe.
-fn pipe_dacl_grants_builtin_users(
+/// Workload restricting SIDs live under a private Ozma SID authority. Never
+/// grant any SID in that namespace access to the service pipe.
+fn pipe_dacl_grants_workload_sid(
     dacl: *mut windows_sys::Win32::Security::ACL,
 ) -> Result<bool, HostBoundaryError> {
-    let mut users_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
-    let mut users_sid_len = users_sid.len() as u32;
-    if unsafe {
-        CreateWellKnownSid(
-            WinBuiltinUsersSid,
-            null_mut(),
-            users_sid.as_mut_ptr().cast(),
-            &mut users_sid_len,
-        )
-    } == 0
-    {
-        return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
-    }
     let mut information = ACL_SIZE_INFORMATION {
         AceCount: 0,
         AclBytesInUse: 0,
@@ -540,7 +526,10 @@ fn pipe_dacl_grants_builtin_users(
                 if sid_len > ace_size - sid_offset {
                     return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
                 }
-                if unsafe { EqualSid(sid, users_sid.as_mut_ptr().cast()) } != 0 {
+                let sid_bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), sid_len) };
+                if sid_bytes.get(2..8)
+                    == Some(workload_process::OZMA_WORKLOAD_SID_AUTHORITY.as_slice())
+                {
                     return Ok(true);
                 }
             }
@@ -562,7 +551,9 @@ mod restricted_workload_pipe_acl_tests {
     };
 
     #[test]
-    fn service_pipe_rejects_builtin_users_allow_ace() {
+    fn service_pipe_rejects_ozma_workload_sid_allow_ace() {
+        // Start with a Wine-compatible SID string and replace the ACE SID
+        // bytes with a valid SID under Ozma's private identifier authority.
         let sddl: Vec<u16> = "D:P(A;;GRGW;;;BU)".encode_utf16().chain(Some(0)).collect();
         let mut raw_descriptor = null_mut();
         assert_ne!(
@@ -577,6 +568,31 @@ mod restricted_workload_pipe_acl_tests {
             0
         );
         let _descriptor = SecurityDescriptorAllocation(raw_descriptor);
+        let mut present = 0;
+        let mut dacl = null_mut();
+        let mut defaulted = 0;
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(raw_descriptor, &mut present, &mut dacl, &mut defaulted)
+            },
+            0
+        );
+        assert_ne!(present, 0);
+        let mut raw_ace = null_mut();
+        assert_ne!(unsafe { GetAce(dacl, 0, &mut raw_ace) }, 0);
+        let ace = unsafe { &*raw_ace.cast::<ACCESS_ALLOWED_ACE>() };
+        let sid = (&ace.SidStart as *const u32)
+            .cast_mut()
+            .cast::<core::ffi::c_void>();
+        let private_sid = [1, 2, 0x4f, 0x5a, 0x4d, 0x41, 0, 1, 1, 0, 0, 0, 2, 0, 0, 0];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                private_sid.as_ptr(),
+                sid.cast::<u8>(),
+                private_sid.len(),
+            );
+        }
+        assert_ne!(unsafe { IsValidSid(sid) }, 0);
         let descriptor = unsafe { &mut *raw_descriptor.cast::<SECURITY_DESCRIPTOR>() };
         assert!(unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor) }.is_err());
     }

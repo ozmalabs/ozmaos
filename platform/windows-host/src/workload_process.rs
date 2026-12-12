@@ -38,17 +38,22 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, SetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+use windows_sys::Win32::Security::Authorization::{
+    SetEntriesInAclW, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_WINDOW_OBJECT,
+    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+};
 use windows_sys::Win32::Security::{
-    AccessCheck, AclSizeInformation, CopySid, CreateRestrictedToken, CreateWellKnownSid,
-    DuplicateToken, DuplicateTokenEx, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+    AccessCheck, AclSizeInformation, CopySid, CreateRestrictedToken, DuplicateToken,
+    DuplicateTokenEx, GetAce, GetAclInformation, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetTokenInformation, IsTokenRestricted, IsValidAcl,
-    IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, SecurityImpersonation, TokenElevation,
-    TokenGroups, TokenPrimary, TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenType,
-    TokenUser, WinBuiltinUsersSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
-    LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES,
-    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, SecurityImpersonation,
+    SetSecurityDescriptorDacl, SetUserObjectSecurity, TokenElevation, TokenGroups, TokenPrimary,
+    TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenType, TokenUser, ACCESS_ALLOWED_ACE,
+    ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, GENERIC_MAPPING,
+    GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
+    PRIVILEGE_SET, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
+    SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -77,7 +82,10 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
-use windows_sys::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetThreadDesktop};
+use windows_sys::Win32::System::StationsAndDesktops::{
+    CloseDesktop, CloseWindowStation, GetProcessWindowStation, GetThreadDesktop,
+    GetUserObjectInformationW, OpenDesktopW, OpenWindowStationW, UOI_NAME,
+};
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::{
@@ -181,32 +189,93 @@ pub struct NativeProcessLaunchRegistry {
 pub struct TrustedLaunchRoot {
     path: PathBuf,
     _components: Vec<OwnedHandle>,
-    workload_token: Option<OwnedHandle>,
+    workload_token: Option<RestrictedWorkloadLaunchToken>,
     #[cfg(test)]
     test_only_untrusted: bool,
 }
 
-/// A primary token for running a workload with no powerful service privileges
-/// and with access checks additionally restricted to BUILTIN\Users. The
-/// restricting SID lets host-owned ACLs grant read/execute on launch files
-/// without granting access to service-private state.
-pub struct RestrictedWorkloadLaunchToken(OwnedHandle);
+/// Private authority used only for OzmaOS workload restriction SIDs. Keep this
+/// distinct from the service account SID, which grants access to service state.
+pub(super) const OZMA_WORKLOAD_SID_AUTHORITY: [u8; 6] = [0x4f, 0x5a, 0x4d, 0x41, 0, 1];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, align(4))]
+struct WorkloadRestrictingSid([u8; SECURITY_MAX_SID_SIZE as usize]);
+
+impl WorkloadRestrictingSid {
+    fn for_service_name(service_name: &str) -> Result<Self, BrokerFault> {
+        if service_name.is_empty()
+            || service_name.len() > 256
+            || !service_name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            return Err(BrokerFault::Denied);
+        }
+        let normalized = service_name.to_ascii_lowercase();
+        let mut hash = Sha256::new();
+        hash.update(b"org.ozma.workload-restricting-sid.v1\0");
+        hash.update(normalized.as_bytes());
+        let digest = hash.finalize();
+        let sub_authorities = [
+            1,
+            u32::from_be_bytes(digest[0..4].try_into().map_err(|_| BrokerFault::Denied)?),
+            u32::from_be_bytes(digest[4..8].try_into().map_err(|_| BrokerFault::Denied)?),
+            u32::from_be_bytes(digest[8..12].try_into().map_err(|_| BrokerFault::Denied)?),
+        ];
+        let mut sid = Self([0; SECURITY_MAX_SID_SIZE as usize]);
+        sid.0[0] = 1;
+        sid.0[1] = sub_authorities.len() as u8;
+        sid.0[2..8].copy_from_slice(&OZMA_WORKLOAD_SID_AUTHORITY);
+        for (index, sub_authority) in sub_authorities.iter().enumerate() {
+            let offset = 8 + index * size_of::<u32>();
+            sid.0[offset..offset + size_of::<u32>()].copy_from_slice(&sub_authority.to_le_bytes());
+        }
+        if unsafe { IsValidSid(sid.as_ptr()) } == 0 {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(sid)
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.0[..8 + usize::from(self.0[1]) * size_of::<u32>()]
+    }
+
+    fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0.as_ptr().cast_mut().cast()
+    }
+}
+
+/// Primary workload token plus the independent per-service restricting SID.
+pub struct RestrictedWorkloadLaunchToken {
+    token: OwnedHandle,
+    restricting_sid: WorkloadRestrictingSid,
+}
 
 impl std::fmt::Debug for RestrictedWorkloadLaunchToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("RestrictedWorkloadLaunchToken").finish()
+        f.debug_struct("RestrictedWorkloadLaunchToken")
+            .field("restricting_sid", &self.restricting_sid)
+            .finish_non_exhaustive()
     }
 }
 
 impl RestrictedWorkloadLaunchToken {
+    /// Return the stable textual restricting SID used by the service fixture
+    /// and ACL provisioning for this service name.
+    pub fn restricting_sid_string_for_service(service_name: &str) -> Result<String, BrokerFault> {
+        Ok(WorkloadRestrictingSid::for_service_name(service_name)?.to_string())
+    }
+
     fn handle(&self) -> HANDLE {
-        (self.0).0
+        self.token.0
     }
 
     /// Build a primary restricted token from the current service identity.
     /// All privileges except the harmless launch-policy allowlist are removed;
     /// the service token itself remains unchanged for SCM and pipe authority.
-    pub fn from_current_process() -> Result<Self, BrokerFault> {
+    pub fn from_current_process(service_name: &str) -> Result<Self, BrokerFault> {
+        let restricting_sid = WorkloadRestrictingSid::for_service_name(service_name)?;
         let mut source_token = null_mut();
         if unsafe {
             OpenProcessToken(
@@ -220,6 +289,9 @@ impl RestrictedWorkloadLaunchToken {
             return Err(win32_failure("OpenProcessToken(restricted workload token)"));
         }
         let source_token = OwnedHandle(source_token);
+        if token_contains_sid(source_token.0, &restricting_sid)? {
+            return Err(BrokerFault::Denied);
+        }
         let privileges = token_information(source_token.0, TokenPrivileges)?;
         if privileges.byte_len < std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges) {
             return Err(BrokerFault::Denied);
@@ -246,21 +318,8 @@ impl RestrictedWorkloadLaunchToken {
                 })
                 .collect::<Vec<_>>();
 
-        let mut users_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
-        let mut users_sid_len = users_sid.len() as u32;
-        if unsafe {
-            CreateWellKnownSid(
-                WinBuiltinUsersSid,
-                null_mut(),
-                users_sid.as_mut_ptr().cast(),
-                &mut users_sid_len,
-            )
-        } == 0
-        {
-            return Err(win32_failure("CreateWellKnownSid(BUILTIN\\Users)"));
-        }
-        let restricting_sid = SID_AND_ATTRIBUTES {
-            Sid: users_sid.as_mut_ptr().cast(),
+        let restricting_sid_attribute = SID_AND_ATTRIBUTES {
+            Sid: restricting_sid.as_ptr(),
             Attributes: 0, // Restricted SIDs are always enabled; API requires zero.
         };
         let mut restricted_token = null_mut();
@@ -277,7 +336,7 @@ impl RestrictedWorkloadLaunchToken {
                     delete_privileges.as_ptr()
                 },
                 1,
-                &restricting_sid,
+                &restricting_sid_attribute,
                 &mut restricted_token,
             )
         } == 0
@@ -314,8 +373,12 @@ impl RestrictedWorkloadLaunchToken {
         if unsafe { IsTokenRestricted(launch_token.0) } == 0 {
             return Err(BrokerFault::Denied);
         }
-        let _access_check_token = validate_launch_token(launch_token.0, true, &mut |_| {})?;
-        Ok(Self(launch_token))
+        let _access_check_token =
+            validate_launch_token(launch_token.0, Some(&restricting_sid), &mut |_| {})?;
+        Ok(Self {
+            token: launch_token,
+            restricting_sid,
+        })
     }
 }
 
@@ -376,7 +439,9 @@ impl TrustedLaunchRoot {
         }
         observe("token-check:start");
         let access_token = match workload_token.as_ref() {
-            Some(token) => validate_launch_token(token.handle(), true, &mut observe),
+            Some(token) => {
+                validate_launch_token(token.handle(), Some(&token.restricting_sid), &mut observe)
+            }
             None => reject_privileged_inherited_token_with_observer(&mut observe),
         }
         .map_err(|error| {
@@ -450,7 +515,7 @@ impl TrustedLaunchRoot {
         Ok(Self {
             path,
             _components: handles,
-            workload_token: workload_token.map(|token| token.0),
+            workload_token,
             #[cfg(test)]
             test_only_untrusted: false,
         })
@@ -470,7 +535,9 @@ impl TrustedLaunchRoot {
             .checked_sub(1)
             .ok_or(BrokerFault::Denied)?;
         let access_token = match self.workload_token.as_ref() {
-            Some(token) => validate_launch_token(token.0, true, &mut |_| {})?,
+            Some(token) => {
+                validate_launch_token(token.handle(), Some(&token.restricting_sid), &mut |_| {})?
+            }
             None => reject_privileged_inherited_token()?,
         };
         for (index, handle) in self._components.iter().enumerate() {
@@ -495,7 +562,9 @@ impl TrustedLaunchRoot {
 
     fn access_check_token(&self) -> Result<OwnedHandle, BrokerFault> {
         match self.workload_token.as_ref() {
-            Some(token) => validate_launch_token(token.0, true, &mut |_| {}),
+            Some(token) => {
+                validate_launch_token(token.handle(), Some(&token.restricting_sid), &mut |_| {})
+            }
             None => reject_privileged_inherited_token(),
         }
     }
@@ -534,20 +603,23 @@ fn reject_privileged_inherited_token_with_observer(
     let process_token = OwnedHandle(process_token);
     #[cfg(test)]
     eprintln!("launch token stage: OpenProcessToken succeeded");
-    validate_launch_token(process_token.0, false, observe)
+    validate_launch_token(process_token.0, None, observe)
 }
 
 fn validate_launch_token(
     token_handle: HANDLE,
-    require_restricted: bool,
+    expected_restricting_sid: Option<&WorkloadRestrictingSid>,
     observe: &mut impl FnMut(&str),
 ) -> Result<OwnedHandle, BrokerFault> {
+    let require_restricted = expected_restricting_sid.is_some();
     let is_restricted = unsafe { IsTokenRestricted(token_handle) } != 0;
     if require_restricted && !is_restricted {
         return Err(BrokerFault::Denied);
     }
-    if require_restricted && !has_builtin_users_restricting_sid(token_handle)? {
-        return Err(BrokerFault::Denied);
+    if let Some(expected_sid) = expected_restricting_sid {
+        if !has_expected_restricting_sid(token_handle, expected_sid)? {
+            return Err(BrokerFault::Denied);
+        }
     }
     // TokenElevation applies to a primary token. Inspect the primary token
     // that process creation will inherit, then duplicate it only for AccessCheck.
@@ -675,20 +747,10 @@ fn validate_launch_token(
     Ok(token)
 }
 
-fn has_builtin_users_restricting_sid(token: HANDLE) -> Result<bool, BrokerFault> {
-    let mut builtin_users_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
-    let mut builtin_users_sid_len = builtin_users_sid.len() as u32;
-    if unsafe {
-        CreateWellKnownSid(
-            WinBuiltinUsersSid,
-            null_mut(),
-            builtin_users_sid.as_mut_ptr().cast(),
-            &mut builtin_users_sid_len,
-        )
-    } == 0
-    {
-        return Err(win32_failure("CreateWellKnownSid(validate BUILTIN\\Users)"));
-    }
+fn has_expected_restricting_sid(
+    token: HANDLE,
+    expected_sid: &WorkloadRestrictingSid,
+) -> Result<bool, BrokerFault> {
     let restricted = token_information(token, TokenRestrictedSids)?;
     if restricted.byte_len < std::mem::offset_of!(TOKEN_GROUPS, Groups) {
         return Err(BrokerFault::Denied);
@@ -717,13 +779,82 @@ fn has_builtin_users_restricting_sid(token: HANDLE) -> Result<bool, BrokerFault>
         if entry.Sid.is_null() || unsafe { IsValidSid(entry.Sid) } == 0 {
             return Err(BrokerFault::Denied);
         }
-        if entry.Attributes & 0x0000_0004 != 0
-            && copied_sid(entry.Sid)? == builtin_users_sid[..builtin_users_sid_len as usize]
+        if entry.Attributes & 0x0000_0004 != 0 && copied_sid(entry.Sid)? == expected_sid.as_bytes()
         {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn token_contains_sid(
+    token: HANDLE,
+    expected_sid: &WorkloadRestrictingSid,
+) -> Result<bool, BrokerFault> {
+    let user = token_information(token, TokenUser)?;
+    if user.byte_len < size_of::<TOKEN_USER>() {
+        return Err(BrokerFault::Denied);
+    }
+    let user = unsafe { &*user.words.as_ptr().cast::<TOKEN_USER>() };
+    if user.User.Sid.is_null() || unsafe { IsValidSid(user.User.Sid) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    if copied_sid(user.User.Sid)? == expected_sid.as_bytes() {
+        return Ok(true);
+    }
+
+    let groups = token_information(token, TokenGroups)?;
+    if groups.byte_len < std::mem::offset_of!(TOKEN_GROUPS, Groups) {
+        return Err(BrokerFault::Denied);
+    }
+    let count = unsafe { *(groups.words.as_ptr().cast::<u32>()) } as usize;
+    let bytes = count
+        .checked_mul(size_of::<SID_AND_ATTRIBUTES>())
+        .and_then(|length| std::mem::offset_of!(TOKEN_GROUPS, Groups).checked_add(length))
+        .ok_or(BrokerFault::Denied)?;
+    if bytes > groups.byte_len || count > 4096 {
+        return Err(BrokerFault::Denied);
+    }
+    let first = unsafe {
+        groups
+            .words
+            .as_ptr()
+            .cast::<u8>()
+            .add(std::mem::offset_of!(TOKEN_GROUPS, Groups))
+    };
+    for index in 0..count {
+        let entry = unsafe {
+            &*first
+                .add(index * size_of::<SID_AND_ATTRIBUTES>())
+                .cast::<SID_AND_ATTRIBUTES>()
+        };
+        if entry.Sid.is_null() || unsafe { IsValidSid(entry.Sid) } == 0 {
+            return Err(BrokerFault::Denied);
+        }
+        if copied_sid(entry.Sid)? == expected_sid.as_bytes() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+impl std::fmt::Display for WorkloadRestrictingSid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let authority = self.0[2..8]
+            .iter()
+            .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
+        write!(f, "S-{}-{authority}", self.0[0])?;
+        for index in 0..usize::from(self.0[1]) {
+            let offset = 8 + index * size_of::<u32>();
+            let sub_authority = u32::from_le_bytes(
+                self.0[offset..offset + size_of::<u32>()]
+                    .try_into()
+                    .map_err(|_| std::fmt::Error)?,
+            );
+            write!(f, "-{sub_authority}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Accept only an unprivileged inherited token. A child can enable any
@@ -3447,16 +3578,27 @@ fn create_contained_suspended(
             } else {
                 None
             };
-        let target_type = token_scalar_information(token.0, TokenType);
-        let target_session = token_scalar_information(token.0, TokenSessionId);
-        let target_restricted = unsafe { IsTokenRestricted(token.0) } != 0;
+        let target_type = token_scalar_information(token.handle(), TokenType);
+        let target_session = token_scalar_information(token.handle(), TokenSessionId);
+        let target_restricted = unsafe { IsTokenRestricted(token.handle()) } != 0;
         observe(&format!(
             "process:create:token-state:caller-seimpersonate={caller_privilege:?}:caller-seincreasequota={caller_quota_privilege:?}:target-type={target_type:?}:target-session={target_session:?}:target-restricted={target_restricted}"
         ));
-        observe_window_object_process_access(token.0, observe);
+        if let Err(error) =
+            grant_workload_sid_to_inherited_window_objects(&token.restricting_sid, observe)
+        {
+            observe(&format!(
+                "process:create:workload-window-sid-grant:error:{error:?}"
+            ));
+            return Err(error);
+        }
+        if !observe_window_object_process_access(token.handle(), &token.restricting_sid, observe) {
+            observe("process:create:window-object-access:preflight-denied");
+            return Err(BrokerFault::Denied);
+        }
         unsafe {
             CreateProcessWithTokenW(
-                token.0,
+                token.handle(),
                 0,
                 image.as_ptr(),
                 command.as_mut_ptr(),
@@ -3491,6 +3633,16 @@ fn create_contained_suspended(
     observe("process:create:ready");
     let process = OwnedHandle(info.hProcess);
     let thread = OwnedHandle(info.hThread);
+    if let Some(token) = root.workload_token.as_ref() {
+        if !observe_window_object_process_access(token.handle(), &token.restricting_sid, observe) {
+            observe("process:create:window-object-access:readback-denied");
+            unsafe {
+                TerminateProcess(process.0, 1);
+                WaitForSingleObject(process.0, 30_000);
+            }
+            return Err(BrokerFault::Denied);
+        }
+    }
     observe("job:assign:start");
     if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
         let error = unsafe { GetLastError() };
@@ -3511,31 +3663,352 @@ fn create_contained_suspended(
 
 fn observe_window_object_process_access(
     target_primary_token: HANDLE,
+    expected_restricting_sid: &WorkloadRestrictingSid,
     observe: &mut impl FnMut(&str),
-) {
+) -> bool {
     let station = unsafe { GetProcessWindowStation() };
     let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
-    if station.is_null() {
+    let station_access = if station.is_null() {
         observe("process:create:window-station:unavailable");
+        false
     } else {
         observe_user_object_process_access(
             station,
             "window-station",
             0x000f_016f,
             target_primary_token,
+            expected_restricting_sid,
             observe,
-        );
-    }
-    if desktop.is_null() {
+        )
+    };
+    let desktop_access = if desktop.is_null() {
         observe("process:create:desktop:unavailable");
+        false
     } else {
         observe_user_object_process_access(
             desktop,
             "desktop",
             0x000f_01ff,
             target_primary_token,
+            expected_restricting_sid,
             observe,
-        );
+        )
+    };
+    station_access && desktop_access
+}
+
+fn grant_workload_sid_to_inherited_window_objects(
+    restricting_sid: &WorkloadRestrictingSid,
+    observe: &mut impl FnMut(&str),
+) -> Result<(), BrokerFault> {
+    let inherited_station = unsafe { GetProcessWindowStation() };
+    if inherited_station.is_null() {
+        observe("process:create:window-station:unavailable");
+        return Err(BrokerFault::Denied);
+    }
+    let station = open_user_object_for_security(inherited_station, false, "window-station")?;
+    grant_workload_sid_to_user_object(
+        station.0,
+        "window-station",
+        0x000f_016f,
+        restricting_sid,
+        observe,
+    )?;
+
+    let inherited_desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    if inherited_desktop.is_null() {
+        observe("process:create:desktop:unavailable");
+        return Err(BrokerFault::Denied);
+    }
+    let desktop = open_user_object_for_security(inherited_desktop, true, "desktop")?;
+    grant_workload_sid_to_user_object(desktop.0, "desktop", 0x000f_01ff, restricting_sid, observe)?;
+    Ok(())
+}
+
+fn open_user_object_for_security(
+    inherited_object: HANDLE,
+    desktop: bool,
+    label: &str,
+) -> Result<UserObjectHandle, BrokerFault> {
+    let mut required = 0;
+    let _ = unsafe {
+        GetUserObjectInformationW(inherited_object, UOI_NAME, null_mut(), 0, &mut required)
+    };
+    if required < size_of::<u16>() as u32 || required > 64 * 1024 {
+        return Err(BrokerFault::Denied);
+    }
+    let mut name = vec![0u16; (required as usize).div_ceil(size_of::<u16>())];
+    let mut written = 0;
+    if unsafe {
+        GetUserObjectInformationW(
+            inherited_object,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            (name.len() * size_of::<u16>()) as u32,
+            &mut written,
+        )
+    } == 0
+        || written < size_of::<u16>() as u32
+    {
+        let error = unsafe { GetLastError() };
+        return Err(win32_failure(&format!(
+            "GetUserObjectInformationW({label} name, Win32 {error})"
+        )));
+    }
+    let Some(terminator) = name.iter().position(|unit| *unit == 0) else {
+        return Err(BrokerFault::Denied);
+    };
+    if terminator == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let name = &name[..=terminator];
+    let desired_access = READ_CONTROL | WRITE_DAC;
+    let handle = if desktop {
+        unsafe { OpenDesktopW(name.as_ptr(), 0, 0, desired_access) }
+    } else {
+        unsafe { OpenWindowStationW(name.as_ptr(), 0, desired_access) }
+    };
+    if handle.is_null() {
+        return Err(win32_failure(&format!("open {label} with WRITE_DAC")));
+    }
+    Ok(UserObjectHandle(handle, desktop))
+}
+
+struct UserObjectHandle(HANDLE, bool);
+
+impl Drop for UserObjectHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                if self.1 {
+                    CloseDesktop(self.0);
+                } else {
+                    CloseWindowStation(self.0);
+                }
+            }
+        }
+    }
+}
+
+fn grant_workload_sid_to_user_object(
+    object: HANDLE,
+    label: &str,
+    generic_all_mapping: u32,
+    restricting_sid: &WorkloadRestrictingSid,
+    observe: &mut impl FnMut(&str),
+) -> Result<(), BrokerFault> {
+    let (descriptor, dacl) = get_user_object_security_descriptor(object, label)?;
+    let absolute = absolute_security_descriptor(descriptor.0, label)?;
+    let mapping = GENERIC_MAPPING {
+        GenericRead: 0,
+        GenericWrite: 0,
+        GenericExecute: 0,
+        GenericAll: generic_all_mapping,
+    };
+    let caller_token = open_current_impersonation_token()?;
+    check_access_granted(
+        absolute.descriptor(),
+        caller_token.0,
+        &mapping,
+        WRITE_DAC,
+        label,
+    )?;
+
+    let mut new_dacl = null_mut();
+    if !dacl_has_workload_sid_allow(dacl, restricting_sid, generic_all_mapping)? {
+        let trustee = TRUSTEE_W {
+            pMultipleTrustee: null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_UNKNOWN,
+            ptstrName: restricting_sid.as_ptr().cast(),
+        };
+        let entry = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: generic_all_mapping,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: 0,
+            Trustee: trustee,
+        };
+        let status = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut new_dacl) };
+        if status != 0 || new_dacl.is_null() {
+            if !new_dacl.is_null() {
+                unsafe { LocalFree(new_dacl.cast()) };
+            }
+            observe(&format!(
+                "process:create:{label}:restricted-sid-acl-build:error={status}"
+            ));
+            return Err(map_win32_error(status));
+        }
+        let _new_dacl = LocalAcl(new_dacl);
+        if unsafe { SetSecurityDescriptorDacl(absolute.descriptor(), 1, new_dacl, 0) } == 0 {
+            observe(&format!(
+                "process:create:{label}:restricted-sid-descriptor-update:error={}",
+                unsafe { GetLastError() }
+            ));
+            return Err(BrokerFault::Unavailable);
+        }
+        let requested = DACL_SECURITY_INFORMATION;
+        if unsafe { SetUserObjectSecurity(object, &requested, absolute.descriptor()) } == 0 {
+            let error = unsafe { GetLastError() };
+            observe(&format!(
+                "process:create:{label}:restricted-sid-acl-write:error={error}"
+            ));
+            return Err(map_win32_error(error));
+        }
+    }
+
+    // Re-open the object security descriptor and require an explicit allow ACE
+    // for this exact private SID with all launch-required rights.
+    let (_readback_descriptor, readback_dacl) = get_user_object_security_descriptor(object, label)?;
+    if !dacl_has_workload_sid_allow(readback_dacl, restricting_sid, generic_all_mapping)? {
+        observe(&format!(
+            "process:create:{label}:restricted-sid-acl-readback=missing"
+        ));
+        return Err(BrokerFault::Denied);
+    }
+    observe(&format!(
+        "process:create:{label}:restricted-sid-acl-readback=granted"
+    ));
+    Ok(())
+}
+
+fn get_user_object_security_descriptor(
+    object: HANDLE,
+    label: &str,
+) -> Result<(LocalSecurityDescriptor, *mut ACL), BrokerFault> {
+    let mut owner = null_mut();
+    let mut group = null_mut();
+    let mut dacl = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            object,
+            SE_WINDOW_OBJECT as u32,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 || descriptor.is_null() || dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
+        if !descriptor.is_null() {
+            unsafe { LocalFree(descriptor) };
+        }
+        return Err(map_win32_error(status));
+    }
+    let mut present = 0;
+    let mut descriptor_dacl = null_mut();
+    let mut defaulted = 0;
+    if unsafe {
+        GetSecurityDescriptorDacl(
+            descriptor,
+            &mut present,
+            &mut descriptor_dacl,
+            &mut defaulted,
+        )
+    } == 0
+        || present == 0
+        || descriptor_dacl.is_null()
+        || unsafe { IsValidAcl(descriptor_dacl) } == 0
+    {
+        unsafe { LocalFree(descriptor) };
+        return Err(BrokerFault::Denied);
+    }
+    let _ = label;
+    Ok((LocalSecurityDescriptor(descriptor), dacl))
+}
+
+fn dacl_has_workload_sid_allow(
+    dacl: *mut ACL,
+    restricting_sid: &WorkloadRestrictingSid,
+    required_mask: u32,
+) -> Result<bool, BrokerFault> {
+    let mut information = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+        || information.AceCount > 4096
+    {
+        return Err(BrokerFault::Denied);
+    }
+    for index in 0..information.AceCount {
+        let mut raw_ace = null_mut();
+        if unsafe { GetAce(dacl, index, &mut raw_ace) } == 0 || raw_ace.is_null() {
+            return Err(BrokerFault::Denied);
+        }
+        let header = unsafe { &*raw_ace.cast::<ACE_HEADER>() };
+        if header.AceType != 0
+            || usize::from(header.AceSize) < std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) + 8
+        {
+            continue;
+        }
+        let ace = unsafe { &*raw_ace.cast::<ACCESS_ALLOWED_ACE>() };
+        let sid = (&ace.SidStart as *const u32)
+            .cast_mut()
+            .cast::<core::ffi::c_void>();
+        if unsafe { IsValidSid(sid) } == 0 {
+            return Err(BrokerFault::Denied);
+        }
+        if ace.Mask & required_mask == required_mask
+            && copied_sid(sid)? == restricting_sid.as_bytes()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn open_current_impersonation_token() -> Result<OwnedHandle, BrokerFault> {
+    let mut primary = null_mut();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut primary,
+        )
+    } == 0
+        || primary.is_null()
+    {
+        return Err(win32_failure("OpenProcessToken(window object ACL update)"));
+    }
+    let primary = OwnedHandle(primary);
+    let mut impersonation = null_mut();
+    if unsafe { DuplicateToken(primary.0, SecurityImpersonation, &mut impersonation) } == 0
+        || impersonation.is_null()
+    {
+        return Err(win32_failure("DuplicateToken(window object ACL update)"));
+    }
+    Ok(OwnedHandle(impersonation))
+}
+
+struct LocalAcl(*mut ACL);
+
+impl Drop for LocalAcl {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { LocalFree(self.0.cast()) };
+        }
+    }
+}
+
+struct LocalSecurityDescriptor(*mut core::ffi::c_void);
+
+impl Drop for LocalSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { LocalFree(self.0) };
+        }
     }
 }
 
@@ -3544,8 +4017,9 @@ fn observe_user_object_process_access(
     label: &str,
     generic_all_mapping: u32,
     target_primary_token: HANDLE,
+    expected_restricting_sid: &WorkloadRestrictingSid,
     observe: &mut impl FnMut(&str),
-) {
+) -> bool {
     let mut owner = null_mut();
     let mut group = null_mut();
     let mut dacl = null_mut();
@@ -3553,7 +4027,7 @@ fn observe_user_object_process_access(
     let status = unsafe {
         GetSecurityInfo(
             object,
-            7, // SE_WINDOW_OBJECT
+            SE_WINDOW_OBJECT as u32,
             OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
             &mut group,
@@ -3569,7 +4043,7 @@ fn observe_user_object_process_access(
         if !descriptor.is_null() {
             unsafe { LocalFree(descriptor) };
         }
-        return;
+        return false;
     }
     struct Descriptor(*mut core::ffi::c_void);
     impl Drop for Descriptor {
@@ -3586,7 +4060,7 @@ fn observe_user_object_process_access(
             observe(&format!(
                 "process:create:{label}:absolute-descriptor:error={error:?}"
             ));
-            return;
+            return false;
         }
     };
     let mut caller_primary = null_mut();
@@ -3600,7 +4074,7 @@ fn observe_user_object_process_access(
         || caller_primary.is_null()
     {
         observe(&format!("process:create:{label}:caller-token:unavailable"));
-        return;
+        return false;
     }
     let caller_primary = OwnedHandle(caller_primary);
     let mut caller_impersonation = null_mut();
@@ -3616,16 +4090,20 @@ fn observe_user_object_process_access(
         observe(&format!(
             "process:create:{label}:caller-impersonation-token:unavailable"
         ));
-        return;
+        return false;
     }
     let caller_impersonation = OwnedHandle(caller_impersonation);
-    let target_token = match validate_launch_token(target_primary_token, true, &mut |_| {}) {
+    let target_token = match validate_launch_token(
+        target_primary_token,
+        Some(expected_restricting_sid),
+        &mut |_| {},
+    ) {
         Ok(token) => token,
         Err(error) => {
             observe(&format!(
                 "process:create:{label}:target-impersonation-token:error={error:?}"
             ));
-            return;
+            return false;
         }
     };
     let mapping = GENERIC_MAPPING {
@@ -3653,6 +4131,7 @@ fn observe_user_object_process_access(
     observe(&format!(
         "process:create:{label}:target-generic-all={target_full}:caller-write-dac={caller_write_dac}"
     ));
+    target_full && caller_write_dac
 }
 
 fn token_scalar_information(token: HANDLE, class: i32) -> Option<u32> {
@@ -4072,8 +4551,26 @@ mod tests {
     }
 
     #[test]
-    fn restricted_workload_token_removes_unapproved_privileges_and_has_users_restriction() {
-        let token = RestrictedWorkloadLaunchToken::from_current_process()
+    fn workload_restricting_sid_is_stable_normalized_and_service_specific() {
+        let mixed_case = WorkloadRestrictingSid::for_service_name("Ozma.Service-1").unwrap();
+        let lower_case = WorkloadRestrictingSid::for_service_name("ozma.service-1").unwrap();
+        let other_service = WorkloadRestrictingSid::for_service_name("ozma.service-2").unwrap();
+        assert_eq!(mixed_case, lower_case);
+        assert_ne!(mixed_case, other_service);
+        assert_eq!(&mixed_case.0[2..8], &OZMA_WORKLOAD_SID_AUTHORITY);
+        assert_eq!(
+            mixed_case.to_string(),
+            RestrictedWorkloadLaunchToken::restricting_sid_string_for_service("OZMA.SERVICE-1")
+                .unwrap()
+        );
+        assert!(WorkloadRestrictingSid::for_service_name("invalid/service").is_err());
+    }
+
+    #[test]
+    fn restricted_workload_token_removes_unapproved_privileges_and_has_service_restriction() {
+        let service_name = "OzmaWorkloadTokenTest";
+        let expected_sid = WorkloadRestrictingSid::for_service_name(service_name).unwrap();
+        let token = RestrictedWorkloadLaunchToken::from_current_process(service_name)
             .expect("create restricted workload launch token");
         assert_ne!(unsafe { IsTokenRestricted(token.handle()) }, 0);
         assert_eq!(
@@ -4081,9 +4578,13 @@ mod tests {
             Some(TokenPrimary as u32),
             "workload process creation requires a primary token"
         );
-        assert!(has_builtin_users_restricting_sid(token.handle()).unwrap());
-        let _access_check_token = validate_launch_token(token.handle(), true, &mut |_| {})
-            .expect("restricted workload token passes the launch policy");
+        assert!(has_expected_restricting_sid(token.handle(), &expected_sid).unwrap());
+        let other_service_sid =
+            WorkloadRestrictingSid::for_service_name("OzmaAnotherService").unwrap();
+        assert!(!has_expected_restricting_sid(token.handle(), &other_service_sid).unwrap());
+        let _access_check_token =
+            validate_launch_token(token.handle(), Some(&expected_sid), &mut |_| {})
+                .expect("restricted workload token passes the launch policy");
         let privileges = token_information(token.handle(), TokenPrivileges).unwrap();
         let raw = unsafe { &*privileges.words.as_ptr().cast::<TOKEN_PRIVILEGES>() };
         let count = raw.PrivilegeCount as usize;

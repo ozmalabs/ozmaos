@@ -93,8 +93,9 @@ mod windows_main {
             self.startup_stage("trusted-launch-root:start");
             let trusted_root_path = self.config.trusted_launch_root.clone();
             self.startup_stage("workload-token:create:start");
-            let workload_token = RestrictedWorkloadLaunchToken::from_current_process()
-                .map_err(|error| format!("restricted workload token rejected: {error:?}"))?;
+            let workload_token =
+                RestrictedWorkloadLaunchToken::from_current_process(&self.config.service.name)
+                    .map_err(|error| format!("restricted workload token rejected: {error:?}"))?;
             self.startup_stage("workload-token:create:ready");
             let root = match TrustedLaunchRoot::open_with_launch_token_and_observer(
                 &trusted_root_path,

@@ -5,7 +5,10 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use ozmaos_session_contracts::{AppSessionContext, ManifestSettingsLimits, SessionSettingsScope};
-use ozmaos_windows_host::{remove_service, stop_service, SignedCatalogEntry, SignedCatalogPayload};
+use ozmaos_windows_host::{
+    remove_service, stop_service, RestrictedWorkloadLaunchToken, SignedCatalogEntry,
+    SignedCatalogPayload,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
@@ -39,7 +42,9 @@ const ACL_SCRIPT: &str = r#"
 param(
     [Parameter(Mandatory=$true)][string]$Root,
     [Parameter(Mandatory=$true)][string]$ServiceName,
-    [switch]$AfterInstall
+    [Parameter(Mandatory=$true)][string]$WorkloadSid,
+    [switch]$AfterInstall,
+    [switch]$Cleanup
 )
 $ErrorActionPreference = 'Stop'
 $system = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
@@ -49,7 +54,30 @@ if ($AfterInstall) {
     $service = [System.Security.Principal.NTAccount]::new("NT SERVICE\$ServiceName").Translate([System.Security.Principal.SecurityIdentifier])
 }
 
-function Set-FixtureAcl([string]$Path, [bool]$Directory, [System.Security.AccessControl.FileSystemRights]$ServiceRights, [bool]$AllowBuiltinUsersRead = $false) {
+function Update-WorkloadAncestorTraversal([string]$Path, [string]$Sid, [bool]$Remove) {
+    $identity = [System.Security.Principal.SecurityIdentifier]::new($Sid)
+    $current = [System.IO.DirectoryInfo]::new($Path)
+    while ($null -ne $current) {
+        $acl = Get-Acl -LiteralPath $current.FullName
+        $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
+            $identity,
+            [System.Security.AccessControl.FileSystemRights]::Traverse -bor [System.Security.AccessControl.FileSystemRights]::ReadAttributes,
+            [System.Security.AccessControl.InheritanceFlags]::None,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        if ($Remove) { $acl.RemoveAccessRuleSpecific($rule) } else { $acl.SetAccessRule($rule) }
+        Set-Acl -LiteralPath $current.FullName -AclObject $acl
+        $current = $current.Parent
+    }
+}
+
+if ($Cleanup) {
+    Update-WorkloadAncestorTraversal $Root $WorkloadSid $true
+    exit 0
+}
+
+function Set-FixtureAcl([string]$Path, [bool]$Directory, [System.Security.AccessControl.FileSystemRights]$ServiceRights, [string]$WorkloadRights = '', [bool]$WorkloadInherit = $false) {
     if ($Directory) {
         $acl = [System.Security.AccessControl.DirectorySecurity]::new()
         $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
@@ -77,12 +105,17 @@ function Set-FixtureAcl([string]$Path, [bool]$Directory, [System.Security.Access
             [System.Security.AccessControl.AccessControlType]::Allow
         ))
     }
-    if ($AllowBuiltinUsersRead) {
-        $builtinUsers = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+    if (![string]::IsNullOrEmpty($WorkloadRights)) {
+        $workloadAccess = [Enum]::Parse([System.Security.AccessControl.FileSystemRights], $WorkloadRights)
+        $workloadSidValue = [System.Security.Principal.SecurityIdentifier]::new($WorkloadSid)
+        $workloadInheritance = [System.Security.AccessControl.InheritanceFlags]::None
+        if ($Directory -and $WorkloadInherit) {
+            $workloadInheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+        }
         $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
-            $builtinUsers,
-            $read,
-            [System.Security.AccessControl.InheritanceFlags]::None,
+            $workloadSidValue,
+            $workloadAccess,
+            $workloadInheritance,
             [System.Security.AccessControl.PropagationFlags]::None,
             [System.Security.AccessControl.AccessControlType]::Allow
         ))
@@ -92,19 +125,22 @@ function Set-FixtureAcl([string]$Path, [bool]$Directory, [System.Security.Access
 
 $read = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
 $modify = [System.Security.AccessControl.FileSystemRights]::Modify
-Set-FixtureAcl $Root $true $read $true
+Set-FixtureAcl $Root $true $read 'Traverse, ReadAttributes'
 Set-FixtureAcl (Join-Path $Root 'bin') $true $read
 Set-FixtureAcl (Join-Path $Root 'control') $true $read
 Set-FixtureAcl (Join-Path $Root 'state') $true $modify
-Set-FixtureAcl (Join-Path $Root 'launch') $true $read $true
+Set-FixtureAcl (Join-Path $Root 'launch') $true $read 'ReadAndExecute' $true
 foreach ($leaf in @(
     (Join-Path $Root 'bin\ozmaos-windows-service.exe'),
     (Join-Path $Root 'control\service.json'),
     (Join-Path $Root 'control\catalog.json'),
-    (Join-Path $Root 'launch\ping.exe')
-)) { Set-FixtureAcl $leaf $false $read }
-Set-FixtureAcl (Join-Path $Root 'launch\ping.exe') $false $read $true
+)) {
+    Set-FixtureAcl $leaf $false $read
+}
+Set-FixtureAcl (Join-Path $Root 'launch\ping.exe') $false $read 'ReadAndExecute'
+Update-WorkloadAncestorTraversal $Root $WorkloadSid $false
 "service_sid=$($service.Value)"
+"workload_sid=$WorkloadSid"
 "service_identity=$($service.Value)"
 "acl_root=$Root"
 "#;
@@ -139,9 +175,22 @@ impl Fixture {
         if self.installed_or_attempted {
             let timeout = Duration::from_secs(20);
             let _ = stop_service(&self.service_name, timeout);
+        }
+        let traversal_cleanup = if self.root.exists() {
+            run_acl_script(&self.root, &self.service_name, false, true)
+        } else {
+            Ok(None)
+        };
+        if self.installed_or_attempted {
+            let timeout = Duration::from_secs(20);
             if let Err(error) = remove_service(&self.service_name, timeout) {
                 if service_exists(&self.service_name) {
-                    return Err(format!("SCM remove failed: {error}"));
+                    return Err(match &traversal_cleanup {
+                        Ok(_) => format!("SCM remove failed: {error}"),
+                        Err(acl_error) => format!(
+                            "SCM remove failed: {error}; workload ancestor ACL cleanup failed: {acl_error}"
+                        ),
+                    });
                 }
             }
             self.installed_or_attempted = false;
@@ -150,7 +199,10 @@ impl Fixture {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(format!("could not remove fixture directory: {error}")),
-        }
+        }?;
+        traversal_cleanup
+            .map_err(|error| format!("workload ancestor ACL cleanup failed: {error}"))?;
+        Ok(())
     }
 }
 
@@ -617,7 +669,7 @@ fn create_fixture(evidence: &mut Evidence) -> Result<Fixture, String> {
     // Before service creation, config and catalog are readable only to SYSTEM
     // and Administrators. The service SID is resolved and granted read access
     // after CreateService has registered the virtual account.
-    run_acl_script(&root, &service_name, false)?;
+    run_acl_script(&root, &service_name, false, false)?;
     evidence.fixture_root = Some(root.to_string_lossy().into_owned());
     evidence.service_name = Some(service_name_string);
     evidence.service_binary_sha256 = Some(service_sha);
@@ -628,7 +680,7 @@ fn create_fixture(evidence: &mut Evidence) -> Result<Fixture, String> {
 }
 
 fn apply_service_acl(fixture: &Fixture) -> Result<String, String> {
-    let service_sid = run_acl_script(&fixture.root, &fixture.service_name, true)?
+    let service_sid = run_acl_script(&fixture.root, &fixture.service_name, true, false)?
         .ok_or("ACL helper did not resolve the virtual service SID")?;
     let mut config: Value = serde_json::from_slice(
         &fs::read(&fixture.config_path).map_err(|error| format!("read service config: {error}"))?,
@@ -648,7 +700,12 @@ fn run_acl_script(
     root: &Path,
     service_name: &OsStr,
     after_install: bool,
+    cleanup: bool,
 ) -> Result<Option<String>, String> {
+    let workload_sid = RestrictedWorkloadLaunchToken::restricting_sid_string_for_service(
+        &service_name.to_string_lossy(),
+    )
+    .map_err(|error| format!("derive workload restricting SID: {error:?}"))?;
     let temp = std::env::var_os("RUNNER_TEMP")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
@@ -662,8 +719,12 @@ fn run_acl_script(
     ]);
     command.arg(root);
     command.arg(service_name);
+    command.arg(workload_sid);
     if after_install {
         command.arg("-AfterInstall");
+    }
+    if cleanup {
+        command.arg("-Cleanup");
     }
     let result = match command.output() {
         Ok(result) => result,
