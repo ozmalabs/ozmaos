@@ -134,6 +134,15 @@ directory ACL, image-open, metadata/final-path, image ACL, and hash stages so
 the next native report can isolate the failing check. Diagnosis and lifecycle
 acceptance remain open; 2C stays `in_progress`.
 
+Hosted run `48976984471` on `bd820a9` narrowed that denial to
+`TrustedLaunchRoot::validate_for_launch`: it unconditionally checked the
+service process token before selecting the configured restricted workload
+token. The service identity is intentionally privileged for SCM and pipe work;
+the child must be validated against the restricted token it actually inherits.
+The unconditional service-token check is removed when an explicit workload
+token exists, while the no-token path retains the inherited-token policy. The
+native SCM rerun remains required; 2C stays `in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 

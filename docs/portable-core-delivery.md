@@ -201,6 +201,14 @@ containment, launch-root policy, directory ACL, image open, metadata/final path,
 image ACL, and hash stages. The exact image-validation denial remains
 unresolved, and 2C.5–2C.7 stay open.
 
+Run `48976984471` on `bd820a9` traced the failure to the start of
+`TrustedLaunchRoot::validate_for_launch`. That method rejected the privileged
+service process token before checking the explicitly configured restricted
+workload token. The service token is not inherited by the child; validation
+must apply to the restricted token used for launch. The unconditional service
+token check is removed for configured restricted-token launches, while the
+legacy no-token path remains fail-closed. Native SCM validation is pending.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

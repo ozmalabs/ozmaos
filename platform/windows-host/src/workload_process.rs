@@ -436,7 +436,6 @@ impl TrustedLaunchRoot {
         if self.test_acl_bypass() {
             return Ok(());
         }
-        reject_privileged_inherited_token()?;
         let last = self
             ._components
             .len()
