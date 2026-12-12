@@ -140,6 +140,40 @@ unsafe extern "system" {
     fn RtlGetLastNtStatus() -> i32;
 }
 
+#[cfg(debug_assertions)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtOpenDirectoryObject(
+        directory_handle: *mut HANDLE,
+        desired_access: u32,
+        object_attributes: *const NativeObjectAttributes,
+    ) -> i32;
+    fn NtOpenSection(
+        section_handle: *mut HANDLE,
+        desired_access: u32,
+        object_attributes: *const NativeObjectAttributes,
+    ) -> i32;
+}
+
+#[cfg(debug_assertions)]
+#[repr(C)]
+struct NativeUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[cfg(debug_assertions)]
+#[repr(C)]
+struct NativeObjectAttributes {
+    length: u32,
+    root_directory: HANDLE,
+    object_name: *const NativeUnicodeString,
+    attributes: u32,
+    security_descriptor: *const core::ffi::c_void,
+    security_quality_of_service: *const core::ffi::c_void,
+}
+
 const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 1;
 const WORKLOAD_SQLITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const WORKLOAD_SQLITE_MAX_ROW_BYTES: i32 = 1_100_000;
@@ -1766,6 +1800,7 @@ fn observe_restricted_system_dll_access(
     }
 
     for (candidate, candidate_token) in &restriction_probes {
+        observe_candidate_known_dll_access(candidate, candidate_token.impersonation.0, observe);
         observe_candidate_window_object_access(candidate, candidate_token.impersonation.0, observe);
         observe_candidate_trusted_path_access(
             candidate,
@@ -1835,6 +1870,81 @@ fn observe_restricted_system_dll_access(
                 );
             }
         }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn observe_candidate_known_dll_access(
+    candidate: &str,
+    token: HANDLE,
+    observe: &mut impl FnMut(&str),
+) {
+    if unsafe { ImpersonateLoggedOnUser(token) } == 0 {
+        observe(&format!(
+            "process:create:candidate-boundary:{candidate}:known-dlls:impersonation=failed,error={}",
+            unsafe { GetLastError() }
+        ));
+        return;
+    }
+
+    let mut observations = Vec::new();
+    for (label, name, access, directory) in [
+        ("directory", "\\KnownDlls", 0x0001, true),
+        ("ntdll", "\\KnownDlls\\ntdll.dll", 0x0004, false),
+        ("kernelbase", "\\KnownDlls\\kernelbase.dll", 0x0004, false),
+        ("kernel32", "\\KnownDlls\\kernel32.dll", 0x0004, false),
+    ] {
+        let mut buffer: Vec<u16> = name.encode_utf16().collect();
+        let Some(byte_length) = buffer.len().checked_mul(size_of::<u16>()) else {
+            observations.push(format!(
+                "process:create:candidate-boundary:{candidate}:known-dlls:{label}=(actual=name-too-long)"
+            ));
+            continue;
+        };
+        let (Ok(length), Ok(maximum_length)) = (
+            u16::try_from(byte_length),
+            u16::try_from(byte_length + size_of::<u16>()),
+        ) else {
+            observations.push(format!(
+                "process:create:candidate-boundary:{candidate}:known-dlls:{label}=(actual=name-too-long)"
+            ));
+            continue;
+        };
+        buffer.push(0);
+        let unicode_name = NativeUnicodeString {
+            length,
+            maximum_length,
+            buffer: buffer.as_mut_ptr(),
+        };
+        let attributes = NativeObjectAttributes {
+            length: size_of::<NativeObjectAttributes>() as u32,
+            root_directory: null_mut(),
+            object_name: &unicode_name,
+            attributes: 0x40, // OBJ_CASE_INSENSITIVE
+            security_descriptor: null(),
+            security_quality_of_service: null(),
+        };
+        let mut handle = null_mut();
+        let status = unsafe {
+            if directory {
+                NtOpenDirectoryObject(&mut handle, access, &attributes)
+            } else {
+                NtOpenSection(&mut handle, access, &attributes)
+            }
+        };
+        let succeeded = status >= 0 && !handle.is_null();
+        let closed = handle.is_null() || unsafe { CloseHandle(handle) } != 0;
+        observations.push(format!(
+            "process:create:candidate-boundary:{candidate}:known-dlls:{label}=(name={name},access={access:#010x},ntstatus={:#010x},opened={succeeded},closed={closed})",
+            status as u32
+        ));
+    }
+
+    if unsafe { RevertToSelf() } == 0 {
+        std::process::abort();
+    }
+    for observation in observations {
+        observe(&observation);
     }
 }
 

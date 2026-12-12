@@ -540,6 +540,20 @@ digest `sha256:16f68489bf3e5c651e8e911449c5f42dfb111a3fb4aaca80dfb45bf108ab28a2`
 The debug probe now duplicates the candidate token with the launch access mask;
 rerun native launch before selecting a production restriction.
 
+Hosted run `49027419914` on `26ef4bd` passed native host/configuration tests,
+service install/start, and Settings/OzmaFS. The BUILTIN Users candidate passed
+the measured DLL-file, launch/state, station/desktop, pipe, and SCM-manager
+boundary checks. Its diagnostic process was created with explicit launch rights,
+assigned to the constrained job and resumed, but exited `0xc0000022` before the
+two-second wait; the production process exited with the same status. Authenticated
+Users failed read/execute checks on the three core System32 DLLs. The report SHA-256
+is `613db284a9ab61ee8dee6ff9714c003f8f1a58178dd0b7e61ea66e38e03df807`; artifact
+digest is `sha256:bd4ad39e3d0a062a34c2454db2d0a8f0935430c6f9636e5325f4d9cd41e9a8e1`.
+The next debug-only increment probes candidate access to `\\KnownDlls` and the
+named core DLL section objects; native results are pending. Workload launch, full
+lifecycle, and station/desktop ACE cleanup remain open; production token policy
+is unchanged and 2C remains `in_progress`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

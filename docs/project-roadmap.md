@@ -504,6 +504,24 @@ The diagnostic now duplicates the candidate token with the explicit launch acces
 rights used by the production token. Repeat native launch before changing
 production policy. 2C stays `in_progress`.
 
+Hosted run `49027419914` on `26ef4bd` confirmed native host-boundary and service
+configuration tests, install/start, and Settings/OzmaFS writes. WorkloadSubmit
+created and resumed the production child in its constrained job, but WorkloadGet
+observed exit `0xc0000022`; lifecycle cases were deferred. The BUILTIN Users
+candidate retained the private and Users restricting SIDs and passed the tested
+DLL file, launch image/directory, window-station/desktop, journal/state, pipe, and
+SCM manager-connect checks. Its diagnostic child now launches with explicit token
+rights and is assigned/resumed in the same job, but also exits `0xc0000022` before
+the two-second wait and is reaped. Authenticated Users fails the three core DLL
+file checks. Report SHA-256
+`613db284a9ab61ee8dee6ff9714c003f8f1a58178dd0b7e61ea66e38e03df807`; artifact
+digest `sha256:bd4ad39e3d0a062a34c2454db2d0a8f0935430c6f9636e5325f4d9cd41e9a8e1`.
+The exact-token candidate still does not start, so no restriction policy is
+accepted. The next debug-only diagnostic opens `\\KnownDlls` and its ntdll,
+kernelbase, and kernel32 section objects under that token and records NTSTATUS;
+native results are pending, and production token policy remains unchanged. Restart/recovery/removal and shared
+station/desktop ACE lifetime remain open; 2C stays `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy
