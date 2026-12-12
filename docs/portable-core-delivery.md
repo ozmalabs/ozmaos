@@ -127,6 +127,14 @@ report validation. The full Core/QEMU job remains in progress. This confirms
 the current native launch-root checks; it does not close 2C.5 or the broader
 2C service, recovery, OzmaFS, and lifecycle requirements.
 
+The next service-composition increment adds `serve_core_runtime_listener_until`
+to carry the authorized session and original request values through a
+`CanonicalRuntimeBridge` for each sequential listener request. It shares its
+dispatch path with the one-connection bridge and has a focused forwarding test.
+This is a bounded Core-serving entry point; native SCM installation, restart
+recovery, durable OzmaFS, and full 2C acceptance remain open. Cross-target
+compilation and the native Windows rerun are pending for this increment.
+
 Hosted run `48954032290` found a primary-versus-impersonation token query error
 and a settings ACL test fixture that relied on Administrator bypass. Both are
 being investigated after run `48955072075` still failed during token validation

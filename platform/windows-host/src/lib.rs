@@ -586,10 +586,9 @@ impl AuthorizedPipeConnection {
         self.serve_one_request_until(
             deadline,
             |session, request_id, operation, payload, deadline| {
-                let context = bridge.context_for(session)?;
-                let request =
-                    bridge.request_for(&context, request_id, operation, payload, deadline)?;
-                bridge.dispatch(&context, &request, deadline)
+                dispatch_core_runtime_bridge(
+                    bridge, session, request_id, operation, payload, deadline,
+                )
             },
         )
     }
@@ -1909,6 +1908,33 @@ mod private_settings_dispatch_tests {
             self.dispatch_calls += 1;
             Ok(json!({"owner": context, "operation": request.0, "payload": request.1}))
         }
+    }
+
+    #[test]
+    fn core_runtime_dispatch_keeps_authorized_context_and_request_values() {
+        let authorized = session("app-instance-9", true, true, 32);
+        let mut bridge = CoreBridgeSpy::default();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let response = dispatch_core_runtime_bridge(
+            &mut bridge,
+            &authorized,
+            request_id(),
+            37,
+            &json!({"limit":10}),
+            deadline,
+        )
+        .unwrap();
+
+        assert_eq!(
+            response,
+            json!({
+                "owner":"owner-test",
+                "operation":37,
+                "payload":{"limit":10}
+            })
+        );
+        assert_eq!(bridge.request_calls, 1);
+        assert_eq!(bridge.dispatch_calls, 1);
     }
 
     #[test]
@@ -4268,6 +4294,19 @@ pub trait CanonicalRuntimeBridge {
     ) -> Result<Value, PipeBrokerFault>;
 }
 
+fn dispatch_core_runtime_bridge<B: CanonicalRuntimeBridge>(
+    bridge: &mut B,
+    session: &AuthorizedWindowsSession,
+    request_id: &str,
+    operation: u32,
+    payload: &Value,
+    deadline: Instant,
+) -> Result<Value, PipeBrokerFault> {
+    let context = bridge.context_for(session)?;
+    let request = bridge.request_for(&context, request_id, operation, payload, deadline)?;
+    bridge.dispatch(&context, &request, deadline)
+}
+
 /// Fail-closed bridge used until Core installs an explicit runtime adapter.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnavailableCanonicalRuntimeBridge;
@@ -6078,6 +6117,42 @@ where
         }
     }
     Ok(accepted)
+}
+
+/// Serve the sequential listener through a canonical Core runtime bridge.
+/// This keeps every accepted request on the same host-authorized session and
+/// carries the original request ID and absolute deadline through context
+/// creation, request construction, and dispatch.
+pub fn serve_core_runtime_listener_until<A, S, B>(
+    pipe_name: &str,
+    security: &mut ServicePipeSecurity<'_>,
+    authority: &A,
+    deadline: Instant,
+    shutdown: S,
+    bridge: &mut B,
+) -> Result<usize, ListenerError>
+where
+    A: VerifiedCatalogSessionAuthority,
+    S: FnMut() -> bool,
+    B: CanonicalRuntimeBridge,
+{
+    serve_authorized_listener_until(
+        pipe_name,
+        security,
+        authority,
+        deadline,
+        shutdown,
+        |session, request_id, operation, payload, request_deadline| {
+            dispatch_core_runtime_bridge(
+                bridge,
+                session,
+                request_id,
+                operation,
+                payload,
+                request_deadline,
+            )
+        },
+    )
 }
 
 fn connect_pipe_until(pipe: HANDLE, deadline: Instant) -> Result<(), HostBoundaryError> {

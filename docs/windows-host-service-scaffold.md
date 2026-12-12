@@ -60,6 +60,15 @@ denials and timeouts are discarded so they cannot stop later clients; creation,
 configuration, and framing remain explicit failures. It is not a persistent
 service loop or native provider qualification.
 
+`serve_core_runtime_listener_until` now composes this listener with a
+`CanonicalRuntimeBridge` directly. Every request passes the authorized session,
+original request ID, operation, payload, and absolute deadline through context
+construction and dispatch. The bridge dispatch helper is shared with the
+one-connection host path and has a focused context/request forwarding test. This
+provides a bounded serving entry point for `CoreServicesRuntimeBridge`; it does
+not install or supervise a Windows Service Control Manager service, define
+restart recovery, or qualify durable OzmaFS storage.
+
 `CanonicalRuntimeBridge` is the explicit Core integration seam. A host adapter
 binds its associated types to Core's `RuntimeContext` and `BrokerRequest`,
 constructs the canonical request from the authorized session, original request
