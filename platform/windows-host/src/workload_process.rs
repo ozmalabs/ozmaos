@@ -223,7 +223,14 @@ struct WorkloadRestrictingSid([u8; SECURITY_MAX_SID_SIZE as usize]);
 struct RestrictionProbeSid([u8; 16]);
 
 #[cfg(debug_assertions)]
-const RESTRICTION_PROBE_SIDS: [(&str, RestrictionProbeSid); 3] = [
+impl RestrictionProbeSid {
+    fn as_bytes(&self) -> &[u8] {
+        &self.0[..8 + usize::from(self.0[1]) * size_of::<u32>()]
+    }
+}
+
+#[cfg(debug_assertions)]
+const RESTRICTION_PROBE_SIDS: [(&str, RestrictionProbeSid); 4] = [
     (
         "builtin-users",
         RestrictionProbeSid([1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0]),
@@ -235,6 +242,10 @@ const RESTRICTION_PROBE_SIDS: [(&str, RestrictionProbeSid); 3] = [
     (
         "all-restricted-application-packages",
         RestrictionProbeSid([1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 2, 0, 0, 0]),
+    ),
+    (
+        "nt-authority-restricted",
+        RestrictionProbeSid([1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0, 0, 0, 0, 0]),
     ),
 ];
 
@@ -1422,7 +1433,7 @@ fn create_restriction_probe_token(
         return Err(1);
     }
     let candidate_sid_added =
-        has_restriction_probe_sid(restricted_primary.0, &sid.0).map_err(|_| 4_u32)?;
+        has_restriction_probe_sid(restricted_primary.0, sid.as_bytes()).map_err(|_| 4_u32)?;
     if !candidate_sid_added {
         return Err(2);
     }

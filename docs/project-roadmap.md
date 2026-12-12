@@ -396,6 +396,16 @@ diagnostics now distinguish private-SID retention from candidate-SID insertion.
 No production token change is accepted without a valid candidate AccessCheck and
 pipe isolation. 2C remains `in_progress`.
 
+Hosted run `49015936790` on `e35457a` confirmed that the private service SID was
+retained but BUILTIN Users was omitted from the candidate token's restricted SID
+list. App Packages candidate creation still returned Win32 87, so no candidate
+AccessCheck ran and the workload continues to fail on the three core DLLs. Report
+SHA-256 `8813a11439d146c702869f50191dafcbb2e652da4bd0d001418cd3327d262e87`; artifact ZIP
+SHA-256 `0cc5269791f6f3e3f0279351dbda4f7f0565f29724273f9722c917569fb67fe4`. The pipe
+validator now rejects BUILTIN Users allow ACEs. The next probe tests the standard
+S-1-5-12 Restricted SID with the actual private SID and privilege removals.
+2C remains `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

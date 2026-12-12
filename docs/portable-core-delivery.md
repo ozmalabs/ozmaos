@@ -438,6 +438,15 @@ SHA-256 `eaf643f313ae3fad932077197055f2ae2131b89e91233a32bc05ccf19960ffb8`. The 
 probe separately reports private-SID retention and candidate-SID insertion.
 2C remains `in_progress`.
 
+Hosted run `49015936790` on `e35457a` verified the private SID survived candidate
+token creation, but BUILTIN Users did not appear in the restricted SID list and no
+DLL candidate AccessCheck ran; App Packages candidate creation returned Win32 87.
+The production token remains unchanged and still fails System32 DLL read/execute.
+Report SHA-256 `8813a11439d146c702869f50191dafcbb2e652da4bd0d001418cd3327d262e87`; artifact ZIP
+SHA-256 `0cc5269791f6f3e3f0279351dbda4f7f0565f29724273f9722c917569fb67fe4`. The pipe
+validator now rejects BUILTIN Users allow ACEs. A probe now tests S-1-5-12 with the
+private SID and production privilege removals. Keep 2C `in_progress`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
