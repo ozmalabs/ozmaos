@@ -41,11 +41,12 @@ use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows_sys::Win32::Security::{
     AccessCheck, AclSizeInformation, CopySid, DuplicateToken, GetAce, GetAclInformation,
     GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl,
-    IsValidSecurityDescriptor, IsValidSid, SecurityImpersonation, TokenElevation, TokenGroups,
-    TokenPrivileges, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, GENERIC_MAPPING, INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES,
-    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
-    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, SecurityImpersonation, TokenElevation,
+    TokenGroups, TokenPrivileges, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, INHERIT_ONLY_ACE,
+    LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES,
+    SE_DACL_PROTECTED, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -686,6 +687,10 @@ fn validate_handle_security(
         return Err(BrokerFault::Denied);
     }
 
+    // GetSecurityInfo returns a self-relative descriptor. AccessCheck requires
+    // an absolute descriptor, so make an owned absolute copy while the source
+    // descriptor is still alive.
+    let absolute_descriptor = absolute_security_descriptor(descriptor, context)?;
     let token = reject_privileged_inherited_token()?;
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
@@ -700,7 +705,13 @@ fn validate_handle_security(
         }
         rights.push(FILE_DELETE_CHILD);
         for right in rights {
-            check_access_denied(descriptor, token.0, &mapping, right, context)?;
+            check_access_denied(
+                absolute_descriptor.descriptor(),
+                token.0,
+                &mapping,
+                right,
+                context,
+            )?;
         }
     } else {
         for right in [
@@ -712,10 +723,120 @@ fn validate_handle_security(
             WRITE_DAC,
             WRITE_OWNER,
         ] {
-            check_access_denied(descriptor, token.0, &mapping, right, context)?;
+            check_access_denied(
+                absolute_descriptor.descriptor(),
+                token.0,
+                &mapping,
+                right,
+                context,
+            )?;
         }
     }
     Ok(())
+}
+
+struct AlignedSecurityBuffer(Vec<u64>);
+
+impl AlignedSecurityBuffer {
+    fn new(byte_len: u32) -> Self {
+        Self(vec![0; (byte_len as usize).div_ceil(size_of::<u64>())])
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        if self.0.is_empty() {
+            null_mut()
+        } else {
+            self.0.as_mut_ptr().cast()
+        }
+    }
+
+    fn as_ptr(&self) -> *mut u8 {
+        self.0.as_ptr().cast_mut().cast()
+    }
+}
+
+struct AbsoluteSecurityDescriptor {
+    descriptor: AlignedSecurityBuffer,
+    _dacl: AlignedSecurityBuffer,
+    _sacl: AlignedSecurityBuffer,
+    _owner: AlignedSecurityBuffer,
+    _group: AlignedSecurityBuffer,
+}
+
+impl AbsoluteSecurityDescriptor {
+    fn descriptor(&self) -> *mut core::ffi::c_void {
+        self.descriptor.as_ptr().cast()
+    }
+}
+
+fn absolute_security_descriptor(
+    self_relative: *mut core::ffi::c_void,
+    _context: &str,
+) -> Result<AbsoluteSecurityDescriptor, BrokerFault> {
+    let (mut descriptor_len, mut dacl_len, mut sacl_len, mut owner_len, mut group_len) =
+        (0, 0, 0, 0, 0);
+    // The first call reports the storage required for the descriptor and each
+    // separately allocated component. GetSecurityInfo did not request a SACL.
+    let _sized = unsafe {
+        MakeAbsoluteSD(
+            self_relative,
+            null_mut(),
+            &mut descriptor_len,
+            null_mut(),
+            &mut dacl_len,
+            null_mut(),
+            &mut sacl_len,
+            null_mut(),
+            &mut owner_len,
+            null_mut(),
+            &mut group_len,
+        )
+    };
+    if descriptor_len == 0 || dacl_len == 0 || owner_len == 0 {
+        #[cfg(test)]
+        eprintln!(
+            "launch object {_context}: MakeAbsoluteSD sizing failed success={}, win32={}, sizes=[{descriptor_len},{dacl_len},{sacl_len},{owner_len},{group_len}]",
+            _sized != 0,
+            unsafe { GetLastError() }
+        );
+        return Err(BrokerFault::Denied);
+    }
+    let mut descriptor = AlignedSecurityBuffer::new(descriptor_len);
+    let mut dacl = AlignedSecurityBuffer::new(dacl_len);
+    let mut sacl = AlignedSecurityBuffer::new(sacl_len);
+    let mut owner = AlignedSecurityBuffer::new(owner_len);
+    let mut group = AlignedSecurityBuffer::new(group_len);
+    let converted = unsafe {
+        MakeAbsoluteSD(
+            self_relative,
+            descriptor.as_mut_ptr().cast(),
+            &mut descriptor_len,
+            dacl.as_mut_ptr().cast(),
+            &mut dacl_len,
+            sacl.as_mut_ptr().cast(),
+            &mut sacl_len,
+            owner.as_mut_ptr().cast(),
+            &mut owner_len,
+            group.as_mut_ptr().cast(),
+            &mut group_len,
+        )
+    };
+    if converted == 0 || unsafe { IsValidSecurityDescriptor(descriptor.as_mut_ptr().cast()) } == 0 {
+        #[cfg(test)]
+        eprintln!(
+            "launch object {_context}: MakeAbsoluteSD failed success={}, win32={}, sizes=[{descriptor_len},{dacl_len},{sacl_len},{owner_len},{group_len}]",
+            converted != 0,
+            unsafe { GetLastError() }
+        );
+        return Err(BrokerFault::Denied);
+    }
+    Ok(AbsoluteSecurityDescriptor {
+        descriptor,
+        _dacl: dacl,
+        _sacl: sacl,
+        _owner: owner,
+        _group: group,
+    })
 }
 
 fn check_access_denied(
