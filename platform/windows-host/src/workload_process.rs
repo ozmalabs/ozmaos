@@ -69,6 +69,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateSymbolicLinkW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
 };
+#[cfg(debug_assertions)]
+use windows_sys::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
     JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
@@ -89,6 +91,8 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 };
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+#[cfg(debug_assertions)]
+use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, CreateProcessWithTokenW, GetCurrentProcess, GetCurrentThread,
     GetCurrentThreadId, OpenProcessToken, OpenThreadToken, ResumeThread, TerminateProcess,
@@ -109,7 +113,6 @@ unsafe extern "system" {
     ) -> u32;
 }
 
-#[cfg(debug_assertions)]
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn RtlGetLastNtStatus() -> i32;
@@ -3756,6 +3759,17 @@ fn create_contained_suspended(
                 job.0, launch, &image, &directory, &startup, observe,
             );
             #[cfg(debug_assertions)]
+            probe_explicit_environment_process_creation(
+                job.0,
+                token.handle(),
+                "restricted-token",
+                launch,
+                &image,
+                &directory,
+                &startup,
+                observe,
+            );
+            #[cfg(debug_assertions)]
             probe_inherited_process_creation(job.0, launch, &image, &directory, &startup, observe);
         }
         return Err(map_win32_error(error));
@@ -3839,6 +3853,16 @@ fn probe_service_token_process_creation(
         observe(&format!(
             "process:create:service-token-control:error:win32={error}:ntstatus={ntstatus:#010x}"
         ));
+        probe_explicit_environment_process_creation(
+            job,
+            caller_token.0,
+            "service-token",
+            launch,
+            image,
+            directory,
+            startup,
+            observe,
+        );
         return;
     }
     let process = OwnedHandle(info.hProcess);
@@ -3856,6 +3880,85 @@ fn probe_service_token_process_creation(
     let waited = unsafe { WaitForSingleObject(process.0, 30_000) } == WAIT_OBJECT_0;
     observe(&format!(
         "process:create:service-token-control:terminated={terminated}:waited={waited}"
+    ));
+    drop(thread);
+}
+
+#[cfg(debug_assertions)]
+fn probe_explicit_environment_process_creation(
+    job: HANDLE,
+    token: HANDLE,
+    token_label: &str,
+    launch: &NativeProcessLaunch,
+    image: &[u16],
+    directory: &[u16],
+    startup: &STARTUPINFOW,
+    observe: &mut impl FnMut(&str),
+) {
+    // CreateProcessWithTokenW builds a profile-derived environment when
+    // lpEnvironment is NULL. Compare it with CreateProcessW semantics by
+    // passing the service's explicit Unicode environment. This probe is
+    // debug-only; the child stays suspended and is terminated before it runs.
+    let environment = unsafe { GetEnvironmentStringsW() };
+    if environment.is_null() {
+        observe(&format!(
+            "process:create:{token_label}-explicit-environment:environment-error:{}",
+            unsafe { GetLastError() }
+        ));
+        return;
+    }
+
+    let mut command = make_command_line(&launch.image, &launch.arguments);
+    let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    observe(&format!(
+        "process:create:{token_label}-explicit-environment:start"
+    ));
+    let created = unsafe {
+        CreateProcessWithTokenW(
+            token,
+            0,
+            image.as_ptr(),
+            command.as_mut_ptr(),
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            environment.cast(),
+            directory.as_ptr(),
+            startup,
+            &mut info,
+        )
+    };
+    let error = if created == 0 {
+        Some((unsafe { GetLastError() }, unsafe { RtlGetLastNtStatus() }
+            as u32))
+    } else {
+        None
+    };
+    unsafe { FreeEnvironmentStringsW(environment) };
+    if let Some((error, ntstatus)) = error {
+        observe(&format!(
+            "process:create:{token_label}-explicit-environment:error:win32={error}:ntstatus={ntstatus:#010x}"
+        ));
+        return;
+    }
+
+    let process = OwnedHandle(info.hProcess);
+    let thread = OwnedHandle(info.hThread);
+    observe(&format!(
+        "process:create:{token_label}-explicit-environment:created-suspended"
+    ));
+    if unsafe { AssignProcessToJobObject(job, process.0) } == 0 {
+        observe(&format!(
+            "process:create:{token_label}-explicit-environment:job-assign-error:win32={}",
+            unsafe { GetLastError() }
+        ));
+    } else {
+        observe(&format!(
+            "process:create:{token_label}-explicit-environment:job-assigned"
+        ));
+    }
+    let terminated = unsafe { TerminateProcess(process.0, 1) } != 0;
+    let waited = unsafe { WaitForSingleObject(process.0, 30_000) } == WAIT_OBJECT_0;
+    observe(&format!(
+        "process:create:{token_label}-explicit-environment:terminated={terminated}:waited={waited}"
     ));
     drop(thread);
 }

@@ -265,6 +265,19 @@ launch with the source service token, terminated in the same job. Run
 `CreateProcessWithTokenW` calls failing with Win32 5 and reported NTSTATUS
 `0xC0000023`; neither control created a child. The next diagnostic also tries
 inherited-token `CreateProcessW` with the same launch input, desktop, and job.
+Hosted run `48997380258` on `94ed91e` (Windows Server 2025 build 26100;
+SCM artifact SHA-256 `eac0ce20edcc973cddc7193ba951160d149b09a456422624d2928666249e12d7`)
+confirmed both `CreateProcessWithTokenW` calls still fail with Win32 5, while
+the inherited-token `CreateProcessW` control creates a suspended child,
+assigns it to the same job, terminates it, and waits successfully. Full
+window-station and desktop access checks pass. The native SCM workload case
+and all following recovery/removal cases remain deferred; setup, install/start,
+Settings/OzmaFS, and cleanup passed. Microsoft documents different null
+environment handling for the two APIs; this is a hypothesis, not a proven
+cause. The current debug diagnostic retries both token cases with an explicit
+Unicode copy of the service environment and terminates each suspended child
+before execution. Hosted validation remains required.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

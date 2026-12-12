@@ -284,6 +284,19 @@ failed SCM fixture setup: Windows PowerShell 5 rejected a trailing comma in
 the inline ACL script, so no SCM lifecycle cases ran. The comma is removed
 locally; the next hosted run must exercise the fixture and lifecycle.
 
+Hosted run `48997380258` on `94ed91e` (Windows Server 2025 build 26100;
+SCM artifact SHA-256 `eac0ce20edcc973cddc7193ba951160d149b09a456422624d2928666249e12d7`)
+passed service install/start, Settings/OzmaFS writes, and cleanup. Full station
+and desktop checks passed, but restricted-token and source-service-token
+`CreateProcessWithTokenW` both returned Win32 5. The inherited-token
+`CreateProcessW` control with the same image, command, directory, desktop, and
+job created a suspended child, assigned it to the job, then terminated and
+waited successfully. WorkloadSubmit and later lifecycle cases remain open.
+The current debug-only diagnostic retries both token variants with an explicit
+Unicode copy of the service environment because the APIs document different
+null-environment behavior. This environment hypothesis remains unproven; the
+probe never resumes its child.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
