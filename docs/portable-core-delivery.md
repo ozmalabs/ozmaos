@@ -586,13 +586,21 @@ continued to pass the measured file/object and pipe/state/window/SCM boundaries;
 production Get still observed `0xc0000022`. Report SHA-256
 `e99034e2e1acc219e52a5c987b04faea12e8ce1c5c846986bf0e355088afebe0`; artifact
 digest `sha256:5d69e5d02fa8db626266fbe0af5812517722b637573c1699b66e090643622447`.
-CRT and explicit Kernel32 imports are not the sole cause. The next increment
-tests console ownership first: the fixture uses the console subsystem, while a
-Windows service normally owns no console. The debug-only SCM run detects an
-existing console or allocates and hides one, then keeps it attached through the
-combined candidate and production child creation. It preserves the current
-token and boundary checks. If the console-subsystem fixture still fails, a
-GUI-subsystem control comes next; loader snaps remain a later fallback.
+CRT and explicit Kernel32 imports are not the sole cause. The Windows service
+console ownership experiment is implemented in the debug-only SCM path; its
+hosted result follows.
+
+Hosted run `49032475004` confirmed that the service allocated and hid a console
+and that the combined Users+NT AUTHORITY\RESTRICTED candidate stayed alive for
+the bounded check. It was terminated and reaped from its Job Object. The normal
+production launch still exited `0xc0000022` because it used the existing
+private-SID-only token. Report SHA-256
+`78b0ac4b16500863857711dba5d7ad0ad4a9347be0c3118f6de7725f58915c6b`; SCM
+artifact digest
+`sha256:4d9364fadbcbc261e609f640f5b1f10c460f742f47b0fc2623d201577ffbaad2`.
+The next diagnostic uses the measured combined candidate for the actual workload
+launch without changing normal production token construction, then verifies
+Get/Stop and service recovery.
 
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required

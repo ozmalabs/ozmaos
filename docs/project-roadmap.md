@@ -571,9 +571,20 @@ policy remains unchanged and 2C remains `in_progress`.
 The local console ownership experiment is debug-only and limited to the native
 SCM boundary-probe run. It records whether the service already has a console,
 allocates and hides one only when needed, and releases only a console it owns.
-Native Windows confirmation is pending. If the console-subsystem fixture still
-fails, use a GUI-subsystem control before enabling loader snaps. Production
-token policy remains unchanged.
+Hosted run `49032475004` on `d1ddd00` confirmed that the service began without a
+console, `AllocConsole` succeeded, the window was hidden, and the combined
+candidate kept the no-CRT console fixture alive until the two-second bound; the
+child was terminated and reaped from its job. The production launch still
+exited `0xc0000022` because it used the existing private-SID-only token. Report
+SHA-256 `78b0ac4b16500863857711dba5d7ad0ad4a9347be0c3118f6de7725f58915c6b`; SCM
+artifact digest `sha256:4d9364fadbcbc261e609f640f5b1f10c460f742f47b0fc2623d201577ffbaad2`.
+
+The next debug-only SCM run uses the just-measured combined candidate token for
+the same actual workload launch while keeping production token construction
+unchanged. It must retain all file, KnownDll, state, pipe, window/desktop and
+SCM boundary results, then prove WorkloadGet/Stop and full service recovery. If
+this image still fails under the combined token, use the GUI-subsystem control
+before enabling loader snaps. 2C remains `in_progress`.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop

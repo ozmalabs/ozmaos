@@ -1671,7 +1671,7 @@ fn observe_restricted_system_dll_access(
     boundary_probe: Option<&CandidateBoundaryProbeContext>,
     launch_probe: Option<&CandidateLaunchProbeContext<'_>>,
     observe: &mut impl FnMut(&str),
-) {
+) -> Option<CandidateRestrictionProbeToken> {
     let target_token = match validate_launch_token(
         target_primary_token,
         Some(expected_restricting_sid),
@@ -1682,7 +1682,7 @@ fn observe_restricted_system_dll_access(
             observe(&format!(
                 "process:create:system-dll-access:token-error={error:?}"
             ));
-            return;
+            return None;
         }
     };
     let mut service_primary = null_mut();
@@ -1696,7 +1696,7 @@ fn observe_restricted_system_dll_access(
         || service_primary.is_null()
     {
         observe("process:create:system-dll-access:service-token-unavailable");
-        return;
+        return None;
     }
     let service_primary = OwnedHandle(service_primary);
     let mut service_token = null_mut();
@@ -1704,7 +1704,7 @@ fn observe_restricted_system_dll_access(
         || service_token.is_null()
     {
         observe("process:create:system-dll-access:service-impersonation-unavailable");
-        return;
+        return None;
     }
     let service_token = OwnedHandle(service_token);
     let mut restriction_candidates = RESTRICTION_PROBE_SIDS
@@ -1755,7 +1755,7 @@ fn observe_restricted_system_dll_access(
                 "process:create:system-dll-access:windows-directory-error={}",
                 unsafe { GetLastError() }
             ));
-            return;
+            return None;
         }
         if written < capacity as u32 {
             buffer.truncate(written as usize);
@@ -1764,7 +1764,7 @@ fn observe_restricted_system_dll_access(
         capacity = (written as usize).saturating_add(1);
         if capacity > 32_767 {
             observe("process:create:system-dll-access:windows-directory-too-long");
-            return;
+            return None;
         }
     };
 
@@ -1952,6 +1952,12 @@ fn observe_restricted_system_dll_access(
             }
         }
     }
+
+    restriction_probes
+        .into_iter()
+        .find_map(|(candidate, token)| {
+            (candidate == "builtin-users-plus-restricted").then_some(token)
+        })
 }
 
 #[cfg(debug_assertions)]
@@ -5242,7 +5248,7 @@ fn create_contained_suspended(
                 })
         });
         #[cfg(debug_assertions)]
-        observe_restricted_system_dll_access(
+        let diagnostic_candidate_token = observe_restricted_system_dll_access(
             token.handle(),
             &token.restricting_sid,
             launch,
@@ -5252,8 +5258,26 @@ fn create_contained_suspended(
             candidate_launch_probe.as_ref(),
             observe,
         );
+        // The SCM boundary-probe fixture can opt only its diagnostic launch
+        // into the exact combined candidate whose DLL, object, filesystem,
+        // pipe, station/desktop, and SCM boundaries were just measured. The
+        // normal configured workload token remains unchanged.
+        #[cfg(debug_assertions)]
+        let diagnostic_launch_token = diagnostic_candidate_token
+            .as_ref()
+            .filter(|_| boundary_probe.is_some() && candidate_launch_probe.is_some())
+            .map_or(token.handle(), |candidate| candidate.primary.0);
+        #[cfg(debug_assertions)]
+        if diagnostic_launch_token != token.handle() {
+            observe("process:create:diagnostic-token=builtin-users-plus-restricted");
+        } else if boundary_probe.is_some() && candidate_launch_probe.is_some() {
+            observe("process:create:diagnostic-token=combined-candidate-unavailable");
+        }
         unsafe {
             CreateProcessAsUserW(
+                #[cfg(debug_assertions)]
+                diagnostic_launch_token,
+                #[cfg(not(debug_assertions))]
                 token.handle(),
                 image.as_ptr(),
                 command.as_mut_ptr(),
