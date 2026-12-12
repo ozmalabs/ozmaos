@@ -183,15 +183,18 @@ AccessCheck against the inherited window station and desktop: target-token
 false for the restricted target on both inherited objects, while the service
 caller has `WRITE_DAC` on both; `CreateProcessWithTokenW` still returns Win32 5.
 The current local increment uses a distinct, deterministic service-specific
-Ozma workload SID as the restricted SID. It grants only the access needed on
-launch objects, noninheriting traversal/read-attributes on launch path
-ancestors, and the inherited station/desktop. The pipe ACL rejects this SID
-namespace; service state and control ACLs exclude it. Workloads belonging to
-the same service share this SID, so this does not establish isolation between
-workloads of that service. The SCM fixture provisions filesystem ACLs for its
-temporary launch tree; a general installer/provisioner for arbitrary trusted
-launch roots is still absent. Hosted native lifecycle validation remains
-required; keep 2C `in_progress`. Hosted run `48983302032` on `539f3b6` failed
+Ozma workload SID as the restricted SID. It grants traversal and
+read-attributes on the configured root, read/execute on launch objects, and the
+required inherited station/desktop access. The token retains and enables
+`SeChangeNotifyPrivilege` to traverse ancestors without modifying shared system
+directory ACLs; every ancestor remains checked for reparse points and workload
+mutation access. The pipe ACL rejects this SID namespace; service state and
+control ACLs exclude it. Workloads belonging to the same service share this
+SID, so this does not establish isolation between workloads of that service.
+The SCM fixture provisions filesystem ACLs for its temporary launch tree; a
+general installer/provisioner for arbitrary trusted launch roots is still
+absent. Hosted native lifecycle validation remains required; keep 2C
+`in_progress`. Hosted run `48983302032` on `539f3b6` failed
 one native host-boundary test because it sampled Job Object active-process
 count immediately after the fixture process signaled exit; service configuration
 and SCM lifecycle steps were skipped. The local test now polls the bounded
@@ -215,10 +218,14 @@ complete, then stalls while handling `C:\Program Files`; cleanup also fails
 there, and the now fail-fast report validator rejects the run. Hosted run
 `48988712284` on `75cd5e1` then proved `Get-Acl` succeeds and PowerShell
 `Set-Acl` blocks on the shared `C:\Program Files` directory for both grant and
-cleanup. The current increment replaces only ancestor ACE changes with direct
-`SetEntriesInAclW` and `SetNamedSecurityInfoW` calls inside the bounded helper;
-the same per-service SID and exact noninheriting rights remain. Native rerun is
-required; 2C stays `in_progress`.
+cleanup. Hosted run `48989659637` on `115fc04` confirmed direct
+`SetNamedSecurityInfoW` also fails on that shared directory. The current
+increment no longer changes shared ancestor ACLs: it explicitly enables the
+already-allowlisted `SeChangeNotifyPrivilege`, requires the restricting SID's
+traverse/read-attributes grant on the configured root and launch directories,
+and retains denied-write, owner, and reparse checks for every ancestor. Hosted
+Windows validation must prove root admission and workload launch; 2C stays
+`in_progress`.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.

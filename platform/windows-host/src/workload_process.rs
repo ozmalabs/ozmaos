@@ -43,8 +43,8 @@ use windows_sys::Win32::Security::Authorization::{
     TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    AccessCheck, AclSizeInformation, CopySid, CreateRestrictedToken, DuplicateToken,
-    DuplicateTokenEx, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+    AccessCheck, AclSizeInformation, AdjustTokenPrivileges, CopySid, CreateRestrictedToken,
+    DuplicateToken, DuplicateTokenEx, GetAce, GetAclInformation, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetTokenInformation, IsTokenRestricted, IsValidAcl,
     IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, SecurityImpersonation,
     SetSecurityDescriptorDacl, SetUserObjectSecurity, TokenElevation, TokenGroups, TokenPrimary,
@@ -52,8 +52,8 @@ use windows_sys::Win32::Security::{
     ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, GENERIC_MAPPING,
     GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
     PRIVILEGE_SET, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
-    SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+    TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -307,16 +307,23 @@ impl RestrictedWorkloadLaunchToken {
         if byte_len > privileges.byte_len {
             return Err(BrokerFault::Denied);
         }
-        let delete_privileges =
-            unsafe { std::slice::from_raw_parts(raw.Privileges.as_ptr(), count) }
-                .iter()
-                .copied()
-                .filter(|privilege| {
-                    // Directory traversal is the only privilege workloads
-                    // retain; remove all other source-token privileges.
-                    ![(23, 0)].contains(&(privilege.Luid.LowPart, privilege.Luid.HighPart))
-                })
-                .collect::<Vec<_>>();
+        let source_privileges =
+            unsafe { std::slice::from_raw_parts(raw.Privileges.as_ptr(), count) };
+        if !source_privileges.iter().any(|privilege| {
+            (privilege.Luid.LowPart, privilege.Luid.HighPart) == (23, 0)
+                && privilege.Attributes & windows_sys::Win32::Security::SE_PRIVILEGE_REMOVED == 0
+        }) {
+            return Err(BrokerFault::Denied);
+        }
+        let delete_privileges = source_privileges
+            .iter()
+            .copied()
+            .filter(|privilege| {
+                // SeChangeNotify is retained so the workload can traverse
+                // ancestors without per-service ACEs on shared directories.
+                ![(23, 0)].contains(&(privilege.Luid.LowPart, privilege.Luid.HighPart))
+            })
+            .collect::<Vec<_>>();
 
         let restricting_sid_attribute = SID_AND_ATTRIBUTES {
             Sid: restricting_sid.as_ptr(),
@@ -356,7 +363,7 @@ impl RestrictedWorkloadLaunchToken {
         if unsafe {
             DuplicateTokenEx(
                 restricted_token.0,
-                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_PRIVILEGES,
                 null(),
                 SecurityImpersonation,
                 TokenPrimary,
@@ -372,6 +379,31 @@ impl RestrictedWorkloadLaunchToken {
         let launch_token = OwnedHandle(launch_token);
         if unsafe { IsTokenRestricted(launch_token.0) } == 0 {
             return Err(BrokerFault::Denied);
+        }
+        let mut traverse_privilege = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: windows_sys::Win32::Foundation::LUID {
+                    LowPart: 23,
+                    HighPart: 0,
+                },
+                Attributes: windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        unsafe { SetLastError(0) };
+        if unsafe {
+            AdjustTokenPrivileges(
+                launch_token.0,
+                0,
+                &mut traverse_privilege,
+                0,
+                null_mut(),
+                null_mut(),
+            )
+        } == 0
+            || unsafe { GetLastError() } != 0
+        {
+            return Err(win32_failure("AdjustTokenPrivileges(SeChangeNotify)"));
         }
         let _access_check_token =
             validate_launch_token(launch_token.0, Some(&restricting_sid), &mut |_| {})?;
@@ -471,6 +503,7 @@ impl TrustedLaunchRoot {
                 handle.0,
                 index + 1 == candidates.len(),
                 index + 1 == candidates.len(),
+                index + 1 == candidates.len(),
                 &context,
                 access_token.0,
             )
@@ -543,7 +576,14 @@ impl TrustedLaunchRoot {
         for (index, handle) in self._components.iter().enumerate() {
             let is_root = index == last;
             let context = format!("{} (retained component {index})", self.path.display());
-            validate_directory_handle(handle.0, is_root, is_root, &context, access_token.0)?;
+            validate_directory_handle(
+                handle.0,
+                is_root,
+                is_root,
+                is_root,
+                &context,
+                access_token.0,
+            )?;
             if is_root {
                 let final_path = final_path_for_handle(handle.0).map_err(|error| {
                     #[cfg(test)]
@@ -985,6 +1025,7 @@ fn validate_directory_handle(
     handle: HANDLE,
     strict_content: bool,
     configured_root: bool,
+    require_workload_access: bool,
     context: &str,
     access_token: HANDLE,
 ) -> Result<(), BrokerFault> {
@@ -1010,6 +1051,7 @@ fn validate_directory_handle(
         true,
         strict_content,
         configured_root,
+        require_workload_access,
         context,
         access_token,
         &mut |_| {},
@@ -1021,6 +1063,7 @@ fn validate_handle_security(
     directory: bool,
     strict_content: bool,
     configured_root: bool,
+    require_workload_access: bool,
     context: &str,
     access_token: HANDLE,
     observe: &mut impl FnMut(&str),
@@ -1126,23 +1169,28 @@ fn validate_handle_security(
         GenericAll: 0x001f_01ff,
     };
     if directory {
-        for (stage, right) in [
-            ("directory-traverse-access", FILE_TRAVERSE),
-            ("directory-read-attributes-access", FILE_READ_ATTRIBUTES),
-        ] {
-            observe(&format!("{stage}:start"));
-            check_access_granted(
-                absolute_descriptor.descriptor(),
-                access_token,
-                &mapping,
-                right,
-                context,
-            )
-            .map_err(|error| {
-                observe(&format!("{stage}:denied:{error:?}"));
-                error
-            })?;
-            observe(&format!("{stage}:ready"));
+        if require_workload_access {
+            // SeChangeNotify bypasses traversal on ancestors above the trusted
+            // root. The root and every directory inside it still need explicit
+            // restricted-token traversal and metadata access.
+            for (stage, right) in [
+                ("directory-traverse-access", FILE_TRAVERSE),
+                ("directory-read-attributes-access", FILE_READ_ATTRIBUTES),
+            ] {
+                observe(&format!("{stage}:start"));
+                check_access_granted(
+                    absolute_descriptor.descriptor(),
+                    access_token,
+                    &mapping,
+                    right,
+                    context,
+                )
+                .map_err(|error| {
+                    observe(&format!("{stage}:denied:{error:?}"));
+                    error
+                })?;
+                observe(&format!("{stage}:ready"));
+            }
         }
         let mut rights = vec![FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER];
         if strict_content {
@@ -4260,6 +4308,7 @@ fn verify_image_digest(
             false,
             false,
             false,
+            false,
             &context,
             access_token.0,
             &mut |stage| observe(&format!("image-acl:{stage}")),
@@ -4325,7 +4374,7 @@ fn protect_directory_tree(
             if !root.test_acl_bypass() {
                 let context = current.to_string_lossy();
                 let access_token = root.access_check_token()?;
-                validate_directory_handle(handle.0, true, false, &context, access_token.0)?;
+                validate_directory_handle(handle.0, true, false, true, &context, access_token.0)?;
             } else {
                 let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
                 if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0
@@ -4592,6 +4641,10 @@ mod tests {
         assert!(records.iter().all(|privilege| {
             privilege.Attributes & windows_sys::Win32::Security::SE_PRIVILEGE_REMOVED != 0
                 || [(23, 0)].contains(&(privilege.Luid.LowPart, privilege.Luid.HighPart))
+        }));
+        assert!(records.iter().any(|privilege| {
+            (privilege.Luid.LowPart, privilege.Luid.HighPart) == (23, 0)
+                && privilege.Attributes & windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED != 0
         }));
     }
 
@@ -5207,6 +5260,7 @@ mod tests {
                 handle.0,
                 true,
                 false,
+                true,
                 "directory-reparse test fixture",
                 reject_privileged_inherited_token()
                     .expect("current process token is accepted")

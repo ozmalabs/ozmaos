@@ -253,12 +253,15 @@ on both the inherited window station and desktop, while caller `WRITE_DAC`
 returns true for both. `CreateProcessWithTokenW` still returns Win32 5.
 
 The current local increment replaces BUILTIN Users with a distinct,
-deterministic service-specific Ozma workload-only SID. It grants only
-noninheriting traversal/read-attributes on launch path ancestors,
-read/execute on launch objects, and the required access on the inherited
-station and desktop. The pipe ACL rejects this SID namespace; service state
-and service-control ACLs exclude it. Workloads of one service share this SID,
-so this design does not establish cross-workload isolation within that service.
+deterministic service-specific Ozma workload-only SID. It grants traversal and
+read-attributes on the configured root, read/execute on launch objects, and the
+required access on the inherited station and desktop. The token retains and
+enables `SeChangeNotifyPrivilege`, which lets it traverse ancestors without
+changing shared system-directory ACLs; every ancestor is still checked for
+reparse points and workload mutation access. The pipe ACL rejects this SID
+namespace; service state and service-control ACLs exclude it. Workloads of one
+service share this SID, so this design does not establish cross-workload
+isolation within that service.
 The SCM fixture provisions the filesystem ACEs for its temporary launch tree;
 a general installer/provisioner for arbitrary trusted launch roots is still
 absent. Native SCM launch and complete lifecycle validation remain required;
