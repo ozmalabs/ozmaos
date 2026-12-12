@@ -3350,6 +3350,28 @@ mod sqlite_private_settings_tests {
         let base = workload_lifecycle_session()
             .with_allowed_workload_artifact_digests([digest.clone()])
             .unwrap();
+        let default_deny = workload_lifecycle_session();
+        let default_denied = signed_workload_lifecycle_exchange(
+            database.path(),
+            manager.clone(),
+            default_deny.clone(),
+            &[(
+                2,
+                json!({
+                    "workload_id":"default-denied",
+                    "expected_store_revision":0,
+                    "backend":"native_process",
+                    "artifact_digest":digest
+                }),
+            )],
+        );
+        assert_eq!(default_denied[0]["result"]["Err"], "not_found");
+        assert_eq!(
+            manager.get(&default_deny.context, "default-denied"),
+            Err(PipeBrokerFault::NotFound)
+        );
+        assert_eq!(manager.image_verification_attempts_for_test(), 0);
+
         let submit = json!({
             "workload_id":"denied-workload",
             "expected_store_revision":0,
