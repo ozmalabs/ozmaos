@@ -481,9 +481,9 @@ impl<'a> ServicePipeSecurity<'a> {
     }
 }
 
-/// Workload tokens may carry BUILTIN\Users as a system-file restriction SID
-/// and a per-service SID under Ozma's private authority. Never grant either
-/// SID class access to the service pipe.
+/// Workload tokens may carry BUILTIN\Users or S-1-5-12 as system-file
+/// restriction SIDs and a per-service SID under Ozma's private authority.
+/// Never grant any of these SID classes access to the service pipe.
 fn pipe_dacl_grants_restricted_workload_sid(
     dacl: *mut windows_sys::Win32::Security::ACL,
 ) -> Result<bool, HostBoundaryError> {
@@ -531,7 +531,9 @@ fn pipe_dacl_grants_restricted_workload_sid(
                 let sid_bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), sid_len) };
                 const BUILTIN_USERS_SID: [u8; 16] =
                     [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0];
+                const RESTRICTED_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0];
                 if sid_bytes == BUILTIN_USERS_SID
+                    || sid_bytes == RESTRICTED_SID
                     || sid_bytes.get(2..8)
                         == Some(workload_process::OZMA_WORKLOAD_SID_AUTHORITY.as_slice())
                 {
@@ -605,6 +607,29 @@ mod restricted_workload_pipe_acl_tests {
     #[test]
     fn service_pipe_rejects_builtin_users_allow_ace() {
         let sddl: Vec<u16> = "D:P(A;;GRGW;;;BU)".encode_utf16().chain(Some(0)).collect();
+        let mut raw_descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut raw_descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let _descriptor = SecurityDescriptorAllocation(raw_descriptor);
+        let descriptor = unsafe { &mut *raw_descriptor.cast::<SECURITY_DESCRIPTOR>() };
+        assert!(unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor) }.is_err());
+    }
+
+    #[test]
+    fn service_pipe_rejects_nt_restricted_allow_ace() {
+        let sddl: Vec<u16> = "D:P(A;;GRGW;;;S-1-5-12)"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
         let mut raw_descriptor = null_mut();
         assert_ne!(
             unsafe {
