@@ -131,9 +131,11 @@ If the same hosted-only failure recurs more than three times:
   evidence.
 
 The Windows restricted-token workload startup is the current example: repeated
-hosted probes produced `0xc0000022` and `0xc0000142` without a retained loader
-diagnosis. The next step should be one loader-snap run or a design simplification,
-not another sequence of speculative commits.
+hosted probes produced `0xc0000022` and `0xc0000142` without identifying the
+failing initializer. Follow the ordered experiment in
+`windows-restricted-workload-startup.md`: test console ownership, then a
+GUI-subsystem control, and use loader snaps only if those fail. Batch the
+diagnostic evidence and keep production token policy unchanged.
 
 ## Failure log and review
 

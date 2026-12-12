@@ -551,6 +551,30 @@ import to separate its launch path from Kernel32 and CRT startup. It retains the
 same combined candidate and all measured boundary checks; production token
 policy remains unchanged. 2C stays `in_progress`.
 
+Hosted run `49030114471` on `2a90cd0` confirmed the custom-entry fixture has only
+an `ntdll.dll` import, but the combined candidate still exited
+`0xc0000142` (`STATUS_DLL_INIT_FAILED`). The production workload still exited
+`0xc0000022`; the SCM report validator rejected the deferred lifecycle cases.
+Report SHA-256
+`e99034e2e1acc219e52a5c987b04faea12e8ce1c5c846986bf0e355088afebe0`; artifact
+digest `sha256:5d69e5d02fa8db626266fbe0af5812517722b637573c1699b66e090643622447`.
+Because removing CRT startup and explicit Kernel32 imports did not change the
+candidate exit, test console ownership before collecting loader diagnostics.
+The fixture is a console-subsystem image, and the service normally owns no
+console. The next debug-only run checks for an existing console, allocates and
+hides one if absent, and keeps it attached through both the candidate control
+and production child creation. It retains suspended creation, same-job
+containment, and all current boundary checks. If this fails, build a
+GUI-subsystem control; loader snaps are the later fallback. Production token
+policy remains unchanged and 2C remains `in_progress`.
+
+The local console ownership experiment is debug-only and limited to the native
+SCM boundary-probe run. It records whether the service already has a console,
+allocates and hides one only when needed, and releases only a console it owns.
+Native Windows confirmation is pending. If the console-subsystem fixture still
+fails, use a GUI-subsystem control before enabling loader snaps. Production
+token policy remains unchanged.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

@@ -579,6 +579,21 @@ The harness now builds a custom-entry no-CRT fixture that imports only
 NTDLL launch path; it does not qualify Kernel32, CRT, or general workload
 startup. Production token policy remains unchanged.
 
+Hosted run `49030114471` verified that the fixture imported only `ntdll.dll`,
+but the combined Users+NT AUTHORITY\RESTRICTED candidate still exited
+`0xc0000142` (`STATUS_DLL_INIT_FAILED`) after resume. The diagnostic candidate
+continued to pass the measured file/object and pipe/state/window/SCM boundaries;
+production Get still observed `0xc0000022`. Report SHA-256
+`e99034e2e1acc219e52a5c987b04faea12e8ce1c5c846986bf0e355088afebe0`; artifact
+digest `sha256:5d69e5d02fa8db626266fbe0af5812517722b637573c1699b66e090643622447`.
+CRT and explicit Kernel32 imports are not the sole cause. The next increment
+tests console ownership first: the fixture uses the console subsystem, while a
+Windows service normally owns no console. The debug-only SCM run detects an
+existing console or allocates and hides one, then keeps it attached through the
+combined candidate and production child creation. It preserves the current
+token and boundary checks. If the console-subsystem fixture still fails, a
+GUI-subsystem control comes next; loader snaps remain a later fallback.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

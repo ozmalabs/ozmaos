@@ -89,6 +89,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 #[cfg(debug_assertions)]
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_WRITE};
 #[cfg(debug_assertions)]
+use windows_sys::Win32::System::Console::{AllocConsole, FreeConsole, GetConsoleWindow};
+#[cfg(debug_assertions)]
 use windows_sys::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
@@ -120,6 +122,8 @@ use windows_sys::Win32::System::Threading::{
     OpenThreadToken, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
     PROCESS_INFORMATION, STARTUPINFOW,
 };
+#[cfg(debug_assertions)]
+use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_HIDE};
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
@@ -298,6 +302,55 @@ struct CandidateLaunchProbeContext<'a> {
     directory: &'a [u16],
     startup: &'a STARTUPINFOW,
     environment: &'a [u16],
+}
+
+/// Debug-only console ownership for the native SCM launch experiment. Service
+/// processes normally have no console; this keeps a newly allocated console
+/// attached through both the candidate control and production child creation.
+#[cfg(debug_assertions)]
+struct ScopedServiceConsole {
+    allocated: bool,
+}
+
+#[cfg(debug_assertions)]
+impl ScopedServiceConsole {
+    fn attach_if_missing(observe: &mut impl FnMut(&str)) -> Option<Self> {
+        let existing_window = unsafe { GetConsoleWindow() };
+        if !existing_window.is_null() {
+            observe(&format!(
+                "process:create:console=(before=attached,allocated=false,window={existing_window:p},hidden={})",
+                unsafe { IsWindowVisible(existing_window) } == 0
+            ));
+            return Some(Self { allocated: false });
+        }
+
+        if unsafe { AllocConsole() } == 0 {
+            let error = unsafe { GetLastError() };
+            observe(&format!(
+                "process:create:console=(before=detached,allocated=false,error={error})"
+            ));
+            return None;
+        }
+        let window = unsafe { GetConsoleWindow() };
+        if !window.is_null() {
+            unsafe { ShowWindow(window, SW_HIDE) };
+        }
+        let hidden = !window.is_null() && unsafe { IsWindowVisible(window) } == 0;
+        observe(&format!(
+            "process:create:console=(before=detached,allocated=true,window-present={},hidden={hidden})",
+            !window.is_null()
+        ));
+        Some(Self { allocated: true })
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for ScopedServiceConsole {
+    fn drop(&mut self) {
+        if self.allocated {
+            unsafe { FreeConsole() };
+        }
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -5088,6 +5141,12 @@ fn create_contained_suspended(
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
     let workload_environment = if root.workload_token.is_some() {
         Some(workload_environment_block()?)
+    } else {
+        None
+    };
+    #[cfg(debug_assertions)]
+    let _scoped_service_console = if root.workload_token.is_some() && boundary_probe.is_some() {
+        ScopedServiceConsole::attach_if_missing(observe)
     } else {
         None
     };
