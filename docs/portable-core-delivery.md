@@ -68,6 +68,20 @@ shared state during image hashing, launch and termination waits. The process
 wait can be unbounded before the 30-second job drain. Records and replay
 receipts accumulate for the manager lifetime.
 
+The 2026-12-12 local Windows provider increment reserves scoped mutations,
+exposes `Starting` and `Stopping`, hashes and terminates outside the shared
+state and journal locks, and uses bounded process/job waits. SQLite Submit
+receipts reconcile an uncertain committed reply into a `Lost` observation
+without relaunch; stop retries consult the durable receipt. Local Windows GNU
+tests under Wine pass 59/59 with two child-fixture tests ignored, and
+target-neutral runtime services pass 27/27. The natural Job Object exit case
+is skipped under Wine and still requires native Windows CI. Deterministic tests
+hold hashing and stopping while unrelated Gets must complete within two
+seconds; they also cover same-request Submit retry, in-memory revision CAS, and
+stable replay revisions across a concurrent Stop. These are development tests,
+not native qualification. Resource-limit enforcement and production launcher
+authority remain open, so 2C.5 is still in progress.
+
 1. Reserve the scoped request and revisions under a short lock. Serialize
    conflicting work per workload and expose starting or stopping observations.
 2. Verify and launch or stop outside the global lock with a bounded deadline.

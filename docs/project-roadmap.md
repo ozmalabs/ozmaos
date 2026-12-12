@@ -202,6 +202,18 @@ development-state and Wine results only; WAL/FULL does not qualify physical
 power loss. Persistent process recovery/adoption and native production
 authority remain open 2C requirements.
 
+The following local 2C.5 increment moves Windows image hashing and process-tree
+termination outside the shared workload-state and SQLite connection locks. It
+adds visible `Starting`/`Stopping` observations, bounded waits, uncertain
+Submit reconciliation to a durable receipt without relaunch, an in-memory
+revision CAS, and exact-replay revision stability across concurrent Stop. The
+Windows GNU/Wine host suite passes 59 tests with two child-fixture tests
+ignored; target-neutral runtime services pass 27 tests, and preflight passes.
+Responsiveness tests block inside image hashing and Stop and require unrelated
+Gets to finish within two seconds. Wine skips the native Job Object natural-exit
+assertion; hosted native Windows CI is pending. Resource-limit enforcement
+remains absent, so this does not complete 2C.5 or change the gate status.
+
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
    observation-to-admission path and enrollment-to-membership bridge, bounded

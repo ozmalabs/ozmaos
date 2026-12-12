@@ -32,8 +32,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::JobObjects::{
@@ -43,8 +46,8 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetExitCodeProcess, ResumeThread, TerminateProcess, WaitForSingleObject,
-    CREATE_SUSPENDED, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
+    PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 1;
@@ -103,6 +106,12 @@ impl NativeProcessLaunchRegistry {
 pub struct WindowsWorkloadProcessManager {
     registry: Arc<NativeProcessLaunchRegistry>,
     state: Arc<Mutex<State>>,
+    changed: Arc<Condvar>,
+    journal: Option<Arc<Mutex<Connection>>>,
+    journal_path: Option<PathBuf>,
+    _open_lock: Option<Arc<std::fs::File>>,
+    #[cfg(test)]
+    test_hooks: Arc<TestHooks>,
 }
 
 impl WindowsWorkloadProcessManager {
@@ -110,6 +119,12 @@ impl WindowsWorkloadProcessManager {
         Self {
             registry: Arc::new(registry),
             state: Arc::new(Mutex::new(State::default())),
+            changed: Arc::new(Condvar::new()),
+            journal: None,
+            journal_path: None,
+            _open_lock: None,
+            #[cfg(test)]
+            test_hooks: Arc::new(TestHooks::default()),
         }
     }
 
@@ -126,14 +141,872 @@ impl WindowsWorkloadProcessManager {
         // still-live handles with a previous process's Lost workloads.
         let open_lock = acquire_workload_open_lock(path)?;
         let mut connection = open_workload_database(path)?;
-        let mut state = load_workload_state(&mut connection)?;
-        state.journal = Some(Arc::new(Mutex::new(connection)));
-        state.journal_path = Some(path.to_path_buf());
-        state._open_lock = Some(open_lock);
+        let state = load_workload_state(&mut connection)?;
         Ok(Self {
             registry: Arc::new(registry),
             state: Arc::new(Mutex::new(state)),
+            changed: Arc::new(Condvar::new()),
+            journal: Some(Arc::new(Mutex::new(connection))),
+            journal_path: Some(path.to_path_buf()),
+            _open_lock: Some(Arc::new(open_lock)),
+            #[cfg(test)]
+            test_hooks: Arc::new(TestHooks::default()),
         })
+    }
+
+    fn reserve_submit(
+        &self,
+        binding: Binding,
+        key: ReplayKey,
+        request_hash: [u8; 32],
+        request: &WorkloadSubmitRequest,
+    ) -> Result<ReservationDecision, BrokerFault> {
+        loop {
+            let mut state = self.state.lock().map_err(|_| BrokerFault::Unavailable)?;
+            if let Some(replay) = state.replay.get(&key) {
+                return Ok(ReservationDecision::Replay(replay_result(
+                    replay,
+                    request_hash,
+                )?));
+            }
+            if let Some(reservation) = state.reservations.get(&key) {
+                if reservation.request_hash != request_hash {
+                    return Err(BrokerFault::InvalidRequest);
+                }
+                if reservation.uncertain {
+                    drop(state);
+                    self.reconcile_uncertain_submit(&key, request_hash, request)?;
+                    continue;
+                }
+                state = self.wait_for_reservation(state)?;
+                drop(state);
+                continue;
+            }
+            if let Some(existing_key) = state.reserved_workloads.get(&request.workload_id) {
+                let existing = state
+                    .reservations
+                    .get(existing_key)
+                    .ok_or(BrokerFault::Uncertain)?;
+                return Err(if existing.binding == binding {
+                    BrokerFault::Conflict
+                } else {
+                    BrokerFault::NotFound
+                });
+            }
+            if request.expected_store_revision != state.store_revision {
+                return Err(BrokerFault::Conflict);
+            }
+            if let Some(existing) = state.records.get(&request.workload_id) {
+                return Err(if existing.binding == binding {
+                    BrokerFault::Conflict
+                } else {
+                    BrokerFault::NotFound
+                });
+            }
+            ensure_reservation_capacity(&state, true)?;
+            let desired = WorkloadGetDesired {
+                id: request.workload_id.clone(),
+                revision: 1,
+                backend: WorkloadBackend::NativeProcess,
+                phase: WorkloadDesiredPhase::Running,
+                artifact_digest: request.artifact_digest.clone(),
+                requirements: WorkloadRequirements::default(),
+                admission_reservation_id: None,
+            };
+            let reservation = Reservation {
+                token: next_reservation_token(&mut state)?,
+                key: key.clone(),
+                request_hash,
+                workload_id: request.workload_id.clone(),
+                binding: binding.clone(),
+                phase: WorkloadObservedPhase::Starting,
+                desired: Some(desired),
+                uncertain: false,
+            };
+            state
+                .reserved_workloads
+                .insert(request.workload_id.clone(), key.clone());
+            state.reservations.insert(key, reservation.clone());
+            return Ok(ReservationDecision::Acquired(reservation));
+        }
+    }
+
+    fn reserve_stop(
+        &self,
+        binding: Binding,
+        key: ReplayKey,
+        request_hash: [u8; 32],
+        request: &WorkloadStopRequest,
+    ) -> Result<ReservationDecision, BrokerFault> {
+        loop {
+            let mut state = self.state.lock().map_err(|_| BrokerFault::Unavailable)?;
+            if let Some(replay) = state.replay.get(&key) {
+                return Ok(ReservationDecision::Replay(replay_result(
+                    replay,
+                    request_hash,
+                )?));
+            }
+            if let Some(reservation) = state.reservations.get(&key) {
+                if reservation.request_hash != request_hash {
+                    return Err(BrokerFault::InvalidRequest);
+                }
+                state = self.wait_for_reservation(state)?;
+                drop(state);
+                continue;
+            }
+            if let Some(existing_key) = state.reserved_workloads.get(&request.workload_id) {
+                let existing = state
+                    .reservations
+                    .get(existing_key)
+                    .ok_or(BrokerFault::Uncertain)?;
+                return Err(if existing.binding == binding {
+                    BrokerFault::Conflict
+                } else {
+                    BrokerFault::NotFound
+                });
+            }
+            let record = state
+                .records
+                .get(&request.workload_id)
+                .ok_or(BrokerFault::NotFound)?;
+            if record.binding != binding {
+                return Err(BrokerFault::NotFound);
+            }
+            if record.desired.revision != request.expected_workload_revision {
+                return Err(BrokerFault::Conflict);
+            }
+            record
+                .desired
+                .revision
+                .checked_add(1)
+                .filter(|revision| *revision <= i64::MAX as u64)
+                .ok_or(BrokerFault::Unavailable)?;
+            if state.store_revision >= i64::MAX as u64 {
+                return Err(BrokerFault::Unavailable);
+            }
+            ensure_reservation_capacity(&state, false)?;
+            let token = next_reservation_token(&mut state)?;
+            let reservation = Reservation {
+                token,
+                key: key.clone(),
+                request_hash,
+                workload_id: request.workload_id.clone(),
+                binding: binding.clone(),
+                phase: WorkloadObservedPhase::Stopping,
+                desired: None,
+                uncertain: false,
+            };
+            state
+                .reserved_workloads
+                .insert(request.workload_id.clone(), key.clone());
+            state.reservations.insert(key, reservation.clone());
+            state
+                .records
+                .get_mut(&request.workload_id)
+                .ok_or(BrokerFault::Uncertain)?
+                .transient_phase = Some(WorkloadObservedPhase::Stopping);
+            return Ok(ReservationDecision::Acquired(reservation));
+        }
+    }
+
+    fn wait_for_reservation<'a>(
+        &self,
+        state: std::sync::MutexGuard<'a, State>,
+    ) -> Result<std::sync::MutexGuard<'a, State>, BrokerFault> {
+        let (state, result) = self
+            .changed
+            .wait_timeout(state, std::time::Duration::from_secs(30))
+            .map_err(|_| BrokerFault::Unavailable)?;
+        if result.timed_out() {
+            Err(BrokerFault::Uncertain)
+        } else {
+            Ok(state)
+        }
+    }
+
+    fn reconcile_uncertain_submit(
+        &self,
+        key: &ReplayKey,
+        request_hash: [u8; 32],
+        request: &WorkloadSubmitRequest,
+    ) -> Result<(), BrokerFault> {
+        let durable = if let Some(connection) = &self.journal {
+            let connection = connection.lock().map_err(|_| BrokerFault::Unavailable)?;
+            let receipt = read_replay(&connection, key)?;
+            let record = if receipt.is_some() {
+                let (binding, revision, phase, _) =
+                    read_record_revision(&connection, &request.workload_id)?;
+                Some((binding, revision, phase, read_store_revision(&connection)?))
+            } else {
+                None
+            };
+            Some((receipt, record))
+        } else {
+            None
+        };
+
+        let is_durable = durable.is_some();
+        let mut state = self.state.lock().map_err(|_| BrokerFault::Unavailable)?;
+        if let Some(replay) = state.replay.get(key) {
+            replay_result(replay, request_hash)?;
+            return Ok(());
+        }
+        let reservation = state
+            .reservations
+            .get(key)
+            .cloned()
+            .ok_or(BrokerFault::Uncertain)?;
+        if reservation.request_hash != request_hash {
+            return Err(BrokerFault::InvalidRequest);
+        }
+        if let Some((Some(receipt), Some((binding, revision, phase, store_revision)))) = durable {
+            if binding != reservation.binding {
+                return Err(BrokerFault::Uncertain);
+            }
+            let mut response = replay_result(&receipt, request_hash)?;
+            response.replayed = false;
+            state.store_revision = store_revision;
+            state
+                .records
+                .entry(request.workload_id.clone())
+                .or_insert_with(|| Record {
+                    binding,
+                    desired: WorkloadGetDesired {
+                        id: request.workload_id.clone(),
+                        revision,
+                        backend: WorkloadBackend::NativeProcess,
+                        phase,
+                        artifact_digest: request.artifact_digest.clone(),
+                        requirements: WorkloadRequirements::default(),
+                        admission_reservation_id: None,
+                    },
+                    process_group: None,
+                    observation: PersistedObservation::Lost,
+                    transient_phase: None,
+                });
+            state.replay.insert(
+                key.clone(),
+                ReplayReceipt {
+                    request_hash,
+                    response,
+                },
+            );
+            remove_reservation(&mut state, &reservation);
+        } else if is_durable {
+            // No receipt means the transaction did not commit. The failed
+            // call has returned and dropped its staged job handles.
+            remove_reservation(&mut state, &reservation);
+        } else if let Some((record_binding, revision)) = state
+            .records
+            .get(&request.workload_id)
+            .map(|record| (record.binding.clone(), record.desired.revision))
+        {
+            if record_binding != reservation.binding {
+                return Err(BrokerFault::Uncertain);
+            }
+            let response = mutation_response(state.store_revision, revision, false);
+            state.replay.insert(
+                key.clone(),
+                ReplayReceipt {
+                    request_hash,
+                    response,
+                },
+            );
+            remove_reservation(&mut state, &reservation);
+        } else {
+            remove_reservation(&mut state, &reservation);
+        }
+        drop(state);
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn release_reservation(&self, reservation: &Reservation, keep_stopping: bool) {
+        if let Ok(mut state) = self.state.lock() {
+            remove_reservation(&mut state, reservation);
+            if !keep_stopping {
+                if let Some(record) = state.records.get_mut(&reservation.workload_id) {
+                    if record.transient_phase == Some(WorkloadObservedPhase::Stopping) {
+                        record.transient_phase = None;
+                    }
+                }
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    fn run_submit(
+        &self,
+        reservation: &Reservation,
+        request: &WorkloadSubmitRequest,
+    ) -> Result<WorkloadMutationResponse, BrokerFault> {
+        let launch = self
+            .registry
+            .entries
+            .get(&request.artifact_digest)
+            .ok_or(BrokerFault::Denied)?;
+        #[cfg(test)]
+        let image_gate = self.test_hooks.image_gate.lock().unwrap().clone();
+        // Hashing, process creation and job assignment run without State or
+        // SQLite locks. The process remains suspended until after commit.
+        let _verified_image = verify_image_digest(
+            launch,
+            &request.artifact_digest,
+            #[cfg(test)]
+            image_gate.as_deref(),
+        )?;
+        let staged = create_contained_suspended(launch)?;
+        #[cfg(test)]
+        self.test_hooks
+            .launch_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (group, thread) = staged.into_process_group();
+
+        let commit = if let Some(connection) = &self.journal {
+            let path = self
+                .journal_path
+                .as_deref()
+                .ok_or(BrokerFault::Unavailable)?;
+            validate_workload_journal_path(path)?;
+            let result = {
+                let mut connection = connection.lock().map_err(|_| BrokerFault::Unavailable)?;
+                commit_durable_submit(&mut connection, reservation, request)
+            };
+            result
+        } else {
+            commit_memory_submit(&self.state, reservation, request)
+        };
+        let response = match commit {
+            Ok(SubmitCommit::Committed(response)) => response,
+            Ok(SubmitCommit::Replay(response)) => {
+                drop(thread);
+                terminate_process_tree(&group, std::time::Duration::from_secs(30))?;
+                return Ok(WorkloadMutationResponse {
+                    replayed: true,
+                    ..response
+                });
+            }
+            Err(error) => {
+                drop(thread);
+                return Err(
+                    if terminate_process_tree(&group, std::time::Duration::from_secs(30)).is_err() {
+                        BrokerFault::Uncertain
+                    } else {
+                        error
+                    },
+                );
+            }
+        };
+
+        #[cfg(test)]
+        if self
+            .test_hooks
+            .fail_after_submit_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            // Simulate losing the in-memory publication result after the
+            // durable receipt committed. Dropping the suspended job kills it.
+            return Err(BrokerFault::Uncertain);
+        }
+
+        #[cfg(test)]
+        let submit_commit_gate = self.test_hooks.submit_commit_gate.lock().unwrap().clone();
+        #[cfg(test)]
+        if let Some(gate) = submit_commit_gate {
+            gate.block();
+        }
+
+        publish_submit_record(&self.state, reservation, request, group.clone(), &response)?;
+        let resumed = resume_thread(thread);
+        let (observation, retain_group) = if resumed {
+            (PersistedObservation::Active, true)
+        } else if terminate_process_tree(&group, std::time::Duration::from_secs(30)).is_ok() {
+            (PersistedObservation::Failed, false)
+        } else {
+            (PersistedObservation::Failed, true)
+        };
+        finalize_submit_record(
+            &self.state,
+            reservation,
+            observation,
+            retain_group.then_some(group),
+            &response,
+        )?;
+        self.changed.notify_all();
+        Ok(response)
+    }
+
+    fn run_stop(
+        &self,
+        reservation: &Reservation,
+        request: &WorkloadStopRequest,
+    ) -> Result<WorkloadMutationResponse, BrokerFault> {
+        let (group, previous_observation, current_revision) = {
+            let state = self.state.lock().map_err(|_| BrokerFault::Unavailable)?;
+            let record = state
+                .records
+                .get(&request.workload_id)
+                .ok_or(BrokerFault::NotFound)?;
+            if record.binding != reservation.binding
+                || record.desired.revision != request.expected_workload_revision
+            {
+                return Err(BrokerFault::Conflict);
+            }
+            (
+                record.process_group.clone(),
+                record.observation,
+                record.desired.revision,
+            )
+        };
+        #[cfg(test)]
+        let stop_gate = self.test_hooks.stop_gate.lock().unwrap().clone();
+        #[cfg(test)]
+        if let Some(gate) = stop_gate {
+            gate.block();
+        }
+        let next_observation = if let Some(group) = &group {
+            terminate_process_tree(group, std::time::Duration::from_secs(30))?;
+            PersistedObservation::Stopped
+        } else if previous_observation == PersistedObservation::Lost {
+            PersistedObservation::Lost
+        } else if previous_observation == PersistedObservation::Failed
+            || previous_observation == PersistedObservation::Stopped
+        {
+            PersistedObservation::Stopped
+        } else {
+            return Err(BrokerFault::Uncertain);
+        };
+
+        let commit = if let Some(connection) = &self.journal {
+            let path = self
+                .journal_path
+                .as_deref()
+                .ok_or(BrokerFault::Unavailable)?;
+            validate_workload_journal_path(path)?;
+            let mut connection = connection.lock().map_err(|_| BrokerFault::Unavailable)?;
+            commit_durable_stop(
+                &mut connection,
+                reservation,
+                request,
+                current_revision,
+                next_observation,
+            )?
+        } else {
+            commit_memory_stop(&self.state, reservation, request, next_observation)?
+        };
+        let retired_group = finalize_stop_record(
+            &self.state,
+            reservation,
+            request,
+            commit.clone(),
+            next_observation,
+        )?;
+        self.changed.notify_all();
+        drop(retired_group);
+        Ok(commit.response.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+enum SubmitCommit {
+    Committed(WorkloadMutationResponse),
+    Replay(WorkloadMutationResponse),
+}
+
+#[derive(Debug, Clone)]
+struct StopCommit {
+    response: WorkloadMutationResponse,
+}
+
+fn ensure_reservation_capacity(state: &State, new_record: bool) -> Result<(), BrokerFault> {
+    if (new_record && state.records.len() >= WORKLOAD_SQLITE_MAX_RECORDS as usize)
+        || state.replay.len() + state.reservations.len() >= WORKLOAD_SQLITE_MAX_RECEIPTS as usize
+    {
+        return Err(BrokerFault::ResourceExhausted);
+    }
+    Ok(())
+}
+
+fn next_reservation_token(state: &mut State) -> Result<u64, BrokerFault> {
+    state.next_reservation = state
+        .next_reservation
+        .checked_add(1)
+        .ok_or(BrokerFault::Unavailable)?;
+    Ok(state.next_reservation)
+}
+
+fn remove_reservation(state: &mut State, reservation: &Reservation) {
+    let key = state
+        .reservations
+        .iter()
+        .find_map(|(key, value)| (value.token == reservation.token).then(|| key.clone()));
+    if let Some(key) = key {
+        state.reservations.remove(&key);
+        if state.reserved_workloads.get(&reservation.workload_id) == Some(&key) {
+            state.reserved_workloads.remove(&reservation.workload_id);
+        }
+    }
+}
+
+fn commit_durable_submit(
+    connection: &mut Connection,
+    reservation: &Reservation,
+    request: &WorkloadSubmitRequest,
+) -> Result<SubmitCommit, BrokerFault> {
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_journal_sqlite_error)?;
+    if let Some(replay) = read_replay(&tx, &reservation.key)? {
+        return Ok(SubmitCommit::Replay(replay_result(
+            &replay,
+            reservation.request_hash,
+        )?));
+    }
+    let store = read_store_revision(&tx)?;
+    if store != request.expected_store_revision {
+        return Err(BrokerFault::Conflict);
+    }
+    ensure_journal_capacity(&tx, true)?;
+    let next = store
+        .checked_add(1)
+        .filter(|v| *v <= i64::MAX as u64)
+        .ok_or(BrokerFault::Unavailable)?;
+    let response = mutation_response(next, 1, false);
+    tx.execute("INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id) VALUES(?1,?2,?3,?4,1,'native_process',?5,'running','active',NULL,NULL)", params![request.workload_id,reservation.binding.owner,reservation.binding.app_instance,reservation.binding.session,request.artifact_digest]).map_err(map_journal_sqlite_error)?;
+    tx.execute(
+        "UPDATE workload_meta SET store_revision=?1 WHERE singleton=1",
+        [next as i64],
+    )
+    .map_err(|_| BrokerFault::Uncertain)?;
+    let key = reservation_key(reservation)?;
+    insert_replay(&tx, &key, "submit", reservation.request_hash, &response)?;
+    tx.commit().map_err(map_journal_sqlite_error)?;
+    Ok(SubmitCommit::Committed(response))
+}
+
+fn reservation_key(reservation: &Reservation) -> Result<ReplayKey, BrokerFault> {
+    Ok(reservation.key.clone())
+}
+
+fn commit_memory_submit(
+    state: &Arc<Mutex<State>>,
+    reservation: &Reservation,
+    request: &WorkloadSubmitRequest,
+) -> Result<SubmitCommit, BrokerFault> {
+    let mut state = state.lock().map_err(|_| BrokerFault::Unavailable)?;
+    if state
+        .reservations
+        .values()
+        .all(|r| r.token != reservation.token)
+    {
+        return Err(BrokerFault::Uncertain);
+    }
+    if state.store_revision != request.expected_store_revision {
+        return Err(BrokerFault::Conflict);
+    }
+    let store = state
+        .store_revision
+        .checked_add(1)
+        .ok_or(BrokerFault::Unavailable)?;
+    let response = mutation_response(store, 1, false);
+    // Reserve the global revision at the commit point. A later publication
+    // installs the record, but another mutation must not commit this revision.
+    state.store_revision = store;
+    Ok(SubmitCommit::Committed(response))
+}
+
+fn publish_submit_record(
+    state: &Arc<Mutex<State>>,
+    reservation: &Reservation,
+    request: &WorkloadSubmitRequest,
+    group: Arc<ProcessGroup>,
+    response: &WorkloadMutationResponse,
+) -> Result<(), BrokerFault> {
+    let mut state = state.lock().map_err(|_| BrokerFault::Unavailable)?;
+    if state
+        .reservations
+        .values()
+        .all(|r| r.token != reservation.token)
+    {
+        return Err(BrokerFault::Uncertain);
+    }
+    if state.records.contains_key(&request.workload_id) {
+        return Err(BrokerFault::Uncertain);
+    }
+    let desired = reservation.desired.clone().ok_or(BrokerFault::Uncertain)?;
+    state.store_revision = state.store_revision.max(response.store_revision);
+    state.records.insert(
+        request.workload_id.clone(),
+        Record {
+            binding: reservation.binding.clone(),
+            desired,
+            process_group: Some(group),
+            observation: PersistedObservation::Active,
+            transient_phase: Some(WorkloadObservedPhase::Starting),
+        },
+    );
+    state.replay.insert(
+        reservation.key.clone(),
+        ReplayReceipt {
+            request_hash: reservation.request_hash,
+            response: response.clone(),
+        },
+    );
+    Ok(())
+}
+
+fn finalize_submit_record(
+    state: &Arc<Mutex<State>>,
+    reservation: &Reservation,
+    observation: PersistedObservation,
+    group: Option<Arc<ProcessGroup>>,
+    response: &WorkloadMutationResponse,
+) -> Result<(), BrokerFault> {
+    let mut state = state.lock().map_err(|_| BrokerFault::Unavailable)?;
+    let record = state
+        .records
+        .get_mut(&reservation.workload_id)
+        .ok_or(BrokerFault::Uncertain)?;
+    record.observation = observation;
+    record.process_group = group;
+    record.transient_phase = None;
+    state.replay.insert(
+        reservation.key.clone(),
+        ReplayReceipt {
+            request_hash: reservation.request_hash,
+            response: response.clone(),
+        },
+    );
+    remove_reservation(&mut state, reservation);
+    Ok(())
+}
+
+fn commit_memory_stop(
+    state: &Arc<Mutex<State>>,
+    reservation: &Reservation,
+    request: &WorkloadStopRequest,
+    observation: PersistedObservation,
+) -> Result<StopCommit, BrokerFault> {
+    let mut state = state.lock().map_err(|_| BrokerFault::Unavailable)?;
+    if state
+        .reservations
+        .values()
+        .all(|r| r.token != reservation.token)
+    {
+        return Err(BrokerFault::Uncertain);
+    }
+    let revision = state
+        .records
+        .get(&request.workload_id)
+        .ok_or(BrokerFault::NotFound)?
+        .desired
+        .revision
+        .checked_add(1)
+        .ok_or(BrokerFault::Unavailable)?;
+    let store = state
+        .store_revision
+        .checked_add(1)
+        .ok_or(BrokerFault::Unavailable)?;
+    let response = mutation_response(store, revision, false);
+    state.store_revision = store;
+    let _ = observation;
+    Ok(StopCommit { response })
+}
+
+fn commit_durable_stop(
+    connection: &mut Connection,
+    reservation: &Reservation,
+    request: &WorkloadStopRequest,
+    current_revision: u64,
+    observation: PersistedObservation,
+) -> Result<StopCommit, BrokerFault> {
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_journal_sqlite_error)?;
+    if let Some(replay) = read_replay(&tx, &reservation.key)? {
+        return Ok(StopCommit {
+            response: replay_result(&replay, reservation.request_hash)?,
+        });
+    }
+    let (binding, revision, _, _) = read_record_revision(&tx, &request.workload_id)?;
+    if binding != reservation.binding {
+        return Err(BrokerFault::NotFound);
+    }
+    if revision != current_revision || revision != request.expected_workload_revision {
+        return Err(BrokerFault::Conflict);
+    }
+    let store = read_store_revision(&tx)?;
+    let next_store = store
+        .checked_add(1)
+        .filter(|v| *v <= i64::MAX as u64)
+        .ok_or(BrokerFault::Unavailable)?;
+    let next_revision = revision
+        .checked_add(1)
+        .filter(|v| *v <= i64::MAX as u64)
+        .ok_or(BrokerFault::Unavailable)?;
+    ensure_journal_capacity(&tx, false)?;
+    let response = mutation_response(next_store, next_revision, false);
+    tx.execute("UPDATE workload_records SET workload_revision=?1,desired_phase='stopped',observation=?2,failure=NULL WHERE workload_id=?3", params![next_revision as i64, observation.as_str(), request.workload_id]).map_err(|_| BrokerFault::Uncertain)?;
+    tx.execute(
+        "UPDATE workload_meta SET store_revision=?1 WHERE singleton=1",
+        [next_store as i64],
+    )
+    .map_err(|_| BrokerFault::Uncertain)?;
+    insert_replay(
+        &tx,
+        &reservation_key(reservation)?,
+        "stop",
+        reservation.request_hash,
+        &response,
+    )
+    .map_err(|_| BrokerFault::Uncertain)?;
+    tx.commit().map_err(|_| BrokerFault::Uncertain)?;
+    Ok(StopCommit { response })
+}
+
+fn finalize_stop_record(
+    state: &Arc<Mutex<State>>,
+    reservation: &Reservation,
+    request: &WorkloadStopRequest,
+    commit: StopCommit,
+    observation: PersistedObservation,
+) -> Result<Option<Arc<ProcessGroup>>, BrokerFault> {
+    let mut state = state.lock().map_err(|_| BrokerFault::Unavailable)?;
+    state.store_revision = state.store_revision.max(commit.response.store_revision);
+    let old = {
+        let record = state
+            .records
+            .get_mut(&request.workload_id)
+            .ok_or(BrokerFault::NotFound)?;
+        record.desired.revision = commit.response.workload_revision;
+        record.desired.phase = WorkloadDesiredPhase::Stopped;
+        record.observation = observation;
+        record.transient_phase = None;
+        record.process_group.take()
+    };
+    state.replay.insert(
+        reservation.key.clone(),
+        ReplayReceipt {
+            request_hash: reservation.request_hash,
+            response: commit.response.clone(),
+        },
+    );
+    remove_reservation(&mut state, reservation);
+    Ok(old)
+}
+
+fn resume_thread(thread: Option<OwnedHandle>) -> bool {
+    let Some(thread) = thread else { return false };
+    let previous = unsafe { ResumeThread(thread.0) };
+    previous == 1
+}
+
+fn observe_parts(
+    observation: PersistedObservation,
+    group: Option<&ProcessGroup>,
+) -> Result<(WorkloadObservedPhase, Option<WorkloadFailureCode>), BrokerFault> {
+    match observation {
+        PersistedObservation::Lost => Ok((WorkloadObservedPhase::Lost, None)),
+        PersistedObservation::Failed => Ok((
+            WorkloadObservedPhase::Failed,
+            Some(WorkloadFailureCode::StartFailed),
+        )),
+        PersistedObservation::Stopped => Ok((WorkloadObservedPhase::Stopped, None)),
+        PersistedObservation::Active => {
+            let group = group.ok_or(BrokerFault::Uncertain)?;
+            if job_active_processes(group.job.0)? == 0 {
+                Ok((
+                    WorkloadObservedPhase::Stopped,
+                    Some(WorkloadFailureCode::ProcessExited),
+                ))
+            } else {
+                Ok((WorkloadObservedPhase::Running, None))
+            }
+        }
+    }
+}
+
+fn terminate_process_tree(
+    group: &ProcessGroup,
+    timeout: std::time::Duration,
+) -> Result<(), BrokerFault> {
+    let deadline = std::time::Instant::now() + timeout;
+    if job_active_processes(group.job.0)? > 0 && unsafe { TerminateJobObject(group.job.0, 1) } == 0
+    {
+        return Err(last_error());
+    }
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(BrokerFault::Uncertain);
+        }
+        let millis = remaining.as_millis().min(u32::MAX as u128) as u32;
+        match unsafe { WaitForSingleObject(group.process.0, millis) } {
+            WAIT_OBJECT_0 => {
+                return wait_for_job_empty(
+                    group.job.0,
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                )
+            }
+            WAIT_TIMEOUT => return Err(BrokerFault::Uncertain),
+            _ => return Err(last_error()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestHooks {
+    image_gate: Mutex<Option<Arc<TestGate>>>,
+    submit_commit_gate: Mutex<Option<Arc<TestGate>>>,
+    stop_gate: Mutex<Option<Arc<TestGate>>>,
+    launch_count: std::sync::atomic::AtomicUsize,
+    fail_after_submit_commit: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestGate {
+    state: Mutex<(usize, bool)>,
+    changed: Condvar,
+}
+
+#[cfg(test)]
+impl TestGate {
+    fn block(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
+    fn wait_entered(&self, timeout: std::time::Duration) -> bool {
+        self.wait_entered_count(1, timeout)
+    }
+
+    fn wait_entered_count(&self, count: usize, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap();
+        while state.0 < count {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, result) = self.changed.wait_timeout(state, remaining).unwrap();
+            state = next;
+            if result.timed_out() && state.0 < count {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.1 = true;
+        self.changed.notify_all();
     }
 }
 
@@ -447,9 +1320,9 @@ fn load_workload_state(connection: &mut Connection) -> Result<State, BrokerFault
                 requirements: WorkloadRequirements::default(),
                 admission_reservation_id: admission,
             },
-            process: None,
-            job: None,
+            process_group: None,
             observation,
+            transient_phase: None,
         };
         if state.records.insert(id, record).is_some() {
             return Err(BrokerFault::Unavailable);
@@ -589,17 +1462,41 @@ struct State {
     store_revision: u64,
     records: BTreeMap<String, Record>,
     replay: BTreeMap<ReplayKey, ReplayReceipt>,
-    journal: Option<Arc<Mutex<Connection>>>,
-    journal_path: Option<PathBuf>,
-    _open_lock: Option<std::fs::File>,
+    reservations: BTreeMap<ReplayKey, Reservation>,
+    reserved_workloads: BTreeMap<String, ReplayKey>,
+    next_reservation: u64,
 }
 
 struct Record {
     binding: Binding,
     desired: WorkloadGetDesired,
-    process: Option<OwnedHandle>,
-    job: Option<OwnedHandle>,
+    process_group: Option<Arc<ProcessGroup>>,
     observation: PersistedObservation,
+    transient_phase: Option<WorkloadObservedPhase>,
+}
+
+struct GetSnapshot {
+    desired: WorkloadGetDesired,
+    observation: PersistedObservation,
+    transient_phase: Option<WorkloadObservedPhase>,
+    process_group: Option<Arc<ProcessGroup>>,
+}
+
+enum ReservationDecision {
+    Replay(WorkloadMutationResponse),
+    Acquired(Reservation),
+}
+
+#[derive(Clone)]
+struct Reservation {
+    token: u64,
+    key: ReplayKey,
+    request_hash: [u8; 32],
+    workload_id: String,
+    binding: Binding,
+    phase: WorkloadObservedPhase,
+    desired: Option<WorkloadGetDesired>,
+    uncertain: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -633,6 +1530,11 @@ impl PersistedObservation {
 
 struct OwnedHandle(HANDLE);
 
+struct ProcessGroup {
+    process: OwnedHandle,
+    job: OwnedHandle,
+}
+
 struct StagedChild {
     process: Option<OwnedHandle>,
     thread: Option<OwnedHandle>,
@@ -640,9 +1542,12 @@ struct StagedChild {
 }
 
 impl StagedChild {
-    fn into_process_handles(mut self) -> (OwnedHandle, OwnedHandle) {
-        self.thread.take();
-        (self.process.take().unwrap(), self.job.take().unwrap())
+    fn into_process_group(mut self) -> (Arc<ProcessGroup>, Option<OwnedHandle>) {
+        let group = Arc::new(ProcessGroup {
+            process: self.process.take().unwrap(),
+            job: self.job.take().unwrap(),
+        });
+        (group, self.thread.take())
     }
 }
 
@@ -657,6 +1562,9 @@ impl Drop for OwnedHandle {
 // Windows HANDLE values are process-global kernel object handles and are safe
 // to move between threads as long as ownership remains unique.
 unsafe impl Send for OwnedHandle {}
+// HANDLE APIs used here are thread-safe. Arc ownership ensures CloseHandle
+// cannot race a query or termination call through another snapshot.
+unsafe impl Sync for OwnedHandle {}
 
 impl WorkloadGetProvider for WindowsWorkloadProcessManager {
     fn get(
@@ -666,22 +1574,47 @@ impl WorkloadGetProvider for WindowsWorkloadProcessManager {
     ) -> Result<WorkloadGetResponse, BrokerFault> {
         let binding = Binding::try_from(session)?;
         let state = self.state.lock().map_err(|_| BrokerFault::Unavailable)?;
-        let record = state
-            .records
-            .get(workload_id)
-            .ok_or(BrokerFault::NotFound)?;
-        if record.binding != binding {
+        let store_revision = state.store_revision;
+        let snapshot = if let Some(record) = state.records.get(workload_id) {
+            if record.binding != binding {
+                return Err(BrokerFault::NotFound);
+            }
+            GetSnapshot {
+                desired: record.desired.clone(),
+                observation: record.observation,
+                transient_phase: record.transient_phase,
+                process_group: record.process_group.clone(),
+            }
+        } else if let Some(key) = state.reserved_workloads.get(workload_id) {
+            let reservation = state.reservations.get(key).ok_or(BrokerFault::Uncertain)?;
+            if reservation.binding != binding {
+                return Err(BrokerFault::NotFound);
+            }
+            let desired = reservation.desired.clone().ok_or(BrokerFault::NotFound)?;
+            GetSnapshot {
+                desired,
+                observation: PersistedObservation::Active,
+                transient_phase: Some(reservation.phase),
+                process_group: None,
+            }
+        } else {
             return Err(BrokerFault::NotFound);
-        }
-        let (phase, failure) = observe(record)?;
+        };
+        drop(state);
+        let (phase, failure) = if let Some(phase) = snapshot.transient_phase {
+            (phase, None)
+        } else {
+            observe_parts(snapshot.observation, snapshot.process_group.as_deref())?
+        };
+        let applied_revision = (phase == WorkloadObservedPhase::Running
+            && snapshot.desired.phase == WorkloadDesiredPhase::Running)
+            .then_some(snapshot.desired.revision);
         Ok(WorkloadGetResponse {
-            store_revision: state.store_revision,
-            desired: record.desired.clone(),
+            store_revision,
+            desired: snapshot.desired,
             observed: WorkloadGetObserved {
                 phase,
-                applied_revision: (phase == WorkloadObservedPhase::Running
-                    && record.desired.phase == WorkloadDesiredPhase::Running)
-                    .then_some(record.desired.revision),
+                applied_revision,
                 failure,
             },
         })
@@ -701,102 +1634,26 @@ impl WorkloadSubmitProvider for WindowsWorkloadProcessManager {
         let binding = Binding::try_from(session)?;
         let key = replay_key(binding.clone(), request_id)?;
         let hash = request_hash("submit", request)?;
-        let mut state = self.state.lock().map_err(|_| BrokerFault::Unavailable)?;
-        if let Some(journal) = state.journal.clone() {
-            let path = state.journal_path.clone().ok_or(BrokerFault::Unavailable)?;
-            validate_workload_journal_path(&path)?;
-            let mut connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
-            let (response, record, replayed) = durable_submit(
-                &mut connection,
-                &self.registry,
-                &binding,
-                &key,
-                hash,
-                request,
-                true,
-            )?;
-            state.store_revision = state.store_revision.max(response.store_revision);
-            if let Some(record) = record {
-                state.records.insert(request.workload_id.clone(), record);
+        let reservation = match self.reserve_submit(binding, key, hash, request)? {
+            ReservationDecision::Replay(response) => return Ok(response),
+            ReservationDecision::Acquired(reservation) => reservation,
+        };
+        match self.run_submit(&reservation, request) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                if error == BrokerFault::Uncertain {
+                    if let Ok(mut state) = self.state.lock() {
+                        if let Some(in_flight) = state.reservations.get_mut(&reservation.key) {
+                            in_flight.uncertain = true;
+                        }
+                    }
+                    self.changed.notify_all();
+                } else {
+                    self.release_reservation(&reservation, false);
+                }
+                Err(error)
             }
-            state.replay.insert(
-                key,
-                ReplayReceipt {
-                    request_hash: hash,
-                    response: response.clone(),
-                },
-            );
-            validate_workload_journal_path(&path)?;
-            return Ok(WorkloadMutationResponse {
-                replayed,
-                ..response
-            });
         }
-        if let Some(replay) = state.replay.get(&key) {
-            return replay_result(replay, hash);
-        }
-        if request.expected_store_revision != state.store_revision {
-            return Err(BrokerFault::Conflict);
-        }
-        if let Some(existing) = state.records.get(&request.workload_id) {
-            return Err(if existing.binding == binding {
-                BrokerFault::Conflict
-            } else {
-                BrokerFault::NotFound
-            });
-        }
-        let store_revision = state
-            .store_revision
-            .checked_add(1)
-            .ok_or(BrokerFault::Unavailable)?;
-        let launch = self
-            .registry
-            .entries
-            .get(&request.artifact_digest)
-            .ok_or(BrokerFault::Denied)?;
-        // Keep a read handle open with write/delete sharing denied through
-        // CreateProcessW to reduce path replacement races. CreateProcessW
-        // accepts a path, not this file handle, so Windows does not provide a
-        // cryptographic guarantee that it loads these exact hashed bytes.
-        let _verified_image = verify_image_digest(launch, &request.artifact_digest)?;
-        let mut staged = create_contained_suspended(launch)?;
-        let workload_revision = 1;
-        let response = mutation_response(store_revision, workload_revision, false);
-        state.store_revision = store_revision;
-        state.records.insert(
-            request.workload_id.clone(),
-            Record {
-                binding,
-                desired: WorkloadGetDesired {
-                    id: request.workload_id.clone(),
-                    revision: workload_revision,
-                    backend: WorkloadBackend::NativeProcess,
-                    phase: WorkloadDesiredPhase::Running,
-                    artifact_digest: request.artifact_digest.clone(),
-                    requirements: WorkloadRequirements::default(),
-                    admission_reservation_id: None,
-                },
-                process: None,
-                job: None,
-                observation: PersistedObservation::Active,
-            },
-        );
-        state.replay.insert(
-            key,
-            ReplayReceipt {
-                request_hash: hash,
-                response: response.clone(),
-            },
-        );
-        let resumed = resume_staged(&mut staged);
-        let (process, job) = staged.into_process_handles();
-        let record = state.records.get_mut(&request.workload_id).unwrap();
-        record.process = Some(process);
-        record.job = Some(job);
-        if !resumed {
-            record.observation = PersistedObservation::Failed;
-        }
-        Ok(response)
     }
 }
 
@@ -810,339 +1667,20 @@ impl WorkloadStopProvider for WindowsWorkloadProcessManager {
         let binding = Binding::try_from(session)?;
         let key = replay_key(binding.clone(), request_id)?;
         let hash = request_hash("stop", request)?;
-        let mut state = self.state.lock().map_err(|_| BrokerFault::Unavailable)?;
-        if let Some(journal) = state.journal.clone() {
-            let path = state.journal_path.clone().ok_or(BrokerFault::Unavailable)?;
-            validate_workload_journal_path(&path)?;
-            let mut connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
-            let (response, replayed, current_store, current_workload, desired_phase, observation) =
-                durable_stop(
-                    &mut connection,
-                    &binding,
-                    &key,
-                    hash,
-                    request,
-                    &mut state.records,
-                )?;
-            if let Some(record) = state.records.get_mut(&request.workload_id) {
-                record.desired.phase = desired_phase;
-                record.desired.revision = current_workload;
-                record.observation = observation;
-            }
-            state.store_revision = current_store;
-            state.replay.insert(
-                key,
-                ReplayReceipt {
-                    request_hash: hash,
-                    response: response.clone(),
-                },
-            );
-            validate_workload_journal_path(&path)?;
-            return Ok(WorkloadMutationResponse {
-                replayed,
-                ..response
-            });
-        }
-        if let Some(replay) = state.replay.get(&key) {
-            return replay_result(replay, hash);
-        }
-        let next_store_revision = state
-            .store_revision
-            .checked_add(1)
-            .ok_or(BrokerFault::Unavailable)?;
-        let current = state
-            .records
-            .get(&request.workload_id)
-            .ok_or(BrokerFault::NotFound)?;
-        if current.binding != binding {
-            return Err(BrokerFault::NotFound);
-        }
-        if current.desired.revision != request.expected_workload_revision {
-            return Err(BrokerFault::Conflict);
-        }
-        let next_workload_revision = current
-            .desired
-            .revision
-            .checked_add(1)
-            .ok_or(BrokerFault::Unavailable)?;
-        let record = state
-            .records
-            .get_mut(&request.workload_id)
-            .ok_or(BrokerFault::NotFound)?;
-        let next_observation = match record.observation {
-            PersistedObservation::Lost => PersistedObservation::Lost,
-            _ => {
-                let job = record.job.as_ref().ok_or(BrokerFault::Uncertain)?;
-                let process = record.process.as_ref().ok_or(BrokerFault::Uncertain)?;
-                if job_active_processes(job.0)? != 0 {
-                    if unsafe { TerminateJobObject(job.0, 1) } == 0 {
-                        return Err(BrokerFault::Unavailable);
-                    }
-                    if unsafe { WaitForSingleObject(process.0, INFINITE) } != WAIT_OBJECT_0 {
-                        return Err(BrokerFault::Uncertain);
-                    }
-                    wait_for_job_empty(job.0, std::time::Duration::from_secs(30))?;
-                }
-                PersistedObservation::Stopped
-            }
+        let reservation = match self.reserve_stop(binding, key, hash, request)? {
+            ReservationDecision::Replay(response) => return Ok(response),
+            ReservationDecision::Acquired(reservation) => reservation,
         };
-        record.desired.revision = next_workload_revision;
-        record.desired.phase = WorkloadDesiredPhase::Stopped;
-        record.observation = next_observation;
-        let response = mutation_response(next_store_revision, next_workload_revision, false);
-        state.store_revision = next_store_revision;
-        state.replay.insert(
-            key,
-            ReplayReceipt {
-                request_hash: hash,
-                response: response.clone(),
-            },
-        );
-        Ok(response)
-    }
-}
-
-fn durable_submit(
-    connection: &mut Connection,
-    registry: &NativeProcessLaunchRegistry,
-    binding: &Binding,
-    key: &ReplayKey,
-    request_hash: [u8; 32],
-    request: &WorkloadSubmitRequest,
-    resume_process: bool,
-) -> Result<(WorkloadMutationResponse, Option<Record>, bool), BrokerFault> {
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_journal_sqlite_error)?;
-    if let Some(replay) = read_replay(&transaction, key)? {
-        let response = replay_result(&replay, request_hash)?;
-        return Ok((response, None, true));
-    }
-    let store_revision = read_store_revision(&transaction)?;
-    if request.expected_store_revision != store_revision {
-        return Err(BrokerFault::Conflict);
-    }
-    let existing = transaction
-        .query_row(
-            "SELECT owner,app_instance,session_id FROM workload_records WHERE workload_id=?1",
-            [&request.workload_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(map_journal_sqlite_error)?;
-    if let Some((owner, app_instance, session_id)) = existing {
-        return Err(
-            if owner == binding.owner
-                && app_instance == binding.app_instance
-                && session_id == binding.session
-            {
-                BrokerFault::Conflict
-            } else {
-                BrokerFault::NotFound
-            },
-        );
-    }
-    ensure_journal_capacity(&transaction, true)?;
-    let next_store_revision = store_revision
-        .checked_add(1)
-        .filter(|revision| *revision <= i64::MAX as u64)
-        .ok_or(BrokerFault::Unavailable)?;
-    let launch = registry
-        .entries
-        .get(&request.artifact_digest)
-        .ok_or(BrokerFault::Denied)?;
-    // Create suspended and assign before the durable commit. Closing this
-    // job kills the child if any journal write or commit fails.
-    let _verified_image = verify_image_digest(launch, &request.artifact_digest)?;
-    let mut staged = create_contained_suspended(launch)?;
-    let workload_revision = 1;
-    let response = mutation_response(next_store_revision, workload_revision, false);
-    let write_result = (|| {
-        transaction
-            .execute(
-                "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id) VALUES(?1,?2,?3,?4,?5,'native_process',?6,'running','active',NULL,NULL)",
-                params![
-                    request.workload_id,
-                    binding.owner,
-                    binding.app_instance,
-                    binding.session,
-                    workload_revision as i64,
-                    request.artifact_digest,
-                ],
-            )
-            .map_err(map_journal_sqlite_error)?;
-        transaction
-            .execute(
-                "UPDATE workload_meta SET store_revision=?1 WHERE singleton=1",
-                [next_store_revision as i64],
-            )
-            .map_err(map_journal_sqlite_error)?;
-        insert_replay(&transaction, key, "submit", request_hash, &response)
-    })();
-    if let Err(error) = write_result {
-        return Err(if terminate_staged(&staged).is_err() {
-            BrokerFault::Uncertain
-        } else {
-            error
-        });
-    }
-    if transaction.commit().is_err() {
-        let _ = terminate_staged(&staged);
-        return Err(BrokerFault::Uncertain);
-    }
-
-    let resumed = if resume_process {
-        resume_staged(&mut staged)
-    } else {
-        let _ = terminate_staged(&staged);
-        false
-    };
-    let observation = if resumed {
-        PersistedObservation::Active
-    } else if resume_process {
-        PersistedObservation::Failed
-    } else {
-        PersistedObservation::Lost
-    };
-    if !resumed && resume_process {
-        if let Ok(update) = connection.transaction_with_behavior(TransactionBehavior::Immediate) {
-            let _ = update.execute(
-                "UPDATE workload_records SET observation='failed',failure='start_failed' WHERE workload_id=?1",
-                [&request.workload_id],
-            );
-            let _ = update.commit();
-        }
-    }
-    let (process, job) = staged.into_process_handles();
-    Ok((
-        response,
-        Some(Record {
-            binding: binding.clone(),
-            desired: WorkloadGetDesired {
-                id: request.workload_id.clone(),
-                revision: workload_revision,
-                backend: WorkloadBackend::NativeProcess,
-                phase: WorkloadDesiredPhase::Running,
-                artifact_digest: request.artifact_digest.clone(),
-                requirements: WorkloadRequirements::default(),
-                admission_reservation_id: None,
-            },
-            process: Some(process),
-            job: Some(job),
-            observation,
-        }),
-        false,
-    ))
-}
-
-fn durable_stop(
-    connection: &mut Connection,
-    binding: &Binding,
-    key: &ReplayKey,
-    request_hash: [u8; 32],
-    request: &WorkloadStopRequest,
-    records: &BTreeMap<String, Record>,
-) -> Result<
-    (
-        WorkloadMutationResponse,
-        bool,
-        u64,
-        u64,
-        WorkloadDesiredPhase,
-        PersistedObservation,
-    ),
-    BrokerFault,
-> {
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_journal_sqlite_error)?;
-    if let Some(replay) = read_replay(&transaction, key)? {
-        let response = replay_result(&replay, request_hash)?;
-        let row = read_record_revision(&transaction, &request.workload_id)?;
-        if row.0 != *binding {
-            return Err(BrokerFault::NotFound);
-        }
-        let current_store = read_store_revision(&transaction)?;
-        return Ok((response, true, current_store, row.1, row.2, row.3));
-    }
-    let store_revision = read_store_revision(&transaction)?;
-    let next_store_revision = store_revision
-        .checked_add(1)
-        .filter(|revision| *revision <= i64::MAX as u64)
-        .ok_or(BrokerFault::Unavailable)?;
-    let (stored_binding, current_revision, current_phase, current_observation) =
-        read_record_revision(&transaction, &request.workload_id)?;
-    if stored_binding != *binding {
-        return Err(BrokerFault::NotFound);
-    }
-    if current_revision != request.expected_workload_revision {
-        return Err(BrokerFault::Conflict);
-    }
-    let next_workload_revision = current_revision
-        .checked_add(1)
-        .filter(|revision| *revision <= i64::MAX as u64)
-        .ok_or(BrokerFault::Unavailable)?;
-    ensure_journal_capacity(&transaction, false)?;
-
-    let next_observation = if current_observation == PersistedObservation::Lost {
-        // The previous process was not recoverable after restart. Persist the
-        // stop intent without claiming that an OS process effect occurred.
-        PersistedObservation::Lost
-    } else {
-        let record = records
-            .get(&request.workload_id)
-            .ok_or(BrokerFault::Uncertain)?;
-        if record.binding != *binding || record.desired.revision != current_revision {
-            return Err(BrokerFault::Uncertain);
-        }
-        let job = record.job.as_ref().ok_or(BrokerFault::Uncertain)?;
-        let process = record.process.as_ref().ok_or(BrokerFault::Uncertain)?;
-        if job_active_processes(job.0)? > 0 {
-            if unsafe { TerminateJobObject(job.0, 1) } == 0 {
-                return Err(BrokerFault::Unavailable);
+        match self.run_stop(&reservation, request) {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                // Keep Stopping visible after any uncertain effect or journal
+                // result. A retry can inspect the same job and finish the CAS.
+                self.release_reservation(&reservation, true);
+                Err(error)
             }
-            if unsafe { WaitForSingleObject(process.0, INFINITE) } != WAIT_OBJECT_0 {
-                return Err(BrokerFault::Uncertain);
-            }
-            wait_for_job_empty(job.0, std::time::Duration::from_secs(30))?;
         }
-        PersistedObservation::Stopped
-    };
-    let response = mutation_response(next_store_revision, next_workload_revision, false);
-    transaction
-        .execute(
-            "UPDATE workload_records SET workload_revision=?1,desired_phase='stopped',observation=?2,failure=NULL WHERE workload_id=?3",
-            params![
-                next_workload_revision as i64,
-                next_observation.as_str(),
-                request.workload_id,
-            ],
-        )
-        .map_err(|_| BrokerFault::Uncertain)?;
-    transaction
-        .execute(
-            "UPDATE workload_meta SET store_revision=?1 WHERE singleton=1",
-            [next_store_revision as i64],
-        )
-        .map_err(|_| BrokerFault::Uncertain)?;
-    insert_replay(&transaction, key, "stop", request_hash, &response)
-        .map_err(|_| BrokerFault::Uncertain)?;
-    transaction.commit().map_err(|_| BrokerFault::Uncertain)?;
-    let _ = current_phase;
-    Ok((
-        response,
-        false,
-        next_store_revision,
-        next_workload_revision,
-        WorkloadDesiredPhase::Stopped,
-        next_observation,
-    ))
+    }
 }
 
 fn read_store_revision(connection: &Connection) -> Result<u64, BrokerFault> {
@@ -1274,37 +1812,6 @@ fn insert_replay(
     Ok(())
 }
 
-fn observe(
-    record: &Record,
-) -> Result<(WorkloadObservedPhase, Option<WorkloadFailureCode>), BrokerFault> {
-    match record.observation {
-        PersistedObservation::Lost => return Ok((WorkloadObservedPhase::Lost, None)),
-        PersistedObservation::Failed => {
-            return Ok((
-                WorkloadObservedPhase::Failed,
-                Some(WorkloadFailureCode::StartFailed),
-            ));
-        }
-        PersistedObservation::Stopped => return Ok((WorkloadObservedPhase::Stopped, None)),
-        PersistedObservation::Active => {}
-    }
-    let job = record.job.as_ref().ok_or(BrokerFault::Uncertain)?;
-    let process = record.process.as_ref().ok_or(BrokerFault::Uncertain)?;
-    // A workload is observed stopped only after its entire job tree exits;
-    // the leader can exit while descendants remain active.
-    if job_active_processes(job.0)? == 0 {
-        let mut exit_code = 0;
-        if unsafe { GetExitCodeProcess(process.0, &mut exit_code) } == 0 {
-            return Err(BrokerFault::Unavailable);
-        }
-        return Ok((
-            WorkloadObservedPhase::Stopped,
-            Some(WorkloadFailureCode::ProcessExited),
-        ));
-    }
-    Ok((WorkloadObservedPhase::Running, None))
-}
-
 fn job_active_processes(job: HANDLE) -> Result<u32, BrokerFault> {
     let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
     let queried = unsafe {
@@ -1396,7 +1903,7 @@ fn create_contained_suspended(launch: &NativeProcessLaunch) -> Result<StagedChil
         let error = unsafe { GetLastError() };
         unsafe {
             TerminateProcess(process.0, 1);
-            WaitForSingleObject(process.0, INFINITE);
+            WaitForSingleObject(process.0, 30_000);
         }
         return Err(map_win32_error(error));
     }
@@ -1407,42 +1914,22 @@ fn create_contained_suspended(launch: &NativeProcessLaunch) -> Result<StagedChil
     })
 }
 
-fn resume_staged(staged: &mut StagedChild) -> bool {
-    let thread = staged.thread.take().expect("staged thread handle");
-    let previous_suspend_count = unsafe { ResumeThread(thread.0) };
-    drop(thread);
-    if previous_suspend_count != 1 {
-        let _ = terminate_staged(staged);
-        false
-    } else {
-        true
-    }
-}
-
-fn terminate_staged(staged: &StagedChild) -> Result<(), BrokerFault> {
-    let process = staged.process.as_ref().ok_or(BrokerFault::Uncertain)?;
-    let job = staged.job.as_ref().ok_or(BrokerFault::Uncertain)?;
-    if job_active_processes(job.0)? > 0 && unsafe { TerminateJobObject(job.0, 1) } == 0 {
-        let error = unsafe { GetLastError() };
-        if unsafe { TerminateProcess(process.0, 1) } == 0 {
-            return Err(map_win32_error(error));
-        }
-    }
-    if unsafe { WaitForSingleObject(process.0, INFINITE) } != WAIT_OBJECT_0 {
-        return Err(BrokerFault::Uncertain);
-    }
-    wait_for_job_empty(job.0, std::time::Duration::from_secs(30))
-}
-
 fn verify_image_digest(
     launch: &NativeProcessLaunch,
     expected_digest: &str,
+    #[cfg(test)] gate: Option<&TestGate>,
 ) -> Result<std::fs::File, BrokerFault> {
     let mut file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .open(&launch.image)
         .map_err(|_| BrokerFault::Denied)?;
+    #[cfg(test)]
+    if let Some(gate) = gate {
+        // Pause after opening the image and immediately before reading bytes,
+        // so the responsiveness tests exercise the hashing critical path.
+        gate.block();
+    }
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -1810,7 +2297,7 @@ mod tests {
             .records
             .get("durable-workload")
             .unwrap()
-            .process
+            .process_group
             .is_none();
         assert!(recovered_record, "replay must not create another process");
 
@@ -1881,7 +2368,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_before_resume_cut_recovers_lost_and_replays_without_launch() {
+    fn committed_submit_recovers_lost_and_replays_without_launch() {
         let database = TestDatabase::new();
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
@@ -1893,34 +2380,10 @@ mod tests {
             backend: WorkloadBackend::NativeProcess,
             artifact_digest: digest,
         };
-        let manager =
+        let mut manager =
             WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone()).unwrap();
-        let binding = Binding::try_from(&session).unwrap();
-        let key = replay_key(binding.clone(), "cut-submit").unwrap();
-        let hash = request_hash("submit", &request).unwrap();
-        let journal = manager.state.lock().unwrap().journal.clone().unwrap();
-        let (response, record, replayed) = durable_submit(
-            &mut journal.lock().unwrap(),
-            &registry,
-            &binding,
-            &key,
-            hash,
-            &request,
-            false,
-        )
-        .unwrap();
-        assert!(!replayed);
-        assert_eq!(response.store_revision, 1);
-        let record = record.unwrap();
-        assert_eq!(record.observation, PersistedObservation::Lost);
-        assert_eq!(
-            job_active_processes(record.job.as_ref().unwrap().0).unwrap(),
-            0
-        );
-        drop(record);
-        drop(journal);
+        manager.submit(&session, "cut-submit", &request).unwrap();
         drop(manager);
-
         let mut reopened =
             WindowsWorkloadProcessManager::open_sqlite(&database.path, registry).unwrap();
         assert_eq!(
@@ -1945,8 +2408,58 @@ mod tests {
             .records
             .get("commit-before-resume")
             .unwrap()
-            .process
+            .process_group
             .is_none());
+    }
+
+    #[test]
+    fn uncertain_submit_reconciles_durable_receipt_without_relaunch() {
+        let database = TestDatabase::new();
+        let launch = long_running_launch();
+        let digest = digest_path(&launch.image);
+        let mut manager = WindowsWorkloadProcessManager::open_sqlite(
+            &database.path,
+            NativeProcessLaunchRegistry::new([(digest.clone(), launch)]),
+        )
+        .unwrap();
+        let session = test_session(
+            "owner-uncertain-submit",
+            "app-uncertain-submit",
+            "session-uncertain-submit",
+        );
+        let request = WorkloadSubmitRequest {
+            workload_id: "uncertain-submit".to_owned(),
+            expected_store_revision: 0,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: digest,
+        };
+        manager
+            .test_hooks
+            .fail_after_submit_commit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            manager.submit(&session, "uncertain-submit-id", &request),
+            Err(BrokerFault::Uncertain)
+        );
+        let retry = manager
+            .submit(&session, "uncertain-submit-id", &request)
+            .unwrap();
+        assert!(retry.replayed);
+        assert_eq!(
+            manager
+                .test_hooks
+                .launch_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            manager
+                .get(&session, "uncertain-submit")
+                .unwrap()
+                .observed
+                .phase,
+            WorkloadObservedPhase::Lost
+        );
     }
 
     #[test]
@@ -1983,7 +2496,7 @@ mod tests {
             NativeProcessLaunchRegistry::new([(digest.clone(), launch)]),
         )
         .unwrap();
-        let journal = manager.state.lock().unwrap().journal.clone().unwrap();
+        let journal = manager.journal.as_ref().unwrap().clone();
         journal.lock().unwrap().execute_batch(
             "CREATE TRIGGER reject_workload_insert BEFORE INSERT ON workload_records BEGIN SELECT RAISE(ABORT,'injected submit write failure'); END;"
         ).unwrap();
@@ -2045,7 +2558,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let journal = manager.state.lock().unwrap().journal.clone().unwrap();
+        let journal = manager.journal.as_ref().unwrap().clone();
         journal.lock().unwrap().execute_batch(
             "CREATE TRIGGER reject_stop BEFORE UPDATE OF desired_phase ON workload_records WHEN NEW.desired_phase='stopped' BEGIN SELECT RAISE(ABORT,'injected stop write failure'); END;"
         ).unwrap();
@@ -2063,8 +2576,8 @@ mod tests {
                 .unwrap()
                 .observed
                 .phase,
-            WorkloadObservedPhase::Stopped,
-            "the child was terminated before its stopped state failed to journal"
+            WorkloadObservedPhase::Stopping,
+            "keep uncertain stop intent visible until the retry commits"
         );
         journal
             .lock()
@@ -2216,6 +2729,297 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn blocked_submit_does_not_block_unrelated_get_and_retry_is_single_launch() {
+        let launch = long_running_launch();
+        let digest = digest_path(&launch.image);
+        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
+            digest.clone(),
+            launch,
+        )]));
+        let session = test_session(
+            "owner-concurrency",
+            "app-concurrency",
+            "session-concurrency",
+        );
+        manager
+            .submit(
+                &session,
+                "seed",
+                &WorkloadSubmitRequest {
+                    workload_id: "existing".to_owned(),
+                    expected_store_revision: 0,
+                    backend: WorkloadBackend::NativeProcess,
+                    artifact_digest: digest.clone(),
+                },
+            )
+            .unwrap();
+        let gate = Arc::new(TestGate::default());
+        *manager.test_hooks.image_gate.lock().unwrap() = Some(gate.clone());
+        let request = WorkloadSubmitRequest {
+            workload_id: "concurrent".to_owned(),
+            expected_store_revision: 1,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: digest,
+        };
+        let first_session = session.clone();
+        let mut first_manager = manager.clone();
+        let first_request = request.clone();
+        let first = std::thread::spawn(move || {
+            first_manager.submit(&first_session, "same-id", &first_request)
+        });
+        if !gate.wait_entered(std::time::Duration::from_secs(10)) {
+            gate.release();
+            panic!("submit did not enter image gate");
+        }
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let mut read_manager = manager.clone();
+        let read_session = session.clone();
+        std::thread::spawn(move || {
+            let existing = read_manager.get(&read_session, "existing").unwrap();
+            let starting = read_manager.get(&read_session, "concurrent").unwrap();
+            let _ = read_tx.send((existing.observed.phase, starting.observed.phase));
+        });
+        let phases = match read_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(phases) => phases,
+            Err(error) => {
+                gate.release();
+                panic!("unrelated Gets did not complete during image hash: {error}");
+            }
+        };
+        assert_eq!(phases.0, WorkloadObservedPhase::Running);
+        assert_eq!(phases.1, WorkloadObservedPhase::Starting);
+        assert_eq!(
+            manager.submit(
+                &session,
+                "same-id",
+                &WorkloadSubmitRequest {
+                    artifact_digest: "0".repeat(64),
+                    ..request.clone()
+                }
+            ),
+            Err(BrokerFault::InvalidRequest)
+        );
+        assert_eq!(
+            manager.submit(&session, "different-id", &request),
+            Err(BrokerFault::Conflict)
+        );
+        let second_session = session.clone();
+        let mut second_manager = manager.clone();
+        let second_request = request.clone();
+        let second = std::thread::spawn(move || {
+            second_manager.submit(&second_session, "same-id", &second_request)
+        });
+        gate.release();
+        let first_response = first.join().unwrap().unwrap();
+        let second_response = second.join().unwrap().unwrap();
+        assert_ne!(first_response.replayed, second_response.replayed);
+        assert_eq!(
+            manager
+                .test_hooks
+                .launch_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+    }
+
+    #[test]
+    fn concurrent_memory_submits_compare_and_swap_store_revision() {
+        let launch = long_running_launch();
+        let digest = digest_path(&launch.image);
+        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
+            digest.clone(),
+            launch,
+        )]));
+        let session = test_session("owner-cas", "app-cas", "session-cas");
+        manager
+            .submit(
+                &session,
+                "seed-cas",
+                &WorkloadSubmitRequest {
+                    workload_id: "cas-seed".to_owned(),
+                    expected_store_revision: 0,
+                    backend: WorkloadBackend::NativeProcess,
+                    artifact_digest: digest.clone(),
+                },
+            )
+            .unwrap();
+        let gate = Arc::new(TestGate::default());
+        *manager.test_hooks.image_gate.lock().unwrap() = Some(gate.clone());
+        let make_request = |workload_id: &str| WorkloadSubmitRequest {
+            workload_id: workload_id.to_owned(),
+            expected_store_revision: 1,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: digest.clone(),
+        };
+        let mut first_manager = manager.clone();
+        let first_session = session.clone();
+        let first_request = make_request("cas-first");
+        let first = std::thread::spawn(move || {
+            first_manager.submit(&first_session, "cas-first-request", &first_request)
+        });
+        let mut second_manager = manager.clone();
+        let second_session = session.clone();
+        let second_request = make_request("cas-second");
+        let second = std::thread::spawn(move || {
+            second_manager.submit(&second_session, "cas-second-request", &second_request)
+        });
+        if !gate.wait_entered_count(2, std::time::Duration::from_secs(10)) {
+            gate.release();
+            panic!("both submissions did not reach the pre-hash barrier");
+        }
+        gate.release();
+        let results = [first.join().unwrap(), second.join().unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| **result == Err(BrokerFault::Conflict))
+                .count(),
+            1
+        );
+        let state = manager.state.lock().unwrap();
+        assert_eq!(state.store_revision, 2);
+        assert_eq!(state.records.len(), 2);
+    }
+
+    #[test]
+    fn stop_after_submit_commit_preserves_submit_response_revision_on_replay() {
+        let launch = long_running_launch();
+        let digest = digest_path(&launch.image);
+        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
+            digest.clone(),
+            launch,
+        )]));
+        let session = test_session("owner-revision", "app-revision", "session-revision");
+        manager
+            .submit(
+                &session,
+                "revision-seed",
+                &WorkloadSubmitRequest {
+                    workload_id: "revision-seed".to_owned(),
+                    expected_store_revision: 0,
+                    backend: WorkloadBackend::NativeProcess,
+                    artifact_digest: digest.clone(),
+                },
+            )
+            .unwrap();
+
+        let gate = Arc::new(TestGate::default());
+        *manager.test_hooks.submit_commit_gate.lock().unwrap() = Some(gate.clone());
+        let replay_digest = digest.clone();
+        let mut submit_manager = manager.clone();
+        let submit_session = session.clone();
+        let submit_request = WorkloadSubmitRequest {
+            workload_id: "revision-new".to_owned(),
+            expected_store_revision: 1,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: digest,
+        };
+        let submit = std::thread::spawn(move || {
+            submit_manager.submit(&submit_session, "revision-new-request", &submit_request)
+        });
+        if !gate.wait_entered(std::time::Duration::from_secs(10)) {
+            gate.release();
+            panic!("submit did not reach the post-commit barrier");
+        }
+
+        manager
+            .stop(
+                &session,
+                "revision-stop",
+                &WorkloadStopRequest {
+                    workload_id: "revision-seed".to_owned(),
+                    expected_workload_revision: 1,
+                },
+            )
+            .unwrap();
+        gate.release();
+        let first = submit.join().unwrap().unwrap();
+        assert_eq!(first.store_revision, 2);
+        let replay = manager
+            .submit(
+                &session,
+                "revision-new-request",
+                &WorkloadSubmitRequest {
+                    workload_id: "revision-new".to_owned(),
+                    expected_store_revision: 1,
+                    backend: WorkloadBackend::NativeProcess,
+                    artifact_digest: replay_digest,
+                },
+            )
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.store_revision, first.store_revision);
+        assert_eq!(manager.state.lock().unwrap().store_revision, 3);
+    }
+
+    #[test]
+    fn blocked_stop_does_not_block_unrelated_get_and_exposes_stopping() {
+        let launch = long_running_launch();
+        let digest = digest_path(&launch.image);
+        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
+            digest.clone(),
+            launch,
+        )]));
+        let session = test_session(
+            "owner-stop-concurrency",
+            "app-stop-concurrency",
+            "session-stop-concurrency",
+        );
+        for (id, request_id, revision) in [("stopping", "first", 0), ("unrelated", "second", 1)] {
+            manager
+                .submit(
+                    &session,
+                    request_id,
+                    &WorkloadSubmitRequest {
+                        workload_id: id.to_owned(),
+                        expected_store_revision: revision,
+                        backend: WorkloadBackend::NativeProcess,
+                        artifact_digest: digest.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        let gate = Arc::new(TestGate::default());
+        *manager.test_hooks.stop_gate.lock().unwrap() = Some(gate.clone());
+        let mut stopping_manager = manager.clone();
+        let stopping_session = session.clone();
+        let stop = std::thread::spawn(move || {
+            stopping_manager.stop(
+                &stopping_session,
+                "stop-id",
+                &WorkloadStopRequest {
+                    workload_id: "stopping".to_owned(),
+                    expected_workload_revision: 1,
+                },
+            )
+        });
+        if !gate.wait_entered(std::time::Duration::from_secs(10)) {
+            gate.release();
+            panic!("stop did not enter effect gate");
+        }
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let mut read_manager = manager.clone();
+        let read_session = session.clone();
+        std::thread::spawn(move || {
+            let stopping = read_manager.get(&read_session, "stopping").unwrap();
+            let unrelated = read_manager.get(&read_session, "unrelated").unwrap();
+            let _ = read_tx.send((stopping.observed.phase, unrelated.observed.phase));
+        });
+        let phases = match read_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(phases) => phases,
+            Err(error) => {
+                gate.release();
+                panic!("unrelated Gets did not complete during stop: {error}");
+            }
+        };
+        assert_eq!(phases.0, WorkloadObservedPhase::Stopping);
+        assert_eq!(phases.1, WorkloadObservedPhase::Running);
+        gate.release();
+        stop.join().unwrap().unwrap();
     }
 
     #[test]

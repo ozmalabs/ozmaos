@@ -70,7 +70,9 @@ impl Default for WorkloadRequirements {
 #[serde(rename_all = "snake_case")]
 pub enum WorkloadObservedPhase {
     Absent,
+    Starting,
     Running,
+    Stopping,
     Stopped,
     Failed,
     Lost,
