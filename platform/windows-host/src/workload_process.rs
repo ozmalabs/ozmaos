@@ -77,11 +77,13 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
+use windows_sys::Win32::System::StationsAndDesktops::{GetProcessWindowStation, GetThreadDesktop};
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, CreateProcessWithTokenW, GetCurrentProcess, OpenProcessToken, ResumeThread,
-    TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, CreateProcessWithTokenW, GetCurrentProcess, GetCurrentThreadId,
+    OpenProcessToken, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
+    PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 #[link(name = "advapi32")]
@@ -3451,6 +3453,7 @@ fn create_contained_suspended(
         observe(&format!(
             "process:create:token-state:caller-seimpersonate={caller_privilege:?}:caller-seincreasequota={caller_quota_privilege:?}:target-type={target_type:?}:target-session={target_session:?}:target-restricted={target_restricted}"
         ));
+        observe_window_object_process_access(token.0, observe);
         unsafe {
             CreateProcessWithTokenW(
                 token.0,
@@ -3504,6 +3507,152 @@ fn create_contained_suspended(
         thread: Some(thread),
         job: Some(job),
     })
+}
+
+fn observe_window_object_process_access(
+    target_primary_token: HANDLE,
+    observe: &mut impl FnMut(&str),
+) {
+    let station = unsafe { GetProcessWindowStation() };
+    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    if station.is_null() {
+        observe("process:create:window-station:unavailable");
+    } else {
+        observe_user_object_process_access(
+            station,
+            "window-station",
+            0x000f_016f,
+            target_primary_token,
+            observe,
+        );
+    }
+    if desktop.is_null() {
+        observe("process:create:desktop:unavailable");
+    } else {
+        observe_user_object_process_access(
+            desktop,
+            "desktop",
+            0x000f_01ff,
+            target_primary_token,
+            observe,
+        );
+    }
+}
+
+fn observe_user_object_process_access(
+    object: HANDLE,
+    label: &str,
+    generic_all_mapping: u32,
+    target_primary_token: HANDLE,
+    observe: &mut impl FnMut(&str),
+) {
+    let mut owner = null_mut();
+    let mut group = null_mut();
+    let mut dacl = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            object,
+            7, // SE_WINDOW_OBJECT
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 || descriptor.is_null() {
+        observe(&format!(
+            "process:create:{label}:security-descriptor:error={status}"
+        ));
+        if !descriptor.is_null() {
+            unsafe { LocalFree(descriptor) };
+        }
+        return;
+    }
+    struct Descriptor(*mut core::ffi::c_void);
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+    let _descriptor = Descriptor(descriptor);
+    let absolute = match absolute_security_descriptor(descriptor, label) {
+        Ok(absolute) => absolute,
+        Err(error) => {
+            observe(&format!(
+                "process:create:{label}:absolute-descriptor:error={error:?}"
+            ));
+            return;
+        }
+    };
+    let mut caller_primary = null_mut();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut caller_primary,
+        )
+    } == 0
+        || caller_primary.is_null()
+    {
+        observe(&format!("process:create:{label}:caller-token:unavailable"));
+        return;
+    }
+    let caller_primary = OwnedHandle(caller_primary);
+    let mut caller_impersonation = null_mut();
+    if unsafe {
+        DuplicateToken(
+            caller_primary.0,
+            SecurityImpersonation,
+            &mut caller_impersonation,
+        )
+    } == 0
+        || caller_impersonation.is_null()
+    {
+        observe(&format!(
+            "process:create:{label}:caller-impersonation-token:unavailable"
+        ));
+        return;
+    }
+    let caller_impersonation = OwnedHandle(caller_impersonation);
+    let target_token = match validate_launch_token(target_primary_token, true, &mut |_| {}) {
+        Ok(token) => token,
+        Err(error) => {
+            observe(&format!(
+                "process:create:{label}:target-impersonation-token:error={error:?}"
+            ));
+            return;
+        }
+    };
+    let mapping = GENERIC_MAPPING {
+        GenericRead: 0,
+        GenericWrite: 0,
+        GenericExecute: 0,
+        GenericAll: generic_all_mapping,
+    };
+    let target_full = check_access_granted(
+        absolute.descriptor(),
+        target_token.0,
+        &mapping,
+        0x1000_0000, // GENERIC_ALL
+        label,
+    )
+    .is_ok();
+    let caller_write_dac = check_access_granted(
+        absolute.descriptor(),
+        caller_impersonation.0,
+        &mapping,
+        WRITE_DAC,
+        label,
+    )
+    .is_ok();
+    observe(&format!(
+        "process:create:{label}:target-generic-all={target_full}:caller-write-dac={caller_write_dac}"
+    ));
 }
 
 fn token_scalar_information(token: HANDLE, class: i32) -> Option<u32> {

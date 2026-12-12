@@ -172,6 +172,16 @@ directory traversal and record caller `SeIncreaseQuotaPrivilege`; do not grant
 BUILTIN Users broad access to shared window-station objects. 2C remains
 `in_progress`.
 
+Hosted run `48979894855` on `5e92896` confirmed target-token image read/execute
+and launch-directory checks pass, while `CreateProcessWithTokenW` still returns
+Win32 5. The service caller has `SeImpersonatePrivilege` enabled but lacks
+`SeIncreaseQuotaPrivilege`, so `CreateProcessAsUserW` is not an available
+fallback under current authority. The current diagnostic performs read-only
+AccessCheck against the inherited window station and desktop: target-token
+`GENERIC_ALL` and caller `WRITE_DAC`. This will distinguish restricted-token
+desktop access from the caller's ability to apply the API's documented ACL
+update. 2C stays `in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 

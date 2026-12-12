@@ -241,6 +241,15 @@ launch directories, and records caller `SeIncreaseQuotaPrivilege`. Do not grant
 BUILTIN Users broad access to shared window-station objects; diagnose the ACL
 before selecting another process API.
 
+Run `48979894855` on `5e92896` confirmed that the restricted token passes
+positive image read/execute and launch-directory checks, yet
+`CreateProcessWithTokenW` returns Win32 5. The caller lacks
+`SeIncreaseQuotaPrivilege`, so `CreateProcessAsUserW` is not available without
+an authority change. The current debug trace runs read-only AccessCheck against
+the service's inherited window station and desktop: it tests target-token
+`GENERIC_ALL` and caller `WRITE_DAC`, without changing either DACL. This will
+isolate the remaining native denial.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
