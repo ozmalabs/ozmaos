@@ -79,6 +79,17 @@ are development results, not production qualification. The provisional kernel
 and image remain suitable for transitive development; 0B production provenance
 stays open. Full 3B remains blocked until 2C closes.
 
+Hosted run `48959127957` on `87c5d43` passed the native standard-user Windows
+host-boundary suite, target-neutral Core runtime-services tests, live Named
+Pipe smoke, Dashboard pipe smoke, and authenticated report validation. Earlier
+run `48957660615` showed `AccessCheck` rejecting the self-relative descriptor;
+run `48958521954` showed that the absolute descriptor also needed the group SID.
+The provider now requests and validates owner, group, and DACL, converts the
+descriptor for `AccessCheck`, and the previously failing native workload tests
+pass. The overall Core/QEMU job is still running. This is native development
+evidence; composed service lifecycle, durable OzmaFS, workload recovery, and
+full 2C closure remain open.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 

@@ -117,6 +117,16 @@ still lacks a composed Windows service that configures the root, and recovery,
 durable OzmaFS, and service lifecycle remain open. These results do not close
 2C.5 or 2C.
 
+Hosted run `48959127957` on `87c5d43` passed the native standard-user host
+boundary suite after correcting the AccessCheck descriptor: retrieve and
+validate the owner and group SIDs with the DACL, convert the self-relative
+descriptor returned by `GetSecurityInfo`, and retain its absolute buffers for
+the access checks. The hosted Windows run also passed target-neutral Core
+runtime services, live Named Pipe and Dashboard pipe smokes, and authenticated
+report validation. The full Core/QEMU job remains in progress. This confirms
+the current native launch-root checks; it does not close 2C.5 or the broader
+2C service, recovery, OzmaFS, and lifecycle requirements.
+
 Hosted run `48954032290` found a primary-versus-impersonation token query error
 and a settings ACL test fixture that relied on Administrator bypass. Both are
 being investigated after run `48955072075` still failed during token validation
