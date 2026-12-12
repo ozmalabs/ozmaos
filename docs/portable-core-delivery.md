@@ -243,8 +243,9 @@ child if the post-creation check fails. The current diagnostic increment checks
 target-token read/execute on the image and traversal on the launch directories,
 and records caller `SeIncreaseQuotaPrivilege`. Do not grant BUILTIN Users broad
 access to shared window-station objects or demand target `GENERIC_ALL` before
-the API has applied its documented user ACE. The current helper adds the
-virtual-service user and service-specific restricting-SID ACEs to the inherited
+the API has applied its documented user ACE. Map station `GENERIC_ALL` to
+`WINSTA_ALL_ACCESS` (`0xF037F`) and desktop `GENERIC_ALL` to `0xF01FF`. The
+current helper adds the virtual-service user and service-specific restricting-SID ACEs to the inherited
 station and desktop and does not restore their prior DACLs; their lifetime and
 cleanup policy remains an open 2C security item.
 

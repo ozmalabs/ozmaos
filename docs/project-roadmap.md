@@ -240,7 +240,11 @@ impersonation token and enabled `SeImpersonatePrivilege`; target access remained
 false with only the restricting-SID ACE. The current change grants and verifies
 both the virtual-service user SID and restricting SID and checks restricted
 target access before creation. Native confirmation and later
-restart/recovery/removal cases remain open; 2C stays `in_progress`. The
+restart/recovery/removal cases remain open; 2C stays `in_progress`. Run
+`48992956337` on `5f21d40` failed that preflight despite both exact SID ACEs
+being present. Review found the window-station `GENERIC_ALL` mapping omitted
+`WINSTA_WRITEATTRIBUTES` and `WINSTA_READSCREEN`; the current diagnostic uses
+the SDK full-access mask and records missing rights plus deny ACEs. The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy
 before closing 2C.

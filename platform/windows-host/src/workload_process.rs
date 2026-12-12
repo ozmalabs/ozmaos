@@ -50,11 +50,11 @@ use windows_sys::Win32::Security::{
     IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, SecurityImpersonation,
     SetSecurityDescriptorDacl, SetUserObjectSecurity, TokenElevation, TokenGroups, TokenPrimary,
     TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenType, TokenUser, ACCESS_ALLOWED_ACE,
-    ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, GENERIC_MAPPING,
-    GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION,
-    PRIVILEGE_SET, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED,
-    SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-    TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES,
+    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+    SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -114,6 +114,8 @@ const WORKLOAD_SQLITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const WORKLOAD_SQLITE_MAX_ROW_BYTES: i32 = 1_100_000;
 const WORKLOAD_SQLITE_MAX_RECORDS: i64 = 4096;
 const WORKLOAD_SQLITE_MAX_RECEIPTS: i64 = 4096;
+const WINDOW_STATION_ALL_ACCESS: u32 = 0x000f_037f;
+const DESKTOP_ALL_ACCESS: u32 = 0x000f_01ff;
 const WORKLOAD_META_SCHEMA: &str =
     "CREATE TABLE workload_meta (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1), store_revision INTEGER NOT NULL CHECK(store_revision>=0)) WITHOUT ROWID";
 const WORKLOAD_RECORDS_SCHEMA: &str =
@@ -3668,9 +3670,9 @@ fn create_contained_suspended(
         }
         // CreateProcessWithTokenW adds the target user's access to the
         // inherited window station and desktop when lpDesktop is null. The
-        // preflight above establishes the restricted SID ACE and caller
-        // WRITE_DAC authority; target GENERIC_ALL is checked after the API
-        // applies its documented user ACE.
+        // preflight above establishes both target SID ACEs and caller
+        // WRITE_DAC authority, then confirms full access for the restricted
+        // token using the Windows object-specific GENERIC_ALL mappings.
         observe("process:create:window-object-access:preflight-ready");
         if !observe_window_object_process_access(token.handle(), &token.restricting_sid, observe) {
             observe("process:create:window-object-access:preflight-denied");
@@ -3765,7 +3767,7 @@ fn observe_window_object_process_access(
         observe_user_object_process_access(
             station,
             "window-station",
-            0x000f_016f,
+            WINDOW_STATION_ALL_ACCESS,
             target_primary_token,
             expected_restricting_sid,
             observe,
@@ -3778,7 +3780,7 @@ fn observe_window_object_process_access(
         observe_user_object_process_access(
             desktop,
             "desktop",
-            0x000f_01ff,
+            DESKTOP_ALL_ACCESS,
             target_primary_token,
             expected_restricting_sid,
             observe,
@@ -3801,7 +3803,7 @@ fn grant_workload_sid_to_inherited_window_objects(
     grant_workload_sid_to_user_object(
         station.0,
         "window-station",
-        0x000f_016f,
+        WINDOW_STATION_ALL_ACCESS,
         user_sid,
         restricting_sid,
         observe,
@@ -3816,7 +3818,7 @@ fn grant_workload_sid_to_inherited_window_objects(
     grant_workload_sid_to_user_object(
         desktop.0,
         "desktop",
-        0x000f_01ff,
+        DESKTOP_ALL_ACCESS,
         user_sid,
         restricting_sid,
         observe,
@@ -4257,6 +4259,22 @@ fn observe_user_object_process_access(
         label,
     )
     .is_ok();
+    let mut target_missing_rights = 0_u32;
+    for shift in 0..u32::BITS {
+        let right = 1_u32 << shift;
+        if generic_all_mapping & right != 0
+            && check_access_granted(
+                absolute.descriptor(),
+                target_token.0,
+                &mapping,
+                right,
+                label,
+            )
+            .is_err()
+        {
+            target_missing_rights |= right;
+        }
+    }
     let caller_write_dac = check_access_granted(
         absolute.descriptor(),
         caller_impersonation.0,
@@ -4266,9 +4284,66 @@ fn observe_user_object_process_access(
     )
     .is_ok();
     observe(&format!(
-        "process:create:{label}:target-generic-all={target_full}:caller-write-dac={caller_write_dac}"
+        "process:create:{label}:target-generic-all={target_full}:target-missing-rights={target_missing_rights:#010x}:deny-aces={:?}:caller-write-dac={caller_write_dac}",
+        user_object_deny_ace_summary(dacl).unwrap_or_else(|error| vec![format!("error:{error:?}")])
     ));
     target_full && caller_write_dac
+}
+
+fn user_object_deny_ace_summary(dacl: *mut ACL) -> Result<Vec<String>, BrokerFault> {
+    if dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let mut information = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+        || information.AceCount > 4096
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let mut denied = Vec::new();
+    for index in 0..information.AceCount {
+        let mut raw_ace = null_mut();
+        if unsafe { GetAce(dacl, index, &mut raw_ace) } == 0 || raw_ace.is_null() {
+            return Err(BrokerFault::Denied);
+        }
+        let header = unsafe { &*raw_ace.cast::<ACE_HEADER>() };
+        if !matches!(header.AceType, 1 | 6) {
+            continue;
+        }
+        if usize::from(header.AceSize) < size_of::<ACE_HEADER>() + size_of::<u32>() {
+            return Err(BrokerFault::Denied);
+        }
+        let mask = unsafe {
+            *raw_ace
+                .cast::<u8>()
+                .add(size_of::<ACE_HEADER>())
+                .cast::<u32>()
+        };
+        if header.AceType == 1 {
+            if usize::from(header.AceSize) < std::mem::offset_of!(ACCESS_DENIED_ACE, SidStart) + 8 {
+                return Err(BrokerFault::Denied);
+            }
+            let ace = unsafe { &*raw_ace.cast::<ACCESS_DENIED_ACE>() };
+            let sid = (&ace.SidStart as *const u32)
+                .cast_mut()
+                .cast::<core::ffi::c_void>();
+            denied.push(format!("basic:{mask:#010x}:sid={:02x?}", copied_sid(sid)?));
+        } else {
+            denied.push(format!("object-type-{}:{mask:#010x}", header.AceType));
+        }
+    }
+    Ok(denied)
 }
 
 fn token_scalar_information(token: HANDLE, class: i32) -> Option<u32> {
