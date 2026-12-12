@@ -21,6 +21,16 @@ CASES = {
     for name in VALIDATOR.REQUIRED_CASES
 }
 CASES["start_and_running"] = {"status": "passed", "pid": 10}
+CASES["workload_overlap_lifecycle"] = {
+    "status": "passed",
+    "normal_stop": {
+        "overlapping_workloads": 2,
+        "stopped_workload": "lifecycle-overlap",
+        "stopped_workload_observation": "running",
+        "surviving_workload": "lifecycle-ping",
+        "surviving_workload_observation": "running",
+    },
+}
 CASES["window_object_lifecycle"] = {
     "status": "passed",
     "normal_stop": {
@@ -199,7 +209,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             "start_and_running",
             "pipe_settings_and_ozmafs_put",
             "restart_and_durable_replay",
-            "window_object_lifecycle",
+            "workload_overlap_lifecycle",
             "crash_recovery",
             "stop",
             "remove",
@@ -231,6 +241,11 @@ class WindowsServiceReportTests(unittest.TestCase):
         value["cases"]["window_object_lifecycle"]["normal_stop"]["stopped_workload"] = "other"
         with self.assertRaisesRegex(ValueError, "window_object_lifecycle must prove"):
             VALIDATOR.validate(value)
+
+    def test_private_window_object_case_is_optional_for_shared_station_runs(self) -> None:
+        value = report()
+        del value["cases"]["window_object_lifecycle"]
+        VALIDATOR.validate(value)
 
     def test_non_setup_cases_may_not_be_exercised(self) -> None:
         value = report()

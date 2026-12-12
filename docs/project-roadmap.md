@@ -658,15 +658,17 @@ reaching the bounded Running state; `12e8c58` then reached Running with the
 combined token on the actual workload path. Treat private station/desktop work
 as ACE-lifetime cleanup only, not as a renewed startup diagnosis. First rerun
 the native SCM lifecycle after the separate Settings pipe disconnect on
-`8c0fbd0`, retaining service dispatch/peer failure traces. The current fixture
-opts into private objects, so its run is cleanup evidence and cannot be called a
-shared-station baseline. If the private-object path has a new startup failure,
-rerun with the diagnostic flag off before attributing it to the combined token.
-The `49036300729` report currently has no listener-stage events at all; the
-service now records the first and every tenth consecutive accept timeout to
-make a missing connection distinguishable from peer or dispatch rejection.
-Do not add GUI-subsystem or loader-snaps probes unless a shared-station run
-again fails during child initialization.
+`8c0fbd0`, retaining service dispatch/peer failure traces. The SCM fixture now
+uses shared station/desktop objects by default; private objects remain opt-in
+with `OZMA_DIAGNOSTIC_PRIVATE_WINDOW_OBJECTS=1` so cleanup experiments do not
+block the baseline lifecycle. Run the shared-station lifecycle after the
+private station creation experiment failed with Win32 5 in `49040193829`.
+That run's trace confirms Settings Put, OzmaFS Put, and Submit were authorized
+and dispatched; Submit stopped at `CreateWindowStationW`, before child
+creation. The service records the first and every tenth consecutive accept
+timeout and normalizes listener event prefixes. Do not add GUI-subsystem or
+loader-snaps probes unless a shared-station run again fails during child
+initialization.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop

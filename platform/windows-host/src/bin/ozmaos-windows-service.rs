@@ -235,8 +235,10 @@ mod windows_main {
                     || stop.is_stop_requested(),
                     bridge,
                     |stage| {
-                        if stage == "pipe-listener:accept-timeout" {
-                            consecutive_accept_timeouts += 1;
+                        let stage = stage.strip_prefix("pipe-listener:").unwrap_or(stage);
+                        if stage == "accept-timeout" {
+                            consecutive_accept_timeouts =
+                                consecutive_accept_timeouts.saturating_add(1);
                             if consecutive_accept_timeouts == 1
                                 || consecutive_accept_timeouts % 10 == 0
                             {

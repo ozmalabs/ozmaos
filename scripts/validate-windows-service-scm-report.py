@@ -17,7 +17,7 @@ REQUIRED_CASES = {
     "start_and_running",
     "pipe_settings_and_ozmafs_put",
     "workload_submit_running",
-    "window_object_lifecycle",
+    "workload_overlap_lifecycle",
     "workload_recovery_lost_stop",
     "restart_and_durable_replay",
     "crash_recovery",
@@ -411,10 +411,24 @@ def validate(report: Any) -> None:
         if status not in allowed:
             expected = "passed or exercised" if name in SETUP_CASES else "passed"
             raise ValueError(f"case {name} must be {expected}, got {status!r}")
-    window_objects = cases["window_object_lifecycle"]
-    normal_stop = window_objects.get("normal_stop") if isinstance(window_objects, dict) else None
+    overlap_case = cases["workload_overlap_lifecycle"]
+    overlap_stop = overlap_case.get("normal_stop") if isinstance(overlap_case, dict) else None
     if (
-        not isinstance(normal_stop, dict)
+        not isinstance(overlap_stop, dict)
+        or overlap_stop.get("overlapping_workloads") != 2
+        or overlap_stop.get("stopped_workload") != "lifecycle-overlap"
+        or overlap_stop.get("stopped_workload_observation") != "running"
+        or overlap_stop.get("surviving_workload") != "lifecycle-ping"
+        or overlap_stop.get("surviving_workload_observation") != "running"
+    ):
+        raise ValueError("workload_overlap_lifecycle must prove one workload stopped while the other remained running")
+    window_objects = cases.get("window_object_lifecycle")
+    if window_objects is not None:
+        normal_stop = window_objects.get("normal_stop") if isinstance(window_objects, dict) else None
+        if (
+        not isinstance(window_objects, dict)
+        or window_objects.get("status") != "passed"
+        or not isinstance(normal_stop, dict)
         or normal_stop.get("overlapping_workloads") != 2
         or normal_stop.get("stopped_workload") != "lifecycle-overlap"
         or normal_stop.get("stopped_workload_observation") != "running"
@@ -428,8 +442,8 @@ def validate(report: Any) -> None:
             r"desktop=OzmaDesktop-[A-Za-z0-9-]+:station_absent=true:desktop_absent=true",
             normal_stop["trace"],
         ) is None
-    ):
-        raise ValueError("window_object_lifecycle must prove private object cleanup during overlapping workload stop")
+        ):
+            raise ValueError("window_object_lifecycle must prove private object cleanup during overlapping workload stop")
     if isinstance(workload_case, dict) and workload_case.get("status") == "passed" and not has_candidate_probe:
         raise ValueError("passed workload_submit_running case must retain candidate_sid_probe")
     deferred = report.get("deferred")

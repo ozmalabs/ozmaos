@@ -206,6 +206,19 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "Windows edition-specific qualification beyond the recorded runner".to_owned(),
         "power-loss durability and SQLite path-replacement race qualification".to_owned(),
     ]);
+    let diagnostic_private_window_objects =
+        std::env::var_os("OZMA_DIAGNOSTIC_PRIVATE_WINDOW_OBJECTS").as_deref()
+            == Some(OsStr::new("1"));
+    if diagnostic_private_window_objects {
+        evidence.cases.insert(
+            "window_object_lifecycle".into(),
+            json!("deferred: private object lifecycle not reached"),
+        );
+    } else {
+        evidence.deferred.push(
+            "private WindowStation/Desktop cleanup experiment (not enabled in this run)".into(),
+        );
+    }
     for case in [
         "fixture_and_signed_catalog",
         "install",
@@ -213,7 +226,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "start_and_running",
         "pipe_settings_and_ozmafs_put",
         "workload_submit_running",
-        "window_object_lifecycle",
+        "workload_overlap_lifecycle",
         "workload_recovery_lost_stop",
         "restart_and_durable_replay",
         "crash_recovery",
@@ -230,7 +243,11 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     let mut fixture = None;
     let result = (|| -> Result<(), String> {
         set_stage(&mut evidence, "create_fixture");
-        create_fixture(&mut evidence, &mut fixture)?;
+        create_fixture(
+            &mut evidence,
+            &mut fixture,
+            diagnostic_private_window_objects,
+        )?;
         let fixture = fixture.as_mut().expect("fixture was just installed");
         evidence
             .cases
@@ -432,21 +449,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "running",
             Duration::from_secs(30),
         )?;
-        let submit_trace = fs::read_to_string(fixture.root.join("state/workload.submit-trace"))
-            .unwrap_or_default();
-        let object_release = submit_trace
-            .lines()
-            .find(|line| line.starts_with("stop:private-window-objects:release=passed:"))
-            .ok_or_else(|| {
-                format!("private station/desktop cleanup evidence missing from submit trace: {submit_trace:?}")
-            })?;
-        if !object_release.contains(":station_absent=true:desktop_absent=true") {
-            return Err(format!(
-                "private station/desktop cleanup was incomplete: {object_release}"
-            ));
-        }
         evidence.cases.insert(
-            "window_object_lifecycle".into(),
+            "workload_overlap_lifecycle".into(),
             json!({
                 "status":"passed",
                 "normal_stop": {
@@ -454,13 +458,41 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "stopped_workload":"lifecycle-overlap",
                     "stopped_workload_observation":overlap_running["observed"]["phase"],
                     "surviving_workload":"lifecycle-ping",
-                    "surviving_workload_observation":original_still_running["observed"]["phase"],
-                    "station_absent":true,
-                    "desktop_absent":true,
-                    "trace":object_release
+                    "surviving_workload_observation":original_still_running["observed"]["phase"]
                 }
             }),
         );
+        if diagnostic_private_window_objects {
+            let submit_trace = fs::read_to_string(fixture.root.join("state/workload.submit-trace"))
+                .unwrap_or_default();
+            let object_release = submit_trace
+                .lines()
+                .find(|line| line.starts_with("stop:private-window-objects:release=passed:"))
+                .ok_or_else(|| {
+                    format!("private station/desktop cleanup evidence missing from submit trace: {submit_trace:?}")
+                })?;
+            if !object_release.contains(":station_absent=true:desktop_absent=true") {
+                return Err(format!(
+                    "private station/desktop cleanup was incomplete: {object_release}"
+                ));
+            }
+            evidence.cases.insert(
+                "window_object_lifecycle".into(),
+                json!({
+                    "status":"passed",
+                    "normal_stop": {
+                        "overlapping_workloads":2,
+                        "stopped_workload":"lifecycle-overlap",
+                        "stopped_workload_observation":overlap_running["observed"]["phase"],
+                        "surviving_workload":"lifecycle-ping",
+                        "surviving_workload_observation":original_still_running["observed"]["phase"],
+                        "station_absent":true,
+                        "desktop_absent":true,
+                        "trace":object_release
+                    }
+                }),
+            );
+        }
 
         set_stage(&mut evidence, "restart_and_durable_replay");
         set_stage(&mut evidence, "restart_service");
@@ -660,6 +692,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
 fn create_fixture(
     evidence: &mut Evidence,
     fixture_slot: &mut Option<Fixture>,
+    diagnostic_private_window_objects: bool,
 ) -> Result<(), String> {
     let program_files = std::env::var_os("ProgramFiles").ok_or("ProgramFiles is missing")?;
     let nonce = format!(
@@ -789,7 +822,7 @@ fn create_fixture(
         },
         "health": {"supervisor_generation":1,"desired_workloads":0,"workload_backend":"native_process"},
         "timeouts": {"startup_millis":30000,"shutdown_millis":30000},
-        "diagnostic_private_window_objects": true,
+        "diagnostic_private_window_objects": diagnostic_private_window_objects,
         "launches": [{
             "artifact_sha256":artifact_sha256,
             "image":launch_image,
