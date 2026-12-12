@@ -142,6 +142,22 @@ host boundary, target-neutral runtime-services, live Named Pipe, Dashboard
 Named Pipe, and authenticated report-validation steps; its overall Core/QEMU
 job is still in progress.
 
+
+Hosted run `48970987235` confirmed that install, recovery configuration, and
+service-account ACL setup pass, but start still times out in the trusted-root
+initialization. The service runs with an elevated virtual-account token that
+contains service privileges rejected by the workload launch policy. Keep this
+policy strict: the current increment creates a separate primary restricted
+workload token, removes every source-token privilege except
+`SeChangeNotifyPrivilege`, and adds BUILTIN\Users as a restricting SID. The
+fixture grants that SID read/execute on launch objects only; service state and
+control/configuration files remain outside that grant. A code review found and
+fixed a restricting-SID byte constant that had represented Administrators
+instead of Users. Windows GNU all-target compilation and `scripts/preflight.sh`
+pass after the correction. Native Windows SCM validation must still show start
+reaching workload launch and exercise the complete lifecycle; Wine does not
+implement the restricted-SID information query and is not qualification.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

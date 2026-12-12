@@ -20,9 +20,9 @@ mod windows_main {
     use ozmaos_windows_host as service_control;
     use ozmaos_windows_host::{
         serve_core_runtime_listener_until, CoreServicesRuntimeBridge, NativeProcessLaunch,
-        NativeProcessLaunchRegistry, ServicePipeSecurity, ServiceStopReason, ServiceStopToken,
-        ServiceTimeouts, SignedCatalogSessionAuthority, TrustedLaunchRoot,
-        WindowsJobResourceLimits, WindowsServiceRuntime,
+        NativeProcessLaunchRegistry, RestrictedWorkloadLaunchToken, ServicePipeSecurity,
+        ServiceStopReason, ServiceStopToken, ServiceTimeouts, SignedCatalogSessionAuthority,
+        TrustedLaunchRoot, WindowsJobResourceLimits, WindowsServiceRuntime,
     };
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
@@ -91,9 +91,15 @@ mod windows_main {
 
             self.startup_stage("trusted-launch-root:start");
             let trusted_root_path = self.config.trusted_launch_root.clone();
-            let root = match TrustedLaunchRoot::open_with_observer(&trusted_root_path, |stage| {
-                self.startup_stage(&format!("trusted-launch-root:{stage}"))
-            }) {
+            self.startup_stage("workload-token:create:start");
+            let workload_token = RestrictedWorkloadLaunchToken::from_current_process()
+                .map_err(|error| format!("restricted workload token rejected: {error:?}"))?;
+            self.startup_stage("workload-token:create:ready");
+            let root = match TrustedLaunchRoot::open_with_launch_token_and_observer(
+                &trusted_root_path,
+                Some(workload_token),
+                |stage| self.startup_stage(&format!("trusted-launch-root:{stage}")),
+            ) {
                 Ok(root) => Arc::new(root),
                 Err(error) => {
                     self.startup_stage(&format!("trusted-launch-root:error:{error:?}"));

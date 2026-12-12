@@ -39,14 +39,16 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows_sys::Win32::Security::{
-    AccessCheck, AclSizeInformation, CopySid, DuplicateToken, GetAce, GetAclInformation,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl,
+    AccessCheck, AclSizeInformation, CopySid, CreateRestrictedToken, CreateWellKnownSid,
+    DuplicateToken, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+    GetSecurityDescriptorDacl, GetTokenInformation, IsTokenRestricted, IsValidAcl,
     IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, SecurityImpersonation, TokenElevation,
-    TokenGroups, TokenPrivileges, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-    ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
-    INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
-    SECURITY_ATTRIBUTES, SE_DACL_PROTECTED, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    TokenGroups, TokenPrivileges, TokenRestrictedSids, TokenUser, WinBuiltinUsersSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
+    DISABLE_MAX_PRIVILEGE, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+    LUA_TOKEN, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES,
+    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -77,8 +79,8 @@ use windows_sys::Win32::System::Memory::{
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetCurrentProcess, OpenProcessToken, ResumeThread, TerminateProcess,
-    WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, CreateProcessWithTokenW, GetCurrentProcess, OpenProcessToken, ResumeThread,
+    TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 #[link(name = "advapi32")]
@@ -170,12 +172,123 @@ pub struct NativeProcessLaunchRegistry {
 
 /// A host-configured, immutable namespace from which workload images may be
 /// launched. Directory handles for the root and its ancestors remain open so
-/// CreateProcessW cannot follow a replaced ancestor while a launch is checked.
+/// process creation cannot follow a replaced ancestor while a launch is checked.
+/// An optional restricted primary token separates workload access from the
+/// service account's own filesystem rights.
 pub struct TrustedLaunchRoot {
     path: PathBuf,
     _components: Vec<OwnedHandle>,
+    workload_token: Option<OwnedHandle>,
     #[cfg(test)]
     test_only_untrusted: bool,
+}
+
+/// A primary token for running a workload with no powerful service privileges
+/// and with access checks additionally restricted to BUILTIN\Users. The
+/// restricting SID lets host-owned ACLs grant read/execute on launch files
+/// without granting access to service-private state.
+pub struct RestrictedWorkloadLaunchToken(OwnedHandle);
+
+impl std::fmt::Debug for RestrictedWorkloadLaunchToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RestrictedWorkloadLaunchToken").finish()
+    }
+}
+
+impl RestrictedWorkloadLaunchToken {
+    fn handle(&self) -> HANDLE {
+        (self.0).0
+    }
+
+    /// Build a primary restricted token from the current service identity.
+    /// All privileges except the harmless launch-policy allowlist are removed;
+    /// the service token itself remains unchanged for SCM and pipe authority.
+    pub fn from_current_process() -> Result<Self, BrokerFault> {
+        let mut source_token = null_mut();
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE,
+                &mut source_token,
+            )
+        } == 0
+            || source_token.is_null()
+        {
+            return Err(win32_failure("OpenProcessToken(restricted workload token)"));
+        }
+        let source_token = OwnedHandle(source_token);
+        let privileges = token_information(source_token.0, TokenPrivileges)?;
+        if privileges.byte_len < std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges) {
+            return Err(BrokerFault::Denied);
+        }
+        let raw = unsafe { &*privileges.words.as_ptr().cast::<TOKEN_PRIVILEGES>() };
+        let count = raw.PrivilegeCount as usize;
+        let byte_len = count
+            .checked_mul(size_of::<LUID_AND_ATTRIBUTES>())
+            .and_then(|length| {
+                std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges).checked_add(length)
+            })
+            .ok_or(BrokerFault::Denied)?;
+        if byte_len > privileges.byte_len {
+            return Err(BrokerFault::Denied);
+        }
+        let delete_privileges =
+            unsafe { std::slice::from_raw_parts(raw.Privileges.as_ptr(), count) }
+                .iter()
+                .copied()
+                .filter(|privilege| {
+                    // Directory traversal is the only privilege workloads
+                    // retain; remove all other source-token privileges.
+                    ![(23, 0)].contains(&(privilege.Luid.LowPart, privilege.Luid.HighPart))
+                })
+                .collect::<Vec<_>>();
+
+        let mut users_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+        let mut users_sid_len = users_sid.len() as u32;
+        if unsafe {
+            CreateWellKnownSid(
+                WinBuiltinUsersSid,
+                null_mut(),
+                users_sid.as_mut_ptr().cast(),
+                &mut users_sid_len,
+            )
+        } == 0
+        {
+            return Err(win32_failure("CreateWellKnownSid(BUILTIN\\Users)"));
+        }
+        let restricting_sid = SID_AND_ATTRIBUTES {
+            Sid: users_sid.as_mut_ptr().cast(),
+            Attributes: 0x0000_0004, // SE_GROUP_ENABLED
+        };
+        let mut restricted_token = null_mut();
+        if unsafe {
+            CreateRestrictedToken(
+                source_token.0,
+                DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
+                0,
+                null(),
+                delete_privileges.len() as u32,
+                if delete_privileges.is_empty() {
+                    null()
+                } else {
+                    delete_privileges.as_ptr()
+                },
+                1,
+                &restricting_sid,
+                &mut restricted_token,
+            )
+        } == 0
+            || restricted_token.is_null()
+        {
+            return Err(win32_failure("CreateRestrictedToken(workload)"));
+        }
+        let token = OwnedHandle(restricted_token);
+        if unsafe { IsTokenRestricted(token.0) } == 0 {
+            return Err(BrokerFault::Denied);
+        }
+        let _access_check_token = validate_launch_token(token.0, true, &mut |_| {})?;
+        Ok(Self(token))
+    }
 }
 
 impl std::fmt::Debug for TrustedLaunchRoot {
@@ -200,6 +313,25 @@ impl TrustedLaunchRoot {
     /// and security token metadata; it cannot affect authorization decisions.
     pub fn open_with_observer(
         path: impl AsRef<Path>,
+        observe: impl FnMut(&str),
+    ) -> Result<Self, BrokerFault> {
+        Self::open_with_launch_token_and_observer(path, None, observe)
+    }
+
+    /// Open a trusted root for workloads launched with a separately restricted
+    /// token. The token is validated and retained for process creation and all
+    /// root/file access checks.
+    pub fn open_with_launch_token(
+        path: impl AsRef<Path>,
+        token: RestrictedWorkloadLaunchToken,
+    ) -> Result<Self, BrokerFault> {
+        Self::open_with_launch_token_and_observer(path, Some(token), |_| {})
+    }
+
+    /// Observer-enabled variant used by the service startup report.
+    pub fn open_with_launch_token_and_observer(
+        path: impl AsRef<Path>,
+        workload_token: Option<RestrictedWorkloadLaunchToken>,
         mut observe: impl FnMut(&str),
     ) -> Result<Self, BrokerFault> {
         let path = path.as_ref();
@@ -215,7 +347,11 @@ impl TrustedLaunchRoot {
             return Err(BrokerFault::Denied);
         }
         observe("token-check:start");
-        reject_privileged_inherited_token_with_observer(&mut observe).map_err(|error| {
+        let access_token = match workload_token.as_ref() {
+            Some(token) => validate_launch_token(token.handle(), true, &mut observe),
+            None => reject_privileged_inherited_token_with_observer(&mut observe),
+        }
+        .map_err(|error| {
             observe(&format!("token-check:error:{error:?}"));
             error
         })?;
@@ -243,6 +379,7 @@ impl TrustedLaunchRoot {
                 index + 1 == candidates.len(),
                 index + 1 == candidates.len(),
                 &context,
+                access_token.0,
             )
             .map_err(|error| {
                 observe(&format!("component-{index}:security:error:{error:?}"));
@@ -285,6 +422,7 @@ impl TrustedLaunchRoot {
         Ok(Self {
             path,
             _components: handles,
+            workload_token: workload_token.map(|token| token.0),
             #[cfg(test)]
             test_only_untrusted: false,
         })
@@ -304,10 +442,14 @@ impl TrustedLaunchRoot {
             .len()
             .checked_sub(1)
             .ok_or(BrokerFault::Denied)?;
+        let access_token = match self.workload_token.as_ref() {
+            Some(token) => validate_launch_token(token.0, true, &mut |_| {})?,
+            None => reject_privileged_inherited_token()?,
+        };
         for (index, handle) in self._components.iter().enumerate() {
             let is_root = index == last;
             let context = format!("{} (retained component {index})", self.path.display());
-            validate_directory_handle(handle.0, is_root, is_root, &context)?;
+            validate_directory_handle(handle.0, is_root, is_root, &context, access_token.0)?;
             if is_root {
                 let final_path = final_path_for_handle(handle.0).map_err(|error| {
                     #[cfg(test)]
@@ -322,6 +464,13 @@ impl TrustedLaunchRoot {
             }
         }
         Ok(())
+    }
+
+    fn access_check_token(&self) -> Result<OwnedHandle, BrokerFault> {
+        match self.workload_token.as_ref() {
+            Some(token) => validate_launch_token(token.0, true, &mut |_| {}),
+            None => reject_privileged_inherited_token(),
+        }
     }
 
     fn test_acl_bypass(&self) -> bool {
@@ -358,9 +507,24 @@ fn reject_privileged_inherited_token_with_observer(
     let process_token = OwnedHandle(process_token);
     #[cfg(test)]
     eprintln!("launch token stage: OpenProcessToken succeeded");
+    validate_launch_token(process_token.0, false, observe)
+}
+
+fn validate_launch_token(
+    token_handle: HANDLE,
+    require_restricted: bool,
+    observe: &mut impl FnMut(&str),
+) -> Result<OwnedHandle, BrokerFault> {
+    let is_restricted = unsafe { IsTokenRestricted(token_handle) } != 0;
+    if require_restricted && !is_restricted {
+        return Err(BrokerFault::Denied);
+    }
+    if require_restricted && !has_builtin_users_restricting_sid(token_handle)? {
+        return Err(BrokerFault::Denied);
+    }
     // TokenElevation applies to a primary token. Inspect the primary token
-    // that CreateProcessW will inherit, then duplicate it only for AccessCheck.
-    let user = token_information(process_token.0, TokenUser)?;
+    // that process creation will inherit, then duplicate it only for AccessCheck.
+    let user = token_information(token_handle, TokenUser)?;
     #[cfg(test)]
     eprintln!("launch token stage: TokenUser queried");
     if user.byte_len < size_of::<TOKEN_USER>() {
@@ -376,7 +540,7 @@ fn reject_privileged_inherited_token_with_observer(
         return Err(BrokerFault::Denied);
     }
 
-    let groups = token_information(process_token.0, TokenGroups)?;
+    let groups = token_information(token_handle, TokenGroups)?;
     #[cfg(test)]
     eprintln!("launch token stage: TokenGroups queried");
     if groups.byte_len
@@ -414,7 +578,7 @@ fn reject_privileged_inherited_token_with_observer(
         }
     }
 
-    let elevation = token_information(process_token.0, TokenElevation)?;
+    let elevation = token_information(token_handle, TokenElevation)?;
     #[cfg(test)]
     eprintln!("launch token stage: TokenElevation queried");
     if elevation.byte_len < size_of::<TOKEN_ELEVATION>() {
@@ -422,7 +586,7 @@ fn reject_privileged_inherited_token_with_observer(
     }
     let elevation = unsafe { &*elevation.words.as_ptr().cast::<TOKEN_ELEVATION>() };
 
-    let privilege_information = token_information(process_token.0, TokenPrivileges)?;
+    let privilege_information = token_information(token_handle, TokenPrivileges)?;
     #[cfg(test)]
     eprintln!("launch token stage: TokenPrivileges queried");
     if privilege_information.byte_len < std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges) {
@@ -454,11 +618,13 @@ fn reject_privileged_inherited_token_with_observer(
             )
         })
         .collect::<Vec<_>>();
-    let policy =
-        validate_launch_token_privileges(elevation.TokenIsElevated != 0, &privilege_records);
+    let policy = validate_launch_token_privileges(
+        elevation.TokenIsElevated != 0 && !is_restricted,
+        &privilege_records,
+    );
     observe(&format!(
-        "token-policy:elevated={}:privileges={privilege_records:?}:result={policy:?}",
-        elevation.TokenIsElevated
+        "token-policy:elevated={}:restricted={is_restricted}:privileges={privilege_records:?}:result={policy:?}",
+        elevation.TokenIsElevated,
     ));
     #[cfg(test)]
     eprintln!(
@@ -471,7 +637,7 @@ fn reject_privileged_inherited_token_with_observer(
     );
     policy?;
     let mut token = null_mut();
-    if unsafe { DuplicateToken(process_token.0, SecurityImpersonation, &mut token) } == 0
+    if unsafe { DuplicateToken(token_handle, SecurityImpersonation, &mut token) } == 0
         || token.is_null()
     {
         return Err(win32_failure("DuplicateToken"));
@@ -480,6 +646,57 @@ fn reject_privileged_inherited_token_with_observer(
     #[cfg(test)]
     eprintln!("launch token stage: DuplicateToken succeeded");
     Ok(token)
+}
+
+fn has_builtin_users_restricting_sid(token: HANDLE) -> Result<bool, BrokerFault> {
+    let mut builtin_users_sid = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut builtin_users_sid_len = builtin_users_sid.len() as u32;
+    if unsafe {
+        CreateWellKnownSid(
+            WinBuiltinUsersSid,
+            null_mut(),
+            builtin_users_sid.as_mut_ptr().cast(),
+            &mut builtin_users_sid_len,
+        )
+    } == 0
+    {
+        return Err(win32_failure("CreateWellKnownSid(validate BUILTIN\\Users)"));
+    }
+    let restricted = token_information(token, TokenRestrictedSids)?;
+    if restricted.byte_len < std::mem::offset_of!(TOKEN_GROUPS, Groups) {
+        return Err(BrokerFault::Denied);
+    }
+    let count = unsafe { *(restricted.words.as_ptr().cast::<u32>()) } as usize;
+    let bytes = count
+        .checked_mul(size_of::<SID_AND_ATTRIBUTES>())
+        .and_then(|length| std::mem::offset_of!(TOKEN_GROUPS, Groups).checked_add(length))
+        .ok_or(BrokerFault::Denied)?;
+    if bytes > restricted.byte_len || count > 4096 {
+        return Err(BrokerFault::Denied);
+    }
+    let first = unsafe {
+        restricted
+            .words
+            .as_ptr()
+            .cast::<u8>()
+            .add(std::mem::offset_of!(TOKEN_GROUPS, Groups))
+    };
+    for index in 0..count {
+        let entry = unsafe {
+            &*first
+                .add(index * size_of::<SID_AND_ATTRIBUTES>())
+                .cast::<SID_AND_ATTRIBUTES>()
+        };
+        if entry.Sid.is_null() || unsafe { IsValidSid(entry.Sid) } == 0 {
+            return Err(BrokerFault::Denied);
+        }
+        if entry.Attributes & 0x0000_0004 != 0
+            && copied_sid(entry.Sid)? == builtin_users_sid[..builtin_users_sid_len as usize]
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Accept only an unprivileged inherited token. A child can enable any
@@ -611,6 +828,7 @@ fn validate_directory_handle(
     strict_content: bool,
     configured_root: bool,
     context: &str,
+    access_token: HANDLE,
 ) -> Result<(), BrokerFault> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
     if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
@@ -629,7 +847,14 @@ fn validate_directory_handle(
         );
         return Err(BrokerFault::Denied);
     }
-    validate_handle_security(handle, true, strict_content, configured_root, context)
+    validate_handle_security(
+        handle,
+        true,
+        strict_content,
+        configured_root,
+        context,
+        access_token,
+    )
 }
 
 fn validate_handle_security(
@@ -638,6 +863,7 @@ fn validate_handle_security(
     strict_content: bool,
     configured_root: bool,
     context: &str,
+    access_token: HANDLE,
 ) -> Result<(), BrokerFault> {
     let mut owner = null_mut();
     let mut group = null_mut();
@@ -733,7 +959,6 @@ fn validate_handle_security(
     // an absolute descriptor, so make an owned absolute copy while the source
     // descriptor is still alive.
     let absolute_descriptor = absolute_security_descriptor(descriptor, context)?;
-    let token = reject_privileged_inherited_token()?;
     let mapping = GENERIC_MAPPING {
         GenericRead: FILE_GENERIC_READ,
         GenericWrite: FILE_GENERIC_WRITE,
@@ -749,7 +974,7 @@ fn validate_handle_security(
         for right in rights {
             check_access_denied(
                 absolute_descriptor.descriptor(),
-                token.0,
+                access_token,
                 &mapping,
                 right,
                 context,
@@ -767,7 +992,7 @@ fn validate_handle_security(
         ] {
             check_access_denied(
                 absolute_descriptor.descriptor(),
-                token.0,
+                access_token,
                 &mapping,
                 right,
                 context,
@@ -3023,19 +3248,35 @@ fn create_contained_suspended(
     let mut startup: STARTUPINFOW = unsafe { zeroed() };
     startup.cb = size_of::<STARTUPINFOW>() as u32;
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
-    let created = unsafe {
-        CreateProcessW(
-            image.as_ptr(),
-            command.as_mut_ptr(),
-            null(),
-            null(),
-            0,
-            CREATE_SUSPENDED,
-            null(),
-            directory.as_ptr(),
-            &startup,
-            &mut info,
-        )
+    let created = if let Some(token) = root.workload_token.as_ref() {
+        unsafe {
+            CreateProcessWithTokenW(
+                token.0,
+                0,
+                image.as_ptr(),
+                command.as_mut_ptr(),
+                CREATE_SUSPENDED,
+                null(),
+                directory.as_ptr(),
+                &startup,
+                &mut info,
+            )
+        }
+    } else {
+        unsafe {
+            CreateProcessW(
+                image.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                CREATE_SUSPENDED,
+                null(),
+                directory.as_ptr(),
+                &startup,
+                &mut info,
+            )
+        }
     };
     if created == 0 {
         return Err(last_error());
@@ -3094,7 +3335,8 @@ fn verify_image_digest(
     }
     if !root.test_acl_bypass() {
         let context = launch.image.to_string_lossy();
-        validate_handle_security(raw, false, false, false, &context)?;
+        let access_token = root.access_check_token()?;
+        validate_handle_security(raw, false, false, false, &context, access_token.0)?;
     }
     #[cfg(test)]
     if let Some(gate) = gate {
@@ -3145,7 +3387,8 @@ fn protect_directory_tree(
             let handle = open_directory_component(&current)?;
             if !root.test_acl_bypass() {
                 let context = current.to_string_lossy();
-                validate_directory_handle(handle.0, true, false, &context)?;
+                let access_token = root.access_check_token()?;
+                validate_directory_handle(handle.0, true, false, &context, access_token.0)?;
             } else {
                 let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
                 if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0
@@ -3244,6 +3487,7 @@ pub(crate) fn configured_test_launch_root() -> Arc<TrustedLaunchRoot> {
         Arc::new(TrustedLaunchRoot {
             path: final_path,
             _components: vec![handle],
+            workload_token: None,
             test_only_untrusted: true,
         })
     })
@@ -3367,6 +3611,24 @@ mod tests {
         entries: impl IntoIterator<Item = (String, NativeProcessLaunch)>,
     ) -> NativeProcessLaunchRegistry {
         NativeProcessLaunchRegistry::with_trusted_root(trusted_fixture_root(), entries)
+    }
+
+    #[test]
+    fn restricted_workload_token_removes_unapproved_privileges_and_has_users_restriction() {
+        let token = RestrictedWorkloadLaunchToken::from_current_process()
+            .expect("create restricted workload launch token");
+        assert_ne!(unsafe { IsTokenRestricted(token.handle()) }, 0);
+        assert!(has_builtin_users_restricting_sid(token.handle()).unwrap());
+        let _access_check_token = validate_launch_token(token.handle(), true, &mut |_| {})
+            .expect("restricted workload token passes the launch policy");
+        let privileges = token_information(token.handle(), TokenPrivileges).unwrap();
+        let raw = unsafe { &*privileges.words.as_ptr().cast::<TOKEN_PRIVILEGES>() };
+        let count = raw.PrivilegeCount as usize;
+        let records = unsafe { std::slice::from_raw_parts(raw.Privileges.as_ptr(), count) };
+        assert!(records.iter().all(|privilege| {
+            privilege.Attributes & windows_sys::Win32::Security::SE_PRIVILEGE_REMOVED != 0
+                || [(23, 0)].contains(&(privilege.Luid.LowPart, privilege.Luid.HighPart))
+        }));
     }
 
     #[test]
@@ -3514,6 +3776,7 @@ mod tests {
         let root = Arc::new(TrustedLaunchRoot {
             path,
             _components: Vec::new(),
+            workload_token: None,
             test_only_untrusted: true,
         });
         let launch = NativeProcessLaunch {
@@ -3976,7 +4239,15 @@ mod tests {
             }
         };
         assert_eq!(
-            validate_directory_handle(handle.0, true, false, "directory-reparse test fixture"),
+            validate_directory_handle(
+                handle.0,
+                true,
+                false,
+                "directory-reparse test fixture",
+                reject_privileged_inherited_token()
+                    .expect("current process token is accepted")
+                    .0,
+            ),
             Err(BrokerFault::Denied)
         );
         let _ = std::fs::remove_dir_all(&base);

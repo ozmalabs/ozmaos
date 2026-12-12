@@ -90,6 +90,15 @@ pass. The overall Core/QEMU job is still running. This is native development
 evidence; composed service lifecycle, durable OzmaFS, workload recovery, and
 full 2C closure remain open.
 
+Hosted run `48970987235` narrowed the remaining SCM start timeout to rejection
+of the elevated virtual-service token at the strict workload launch-token
+boundary. Keep that boundary closed and use a separate restricted workload
+token. The current local fix removes all child privileges except
+`SeChangeNotifyPrivilege`, restricts access checks with BUILTIN\Users, and
+limits the fixture Users ACE to launch read/execute objects. Native SCM
+validation of the corrected token and the lifecycle remains pending; 2C stays
+`in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 

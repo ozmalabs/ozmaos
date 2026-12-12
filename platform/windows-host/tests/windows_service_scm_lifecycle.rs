@@ -49,7 +49,7 @@ if ($AfterInstall) {
     $service = [System.Security.Principal.NTAccount]::new("NT SERVICE\$ServiceName").Translate([System.Security.Principal.SecurityIdentifier])
 }
 
-function Set-FixtureAcl([string]$Path, [bool]$Directory, [System.Security.AccessControl.FileSystemRights]$ServiceRights) {
+function Set-FixtureAcl([string]$Path, [bool]$Directory, [System.Security.AccessControl.FileSystemRights]$ServiceRights, [bool]$AllowBuiltinUsersRead = $false) {
     if ($Directory) {
         $acl = [System.Security.AccessControl.DirectorySecurity]::new()
         $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
@@ -77,22 +77,33 @@ function Set-FixtureAcl([string]$Path, [bool]$Directory, [System.Security.Access
             [System.Security.AccessControl.AccessControlType]::Allow
         ))
     }
+    if ($AllowBuiltinUsersRead) {
+        $builtinUsers = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            $builtinUsers,
+            $read,
+            [System.Security.AccessControl.InheritanceFlags]::None,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        ))
+    }
     Set-Acl -LiteralPath $Path -AclObject $acl
 }
 
 $read = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
 $modify = [System.Security.AccessControl.FileSystemRights]::Modify
-Set-FixtureAcl $Root $true $read
+Set-FixtureAcl $Root $true $read $true
 Set-FixtureAcl (Join-Path $Root 'bin') $true $read
 Set-FixtureAcl (Join-Path $Root 'control') $true $read
 Set-FixtureAcl (Join-Path $Root 'state') $true $modify
-Set-FixtureAcl (Join-Path $Root 'launch') $true $read
+Set-FixtureAcl (Join-Path $Root 'launch') $true $read $true
 foreach ($leaf in @(
     (Join-Path $Root 'bin\ozmaos-windows-service.exe'),
     (Join-Path $Root 'control\service.json'),
     (Join-Path $Root 'control\catalog.json'),
     (Join-Path $Root 'launch\ping.exe')
 )) { Set-FixtureAcl $leaf $false $read }
+Set-FixtureAcl (Join-Path $Root 'launch\ping.exe') $false $read $true
 "service_sid=$($service.Value)"
 "service_identity=$($service.Value)"
 "acl_root=$Root"

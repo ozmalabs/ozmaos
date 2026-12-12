@@ -91,8 +91,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 pub use workload_process::{
-    NativeProcessLaunch, NativeProcessLaunchRegistry, TrustedLaunchRoot, WindowsJobResourceLimits,
-    WindowsWorkloadProcessManager,
+    NativeProcessLaunch, NativeProcessLaunchRegistry, RestrictedWorkloadLaunchToken,
+    TrustedLaunchRoot, WindowsJobResourceLimits, WindowsWorkloadProcessManager,
 };
 
 const MAX_TOKEN_INFORMATION_BYTES: usize = 64 * 1024;
