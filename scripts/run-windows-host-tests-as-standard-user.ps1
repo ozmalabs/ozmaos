@@ -205,8 +205,12 @@ try {
 } catch [System.UnauthorizedAccessException] {
     Write-Output 'Verified: the temporary test identity cannot rename the protected test root.'
 } catch [System.IO.IOException] {
-    Write-Error "The protected test-root rename probe failed unexpectedly: $_"
-    exit 96
+    if (($_.Exception.HResult -band 0xFFFF) -eq 5) {
+        Write-Output 'Verified: the temporary test identity cannot rename the protected test root.'
+    } else {
+        Write-Error "The protected test-root rename probe failed unexpectedly: $_"
+        exit 96
+    }
 }
 if (Test-Path -LiteralPath "$ProtectedRoot.renamed") {
     try {
