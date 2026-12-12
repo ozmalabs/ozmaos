@@ -154,11 +154,15 @@ acceptance; 2C remains `in_progress`.
 Hosted run `48977759084` on `1ea605a` showed job creation and resource-limit
 readback pass, then `CreateProcessWithTokenW` returned Win32 5
 (`ERROR_ACCESS_DENIED`); job assignment was not reached. The native report does
-not yet establish which token or API access check caused the denial. The current
-diagnostic increment records whether the caller has enabled
-`SeImpersonatePrivilege` and the target token type, session, and restricted
-state. Keep the child token and ACL policy unchanged until native evidence
-isolates the failing check; 2C remains `in_progress`.
+not yet establish which token or API access check caused the denial. Run
+`48978262796` on `5efa354` then confirmed the caller has enabled
+`SeImpersonatePrivilege`, and the target is a restricted primary token in
+session 0. Microsoft documents that `CreateRestrictedToken` gives its output
+handle the same access mask as its input; the source handle had only
+`TOKEN_QUERY | TOKEN_DUPLICATE`, while `CreateProcessWithTokenW` also requires
+`TOKEN_ASSIGN_PRIMARY`. The current fix duplicates the restricted token with
+exactly the required launch rights and keeps the same restricted token policy.
+Native SCM rerun remains required; 2C stays `in_progress`.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.

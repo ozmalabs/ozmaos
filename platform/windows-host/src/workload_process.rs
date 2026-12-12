@@ -40,15 +40,15 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows_sys::Win32::Security::{
     AccessCheck, AclSizeInformation, CopySid, CreateRestrictedToken, CreateWellKnownSid,
-    DuplicateToken, GetAce, GetAclInformation, GetSecurityDescriptorControl,
+    DuplicateToken, DuplicateTokenEx, GetAce, GetAclInformation, GetSecurityDescriptorControl,
     GetSecurityDescriptorDacl, GetTokenInformation, IsTokenRestricted, IsValidAcl,
     IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, SecurityImpersonation, TokenElevation,
-    TokenGroups, TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenType, TokenUser,
-    WinBuiltinUsersSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+    TokenGroups, TokenPrimary, TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenType,
+    TokenUser, WinBuiltinUsersSid, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
     DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
     LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES,
-    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-    TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -282,12 +282,37 @@ impl RestrictedWorkloadLaunchToken {
         {
             return Err(win32_failure("CreateRestrictedToken(workload)"));
         }
-        let token = OwnedHandle(restricted_token);
-        if unsafe { IsTokenRestricted(token.0) } == 0 {
+        let restricted_token = OwnedHandle(restricted_token);
+        if unsafe { IsTokenRestricted(restricted_token.0) } == 0 {
             return Err(BrokerFault::Denied);
         }
-        let _access_check_token = validate_launch_token(token.0, true, &mut |_| {})?;
-        Ok(Self(token))
+        // CreateRestrictedToken preserves the source handle's access mask.
+        // CreateProcessWithTokenW requires TOKEN_ASSIGN_PRIMARY as well as
+        // query and duplicate access, so request exactly that launch access on
+        // a duplicate of the already restricted primary token.
+        let mut launch_token = null_mut();
+        if unsafe {
+            DuplicateTokenEx(
+                restricted_token.0,
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+                null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut launch_token,
+            )
+        } == 0
+            || launch_token.is_null()
+        {
+            return Err(win32_failure(
+                "DuplicateTokenEx(restricted workload primary)",
+            ));
+        }
+        let launch_token = OwnedHandle(launch_token);
+        if unsafe { IsTokenRestricted(launch_token.0) } == 0 {
+            return Err(BrokerFault::Denied);
+        }
+        let _access_check_token = validate_launch_token(launch_token.0, true, &mut |_| {})?;
+        Ok(Self(launch_token))
     }
 }
 
@@ -3807,6 +3832,11 @@ mod tests {
         let token = RestrictedWorkloadLaunchToken::from_current_process()
             .expect("create restricted workload launch token");
         assert_ne!(unsafe { IsTokenRestricted(token.handle()) }, 0);
+        assert_eq!(
+            token_scalar_information(token.handle(), TokenType),
+            Some(TokenPrimary as u32),
+            "workload process creation requires a primary token"
+        );
         assert!(has_builtin_users_restricting_sid(token.handle()).unwrap());
         let _access_check_token = validate_launch_token(token.handle(), true, &mut |_| {})
             .expect("restricted workload token passes the launch policy");

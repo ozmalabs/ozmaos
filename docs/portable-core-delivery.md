@@ -225,6 +225,14 @@ token's type, session, and restricted status. This error alone does not identify
 the failing access check. Keep the restricted token policy intact pending the
 native diagnostic rerun.
 
+Run `48978262796` on `5efa354` confirmed the caller privilege is present and
+enabled and the target is a restricted primary token in session 0. Microsoft
+documents that `CreateRestrictedToken` returns a handle with the same access
+mask as the source handle. The source requested `TOKEN_QUERY | TOKEN_DUPLICATE`,
+but `CreateProcessWithTokenW` also requires `TOKEN_ASSIGN_PRIMARY`. The current
+fix duplicates the already restricted token with those exact launch rights;
+native SCM validation is pending.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
