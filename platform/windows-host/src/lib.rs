@@ -84,7 +84,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 pub use workload_process::{
-    NativeProcessLaunch, NativeProcessLaunchRegistry, WindowsWorkloadProcessManager,
+    NativeProcessLaunch, NativeProcessLaunchRegistry, WindowsJobResourceLimits,
+    WindowsWorkloadProcessManager,
 };
 
 const MAX_TOKEN_INFORMATION_BYTES: usize = 64 * 1024;
@@ -2328,6 +2329,7 @@ mod sqlite_private_settings_tests {
                 image,
                 arguments: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
                 working_directory: None,
+                resource_limits: WindowsJobResourceLimits::default(),
             },
             digest,
         )

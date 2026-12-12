@@ -212,7 +212,16 @@ ignored; target-neutral runtime services pass 27 tests, and preflight passes.
 Responsiveness tests block inside image hashing and Stop and require unrelated
 Gets to finish within two seconds. Wine skips the native Job Object natural-exit
 assertion; hosted native Windows CI is pending. Resource-limit enforcement
-remains absent, so this does not complete 2C.5 or change the gate status.
+is being added as host-owned per-artifact policy: 50% CPU hard cap, 512 MiB
+aggregate Job commit, and 16 active processes by default. The provider applies
+and reads the Job Object configuration before child creation; native tests now
+exercise readback, descendant denial, memory pressure, and a CPU cap against an
+uncapped control. Local Windows GNU compilation and test-binary compilation
+pass, and Wine-safe bounds/invalid-policy tests pass; Wine lacks CPU Job Object
+support, so it fails closed and cannot qualify enforcement. Hosted native tests
+for this increment are pending. Job memory is commit charge rather than RSS;
+production launch authority remains open. This does not complete 2C.5 or change
+the gate status.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh

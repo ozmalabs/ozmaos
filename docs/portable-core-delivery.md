@@ -72,15 +72,24 @@ The 2026-12-12 local Windows provider increment reserves scoped mutations,
 exposes `Starting` and `Stopping`, hashes and terminates outside the shared
 state and journal locks, and uses bounded process/job waits. SQLite Submit
 receipts reconcile an uncertain committed reply into a `Lost` observation
-without relaunch; stop retries consult the durable receipt. Local Windows GNU
-tests under Wine pass 59/59 with two child-fixture tests ignored, and
-target-neutral runtime services pass 27/27. The natural Job Object exit case
-is skipped under Wine and still requires native Windows CI. Deterministic tests
-hold hashing and stopping while unrelated Gets must complete within two
-seconds; they also cover same-request Submit retry, in-memory revision CAS, and
-stable replay revisions across a concurrent Stop. These are development tests,
-not native qualification. Resource-limit enforcement and production launcher
-authority remain open, so 2C.5 is still in progress.
+without relaunch; stop retries consult the durable receipt. Windows GNU/Wine
+tests pass 59/59 with two child-fixture tests ignored, and target-neutral
+runtime services pass 27/27. The natural Job Object exit case is skipped under
+Wine and still requires native Windows CI. Deterministic tests hold hashing and
+stopping while unrelated Gets must complete within two seconds; they also
+cover same-request Submit retry, in-memory revision CAS, and stable replay
+revisions across a concurrent Stop.
+
+The follow-up host-owned launch policy applies a 50% CPU hard cap, 512 MiB
+aggregate Job commit limit, and 16-process ceiling per artifact by default.
+The provider configures and queries these limits before creating the child,
+and fails closed on invalid policy, API failure, or readback mismatch. Native
+tests cover exact readback, active-process denial, memory pressure and CPU
+budget; only bounds and invalid-policy denial run under Wine because Wine lacks
+the CPU Job Object API. Windows GNU compilation and test-binary compilation
+pass locally; native enforcement results are pending hosted Windows CI. Job
+memory limit is commit charge, not RSS or physical resident memory. Production
+launcher authority remains open, so 2C.5 is still in progress.
 
 1. Reserve the scoped request and revisions under a short lock. Serialize
    conflicting work per workload and expose starting or stopping observations.

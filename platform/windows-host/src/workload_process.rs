@@ -41,10 +41,20 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_CPU_RATE_CONTROL,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+#[cfg(test)]
+use windows_sys::Win32::System::Memory::{
+    VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+};
+#[cfg(test)]
+use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
     PROCESS_INFORMATION, STARTUPINFOW,
@@ -69,6 +79,49 @@ pub struct NativeProcessLaunch {
     pub image: PathBuf,
     pub arguments: Vec<OsString>,
     pub working_directory: Option<PathBuf>,
+    /// Host-selected limits applied to the contained Job Object before the
+    /// suspended process is assigned or resumed.
+    pub resource_limits: WindowsJobResourceLimits,
+}
+
+/// Resource ceilings selected by host policy for an artifact launch.
+///
+/// `cpu_rate_basis_points` is a hard cap in 1/10000 units of total system CPU
+/// capacity. `job_memory_limit_bytes` is aggregate job commit charge, not RSS
+/// or a physical-resident-memory ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsJobResourceLimits {
+    pub cpu_rate_basis_points: u32,
+    pub job_memory_limit_bytes: u64,
+    pub active_process_limit: u32,
+}
+
+impl WindowsJobResourceLimits {
+    const MIN_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_MEMORY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+    const MAX_ACTIVE_PROCESSES: u32 = 1024;
+
+    fn validate(self) -> Result<(), BrokerFault> {
+        if !(1..=10_000).contains(&self.cpu_rate_basis_points)
+            || !(Self::MIN_MEMORY_BYTES..=Self::MAX_MEMORY_BYTES)
+                .contains(&self.job_memory_limit_bytes)
+            || !(1..=Self::MAX_ACTIVE_PROCESSES).contains(&self.active_process_limit)
+            || usize::try_from(self.job_memory_limit_bytes).is_err()
+        {
+            return Err(BrokerFault::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+impl Default for WindowsJobResourceLimits {
+    fn default() -> Self {
+        Self {
+            cpu_rate_basis_points: 5_000,
+            job_memory_limit_bytes: 512 * 1024 * 1024,
+            active_process_limit: 16,
+        }
+    }
 }
 
 /// Host-owned exact digest -> invocation mapping. Keep this registry separate
@@ -445,6 +498,8 @@ impl WindowsWorkloadProcessManager {
             .entries
             .get(&request.artifact_digest)
             .ok_or(BrokerFault::Denied)?;
+        // Validate host policy before opening or hashing the artifact.
+        launch.resource_limits.validate()?;
         #[cfg(test)]
         let image_gate = self.test_hooks.image_gate.lock().unwrap().clone();
         // Hashing, process creation and job assignment run without State or
@@ -1843,20 +1898,22 @@ fn wait_for_job_empty(job: HANDLE, timeout: std::time::Duration) -> Result<(), B
     }
 }
 
-fn create_contained_suspended(launch: &NativeProcessLaunch) -> Result<StagedChild, BrokerFault> {
-    let mut job_attributes: SECURITY_ATTRIBUTES = unsafe { zeroed() };
-    job_attributes.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
-    job_attributes.bInheritHandle = 0;
-    let job_handle = unsafe { CreateJobObjectW(&job_attributes, null()) };
-    if job_handle.is_null() {
-        return Err(last_error());
-    }
-    let job = OwnedHandle(job_handle);
+fn apply_and_verify_job_resource_limits(
+    job: HANDLE,
+    policy: WindowsJobResourceLimits,
+) -> Result<(), BrokerFault> {
+    policy.validate()?;
+
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    limits.BasicLimitInformation.ActiveProcessLimit = policy.active_process_limit;
+    limits.JobMemoryLimit =
+        usize::try_from(policy.job_memory_limit_bytes).map_err(|_| BrokerFault::Unavailable)?;
     if unsafe {
         SetInformationJobObject(
-            job.0,
+            job,
             JobObjectExtendedLimitInformation,
             &limits as *const _ as *const _,
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
@@ -1865,6 +1922,96 @@ fn create_contained_suspended(launch: &NativeProcessLaunch) -> Result<StagedChil
     {
         return Err(last_error());
     }
+
+    let cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+        ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+        Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 {
+            CpuRate: policy.cpu_rate_basis_points,
+        },
+    };
+    if unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectCpuRateControlInformation,
+            &cpu as *const _ as *const _,
+            size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+
+    let effective = query_job_resource_limits(job)?;
+    if effective != policy {
+        return Err(BrokerFault::Unavailable);
+    }
+    Ok(())
+}
+
+fn query_job_resource_limits(job: HANDLE) -> Result<WindowsJobResourceLimits, BrokerFault> {
+    let mut effective: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    if unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &mut effective as *mut _ as *mut _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    let expected_limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    let allowed_limit_flags = expected_limit_flags | JOB_OBJECT_LIMIT_CPU_RATE_CONTROL;
+    if effective.BasicLimitInformation.LimitFlags & expected_limit_flags != expected_limit_flags
+        || effective.BasicLimitInformation.LimitFlags & !allowed_limit_flags != 0
+        || effective.BasicLimitInformation.ActiveProcessLimit == 0
+        || effective.JobMemoryLimit == 0
+    {
+        return Err(BrokerFault::Unavailable);
+    }
+
+    let mut effective_cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { zeroed() };
+    if unsafe {
+        QueryInformationJobObject(
+            job,
+            JobObjectCpuRateControlInformation,
+            &mut effective_cpu as *mut _ as *mut _,
+            size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    let cpu_rate = unsafe { effective_cpu.Anonymous.CpuRate };
+    if effective_cpu.ControlFlags
+        != (JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP)
+        || !(1..=10_000).contains(&cpu_rate)
+    {
+        return Err(BrokerFault::Unavailable);
+    }
+    Ok(WindowsJobResourceLimits {
+        cpu_rate_basis_points: cpu_rate,
+        job_memory_limit_bytes: effective.JobMemoryLimit as u64,
+        active_process_limit: effective.BasicLimitInformation.ActiveProcessLimit,
+    })
+}
+
+fn create_contained_suspended(launch: &NativeProcessLaunch) -> Result<StagedChild, BrokerFault> {
+    launch.resource_limits.validate()?;
+    let mut job_attributes: SECURITY_ATTRIBUTES = unsafe { zeroed() };
+    job_attributes.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
+    job_attributes.bInheritHandle = 0;
+    let job_handle = unsafe { CreateJobObjectW(&job_attributes, null()) };
+    if job_handle.is_null() {
+        return Err(last_error());
+    }
+    let job = OwnedHandle(job_handle);
+    apply_and_verify_job_resource_limits(job.0, launch.resource_limits)?;
 
     let image: Vec<u16> = launch
         .image
@@ -2179,12 +2326,111 @@ mod tests {
                 OsString::from("--ignored"),
             ],
             working_directory: None,
+            resource_limits: WindowsJobResourceLimits::default(),
         }
+    }
+
+    #[test]
+    fn windows_job_resource_limits_validate_bounds() {
+        let default = WindowsJobResourceLimits::default();
+        assert!(default.validate().is_ok());
+
+        for cpu_rate_basis_points in [0, 10_001] {
+            assert!(WindowsJobResourceLimits {
+                cpu_rate_basis_points,
+                ..default
+            }
+            .validate()
+            .is_err());
+        }
+        for job_memory_limit_bytes in [
+            WindowsJobResourceLimits::MIN_MEMORY_BYTES - 1,
+            WindowsJobResourceLimits::MAX_MEMORY_BYTES + 1,
+        ] {
+            assert!(WindowsJobResourceLimits {
+                job_memory_limit_bytes,
+                ..default
+            }
+            .validate()
+            .is_err());
+        }
+        for active_process_limit in [0, WindowsJobResourceLimits::MAX_ACTIVE_PROCESSES + 1] {
+            assert!(WindowsJobResourceLimits {
+                active_process_limit,
+                ..default
+            }
+            .validate()
+            .is_err());
+        }
+        assert!(WindowsJobResourceLimits {
+            cpu_rate_basis_points: 1,
+            job_memory_limit_bytes: WindowsJobResourceLimits::MIN_MEMORY_BYTES,
+            active_process_limit: 1,
+        }
+        .validate()
+        .is_ok());
+        assert!(WindowsJobResourceLimits {
+            cpu_rate_basis_points: 10_000,
+            job_memory_limit_bytes: WindowsJobResourceLimits::MAX_MEMORY_BYTES,
+            active_process_limit: WindowsJobResourceLimits::MAX_ACTIVE_PROCESSES,
+        }
+        .validate()
+        .is_ok());
+    }
+
+    #[test]
+    fn native_job_limits_are_configured_and_read_back_exactly() {
+        if std::env::var_os("OZMAOS_SKIP_WINE_JOB_LIMIT_TESTS").is_some() {
+            eprintln!("skipping Job Object resource-limit readback under Wine");
+            return;
+        }
+        let job = unsafe { CreateJobObjectW(null(), null()) };
+        assert!(
+            !job.is_null(),
+            "CreateJobObjectW failed: {:?}",
+            last_error()
+        );
+        let job = OwnedHandle(job);
+        let expected = WindowsJobResourceLimits::default();
+        apply_and_verify_job_resource_limits(job.0, expected).unwrap();
+        assert_eq!(query_job_resource_limits(job.0).unwrap(), expected);
     }
 
     fn digest_path(path: &std::path::Path) -> String {
         let digest = Sha256::digest(std::fs::read(path).unwrap());
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn invalid_host_resource_policy_denies_before_image_open_or_process_creation() {
+        let mut launch = long_running_launch();
+        launch.image = PathBuf::from("missing-image-for-invalid-resource-policy.exe");
+        launch.resource_limits.active_process_limit = 0;
+        let digest = "a".repeat(64);
+        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let mut manager = WindowsWorkloadProcessManager::new(registry);
+        let session = test_session("owner-invalid-limits", "app-invalid-limits", "session");
+        let request = WorkloadSubmitRequest {
+            workload_id: "invalid-limits".to_owned(),
+            expected_store_revision: 0,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: digest,
+        };
+
+        assert_eq!(
+            manager.submit(&session, "invalid-limits-request", &request),
+            Err(BrokerFault::Unavailable)
+        );
+        assert_eq!(
+            manager
+                .test_hooks
+                .launch_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let state = manager.state.lock().unwrap();
+        assert_eq!(state.store_revision, 0);
+        assert!(!state.records.contains_key("invalid-limits"));
     }
 
     #[test]
@@ -2732,6 +2978,256 @@ mod tests {
     }
 
     #[test]
+    fn active_process_limit_denies_descendant_creation() {
+        if std::env::var_os("OZMAOS_SKIP_WINE_JOB_LIMIT_TESTS").is_some() {
+            eprintln!("skipping Job Object active-process enforcement under Wine");
+            return;
+        }
+        let mut launch = fixture_launch("active_process_limit_child_fixture");
+        launch.resource_limits.active_process_limit = 1;
+        let digest = digest_path(&launch.image);
+        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let mut manager = WindowsWorkloadProcessManager::new(registry);
+        let session = test_session("owner-process-limit", "app-process-limit", "session");
+        manager
+            .submit(
+                &session,
+                "process-limit-submit",
+                &WorkloadSubmitRequest {
+                    workload_id: "process-limit".to_owned(),
+                    expected_store_revision: 0,
+                    backend: WorkloadBackend::NativeProcess,
+                    artifact_digest: digest,
+                },
+            )
+            .unwrap();
+        let group = manager
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .get("process-limit")
+            .unwrap()
+            .process_group
+            .clone()
+            .unwrap();
+        assert_eq!(
+            unsafe { WaitForSingleObject(group.process.0, 30_000) },
+            WAIT_OBJECT_0,
+            "the fixture did not finish after its descendant was denied"
+        );
+        let mut exit_code = u32::MAX;
+        assert_ne!(
+            unsafe { GetExitCodeProcess(group.process.0, &mut exit_code) },
+            0
+        );
+        assert_eq!(
+            exit_code, 0,
+            "the fixture reports failure if Windows permits the extra process"
+        );
+        assert_eq!(job_active_processes(group.job.0).unwrap(), 0);
+    }
+
+    fn run_cpu_limit_fixture(
+        cpu_rate_basis_points: u32,
+    ) -> (std::time::Duration, std::time::Duration) {
+        let mut launch = fixture_launch("cpu_hard_cap_child_fixture");
+        launch.resource_limits.cpu_rate_basis_points = cpu_rate_basis_points;
+        let digest = digest_path(&launch.image);
+        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let mut manager = WindowsWorkloadProcessManager::new(registry);
+        let session = test_session("owner-cpu-limit", "app-cpu-limit", "session-cpu-limit");
+        manager
+            .submit(
+                &session,
+                "cpu-limit-submit",
+                &WorkloadSubmitRequest {
+                    workload_id: format!("cpu-limit-{cpu_rate_basis_points}"),
+                    expected_store_revision: 0,
+                    backend: WorkloadBackend::NativeProcess,
+                    artifact_digest: digest,
+                },
+            )
+            .unwrap();
+        let group = manager
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .get(&format!("cpu-limit-{cpu_rate_basis_points}"))
+            .unwrap()
+            .process_group
+            .clone()
+            .unwrap();
+        let before = job_cpu_time(group.job.0).unwrap();
+        let start = std::time::Instant::now();
+        if unsafe { WaitForSingleObject(group.process.0, 15_000) } != WAIT_OBJECT_0 {
+            let _ = unsafe { TerminateJobObject(group.job.0, 1) };
+            let _ = unsafe { WaitForSingleObject(group.process.0, 30_000) };
+            panic!("CPU fixture exceeded its bounded 15 second runtime");
+        }
+        let wall = start.elapsed();
+        let after = job_cpu_time(group.job.0).unwrap();
+        let mut exit_code = u32::MAX;
+        assert_ne!(
+            unsafe { GetExitCodeProcess(group.process.0, &mut exit_code) },
+            0
+        );
+        assert_eq!(exit_code, 0, "CPU fixture child failed");
+        (wall, after.saturating_sub(before))
+    }
+
+    fn job_cpu_time(job: HANDLE) -> Result<std::time::Duration, BrokerFault> {
+        let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
+        if unsafe {
+            QueryInformationJobObject(
+                job,
+                JobObjectBasicAccountingInformation,
+                &mut accounting as *mut _ as *mut _,
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_error());
+        }
+        let ticks = (accounting.TotalUserTime + accounting.TotalKernelTime).max(0) as u64;
+        Ok(std::time::Duration::from_nanos(ticks.saturating_mul(100)))
+    }
+
+    #[test]
+    fn cpu_hard_cap_limits_job_time_against_uncapped_control() {
+        if std::env::var_os("OZMAOS_SKIP_WINE_JOB_LIMIT_TESTS").is_some() {
+            eprintln!("skipping CPU Job Object enforcement under Wine");
+            return;
+        }
+        const CPU_CAP: u32 = 2_000;
+        let processor_count = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(16);
+        let (cap_wall, cap_cpu) = run_cpu_limit_fixture(CPU_CAP);
+        let (control_wall, control_cpu) = run_cpu_limit_fixture(10_000);
+        let cap_budget =
+            f64::from(CPU_CAP) / 10_000.0 * processor_count as f64 * cap_wall.as_secs_f64();
+        let control_budget = processor_count as f64 * control_wall.as_secs_f64();
+        let control_ratio = control_cpu.as_secs_f64() / control_budget.max(0.001);
+        if control_ratio < 0.5 {
+            eprintln!(
+                "CPU hard-cap measurement inconclusive: control used {:.2}s CPU over {:.2}s x {} CPUs (ratio {:.2}); capped run used {:.2}s CPU over {:.2}s",
+                control_cpu.as_secs_f64(),
+                control_wall.as_secs_f64(),
+                processor_count,
+                control_ratio,
+                cap_cpu.as_secs_f64(),
+                cap_wall.as_secs_f64(),
+            );
+            return;
+        }
+        let allowed = cap_budget * 1.30 + 0.25;
+        assert!(
+            cap_cpu.as_secs_f64() <= allowed,
+            "CPU hard cap exceeded: observed {:.2}s CPU over {:.2}s; budget {:.2}s across {} logical CPUs (uncapped control {:.2}s over {:.2}s)",
+            cap_cpu.as_secs_f64(),
+            cap_wall.as_secs_f64(),
+            cap_budget,
+            processor_count,
+            control_cpu.as_secs_f64(),
+            control_wall.as_secs_f64(),
+        );
+        assert!(
+            control_cpu.as_secs_f64() > cap_cpu.as_secs_f64(),
+            "uncapped control did not exceed capped job CPU time: control {:.2}s, capped {:.2}s",
+            control_cpu.as_secs_f64(),
+            cap_cpu.as_secs_f64(),
+        );
+    }
+
+    #[test]
+    fn job_memory_limit_rejects_excess_commit_charge() {
+        if std::env::var_os("OZMAOS_SKIP_WINE_JOB_LIMIT_TESTS").is_some() {
+            eprintln!("skipping Job Object memory enforcement under Wine");
+            return;
+        }
+        let mut launch = fixture_launch("job_memory_limit_child_fixture");
+        launch.resource_limits.cpu_rate_basis_points = 10_000;
+        launch.resource_limits.job_memory_limit_bytes = WindowsJobResourceLimits::MIN_MEMORY_BYTES;
+        let digest = digest_path(&launch.image);
+        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let mut manager = WindowsWorkloadProcessManager::new(registry);
+        let session = test_session(
+            "owner-memory-limit",
+            "app-memory-limit",
+            "session-memory-limit",
+        );
+        manager
+            .submit(
+                &session,
+                "memory-limit-submit",
+                &WorkloadSubmitRequest {
+                    workload_id: "memory-limit".to_owned(),
+                    expected_store_revision: 0,
+                    backend: WorkloadBackend::NativeProcess,
+                    artifact_digest: digest,
+                },
+            )
+            .unwrap();
+        let group = manager
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .get("memory-limit")
+            .unwrap()
+            .process_group
+            .clone()
+            .unwrap();
+        assert_eq!(
+            unsafe { WaitForSingleObject(group.process.0, 15_000) },
+            WAIT_OBJECT_0,
+            "memory pressure fixture exceeded its bounded runtime"
+        );
+        let mut exit_code = u32::MAX;
+        assert_ne!(
+            unsafe { GetExitCodeProcess(group.process.0, &mut exit_code) },
+            0
+        );
+        assert_eq!(
+            exit_code, 0,
+            "memory quota was not enforced by the child fixture"
+        );
+        let mut effective: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        assert_ne!(
+            unsafe {
+                QueryInformationJobObject(
+                    group.job.0,
+                    JobObjectExtendedLimitInformation,
+                    &mut effective as *mut _ as *mut _,
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        assert_eq!(
+            effective.JobMemoryLimit as u64,
+            WindowsJobResourceLimits::MIN_MEMORY_BYTES
+        );
+        assert!(
+            effective.PeakJobMemoryUsed <= effective.JobMemoryLimit,
+            "peak job commit {} exceeded configured limit {}",
+            effective.PeakJobMemoryUsed,
+            effective.JobMemoryLimit
+        );
+        assert!(
+            effective.PeakJobMemoryUsed >= effective.JobMemoryLimit * 80 / 100,
+            "memory denial occurred before the Job Object cap was approached: peak job commit {} of configured limit {}",
+            effective.PeakJobMemoryUsed,
+            effective.JobMemoryLimit
+        );
+    }
+
+    #[test]
     fn blocked_submit_does_not_block_unrelated_get_and_retry_is_single_launch() {
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
@@ -3064,4 +3560,113 @@ mod tests {
     #[test]
     #[ignore = "launched as a contained child by process-manager tests"]
     fn natural_exit_child_fixture() {}
+
+    #[test]
+    #[ignore = "launched as a contained child by the active-process limit test"]
+    fn active_process_limit_child_fixture() {
+        let system_root = std::env::var_os("SystemRoot").expect("Windows SystemRoot");
+        let image = PathBuf::from(system_root).join("System32").join("ping.exe");
+        assert!(image.is_file(), "the descendant fixture image must exist");
+        let result = std::process::Command::new(image)
+            .args(["-n", "30", "127.0.0.1"])
+            .spawn();
+        match result {
+            Ok(mut child) => {
+                let _ = child.kill();
+                panic!("the Job Object active-process limit allowed a descendant");
+            }
+            Err(error) => {
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(1816),
+                    "expected ERROR_NOT_ENOUGH_QUOTA from the active-process limit"
+                );
+                eprintln!("descendant creation denied by active-process limit: {error}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "launched as a contained child by the job memory-limit test"]
+    fn job_memory_limit_child_fixture() {
+        const CHUNK_BYTES: usize = 1024 * 1024;
+        const PAGE_BYTES: usize = 4096;
+        const MAX_COMMIT_BYTES: usize = 80 * 1024 * 1024;
+        const MIN_COMMIT_BYTES: usize = 8 * 1024 * 1024;
+
+        let mut allocations: Vec<*mut std::ffi::c_void> = Vec::new();
+        let mut committed_bytes = 0usize;
+        while committed_bytes < MAX_COMMIT_BYTES {
+            let allocation = unsafe {
+                VirtualAlloc(
+                    null_mut(),
+                    CHUNK_BYTES,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            if allocation.is_null() {
+                let error = unsafe { GetLastError() };
+                if committed_bytes < MIN_COMMIT_BYTES {
+                    for allocation in allocations {
+                        assert_ne!(unsafe { VirtualFree(allocation, 0, MEM_RELEASE) }, 0);
+                    }
+                    panic!(
+                        "memory pressure fixture failed before useful allocation: committed={committed_bytes}, win32_error={error}"
+                    );
+                }
+                eprintln!(
+                    "job memory limit denied commit after {} bytes (Win32 error {error})",
+                    committed_bytes
+                );
+                for allocation in allocations {
+                    assert_ne!(unsafe { VirtualFree(allocation, 0, MEM_RELEASE) }, 0);
+                }
+                return;
+            }
+
+            let bytes = allocation.cast::<u8>();
+            for offset in (0..CHUNK_BYTES).step_by(PAGE_BYTES) {
+                unsafe { std::ptr::write_volatile(bytes.add(offset), 0xA5) };
+            }
+            allocations.push(allocation);
+            committed_bytes += CHUNK_BYTES;
+        }
+        for allocation in allocations {
+            assert_ne!(unsafe { VirtualFree(allocation, 0, MEM_RELEASE) }, 0);
+        }
+        panic!(
+            "Job Object memory limit did not deny commit by {} bytes",
+            MAX_COMMIT_BYTES
+        );
+    }
+
+    #[test]
+    #[ignore = "launched as a contained child by the CPU hard-cap test"]
+    fn cpu_hard_cap_child_fixture() {
+        let worker_count = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(16);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let stop = stop.clone();
+            workers.push(std::thread::spawn(move || {
+                let mut value = 1u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    value = value.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    std::hint::black_box(value);
+                }
+            }));
+        }
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(6) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
 }
