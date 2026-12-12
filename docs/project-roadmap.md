@@ -272,11 +272,18 @@ the inherited-token `CreateProcessW` control creates a suspended child,
 assigns it to the same job, terminates it, and waits successfully. Full
 window-station and desktop access checks pass. The native SCM workload case
 and all following recovery/removal cases remain deferred; setup, install/start,
-Settings/OzmaFS, and cleanup passed. Microsoft documents different null
-environment handling for the two APIs; this is a hypothesis, not a proven
-cause. The current debug diagnostic retries both token cases with an explicit
-Unicode copy of the service environment and terminates each suspended child
-before execution. Hosted validation remains required.
+Settings/OzmaFS, and cleanup passed. Hosted run `49002755631` on `a6e60f3`
+tested the documented null-environment difference and falsified that
+hypothesis: both token cases still return Win32 5 / NTSTATUS `0xC0000023` with
+explicit Unicode service environments, while inherited-token `CreateProcessW`
+succeeds as a suspended, job-assigned child and is terminated and waited.
+Native host-boundary and service-configuration suites passed; WorkloadSubmit
+and later lifecycle cases remain open. Treat NTSTATUS as secondary evidence
+because `RtlGetLastNtStatus` reports the thread's last status and may not be
+the direct cause. Next, compare documented `CreateProcessAsUserW` using the
+same restricted token and suspended job containment; do not grant the absent
+`SeIncreaseQuotaPrivilege` for this diagnostic. Keep production launch denied
+until a documented API succeeds with the restricted token.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop

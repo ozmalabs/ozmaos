@@ -292,10 +292,19 @@ and desktop checks passed, but restricted-token and source-service-token
 `CreateProcessW` control with the same image, command, directory, desktop, and
 job created a suspended child, assigned it to the job, then terminated and
 waited successfully. WorkloadSubmit and later lifecycle cases remain open.
-The current debug-only diagnostic retries both token variants with an explicit
-Unicode copy of the service environment because the APIs document different
-null-environment behavior. This environment hypothesis remains unproven; the
-probe never resumes its child.
+Hosted run `49002755631` on `a6e60f3` (Windows Server 2025 build 26100; report
+SHA-256 `c5ee0bf661164ace7ba520783125d408464599dae579836f6d1614c9cda9b23d`)
+passed native host-boundary and service-configuration suites, service
+install/start, Settings/OzmaFS writes, and cleanup. Explicit Unicode service
+environments did not change either token-based call: both returned Win32 5 /
+NTSTATUS `0xC0000023`. The inherited-token `CreateProcessW` control again
+created a suspended child, assigned it to the same job, terminated it, and
+waited. The environment hypothesis is falsified; WorkloadSubmit and later
+lifecycle cases remain open. The next diagnostic compares documented
+`CreateProcessAsUserW` using the restricted token, same launch inputs, explicit
+environment, and suspended job containment. The service lacks
+`SeIncreaseQuotaPrivilege`; do not grant it for the diagnostic. Treat
+`RtlGetLastNtStatus` as secondary evidence rather than a proven root cause.
 
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required

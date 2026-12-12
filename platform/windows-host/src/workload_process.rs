@@ -89,6 +89,8 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     CloseDesktop, CloseWindowStation, GetProcessWindowStation, GetThreadDesktop,
     GetUserObjectInformationW, OpenDesktopW, OpenWindowStationW, UOI_NAME,
 };
+#[cfg(debug_assertions)]
+use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 #[cfg(debug_assertions)]
@@ -3770,6 +3772,16 @@ fn create_contained_suspended(
                 observe,
             );
             #[cfg(debug_assertions)]
+            probe_as_user_process_creation(
+                job.0,
+                token.handle(),
+                launch,
+                &image,
+                &directory,
+                &startup,
+                observe,
+            );
+            #[cfg(debug_assertions)]
             probe_inherited_process_creation(job.0, launch, &image, &directory, &startup, observe);
         }
         return Err(map_win32_error(error));
@@ -3959,6 +3971,79 @@ fn probe_explicit_environment_process_creation(
     let waited = unsafe { WaitForSingleObject(process.0, 30_000) } == WAIT_OBJECT_0;
     observe(&format!(
         "process:create:{token_label}-explicit-environment:terminated={terminated}:waited={waited}"
+    ));
+    drop(thread);
+}
+
+#[cfg(debug_assertions)]
+fn probe_as_user_process_creation(
+    job: HANDLE,
+    token: HANDLE,
+    launch: &NativeProcessLaunch,
+    image: &[u16],
+    directory: &[u16],
+    startup: &STARTUPINFOW,
+    observe: &mut impl FnMut(&str),
+) {
+    // Compare the other documented API that accepts the same restricted
+    // primary token. The service lacks SeIncreaseQuotaPrivilege, so this may
+    // fail before child creation; do not grant that privilege for diagnostics.
+    let environment = unsafe { GetEnvironmentStringsW() };
+    if environment.is_null() {
+        observe(&format!(
+            "process:create:as-user:environment-error:{}",
+            unsafe { GetLastError() }
+        ));
+        return;
+    }
+
+    let mut command = make_command_line(&launch.image, &launch.arguments);
+    let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    observe("process:create:as-user:start");
+    let created = unsafe {
+        CreateProcessAsUserW(
+            token,
+            image.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            environment.cast(),
+            directory.as_ptr(),
+            startup,
+            &mut info,
+        )
+    };
+    let error = if created == 0 {
+        Some((unsafe { GetLastError() }, unsafe { RtlGetLastNtStatus() }
+            as u32))
+    } else {
+        None
+    };
+    unsafe { FreeEnvironmentStringsW(environment) };
+    if let Some((error, ntstatus)) = error {
+        observe(&format!(
+            "process:create:as-user:error:win32={error}:ntstatus={ntstatus:#010x}"
+        ));
+        return;
+    }
+
+    let process = OwnedHandle(info.hProcess);
+    let thread = OwnedHandle(info.hThread);
+    observe("process:create:as-user:created-suspended");
+    if unsafe { AssignProcessToJobObject(job, process.0) } == 0 {
+        observe(&format!(
+            "process:create:as-user:job-assign-error:win32={}",
+            unsafe { GetLastError() }
+        ));
+    } else {
+        observe("process:create:as-user:job-assigned");
+    }
+    let terminated = unsafe { TerminateProcess(process.0, 1) } != 0;
+    let waited = unsafe { WaitForSingleObject(process.0, 30_000) } == WAIT_OBJECT_0;
+    observe(&format!(
+        "process:create:as-user:terminated={terminated}:waited={waited}"
     ));
     drop(thread);
 }
