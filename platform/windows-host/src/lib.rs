@@ -441,8 +441,8 @@ pub struct ServicePipeSecurity<'a> {
 impl<'a> ServicePipeSecurity<'a> {
     /// Validate an explicit DACL from service policy. Because restricted
     /// workloads carry a per-service SID under Ozma's private workload SID
-    /// authority, this rejects that SID namespace in addition to non-basic
-    /// ACE forms.
+    /// authority and a standard restricted SID, this rejects both SID classes
+    /// in addition to non-basic ACE forms.
     ///
     /// # Safety
     /// `descriptor` and any pointers it contains must refer to valid writable
@@ -474,16 +474,17 @@ impl<'a> ServicePipeSecurity<'a> {
         {
             return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
         }
-        if pipe_dacl_grants_workload_sid(dacl)? {
+        if pipe_dacl_grants_restricted_workload_sid(dacl)? {
             return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
         }
         Ok(Self { descriptor })
     }
 }
 
-/// Workload restricting SIDs live under a private Ozma SID authority. Never
-/// grant any SID in that namespace access to the service pipe.
-fn pipe_dacl_grants_workload_sid(
+/// Workload tokens may carry BUILTIN\Users as a system-file restriction SID
+/// and a per-service SID under Ozma's private authority. Never grant either
+/// SID class access to the service pipe.
+fn pipe_dacl_grants_restricted_workload_sid(
     dacl: *mut windows_sys::Win32::Security::ACL,
 ) -> Result<bool, HostBoundaryError> {
     let mut information = ACL_SIZE_INFORMATION {
@@ -528,8 +529,11 @@ fn pipe_dacl_grants_workload_sid(
                     return Err(HostBoundaryError::InvalidServiceSecurityDescriptor);
                 }
                 let sid_bytes = unsafe { std::slice::from_raw_parts(sid.cast::<u8>(), sid_len) };
-                if sid_bytes.get(2..8)
-                    == Some(workload_process::OZMA_WORKLOAD_SID_AUTHORITY.as_slice())
+                const BUILTIN_USERS_SID: [u8; 16] =
+                    [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0];
+                if sid_bytes == BUILTIN_USERS_SID
+                    || sid_bytes.get(2..8)
+                        == Some(workload_process::OZMA_WORKLOAD_SID_AUTHORITY.as_slice())
                 {
                     return Ok(true);
                 }
@@ -594,6 +598,26 @@ mod restricted_workload_pipe_acl_tests {
             );
         }
         assert_ne!(unsafe { IsValidSid(sid) }, 0);
+        let descriptor = unsafe { &mut *raw_descriptor.cast::<SECURITY_DESCRIPTOR>() };
+        assert!(unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor) }.is_err());
+    }
+
+    #[test]
+    fn service_pipe_rejects_builtin_users_allow_ace() {
+        let sddl: Vec<u16> = "D:P(A;;GRGW;;;BU)".encode_utf16().chain(Some(0)).collect();
+        let mut raw_descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut raw_descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let _descriptor = SecurityDescriptorAllocation(raw_descriptor);
         let descriptor = unsafe { &mut *raw_descriptor.cast::<SECURITY_DESCRIPTOR>() };
         assert!(unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor) }.is_err());
     }

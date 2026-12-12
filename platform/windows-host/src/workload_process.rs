@@ -1415,10 +1415,16 @@ fn create_restriction_probe_token(
         return Err(unsafe { GetLastError() });
     }
     let restricted_primary = OwnedHandle(restricted_primary);
-    if !has_expected_restricting_sid(restricted_primary.0, expected_private_sid).unwrap_or(false)
-        || !has_restriction_probe_sid(restricted_primary.0, &sid.0).unwrap_or(false)
-    {
-        return Err(0);
+    let private_sid_retained =
+        has_expected_restricting_sid(restricted_primary.0, expected_private_sid)
+            .map_err(|_| 3_u32)?;
+    if !private_sid_retained {
+        return Err(1);
+    }
+    let candidate_sid_added =
+        has_restriction_probe_sid(restricted_primary.0, &sid.0).map_err(|_| 4_u32)?;
+    if !candidate_sid_added {
+        return Err(2);
     }
     let mut impersonation = null_mut();
     if unsafe {

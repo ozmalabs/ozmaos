@@ -385,6 +385,17 @@ next diagnostic creates a single token from the service token with both private 
 candidate SIDs and the production privilege removals. No token policy change is
 accepted until this probe runs natively and pipe reach is reviewed.
 
+Hosted run `49015411497` on `0fbda54` did not complete the candidate checks.
+Windows accepted a combined private-plus-Users restriction token, but the probe's
+validation returned a generic error before AccessCheck; App Packages candidates
+returned Win32 87. The original workload token still lacked DLL read/execute access
+and exited `0xc0000022`. Report SHA-256
+`d424d05f87f5db8067d100841a156e9a34f7d34e1d79b76d149b9520a5a9412c`; artifact ZIP
+SHA-256 `eaf643f313ae3fad932077197055f2ae2131b89e91233a32bc05ccf19960ffb8`. Local
+diagnostics now distinguish private-SID retention from candidate-SID insertion.
+No production token change is accepted without a valid candidate AccessCheck and
+pipe isolation. 2C remains `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

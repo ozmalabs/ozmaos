@@ -429,6 +429,15 @@ local probe now constructs candidate tokens in one call from the original servic
 token, retaining the private SID and production privilege deletions. Keep 2C
 `in_progress`.
 
+Hosted run `49015411497` on `0fbda54` returned success from the one-call Users
+candidate creation but failed its candidate-token presence check before AccessCheck;
+App Packages probes returned Win32 87. This is an inconclusive diagnostic, and the
+production child still fails DLL access. Report SHA-256
+`d424d05f87f5db8067d100841a156e9a34f7d34e1d79b76d149b9520a5a9412c`; artifact ZIP
+SHA-256 `eaf643f313ae3fad932077197055f2ae2131b89e91233a32bc05ccf19960ffb8`. The next
+probe separately reports private-SID retention and candidate-SID insertion.
+2C remains `in_progress`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
