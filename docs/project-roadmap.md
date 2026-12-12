@@ -191,7 +191,11 @@ the same service share this SID, so this does not establish isolation between
 workloads of that service. The SCM fixture provisions filesystem ACLs for its
 temporary launch tree; a general installer/provisioner for arbitrary trusted
 launch roots is still absent. Hosted native lifecycle validation remains
-required; keep 2C `in_progress`.
+required; keep 2C `in_progress`. Hosted run `48983302032` on `539f3b6` failed
+one native host-boundary test because it sampled Job Object active-process
+count immediately after the fixture process signaled exit; service configuration
+and SCM lifecycle steps were skipped. The local test now polls the bounded
+Job-empty helper before asserting the final count. A rerun is required.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.

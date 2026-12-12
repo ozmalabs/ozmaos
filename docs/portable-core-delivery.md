@@ -262,7 +262,11 @@ so this design does not establish cross-workload isolation within that service.
 The SCM fixture provisions the filesystem ACEs for its temporary launch tree;
 a general installer/provisioner for arbitrary trusted launch roots is still
 absent. Native SCM launch and complete lifecycle validation remain required;
-2C stays `in_progress`.
+2C stays `in_progress`. Hosted run `48983302032` on `539f3b6` failed one native
+host-boundary test because it sampled Job Object active-process count
+immediately after the process signaled exit; the service-config and SCM
+lifecycle steps were skipped. A bounded wait for Job Object emptiness now
+precedes the assertion, and hosted rerun remains required.
 
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required

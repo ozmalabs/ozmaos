@@ -5871,6 +5871,8 @@ mod tests {
             exit_code, 0,
             "the fixture reports failure if Windows permits the extra process"
         );
+        wait_for_job_empty(group.job.0, std::time::Duration::from_secs(5))
+            .expect("the Job Object should become empty after the fixture exits");
         assert_eq!(job_active_processes(group.job.0).unwrap(), 0);
     }
 
