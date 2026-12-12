@@ -137,7 +137,10 @@ workload manager, and requires a configured `TrustedLaunchRoot`. The focused
 composition test passes under Wine, and Windows cross-target library and test
 harness compilation pass. This is a bounded Core-serving entry point; native
 SCM installation, restart recovery, durable OzmaFS, and full 2C acceptance
-remain open. Hosted native validation of the composition is pending.
+remain open. Hosted run `48961002729` on `0ae3ef5` passed the native Windows
+host boundary, target-neutral runtime-services, live Named Pipe, Dashboard
+Named Pipe, and authenticated report-validation steps; its overall Core/QEMU
+job is still in progress.
 
 Hosted run `48954032290` found a primary-versus-impersonation token query error
 and a settings ACL test fixture that relied on Administrator bypass. Both are

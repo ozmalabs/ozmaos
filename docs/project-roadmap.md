@@ -258,10 +258,12 @@ hosted run `48959127957` on `87c5d43` passed the native standard-user host
 boundary suite, including the previously failing trusted-root workload tests.
 The bridge now has a bounded listener entry point and a composition constructor
 that opens separate SQLite settings/workload stores and requires a configured
-trusted root. The new constructor is locally tested; native hosted validation
-is pending. Workload recovery, durable OzmaFS, SCM install/restart/removal, and
-full 2C acceptance remain open. These are development results and do not
-change 2C status.
+trusted root. Hosted run `48961002729` on `0ae3ef5` passed the native Windows
+host boundary, target-neutral runtime-services, live Named Pipe, Dashboard
+Named Pipe, and authenticated report-validation steps for this composition.
+Its overall Core/QEMU job is still running. Workload recovery, durable OzmaFS,
+SCM install/restart/removal, and full 2C acceptance remain open. These are
+development results and do not change 2C status.
 
 Hosted run `48954032290` on `bcdff93` exposed two native standard-user test
 assumptions, now corrected locally: elevation is queried on the primary process
