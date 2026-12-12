@@ -1546,8 +1546,23 @@ fn create_restriction_probe_token(
     {
         return Err(unsafe { GetLastError() });
     }
+    let mut launch_primary = null_mut();
+    if unsafe {
+        DuplicateTokenEx(
+            restricted_primary.0,
+            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_PRIVILEGES,
+            null(),
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut launch_primary,
+        )
+    } == 0
+        || launch_primary.is_null()
+    {
+        return Err(unsafe { GetLastError() });
+    }
     Ok(CandidateRestrictionProbeToken {
-        primary: restricted_primary,
+        primary: OwnedHandle(launch_primary),
         impersonation: OwnedHandle(impersonation),
     })
 }

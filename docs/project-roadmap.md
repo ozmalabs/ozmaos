@@ -494,6 +494,16 @@ existing constrained job, waits two seconds, then terminates and reaps that exac
 process before production launch. Production token policy remains unchanged until
 this proves the candidate starts. 2C remains `in_progress`.
 
+Hosted run `49026939817` on `3509d2c` exercised that launch path. All candidate
+boundary checks passed, but `CreateProcessAsUserW` returned Win32 5 before job
+assignment because the candidate token inherited the source service token's
+limited access mask. Report SHA-256
+`7a065c75d7bb0504ace1bbc8c57d118aaafdae7f4162f5773190def0d5ae0875`; artifact
+digest `sha256:16f68489bf3e5c651e8e911449c5f42dfb111a3fb4aaca80dfb45bf108ab28a2`.
+The diagnostic now duplicates the candidate token with the explicit launch access
+rights used by the production token. Repeat native launch before changing
+production policy. 2C stays `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

@@ -530,6 +530,16 @@ The next debug run launches the static fixture under the Users candidate and
 reaps it before production launch. Shared station/desktop ACE cleanup and
 production-token selection remain open.
 
+Hosted run `49026939817` on `3509d2c` confirmed the candidate boundary checks,
+including window-station/desktop access. The Users candidate launch itself was
+denied by `CreateProcessAsUserW` with Win32 5 before Job assignment because the
+candidate token preserved a limited source access mask. The production child
+still exited `0xc0000022`. Report SHA-256
+`7a065c75d7bb0504ace1bbc8c57d118aaafdae7f4162f5773190def0d5ae0875`; SCM artifact
+digest `sha256:16f68489bf3e5c651e8e911449c5f42dfb111a3fb4aaca80dfb45bf108ab28a2`.
+The debug probe now duplicates the candidate token with the launch access mask;
+rerun native launch before selecting a production restriction.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
