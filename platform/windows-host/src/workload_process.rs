@@ -1366,6 +1366,32 @@ fn create_restriction_probe_token(
         Sid: sid.0.as_ptr().cast_mut().cast(),
         Attributes: 0,
     };
+    let private_restriction = SID_AND_ATTRIBUTES {
+        Sid: expected_private_sid.as_ptr(),
+        Attributes: 0,
+    };
+    let restrictions = [private_restriction, restriction];
+    let privileges = token_information(source_primary_token, TokenPrivileges)
+        .map_err(|_| unsafe { GetLastError() })?;
+    if privileges.byte_len < std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges) {
+        return Err(0);
+    }
+    let raw = unsafe { &*privileges.words.as_ptr().cast::<TOKEN_PRIVILEGES>() };
+    let privilege_count = raw.PrivilegeCount as usize;
+    let privilege_bytes = privilege_count
+        .checked_mul(size_of::<LUID_AND_ATTRIBUTES>())
+        .and_then(|length| std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges).checked_add(length))
+        .ok_or(0_u32)?;
+    if privilege_bytes > privileges.byte_len {
+        return Err(0);
+    }
+    let source_privileges =
+        unsafe { std::slice::from_raw_parts(raw.Privileges.as_ptr(), privilege_count) };
+    let delete_privileges = source_privileges
+        .iter()
+        .copied()
+        .filter(|privilege| (privilege.Luid.LowPart, privilege.Luid.HighPart) != (23, 0))
+        .collect::<Vec<_>>();
     let mut restricted_primary = null_mut();
     if unsafe {
         CreateRestrictedToken(
@@ -1373,10 +1399,14 @@ fn create_restriction_probe_token(
             0,
             0,
             null(),
-            0,
-            null(),
-            1,
-            &restriction,
+            delete_privileges.len() as u32,
+            if delete_privileges.is_empty() {
+                null()
+            } else {
+                delete_privileges.as_ptr()
+            },
+            restrictions.len() as u32,
+            restrictions.as_ptr(),
             &mut restricted_primary,
         )
     } == 0

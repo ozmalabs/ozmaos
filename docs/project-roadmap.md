@@ -364,6 +364,27 @@ probe now compares candidate restricting SIDs against those same DLL descriptors
 no production token policy changes until the least permissive working candidate
 and service pipe isolation are established. 2C remains `in_progress`.
 
+Hosted run `49014598035` on `6f103a1` screened candidate restrictions using the
+service token. BUILTIN Users passed read/execute AccessCheck on all three System32
+DLLs; App Packages CreateRestrictedToken controls returned Win32 87. The production
+restricted workload token was unchanged and still exited `0xc0000022`, so this is
+not a fix or accepted workload evidence. Report SHA-256
+`0ada6b0c97fb37d7e0a644351c3d4fa16b208de54ee1a3bac444366450146cdf`; artifact ZIP
+SHA-256 `79bbb68c31ec79be0e17cd2e5d0d9d9216d9ec2adbb67f8e9084c260eaa80fa7`. The
+next probe preserves the real token's private SID and privileges while testing each
+candidate. Review the wider reach of Users ACEs before adopting that candidate.
+2C stays `in_progress`.
+
+Hosted run `49014884412` on `225644c` found that Windows rejects a second
+`CreateRestrictedToken` call on the already-restricted workload token (Win32 87),
+so its candidate tests never ran. The actual token still fails read/execute checks
+for the three system DLLs. Report SHA-256
+`304898363e41d3528f4aa335698ebe1e730a98a1c30ab7a7e073462a3cee8337`; artifact ZIP
+SHA-256 `ed88add61507758814542268d8b2d260848cef0cbf828379bca62eb19b7edae1`. The
+next diagnostic creates a single token from the service token with both private and
+candidate SIDs and the production privilege removals. No token policy change is
+accepted until this probe runs natively and pipe reach is reviewed.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

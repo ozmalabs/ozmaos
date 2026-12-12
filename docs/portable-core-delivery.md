@@ -409,6 +409,26 @@ current debug-only diagnostic compares candidate restriction SIDs against the re
 DLL ACLs. Choose the narrowest SID that resolves access and retain pipe denial
 before changing production token policy. 2C remains `in_progress`.
 
+Hosted run `49014598035` on `6f103a1` screened candidate restricting SIDs with the
+service token: BUILTIN Users passed on all three DLLs, while the App Packages token
+controls failed with Win32 87. Because this was not the actual restricted workload
+token, the production child remained unchanged and exited `0xc0000022`. Report
+SHA-256 `0ada6b0c97fb37d7e0a644351c3d4fa16b208de54ee1a3bac444366450146cdf`; artifact ZIP
+SHA-256 `79bbb68c31ec79be0e17cd2e5d0d9d9216d9ec2adbb67f8e9084c260eaa80fa7`. A new
+probe now preserves the actual private restriction and removed privileges while
+testing candidates. Users is not adopted until pipe, service state/control, and
+filesystem reach are checked. Keep 2C `in_progress`.
+
+Hosted run `49014884412` on `225644c` showed the candidate method was invalid: a
+second `CreateRestrictedToken` call on the already-restricted token returned Win32
+87 for all candidates. The production workload token was unchanged and continued to
+fail system-DLL access. Report SHA-256
+`304898363e41d3528f4aa335698ebe1e730a98a1c30ab7a7e073462a3cee8337`; artifact ZIP
+SHA-256 `ed88add61507758814542268d8b2d260848cef0cbf828379bca62eb19b7edae1`. The
+local probe now constructs candidate tokens in one call from the original service
+token, retaining the private SID and production privilege deletions. Keep 2C
+`in_progress`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
