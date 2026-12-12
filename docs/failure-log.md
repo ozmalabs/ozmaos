@@ -20,6 +20,7 @@ list at gate closure.
 | 2026-12-11 | systemd-boot 259.9 host | Counted trial entry not selected / exhausted entry reselected | Mixed-case Type #2 ID and persistent trial default | Lowercase counted alias plus `LoaderEntryOneShot` | Pin bootloader version; test the exact host/CI binary |
 | 2026-12-10 | CI Windows smoke | `Wait-Process` failed with "Cannot find a process" | Fixture exited between final reply and PID scan | Waited on the process handle instead of PID lookup | Prefer handles/events over PID rescans in process tests |
 | 2026-12-12 | Current | 60 commits produced no new passed gate; CI stayed red across several runs | Breadth and evidence churn outran closure; main was not kept green | Process freeze plus preflight/closure rules | Enforce green-before-new-work and at most two active gates |
+| 2026-12-12 | `ebc9db2` / `48900785076` | Independent kernel/QUIC QEMU peer step failed after one kernel-client datagram receive returned `EAGAIN` | The test sent one unreliable QUIC DATAGRAM each way and exited before a delayed/lost peer datagram could be retried | Added bounded PING/PONG datagram retransmission, datagram ACK, and reliable stream completion marker | Test unreliable datagrams with an application-level retry/ack protocol; retain the guest logs when a peer step fails |
 
 ## Patterns to watch
 

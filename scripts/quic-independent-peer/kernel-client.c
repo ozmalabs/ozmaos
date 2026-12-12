@@ -5,14 +5,26 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
+
+static long long monotonic_milliseconds(void) {
+	struct timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return -1;
+	return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void retry_pause(void) {
+	struct timespec pause = { .tv_sec = 0, .tv_nsec = 100 * 1000 * 1000 };
+	while (nanosleep(&pause, &pause) < 0 && errno == EINTR) {}
+}
 
 int main(void) {
 	int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_QUIC);
 	struct sockaddr_in peer = { .sin_family = AF_INET, .sin_port = htons(4444) };
 	struct quic_transport_param param = { .max_datagram_frame_size = 1400 };
 	int64_t sid = 0;
-	uint32_t flags = MSG_QUIC_STREAM_NEW | MSG_QUIC_STREAM_FIN;
+	uint32_t flags = MSG_QUIC_STREAM_NEW;
 	char buf[128] = {0};
 	socklen_t optlen = sizeof(param);
 	if (fd < 0) { perror("socket"); return 1; }
@@ -26,10 +38,53 @@ int main(void) {
 	ssize_t n = quic_recvmsg(fd, buf, sizeof(buf), &sid, &flags);
 	if (n != 11 || strcmp(buf, "PONG-STREAM")) { fprintf(stderr, "stream recv failed n=%zd errno=%d data=%s\n", n, errno, buf); return 7; }
 	puts("kernel_client_stream=passed");
-	if (quic_sendmsg(fd, "PING-DGRAM", 10, sid, MSG_QUIC_DATAGRAM) != 10) { perror("datagram send"); return 8; }
-	memset(buf, 0, sizeof(buf)); sid = 0; flags = 0;
-	n = quic_recvmsg(fd, buf, sizeof(buf), &sid, &flags);
-	if (n != 10 || strcmp(buf, "PONG-DGRAM") || !(flags & MSG_QUIC_DATAGRAM)) { fprintf(stderr, "datagram recv failed n=%zd errno=%d data=%s flags=%u\n", n, errno, buf, flags); return 9; }
+	long long deadline = monotonic_milliseconds();
+	if (deadline < 0) { perror("clock_gettime"); return 8; }
+	deadline += 10000;
+	int datagram_seen = 0;
+	int acknowledged = 0;
+	for (;;) {
+		long long now = monotonic_milliseconds();
+		if (now < 0) { perror("clock_gettime"); return 8; }
+		if (now >= deadline) break;
+		memset(buf, 0, sizeof(buf)); sid = 0; flags = MSG_DONTWAIT;
+		n = quic_recvmsg(fd, buf, sizeof(buf), &sid, &flags);
+		if (n > 0) {
+			if (flags & MSG_QUIC_DATAGRAM) {
+				if (n != 10 || memcmp(buf, "PONG-DGRAM", 10) != 0) {
+					fprintf(stderr, "unexpected datagram n=%zd data=%.*s flags=%u\n", n, (int)n, buf, flags);
+					return 9;
+				}
+				datagram_seen = 1;
+				if (quic_sendmsg(fd, "ACK-DGRAM", 9, sid, MSG_QUIC_DATAGRAM) != 9) { perror("datagram acknowledgement send"); return 10; }
+			} else {
+				if (n != 11 || memcmp(buf, "DGRAM-ACKED", 11) != 0) {
+					fprintf(stderr, "unexpected stream data n=%zd data=%.*s flags=%u\n", n, (int)n, buf, flags);
+					return 11;
+				}
+				if (quic_sendmsg(fd, "DGRAM-DONE", 10, sid, MSG_QUIC_STREAM_FIN) != 10) {
+					perror("stream completion acknowledgement");
+					return 12;
+				}
+				acknowledged = 1;
+				break;
+			}
+			continue;
+		}
+		if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+			perror("datagram receive");
+			return 13;
+		}
+		if (!datagram_seen && quic_sendmsg(fd, "PING-DGRAM", 10, sid, MSG_QUIC_DATAGRAM) != 10) {
+			perror("datagram retry send");
+			return 14;
+		}
+		retry_pause();
+	}
+	if (!acknowledged) {
+		fprintf(stderr, "datagram acknowledgement timed out (received=%d)\n", datagram_seen);
+		return 15;
+	}
 	puts("kernel_client_datagram=passed");
 	close(fd);
 	return 0;

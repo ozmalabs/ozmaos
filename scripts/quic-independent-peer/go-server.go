@@ -38,8 +38,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	payload, err := io.ReadAll(stream)
-	if err != nil {
+	payload := make([]byte, len("PING-STREAM"))
+	if _, err := io.ReadFull(stream, payload); err != nil {
 		log.Fatal(err)
 	}
 	if string(payload) != "PING-STREAM" {
@@ -48,19 +48,62 @@ func main() {
 	if _, err := stream.Write([]byte("PONG-STREAM")); err != nil {
 		log.Fatal(err)
 	}
-	if err := stream.Close(); err != nil {
-		log.Fatal(err)
-	}
 	fmt.Println("go_server_stream=passed")
-	datagram, err := connection.ReceiveDatagram(ctx)
-	if err != nil {
-		log.Fatal(err)
+	// The peer retries PING until it receives PONG, then retries ACK whenever
+	// it receives a retransmitted PONG. Repeated PINGs and PONGs therefore
+	// recover from loss in either direction. The parent context bounds the
+	// complete exchange; the per-read deadline only schedules retransmission.
+	const retryInterval = 200 * time.Millisecond
+	gotPing := false
+	for {
+		receiveCtx, receiveCancel := context.WithTimeout(ctx, retryInterval)
+		datagram, receiveErr := connection.ReceiveDatagram(receiveCtx)
+		receiveCancel()
+		if receiveErr != nil {
+			if ctx.Err() != nil {
+				log.Fatal(ctx.Err())
+			}
+			if !gotPing {
+				continue
+			}
+			if err := connection.SendDatagram([]byte("PONG-DGRAM")); err != nil {
+				log.Fatal(err)
+			}
+			continue
+		}
+
+		switch string(datagram) {
+		case "PING-DGRAM":
+			gotPing = true
+			if err := connection.SendDatagram([]byte("PONG-DGRAM")); err != nil {
+				log.Fatal(err)
+			}
+		case "ACK-DGRAM":
+			if !gotPing {
+				log.Fatal("received datagram acknowledgement before ping")
+			}
+			if _, err := stream.Write([]byte("DGRAM-ACKED")); err != nil {
+				log.Fatal(err)
+			}
+			if deadline, ok := ctx.Deadline(); ok {
+				if err := stream.SetReadDeadline(deadline); err != nil {
+					log.Fatal(err)
+				}
+			}
+			completion := make([]byte, len("DGRAM-DONE"))
+			if _, err := io.ReadFull(stream, completion); err != nil {
+				log.Fatal(err)
+			}
+			if string(completion) != "DGRAM-DONE" {
+				log.Fatalf("unexpected datagram completion %q", completion)
+			}
+			if err := stream.Close(); err != nil {
+				log.Fatal(err)
+			}
+			fmt.Println("go_server_datagram=passed")
+			return
+		default:
+			log.Fatalf("unexpected datagram %q", datagram)
+		}
 	}
-	if string(datagram) != "PING-DGRAM" {
-		log.Fatalf("unexpected datagram %q", datagram)
-	}
-	if err := connection.SendDatagram([]byte("PONG-DGRAM")); err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println("go_server_datagram=passed")
 }

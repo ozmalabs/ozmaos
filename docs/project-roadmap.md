@@ -140,9 +140,15 @@ fixture is not a production store or process manager. Hosted runs
 first run passed the native Windows host tests for operations 35–37,
 target-neutral runtime-services tests, live Named Pipe and Dashboard pipe
 smokes, and report validation; the later runs also passed their Core QEMU
-sequences and evidence uploads. None includes the WorkloadGet change at
-`71e88fd`, so hosted evidence for that route remains pending. These are bounded
-development results, not full 2C qualification or production authority.
+sequences and evidence uploads. Hosted run `48900785076` on `ebc9db2` includes
+WorkloadGet: native Windows host tests passed 40/40, target-neutral runtime
+services passed 22/22, and the live Named Pipe smoke passed. Its Core job failed
+at the independent kernel/QUIC peer QEMU step. Retained guest logs show the Go
+peer completed its exchange while the kernel client got `EAGAIN` on its sole
+datagram receive. The peer fixture now retries PING/PONG/ACK and confirms
+completion over a reliable stream; three local two-guest QEMU reruns passed.
+Hosted validation of this repair is pending. These are bounded development
+results, not full 2C qualification or production authority.
 
 The next 2C implementation slice is WorkloadSubmit/Stop through a target-neutral
 provider interface and a Windows host-owned process adapter using verified
