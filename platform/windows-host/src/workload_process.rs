@@ -3640,10 +3640,12 @@ fn create_contained_suspended(
             ));
             return Err(error);
         }
-        if !observe_window_object_process_access(token.handle(), &token.restricting_sid, observe) {
-            observe("process:create:window-object-access:preflight-denied");
-            return Err(BrokerFault::Denied);
-        }
+        // CreateProcessWithTokenW adds the target user's access to the
+        // inherited window station and desktop when lpDesktop is null. The
+        // preflight above establishes the restricted SID ACE and caller
+        // WRITE_DAC authority; target GENERIC_ALL is checked after the API
+        // applies its documented user ACE.
+        observe("process:create:window-object-access:preflight-ready");
         unsafe {
             CreateProcessWithTokenW(
                 token.handle(),

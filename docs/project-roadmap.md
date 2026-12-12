@@ -226,6 +226,17 @@ traverse/read-attributes grant on the configured root and launch directories,
 and retains denied-write, owner, and reparse checks for every ancestor. Hosted
 Windows validation must prove root admission and workload launch; 2C stays
 `in_progress`.
+Hosted run `48990798229` on `81bd1f7` passed the native host-boundary suite and
+service configuration, then completed fixture setup, service install/start,
+and Settings/OzmaFS writes. WorkloadSubmit still failed with masked `not_found`;
+the trace shows the preflight required target `GENERIC_ALL` on inherited window
+objects before `CreateProcessWithTokenW` had applied its documented user ACE.
+The current fix requires the per-service restricting-SID ACE and caller
+`WRITE_DAC` before process creation, then checks target access after the API
+returns. Native confirmation and later restart/recovery/removal cases remain
+open; 2C stays `in_progress`. The per-service full-access ACE added to the
+inherited window station and desktop is currently persistent; define and verify
+its lifetime/cleanup policy before closing 2C.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
