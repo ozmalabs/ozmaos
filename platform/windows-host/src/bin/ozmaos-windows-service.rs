@@ -19,11 +19,11 @@ mod windows_main {
     use ozmaos_core_runtime_services::HealthSnapshot;
     use ozmaos_windows_host as service_control;
     use ozmaos_windows_host::{
-        serve_core_runtime_listener_until_with_observer, CoreServicesRuntimeBridge,
-        NativeProcessLaunch, NativeProcessLaunchRegistry, RestrictedWorkloadLaunchToken,
-        ServicePipeSecurity, ServiceStopReason, ServiceStopToken, ServiceTimeouts,
-        SignedCatalogSessionAuthority, TrustedLaunchRoot, WindowsJobResourceLimits,
-        WindowsServiceRuntime,
+        serve_core_runtime_listener_until_with_exchange_timeout_and_observer,
+        CoreServicesRuntimeBridge, NativeProcessLaunch, NativeProcessLaunchRegistry,
+        RestrictedWorkloadLaunchToken, ServicePipeSecurity, ServiceStopReason, ServiceStopToken,
+        ServiceTimeouts, SignedCatalogSessionAuthority, TrustedLaunchRoot,
+        WindowsJobResourceLimits, WindowsServiceRuntime,
     };
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
@@ -41,6 +41,8 @@ mod windows_main {
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
+
+    const CORE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
     windows_service::define_windows_service!(ffi_service_main, service_main);
 
@@ -209,14 +211,15 @@ mod windows_main {
             write_startup_stage(&trace_path, "pipe-security:validated");
 
             while !stop.is_stop_requested() {
-                // The listener checks shutdown between bounded accepts. Keep
-                // each invocation short so SCM stop requests are observed.
+                // Poll accepts briefly so SCM stop requests are observed;
+                // each accepted exchange receives its own bounded deadline.
                 let deadline = Instant::now() + Duration::from_millis(500);
-                serve_core_runtime_listener_until_with_observer(
+                serve_core_runtime_listener_until_with_exchange_timeout_and_observer(
                     &pipe_name,
                     &mut security,
                     authority,
                     deadline,
+                    CORE_REQUEST_TIMEOUT,
                     || stop.is_stop_requested(),
                     bridge,
                     |stage| write_startup_stage(&trace_path, &format!("pipe-listener:{stage}")),

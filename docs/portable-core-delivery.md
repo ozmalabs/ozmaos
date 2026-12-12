@@ -338,6 +338,20 @@ now includes that trace for the WorkloadGet timeout, so the next native run can
 identify the failing provider stage. Child running state and Get remain
 unproven.
 
+Run `49007598503` on `94f72e0` then failed earlier, at SettingsPut: the listener
+reported `dispatch:error:operation=6:Unavailable` while SCM remained Running,
+and the client observed Win32 233. The service's 500 ms listener polling
+deadline was also being used as the accepted exchange deadline, so synchronous
+provider work could consume the remaining poll budget and be discarded after
+commit. The report does not include elapsed time, so this is a code-supported
+cause rather than a measured proof for that specific request. The listener now
+supports a separate per-request timeout; the service grants 30 seconds while
+continuing to poll accepts for stop requests every 250 ms. A 700 ms delayed
+dispatch regression passed under Wine with a 500 ms listener deadline and 3 s
+exchange timeout. Hosted native SCM verification is still required. Run report
+SHA-256 `360b692d0fe5f24cebb2db09ee1db5e7c3c99ce823c13446f6c1f00b74a87104`;
+artifact SHA-256 `46f6420882af506728c7f0074e6cf2ccf6a2b023f25c910bbd237c44e82ac0e1`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

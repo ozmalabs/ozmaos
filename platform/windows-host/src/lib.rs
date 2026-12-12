@@ -3503,6 +3503,95 @@ mod sqlite_private_settings_tests {
         let _ = fs::remove_file(database.path());
     }
 
+    struct SlowCoreRuntimeBridge;
+
+    impl CanonicalRuntimeBridge for SlowCoreRuntimeBridge {
+        type RuntimeContext = ();
+        type BrokerRequest = ();
+
+        fn context_for(
+            &mut self,
+            _session: &AuthorizedWindowsSession,
+        ) -> Result<Self::RuntimeContext, PipeBrokerFault> {
+            Ok(())
+        }
+
+        fn request_for(
+            &mut self,
+            _context: &Self::RuntimeContext,
+            _request_id: &str,
+            _operation: u32,
+            _payload: &Value,
+            deadline: Instant,
+        ) -> Result<Self::BrokerRequest, PipeBrokerFault> {
+            if Instant::now() >= deadline {
+                return Err(PipeBrokerFault::Unavailable);
+            }
+            Ok(())
+        }
+
+        fn dispatch(
+            &mut self,
+            _context: &Self::RuntimeContext,
+            _request: &Self::BrokerRequest,
+            deadline: Instant,
+        ) -> Result<Value, PipeBrokerFault> {
+            thread::sleep(Duration::from_millis(700));
+            if Instant::now() >= deadline {
+                return Err(PipeBrokerFault::Unavailable);
+            }
+            Ok(json!({"completed":true}))
+        }
+    }
+
+    #[test]
+    fn listener_accept_deadline_does_not_truncate_an_accepted_exchange() {
+        let mut authorized = session("app-instance-slow-exchange", true);
+        authorized.allowed_operations.insert(1);
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-slow-exchange-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let server_pipe_name = pipe_name.clone();
+        let server = thread::spawn(move || {
+            let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            let _descriptor = SecurityDescriptorAllocation(descriptor);
+            let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
+            let mut security =
+                unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
+            let mut bridge = SlowCoreRuntimeBridge;
+            serve_core_runtime_listener_until_with_exchange_timeout_and_observer(
+                &server_pipe_name,
+                &mut security,
+                &authority,
+                Instant::now() + Duration::from_millis(500),
+                Duration::from_secs(3),
+                || false,
+                &mut bridge,
+                |_| {},
+            )
+            .unwrap()
+        });
+
+        let response = named_pipe_exchange(&pipe_name, 1, json!({"health":true}));
+        assert_eq!(response["result"]["Ok"], json!({"completed":true}));
+        assert_eq!(server.join().unwrap(), 1);
+    }
+
     #[test]
     fn signed_named_pipe_file_entry_routes_use_session_owner_and_sqlite_pages() {
         let settings_database = TestDatabase::new();
@@ -7588,6 +7677,7 @@ where
         security,
         authority,
         deadline,
+        None,
         shutdown,
         dispatch,
         |_| {},
@@ -7599,6 +7689,7 @@ fn serve_authorized_listener_until_with_observer<A, S, F, O>(
     security: &mut ServicePipeSecurity<'_>,
     authority: &A,
     deadline: Instant,
+    exchange_timeout: Option<Duration>,
     mut shutdown: S,
     mut dispatch: F,
     mut observe: O,
@@ -7615,6 +7706,9 @@ where
     ) -> Result<Value, PipeBrokerFault>,
     O: FnMut(&str),
 {
+    if exchange_timeout.is_some_and(|timeout| timeout.is_zero() || timeout > MAX_PIPE_TIMEOUT) {
+        return Err(ListenerError::InvalidPipeTimeout);
+    }
     let mut accepted = 0;
     while !shutdown() && Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -7628,7 +7722,15 @@ where
             Ok(connection) => {
                 accepted += 1;
                 observe("client-authorized");
-                if let Err(error) = connection.serve_one_request_until(deadline, &mut dispatch) {
+                let exchange_deadline = match exchange_timeout {
+                    Some(timeout) => Instant::now()
+                        .checked_add(timeout)
+                        .ok_or(ListenerError::InvalidPipeTimeout)?,
+                    None => deadline,
+                };
+                if let Err(error) =
+                    connection.serve_one_request_until(exchange_deadline, &mut dispatch)
+                {
                     observe(&format!("client-exchange-error:{error:?}"));
                 }
             }
@@ -7722,6 +7824,57 @@ where
         security,
         authority,
         deadline,
+        None,
+        shutdown,
+        |session, request_id, operation, payload, request_deadline| {
+            (observer.borrow_mut())(&format!("dispatch:start:operation={operation}"));
+            let result = dispatch_core_runtime_bridge(
+                bridge,
+                session,
+                request_id,
+                operation,
+                payload,
+                request_deadline,
+            );
+            match &result {
+                Ok(_) => (observer.borrow_mut())(&format!("dispatch:ready:operation={operation}")),
+                Err(error) => (observer.borrow_mut())(&format!(
+                    "dispatch:error:operation={operation}:{error:?}"
+                )),
+            }
+            result
+        },
+        |stage| (observer.borrow_mut())(&format!("pipe-listener:{stage}")),
+    )
+}
+
+/// Serve the Core runtime bridge with a listener deadline for accept polling
+/// and a separate bounded exchange timeout for each authorized request. This
+/// lets callers poll shutdown frequently while giving synchronous provider
+/// work the full exchange budget after a client connects.
+pub fn serve_core_runtime_listener_until_with_exchange_timeout_and_observer<A, S, B, O>(
+    pipe_name: &str,
+    security: &mut ServicePipeSecurity<'_>,
+    authority: &A,
+    deadline: Instant,
+    exchange_timeout: Duration,
+    shutdown: S,
+    bridge: &mut B,
+    observe: O,
+) -> Result<usize, ListenerError>
+where
+    A: VerifiedCatalogSessionAuthority,
+    S: FnMut() -> bool,
+    B: CanonicalRuntimeBridge,
+    O: FnMut(&str),
+{
+    let observer = RefCell::new(observe);
+    serve_authorized_listener_until_with_observer(
+        pipe_name,
+        security,
+        authority,
+        deadline,
+        Some(exchange_timeout),
         shutdown,
         |session, request_id, operation, payload, request_deadline| {
             (observer.borrow_mut())(&format!("dispatch:start:operation={operation}"));

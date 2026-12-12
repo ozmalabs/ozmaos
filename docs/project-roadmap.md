@@ -304,8 +304,17 @@ WorkloadGet response-header failures with Win32 233 while the SCM service
 remained Running. Run `49006792770` on `b6b16fc` added dispatch tracing and
 proved each Get reached the Core dispatch and returned `Unavailable`. The
 provider trace was not included in the timeout report due to a harness wiring
-error; that report path is fixed locally. The provider stage must identify why
-Get returns unavailable before changing workload or transport behavior.
+error; its report path is fixed and pushed. Run `49007598503` on `94f72e0`
+failed earlier at SettingsPut, with dispatch returning `Unavailable` and the
+client seeing Win32 233 while SCM remained Running. Review found the service
+passed its 500 ms listener polling deadline through as the exchange deadline,
+so the response could expire during synchronous provider work; the hosted
+report contains no elapsed-time measurement, so this remains a code-supported
+diagnosis. The service now uses a separate 30-second request timeout while
+polling accepts for shutdown every 250 ms. A delayed-dispatch regression passes
+under Wine. Native SCM rerun must confirm Settings/OzmaFS, then provide the
+WorkloadGet provider trace if Get still fails. Actual Submit/Get/Stop and
+recovery remain unproven, so 2C stays `in_progress`.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop
