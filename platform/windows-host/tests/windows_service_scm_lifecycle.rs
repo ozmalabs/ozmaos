@@ -15,7 +15,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -157,6 +157,8 @@ struct Evidence {
     catalog_sha256: Option<String>,
     config_sha256: Option<String>,
     cleanup: Option<String>,
+    current_stage: Option<String>,
+    stages: Vec<String>,
 }
 
 struct Fixture {
@@ -243,9 +245,11 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             .cases
             .insert(case.to_owned(), json!("deferred: not reached"));
     }
+    set_stage(&mut evidence, "runner_metadata");
     evidence.os_build = windows_os_build().ok();
     let mut fixture = None;
     let result = (|| -> Result<(), String> {
+        set_stage(&mut evidence, "create_fixture");
         let created = create_fixture(&mut evidence)?;
         fixture = Some(created);
         let fixture = fixture.as_mut().expect("fixture was just installed");
@@ -254,9 +258,11 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             .insert("fixture_and_signed_catalog".into(), json!("exercised"));
 
         fixture.installed_or_attempted = true;
+        set_stage(&mut evidence, "install");
         run_service_cli(fixture, "install")?;
         evidence.cases.insert("install".into(), json!("passed"));
 
+        set_stage(&mut evidence, "service_account_acl_setup");
         let service_sid = apply_service_acl(fixture)?;
         evidence.config_sha256 = Some(sha256_file(&fixture.config_path)?);
         evidence.cases.insert(
@@ -264,6 +270,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({"status":"exercised","service_sid":service_sid,"pipe_server_acl":"explicit"}),
         );
 
+        set_stage(&mut evidence, "start_and_running");
         run_service_cli(fixture, "start").map_err(|error| {
             let trace_path = fixture.root.join("state").join("workload.startup-trace");
             let trace = fs::read_to_string(trace_path)
@@ -279,6 +286,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({"status":"passed","pid":first_pid}),
         );
 
+        set_stage(&mut evidence, "pipe_settings_and_ozmafs_put");
         let settings_put = json!({"key":"lifecycle/theme","value":"blue","expected_revision":0});
         let settings_receipt =
             pipe_request(&fixture.pipe_name, "settings_put", settings_put.clone()).map_err(
@@ -305,6 +313,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             .cases
             .insert("pipe_settings_and_ozmafs_put".into(), json!("passed"));
 
+        set_stage(&mut evidence, "workload_submit_running");
         let submit_payload = json!({
             "workload_id":"lifecycle-ping",
             "expected_store_revision":0,
@@ -351,6 +360,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             }),
         );
 
+        set_stage(&mut evidence, "restart_and_durable_replay");
         run_service_cli(fixture, "restart")?;
         let restart_pid = wait_running(
             &fixture.service_name,
@@ -449,6 +459,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({"status":"passed","pid_before":first_pid,"pid_after":restart_pid}),
         );
 
+        set_stage(&mut evidence, "crash_recovery");
         let terminated_pid =
             terminate_isolated_service(&fixture.service_name, &fixture.service_exe)?;
         let recovered_pid = wait_running(
@@ -482,9 +493,11 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({"status":"passed","pid_terminated":terminated_pid,"pid_after":recovered_pid}),
         );
 
+        set_stage(&mut evidence, "stop");
         run_service_cli(fixture, "stop")?;
         wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
         evidence.cases.insert("stop".into(), json!("passed"));
+        set_stage(&mut evidence, "remove");
         run_service_cli(fixture, "remove")?;
         fixture.installed_or_attempted = false;
         if service_exists(&fixture.service_name) {
@@ -495,7 +508,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     })();
 
     let cleanup_result = match fixture.as_mut() {
-        Some(fixture) => fixture.cleanup(),
+        Some(fixture) => {
+            set_stage(&mut evidence, "cleanup");
+            fixture.cleanup()
+        }
         None => Ok(()),
     };
     evidence.cleanup = Some(match &cleanup_result {
@@ -726,7 +742,7 @@ fn run_acl_script(
     if cleanup {
         command.arg("-Cleanup");
     }
-    let result = match command.output() {
+    let result = match output_bounded(command, "PowerShell ACL helper", Duration::from_secs(90)) {
         Ok(result) => result,
         Err(error) => {
             let _ = fs::remove_file(&script);
@@ -755,13 +771,94 @@ fn run_acl_script(
 }
 
 fn run_service_cli(fixture: &Fixture, command: &str) -> Result<(), String> {
-    let output = Command::new(&fixture.service_exe)
-        .arg(command)
-        .arg("--config")
-        .arg(&fixture.config_path)
-        .output()
-        .map_err(|error| format!("launch service CLI {command}: {error}"))?;
+    let mut child = Command::new(&fixture.service_exe);
+    child.arg(command).arg("--config").arg(&fixture.config_path);
+    let output = output_bounded(
+        child,
+        &format!("service CLI {command}"),
+        Duration::from_secs(60),
+    )?;
     command_success(command, output)
+}
+
+fn output_bounded(command: Command, label: &str, timeout: Duration) -> Result<Output, String> {
+    let temp = std::env::var_os("RUNNER_TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let prefix = format!("ozma-scm-child-{}-{nonce}", std::process::id());
+    let stdout_path = temp.join(format!("{prefix}.stdout"));
+    let stderr_path = temp.join(format!("{prefix}.stderr"));
+    let stdout = fs::File::create(&stdout_path)
+        .map_err(|error| format!("create {label} stdout capture: {error}"))?;
+    let stderr = fs::File::create(&stderr_path)
+        .map_err(|error| format!("create {label} stderr capture: {error}"))?;
+    let mut command = command;
+    command
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
+    let mut child = command.spawn().map_err(|error| {
+        let _ = fs::remove_file(&stdout_path);
+        let _ = fs::remove_file(&stderr_path);
+        format!("launch {label}: {error}")
+    })?;
+    let status = wait_child(&mut child, timeout);
+    let (status, wait_error) = match status {
+        Ok(status) => (status, None),
+        Err(wait_error) => {
+            let _ = child.kill();
+            let status = child.wait().map_err(|error| {
+                format!("{label}: {wait_error}; wait after termination: {error}")
+            })?;
+            (status, Some(wait_error))
+        }
+    };
+    let stdout =
+        fs::read(&stdout_path).map_err(|error| format!("read {label} stdout capture: {error}"));
+    let stderr =
+        fs::read(&stderr_path).map_err(|error| format!("read {label} stderr capture: {error}"));
+    let _ = fs::remove_file(&stdout_path);
+    let _ = fs::remove_file(&stderr_path);
+    let output = Output {
+        status,
+        stdout: stdout?,
+        stderr: stderr?,
+    };
+    if let Some(wait_error) = wait_error {
+        Err(format!(
+            "{label}: {wait_error}; process terminated; exit={}; stdout={}; stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    } else {
+        Ok(output)
+    }
+}
+
+fn wait_child(child: &mut Child, timeout: Duration) -> Result<ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|error| format!("failed to inspect child process: {error}"))?
+        {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("exceeded {timeout:?}"));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn set_stage(evidence: &mut Evidence, stage: &str) {
+    evidence.current_stage = Some(stage.to_owned());
+    evidence.stages.push(stage.to_owned());
+    eprintln!("SCM lifecycle stage: {stage}");
 }
 
 fn command_success(label: &str, output: Output) -> Result<(), String> {
@@ -1159,9 +1256,13 @@ fn expect_item_outcome(value: &Value) -> Result<(), String> {
 }
 
 fn windows_os_build() -> Result<String, String> {
-    let output = Command::new("pwsh")
-        .args(["-NoProfile", "-Command", "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture | ConvertTo-Json -Compress"])
-        .output().map_err(|error| error.to_string())?;
+    let mut command = Command::new("pwsh");
+    command.args(["-NoProfile", "-Command", "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture | ConvertTo-Json -Compress"]);
+    let output = output_bounded(
+        command,
+        "PowerShell OS metadata query",
+        Duration::from_secs(30),
+    )?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }
@@ -1196,6 +1297,8 @@ fn write_report(evidence: &Evidence, failure: Option<&String>) -> Result<(), Str
         "catalog_sha256":evidence.catalog_sha256,
         "config_sha256":evidence.config_sha256,
         "cases":evidence.cases,
+        "current_stage":evidence.current_stage,
+        "stages":evidence.stages,
         "deferred":evidence.deferred,
         "cleanup":evidence.cleanup,
         "failure":failure,

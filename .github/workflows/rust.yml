@@ -52,6 +52,7 @@ jobs:
             os: macos-latest
     name: Native SDK tests (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -68,6 +69,7 @@ jobs:
         run: cargo test -p ozmaos-windows-host --bin ozmaos-windows-service
       - name: Run native Windows SCM service lifecycle
         if: matrix.os == 'windows-latest'
+        timeout-minutes: 20
         env:
           OZMA_RUN_WINDOWS_SCM_INTEGRATION: '1'
           OZMA_WINDOWS_SERVICE_REPORT: ${{ runner.temp }}\ozmaos-windows-service-scm.json
