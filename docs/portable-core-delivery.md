@@ -506,6 +506,18 @@ The debug-only probe now fills only missing owner/group fields from the service
 token before AccessCheck and preserves the configured DACL; a focused Wine check
 passes. Native confirmation remains required.
 
+Hosted run `49024783341` on `e372e21` confirmed native candidate pipe denial:
+read/write AccessCheck succeeded and denied the BUILTIN Users candidate. Launch
+image/directory access passed expected checks, journal/state access was denied,
+and SCM `CONNECT` denied with Win32 5, blocking the six service-control opens.
+The production private-SID child still exited `0xc0000022`, so Get/Stop/recovery
+remained deferred. Report SHA-256
+`56b1cfe781c1c830a55bd267ee81aaeebd66c21d7e8f3221bd1595770dae2ecb`; SCM artifact
+digest `sha256:7bb7e8cd53046e3b1cfe95f6037b2e69209a5525c7ca3e9f648edf487b76cb98`.
+Next screen Authenticated Users as a narrower restricting SID and launch the
+static fixture diagnostically under candidate tokens. Window station/desktop
+candidate access and ACE cleanup are still unproven; keep 2C `in_progress`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

@@ -457,6 +457,20 @@ service token while preserving explicitly configured fields and the DACL. Its
 focused Wine AccessCheck passes; native confirmation and workload-loader diagnosis
 remain open. 2C stays `in_progress`.
 
+Hosted run `49024783341` on `e372e21` confirmed the pipe fix on Windows Server
+2025 build 26100. Under the exact BUILTIN Users candidate, pipe read and write
+AccessChecks both completed and denied access; launch image/directory and
+journal/state results met policy, while SCM `CONNECT` returned Win32 5 and all
+six control rights were recorded blocked by that denial. The production private
+SID child still exited `0xc0000022`, and WorkloadGet observed the pipe close;
+later lifecycle cases were deferred. Report SHA-256
+`56b1cfe781c1c830a55bd267ee81aaeebd66c21d7e8f3221bd1595770dae2ecb`; artifact
+digest `sha256:7bb7e8cd53046e3b1cfe95f6037b2e69209a5525c7ca3e9f648edf487b76cb98`.
+The next diagnostic screens Authenticated Users, checks candidate window-station
+and desktop access, and tests candidate-token fixture launch. Shared station and
+desktop ACE lifetime remains open; do not change production token policy yet.
+2C remains `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

@@ -258,10 +258,14 @@ impl RestrictionProbeSid {
 }
 
 #[cfg(debug_assertions)]
-const RESTRICTION_PROBE_SIDS: [(&str, RestrictionProbeSid); 4] = [
+const RESTRICTION_PROBE_SIDS: [(&str, RestrictionProbeSid); 5] = [
     (
         "builtin-users",
         RestrictionProbeSid([1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0]),
+    ),
+    (
+        "authenticated-users",
+        RestrictionProbeSid([1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0, 0, 0, 0, 0]),
     ),
     (
         "all-application-packages",
@@ -6462,6 +6466,18 @@ mod tests {
             0
         );
         assert!(absolute_security_descriptor(null_dacl_descriptor, "null DACL test").is_err());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn restriction_probe_sids_are_valid() {
+        for (name, sid) in RESTRICTION_PROBE_SIDS {
+            assert_ne!(
+                unsafe { IsValidSid(sid.0.as_ptr().cast_mut().cast()) },
+                0,
+                "invalid restriction probe SID {name}"
+            );
+        }
     }
 
     #[test]
