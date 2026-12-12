@@ -148,6 +148,26 @@ class WindowsServiceReportTests(unittest.TestCase):
     def test_accepts_complete_unqualified_report(self) -> None:
         VALIDATOR.validate(report())
 
+    def test_accepts_submit_nested_candidate_trace_prefix(self) -> None:
+        value = report()
+        probe = candidate_probe()
+        restricted_sid = VALIDATOR.CANDIDATE_RESTRICTION_SIDS["nt-authority-restricted"]
+        nested_lines = []
+        for line in probe["raw_trace_lines"]:
+            line = line.replace("builtin-users", "builtin-users-plus-restricted")
+            if ":candidate-restricted-sids:entries=" in line:
+                line = line.replace(
+                    f",{VALIDATOR.CANDIDATE_RESTRICTION_SIDS['builtin-users']}:0x00000007",
+                    f",{VALIDATOR.CANDIDATE_RESTRICTION_SIDS['builtin-users']}:0x00000007,{restricted_sid}:0x00000007",
+                )
+            nested_lines.append(f"submit:process:{line}")
+        probe["raw_trace_lines"] = nested_lines
+        value["cases"]["workload_submit_running"] = {
+            "status": "passed",
+            "candidate_sid_probe": probe,
+        }
+        VALIDATOR.validate(value)
+
     def test_rejects_missing_required_case(self) -> None:
         value = report()
         del value["cases"]["crash_recovery"]

@@ -605,9 +605,24 @@ service process: its process handle lacked `SYNCHRONIZE`, so
 artifact digest `sha256:b06047780b788a69a2aff9524fda400aaf40e6ba310354c5ce6b9ce4fa8f52a2`.
 
 The local harness now requests `SYNCHRONIZE` and reports failed waits separately
-from timeouts. Rerun crash recovery, then complete service stop/removal and
-window-station/desktop ACE cleanup. Keep normal production token construction
-unchanged and 2C `in_progress`.
+from timeouts. Hosted run `49035026124` on `d57e1ea` passed crash recovery,
+including termination of PID 6948 and restart as PID 8292; service stop,
+removal, and fixture cleanup also passed. Restart/durable replay and Lost
+workload recovery remained green. The Windows job failed only because the
+report validator expected a top-level provider trace prefix and a Users-only
+launch, while the report records Submit-nested traces and the successful
+Users+RESTRICTED launch. The retained report SHA-256 is
+`c30227e4d5e7a5fefc15ca9c9d1cfd366ad0f18e9c4ae38391e721adf622de5b`; native
+report validation and its 25 focused tests now pass locally after normalizing
+the trace prefix and selecting the combined candidate when present. This
+validates existing run evidence but does not replace a green hosted rerun.
+
+Service lifecycle acceptance has now exercised stop/removal and process crash
+recovery. The per-service full-access ACEs added to the inherited window
+station and desktop remain persistent, and the SCM cleanup field does not
+measure their removal. Add a safe ACE lifetime/recovery policy and native
+evidence before closing 2C. Keep normal production token construction unchanged
+and 2C `in_progress`.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop

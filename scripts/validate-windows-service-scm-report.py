@@ -75,6 +75,15 @@ def validate_candidate_sid_probe(
     lines = value.get("raw_trace_lines")
     if not isinstance(lines, list) or any(not isinstance(line, str) for line in lines):
         raise ValueError("candidate SID probe must retain raw_trace_lines")
+    # Provider diagnostics are nested under the Submit trace and therefore
+    # carry this outer event prefix. Keep accepting older reports that stored
+    # the provider event directly, while matching both forms identically.
+    lines = [
+        line.removeprefix("submit:process:")
+        if line.startswith("submit:process:process:create:")
+        else line
+        for line in lines
+    ]
 
     # Failed/exercised cases keep whatever diagnostics they reached. Their
     # lifecycle status rejects acceptance; require the full matrix only when
@@ -84,8 +93,17 @@ def validate_candidate_sid_probe(
     if not lines:
         raise ValueError("passed candidate SID probe must contain raw trace lines")
 
-    candidate = "builtin-users"
-    users_sid = CANDIDATE_RESTRICTION_SIDS[candidate]
+    # Prefer the combined Users + RESTRICTED token used for the workload when
+    # that diagnostic is present. Earlier reports only contain the Users probe.
+    candidate = (
+        "builtin-users-plus-restricted"
+        if _trace_matches(
+            lines,
+            "process:create:system-dll-access:builtin-users-plus-restricted:candidate-restricted-sids:entries=",
+        )
+        else "builtin-users"
+    )
+    users_sid = CANDIDATE_RESTRICTION_SIDS["builtin-users"]
     summary_prefix = (
         f"process:create:system-dll-access:{candidate}:candidate-restricted-sids:entries="
     )
@@ -107,7 +125,13 @@ def validate_candidate_sid_probe(
         raise ValueError("BUILTIN\\Users candidate token summary omits the private Ozma SID")
     if users_sid not in restricted_sids:
         raise ValueError("BUILTIN\\Users candidate token summary omits the Users SID")
-    for sid in (private_sids[0], users_sid):
+    required_restrictions = [private_sids[0], users_sid]
+    restricted_sid = CANDIDATE_RESTRICTION_SIDS["nt-authority-restricted"]
+    if candidate == "builtin-users-plus-restricted":
+        if restricted_sid not in restricted_sids:
+            raise ValueError("combined candidate token summary omits NT AUTHORITY\\RESTRICTED")
+        required_restrictions.append(restricted_sid)
+    for sid in required_restrictions:
         if restricted_sids[sid] & 0x7 != 0x7:
             raise ValueError("BUILTIN\\Users candidate restriction SID is not enabled in TokenRestrictedSids")
     if _trace_matches(
@@ -120,7 +144,7 @@ def validate_candidate_sid_probe(
         prefix = f"process:create:system-dll-access:{dll}:restricted="
         line = _require_single_trace(lines, prefix, f"actual ACL result for {dll}")
         match = re.search(
-            r"(?:^|[,\[])\s*builtin-users=\(api=(true|false),allowed=(true|false),"
+            rf"(?:^|[,\[])\s*{re.escape(candidate)}=\(api=(true|false),allowed=(true|false),"
             r"granted=0x[0-9a-fA-F]{8},error=\d+\)",
             line,
         )
