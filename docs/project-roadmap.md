@@ -244,7 +244,11 @@ restart/recovery/removal cases remain open; 2C stays `in_progress`. Run
 `48992956337` on `5f21d40` failed that preflight despite both exact SID ACEs
 being present. Review found the window-station `GENERIC_ALL` mapping omitted
 `WINSTA_WRITEATTRIBUTES` and `WINSTA_READSCREEN`; the current diagnostic uses
-the SDK full-access mask and records missing rights plus deny ACEs. The
+the SDK full-access mask and records missing rights plus deny ACEs. Run
+`48993793685` on `6eaf3e4` still failed the combined check even though every
+individual access bit passed and no deny ACEs were present. The latest
+diagnostic compares generic and explicit full masks and records raw AccessCheck
+results. The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy
 before closing 2C.

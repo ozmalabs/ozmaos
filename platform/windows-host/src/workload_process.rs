@@ -1256,6 +1256,26 @@ fn check_access_granted(
     desired: u32,
     _context: &str,
 ) -> Result<(), BrokerFault> {
+    let outcome = access_check_outcome(descriptor, token, mapping, desired);
+    if !outcome.api_succeeded || !outcome.allowed {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(())
+}
+
+struct AccessCheckOutcome {
+    api_succeeded: bool,
+    allowed: bool,
+    granted: u32,
+    error: u32,
+}
+
+fn access_check_outcome(
+    descriptor: *mut core::ffi::c_void,
+    token: HANDLE,
+    mapping: &GENERIC_MAPPING,
+    desired: u32,
+) -> AccessCheckOutcome {
     let mut privilege_storage = [0u64; 64];
     let mut privilege_length = size_of_val(&privilege_storage) as u32;
     let mut granted = 0;
@@ -1273,20 +1293,22 @@ fn check_access_granted(
             &mut allowed,
         )
     };
-    let _error = if success == 0 {
+    let error = if success == 0 {
         unsafe { GetLastError() }
     } else {
         0
     };
     #[cfg(test)]
     eprintln!(
-        "launch AccessCheck allowed object={_context} desired={desired:#010x} success={} win32={_error} granted={granted:#010x} allowed={allowed}",
+        "launch AccessCheck desired={desired:#010x} success={} win32={error} granted={granted:#010x} allowed={allowed}",
         success != 0
     );
-    if success == 0 || allowed == 0 {
-        return Err(BrokerFault::Denied);
+    AccessCheckOutcome {
+        api_succeeded: success != 0,
+        allowed: allowed != 0,
+        granted,
+        error,
     }
-    Ok(())
 }
 
 struct AlignedSecurityBuffer(Vec<u64>);
@@ -4251,27 +4273,25 @@ fn observe_user_object_process_access(
         GenericExecute: 0,
         GenericAll: generic_all_mapping,
     };
-    let target_full = check_access_granted(
+    let target_generic_all = access_check_outcome(
         absolute.descriptor(),
         target_token.0,
         &mapping,
         0x1000_0000, // GENERIC_ALL
-        label,
-    )
-    .is_ok();
+    );
+    let target_explicit_all = access_check_outcome(
+        absolute.descriptor(),
+        target_token.0,
+        &mapping,
+        generic_all_mapping,
+    );
+    let target_full = target_explicit_all.api_succeeded && target_explicit_all.allowed;
     let mut target_missing_rights = 0_u32;
     for shift in 0..u32::BITS {
         let right = 1_u32 << shift;
-        if generic_all_mapping & right != 0
-            && check_access_granted(
-                absolute.descriptor(),
-                target_token.0,
-                &mapping,
-                right,
-                label,
-            )
-            .is_err()
-        {
+        let outcome = (generic_all_mapping & right != 0)
+            .then(|| access_check_outcome(absolute.descriptor(), target_token.0, &mapping, right));
+        if outcome.is_some_and(|outcome| !outcome.api_succeeded || !outcome.allowed) {
             target_missing_rights |= right;
         }
     }
@@ -4284,7 +4304,15 @@ fn observe_user_object_process_access(
     )
     .is_ok();
     observe(&format!(
-        "process:create:{label}:target-generic-all={target_full}:target-missing-rights={target_missing_rights:#010x}:deny-aces={:?}:caller-write-dac={caller_write_dac}",
+        "process:create:{label}:target-generic-all=(api={},allowed={},granted={:#010x},error={}):target-explicit-all=(api={},allowed={},granted={:#010x},error={}):target-missing-rights={target_missing_rights:#010x}:deny-aces={:?}:caller-write-dac={caller_write_dac}",
+        target_generic_all.api_succeeded,
+        target_generic_all.allowed,
+        target_generic_all.granted,
+        target_generic_all.error,
+        target_explicit_all.api_succeeded,
+        target_explicit_all.allowed,
+        target_explicit_all.granted,
+        target_explicit_all.error,
         user_object_deny_ace_summary(dacl).unwrap_or_else(|error| vec![format!("error:{error:?}")])
     ));
     target_full && caller_write_dac
