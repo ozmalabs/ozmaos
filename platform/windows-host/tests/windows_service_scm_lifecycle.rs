@@ -39,7 +39,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const SERVICE_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-service");
-const WORKLOAD_FIXTURE: &str = env!("CARGO_BIN_EXE_ozmaos-windows-workload-fixture");
+const WORKLOAD_FIXTURE_SOURCE: &str = include_str!("fixtures/windows_workload_fixture.c");
 const ACL_SCRIPT: &str = r#"
 param(
     [Parameter(Mandatory=$true)][string]$Root,
@@ -586,13 +586,11 @@ fn create_fixture(
         fs::create_dir_all(directory)
             .map_err(|error| format!("create fixture directory: {error}"))?;
     }
+    let launch_image = build_workload_fixture(&control_dir, &launch_root)?;
     fs::copy(SERVICE_BINARY, &service_exe)
         .map_err(|error| format!("copy service executable: {error}"))?;
     let service_sha = sha256_file(&service_exe)?;
     evidence.service_binary_sha256 = Some(service_sha.clone());
-    let launch_image = launch_root.join("workload-fixture.exe");
-    fs::copy(WORKLOAD_FIXTURE, &launch_image)
-        .map_err(|error| format!("copy launch fixture: {error}"))?;
     let artifact_sha256 = sha256_file(&launch_image)?;
     evidence.launch_artifact_sha256 = Some(artifact_sha256.clone());
     fixture_slot.as_mut().unwrap().artifact_sha256 = artifact_sha256.clone();
@@ -704,6 +702,38 @@ fn create_fixture(
     let fixture_service_name = fixture.service_name.clone();
     run_acl_script(&fixture_root, &fixture_service_name, false)?;
     Ok(())
+}
+
+fn build_workload_fixture(control_dir: &Path, launch_root: &Path) -> Result<PathBuf, String> {
+    let source = control_dir.join("workload-fixture.c");
+    let object = control_dir.join("workload-fixture.obj");
+    let image = launch_root.join("workload-fixture.exe");
+    fs::write(&source, WORKLOAD_FIXTURE_SOURCE)
+        .map_err(|error| format!("write native workload fixture source: {error}"))?;
+    let mut command = Command::new("cl.exe");
+    command
+        .arg("/nologo")
+        .arg("/O2")
+        .arg("/MT")
+        .arg(format!("/Fo{}", object.display()))
+        .arg(format!("/Fe{}", image.display()))
+        .arg(&source)
+        .arg("/link")
+        .arg("/SUBSYSTEM:CONSOLE");
+    let output = output_bounded(
+        command,
+        "native workload fixture compiler",
+        Duration::from_secs(60),
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "native workload fixture compiler exited {}: stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(image)
 }
 
 fn apply_service_acl(fixture: &Fixture) -> Result<String, String> {

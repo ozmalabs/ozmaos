@@ -319,8 +319,10 @@ commit. The repaired Get trace found the record and observed
 the unsupported `--ozmaos-workload-fixture` option. The fixture now uses a
 dedicated native wait-loop executable. Run `49009633073` on `53ac98c` showed
 that first fixture build still exited before Get observed Running. The local
-fixture now waits unconditionally, Cargo exposes it only as a plain binary,
-and debug Get tracing records the child exit code. Native verification is
+trace in run `49010676530` on `ee07fd3` captured exit code `0xc0000022`
+(`STATUS_ACCESS_DENIED`). The local harness now compiles a minimal C executable
+with `/MT`; its only operation is `Sleep(INFINITE)`, avoiding Rust runtime
+initialization in the restricted workload process. Native verification is
 pending. Actual Running, Stop, restart/replay, and recovery remain unproven,
 so 2C stays `in_progress`.
 

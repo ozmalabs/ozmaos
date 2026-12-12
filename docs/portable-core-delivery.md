@@ -366,15 +366,15 @@ hosted native verification is pending. Run report SHA-256
 SHA-256 `4fc4fc0888bc1e181919f4e8121b1918ad65ab321efea973fa878a390d06f78d`.
 
 Run `49009633073` on `53ac98c` passed the same Settings/OzmaFS and Submit
-stages, but the first Rust fixture build still exited before Get observed
-Running. The new trace again showed `record found` and `Stopped / ProcessExited`
-but did not capture the child exit code. The local fixture now stays alive
-unconditionally, Cargo marks it as a plain binary rather than a unit-test
-target, and debug Get tracing records the child exit code if it terminates.
-Windows GNU test-target compilation passes; native SCM verification is pending.
-Run report SHA-256
-`e2e5892e175cf0596ceaf25e1f9edf07853dfd2eb601c36b5930fded7fd58f4e`; artifact
-SHA-256 `56f1e72d8ef328a3e61b9b693aefe594fb4debec1cf677d96e959de63c4062bd`.
+stages, but its Rust fixture exited before Get observed Running. The follow-up
+run `49010676530` on `ee07fd3` captured exit code `0xc0000022`
+(`STATUS_ACCESS_DENIED`). Local code now builds a tiny native C workload with
+`cl.exe` and `/MT`; its only operation is `Sleep(INFINITE)`, avoiding Rust
+runtime initialization under the restricted token. The Windows-native compiler
+is provided by the workflow's MSVC developer environment. Hosted SCM rerun is
+pending. Run report SHA-256
+`0dfe515e1df5144af764c73dfb7629fbbf3b1b5005d80c791c1e958a5eca7858`; artifact
+SHA-256 `55e3ea2566e1f3fdfedce3327e8306fa55cbd56f6f3b18f493ad3a35f43be897`.
 
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
