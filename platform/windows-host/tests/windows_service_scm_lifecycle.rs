@@ -1,0 +1,1101 @@
+#![cfg(windows)]
+
+//! Opt-in native SCM integration test. It installs only a uniquely named
+//! virtual-account service under a private SYSTEM-owned fixture directory.
+
+use ed25519_dalek::{Signer, SigningKey};
+use ozmaos_session_contracts::{AppSessionContext, ManifestSettingsLimits, SessionSettingsScope};
+use ozmaos_windows_host::{remove_service, stop_service, SignedCatalogEntry, SignedCatalogPayload};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::ptr::{null, null_mut};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use windows_service::service::{ServiceAccess, ServiceState};
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::{
+    GetLengthSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
+
+const SERVICE_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-service");
+const ACL_SCRIPT: &str = r#"
+param(
+    [Parameter(Mandatory=$true)][string]$Root,
+    [Parameter(Mandatory=$true)][string]$ServiceName,
+    [switch]$AfterInstall
+)
+$ErrorActionPreference = 'Stop'
+$system = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+$admins = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+$service = $null
+if ($AfterInstall) {
+    $service = [System.Security.Principal.NTAccount]::new("NT SERVICE\$ServiceName").Translate([System.Security.Principal.SecurityIdentifier])
+}
+
+function Set-FixtureAcl([string]$Path, [bool]$Directory, [System.Security.AccessControl.FileSystemRights]$ServiceRights) {
+    if ($Directory) {
+        $acl = [System.Security.AccessControl.DirectorySecurity]::new()
+        $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
+    } else {
+        $acl = [System.Security.AccessControl.FileSecurity]::new()
+        $inheritance = [System.Security.AccessControl.InheritanceFlags]::None
+    }
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner($system)
+    foreach ($identity in @($system, $admins)) {
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            $identity,
+            [System.Security.AccessControl.FileSystemRights]::FullControl,
+            $inheritance,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        ))
+    }
+    if ($null -ne $service) {
+        $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new(
+            $service,
+            $ServiceRights,
+            $inheritance,
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        ))
+    }
+    Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+$read = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+$modify = [System.Security.AccessControl.FileSystemRights]::Modify
+Set-FixtureAcl $Root $true $read
+Set-FixtureAcl (Join-Path $Root 'bin') $true $read
+Set-FixtureAcl (Join-Path $Root 'control') $true $read
+Set-FixtureAcl (Join-Path $Root 'state') $true $modify
+Set-FixtureAcl (Join-Path $Root 'launch') $true $read
+foreach ($leaf in @(
+    (Join-Path $Root 'bin\ozmaos-windows-service.exe'),
+    (Join-Path $Root 'control\service.json'),
+    (Join-Path $Root 'control\catalog.json'),
+    (Join-Path $Root 'launch\ping.exe')
+)) { Set-FixtureAcl $leaf $false $read }
+"service_sid=$($service.Value)"
+"service_identity=$($service.Value)"
+"acl_root=$Root"
+"#;
+
+#[derive(Default)]
+struct Evidence {
+    cases: serde_json::Map<String, Value>,
+    deferred: Vec<String>,
+    fixture_root: Option<String>,
+    service_name: Option<String>,
+    os_build: Option<String>,
+    service_binary_sha256: Option<String>,
+    launch_artifact_sha256: Option<String>,
+    catalog_sha256: Option<String>,
+    config_sha256: Option<String>,
+    cleanup: Option<String>,
+}
+
+struct Fixture {
+    root: PathBuf,
+    service_name: OsString,
+    service_exe: PathBuf,
+    config_path: PathBuf,
+    pipe_name: String,
+    client_sid: String,
+    artifact_sha256: String,
+    installed_or_attempted: bool,
+}
+
+impl Fixture {
+    fn cleanup(&mut self) -> Result<(), String> {
+        if self.installed_or_attempted {
+            let timeout = Duration::from_secs(20);
+            let _ = stop_service(&self.service_name, timeout);
+            if let Err(error) = remove_service(&self.service_name, timeout) {
+                if service_exists(&self.service_name) {
+                    return Err(format!("SCM remove failed: {error}"));
+                }
+            }
+            self.installed_or_attempted = false;
+        }
+        match fs::remove_dir_all(&self.root) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("could not remove fixture directory: {error}")),
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = self.cleanup();
+    }
+}
+
+#[test]
+fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
+    if std::env::var_os("OZMA_RUN_WINDOWS_SCM_INTEGRATION").as_deref() != Some(OsStr::new("1")) {
+        eprintln!("SCM integration skipped; set OZMA_RUN_WINDOWS_SCM_INTEGRATION=1 on an elevated Windows runner");
+        return;
+    }
+
+    let mut evidence = Evidence::default();
+    evidence.deferred.extend([
+        "full provider suite and workload concurrency/retention limits".to_owned(),
+        "Windows edition-specific qualification beyond the recorded runner".to_owned(),
+        "power-loss durability and SQLite path-replacement race qualification".to_owned(),
+    ]);
+    for case in [
+        "fixture_and_signed_catalog",
+        "install",
+        "service_account_acl_setup",
+        "start_and_running",
+        "pipe_settings_and_ozmafs_put",
+        "workload_submit_running",
+        "workload_recovery_lost_stop",
+        "restart_and_durable_replay",
+        "crash_recovery",
+        "stop",
+        "remove",
+        "cleanup",
+    ] {
+        evidence
+            .cases
+            .insert(case.to_owned(), json!("deferred: not reached"));
+    }
+    evidence.os_build = windows_os_build().ok();
+    let mut fixture = None;
+    let result = (|| -> Result<(), String> {
+        let created = create_fixture(&mut evidence)?;
+        fixture = Some(created);
+        let fixture = fixture.as_mut().expect("fixture was just installed");
+        evidence
+            .cases
+            .insert("fixture_and_signed_catalog".into(), json!("exercised"));
+
+        fixture.installed_or_attempted = true;
+        run_service_cli(fixture, "install")?;
+        evidence.cases.insert("install".into(), json!("passed"));
+
+        let service_sid = apply_service_acl(fixture)?;
+        evidence.config_sha256 = Some(sha256_file(&fixture.config_path)?);
+        evidence.cases.insert(
+            "service_account_acl_setup".into(),
+            json!({"status":"exercised","service_sid":service_sid,"pipe_server_acl":"explicit"}),
+        );
+
+        run_service_cli(fixture, "start")?;
+        let first_pid = wait_running(&fixture.service_name, None, Duration::from_secs(45))?;
+        evidence.cases.insert(
+            "start_and_running".into(),
+            json!({"status":"passed","pid":first_pid}),
+        );
+
+        let settings_put = json!({"key":"lifecycle/theme","value":"blue","expected_revision":0});
+        let settings_receipt =
+            pipe_request(&fixture.pipe_name, "settings_put", settings_put.clone())?;
+        expect_revision(&settings_receipt, 1, "initial SettingsPut")?;
+        expect_request_id(&settings_receipt, "settings_put", &settings_put)?;
+        let item_put =
+            json!({"item":"lifecycle/item","bytes":[111,122,109,97],"expected_revision":0});
+        let item_receipt = pipe_request(&fixture.pipe_name, "ozma_fs_put", item_put.clone())?;
+        expect_revision(&item_receipt, 1, "initial OzmaFsPut")?;
+        expect_request_id(&item_receipt, "ozma_fs_put", &item_put)?;
+        expect_item_outcome(&item_receipt)?;
+        evidence
+            .cases
+            .insert("pipe_settings_and_ozmafs_put".into(), json!("passed"));
+
+        let submit_payload = json!({
+            "workload_id":"lifecycle-ping",
+            "expected_store_revision":0,
+            "backend":"native_process",
+            "artifact_digest":fixture.artifact_sha256
+        });
+        let submitted = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            submit_payload.clone(),
+        )?;
+        if submitted["store_revision"] != 1 || submitted["workload_revision"] != 1 {
+            return Err(format!("unexpected WorkloadSubmit receipt: {submitted}"));
+        }
+        let running_workload = wait_workload_phase(
+            &fixture.pipe_name,
+            "running",
+            "running",
+            Duration::from_secs(30),
+        )?;
+        evidence.cases.insert(
+            "workload_submit_running".into(),
+            json!({
+                "status":"passed",
+                "store_revision":running_workload["store_revision"],
+                "workload_revision":running_workload["desired"]["revision"],
+                "observation":running_workload["observed"]["phase"]
+            }),
+        );
+
+        run_service_cli(fixture, "restart")?;
+        let restart_pid = wait_running(
+            &fixture.service_name,
+            Some(first_pid),
+            Duration::from_secs(45),
+        )?;
+        let replay = pipe_request(&fixture.pipe_name, "settings_put", settings_put.clone())?;
+        expect_revision(&replay, 1, "SettingsPut receipt replay after restart")?;
+        expect_request_id(&replay, "settings_put", &settings_put)?;
+        let item_replay = pipe_request(&fixture.pipe_name, "ozma_fs_put", item_put.clone())?;
+        expect_revision(&item_replay, 1, "OzmaFsPut receipt replay after restart")?;
+        expect_request_id(&item_replay, "ozma_fs_put", &item_put)?;
+        expect_item_outcome(&item_replay)?;
+        let setting = pipe_request(
+            &fixture.pipe_name,
+            "settings_get",
+            json!({"key":"lifecycle/theme"}),
+        )?;
+        if setting["value"] != "blue" || setting["revision"] != 1 {
+            return Err(format!("settings did not survive restart: {setting}"));
+        }
+        let item = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_get",
+            json!({"item":"lifecycle/item","revision":null}),
+        )?;
+        if item["revision"] != 1 || item["bytes"] != json!([111, 122, 109, 97]) {
+            return Err(format!("OzmaFS item did not survive restart: {item}"));
+        }
+        let lost_workload = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-ping"}),
+        )?;
+        if lost_workload["desired"]["phase"] != "running"
+            || lost_workload["observed"]["phase"] != "lost"
+        {
+            return Err(format!(
+                "running workload did not recover as Lost: {lost_workload}"
+            ));
+        }
+        let submit_replay = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            submit_payload.clone(),
+        )?;
+        if submit_replay["replayed"] != true || submit_replay["workload_revision"] != 1 {
+            return Err(format!(
+                "WorkloadSubmit replay changed the committed record: {submit_replay}"
+            ));
+        }
+        let after_submit_replay = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-ping"}),
+        )?;
+        if after_submit_replay["observed"]["phase"] != "lost" {
+            return Err(format!(
+                "WorkloadSubmit replay relaunched Lost workload: {after_submit_replay}"
+            ));
+        }
+        let stop_payload = json!({
+            "workload_id":"lifecycle-ping",
+            "expected_workload_revision":1
+        });
+        let stopped_workload =
+            pipe_request(&fixture.pipe_name, "workload_stop", stop_payload.clone())?;
+        if stopped_workload["workload_revision"] != 2 || stopped_workload["store_revision"] != 2 {
+            return Err(format!(
+                "Stop did not commit Lost workload: {stopped_workload}"
+            ));
+        }
+        let stopped_state = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-ping"}),
+        )?;
+        if stopped_state["desired"]["phase"] != "stopped"
+            || stopped_state["desired"]["revision"] != 2
+        {
+            return Err(format!(
+                "Stop did not persist stopped state: {stopped_state}"
+            ));
+        }
+        evidence.cases.insert(
+            "workload_recovery_lost_stop".into(),
+            json!({
+                "status":"passed",
+                "recovered_observation":"lost",
+                "replay_did_not_relaunch":true,
+                "stopped_revision":stopped_state["desired"]["revision"]
+            }),
+        );
+        evidence.cases.insert(
+            "restart_and_durable_replay".into(),
+            json!({"status":"passed","pid_before":first_pid,"pid_after":restart_pid}),
+        );
+
+        let terminated_pid =
+            terminate_isolated_service(&fixture.service_name, &fixture.service_exe)?;
+        let recovered_pid = wait_running(
+            &fixture.service_name,
+            Some(terminated_pid),
+            Duration::from_secs(60),
+        )?;
+        let after_recovery = pipe_request(
+            &fixture.pipe_name,
+            "settings_get",
+            json!({"key":"lifecycle/theme"}),
+        )?;
+        if after_recovery["value"] != "blue" || after_recovery["revision"] != 1 {
+            return Err(format!(
+                "settings unavailable after crash recovery: {after_recovery}"
+            ));
+        }
+        let recovered_item = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_get",
+            json!({"item":"lifecycle/item","revision":null}),
+        )?;
+        if recovered_item["revision"] != 1 || recovered_item["bytes"] != json!([111, 122, 109, 97])
+        {
+            return Err(format!(
+                "OzmaFS item unavailable after crash recovery: {recovered_item}"
+            ));
+        }
+        evidence.cases.insert(
+            "crash_recovery".into(),
+            json!({"status":"passed","pid_terminated":terminated_pid,"pid_after":recovered_pid}),
+        );
+
+        run_service_cli(fixture, "stop")?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+        evidence.cases.insert("stop".into(), json!("passed"));
+        run_service_cli(fixture, "remove")?;
+        fixture.installed_or_attempted = false;
+        if service_exists(&fixture.service_name) {
+            return Err("service still exists after remove command".into());
+        }
+        evidence.cases.insert("remove".into(), json!("passed"));
+        Ok(())
+    })();
+
+    let cleanup_result = match fixture.as_mut() {
+        Some(fixture) => fixture.cleanup(),
+        None => Ok(()),
+    };
+    evidence.cleanup = Some(match &cleanup_result {
+        Ok(()) => "passed".to_owned(),
+        Err(error) => format!("failed: {error}"),
+    });
+    if let Err(error) = cleanup_result {
+        evidence
+            .cases
+            .insert("cleanup".into(), json!({"status":"failed","error":error}));
+    } else {
+        evidence.cases.insert("cleanup".into(), json!("passed"));
+    }
+    let report_result = write_report(&evidence, result.as_ref().err());
+    if let Err(report_error) = report_result {
+        panic!("lifecycle result: {result:?}; report write failed: {report_error}");
+    }
+    if let Err(error) = result {
+        panic!("native SCM lifecycle failed: {error}");
+    }
+    if let Some(cleanup_error) = evidence
+        .cleanup
+        .as_ref()
+        .filter(|value| value.starts_with("failed"))
+    {
+        panic!("native SCM lifecycle cleanup failed: {cleanup_error}");
+    }
+}
+
+fn create_fixture(evidence: &mut Evidence) -> Result<Fixture, String> {
+    let program_files = std::env::var_os("ProgramFiles").ok_or("ProgramFiles is missing")?;
+    let nonce = format!(
+        "{}{:x}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+            & 0xffffffffff
+    );
+    let service_name = OsString::from(format!("OzmaScm{nonce}"));
+    let root = PathBuf::from(program_files).join(format!("OzmaScmFixture-{nonce}"));
+    let bin_dir = root.join("bin");
+    let control_dir = root.join("control");
+    let state_dir = root.join("state");
+    let launch_root = root.join("launch");
+    let service_exe = bin_dir.join("ozmaos-windows-service.exe");
+    let config_path = control_dir.join("service.json");
+    let mut fixture = Fixture {
+        root: root.clone(),
+        service_name: service_name.clone(),
+        service_exe: service_exe.clone(),
+        config_path: config_path.clone(),
+        pipe_name: String::new(),
+        client_sid: String::new(),
+        artifact_sha256: String::new(),
+        installed_or_attempted: false,
+    };
+    for directory in [&bin_dir, &control_dir, &state_dir, &launch_root] {
+        fs::create_dir_all(directory)
+            .map_err(|error| format!("create fixture directory: {error}"))?;
+    }
+    fs::copy(SERVICE_BINARY, &service_exe)
+        .map_err(|error| format!("copy service executable: {error}"))?;
+    let service_sha = sha256_file(&service_exe)?;
+    let source_ping = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot is missing")?)
+        .join("System32")
+        .join("ping.exe");
+    let launch_image = launch_root.join("ping.exe");
+    fs::copy(&source_ping, &launch_image)
+        .map_err(|error| format!("copy launch fixture: {error}"))?;
+    let artifact_sha256 = sha256_file(&launch_image)?;
+    fixture.artifact_sha256 = artifact_sha256.clone();
+
+    let client = current_peer()?;
+    fixture.client_sid = sid_to_sddl(&client.sid)?;
+    let signing_key = SigningKey::from_bytes(&[0x4a; 32]);
+    let context = AppSessionContext {
+        app_instance: "windows-scm-integration-instance".into(),
+        session: "windows-scm-integration-session".into(),
+        owner: "windows-scm-integration-owner".into(),
+        artifact_sha256: None,
+        settings: Some(SessionSettingsScope {
+            app_id: "org.ozma.scm-test".into(),
+            namespace: "org.ozma.scm-test.private".into(),
+            limits: ManifestSettingsLimits {
+                max_value_bytes: 1024,
+                max_total_bytes: Some(16 * 1024),
+            },
+            instance_continuity_authorized: true,
+        }),
+    };
+    let payload = SignedCatalogPayload {
+        revision: "native-scm-fixture-1".into(),
+        entries: vec![SignedCatalogEntry {
+            process_id: client.pid,
+            process_created_filetime: client.created,
+            token_user_sid_hex: hex(&client.sid),
+            executable_path: client.image.clone(),
+            context,
+            granted_capabilities: vec![
+                "org.ozma.app.settings.private".into(),
+                "org.ozma.fs.read".into(),
+                "org.ozma.fs.write".into(),
+                "org.ozma.workload.submit".into(),
+                "org.ozma.workload.get".into(),
+                "org.ozma.workload.stop".into(),
+            ],
+            allowed_operations: vec![2, 3, 4, 5, 6, 7, 8],
+            allowed_workload_artifact_digests: vec![artifact_sha256.clone()],
+        }],
+    };
+    let canonical = serde_json::to_vec(&payload).map_err(|error| error.to_string())?;
+    let signature = signing_key.sign(&canonical);
+    let signature_hex = hex(&signature.to_bytes());
+    let catalog_path = control_dir.join("catalog.json");
+    let catalog_bytes = serde_json::to_vec(&json!({
+        "format": 1,
+        "payload": payload,
+        "signature_hex": signature_hex,
+    }))
+    .map_err(|error| error.to_string())?;
+    fs::write(&catalog_path, &catalog_bytes).map_err(|error| format!("write catalog: {error}"))?;
+    let catalog_sha = hex(&Sha256::digest(&catalog_bytes));
+
+    let service_name_string = service_name.to_string_lossy().into_owned();
+    let pipe_name = format!(r"\\.\pipe\ozma-{service_name_string}");
+    let config = json!({
+        "format_version": 1,
+        "service": {
+            "name": service_name_string,
+            "display_name": format!("Ozma SCM Harness {nonce}"),
+            "binary_path": service_exe,
+            "account": {"kind":"virtual_service"},
+            "start_type":"on_demand",
+            "recovery": {
+                "reset_period_seconds": 86400,
+                "restart_on_non_crash_failures": true,
+                "actions": [
+                    {"action":"restart","delay_millis":1000},
+                    {"action":"restart","delay_millis":2000},
+                    {"action":"none","delay_millis":0}
+                ]
+            }
+        },
+        "pipe": {
+            "name": pipe_name,
+            "dacl_sddl": format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{})", fixture.client_sid)
+        },
+        "catalog": {"path":catalog_path,"public_key_hex":hex(&signing_key.verifying_key().to_bytes())},
+        "trusted_launch_root": launch_root,
+        "stores": {
+            "settings_database": state_dir.join("settings.sqlite"),
+            "ozmafs_database": state_dir.join("ozmafs.sqlite"),
+            "workload_database": state_dir.join("workload.sqlite")
+        },
+        "health": {"supervisor_generation":1,"desired_workloads":0,"workload_backend":"native_process"},
+        "timeouts": {"startup_millis":30000,"shutdown_millis":30000},
+        "launches": [{
+            "artifact_sha256":artifact_sha256,
+            "image":launch_image,
+            "arguments":["-t","127.0.0.1"],
+            "working_directory":null,
+            "resources":{"cpu_rate_basis_points":10000,"job_memory_limit_bytes":67108864,"active_process_limit":1}
+        }]
+    });
+    let config_bytes = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
+    fs::write(&config_path, &config_bytes).map_err(|error| format!("write config: {error}"))?;
+    evidence.config_sha256 = Some(hex(&Sha256::digest(&config_bytes)));
+
+    // Before service creation, config and catalog are readable only to SYSTEM
+    // and Administrators. The service SID is resolved and granted read access
+    // after CreateService has registered the virtual account.
+    run_acl_script(&root, &service_name, false)?;
+    evidence.fixture_root = Some(root.to_string_lossy().into_owned());
+    evidence.service_name = Some(service_name_string);
+    evidence.service_binary_sha256 = Some(service_sha);
+    evidence.catalog_sha256 = Some(catalog_sha);
+    evidence.launch_artifact_sha256 = Some(artifact_sha256);
+    fixture.pipe_name = pipe_name;
+    Ok(fixture)
+}
+
+fn apply_service_acl(fixture: &Fixture) -> Result<String, String> {
+    let service_sid = run_acl_script(&fixture.root, &fixture.service_name, true)?
+        .ok_or("ACL helper did not resolve the virtual service SID")?;
+    let mut config: Value = serde_json::from_slice(
+        &fs::read(&fixture.config_path).map_err(|error| format!("read service config: {error}"))?,
+    )
+    .map_err(|error| format!("parse service config: {error}"))?;
+    config["pipe"]["dacl_sddl"] = Value::String(format!(
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{service_sid})(A;;GRGW;;;{})",
+        fixture.client_sid
+    ));
+    let encoded = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
+    fs::write(&fixture.config_path, encoded)
+        .map_err(|error| format!("write explicit service pipe DACL: {error}"))?;
+    Ok(service_sid)
+}
+
+fn run_acl_script(
+    root: &Path,
+    service_name: &OsStr,
+    after_install: bool,
+) -> Result<Option<String>, String> {
+    let temp = std::env::var_os("RUNNER_TEMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let script = temp.join(format!("ozma-scm-acl-{}.ps1", std::process::id()));
+    fs::write(&script, ACL_SCRIPT).map_err(|error| format!("write ACL helper: {error}"))?;
+    let mut command = Command::new("pwsh");
+    command.args([
+        OsStr::new("-NoProfile"),
+        OsStr::new("-File"),
+        script.as_os_str(),
+    ]);
+    command.arg(root);
+    command.arg(service_name);
+    if after_install {
+        command.arg("-AfterInstall");
+    }
+    let result = match command.output() {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = fs::remove_file(&script);
+            return Err(format!("run ACL helper: {error}"));
+        }
+    };
+    let _ = fs::remove_file(&script);
+    if !result.status.success() {
+        return Err(format!(
+            "ACL helper failed (after_install={after_install}): {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        ));
+    }
+    if after_install {
+        let output = String::from_utf8_lossy(&result.stdout);
+        let sid = output
+            .lines()
+            .find_map(|line| line.strip_prefix("service_sid="))
+            .filter(|sid| sid.starts_with("S-1-"))
+            .ok_or("ACL helper output did not include a valid service SID")?;
+        Ok(Some(sid.to_owned()))
+    } else {
+        Ok(None)
+    }
+}
+
+fn run_service_cli(fixture: &Fixture, command: &str) -> Result<(), String> {
+    let output = Command::new(&fixture.service_exe)
+        .arg(command)
+        .arg("--config")
+        .arg(&fixture.config_path)
+        .output()
+        .map_err(|error| format!("launch service CLI {command}: {error}"))?;
+    command_success(command, output)
+}
+
+fn command_success(label: &str, output: Output) -> Result<(), String> {
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "service CLI {label} exited {}: stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
+fn service_exists(name: &OsStr) -> bool {
+    ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT)
+        .and_then(|manager| manager.open_service(name, ServiceAccess::QUERY_STATUS))
+        .is_ok()
+}
+
+fn wait_running(name: &OsStr, previous_pid: Option<u32>, timeout: Duration) -> Result<u32, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(status) = query_status(name) {
+            if status.current_state == ServiceState::Running {
+                if let Some(pid) = status.process_id {
+                    if previous_pid.is_none_or(|previous| previous != pid) {
+                        return Ok(pid);
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "service did not reach the required Running state within {timeout:?}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn wait_stopped(name: &OsStr, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if query_status(name).is_ok_and(|status| status.current_state == ServiceState::Stopped) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err("service did not reach Stopped state".into());
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn query_status(name: &OsStr) -> windows_service::Result<windows_service::service::ServiceStatus> {
+    let manager = ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(name, ServiceAccess::QUERY_STATUS)?;
+    service.query_status()
+}
+
+fn terminate_isolated_service(name: &OsStr, expected_image: &Path) -> Result<u32, String> {
+    let status = query_status(name).map_err(|error| error.to_string())?;
+    let pid = status
+        .process_id
+        .ok_or("SCM reported no service PID before crash-recovery test")?;
+    if pid == unsafe { GetCurrentProcessId() } {
+        return Err("refusing to terminate the integration test process".into());
+    }
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if process.is_null() {
+        return Err(last_error("open isolated service process"));
+    }
+    let _guard = Handle(process);
+    let actual_image = process_image(process)?;
+    if !actual_image.eq_ignore_ascii_case(&expected_image.to_string_lossy()) {
+        return Err(format!(
+            "refusing to terminate unexpected SCM pid image: {actual_image}"
+        ));
+    }
+    if unsafe { TerminateProcess(process, 137) } == 0 {
+        return Err(last_error("terminate isolated service process"));
+    }
+    if unsafe { WaitForSingleObject(process, 15_000) } != WAIT_OBJECT_0 {
+        return Err("terminated service process did not exit within 15 seconds".into());
+    }
+    Ok(pid)
+}
+
+fn pipe_request(pipe_name: &str, operation_name: &str, payload: Value) -> Result<Value, String> {
+    let request_id = request_id_for(operation_name, &payload)?;
+    let body = serde_json::to_vec(&json!({
+        "protocol_version":1,
+        "request_id":request_id,
+        "operation":operation_name,
+        "payload":payload
+    }))
+    .map_err(|error| error.to_string())?;
+    let mut frame = Vec::with_capacity(body.len() + 4);
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+    let handle = connect_pipe(pipe_name, Duration::from_secs(15))?;
+    let _guard = Handle(handle);
+    write_all(handle, &frame)?;
+    let mut prefix = [0u8; 4];
+    read_exact(handle, &mut prefix)?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    if length == 0 || length > 64 * 1024 {
+        return Err(format!("invalid response frame size: {length}"));
+    }
+    let mut response = vec![0; length];
+    read_exact(handle, &mut response)?;
+    let envelope: Value = serde_json::from_slice(&response)
+        .map_err(|error| format!("invalid pipe response JSON: {error}"))?;
+    if envelope["request_id"] != request_id {
+        return Err("pipe response request id mismatch".into());
+    }
+    match envelope.get("result") {
+        Some(Value::Object(result)) if result.contains_key("Ok") => Ok(result["Ok"].clone()),
+        Some(error) => Err(format!("pipe operation {operation_name} failed: {error}")),
+        None => Err("pipe response has no result".into()),
+    }
+}
+
+fn wait_workload_phase(
+    pipe_name: &str,
+    desired_phase: &str,
+    observed_phase: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    let mut last = Value::Null;
+    while Instant::now() < deadline {
+        if let Ok(response) = pipe_request(
+            pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-ping"}),
+        ) {
+            if response["desired"]["phase"] == desired_phase
+                && response["observed"]["phase"] == observed_phase
+            {
+                return Ok(response);
+            }
+            last = response;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!(
+        "workload did not reach desired={desired_phase}, observed={observed_phase}: {last}"
+    ))
+}
+
+fn request_id_for(operation_name: &str, payload: &Value) -> Result<String, String> {
+    Ok(hex(&Sha256::digest(
+        serde_json::to_vec(&(operation_name, payload)).map_err(|error| error.to_string())?,
+    )))
+}
+
+fn connect_pipe(pipe_name: &str, timeout: Duration) -> Result<HANDLE, String> {
+    let wide = pipe_name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0x8000_0000 | 0x4000_0000,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if !handle.is_null() {
+            return Ok(handle);
+        }
+        let error = unsafe { GetLastError() };
+        if error != ERROR_FILE_NOT_FOUND && error != ERROR_PIPE_BUSY {
+            return Err(last_error("open service named pipe"));
+        }
+        if Instant::now() >= deadline {
+            return Err("timed out waiting for service named pipe".into());
+        }
+        unsafe { WaitNamedPipeW(wide.as_ptr(), 100) };
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn write_all(pipe: HANDLE, mut bytes: &[u8]) -> Result<(), String> {
+    while !bytes.is_empty() {
+        let mut written = 0;
+        if unsafe {
+            WriteFile(
+                pipe,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                &mut written,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_error("write named pipe frame"));
+        }
+        if written == 0 {
+            return Err("named pipe write made no progress".into());
+        }
+        bytes = &bytes[written as usize..];
+    }
+    Ok(())
+}
+
+fn read_exact(pipe: HANDLE, bytes: &mut [u8]) -> Result<(), String> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let mut read = 0;
+        if unsafe {
+            ReadFile(
+                pipe,
+                bytes[offset..].as_mut_ptr(),
+                (bytes.len() - offset) as u32,
+                &mut read,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(last_error("read named pipe frame"));
+        }
+        if read == 0 {
+            return Err("named pipe closed before frame completed".into());
+        }
+        offset += read as usize;
+    }
+    Ok(())
+}
+
+struct ClientIdentity {
+    pid: u32,
+    created: u64,
+    sid: Vec<u8>,
+    image: String,
+}
+
+fn current_peer() -> Result<ClientIdentity, String> {
+    let process = unsafe { GetCurrentProcess() };
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut creation = unsafe { std::mem::zeroed() };
+    let mut exit = unsafe { std::mem::zeroed() };
+    let mut kernel = unsafe { std::mem::zeroed() };
+    let mut user = unsafe { std::mem::zeroed() };
+    if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return Err(last_error("query client process creation time"));
+    }
+    let created = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(last_error("open client process token"));
+    }
+    let _token_guard = Handle(token);
+    let mut needed = 0;
+    unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return Err(last_error("size client token user SID"));
+    }
+    let mut storage = vec![0u64; needed.div_ceil(8) as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            storage.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(last_error("read client token user SID"));
+    }
+    let token_user = unsafe { &*(storage.as_ptr().cast::<TOKEN_USER>()) };
+    let sid_len = unsafe { GetLengthSid(token_user.User.Sid) } as usize;
+    if sid_len == 0 {
+        return Err("client token user SID was empty".into());
+    }
+    let sid =
+        unsafe { std::slice::from_raw_parts(token_user.User.Sid.cast::<u8>(), sid_len) }.to_vec();
+    let image = process_image(process)?;
+    Ok(ClientIdentity {
+        pid,
+        created,
+        sid,
+        image,
+    })
+}
+
+fn process_image(process: HANDLE) -> Result<String, String> {
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) } == 0 {
+        return Err(last_error("query process image path"));
+    }
+    Ok(String::from_utf16_lossy(&buffer[..length as usize]))
+}
+
+struct Handle(HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+fn last_error(operation: &str) -> String {
+    format!(
+        "{operation}: {}",
+        io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)
+    )
+}
+
+fn sid_to_sddl(sid: &[u8]) -> Result<String, String> {
+    let _ = sid;
+    // PowerShell resolves the current user SID only after the service starts;
+    // a compact SDDL SID encoder is used here to bind the client ACE exactly.
+    sid_string(sid)
+}
+
+fn sid_string(sid: &[u8]) -> Result<String, String> {
+    if sid.len() < 8 || sid[0] != 1 {
+        return Err("invalid client SID".into());
+    }
+    let count = sid[1] as usize;
+    if sid.len() != 8 + count * 4 {
+        return Err("invalid client SID size".into());
+    }
+    let authority = sid[2..8]
+        .iter()
+        .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
+    let mut result = format!("S-{}-{}", sid[0], authority);
+    for index in 0..count {
+        let start = 8 + index * 4;
+        let value = u32::from_le_bytes(sid[start..start + 4].try_into().unwrap());
+        result.push_str(&format!("-{value}"));
+    }
+    Ok(result)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        result.push(HEX[(byte >> 4) as usize] as char);
+        result.push(HEX[(byte & 15) as usize] as char);
+    }
+    result
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
+    Ok(hex(&Sha256::digest(bytes)))
+}
+
+fn expect_revision(value: &Value, revision: u64, operation: &str) -> Result<(), String> {
+    if value["revision"] == revision || value["revision"].is_null() && revision == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{operation} returned an unexpected receipt: {value}"
+        ))
+    }
+}
+
+fn expect_request_id(value: &Value, operation: &str, payload: &Value) -> Result<(), String> {
+    let expected = request_id_for(operation, payload)?;
+    if value["request_id"] == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "{operation} receipt request id did not match: {value}"
+        ))
+    }
+}
+
+fn expect_item_outcome(value: &Value) -> Result<(), String> {
+    if value["outcome"] == "committed" {
+        Ok(())
+    } else {
+        Err(format!(
+            "OzmaFsPut did not report committed outcome: {value}"
+        ))
+    }
+}
+
+fn windows_os_build() -> Result<String, String> {
+    let output = Command::new("pwsh")
+        .args(["-NoProfile", "-Command", "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture | ConvertTo-Json -Compress"])
+        .output().map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+fn write_report(evidence: &Evidence, failure: Option<&String>) -> Result<(), String> {
+    let report_path = std::env::var_os("OZMA_WINDOWS_SERVICE_REPORT")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("RUNNER_TEMP")
+                .map(|dir| PathBuf::from(dir).join("ozmaos-windows-service-scm.json"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("ozmaos-windows-service-scm.json"));
+    if let Some(parent) = report_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let report = json!({
+        "schema_version":1,
+        "evidence_level":"native-windows-scm-integration",
+        "qualified":false,
+        "qualification":"none",
+        "commit_sha":std::env::var("GITHUB_SHA").ok(),
+        "run_id":std::env::var("GITHUB_RUN_ID").ok(),
+        "run_attempt":std::env::var("GITHUB_RUN_ATTEMPT").ok(),
+        "os_build":evidence.os_build,
+        "command":"cargo test -p ozmaos-windows-host --test windows_service_scm_lifecycle -- --nocapture",
+        "service_name":evidence.service_name,
+        "fixture_root":evidence.fixture_root,
+        "service_binary_sha256":evidence.service_binary_sha256,
+        "launch_artifact_sha256":evidence.launch_artifact_sha256,
+        "catalog_sha256":evidence.catalog_sha256,
+        "config_sha256":evidence.config_sha256,
+        "cases":evidence.cases,
+        "deferred":evidence.deferred,
+        "cleanup":evidence.cleanup,
+        "failure":failure,
+    });
+    fs::write(
+        &report_path,
+        serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("write report {}: {error}", report_path.display()))
+}

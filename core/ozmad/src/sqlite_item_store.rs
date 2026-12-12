@@ -10,6 +10,8 @@ use crate::ozmafs::{
     SnapshotCursor, SnapshotEntry, SnapshotPage, StoreError,
 };
 use crate::ozmafs_index::{IndexCursor, IndexPage};
+use ozmaos_broker_contracts::BrokerFault;
+use ozmaos_core_runtime_services::FileEntryReadProvider;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1603,6 +1605,54 @@ impl ItemStoreProvider for SqliteItemStore {
     }
 }
 
+/// Expose the durable file-entry tables through the target-neutral runtime
+/// provider contract. The broker supplies the authenticated owner; this
+/// adapter never derives it from a path or request payload.
+impl FileEntryReadProvider for SqliteItemStore {
+    fn lookup(&mut self, owner: &str, path: &str) -> Result<FileEntry, BrokerFault> {
+        self.lookup_file_entry(owner, path)
+            .map_err(map_file_entry_provider_error)
+    }
+
+    fn feed(
+        &mut self,
+        owner: &str,
+        cursor: Option<&FileEntryFeedCursor>,
+        limit: usize,
+    ) -> Result<FileEntryFeedPage, BrokerFault> {
+        self.file_entry_feed(owner, cursor, limit)
+            .map_err(map_file_entry_provider_error)
+    }
+
+    fn snapshot(
+        &mut self,
+        owner: &str,
+        cursor: Option<&FileEntrySnapshotCursor>,
+        limit: usize,
+    ) -> Result<FileEntrySnapshotPage, BrokerFault> {
+        self.file_entry_snapshot(owner, cursor, limit)
+            .map_err(map_file_entry_provider_error)
+    }
+}
+
+fn map_file_entry_provider_error(error: StoreError) -> BrokerFault {
+    match error {
+        StoreError::EntryNotFound | StoreError::NotFound => BrokerFault::NotFound,
+        StoreError::EntryPathExists | StoreError::Conflict { .. } => BrokerFault::Conflict,
+        StoreError::Invalid(_) | StoreError::InvalidPosition => BrokerFault::InvalidRequest,
+        StoreError::QuotaExceeded => BrokerFault::ResourceExhausted,
+        StoreError::Io(_)
+        | StoreError::CorruptState
+        | StoreError::ClockRegression
+        | StoreError::RequestIdConflict
+        | StoreError::HandleClosed
+        | StoreError::IncarnationMismatch
+        | StoreError::LeaseExpired
+        | StoreError::LeaseDenied
+        | StoreError::LeaseTableFull => BrokerFault::Unavailable,
+    }
+}
+
 impl ItemStoreProvider for crate::ozmafs::LocalItemStore {
     fn provider_get(
         &mut self,
@@ -2084,6 +2134,16 @@ mod tests {
             store.lookup_file_entry("alice", "/docs/note.txt").unwrap(),
             original
         );
+        // Exercise the runtime contract over the same durable provider used
+        // by item reads and writes, rather than only its internal methods.
+        assert_eq!(
+            FileEntryReadProvider::lookup(&mut store, "alice", "/docs/note.txt").unwrap(),
+            original
+        );
+        assert_eq!(
+            FileEntryReadProvider::lookup(&mut store, "bob", "/docs/note.txt").unwrap(),
+            bob_entry
+        );
         assert!(matches!(
             store.lookup_file_entry("bob", "/docs/missing.txt"),
             Err(StoreError::EntryNotFound)
@@ -2162,6 +2222,11 @@ mod tests {
         assert_eq!(bob_feed.watermark, 1);
         assert_eq!(bob_feed.entries.len(), 1);
         assert_eq!(bob_feed.entries[0].item, "note");
+        let provider_feed = FileEntryReadProvider::feed(&mut store, "bob", None, 8).unwrap();
+        assert_eq!(provider_feed, bob_feed);
+        let provider_snapshot =
+            FileEntryReadProvider::snapshot(&mut store, "bob", None, 8).unwrap();
+        assert_eq!(provider_snapshot.entries, vec![bob_entry.clone()]);
 
         // The graph stores names and item references only; byte payloads stay
         // in immutable revisions and are never duplicated into entry rows.

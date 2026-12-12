@@ -142,6 +142,36 @@ host boundary, target-neutral runtime-services, live Named Pipe, Dashboard
 Named Pipe, and authenticated report-validation steps; its overall Core/QEMU
 job is still in progress.
 
+The current 2C.6 development increment adds a durable SQLite OzmaFS item and
+file-entry provider for the Windows host. Reopen validates integrity, required
+columns, primary/unique/foreign-key constraints, foreign-key consistency,
+bounded page count, WAL/FULL settings, and the database plus WAL/SHM path
+security before use. Item writes retain owner scope, monotonic revisions,
+bounded receipts and quotas; file-entry reads enforce owner-bound paging and
+stale-cursor checks.
+The three-store Core constructor rejects path collisions. A composed restart
+regression commits settings and OzmaFS items through the bridge, drops the
+composition, reopens all stores, replays the exact request IDs, and reads both
+values. Focused provider and bridge cases pass under Wine. These are local
+development checks: native Windows provider execution, interruption during
+file-entry writes, and the SQLite path-reopen race remain open.
+
+The SCM runner and strict-config service executable now compose the signed
+catalog, trusted launch root, native workload manager, three SQLite stores,
+explicit pipe DACL, and Core listener. Service control has bounded start/stop,
+reports unexpected runtime exit as failure, and installs configured recovery
+actions with rollback if recovery setup fails. Native Windows CI now runs the
+service configuration tests and an opt-in SCM integration test. That test
+creates an isolated virtual-account service, binds a temporary signed catalog
+to its live test client, exercises Settings/OzmaFS pipes and receipts across
+service restart, verifies a running workload recovers as Lost without relaunch,
+tests SCM crash recovery, and records stop/removal/cleanup. It includes a report
+validator and mutation tests. The Windows GNU integration test cross-compiles
+and validator tests pass locally; no hosted native result exists for this
+revision yet. The test explicitly leaves the full provider suite, concurrency
+limits, power-loss durability, and the SQLite path-reopen race open. 2C.7 and
+2C stay `in_progress` until the native workflow result is reviewed.
+
 Hosted run `48954032290` found a primary-versus-impersonation token query error
 and a settings ACL test fixture that relied on Administrator bypass. Both are
 being investigated after run `48955072075` still failed during token validation

@@ -6,6 +6,7 @@ license = "AGPL-3.0-or-later"
 description = "Fail-closed Windows named-pipe peer identity and session authority boundary"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-service = "0.8.1"
 ozmaos-session-contracts = { path = "../../contracts/session" }
 ozmaos-broker-contracts = { path = "../../contracts/broker" }
 ozmaos-core-settings-broker = { path = "../../core/settings-broker" }

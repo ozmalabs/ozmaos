@@ -16,14 +16,16 @@ use ozmaos_broker_contracts::{
 };
 #[cfg(test)]
 use ozmaos_core_runtime_services::CoreWorkloadGetHandler;
+mod service_control;
 mod workload_process;
 use ozmaos_core_runtime_services::{
     CoreRuntimeServices, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
     FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor, FileEntrySnapshotPage,
-    HealthSnapshot, WorkloadBackend, WorkloadCapability, WorkloadDesiredPhase, WorkloadGetDesired,
-    WorkloadGetObserved, WorkloadGetProvider, WorkloadGetRequest, WorkloadGetResponse,
-    WorkloadMutationResponse, WorkloadObservedPhase, WorkloadRequirements, WorkloadStopProvider,
-    WorkloadStopRequest, WorkloadSubmitProvider, WorkloadSubmitRequest, MAX_FILE_ENTRY_PAGE,
+    HealthSnapshot, ItemPutOutcome, ItemPutReceipt, ItemStoreProvider, StoredItem, WorkloadBackend,
+    WorkloadCapability, WorkloadDesiredPhase, WorkloadGetDesired, WorkloadGetObserved,
+    WorkloadGetProvider, WorkloadGetRequest, WorkloadGetResponse, WorkloadMutationResponse,
+    WorkloadObservedPhase, WorkloadRequirements, WorkloadStopProvider, WorkloadStopRequest,
+    WorkloadSubmitProvider, WorkloadSubmitRequest, MAX_FILE_ENTRY_PAGE,
 };
 use ozmaos_core_settings_broker::{
     CoreSettingsHandler, SettingValue, SettingsBinding, SettingsProvider, SettingsPut,
@@ -34,6 +36,11 @@ use rusqlite::limits::Limit as SqliteLimit;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
+pub use service_control::{
+    install_service, remove_service, run_service, start_service, start_service_dispatcher,
+    stop_service, validate_service_info, ServiceControlError, ServiceStopReason, ServiceStopToken,
+    ServiceTimeouts, WindowsServiceRuntime,
+};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -882,6 +889,14 @@ fn validate_settings_database_path(
         validate_windows_object_security(candidate, &service_sid, metadata.is_dir())?;
     }
     Ok(())
+}
+
+/// Require a service-owned regular file with trusted ancestors, owner, and
+/// DACL before it is used to select authority or launch policy. The SQLite
+/// path check is reused so config, catalog, and executable files receive the
+/// same reparse and write-access checks as private service state.
+pub fn validate_trusted_service_file(path: impl AsRef<Path>) -> Result<(), PipeBrokerFault> {
+    validate_settings_database_path(path.as_ref(), false).map_err(|_| PipeBrokerFault::Denied)
 }
 
 struct SecurityDescriptorAllocation(*mut core::ffi::c_void);
@@ -2204,6 +2219,305 @@ mod sqlite_private_settings_tests {
         provider
     }
 
+    #[test]
+    fn durable_file_entry_sqlite_reopens_and_denies_stale_or_foreign_cursors() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("file-entries.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        provider
+            .seed_file_entry("alice", "/docs/a", "a", b"a1")
+            .unwrap();
+        provider
+            .seed_file_entry("alice", "/docs/b", "b", b"b1")
+            .unwrap();
+        provider
+            .seed_file_entry("bob", "/docs/private", "private", b"secret")
+            .unwrap();
+        let committed = provider
+            .put("alice", "put-item", "put-once", 0, b"payload")
+            .unwrap();
+        assert_eq!(committed.outcome, ItemPutOutcome::Committed);
+        assert_eq!(
+            provider
+                .put("alice", "put-item", "put-once", 0, b"payload")
+                .unwrap(),
+            committed
+        );
+        let conflict = provider
+            .put("alice", "put-item", "put-stale", 0, b"other")
+            .unwrap();
+        assert_eq!(
+            conflict.outcome,
+            ItemPutOutcome::Conflict {
+                current_revision: 4
+            }
+        );
+        assert_eq!(
+            provider
+                .put("alice", "put-item", "put-stale", 0, b"other")
+                .unwrap(),
+            conflict
+        );
+        assert_eq!(
+            provider.get("alice", "put-item", None).unwrap().bytes,
+            b"payload"
+        );
+        assert_eq!(
+            provider.get("bob", "put-item", None),
+            Err(PipeBrokerFault::NotFound)
+        );
+        let page = provider.feed("alice", None, 1).unwrap();
+        assert_eq!(page.entries[0].path, "/docs/a");
+        let stale_feed = page.next.unwrap();
+        let snapshot = provider.snapshot("alice", None, 1).unwrap();
+        let stale_snapshot = snapshot.next.unwrap();
+        assert_eq!(
+            provider.lookup("bob", "/docs/private").unwrap().item,
+            "private"
+        );
+        assert_eq!(
+            provider.lookup("alice", "/docs/private"),
+            Err(PipeBrokerFault::NotFound)
+        );
+        provider
+            .seed_file_entry("alice", "/docs/c", "c", b"c1")
+            .unwrap();
+        assert_eq!(
+            provider.feed("alice", Some(&stale_feed), 1),
+            Err(PipeBrokerFault::InvalidRequest)
+        );
+        assert_eq!(
+            provider.snapshot("alice", Some(&stale_snapshot), 1),
+            Err(PipeBrokerFault::InvalidRequest)
+        );
+        // Simulate a lost reply after commit: reopen and retry the same
+        // request ID and content. The durable receipt must replay one commit.
+        drop(provider);
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .put("alice", "put-item", "put-once", 0, b"payload")
+                .unwrap(),
+            committed
+        );
+        assert_eq!(
+            reopened
+                .put("alice", "put-item", "put-stale", 0, b"other")
+                .unwrap(),
+            conflict
+        );
+        assert_eq!(reopened.get("alice", "put-item", None).unwrap().revision, 4);
+        assert_eq!(
+            reopened.get("bob", "put-item", None),
+            Err(PipeBrokerFault::NotFound)
+        );
+        assert_eq!(
+            reopened.lookup("alice", "/docs/c").unwrap().item_revision,
+            5
+        );
+        assert_eq!(reopened.feed("alice", None, 8).unwrap().entries.len(), 3);
+        assert_eq!(
+            reopened.snapshot("alice", None, 8).unwrap().entries.len(),
+            3
+        );
+        assert_eq!(reopened.snapshot("bob", None, 8).unwrap().entries.len(), 1);
+        let globally_bound = reopened.snapshot("alice", None, 1).unwrap().next.unwrap();
+        reopened
+            .seed_file_entry("bob", "/docs/other", "other", b"other")
+            .unwrap();
+        assert_eq!(
+            reopened.snapshot("alice", Some(&globally_bound), 1),
+            Err(PipeBrokerFault::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn ozmafs_open_rejects_schema_missing_owner_constraints_before_mutation() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("unconstrained.sqlite");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE revisions(revision INTEGER,owner TEXT,item TEXT,digest TEXT,payload BLOB);
+                 CREATE TABLE heads(owner TEXT,item TEXT,revision INTEGER);
+                 CREATE TABLE receipts(owner TEXT,request_id TEXT,item TEXT,expected_revision INTEGER,digest TEXT,payload BLOB,result_revision INTEGER,current_revision INTEGER);
+                 CREATE TABLE file_entries(entry_id INTEGER,owner TEXT,path TEXT,item TEXT);
+                 CREATE TABLE file_entry_changes(owner TEXT,sequence INTEGER,kind TEXT,entry_id INTEGER,old_path TEXT,path TEXT,item TEXT,item_revision INTEGER,replaced_entry_id INTEGER);",
+            )
+            .unwrap();
+        drop(connection);
+        assert!(matches!(
+            SqliteFileEntryReadProvider::open(&database),
+            Err(PipeBrokerFault::Unavailable)
+        ));
+        let unchanged = Connection::open(&database).unwrap();
+        let table_count: u64 = unchanged
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            table_count, 5,
+            "failed open must not patch an unknown schema"
+        );
+    }
+
+    #[test]
+    fn signed_named_pipe_ozmafs_get_put_share_the_durable_provider() {
+        let settings_database = TestDatabase::new();
+        let ozmafs_directory = TestDirectory::new();
+        let ozmafs_database = ozmafs_directory.path().join("ozmafs.sqlite");
+        let mut authorized = session("app-instance-ozmafs-pipe-e2e", false);
+        authorized.allowed_operations = BTreeSet::from([7, 8]);
+        authorized.granted_capabilities = BTreeSet::from([
+            ozmaos_core_runtime_services::item_store::ITEM_GET_CAPABILITY.to_owned(),
+            ozmaos_core_runtime_services::item_store::ITEM_PUT_CAPABILITY.to_owned(),
+        ]);
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-ozmafs-get-put-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let bridge = CoreServicesRuntimeBridge::open_sqlite_with_ozmafs(
+            settings_database.path(),
+            &ozmafs_database,
+            HealthSnapshot {
+                supervisor_generation: 1,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+        )
+        .unwrap();
+        let server = spawn_signed_core_file_entry_server_with_lost_reply(
+            pipe_name.clone(),
+            authority,
+            bridge,
+            3,
+        );
+
+        let put_payload = json!({"item":"note","bytes":[111,107],"expected_revision":0});
+        let committed_request_id = pipe_request_id(8, &put_payload);
+        named_pipe_send_then_drop(&pipe_name, 8, put_payload.clone());
+        // The first client closes without receiving the post-commit reply.
+        // The exact request ID/content then retries through the live handler.
+        let put = named_pipe_exchange(&pipe_name, 8, put_payload);
+        assert_eq!(put["request_id"], committed_request_id);
+        assert_eq!(put["result"]["Ok"]["revision"], 1);
+        assert_eq!(put["result"]["Ok"]["outcome"], "committed");
+        let get = named_pipe_exchange(&pipe_name, 7, json!({"item":"note","revision":null}));
+        assert_eq!(get["result"]["Ok"]["revision"], 1);
+        assert_eq!(get["result"]["Ok"]["bytes"], json!([111, 107]));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn signed_named_pipe_ozmafs_authorization_denials_precede_provider_access() {
+        let settings_database = TestDatabase::new();
+        let provider = SqliteFileEntryReadProvider::in_memory().unwrap();
+        let mut authorized = session("app-instance-ozmafs-denials", false);
+        authorized.allowed_operations = BTreeSet::from([7, 8]);
+        authorized.granted_capabilities = BTreeSet::from([
+            ozmaos_core_runtime_services::item_store::ITEM_GET_CAPABILITY.to_owned(),
+            ozmaos_core_runtime_services::item_store::ITEM_PUT_CAPABILITY.to_owned(),
+        ]);
+
+        // Establish that the provider is reached for an authorized request.
+        let missing = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            authorized.clone(),
+            7,
+            json!({"item":"missing","revision":null}),
+        );
+        assert_eq!(missing["result"]["Err"], "not_found");
+        assert_eq!(provider.query_count(), 1);
+
+        let mut missing_read_capability = authorized.clone();
+        missing_read_capability
+            .granted_capabilities
+            .remove(ozmaos_core_runtime_services::item_store::ITEM_GET_CAPABILITY);
+        let denied_get = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            missing_read_capability,
+            7,
+            json!({"item":"missing","revision":null}),
+        );
+        assert_eq!(denied_get["result"]["Err"], "denied");
+        assert_eq!(provider.query_count(), 1);
+
+        let mut missing_write_capability = authorized.clone();
+        missing_write_capability
+            .granted_capabilities
+            .remove(ozmaos_core_runtime_services::item_store::ITEM_PUT_CAPABILITY);
+        let denied_put = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            missing_write_capability,
+            8,
+            json!({"item":"note","bytes":[1],"expected_revision":0}),
+        );
+        assert_eq!(denied_put["result"]["Err"], "denied");
+        assert_eq!(provider.query_count(), 1);
+
+        let mut missing_put_operation = authorized;
+        missing_put_operation.allowed_operations.remove(&8);
+        let denied_operation = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            missing_put_operation,
+            8,
+            json!({"item":"note","bytes":[1],"expected_revision":0}),
+        );
+        assert_eq!(denied_operation["result"]["Err"], "denied");
+        assert_eq!(provider.query_count(), 1);
+    }
+
+    #[test]
+    fn windows_ozmafs_item_quota_is_terminal_and_receipt_replayable() {
+        let mut provider = SqliteFileEntryReadProvider::in_memory().unwrap();
+        {
+            let mut connection = provider.connection.lock().unwrap();
+            connection.execute_batch("PRAGMA query_only=OFF;").unwrap();
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            for revision in 1..=WINDOWS_OZMAFS_MAX_ITEMS {
+                let item = format!("i{revision}");
+                transaction.execute(
+                    "INSERT INTO revisions(revision,owner,item,digest,payload) VALUES(?1,'alice',?2,'d',x'01')",
+                    params![revision, item],
+                ).unwrap();
+                transaction
+                    .execute(
+                        "INSERT INTO heads(owner,item,revision) VALUES('alice',?1,?2)",
+                        params![item, revision],
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+            connection.execute_batch("PRAGMA query_only=ON;").unwrap();
+        }
+        let first = provider
+            .put("alice", "over-limit", "quota-request", 0, b"new")
+            .unwrap();
+        assert_eq!(first.outcome, ItemPutOutcome::QuotaExceeded);
+        assert_eq!(
+            provider
+                .put("alice", "over-limit", "quota-request", 0, b"new")
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            provider.get("alice", "over-limit", None),
+            Err(PipeBrokerFault::NotFound)
+        );
+    }
+
     fn spawn_signed_core_file_entry_server(
         pipe_name: String,
         authority: SignedCatalogSessionAuthority,
@@ -2233,6 +2547,52 @@ mod sqlite_private_settings_tests {
                 unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
             for _ in 0..requests {
                 serve_pipe_request(&pipe_name, &authority, &mut security, &mut bridge);
+            }
+        })
+    }
+
+    fn spawn_signed_core_file_entry_server_with_lost_reply(
+        pipe_name: String,
+        authority: SignedCatalogSessionAuthority,
+        mut bridge: CoreServicesRuntimeBridge<
+            SqlitePrivateSettingsBackend,
+            DevelopmentSqliteFileEntryReadProvider,
+        >,
+        requests: usize,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            let _descriptor = SecurityDescriptorAllocation(descriptor);
+            let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
+            let mut security =
+                unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
+            for _ in 0..requests {
+                let connection = create_and_accept_authorized_pipe_with_timeout(
+                    &pipe_name,
+                    &mut security,
+                    &authority,
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                // A client that closes after sending may make the response
+                // write fail. The request handler has already returned, so
+                // keep serving to allow the client to retry its receipt.
+                let _ = connection.serve_one_request_with_bridge(
+                    Instant::now() + Duration::from_secs(5),
+                    &mut bridge,
+                );
             }
         })
     }
@@ -2749,6 +3109,8 @@ mod sqlite_private_settings_tests {
             4 => "workload_stop",
             5 => "settings_get",
             6 => "settings_put",
+            7 => "ozma_fs_get",
+            8 => "ozma_fs_put",
             35 => "ozma_fs_entry_lookup",
             36 => "ozma_fs_entry_feed",
             37 => "ozma_fs_entry_snapshot",
@@ -2775,6 +3137,8 @@ mod sqlite_private_settings_tests {
             4 => "workload_stop",
             5 => "settings_get",
             6 => "settings_put",
+            7 => "ozma_fs_get",
+            8 => "ozma_fs_put",
             35 => "ozma_fs_entry_lookup",
             36 => "ozma_fs_entry_feed",
             37 => "ozma_fs_entry_snapshot",
@@ -2898,22 +3262,7 @@ mod sqlite_private_settings_tests {
     }
 
     fn named_pipe_exchange(name: &str, operation: u32, payload: Value) -> Value {
-        let path = name.to_owned();
-        let started = Instant::now();
-        let mut pipe = loop {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-            {
-                Ok(pipe) => break pipe,
-                Err(error) if started.elapsed() < Duration::from_secs(5) => {
-                    let _ = error;
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("could not connect test Named Pipe: {error}"),
-            }
-        };
+        let mut pipe = open_test_pipe(name);
         pipe.write_all(&pipe_request(operation, payload)).unwrap();
         let mut prefix = [0; 4];
         pipe.read_exact(&mut prefix).unwrap();
@@ -2931,6 +3280,12 @@ mod sqlite_private_settings_tests {
         }
         assert_eq!(offset, length, "response body was truncated by pipe close");
         serde_json::from_slice(&body).unwrap()
+    }
+
+    fn named_pipe_send_then_drop(name: &str, operation: u32, payload: Value) {
+        let mut pipe = open_test_pipe(name);
+        pipe.write_all(&pipe_request(operation, payload)).unwrap();
+        drop(pipe);
     }
 
     fn serve_pipe_request<A: VerifiedCatalogSessionAuthority>(
@@ -3074,7 +3429,7 @@ mod sqlite_private_settings_tests {
 
         let first = named_pipe_exchange(&pipe_name, 37, json!({"cursor":null,"limit":1}));
         assert_eq!(first["result"]["Ok"]["entry_sequence"], 2);
-        assert_eq!(first["result"]["Ok"]["content_sequence"], 2);
+        assert_eq!(first["result"]["Ok"]["content_sequence"], 3);
         assert_eq!(
             first["result"]["Ok"]["entries"][0]["path"],
             "/tree/alpha.png"
@@ -3085,7 +3440,7 @@ mod sqlite_private_settings_tests {
             json!({
                 "owner":"owner-sqlite-test",
                 "entry_sequence":2,
-                "content_sequence":2,
+                "content_sequence":3,
                 "after_path":"/tree/alpha.png"
             })
         );
@@ -3319,6 +3674,7 @@ mod sqlite_private_settings_tests {
     #[test]
     fn windows_core_sqlite_composition_opens_both_stores_and_requires_launch_root() {
         let settings = TestDatabase::new();
+        let ozmafs = TestDatabase::new();
         let workload = TestDatabase::new();
         let health = HealthSnapshot {
             supervisor_generation: 1,
@@ -3350,14 +3706,194 @@ mod sqlite_private_settings_tests {
             Err(CoreServicesOpenError::SharedSettingsAndWorkloadDatabase)
         ));
 
+        assert!(matches!(
+            CoreServicesRuntimeBridge::open_sqlite_with_native_workloads_and_ozmafs(
+                settings.path(),
+                settings.path(),
+                workload.path(),
+                health.clone(),
+                registry.clone(),
+            ),
+            Err(CoreServicesOpenError::SharedSettingsAndOzmaFsDatabase)
+        ));
+        assert!(matches!(
+            CoreServicesRuntimeBridge::open_sqlite_with_native_workloads_and_ozmafs(
+                settings.path(),
+                ozmafs.path(),
+                ozmafs.path(),
+                health.clone(),
+                registry.clone(),
+            ),
+            Err(CoreServicesOpenError::SharedWorkloadAndOzmaFsDatabase)
+        ));
+        assert!(matches!(
+            CoreServicesRuntimeBridge::open_sqlite_with_native_workloads_and_ozmafs(
+                settings.path(),
+                ozmafs.path(),
+                settings.path(),
+                health.clone(),
+                registry.clone(),
+            ),
+            Err(CoreServicesOpenError::SharedSettingsAndWorkloadDatabase)
+        ));
+
         let bridge = CoreServicesRuntimeBridge::open_sqlite_with_native_workloads(
             settings.path(),
+            workload.path(),
+            health.clone(),
+            registry.clone(),
+        )
+        .expect("open the settings and workload stores as one Core composition");
+        drop(bridge);
+
+        let bridge = CoreServicesRuntimeBridge::open_sqlite_with_native_workloads_and_ozmafs(
+            settings.path(),
+            ozmafs.path(),
             workload.path(),
             health,
             registry,
         )
-        .expect("open the settings and workload stores as one Core composition");
+        .expect("open the three stores at distinct host-selected database paths");
         drop(bridge);
+    }
+
+    #[test]
+    fn combined_sqlite_composition_replays_settings_and_ozmafs_after_reopen() {
+        let settings = TestDatabase::new();
+        let ozmafs = TestDatabase::new();
+        let workload = TestDatabase::new();
+        let health = HealthSnapshot {
+            supervisor_generation: 1,
+            desired_workloads: 0,
+            workload_backend: "native_process_development".into(),
+        };
+        let registry = NativeProcessLaunchRegistry::with_trusted_root(
+            workload_process::configured_test_launch_root(),
+            [],
+        );
+        let mut authorized = session("app-instance-composed-recovery", true);
+        authorized.allowed_operations = BTreeSet::from([5, 6, 7, 8]);
+        authorized.granted_capabilities.extend([
+            ozmaos_core_runtime_services::item_store::ITEM_GET_CAPABILITY.to_owned(),
+            ozmaos_core_runtime_services::item_store::ITEM_PUT_CAPABILITY.to_owned(),
+        ]);
+
+        let settings_payload = json!({
+            "key":"theme",
+            "value":{"mode":"dark"},
+            "expected_revision":0
+        });
+        let item_payload = json!({
+            "item":"notes-today",
+            "bytes":[111,107],
+            "expected_revision":0
+        });
+        let settings_request_id = pipe_request_id(6, &settings_payload);
+        let item_request_id = pipe_request_id(8, &item_payload);
+        let settings_receipt;
+        let item_receipt;
+        {
+            let mut bridge =
+                CoreServicesRuntimeBridge::open_sqlite_with_native_workloads_and_ozmafs(
+                    settings.path(),
+                    ozmafs.path(),
+                    workload.path(),
+                    health.clone(),
+                    registry.clone(),
+                )
+                .unwrap();
+            let runtime_context = bridge.context_for(&authorized).unwrap();
+            let request_deadline = Instant::now() + Duration::from_secs(5);
+            let broker_request = bridge
+                .request_for(
+                    &runtime_context,
+                    &settings_request_id,
+                    6,
+                    &settings_payload,
+                    request_deadline,
+                )
+                .unwrap();
+            settings_receipt = bridge
+                .dispatch(&runtime_context, &broker_request, request_deadline)
+                .unwrap_or_else(|error| panic!("settings put failed: {error:?}"));
+            item_receipt = dispatch_core_runtime_bridge(
+                &mut bridge,
+                &authorized,
+                &item_request_id,
+                8,
+                &item_payload,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(
+                settings_receipt,
+                json!({"request_id":settings_request_id,"revision":1})
+            );
+            assert_eq!(
+                item_receipt,
+                json!({"request_id":item_request_id,"revision":1,"outcome":"committed"})
+            );
+        }
+
+        // Reopening all three stores models a service process restart. Exact
+        // retries must return their original receipts, and reads must observe
+        // the committed values without creating another revision.
+        let mut reopened = CoreServicesRuntimeBridge::open_sqlite_with_native_workloads_and_ozmafs(
+            settings.path(),
+            ozmafs.path(),
+            workload.path(),
+            health,
+            registry,
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_core_runtime_bridge(
+                &mut reopened,
+                &authorized,
+                &settings_request_id,
+                6,
+                &settings_payload,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap(),
+            settings_receipt
+        );
+        assert_eq!(
+            dispatch_core_runtime_bridge(
+                &mut reopened,
+                &authorized,
+                "settings-read-1",
+                5,
+                &json!({"key":"theme"}),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap(),
+            json!({"revision":1,"value":{"mode":"dark"}})
+        );
+        assert_eq!(
+            dispatch_core_runtime_bridge(
+                &mut reopened,
+                &authorized,
+                &item_request_id,
+                8,
+                &item_payload,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap(),
+            item_receipt
+        );
+        assert_eq!(
+            dispatch_core_runtime_bridge(
+                &mut reopened,
+                &authorized,
+                "item-read-1",
+                7,
+                &json!({"item":"notes-today","revision":null}),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap(),
+            json!({"revision":1,"digest":format!("{:x}", Sha256::digest(b"ok")),"bytes":[111, 107]})
+        );
     }
 
     #[test]
@@ -3406,7 +3942,8 @@ mod sqlite_private_settings_tests {
                 "store_revision":1,
                 "workload_revision":1,
                 "replayed":false
-            })
+            }),
+            "unexpected workload Submit response: {responses:?}"
         );
         assert_eq!(
             responses[1]["result"]["Ok"]["desired"]["artifact_digest"],
@@ -4538,19 +5075,52 @@ impl FileEntryReadProvider for UnavailableFileEntryReadProvider {
     }
 }
 
-const DEVELOPMENT_FILE_ENTRY_SQLITE_MAX_VALUE_BYTES: i32 = 2 * 1024 * 1024;
+impl ItemStoreProvider for UnavailableFileEntryReadProvider {
+    fn get(
+        &mut self,
+        _owner: &str,
+        _item: &str,
+        _revision: Option<u64>,
+    ) -> Result<StoredItem, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
 
-/// Bounded in-memory SQLite provider for Windows Core route development. It
-/// is read-only after construction and has no persistence or durability
-/// claim. The host must select and inject it explicitly; bridge defaults stay
-/// fail-closed.
-#[derive(Clone)]
-pub struct DevelopmentSqliteFileEntryReadProvider {
-    connection: Arc<Mutex<Connection>>,
-    query_count: Arc<AtomicU64>,
+    fn put(
+        &mut self,
+        _owner: &str,
+        _item: &str,
+        _request_id: &str,
+        _expected_revision: u64,
+        _bytes: &[u8],
+    ) -> Result<ItemPutReceipt, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
 }
 
-impl DevelopmentSqliteFileEntryReadProvider {
+const DEVELOPMENT_FILE_ENTRY_SQLITE_MAX_VALUE_BYTES: i32 = 2 * 1024 * 1024;
+const WINDOWS_OZMAFS_MAX_ITEM_BYTES: usize = 1024 * 1024;
+const WINDOWS_OZMAFS_MAX_STORE_BYTES: u64 = 64 * 1024 * 1024;
+const WINDOWS_OZMAFS_MAX_ITEMS: u64 = 2048;
+const WINDOWS_OZMAFS_MAX_REVISIONS: u64 = 8192;
+const WINDOWS_OZMAFS_MAX_RECEIPTS: u64 = 4096;
+const WINDOWS_OZMAFS_MAX_FILE_ENTRIES: u64 = 16_384;
+const WINDOWS_OZMAFS_MAX_FILE_ENTRY_CHANGES: u64 = 65_536;
+
+/// SQLite file-entry provider for Windows Core routes. `open` binds the file
+/// to a host-selected private path using the same preflight/sidecar policy as
+/// the settings database. It stores only metadata and item revision bytes;
+/// callers still must select and inject it explicitly.
+#[derive(Clone)]
+pub struct SqliteFileEntryReadProvider {
+    connection: Arc<Mutex<Connection>>,
+    query_count: Arc<AtomicU64>,
+    database_path: Option<Arc<std::path::PathBuf>>,
+}
+
+/// Historical name retained for the in-memory Windows development fixture.
+pub type DevelopmentSqliteFileEntryReadProvider = SqliteFileEntryReadProvider;
+
+impl SqliteFileEntryReadProvider {
     pub fn in_memory() -> Result<Self, PipeBrokerFault> {
         let connection = Connection::open_in_memory().map_err(|_| PipeBrokerFault::Unavailable)?;
         connection
@@ -4562,11 +5132,55 @@ impl DevelopmentSqliteFileEntryReadProvider {
                 DEVELOPMENT_FILE_ENTRY_SQLITE_MAX_VALUE_BYTES,
             )
             .map_err(|_| PipeBrokerFault::Unavailable)?;
+        Self::initialize(connection, true, None)
+    }
+
+    /// Open a durable Windows-host-selected database. Paths come from trusted
+    /// service composition, never an application request. The settings path
+    /// conventions reject relative, reparse-point, and wrongly ACLed paths.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, PipeBrokerFault> {
+        let path = path.as_ref();
+        validate_settings_database_path(path, true).map_err(|_| PipeBrokerFault::Denied)?;
+        let existed = match fs::symlink_metadata(path) {
+            Ok(metadata)
+                if metadata.is_file()
+                    && metadata.len() > 0
+                    && metadata.len() <= SETTINGS_SQLITE_MAX_BYTES =>
+            {
+                true
+            }
+            Ok(_) => return Err(PipeBrokerFault::InvalidRequest),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return Err(PipeBrokerFault::Unavailable),
+        };
+        check_settings_sidecar(path, "-wal", !existed).map_err(|_| PipeBrokerFault::Denied)?;
+        check_settings_sidecar(path, "-shm", !existed).map_err(|_| PipeBrokerFault::Denied)?;
+        let connection = Connection::open(path).map_err(|_| PipeBrokerFault::Unavailable)?;
+        connection
+            .busy_timeout(Duration::from_secs(2))
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        connection
+            .set_limit(
+                SqliteLimit::SQLITE_LIMIT_LENGTH,
+                DEVELOPMENT_FILE_ENTRY_SQLITE_MAX_VALUE_BYTES,
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        if existed {
+            validate_windows_ozmafs_schema(&connection)?;
+        }
+        Self::initialize(connection, false, Some(path.to_owned()))
+    }
+
+    fn initialize(
+        connection: Connection,
+        read_only: bool,
+        database_path: Option<std::path::PathBuf>,
+    ) -> Result<Self, PipeBrokerFault> {
         connection
             .execute_batch(
                 "PRAGMA foreign_keys=ON;
                  PRAGMA trusted_schema=OFF;
-                 CREATE TABLE revisions (
+                 CREATE TABLE IF NOT EXISTS revisions (
                    revision INTEGER PRIMARY KEY AUTOINCREMENT,
                    owner TEXT NOT NULL,
                    item TEXT NOT NULL,
@@ -4574,14 +5188,27 @@ impl DevelopmentSqliteFileEntryReadProvider {
                    payload BLOB NOT NULL,
                    UNIQUE(owner,item,revision)
                  );
-                 CREATE TABLE heads (
+                 CREATE TABLE IF NOT EXISTS heads (
                    owner TEXT NOT NULL,
                    item TEXT NOT NULL,
                    revision INTEGER NOT NULL,
                    PRIMARY KEY(owner,item),
                    FOREIGN KEY(owner,item,revision) REFERENCES revisions(owner,item,revision)
                  );
-                 CREATE TABLE file_entries (
+                 CREATE TABLE IF NOT EXISTS receipts (
+                   owner TEXT NOT NULL,
+                   request_id TEXT NOT NULL,
+                   item TEXT NOT NULL,
+                   expected_revision INTEGER NOT NULL,
+                   digest TEXT NOT NULL,
+                   payload BLOB NOT NULL,
+                   payload_bytes INTEGER NOT NULL DEFAULT 0,
+                   result_revision INTEGER,
+                   current_revision INTEGER,
+                   outcome TEXT NOT NULL DEFAULT 'committed',
+                   PRIMARY KEY(owner,request_id)
+                 );
+                 CREATE TABLE IF NOT EXISTS file_entries (
                    entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
                    owner TEXT NOT NULL,
                    path TEXT NOT NULL,
@@ -4590,7 +5217,7 @@ impl DevelopmentSqliteFileEntryReadProvider {
                    UNIQUE(owner,entry_id),
                    FOREIGN KEY(owner,item) REFERENCES heads(owner,item)
                  );
-                 CREATE TABLE file_entry_changes (
+                 CREATE TABLE IF NOT EXISTS file_entry_changes (
                    owner TEXT NOT NULL,
                    sequence INTEGER NOT NULL,
                    kind TEXT NOT NULL,
@@ -4604,17 +5231,216 @@ impl DevelopmentSqliteFileEntryReadProvider {
                    FOREIGN KEY(owner,item,item_revision)
                      REFERENCES revisions(owner,item,revision)
                  );
-                 PRAGMA query_only=ON;",
+                 PRAGMA journal_mode=WAL;
+                 PRAGMA synchronous=FULL;",
             )
             .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let receipt_columns = {
+            let mut statement = connection
+                .prepare("PRAGMA table_info(receipts)")
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            let columns = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|_| PipeBrokerFault::Unavailable)?
+                .collect::<Result<std::collections::BTreeSet<_>, _>>()
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            columns
+        };
+        if !receipt_columns.contains("payload_bytes") {
+            connection
+                .execute_batch(
+                    "ALTER TABLE receipts ADD COLUMN payload_bytes INTEGER NOT NULL DEFAULT 0; \
+                 UPDATE receipts SET payload_bytes=length(payload) WHERE payload_bytes=0;",
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+        }
+        if !receipt_columns.contains("outcome") {
+            connection
+                .execute_batch(
+                    "ALTER TABLE receipts ADD COLUMN outcome TEXT NOT NULL DEFAULT 'committed';",
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+        }
+        let page_size: u64 = connection
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let max_pages = WINDOWS_OZMAFS_MAX_STORE_BYTES / page_size.max(1);
+        connection
+            .execute_batch(&format!("PRAGMA max_page_count={max_pages};"))
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let page_count: u64 = connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        if page_count > max_pages {
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        if database_path.is_some() {
+            let journal_mode: String = connection
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            let synchronous: i64 = connection
+                .query_row("PRAGMA synchronous", [], |row| row.get(0))
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            if !journal_mode.eq_ignore_ascii_case("wal") || synchronous != 2 {
+                return Err(PipeBrokerFault::Unavailable);
+            }
+        }
+        if let Some(path) = database_path.as_deref() {
+            validate_settings_database_path(path, false).map_err(|_| PipeBrokerFault::Denied)?;
+            check_settings_sidecar(path, "-wal", false).map_err(|_| PipeBrokerFault::Denied)?;
+            check_settings_sidecar(path, "-shm", false).map_err(|_| PipeBrokerFault::Denied)?;
+        }
+        if read_only {
+            connection
+                .execute_batch("PRAGMA query_only=ON;")
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+        }
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
             query_count: Arc::new(AtomicU64::new(0)),
+            database_path: database_path.map(Arc::new),
         })
     }
 
     pub fn query_count(&self) -> u64 {
         self.query_count.load(Ordering::Relaxed)
+    }
+
+    /// Trusted host-side seed/mutation helper. Application requests cannot
+    /// reach this API; it atomically writes one revision and one path edge.
+    pub fn seed_file_entry(
+        &mut self,
+        owner: &str,
+        path: &str,
+        item: &str,
+        payload: &[u8],
+    ) -> Result<FileEntry, PipeBrokerFault> {
+        validate_development_entry_path(path)?;
+        validate_development_item_id(owner)?;
+        validate_development_item_id(item)?;
+        if payload.len() > WINDOWS_OZMAFS_MAX_ITEM_BYTES {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        connection
+            .execute_batch("PRAGMA query_only=OFF;")
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        ensure_windows_ozmafs_capacity(
+            &transaction,
+            owner,
+            item,
+            payload.len() as u64,
+            true,
+            self.database_path.as_deref().map(|path| path.as_path()),
+        )?;
+        let revision: u64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(revision),0)+1 FROM revisions",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let digest = format!("{:x}", Sha256::digest(payload));
+        transaction
+            .execute(
+                "INSERT INTO revisions(owner,item,revision,digest,payload) VALUES(?1,?2,?3,?4,?5)",
+                params![owner, item, revision, digest, payload],
+            )
+            .map_err(|_| PipeBrokerFault::Conflict)?;
+        transaction
+            .execute(
+                "INSERT INTO heads(owner,item,revision) VALUES(?1,?2,?3) \
+             ON CONFLICT(owner,item) DO UPDATE SET revision=excluded.revision",
+                params![owner, item, revision],
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let existing: Option<u64> = transaction
+            .query_row(
+                "SELECT entry_id FROM file_entries WHERE owner=?1 AND path=?2",
+                params![owner, path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        if existing.is_none() {
+            let owner_count: u64 = transaction
+                .query_row(
+                    "SELECT count(*) FROM file_entries WHERE owner=?1",
+                    params![owner],
+                    |row| row.get(0),
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            let total_count: u64 = transaction
+                .query_row("SELECT count(*) FROM file_entries", [], |row| row.get(0))
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            if owner_count >= WINDOWS_OZMAFS_MAX_FILE_ENTRIES
+                || total_count >= WINDOWS_OZMAFS_MAX_FILE_ENTRIES
+            {
+                return Err(PipeBrokerFault::ResourceExhausted);
+            }
+        }
+        if let Some(entry_id) = existing {
+            transaction
+                .execute(
+                    "DELETE FROM file_entries WHERE owner=?1 AND entry_id=?2",
+                    params![owner, entry_id],
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+        }
+        transaction
+            .execute(
+                "INSERT INTO file_entries(owner,path,item) VALUES(?1,?2,?3)",
+                params![owner, path, item],
+            )
+            .map_err(|_| PipeBrokerFault::Conflict)?;
+        let entry_id = transaction.last_insert_rowid() as u64;
+        let sequence: u64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(sequence),0)+1 FROM file_entry_changes WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let owner_change_count: u64 = transaction
+            .query_row(
+                "SELECT count(*) FROM file_entry_changes WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let total_change_count: u64 = transaction
+            .query_row("SELECT count(*) FROM file_entry_changes", [], |row| {
+                row.get(0)
+            })
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        if owner_change_count >= WINDOWS_OZMAFS_MAX_FILE_ENTRY_CHANGES
+            || total_change_count >= WINDOWS_OZMAFS_MAX_FILE_ENTRY_CHANGES
+        {
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        transaction.execute(
+            "INSERT INTO file_entry_changes(owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id) \
+             VALUES(?1,?2,?3,?4,NULL,?5,?6,?7,?8)",
+            params![owner, sequence, if existing.is_some() { "replaced" } else { "created" }, entry_id, path, item, revision, existing],
+        ).map_err(|_| PipeBrokerFault::Unavailable)?;
+        transaction
+            .commit()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        connection
+            .execute_batch("PRAGMA query_only=ON;")
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        Ok(FileEntry {
+            entry_id,
+            path: path.to_owned(),
+            item: item.to_owned(),
+            item_revision: revision,
+        })
     }
 
     fn begin_query(&self) -> Result<std::sync::MutexGuard<'_, Connection>, PipeBrokerFault> {
@@ -4625,7 +5451,7 @@ impl DevelopmentSqliteFileEntryReadProvider {
     }
 }
 
-impl FileEntryReadProvider for DevelopmentSqliteFileEntryReadProvider {
+impl FileEntryReadProvider for SqliteFileEntryReadProvider {
     fn lookup(&mut self, owner: &str, path: &str) -> Result<FileEntry, PipeBrokerFault> {
         validate_development_entry_path(path)?;
         let connection = self.begin_query()?;
@@ -4746,11 +5572,7 @@ impl FileEntryReadProvider for DevelopmentSqliteFileEntryReadProvider {
             )
             .map_err(|_| PipeBrokerFault::Unavailable)?;
         let content_sequence: u64 = transaction
-            .query_row(
-                "SELECT count(*) FROM revisions WHERE owner=?1",
-                params![owner],
-                |row| row.get(0),
-            )
+            .query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))
             .map_err(|_| PipeBrokerFault::Unavailable)?;
         let after_path = if let Some(cursor) = cursor {
             if cursor.owner != owner
@@ -4807,6 +5629,418 @@ impl FileEntryReadProvider for DevelopmentSqliteFileEntryReadProvider {
             entries,
             next,
         })
+    }
+}
+
+impl ItemStoreProvider for SqliteFileEntryReadProvider {
+    fn get(
+        &mut self,
+        owner: &str,
+        item: &str,
+        revision: Option<u64>,
+    ) -> Result<StoredItem, PipeBrokerFault> {
+        validate_development_item_id(owner)?;
+        validate_development_item_id(item)?;
+        let connection = self.begin_query()?;
+        let selected = if let Some(revision) = revision {
+            connection.query_row(
+                "SELECT revision,digest,payload FROM revisions WHERE owner=?1 AND item=?2 AND revision=?3",
+                params![owner, item, revision],
+                |row| Ok(StoredItem { revision: row.get(0)?, digest: row.get(1)?, bytes: row.get(2)? }),
+            ).optional()
+        } else {
+            connection.query_row(
+                "SELECT r.revision,r.digest,r.payload FROM heads h JOIN revisions r \
+                 ON r.owner=h.owner AND r.item=h.item AND r.revision=h.revision \
+                 WHERE h.owner=?1 AND h.item=?2",
+                params![owner, item],
+                |row| Ok(StoredItem { revision: row.get(0)?, digest: row.get(1)?, bytes: row.get(2)? }),
+            ).optional()
+        }.map_err(|_| PipeBrokerFault::Unavailable)?;
+        selected.ok_or(PipeBrokerFault::NotFound)
+    }
+
+    fn put(
+        &mut self,
+        owner: &str,
+        item: &str,
+        request_id: &str,
+        expected_revision: u64,
+        bytes: &[u8],
+    ) -> Result<ItemPutReceipt, PipeBrokerFault> {
+        validate_development_item_id(owner)?;
+        validate_development_item_id(item)?;
+        validate_development_item_id(request_id)?;
+        if bytes.len() > 8 * 1024 {
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        connection
+            .execute_batch("PRAGMA query_only=OFF;")
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        if let Some((old_item, old_expected, old_digest, old_bytes, result_revision, current_revision, outcome)) = transaction.query_row(
+            "SELECT item,expected_revision,digest,payload_bytes,result_revision,current_revision,outcome FROM receipts WHERE owner=?1 AND request_id=?2",
+            params![owner, request_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?, row.get::<_, String>(2)?, row.get::<_, u64>(3)?, row.get::<_, Option<u64>>(4)?, row.get::<_, Option<u64>>(5)?, row.get::<_, String>(6)?)),
+        ).optional().map_err(|_| PipeBrokerFault::Unavailable)? {
+            if old_item != item || old_expected != expected_revision || old_digest != digest || old_bytes != bytes.len() as u64 {
+                return Err(PipeBrokerFault::Conflict);
+            }
+            let receipt = if let Some(revision) = result_revision {
+                ItemPutReceipt { request_id: request_id.to_owned(), revision: Some(revision), outcome: ItemPutOutcome::Committed }
+            } else if outcome == "quota_exceeded" {
+                ItemPutReceipt { request_id: request_id.to_owned(), revision: None, outcome: ItemPutOutcome::QuotaExceeded }
+            } else {
+                ItemPutReceipt { request_id: request_id.to_owned(), revision: None, outcome: ItemPutOutcome::Conflict { current_revision: current_revision.unwrap_or(0) } }
+            };
+            transaction.commit().map_err(|_| PipeBrokerFault::Unavailable)?;
+            connection.execute_batch("PRAGMA query_only=ON;").map_err(|_| PipeBrokerFault::Unavailable)?;
+            return Ok(receipt);
+        }
+        let current_revision: Option<u64> = transaction
+            .query_row(
+                "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
+                params![owner, item],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let receipt_count: u64 = transaction
+            .query_row("SELECT count(*) FROM receipts", [], |row| row.get(0))
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let owner_receipt_count: u64 = transaction
+            .query_row(
+                "SELECT count(*) FROM receipts WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        if receipt_count >= WINDOWS_OZMAFS_MAX_RECEIPTS
+            || owner_receipt_count >= WINDOWS_OZMAFS_MAX_RECEIPTS
+        {
+            transaction
+                .rollback()
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            connection
+                .execute_batch("PRAGMA query_only=ON;")
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        if current_revision.unwrap_or(0) != expected_revision {
+            transaction.execute(
+                "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision,outcome) VALUES(?1,?2,?3,?4,?5,x'',?6,NULL,?7,'conflict')",
+                params![owner, request_id, item, expected_revision, digest, bytes.len() as u64, current_revision.unwrap_or(0)],
+            ).map_err(|_| PipeBrokerFault::Unavailable)?;
+            transaction
+                .commit()
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            connection
+                .execute_batch("PRAGMA query_only=ON;")
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            return Ok(ItemPutReceipt {
+                request_id: request_id.to_owned(),
+                revision: None,
+                outcome: ItemPutOutcome::Conflict {
+                    current_revision: current_revision.unwrap_or(0),
+                },
+            });
+        }
+        let capacity = ensure_windows_ozmafs_capacity(
+            &transaction,
+            owner,
+            item,
+            bytes.len() as u64,
+            true,
+            self.database_path.as_deref().map(|path| path.as_path()),
+        );
+        match capacity {
+            Ok(()) => {}
+            Err(PipeBrokerFault::ResourceExhausted) => {
+                transaction.execute(
+                    "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision,outcome) VALUES(?1,?2,?3,?4,?5,x'',?6,NULL,?7,'quota_exceeded')",
+                    params![owner, request_id, item, expected_revision, digest, bytes.len() as u64, current_revision.unwrap_or(0)],
+                ).map_err(|_| PipeBrokerFault::Unavailable)?;
+                transaction
+                    .commit()
+                    .map_err(|_| PipeBrokerFault::Unavailable)?;
+                connection
+                    .execute_batch("PRAGMA query_only=ON;")
+                    .map_err(|_| PipeBrokerFault::Unavailable)?;
+                return Ok(ItemPutReceipt {
+                    request_id: request_id.to_owned(),
+                    revision: None,
+                    outcome: ItemPutOutcome::QuotaExceeded,
+                });
+            }
+            Err(error) => {
+                transaction
+                    .rollback()
+                    .map_err(|_| PipeBrokerFault::Unavailable)?;
+                connection
+                    .execute_batch("PRAGMA query_only=ON;")
+                    .map_err(|_| PipeBrokerFault::Unavailable)?;
+                return Err(error);
+            }
+        }
+        let next: u64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(revision),0)+1 FROM revisions",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        transaction
+            .execute(
+                "INSERT INTO revisions(owner,item,revision,digest,payload) VALUES(?1,?2,?3,?4,?5)",
+                params![owner, item, next, digest, bytes],
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        transaction.execute(
+            "INSERT INTO heads(owner,item,revision) VALUES(?1,?2,?3) ON CONFLICT(owner,item) DO UPDATE SET revision=excluded.revision",
+            params![owner, item, next],
+        ).map_err(|_| PipeBrokerFault::Unavailable)?;
+        transaction.execute(
+            "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision,outcome) VALUES(?1,?2,?3,?4,?5,x'',?6,?7,?7,'committed')",
+            params![owner, request_id, item, expected_revision, digest, bytes.len() as u64, next],
+        ).map_err(|_| PipeBrokerFault::Unavailable)?;
+        transaction
+            .commit()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        connection
+            .execute_batch("PRAGMA query_only=ON;")
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        Ok(ItemPutReceipt {
+            request_id: request_id.to_owned(),
+            revision: Some(next),
+            outcome: ItemPutOutcome::Committed,
+        })
+    }
+}
+
+fn validate_windows_ozmafs_schema(connection: &Connection) -> Result<(), PipeBrokerFault> {
+    let integrity: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
+    if integrity != "ok" {
+        return Err(PipeBrokerFault::Unavailable);
+    }
+    for (table, required) in [
+        (
+            "revisions",
+            &["revision", "owner", "item", "digest", "payload"][..],
+        ),
+        ("heads", &["owner", "item", "revision"][..]),
+        (
+            "receipts",
+            &[
+                "owner",
+                "request_id",
+                "item",
+                "expected_revision",
+                "digest",
+                "payload",
+                "result_revision",
+                "current_revision",
+            ][..],
+        ),
+        ("file_entries", &["entry_id", "owner", "path", "item"][..]),
+        (
+            "file_entry_changes",
+            &[
+                "owner",
+                "sequence",
+                "kind",
+                "entry_id",
+                "old_path",
+                "path",
+                "item",
+                "item_revision",
+                "replaced_entry_id",
+            ][..],
+        ),
+    ] {
+        let mut statement = connection
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|_| PipeBrokerFault::Unavailable)?
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        if required.iter().any(|name| !columns.contains(*name)) {
+            return Err(PipeBrokerFault::Unavailable);
+        }
+    }
+    for (table, constraints) in [
+        (
+            "revisions",
+            &[
+                "revisionintegerprimarykeyautoincrement",
+                "unique(owner,item,revision)",
+            ][..],
+        ),
+        (
+            "heads",
+            &[
+                "primarykey(owner,item)",
+                "foreignkey(owner,item,revision)referencesrevisions(owner,item,revision)",
+            ][..],
+        ),
+        ("receipts", &["primarykey(owner,request_id)"][..]),
+        (
+            "file_entries",
+            &[
+                "unique(owner,path)",
+                "unique(owner,entry_id)",
+                "foreignkey(owner,item)referencesheads(owner,item)",
+            ][..],
+        ),
+        (
+            "file_entry_changes",
+            &[
+                "primarykey(owner,sequence)",
+                "foreignkey(owner,item,item_revision)referencesrevisions(owner,item,revision)",
+            ][..],
+        ),
+    ] {
+        let schema: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
+                params![table],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let compact = schema
+            .chars()
+            .filter(|character| !character.is_ascii_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if constraints
+            .iter()
+            .any(|constraint| !compact.contains(constraint))
+        {
+            return Err(PipeBrokerFault::Unavailable);
+        }
+    }
+    let mut foreign_keys = connection
+        .prepare("PRAGMA foreign_key_check")
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
+    if foreign_keys
+        .query([])
+        .map_err(|_| PipeBrokerFault::Unavailable)?
+        .next()
+        .map_err(|_| PipeBrokerFault::Unavailable)?
+        .is_some()
+    {
+        return Err(PipeBrokerFault::Unavailable);
+    }
+    Ok(())
+}
+
+fn ensure_windows_ozmafs_capacity(
+    transaction: &rusqlite::Transaction<'_>,
+    owner: &str,
+    item: &str,
+    additional_payload_bytes: u64,
+    adding_revision: bool,
+    database_path: Option<&Path>,
+) -> Result<(), PipeBrokerFault> {
+    let item_exists: bool = transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM heads WHERE owner=?1 AND item=?2)",
+            params![owner, item],
+            |row| row.get(0),
+        )
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
+    let item_count: u64 = transaction
+        .query_row("SELECT count(*) FROM heads", [], |row| row.get(0))
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
+    let owner_item_count: u64 = transaction
+        .query_row(
+            "SELECT count(*) FROM heads WHERE owner=?1",
+            params![owner],
+            |row| row.get(0),
+        )
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
+    let revision_count: u64 = transaction
+        .query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
+    let owner_revision_count: u64 = transaction
+        .query_row(
+            "SELECT count(*) FROM revisions WHERE owner=?1",
+            params![owner],
+            |row| row.get(0),
+        )
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
+    let stored_payload: u64 = transaction
+        .query_row(
+            "SELECT COALESCE((SELECT sum(length(payload)) FROM revisions),0) + \
+                    COALESCE((SELECT sum(payload_bytes) FROM receipts),0)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
+    let owner_stored_payload: u64 = transaction
+        .query_row(
+            "SELECT COALESCE((SELECT sum(length(payload)) FROM revisions WHERE owner=?1),0) + \
+                    COALESCE((SELECT sum(payload_bytes) FROM receipts WHERE owner=?1),0)",
+            params![owner],
+            |row| row.get(0),
+        )
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
+    let page_count: u64 = transaction
+        .query_row("PRAGMA page_count", [], |row| row.get(0))
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
+    let page_size: u64 = transaction
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
+    let mut physical_database_bytes = 0u64;
+    if let Some(path) = database_path {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_os_string();
+            name.push(suffix);
+            if let Ok(metadata) = fs::metadata(Path::new(&name)) {
+                physical_database_bytes = physical_database_bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    let database_bytes = page_count
+        .saturating_mul(page_size)
+        .max(physical_database_bytes);
+    if (adding_revision && revision_count >= WINDOWS_OZMAFS_MAX_REVISIONS)
+        || (adding_revision && owner_revision_count >= WINDOWS_OZMAFS_MAX_REVISIONS)
+        || (!item_exists && item_count >= WINDOWS_OZMAFS_MAX_ITEMS)
+        || (!item_exists && owner_item_count >= WINDOWS_OZMAFS_MAX_ITEMS)
+        || stored_payload.saturating_add(additional_payload_bytes) > WINDOWS_OZMAFS_MAX_STORE_BYTES
+        || owner_stored_payload.saturating_add(additional_payload_bytes)
+            > WINDOWS_OZMAFS_MAX_STORE_BYTES
+        || database_bytes
+            .saturating_add(additional_payload_bytes)
+            .saturating_add(page_size.saturating_mul(4))
+            > WINDOWS_OZMAFS_MAX_STORE_BYTES
+    {
+        return Err(PipeBrokerFault::ResourceExhausted);
+    }
+    Ok(())
+}
+
+fn validate_development_item_id(value: &str) -> Result<(), PipeBrokerFault> {
+    if value.is_empty()
+        || value.len() > 128
+        || value
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        Err(PipeBrokerFault::InvalidRequest)
+    } else {
+        Ok(())
     }
 }
 
@@ -5040,8 +6274,11 @@ pub struct CoreServicesRuntimeBridge<B, F = UnavailableFileEntryReadProvider> {
 pub enum CoreServicesOpenError {
     MissingTrustedLaunchRoot,
     SharedSettingsAndWorkloadDatabase,
+    SharedSettingsAndOzmaFsDatabase,
+    SharedWorkloadAndOzmaFsDatabase,
     Settings(PrivateSettingsBackendError),
     WorkloadJournal(PipeBrokerFault),
+    OzmaFs(PipeBrokerFault),
 }
 
 impl<B> CoreServicesRuntimeBridge<B, UnavailableFileEntryReadProvider> {
@@ -5157,8 +6394,71 @@ impl<F: FileEntryReadProvider> CoreServicesRuntimeBridge<SqlitePrivateSettingsBa
     }
 }
 
-impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + Clone + 'static> CanonicalRuntimeBridge
-    for CoreServicesRuntimeBridge<B, F>
+impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, SqliteFileEntryReadProvider> {
+    /// Open one shared durable OzmaFS database for item Get/Put and
+    /// file-entry reads, separate from the private settings database.
+    pub fn open_sqlite_with_ozmafs(
+        settings_database_path: impl AsRef<Path>,
+        ozmafs_database_path: impl AsRef<Path>,
+        health: HealthSnapshot,
+    ) -> Result<Self, CoreServicesOpenError> {
+        if workload_process::same_windows_path(
+            settings_database_path.as_ref(),
+            ozmafs_database_path.as_ref(),
+        ) {
+            return Err(CoreServicesOpenError::SharedSettingsAndWorkloadDatabase);
+        }
+        let settings = SqlitePrivateSettingsBackend::open(settings_database_path)
+            .map_err(CoreServicesOpenError::Settings)?;
+        let file_entries = SqliteFileEntryReadProvider::open(ozmafs_database_path)
+            .map_err(CoreServicesOpenError::OzmaFs)?;
+        Ok(Self::with_file_entry_read_provider(
+            settings,
+            health,
+            file_entries,
+        ))
+    }
+
+    /// Compose durable settings, OzmaFS and native-workload state from three
+    /// independently selected private databases. Every file must pass the
+    /// same Windows path and ACL preflight used by its provider.
+    pub fn open_sqlite_with_native_workloads_and_ozmafs(
+        settings_database_path: impl AsRef<Path>,
+        ozmafs_database_path: impl AsRef<Path>,
+        workload_database_path: impl AsRef<Path>,
+        health: HealthSnapshot,
+        registry: NativeProcessLaunchRegistry,
+    ) -> Result<Self, CoreServicesOpenError> {
+        if !registry.has_trusted_root() {
+            return Err(CoreServicesOpenError::MissingTrustedLaunchRoot);
+        }
+        let settings_path = settings_database_path.as_ref();
+        let ozmafs_path = ozmafs_database_path.as_ref();
+        let workload_path = workload_database_path.as_ref();
+        if workload_process::same_windows_path(settings_path, ozmafs_path) {
+            return Err(CoreServicesOpenError::SharedSettingsAndOzmaFsDatabase);
+        }
+        if workload_process::same_windows_path(settings_path, workload_path) {
+            return Err(CoreServicesOpenError::SharedSettingsAndWorkloadDatabase);
+        }
+        if workload_process::same_windows_path(ozmafs_path, workload_path) {
+            return Err(CoreServicesOpenError::SharedWorkloadAndOzmaFsDatabase);
+        }
+        let settings = SqlitePrivateSettingsBackend::open(settings_path)
+            .map_err(CoreServicesOpenError::Settings)?;
+        let file_entries = SqliteFileEntryReadProvider::open(ozmafs_path)
+            .map_err(CoreServicesOpenError::OzmaFs)?;
+        let manager = WindowsWorkloadProcessManager::open_sqlite(workload_path, registry)
+            .map_err(CoreServicesOpenError::WorkloadJournal)?;
+        Ok(
+            Self::with_file_entry_read_provider(settings, health, file_entries)
+                .with_workload_lifecycle_provider_factory(manager),
+        )
+    }
+}
+
+impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + ItemStoreProvider + Clone + 'static>
+    CanonicalRuntimeBridge for CoreServicesRuntimeBridge<B, F>
 {
     type RuntimeContext = AuthorizedWindowsSession;
     type BrokerRequest = (AuthorizedRequestContext<AppSessionContext>, BrokerRequest);
@@ -5213,7 +6513,8 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + Clone + 'static> Cano
             WindowsSettingsProvider(&mut self.settings),
             self.health.clone(),
         )
-        .with_file_entry_read_provider(self.file_entries.clone());
+        .with_file_entry_read_provider(self.file_entries.clone())
+        .with_item_store_provider(self.file_entries.clone());
         if request.1.operation == Operation::WorkloadGet {
             if let Some(factory) = self.workload_lifecycle_factory.as_ref() {
                 request.0.authorize_request(&request.1)?;
