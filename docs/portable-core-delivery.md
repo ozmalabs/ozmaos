@@ -267,6 +267,10 @@ host-boundary test because it sampled Job Object active-process count
 immediately after the process signaled exit; the service-config and SCM
 lifecycle steps were skipped. A bounded wait for Job Object emptiness now
 precedes the assertion, and hosted rerun remains required.
+Hosted run `48983926160` on `017e900` passed the native host-boundary suite but
+failed SCM fixture setup: Windows PowerShell 5 rejected a trailing comma in
+the inline ACL script, so no SCM lifecycle cases ran. The comma is removed
+locally; the next hosted run must exercise the fixture and lifecycle.
 
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required

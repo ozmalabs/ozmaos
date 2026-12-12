@@ -133,7 +133,7 @@ Set-FixtureAcl (Join-Path $Root 'launch') $true $read 'ReadAndExecute' $true
 foreach ($leaf in @(
     (Join-Path $Root 'bin\ozmaos-windows-service.exe'),
     (Join-Path $Root 'control\service.json'),
-    (Join-Path $Root 'control\catalog.json'),
+    (Join-Path $Root 'control\catalog.json')
 )) {
     Set-FixtureAcl $leaf $false $read
 }

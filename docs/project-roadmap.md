@@ -196,6 +196,10 @@ one native host-boundary test because it sampled Job Object active-process
 count immediately after the fixture process signaled exit; service configuration
 and SCM lifecycle steps were skipped. The local test now polls the bounded
 Job-empty helper before asserting the final count. A rerun is required.
+Hosted run `48983926160` on `017e900` then passed the native host-boundary
+suite but failed SCM fixture setup because Windows PowerShell 5 rejected a
+trailing comma in its ACL script; no SCM lifecycle cases ran. The comma is
+removed locally, and another hosted run is required.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
