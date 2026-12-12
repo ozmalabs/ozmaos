@@ -140,6 +140,9 @@ pub struct AuthorizedWindowsSession {
     pub context: AppSessionContext,
     pub granted_capabilities: BTreeSet<String>,
     pub allowed_operations: BTreeSet<u32>,
+    // Catalog-scoped launch rights. Empty means that the session cannot
+    // submit native workloads, even if the host registry contains entries.
+    allowed_workload_artifact_digests: BTreeSet<String>,
     // Present only for a session minted from a connected pipe after the
     // configured authority accepted the exact process identity. Keeping this
     // private prevents callers from attaching a caller-chosen PID binding.
@@ -161,10 +164,27 @@ impl AuthorizedWindowsSession {
             context,
             granted_capabilities,
             allowed_operations,
+            allowed_workload_artifact_digests: BTreeSet::new(),
             validated_peer: None,
         };
         session.validate()?;
         Ok(session)
+    }
+
+    /// Add host-authorized artifact digests to an unbound session candidate.
+    /// Authorities must call this only with policy derived from a trusted
+    /// catalog; pipe requests cannot supply this set.
+    pub fn with_allowed_workload_artifact_digests(
+        mut self,
+        digests: impl IntoIterator<Item = String>,
+    ) -> Result<Self, HostBoundaryError> {
+        let digests: BTreeSet<_> = digests.into_iter().collect();
+        if digests.iter().any(|digest| !is_valid_sha256_digest(digest)) {
+            return Err(HostBoundaryError::AuthorityRejected);
+        }
+        self.allowed_workload_artifact_digests = digests;
+        self.validate()?;
+        Ok(self)
     }
 
     fn validate(&self) -> Result<(), HostBoundaryError> {
@@ -243,6 +263,8 @@ pub struct SignedCatalogEntry {
     pub context: AppSessionContext,
     pub granted_capabilities: Vec<String>,
     pub allowed_operations: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_workload_artifact_digests: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,6 +324,16 @@ impl SignedCatalogSessionAuthority {
                     || entry.executable_path.is_empty()
                     || entry.allowed_operations.is_empty()
                     || entry.allowed_operations.contains(&0)
+                    || entry
+                        .allowed_workload_artifact_digests
+                        .iter()
+                        .any(|digest| !is_valid_sha256_digest(digest))
+                    || entry
+                        .allowed_workload_artifact_digests
+                        .iter()
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                        != entry.allowed_workload_artifact_digests.len()
             })
         {
             return Err(AuthorityDenied);
@@ -323,21 +355,25 @@ impl VerifiedCatalogSessionAuthority for SignedCatalogSessionAuthority {
         peer: &WindowsPeerIdentity,
     ) -> Result<AuthorizedWindowsSession, AuthorityDenied> {
         let sid = hex_encode(&peer.token_user_sid);
-        let entry = self
-            .payload
-            .entries
-            .iter()
-            .find(|entry| {
-                entry.process_id == peer.process_id
-                    && entry.process_created_filetime == peer.process_created_filetime
-                    && entry.token_user_sid_hex.eq_ignore_ascii_case(&sid)
-                    && peer.executable_path == OsStr::new(&entry.executable_path)
-            })
-            .ok_or(AuthorityDenied)?;
+        let mut matching_entries = self.payload.entries.iter().filter(|entry| {
+            entry.process_id == peer.process_id
+                && entry.process_created_filetime == peer.process_created_filetime
+                && entry.token_user_sid_hex.eq_ignore_ascii_case(&sid)
+                && peer.executable_path == OsStr::new(&entry.executable_path)
+        });
+        let entry = matching_entries.next().ok_or(AuthorityDenied)?;
+        if matching_entries.next().is_some() {
+            return Err(AuthorityDenied);
+        }
         let session = AuthorizedWindowsSession {
             context: entry.context.clone(),
             granted_capabilities: entry.granted_capabilities.iter().cloned().collect(),
             allowed_operations: entry.allowed_operations.iter().copied().collect(),
+            allowed_workload_artifact_digests: entry
+                .allowed_workload_artifact_digests
+                .iter()
+                .cloned()
+                .collect(),
             validated_peer: None,
         };
         session.validate().map_err(|_| AuthorityDenied)?;
@@ -357,6 +393,13 @@ fn decode_hex(value: &str) -> Option<Vec<u8>> {
 
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn is_valid_sha256_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1632,6 +1675,7 @@ mod private_settings_dispatch_tests {
                 BTreeSet::new()
             },
             allowed_operations: BTreeSet::from([5, 6]),
+            allowed_workload_artifact_digests: BTreeSet::new(),
             validated_peer: None,
         }
     }
@@ -2060,11 +2104,21 @@ mod sqlite_private_settings_tests {
             context: session.context,
             granted_capabilities: session.granted_capabilities.into_iter().collect(),
             allowed_operations: session.allowed_operations.into_iter().collect(),
+            allowed_workload_artifact_digests: session
+                .allowed_workload_artifact_digests
+                .into_iter()
+                .collect(),
         }
     }
 
     fn signed_test_catalog_authority(
         entry: SignedCatalogEntry,
+    ) -> (SignedCatalogSessionAuthority, TestDirectory) {
+        signed_test_catalog_authority_with_entries(vec![entry])
+    }
+
+    fn signed_test_catalog_authority_with_entries(
+        entries: Vec<SignedCatalogEntry>,
     ) -> (SignedCatalogSessionAuthority, TestDirectory) {
         // This deterministic private key is test-only. It exercises signature
         // verification and exact peer binding, not production catalog custody
@@ -2072,7 +2126,7 @@ mod sqlite_private_settings_tests {
         let directory = TestDirectory::new();
         let payload = SignedCatalogPayload {
             revision: "test-catalog-development-only".into(),
-            entries: vec![entry],
+            entries,
         };
         let signing_key = SigningKey::from_bytes(&[0x5a; 32]);
         let signature = signing_key.sign(&serde_json::to_vec(&payload).unwrap());
@@ -2500,6 +2554,7 @@ mod sqlite_private_settings_tests {
             },
             granted_capabilities: BTreeSet::from([PRIVATE_SETTINGS_CAPABILITY.into()]),
             allowed_operations: BTreeSet::from([5, 6]),
+            allowed_workload_artifact_digests: BTreeSet::new(),
             validated_peer: None,
         }
     }
@@ -3205,7 +3260,9 @@ mod sqlite_private_settings_tests {
             digest.clone(),
             launch,
         )]));
-        let authorized = workload_lifecycle_session();
+        let authorized = workload_lifecycle_session()
+            .with_allowed_workload_artifact_digests([digest.clone()])
+            .unwrap();
         let responses = signed_workload_lifecycle_exchange(
             database.path(),
             manager.clone(),
@@ -3259,14 +3316,40 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn signed_catalog_authority_rejects_ambiguous_matching_peer_entries() {
+        let allowed = "a".repeat(64);
+        let other = "b".repeat(64);
+        let mut first = current_process_catalog_entry(workload_lifecycle_session());
+        first.allowed_workload_artifact_digests = vec![allowed];
+        let mut conflicting = first.clone();
+        conflicting.allowed_workload_artifact_digests = vec![other];
+        let (authority, _catalog_directory) =
+            signed_test_catalog_authority_with_entries(vec![first, conflicting]);
+
+        assert_eq!(
+            authority.authorize(&authenticated_current_peer()),
+            Err(AuthorityDenied)
+        );
+    }
+
+    #[test]
     fn signed_named_pipe_workload_denials_precede_process_effects() {
         let database = TestDatabase::new();
         let (launch, digest) = development_ping_launch();
-        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
-            digest.clone(),
-            launch,
-        )]));
-        let base = workload_lifecycle_session();
+        let ungranted_digest = "0".repeat(64);
+        let ungranted_launch = NativeProcessLaunch {
+            image: PathBuf::from(r"C:\ozmaos-missing-ungranted-artifact.exe"),
+            arguments: Vec::new(),
+            working_directory: None,
+            resource_limits: WindowsJobResourceLimits::default(),
+        };
+        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([
+            (digest.clone(), launch),
+            (ungranted_digest.clone(), ungranted_launch),
+        ]));
+        let base = workload_lifecycle_session()
+            .with_allowed_workload_artifact_digests([digest.clone()])
+            .unwrap();
         let submit = json!({
             "workload_id":"denied-workload",
             "expected_store_revision":0,
@@ -3337,6 +3420,28 @@ mod sqlite_private_settings_tests {
             manager.get(&base.context, "unknown-launch"),
             Err(PipeBrokerFault::NotFound)
         );
+
+        let ungranted = signed_workload_lifecycle_exchange(
+            database.path(),
+            manager.clone(),
+            base.clone(),
+            &[(
+                2,
+                json!({
+                    "workload_id":"cross-app-launch",
+                    "expected_store_revision":0,
+                    "backend":"native_process",
+                    "artifact_digest":ungranted_digest
+                }),
+            )],
+        );
+        assert_eq!(ungranted[0]["result"]["Err"], "not_found");
+        assert_eq!(
+            manager.get(&base.context, "cross-app-launch"),
+            Err(PipeBrokerFault::NotFound)
+        );
+        assert_eq!(manager.image_verification_attempts_for_test(), 0);
+        assert_eq!(manager.launch_count_for_test(), 0);
     }
 
     #[test]
@@ -5140,6 +5245,7 @@ mod broker_contract_bridge_tests {
                 BTreeSet::new()
             },
             allowed_operations: operations.iter().copied().collect(),
+            allowed_workload_artifact_digests: BTreeSet::new(),
             validated_peer: None,
         }
     }

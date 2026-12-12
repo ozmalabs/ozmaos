@@ -168,6 +168,23 @@ pub struct WindowsWorkloadProcessManager {
 }
 
 impl WindowsWorkloadProcessManager {
+    fn scoped_to_authorized_session(&self, session: &super::AuthorizedWindowsSession) -> Self {
+        let mut scoped = self.clone();
+        scoped.registry = Arc::new(NativeProcessLaunchRegistry::new(
+            session
+                .allowed_workload_artifact_digests
+                .iter()
+                .filter_map(|digest| {
+                    self.registry
+                        .entries
+                        .get(digest)
+                        .cloned()
+                        .map(|launch| (digest.clone(), launch))
+                }),
+        ));
+        scoped
+    }
+
     pub fn new(registry: NativeProcessLaunchRegistry) -> Self {
         Self {
             registry: Arc::new(registry),
@@ -179,6 +196,20 @@ impl WindowsWorkloadProcessManager {
             #[cfg(test)]
             test_hooks: Arc::new(TestHooks::default()),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn launch_count_for_test(&self) -> usize {
+        self.test_hooks
+            .launch_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(super) fn image_verification_attempts_for_test(&self) -> usize {
+        self.test_hooks
+            .image_verification_attempts
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Open a service-owned workload journal. The path is explicit trusted
@@ -504,6 +535,10 @@ impl WindowsWorkloadProcessManager {
         let image_gate = self.test_hooks.image_gate.lock().unwrap().clone();
         // Hashing, process creation and job assignment run without State or
         // SQLite locks. The process remains suspended until after commit.
+        #[cfg(test)]
+        self.test_hooks
+            .image_verification_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _verified_image = verify_image_digest(
             launch,
             &request.artifact_digest,
@@ -1016,6 +1051,7 @@ struct TestHooks {
     submit_commit_gate: Mutex<Option<Arc<TestGate>>>,
     stop_gate: Mutex<Option<Arc<TestGate>>>,
     launch_count: std::sync::atomic::AtomicUsize,
+    image_verification_attempts: std::sync::atomic::AtomicUsize,
     fail_after_submit_commit: std::sync::atomic::AtomicBool,
 }
 
@@ -1075,9 +1111,9 @@ impl WindowsWorkloadLifecycleProviderFactory for WindowsWorkloadProcessManager {
 
     fn submit_provider_for_authorized_session(
         &self,
-        _session: &super::AuthorizedWindowsSession,
+        session: &super::AuthorizedWindowsSession,
     ) -> Box<dyn WorkloadSubmitProvider> {
-        Box::new(self.clone())
+        Box::new(self.scoped_to_authorized_session(session))
     }
 
     fn stop_provider_for_authorized_session(
