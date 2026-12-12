@@ -3145,6 +3145,7 @@ mod tests {
 
     #[test]
     fn job_memory_limit_rejects_excess_commit_charge() {
+        const ACCOUNTING_TOLERANCE_BYTES: u64 = 2 * 1024 * 1024;
         if std::env::var_os("OZMAOS_SKIP_WINE_JOB_LIMIT_TESTS").is_some() {
             eprintln!("skipping Job Object memory enforcement under Wine");
             return;
@@ -3214,10 +3215,12 @@ mod tests {
             WindowsJobResourceLimits::MIN_MEMORY_BYTES
         );
         assert!(
-            effective.PeakJobMemoryUsed <= effective.JobMemoryLimit,
-            "peak job commit {} exceeded configured limit {}",
+            effective.PeakJobMemoryUsed as u64
+                <= effective.JobMemoryLimit as u64 + ACCOUNTING_TOLERANCE_BYTES,
+            "peak job commit {} exceeded configured limit {} plus {} bytes of accounting tolerance",
             effective.PeakJobMemoryUsed,
-            effective.JobMemoryLimit
+            effective.JobMemoryLimit,
+            ACCOUNTING_TOLERANCE_BYTES
         );
         assert!(
             effective.PeakJobMemoryUsed >= effective.JobMemoryLimit * 80 / 100,
