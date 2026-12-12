@@ -376,6 +376,21 @@ pending. Run report SHA-256
 `0dfe515e1df5144af764c73dfb7629fbbf3b1b5005d80c791c1e958a5eca7858`; artifact
 SHA-256 `55e3ea2566e1f3fdfedce3327e8306fa55cbd56f6f3b18f493ad3a35f43be897`.
 
+
+Hosted run `49011615103` on `de871fb` disproved the hypothesis that Rust runtime
+initialization alone caused the workload exit. On Windows Server 2025 build 26100,
+SCM setup and Settings/OzmaFS passed; Submit created the process, assigned it to the
+Job Object, and committed the journal, but Get observed `Stopped / ProcessExited`
+with `0xc0000022` (`STATUS_ACCESS_DENIED`) even with the static `/MT` C fixture.
+The run's provider trace repeatedly reports WorkloadGet `Unavailable`, and later
+lifecycle cases were deferred. Report SHA-256
+`d9e8847752a79d37c22e9e2566d423843495c13e81f924182875bf46d050f98b`; artifact SHA-256
+`9d7f6c70903c044ebcaa4f3f9bb2aa78aae6c7c80327afe945cb28f913c1159c`. The leading
+(unproven) hypothesis is access denial during system DLL/process initialization
+under the single private restricting SID. Before changing token policy, add native
+diagnostics for restricted-token access to the actual system DLLs and isolate loader
+initialization from desktop/profile/environment setup. Keep 2C `in_progress`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

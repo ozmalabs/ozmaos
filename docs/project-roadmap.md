@@ -326,6 +326,21 @@ initialization in the restricted workload process. Native verification is
 pending. Actual Running, Stop, restart/replay, and recovery remain unproven,
 so 2C stays `in_progress`.
 
+
+Hosted run `49011615103` on `de871fb` ran on Windows Server 2025 build 26100.
+Native host-boundary/service-configuration suites, SCM install/start, Settings/OzmaFS,
+and Submit creation/job assignment/journal commit passed. Get found the workload
+but observed `Stopped / ProcessExited` with exit code `0xc0000022`
+(`STATUS_ACCESS_DENIED`). The static `/MT` C fixture still exits, so Rust runtime
+initialization was not the sole cause. The report trace shows `CreateProcessAsUserW`
+succeeded and the child entered its Job Object before exit. Leading hypothesis: the
+service-specific restricting SID blocks system DLL or other process initialization
+access; this needs a native AccessCheck/loader diagnostic before changing token policy.
+The report SHA-256 is `d9e8847752a79d37c22e9e2566d423843495c13e81f924182875bf46d050f98b`;
+artifact SHA-256 is `9d7f6c70903c044ebcaa4f3f9bb2aa78aae6c7c80327afe945cb28f913c1159c`.
+Workload Running/Stop, replay/restart/recovery, service restart/removal, and window
+station/desktop ACE lifetime remain unproven; 2C remains `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy
