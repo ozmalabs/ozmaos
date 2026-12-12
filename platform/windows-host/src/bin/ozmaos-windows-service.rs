@@ -332,7 +332,10 @@ mod windows_main {
         let manager = ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT)
             .map_err(|error| error.to_string())?;
         let service = manager
-            .open_service(service_name, ServiceAccess::CHANGE_CONFIG)
+            .open_service(
+                service_name,
+                ServiceAccess::CHANGE_CONFIG | ServiceAccess::START,
+            )
             .map_err(|error| error.to_string())?;
         let actions = config
             .service

@@ -167,8 +167,14 @@ to its live test client, exercises Settings/OzmaFS pipes and receipts across
 service restart, verifies a running workload recovers as Lost without relaunch,
 tests SCM crash recovery, and records stop/removal/cleanup. It includes a report
 validator and mutation tests. The Windows GNU integration test cross-compiles
-and validator tests pass locally; no hosted native result exists for this
-revision yet. The test explicitly leaves the full provider suite, concurrency
+and validator tests pass locally. Hosted runs `48968715838` and `48969342663`
+reached the native SCM harness and confirmed install rollback and cleanup. The
+diagnostic run on Windows Server 2025 isolated Win32 5 in
+`SERVICE_CONFIG_FAILURE_ACTIONS`: restart actions also require `SERVICE_START`,
+but recovery setup reopened the service with only `CHANGE_CONFIG`. The handle
+now requests both rights. Windows cross-compilation and `scripts/preflight.sh`
+pass; hosted validation of this fix is pending. The test explicitly leaves the
+full provider suite, concurrency
 limits, power-loss durability, and the SQLite path-reopen race open. 2C.7 and
 2C stay `in_progress` until the native workflow result is reviewed.
 
