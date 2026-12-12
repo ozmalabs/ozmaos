@@ -93,7 +93,7 @@ use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
 #[cfg(debug_assertions)]
 use windows_sys::Win32::System::Threading::CreateProcessWithTokenW;
-#[cfg(test)]
+#[cfg(any(debug_assertions, test))]
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 use windows_sys::Win32::System::Threading::{
@@ -3293,6 +3293,21 @@ impl WorkloadGetProvider for WindowsWorkloadProcessManager {
         self.get_trace(&format!(
             "get:observation:phase={phase:?}:failure={failure:?}"
         ));
+        #[cfg(debug_assertions)]
+        if failure == Some(WorkloadFailureCode::ProcessExited) {
+            if let Some(process_group) = snapshot.process_group.as_deref() {
+                let mut exit_code = 0;
+                let queried =
+                    unsafe { GetExitCodeProcess(process_group.process.0, &mut exit_code) } != 0;
+                if queried {
+                    self.get_trace(&format!("get:process-exit:code={exit_code:#010x}"));
+                } else {
+                    self.get_trace(&format!("get:process-exit:query-error={}", unsafe {
+                        GetLastError()
+                    }));
+                }
+            }
+        }
         let applied_revision = (phase == WorkloadObservedPhase::Running
             && snapshot.desired.phase == WorkloadDesiredPhase::Running)
             .then_some(snapshot.desired.revision);

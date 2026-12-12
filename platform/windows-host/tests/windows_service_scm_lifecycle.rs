@@ -685,7 +685,7 @@ fn create_fixture(
         "launches": [{
             "artifact_sha256":artifact_sha256,
             "image":launch_image,
-            "arguments":["--ozmaos-workload-fixture"],
+            "arguments":[],
             "working_directory":null,
             "resources":{"cpu_rate_basis_points":10000,"job_memory_limit_bytes":67108864,"active_process_limit":1}
         }]

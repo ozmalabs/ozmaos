@@ -317,9 +317,12 @@ returned a Submit receipt after child creation, job assignment, and journal
 commit. The repaired Get trace found the record and observed
 `Stopped / ProcessExited`: the SCM test copied `ping.exe` but invoked it with
 the unsupported `--ozmaos-workload-fixture` option. The fixture now uses a
-dedicated native wait-loop executable, built as part of the Windows host test
-targets. Native verification is pending. Actual Running, Stop, restart/replay,
-and recovery remain unproven, so 2C stays `in_progress`.
+dedicated native wait-loop executable. Run `49009633073` on `53ac98c` showed
+that first fixture build still exited before Get observed Running. The local
+fixture now waits unconditionally, Cargo exposes it only as a plain binary,
+and debug Get tracing records the child exit code. Native verification is
+pending. Actual Running, Stop, restart/replay, and recovery remain unproven,
+so 2C stays `in_progress`.
 
 The
 per-service full-access ACEs added to the inherited window station and desktop
