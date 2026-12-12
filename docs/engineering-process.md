@@ -116,6 +116,25 @@ Normative documents are pinned in `docs/contracts/threat-contracts.json` and
 - **Separate required and experimental lanes.** Experimental probes may be
   non-blocking only with an explicit label and no gate claim.
 
+## Debugging spirals
+
+If the same hosted-only failure recurs more than three times:
+
+- stop pushing probe commits to `main`; use a diagnostic branch or draft PR;
+- reproduce with the closest local/hosted parity environment; if that is not
+  possible, batch several probes into one CI run instead of one run per guess;
+- timebox the diagnosis and write the hypothesis and result in the failure log;
+- do not change production policy or weaken a security boundary while probing;
+- if platform semantics block the design, narrow the gate or change the
+  isolation mechanism rather than adding more probes;
+- cancel or coalesce superseded CI runs; a queue of failing runs is not
+  evidence.
+
+The Windows restricted-token workload startup is the current example: repeated
+hosted probes produced `0xc0000022` and `0xc0000142` without a retained loader
+diagnosis. The next step should be one loader-snap run or a design simplification,
+not another sequence of speculative commits.
+
 ## Failure log and review
 
 Every red run that requires a fix gets an entry in
