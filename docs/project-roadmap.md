@@ -147,19 +147,30 @@ at the independent kernel/QUIC peer QEMU step. Retained guest logs show the Go
 peer completed its exchange while the kernel client got `EAGAIN` on its sole
 datagram receive. The peer fixture now retries PING/PONG/ACK and confirms
 completion over a reliable stream; three local two-guest QEMU reruns passed.
-Hosted validation of this repair is pending. These are bounded development
+Hosted run `48910304566` on `0c0719b` completed successfully, including the
+repaired peer step and the full Core workflow. These are bounded development
 results, not full 2C qualification or production authority.
 
-The next 2C implementation slice is WorkloadSubmit/Stop through a target-neutral
-provider interface and a Windows host-owned process adapter using verified
-launch records. Requests must not choose an executable path, command, or PID;
-the route must authorize operation and capability before effects, bind workload
-records to the authorized owner/session, and mask foreign or unknown IDs. Keep
-the route unavailable by default. Focused signed-catalog Named Pipe tests must
-cover submit/get/stop, denial before process effects, mismatched launch records,
-child exit, and process-tree termination, with native Windows hosted evidence
-on the exact code commit. Persistent storage and native production authority
-remain separate open 2C requirements.
+The current 2C WorkloadSubmit/Stop slice adds target-neutral provider handlers
+and a Windows host-owned process manager. Its separate launch registry maps
+artifact digests to fixed invocations, verifies image bytes while denying
+write/delete sharing, starts processes suspended, assigns them to a kill-on-
+close Job Object, and resumes only after successful assignment. Requests do
+not select a path, command, or PID. The bridge checks operation and capability
+grants and validates strict request bodies before constructing a provider;
+routes remain unavailable by default. The manager binds records to owner,
+app-instance, and session, uses revision CAS and request replay receipts, and
+masks foreign IDs. Focused local validation passed 27/27 target-neutral runtime
+service tests, Windows GNU compilation, and 47/47 executed Windows-host tests
+under Wine (two child-fixture tests are intentionally ignored). Signed
+Named-Pipe tests cover submit/get/stop, denial before effects, strict rejection
+of caller-selected process fields, unknown and mismatched launch records,
+natural exit observation, and process-tree termination. Native Windows CI on
+the exact code commit remains required; Wine does not qualify native behavior.
+The image path can still be replaced between verification and `CreateProcessW`,
+which accepts a path rather than the verified handle. This is development-only
+in-memory state; persistent storage and native production authority remain
+separate open 2C requirements.
 
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh

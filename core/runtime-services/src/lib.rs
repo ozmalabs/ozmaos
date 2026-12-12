@@ -14,6 +14,7 @@ pub mod file_entry_broker;
 pub mod status_broker;
 pub mod status_profile;
 pub mod workload_get;
+pub mod workload_lifecycle;
 
 pub use file_entry_broker::{
     CoreFileEntryReadHandler, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
@@ -27,6 +28,12 @@ pub use workload_get::{
     WorkloadDesiredPhase, WorkloadFailureCode, WorkloadGetDesired, WorkloadGetObserved,
     WorkloadGetProvider, WorkloadGetRequest, WorkloadGetResponse, WorkloadObservedPhase,
     WorkloadRequirements, MAX_WORKLOAD_ID_BYTES,
+};
+pub use workload_lifecycle::{
+    CoreWorkloadStopHandler, CoreWorkloadSubmitHandler, WorkloadMutationDisposition,
+    WorkloadMutationExecution, WorkloadMutationResponse, WorkloadStopProvider, WorkloadStopRequest,
+    WorkloadSubmitProvider, WorkloadSubmitRequest, WORKLOAD_STOP_CAPABILITY,
+    WORKLOAD_SUBMIT_CAPABILITY,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,15 +147,17 @@ impl RequestHandler<AuthorizedRequestContext<AppSessionContext>> for CoreHealthH
 }
 
 /// Fail-closed Core composition for hosts that cannot build the Linux-oriented
-/// `ozmad::BrokerServices` implementation. StatusRead and OzmaFS file-entry
-/// routes and WorkloadGet must be installed explicitly with host-authorized
-/// providers.
+/// `ozmad::BrokerServices` implementation. StatusRead, OzmaFS file-entry, and
+/// workload Get/Submit/Stop routes must be installed explicitly with
+/// host-authorized providers.
 pub struct CoreRuntimeServices<P> {
     settings: CoreSettingsHandler<P>,
     health: CoreHealthHandler,
     status: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     file_entries: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     workload_get: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
+    workload_submit: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
+    workload_stop: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
 }
 
 impl<P: SettingsProvider> CoreRuntimeServices<P> {
@@ -159,6 +168,8 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
             status: None,
             file_entries: None,
             workload_get: None,
+            workload_submit: None,
+            workload_stop: None,
         }
     }
 
@@ -215,6 +226,26 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
         self.workload_get = Some(Box::new(CoreWorkloadGetHandler::new(provider)));
         self
     }
+
+    /// Install the optional typed WorkloadSubmit route. It remains unavailable
+    /// unless a trusted host explicitly selects a provider.
+    pub fn with_workload_submit_provider<R: WorkloadSubmitProvider + 'static>(
+        mut self,
+        provider: R,
+    ) -> Self {
+        self.workload_submit = Some(Box::new(CoreWorkloadSubmitHandler::new(provider)));
+        self
+    }
+
+    /// Install the optional typed WorkloadStop route. It remains unavailable
+    /// unless a trusted host explicitly selects a provider.
+    pub fn with_workload_stop_provider<R: WorkloadStopProvider + 'static>(
+        mut self,
+        provider: R,
+    ) -> Self {
+        self.workload_stop = Some(Box::new(CoreWorkloadStopHandler::new(provider)));
+        self
+    }
 }
 
 impl<P: SettingsProvider> RequestHandler<AuthorizedRequestContext<AppSessionContext>>
@@ -267,6 +298,34 @@ impl<P: SettingsProvider> RequestHandler<AuthorizedRequestContext<AppSessionCont
                     return Err(BrokerFault::Denied);
                 }
                 self.workload_get
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Unavailable)?
+                    .handle(context, request)
+            }
+            Operation::WorkloadSubmit => {
+                context.authorize_request(request)?;
+                if !context
+                    .capability_grants()
+                    .iter()
+                    .any(|grant| grant == workload_lifecycle::WORKLOAD_SUBMIT_CAPABILITY)
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                self.workload_submit
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Unavailable)?
+                    .handle(context, request)
+            }
+            Operation::WorkloadStop => {
+                context.authorize_request(request)?;
+                if !context
+                    .capability_grants()
+                    .iter()
+                    .any(|grant| grant == workload_lifecycle::WORKLOAD_STOP_CAPABILITY)
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                self.workload_stop
                     .as_deref_mut()
                     .ok_or(BrokerFault::Unavailable)?
                     .handle(context, request)
@@ -440,7 +499,7 @@ mod tests {
 
     #[test]
     fn workload_get_route_is_optional_and_checks_capability_first() {
-        let request = request(
+        let get_request = request(
             Operation::WorkloadGet,
             "workload-get-1",
             json!({"workload_id":"alpha"}),
@@ -456,20 +515,71 @@ mod tests {
         let make_context = |granted: bool| {
             AuthorizedRequestContext::authorize(
                 session(),
-                &request,
+                &get_request,
                 [Operation::WorkloadGet],
                 granted.then(|| workload_get::WORKLOAD_GET_CAPABILITY.to_owned()),
             )
             .unwrap()
         };
         assert_eq!(
-            services.handle(&make_context(false), &request),
+            services.handle(&make_context(false), &get_request),
             Err(BrokerFault::Denied)
         );
         assert_eq!(
-            services.handle(&make_context(true), &request),
+            services.handle(&make_context(true), &get_request),
             Err(BrokerFault::Unavailable)
         );
+
+        let submit = request(
+            Operation::WorkloadSubmit,
+            "workload-submit-1",
+            json!({
+                "workload_id":"alpha",
+                "expected_store_revision":0,
+                "backend":"native_process",
+                "artifact_digest":"a".repeat(64)
+            }),
+        );
+        for granted in [false, true] {
+            let context = AuthorizedRequestContext::authorize(
+                session(),
+                &submit,
+                [Operation::WorkloadSubmit],
+                granted.then(|| workload_lifecycle::WORKLOAD_SUBMIT_CAPABILITY.to_owned()),
+            )
+            .unwrap();
+            assert_eq!(
+                services.handle(&context, &submit),
+                Err(if granted {
+                    BrokerFault::Unavailable
+                } else {
+                    BrokerFault::Denied
+                })
+            );
+        }
+
+        let stop = request(
+            Operation::WorkloadStop,
+            "workload-stop-1",
+            json!({"workload_id":"alpha","expected_workload_revision":1}),
+        );
+        for granted in [false, true] {
+            let context = AuthorizedRequestContext::authorize(
+                session(),
+                &stop,
+                [Operation::WorkloadStop],
+                granted.then(|| workload_lifecycle::WORKLOAD_STOP_CAPABILITY.to_owned()),
+            )
+            .unwrap();
+            assert_eq!(
+                services.handle(&context, &stop),
+                Err(if granted {
+                    BrokerFault::Unavailable
+                } else {
+                    BrokerFault::Denied
+                })
+            );
+        }
     }
 
     struct StatusPolicy {

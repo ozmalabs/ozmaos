@@ -16,12 +16,14 @@ use ozmaos_broker_contracts::{
 };
 #[cfg(test)]
 use ozmaos_core_runtime_services::CoreWorkloadGetHandler;
+mod workload_process;
 use ozmaos_core_runtime_services::{
     CoreRuntimeServices, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
     FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor, FileEntrySnapshotPage,
     HealthSnapshot, WorkloadBackend, WorkloadCapability, WorkloadDesiredPhase, WorkloadGetDesired,
     WorkloadGetObserved, WorkloadGetProvider, WorkloadGetRequest, WorkloadGetResponse,
-    WorkloadObservedPhase, WorkloadRequirements, MAX_FILE_ENTRY_PAGE,
+    WorkloadMutationResponse, WorkloadObservedPhase, WorkloadRequirements, WorkloadStopProvider,
+    WorkloadStopRequest, WorkloadSubmitProvider, WorkloadSubmitRequest, MAX_FILE_ENTRY_PAGE,
 };
 use ozmaos_core_settings_broker::{
     CoreSettingsHandler, SettingValue, SettingsBinding, SettingsProvider, SettingsPut,
@@ -81,6 +83,9 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+pub use workload_process::{
+    NativeProcessLaunch, NativeProcessLaunchRegistry, WindowsWorkloadProcessManager,
+};
 
 const MAX_TOKEN_INFORMATION_BYTES: usize = 64 * 1024;
 const MAX_SID_BYTES: usize = 68;
@@ -2256,6 +2261,78 @@ mod sqlite_private_settings_tests {
         response
     }
 
+    fn workload_lifecycle_session() -> AuthorizedWindowsSession {
+        AuthorizedWindowsSession::new(
+            AppSessionContext {
+                app_instance: "dashboard-instance-lifecycle-e2e".into(),
+                session: "dashboard-session-lifecycle-e2e".into(),
+                owner: "dashboard-owner-lifecycle-e2e".into(),
+                artifact_sha256: None,
+                settings: None,
+            },
+            BTreeSet::from([
+                ozmaos_core_runtime_services::workload_get::WORKLOAD_GET_CAPABILITY.to_owned(),
+                ozmaos_core_runtime_services::WORKLOAD_SUBMIT_CAPABILITY.to_owned(),
+                ozmaos_core_runtime_services::WORKLOAD_STOP_CAPABILITY.to_owned(),
+            ]),
+            BTreeSet::from([2, 3, 4]),
+        )
+        .unwrap()
+    }
+
+    fn signed_workload_lifecycle_exchange(
+        database_path: &Path,
+        manager: WindowsWorkloadProcessManager,
+        authorized: AuthorizedWindowsSession,
+        requests: &[(u32, Value)],
+    ) -> Vec<Value> {
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-workload-lifecycle-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let bridge = CoreServicesRuntimeBridge::open_sqlite(
+            database_path,
+            HealthSnapshot {
+                supervisor_generation: 4,
+                desired_workloads: 0,
+                workload_backend: "native_process_development".into(),
+            },
+        )
+        .unwrap()
+        .with_workload_lifecycle_provider_factory(manager);
+        let server = spawn_signed_core_workload_get_server(
+            pipe_name.clone(),
+            authority,
+            bridge,
+            requests.len(),
+        );
+        let responses = requests
+            .iter()
+            .map(|(operation, payload)| {
+                named_pipe_exchange(&pipe_name, *operation, payload.clone())
+            })
+            .collect();
+        server.join().unwrap();
+        responses
+    }
+
+    fn development_ping_launch() -> (NativeProcessLaunch, String) {
+        let system_root = std::env::var_os("SystemRoot").expect("Windows SystemRoot");
+        let image = PathBuf::from(system_root).join("System32").join("ping.exe");
+        let digest = Sha256::digest(fs::read(&image).expect("read trusted ping fixture"));
+        let digest = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        (
+            NativeProcessLaunch {
+                image,
+                arguments: vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+                working_directory: None,
+            },
+            digest,
+        )
+    }
+
     fn authenticated_current_peer() -> WindowsPeerIdentity {
         let process = unsafe { GetCurrentProcess() };
         WindowsPeerIdentity {
@@ -2546,7 +2623,9 @@ mod sqlite_private_settings_tests {
         let request_id = pipe_request_id(operation, &payload);
         let operation_name = match operation {
             1 => "health",
+            2 => "workload_submit",
             3 => "workload_get",
+            4 => "workload_stop",
             5 => "settings_get",
             6 => "settings_put",
             35 => "ozma_fs_entry_lookup",
@@ -2570,7 +2649,9 @@ mod sqlite_private_settings_tests {
     fn pipe_request_id(operation: u32, payload: &Value) -> String {
         let name = match operation {
             1 => "health",
+            2 => "workload_submit",
             3 => "workload_get",
+            4 => "workload_stop",
             5 => "settings_get",
             6 => "settings_put",
             35 => "ozma_fs_entry_lookup",
@@ -3112,6 +3193,148 @@ mod sqlite_private_settings_tests {
         assert_eq!(caller_process_selection["result"]["Err"], "invalid_request");
         assert_eq!(query_counter.provider_calls(), 0);
         assert_eq!(query_counter.factory_calls(), 0);
+    }
+
+    #[test]
+    fn signed_named_pipe_workload_submit_get_stop_uses_host_owned_launch_record() {
+        let database = TestDatabase::new();
+        let (launch, digest) = development_ping_launch();
+        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
+            digest.clone(),
+            launch,
+        )]));
+        let authorized = workload_lifecycle_session();
+        let responses = signed_workload_lifecycle_exchange(
+            database.path(),
+            manager.clone(),
+            authorized.clone(),
+            &[
+                (
+                    2,
+                    json!({
+                        "workload_id":"workload-pipe-e2e",
+                        "expected_store_revision":0,
+                        "backend":"native_process",
+                        "artifact_digest":digest
+                    }),
+                ),
+                (3, json!({"workload_id":"workload-pipe-e2e"})),
+                (
+                    4,
+                    json!({
+                        "workload_id":"workload-pipe-e2e",
+                        "expected_workload_revision":1
+                    }),
+                ),
+            ],
+        );
+
+        assert_eq!(responses.len(), 3);
+        assert_eq!(
+            responses[0]["result"]["Ok"],
+            json!({
+                "disposition":"desired_committed",
+                "execution":"pending",
+                "store_revision":1,
+                "workload_revision":1,
+                "replayed":false
+            })
+        );
+        assert_eq!(
+            responses[1]["result"]["Ok"]["desired"]["artifact_digest"],
+            json!(digest)
+        );
+        assert_eq!(responses[1]["result"]["Ok"]["observed"]["phase"], "running");
+        assert_eq!(responses[2]["result"]["Ok"]["workload_revision"], 2);
+        assert_eq!(
+            manager
+                .get(&authorized.context, "workload-pipe-e2e")
+                .unwrap()
+                .observed
+                .phase,
+            WorkloadObservedPhase::Stopped
+        );
+    }
+
+    #[test]
+    fn signed_named_pipe_workload_denials_precede_process_effects() {
+        let database = TestDatabase::new();
+        let (launch, digest) = development_ping_launch();
+        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
+            digest.clone(),
+            launch,
+        )]));
+        let base = workload_lifecycle_session();
+        let submit = json!({
+            "workload_id":"denied-workload",
+            "expected_store_revision":0,
+            "backend":"native_process",
+            "artifact_digest":digest
+        });
+
+        let mut missing_operation = base.clone();
+        missing_operation.allowed_operations.remove(&2);
+        let denied = signed_workload_lifecycle_exchange(
+            database.path(),
+            manager.clone(),
+            missing_operation,
+            &[(2, submit.clone())],
+        );
+        assert_eq!(denied[0]["result"]["Err"], "denied");
+        assert_eq!(
+            manager.get(&base.context, "denied-workload"),
+            Err(PipeBrokerFault::NotFound)
+        );
+
+        let mut missing_capability = base.clone();
+        missing_capability
+            .granted_capabilities
+            .remove(ozmaos_core_runtime_services::WORKLOAD_SUBMIT_CAPABILITY);
+        let denied = signed_workload_lifecycle_exchange(
+            database.path(),
+            manager.clone(),
+            missing_capability,
+            &[(2, submit.clone())],
+        );
+        assert_eq!(denied[0]["result"]["Err"], "denied");
+        assert_eq!(
+            manager.get(&base.context, "denied-workload"),
+            Err(PipeBrokerFault::NotFound)
+        );
+
+        let mut caller_selected_process = submit;
+        caller_selected_process["executable_path"] = json!(r"C:\caller.exe");
+        let invalid = signed_workload_lifecycle_exchange(
+            database.path(),
+            manager.clone(),
+            base.clone(),
+            &[(2, caller_selected_process)],
+        );
+        assert_eq!(invalid[0]["result"]["Err"], "invalid_request");
+        assert_eq!(
+            manager.get(&base.context, "denied-workload"),
+            Err(PipeBrokerFault::NotFound)
+        );
+
+        let unknown_digest = signed_workload_lifecycle_exchange(
+            database.path(),
+            manager.clone(),
+            base.clone(),
+            &[(
+                2,
+                json!({
+                    "workload_id":"unknown-launch",
+                    "expected_store_revision":0,
+                    "backend":"native_process",
+                    "artifact_digest":"f".repeat(64)
+                }),
+            )],
+        );
+        assert_eq!(unknown_digest[0]["result"]["Err"], "not_found");
+        assert_eq!(
+            manager.get(&base.context, "unknown-launch"),
+            Err(PipeBrokerFault::NotFound)
+        );
     }
 
     #[test]
@@ -4360,6 +4583,28 @@ pub trait WindowsWorkloadGetProviderFactory: Send {
     ) -> Box<dyn WorkloadGetProvider>;
 }
 
+/// Builds the three WorkloadGet/Submit/Stop providers from the same trusted
+/// Windows host manager. Each provider is created only after the canonical
+/// request, operation grant, capability grant, and typed body have passed
+/// validation. The factory must bind state to the complete authorized session
+/// and its authenticated pipe peer.
+pub trait WindowsWorkloadLifecycleProviderFactory: Send {
+    fn get_provider_for_authorized_session(
+        &self,
+        session: &AuthorizedWindowsSession,
+    ) -> Box<dyn WorkloadGetProvider>;
+
+    fn submit_provider_for_authorized_session(
+        &self,
+        session: &AuthorizedWindowsSession,
+    ) -> Box<dyn WorkloadSubmitProvider>;
+
+    fn stop_provider_for_authorized_session(
+        &self,
+        session: &AuthorizedWindowsSession,
+    ) -> Box<dyn WorkloadStopProvider>;
+}
+
 struct BoxedWorkloadGetProvider(Box<dyn WorkloadGetProvider>);
 
 impl WorkloadGetProvider for BoxedWorkloadGetProvider {
@@ -4369,6 +4614,32 @@ impl WorkloadGetProvider for BoxedWorkloadGetProvider {
         workload_id: &str,
     ) -> Result<WorkloadGetResponse, PipeBrokerFault> {
         self.0.get(session, workload_id)
+    }
+}
+
+struct BoxedWorkloadSubmitProvider(Box<dyn WorkloadSubmitProvider>);
+
+impl WorkloadSubmitProvider for BoxedWorkloadSubmitProvider {
+    fn submit(
+        &mut self,
+        session: &AppSessionContext,
+        request_id: &str,
+        request: &WorkloadSubmitRequest,
+    ) -> Result<WorkloadMutationResponse, PipeBrokerFault> {
+        self.0.submit(session, request_id, request)
+    }
+}
+
+struct BoxedWorkloadStopProvider(Box<dyn WorkloadStopProvider>);
+
+impl WorkloadStopProvider for BoxedWorkloadStopProvider {
+    fn stop(
+        &mut self,
+        session: &AppSessionContext,
+        request_id: &str,
+        request: &WorkloadStopRequest,
+    ) -> Result<WorkloadMutationResponse, PipeBrokerFault> {
+        self.0.stop(session, request_id, request)
     }
 }
 
@@ -4489,6 +4760,7 @@ pub struct CoreServicesRuntimeBridge<B, F = UnavailableFileEntryReadProvider> {
     health: HealthSnapshot,
     file_entries: F,
     workload_get_factory: Option<Box<dyn WindowsWorkloadGetProviderFactory>>,
+    workload_lifecycle_factory: Option<Box<dyn WindowsWorkloadLifecycleProviderFactory>>,
 }
 
 impl<B> CoreServicesRuntimeBridge<B, UnavailableFileEntryReadProvider> {
@@ -4498,6 +4770,7 @@ impl<B> CoreServicesRuntimeBridge<B, UnavailableFileEntryReadProvider> {
             health,
             file_entries: UnavailableFileEntryReadProvider,
             workload_get_factory: None,
+            workload_lifecycle_factory: None,
         }
     }
 }
@@ -4515,6 +4788,7 @@ impl<B, F> CoreServicesRuntimeBridge<B, F> {
             health,
             file_entries,
             workload_get_factory: None,
+            workload_lifecycle_factory: None,
         }
     }
 
@@ -4529,6 +4803,17 @@ impl<B, F> CoreServicesRuntimeBridge<B, F> {
         self.workload_get_factory = Some(Box::new(factory));
         self
     }
+
+    /// Install the optional host-owned process lifecycle provider factory.
+    /// Its artifact launch registry is separate from the signed pipe-client
+    /// catalog, and requests cannot provide process-selection fields.
+    pub fn with_workload_lifecycle_provider_factory<T>(mut self, factory: T) -> Self
+    where
+        T: WindowsWorkloadLifecycleProviderFactory + 'static,
+    {
+        self.workload_lifecycle_factory = Some(Box::new(factory));
+        self
+    }
 }
 
 impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, UnavailableFileEntryReadProvider> {
@@ -4541,6 +4826,7 @@ impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, UnavailableFileEntr
             health,
             file_entries: UnavailableFileEntryReadProvider,
             workload_get_factory: None,
+            workload_lifecycle_factory: None,
         })
     }
 }
@@ -4556,6 +4842,7 @@ impl<F: FileEntryReadProvider> CoreServicesRuntimeBridge<SqlitePrivateSettingsBa
             health,
             file_entries,
             workload_get_factory: None,
+            workload_lifecycle_factory: None,
         })
     }
 }
@@ -4618,7 +4905,7 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + Clone + 'static> Cano
         )
         .with_file_entry_read_provider(self.file_entries.clone());
         if request.1.operation == Operation::WorkloadGet {
-            if let Some(factory) = self.workload_get_factory.as_ref() {
+            if let Some(factory) = self.workload_lifecycle_factory.as_ref() {
                 request.0.authorize_request(&request.1)?;
                 if !request.0.capability_grants().iter().any(|grant| {
                     grant == ozmaos_core_runtime_services::workload_get::WORKLOAD_GET_CAPABILITY
@@ -4630,8 +4917,56 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + Clone + 'static> Cano
                 let body: WorkloadGetRequest = serde_json::from_value(request.1.payload.0.clone())
                     .map_err(|_| PipeBrokerFault::InvalidRequest)?;
                 ozmaos_core_runtime_services::validate_workload_id(&body.workload_id)?;
+                let provider =
+                    BoxedWorkloadGetProvider(factory.get_provider_for_authorized_session(session));
+                services = services.with_workload_get_provider(provider);
+            } else if let Some(factory) = self.workload_get_factory.as_ref() {
+                request.0.authorize_request(&request.1)?;
+                if !request.0.capability_grants().iter().any(|grant| {
+                    grant == ozmaos_core_runtime_services::workload_get::WORKLOAD_GET_CAPABILITY
+                }) {
+                    return Err(PipeBrokerFault::Denied);
+                }
+                let body: WorkloadGetRequest = serde_json::from_value(request.1.payload.0.clone())
+                    .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+                ozmaos_core_runtime_services::validate_workload_id(&body.workload_id)?;
                 let provider = BoxedWorkloadGetProvider(factory.for_authorized_session(session));
                 services = services.with_workload_get_provider(provider);
+            }
+        } else if request.1.operation == Operation::WorkloadSubmit {
+            if let Some(factory) = self.workload_lifecycle_factory.as_ref() {
+                request.0.authorize_request(&request.1)?;
+                require_workload_capability(
+                    &request.0,
+                    ozmaos_core_runtime_services::WORKLOAD_SUBMIT_CAPABILITY,
+                )?;
+                let body: WorkloadSubmitRequest =
+                    serde_json::from_value(request.1.payload.0.clone())
+                        .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+                ozmaos_core_runtime_services::validate_workload_id(&body.workload_id)?;
+                validate_workload_digest(&body.artifact_digest)?;
+                let provider = BoxedWorkloadSubmitProvider(
+                    factory.submit_provider_for_authorized_session(session),
+                );
+                services = services.with_workload_submit_provider(provider);
+            }
+        } else if request.1.operation == Operation::WorkloadStop {
+            if let Some(factory) = self.workload_lifecycle_factory.as_ref() {
+                request.0.authorize_request(&request.1)?;
+                require_workload_capability(
+                    &request.0,
+                    ozmaos_core_runtime_services::WORKLOAD_STOP_CAPABILITY,
+                )?;
+                let body: WorkloadStopRequest = serde_json::from_value(request.1.payload.0.clone())
+                    .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+                ozmaos_core_runtime_services::validate_workload_id(&body.workload_id)?;
+                if body.expected_workload_revision == 0 {
+                    return Err(PipeBrokerFault::InvalidRequest);
+                }
+                let provider = BoxedWorkloadStopProvider(
+                    factory.stop_provider_for_authorized_session(session),
+                );
+                services = services.with_workload_stop_provider(provider);
             }
         }
         let value = services.handle(&request.0, &request.1)?;
@@ -4639,6 +4974,29 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + Clone + 'static> Cano
             return Err(PipeBrokerFault::Unavailable);
         }
         Ok(value)
+    }
+}
+
+fn require_workload_capability(
+    context: &AuthorizedRequestContext<AppSessionContext>,
+    capability: &str,
+) -> Result<(), PipeBrokerFault> {
+    if context
+        .capability_grants()
+        .iter()
+        .any(|grant| grant == capability)
+    {
+        Ok(())
+    } else {
+        Err(PipeBrokerFault::Denied)
+    }
+}
+
+fn validate_workload_digest(value: &str) -> Result<(), PipeBrokerFault> {
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(PipeBrokerFault::InvalidRequest)
     }
 }
 
@@ -4682,6 +5040,18 @@ impl PipeRequestFrame {
             ) && !session
                 .granted_capabilities
                 .contains(OZMAFS_READ_CAPABILITY))
+            || (operation == Operation::WorkloadGet
+                && !session
+                    .granted_capabilities
+                    .contains(ozmaos_core_runtime_services::workload_get::WORKLOAD_GET_CAPABILITY))
+            || (operation == Operation::WorkloadSubmit
+                && !session
+                    .granted_capabilities
+                    .contains(ozmaos_core_runtime_services::WORKLOAD_SUBMIT_CAPABILITY))
+            || (operation == Operation::WorkloadStop
+                && !session
+                    .granted_capabilities
+                    .contains(ozmaos_core_runtime_services::WORKLOAD_STOP_CAPABILITY))
         {
             return Err(PipeBrokerFault::Denied);
         }
