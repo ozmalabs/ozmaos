@@ -554,6 +554,18 @@ named core DLL section objects; native results are pending. Workload launch, ful
 lifecycle, and station/desktop ACE cleanup remain open; production token policy
 is unchanged and 2C remains `in_progress`.
 
+Hosted run `49028654046` on `ad64809` confirmed the object-manager gap: the
+BUILTIN Users candidate was denied opens to `\\KnownDlls` and its three core DLL
+section objects, while the NT AUTHORITY\RESTRICTED-only candidate opened them
+but failed the matching DLL file read/execute checks. The Users candidate child
+still exited `0xc0000022`; Get observed the production process exit with the same
+status, so lifecycle tests were deferred. Report SHA-256
+`4d06e0f365fa9b149f658033e649bcde50b965d90622e79edb5cd345dcf45471`; artifact
+digest `sha256:a7866b03087e2210415c3a1fcaefd5333010e69a0fadb826ea0d56b7d0ee5223`.
+The diagnostic matrix now also tests a candidate carrying both SIDs together
+with the private service SID. Production token policy remains unchanged pending
+native startup and boundary evidence; 2C remains `in_progress`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

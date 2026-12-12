@@ -1490,23 +1490,28 @@ fn access_check_outcome(
 #[cfg(debug_assertions)]
 fn create_restriction_probe_token(
     source_primary_token: HANDLE,
-    sid: &RestrictionProbeSid,
+    candidate_sids: &[&RestrictionProbeSid],
     expected_private_sid: &WorkloadRestrictingSid,
     candidate_name: &str,
     observe: &mut impl FnMut(&str),
 ) -> Result<CandidateRestrictionProbeToken, u32> {
-    if unsafe { IsValidSid(sid.0.as_ptr().cast_mut().cast()) } == 0 {
+    if candidate_sids.is_empty()
+        || candidate_sids
+            .iter()
+            .any(|sid| unsafe { IsValidSid(sid.0.as_ptr().cast_mut().cast()) } == 0)
+    {
         return Err(0);
     }
-    let restriction = SID_AND_ATTRIBUTES {
-        Sid: sid.0.as_ptr().cast_mut().cast(),
-        Attributes: 0,
-    };
     let private_restriction = SID_AND_ATTRIBUTES {
         Sid: expected_private_sid.as_ptr(),
         Attributes: 0,
     };
-    let restrictions = [private_restriction, restriction];
+    let restrictions = std::iter::once(private_restriction)
+        .chain(candidate_sids.iter().map(|sid| SID_AND_ATTRIBUTES {
+            Sid: sid.0.as_ptr().cast_mut().cast(),
+            Attributes: 0,
+        }))
+        .collect::<Vec<_>>();
     let privileges = token_information(source_primary_token, TokenPrivileges)
         .map_err(|_| unsafe { GetLastError() })?;
     if privileges.byte_len < std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges) {
@@ -1563,10 +1568,12 @@ fn create_restriction_probe_token(
     if !private_sid_retained {
         return Err(1);
     }
-    let candidate_sid_added =
-        has_restriction_probe_sid(restricted_primary.0, sid.as_bytes()).map_err(|_| 4_u32)?;
-    if !candidate_sid_added {
-        return Err(2);
+    for sid in candidate_sids {
+        let candidate_sid_added =
+            has_restriction_probe_sid(restricted_primary.0, sid.as_bytes()).map_err(|_| 4_u32)?;
+        if !candidate_sid_added {
+            return Err(2);
+        }
     }
     let mut impersonation = null_mut();
     if unsafe {
@@ -1647,17 +1654,35 @@ fn observe_restricted_system_dll_access(
         return;
     }
     let service_token = OwnedHandle(service_token);
-    let restriction_probes = RESTRICTION_PROBE_SIDS
+    let mut restriction_candidates = RESTRICTION_PROBE_SIDS
         .iter()
-        .filter_map(|(name, sid)| {
+        .map(|(name, sid)| (*name, vec![sid]))
+        .collect::<Vec<_>>();
+    let users_sid = RESTRICTION_PROBE_SIDS
+        .iter()
+        .find(|(name, _)| *name == "builtin-users")
+        .map(|(_, sid)| sid)
+        .expect("the BUILTIN Users probe SID is defined");
+    let restricted_sid = RESTRICTION_PROBE_SIDS
+        .iter()
+        .find(|(name, _)| *name == "nt-authority-restricted")
+        .map(|(_, sid)| sid)
+        .expect("the NT AUTHORITY\\RESTRICTED probe SID is defined");
+    restriction_candidates.push((
+        "builtin-users-plus-restricted",
+        vec![users_sid, restricted_sid],
+    ));
+    let restriction_probes = restriction_candidates
+        .into_iter()
+        .filter_map(|(name, sids)| {
             match create_restriction_probe_token(
                 service_primary.0,
-                sid,
+                &sids,
                 expected_restricting_sid,
                 name,
                 observe,
             ) {
-                Ok(token) => Some((*name, token)),
+                Ok(token) => Some((name, token)),
                 Err(error) => {
                     observe(&format!(
                         "process:create:system-dll-access:{name}:candidate-token-error={error}"
@@ -1860,7 +1885,10 @@ fn observe_restricted_system_dll_access(
                 "process:create:candidate-boundary:{candidate}:context-unavailable"
             ));
         }
-        if *candidate == "builtin-users" {
+        if matches!(
+            *candidate,
+            "builtin-users" | "builtin-users-plus-restricted"
+        ) {
             if let Some(launch_probe) = launch_probe {
                 observe_candidate_process_launch(
                     candidate,

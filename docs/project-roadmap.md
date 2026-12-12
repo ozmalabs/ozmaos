@@ -522,6 +522,21 @@ kernelbase, and kernel32 section objects under that token and records NTSTATUS;
 native results are pending, and production token policy remains unchanged. Restart/recovery/removal and shared
 station/desktop ACE lifetime remain open; 2C stays `in_progress`.
 
+Hosted run `49028654046` on `ad64809` supplied the missing object-manager
+evidence. Under the exact BUILTIN Users candidate, opening `\\KnownDlls` and its
+ntdll, kernelbase, and kernel32 section objects returned `STATUS_ACCESS_DENIED`
+for all four objects. The NT AUTHORITY\RESTRICTED-only candidate opened all four
+objects, but the same candidate failed read/execute AccessCheck for the three
+System32 DLL files. The Users candidate fixture still exited `0xc0000022`, and
+Get repeatedly observed the production workload in `Stopped / ProcessExited`;
+restart, recovery, stop, and removal were deferred. Report SHA-256
+`4d06e0f365fa9b149f658033e649bcde50b965d90622e79edb5cd345dcf45471`; artifact
+digest `sha256:a7866b03087e2210415c3a1fcaefd5333010e69a0fadb826ea0d56b7d0ee5223`.
+The debug matrix now adds a diagnostic token with both candidate SIDs alongside
+the private service SID, then repeats the same boundary checks and bounded launch.
+This is a test candidate only; production token policy remains unchanged. 2C
+stays `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy
