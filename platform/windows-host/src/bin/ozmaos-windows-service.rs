@@ -347,7 +347,7 @@ mod windows_main {
                 delay: Duration::from_millis(action.delay_millis as u64),
             })
             .collect();
-        let result = service
+        service
             .update_failure_actions(ServiceFailureActions {
                 reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(
                     config.service.recovery.reset_period_seconds as u64,
@@ -357,12 +357,29 @@ mod windows_main {
                 command: Some(OsString::new()),
                 actions: Some(actions),
             })
-            .and_then(|_| {
-                service.set_failure_actions_on_non_crash_failures(
-                    config.service.recovery.restart_on_non_crash_failures,
+            .map_err(|error| {
+                format!(
+                    "could not apply SERVICE_CONFIG_FAILURE_ACTIONS recovery policy: {error} (Win32 {:?})",
+                    service_error_code(&error)
                 )
-            });
-        result.map_err(|error| format!("could not apply configured recovery policy: {error}"))
+            })?;
+        service
+            .set_failure_actions_on_non_crash_failures(
+                config.service.recovery.restart_on_non_crash_failures,
+            )
+            .map_err(|error| {
+                format!(
+                    "could not apply SERVICE_CONFIG_FAILURE_ACTIONS_FLAG recovery policy: {error} (Win32 {:?})",
+                    service_error_code(&error)
+                )
+            })
+    }
+
+    fn service_error_code(error: &windows_service::Error) -> Option<i32> {
+        match error {
+            windows_service::Error::Winapi(source) => source.raw_os_error(),
+            _ => None,
+        }
     }
 
     fn run_cli(args: Vec<OsString>) -> Result<(), String> {
