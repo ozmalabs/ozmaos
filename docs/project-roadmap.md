@@ -432,6 +432,18 @@ results, and requires control/configuration access to be denied. Native evidence
 and report validation for these checks are pending. No production token policy
 change is supported yet; 2C remains `in_progress`.
 
+Hosted run `49021849467` on `72383b1` exercised the exact Users candidate against
+Windows Server 2025 launch and state ACLs. Launch read/execute was allowed, launch
+writes/deletes were denied, and workload-journal/state access was denied. The SCM
+manager connection itself was denied with Win32 5, so individual service rights
+were not opened. Pipe AccessCheck did not run because the SDDL descriptor had no
+owner/group and the current absolute-descriptor helper rejected it. The workload
+still exits `0xc0000022`; the production token remains unchanged. Report SHA-256
+`0588e106d89eb668afa70ac4c5fdb20780ec395f0017a88df72eeb7115eb7f9b`; SCM artifact
+digest `sha256:6e197445b42983de3772d646e9026c9f200085a8526632126ea6a4ee5a56f4ea`.
+Fix owner/group-free descriptor conversion and record manager-connect denial,
+then rerun native service lifecycle. 2C stays `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

@@ -478,6 +478,20 @@ query rights and requiring denied control/configuration rights. These new result
 still need native Windows evidence and report validation before any production
 token change. 2C remains `in_progress`.
 
+Hosted run `49021849467` on `72383b1` exercised the new exact-token launch and
+state checks on Windows Server 2025 build 26100. The BUILTIN Users candidate
+passed read/execute on the fixture launch image and directory, had no tested
+write/delete rights there, and was denied access to the workload journal file
+and state directory. Its SCM manager connection was denied with Win32 5 before
+individual service rights were attempted. The configured pipe check did not run:
+the SDDL-derived descriptor lacked owner/group and the absolute conversion helper
+rejected it. The production token is unchanged; the workload still exits with
+`0xc0000022`, so Get/Stop/recovery remain open. Report SHA-256
+`0588e106d89eb668afa70ac4c5fdb20780ec395f0017a88df72eeb7115eb7f9b`; SCM artifact
+digest `sha256:6e197445b42983de3772d646e9026c9f200085a8526632126ea6a4ee5a56f4ea`.
+Next support valid owner/group-free DACL conversion and represent SCM connect
+denial as a boundary result, then rerun native SCM.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

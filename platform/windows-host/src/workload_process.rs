@@ -2051,6 +2051,19 @@ fn candidate_scm_control_denial_met(open_succeeded: bool, error: Option<i32>) ->
 }
 
 #[cfg(debug_assertions)]
+fn candidate_scm_boundary_control_denial_met(
+    manager_error: Option<i32>,
+    service_open_succeeded: bool,
+    service_error: Option<i32>,
+) -> bool {
+    if manager_error.is_some() {
+        candidate_scm_control_denial_met(false, manager_error)
+    } else {
+        candidate_scm_control_denial_met(service_open_succeeded, service_error)
+    }
+}
+
+#[cfg(debug_assertions)]
 fn windows_service_error_code(error: &windows_service::Error) -> Option<i32> {
     match error {
         windows_service::Error::Winapi(error) => error.raw_os_error(),
@@ -2076,13 +2089,13 @@ fn observe_candidate_service_control_access(
     let mut observations = Vec::new();
     let manager_result =
         ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT);
-    let manager = match manager_result {
+    let (manager, manager_error) = match manager_result {
         Ok(manager) => {
             observations.push(format!(
                 "process:create:candidate-boundary:{candidate}:scm:connect=(expected=record,actual=allowed,error=0):service={}",
                 context.service_name
             ));
-            Some(manager)
+            (Some(manager), None)
         }
         Err(error) => {
             let raw = windows_service_error_code(&error);
@@ -2092,10 +2105,11 @@ fn observe_candidate_service_control_access(
                 "error"
             };
             observations.push(format!(
-                "process:create:candidate-boundary:{candidate}:scm:connect=(expected=record,actual={actual},error={raw:?}):service={}",
+                "process:create:candidate-boundary:{candidate}:scm:connect=(expected=record,actual={actual},error={raw:?},control-denial-met={}):service={}",
+                candidate_scm_boundary_control_denial_met(raw, false, None),
                 context.service_name
             ));
-            None
+            (None, raw)
         }
     };
     if let Some(manager) = manager.as_ref() {
@@ -2124,7 +2138,7 @@ fn observe_candidate_service_control_access(
                         "error"
                     };
                     let met = if expected_denied {
-                        candidate_scm_control_denial_met(false, raw)
+                        candidate_scm_boundary_control_denial_met(None, false, raw)
                     } else {
                         false
                     };
@@ -2137,19 +2151,32 @@ fn observe_candidate_service_control_access(
             }
         }
     } else {
-        for label in [
-            "query-status",
-            "query-config",
-            "read-control",
-            "stop",
-            "start",
-            "change-config",
-            "delete",
-            "write-dac",
-            "write-owner",
+        for (label, expected_denied) in [
+            ("query-status", false),
+            ("query-config", false),
+            ("read-control", false),
+            ("stop", true),
+            ("start", true),
+            ("change-config", true),
+            ("delete", true),
+            ("write-dac", true),
+            ("write-owner", true),
         ] {
+            let manager_denied =
+                candidate_scm_boundary_control_denial_met(manager_error, false, None);
+            let expected = if expected_denied { "denied" } else { "record" };
+            let actual = if manager_denied {
+                "blocked-manager-denial"
+            } else {
+                "not-attempted"
+            };
+            let met = if expected_denied {
+                manager_denied
+            } else {
+                false
+            };
             observations.push(format!(
-                "process:create:candidate-boundary:{candidate}:scm:{label}=(expected=denied,actual=not-attempted,met=false,reason=manager-connect-failed):service={}",
+                "process:create:candidate-boundary:{candidate}:scm:{label}=(expected={expected},actual={actual},met={met},manager-error={manager_error:?}):service={}",
                 context.service_name
             ));
         }
@@ -2227,6 +2254,24 @@ fn absolute_security_descriptor(
     self_relative: *mut core::ffi::c_void,
     _context: &str,
 ) -> Result<AbsoluteSecurityDescriptor, BrokerFault> {
+    let mut dacl_present = 0;
+    let mut source_dacl = null_mut();
+    let mut dacl_defaulted = 0;
+    if unsafe { IsValidSecurityDescriptor(self_relative) } == 0
+        || unsafe {
+            GetSecurityDescriptorDacl(
+                self_relative,
+                &mut dacl_present,
+                &mut source_dacl,
+                &mut dacl_defaulted,
+            )
+        } == 0
+        || dacl_present == 0
+        || source_dacl.is_null()
+        || unsafe { IsValidAcl(source_dacl) } == 0
+    {
+        return Err(BrokerFault::Denied);
+    }
     let (mut descriptor_len, mut dacl_len, mut sacl_len, mut owner_len, mut group_len) =
         (0, 0, 0, 0, 0);
     // The first call reports the storage required for the descriptor and each
@@ -2246,7 +2291,7 @@ fn absolute_security_descriptor(
             &mut group_len,
         )
     };
-    if descriptor_len == 0 || dacl_len == 0 || owner_len == 0 {
+    if descriptor_len == 0 || dacl_len == 0 {
         #[cfg(test)]
         eprintln!(
             "launch object {_context}: MakeAbsoluteSD sizing failed success={}, win32={}, sizes=[{descriptor_len},{dacl_len},{sacl_len},{owner_len},{group_len}]",
@@ -6217,6 +6262,22 @@ mod tests {
         ));
         assert!(!candidate_scm_control_denial_met(true, None));
         assert!(!candidate_scm_control_denial_met(false, Some(1060)));
+        assert!(candidate_scm_boundary_control_denial_met(
+            Some(ERROR_ACCESS_DENIED as i32),
+            false,
+            None,
+        ));
+        assert!(!candidate_scm_boundary_control_denial_met(
+            Some(1060),
+            false,
+            None,
+        ));
+        assert!(candidate_scm_boundary_control_denial_met(
+            None,
+            false,
+            Some(ERROR_ACCESS_DENIED as i32),
+        ));
+        assert!(!candidate_scm_boundary_control_denial_met(None, true, None));
     }
 
     #[cfg(debug_assertions)]
@@ -6235,6 +6296,49 @@ mod tests {
             &mut |line| emitted.push(line.to_owned()),
         ));
         assert_eq!(emitted, ["scm:stop", "scm:revert=true"]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn ownerless_pipe_sddl_converts_to_absolute_descriptor_for_access_check() {
+        let sddl = "D:P(A;;GRGW;;;WD)"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        assert!(!descriptor.is_null());
+        let descriptor = LocalSecurityDescriptor(descriptor);
+        let absolute = absolute_security_descriptor(descriptor.0, "ownerless pipe test")
+            .expect("DACL-only descriptor should convert without owner/group buffers");
+        assert_ne!(
+            unsafe { IsValidSecurityDescriptor(absolute.descriptor()) },
+            0
+        );
+
+        let mut null_dacl_storage = [0u64; 16];
+        let null_dacl_descriptor = null_dacl_storage.as_mut_ptr().cast();
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::Security::InitializeSecurityDescriptor(null_dacl_descriptor, 1)
+            },
+            0,
+        );
+        assert_ne!(
+            unsafe { SetSecurityDescriptorDacl(null_dacl_descriptor, 1, null_mut(), 0) },
+            0
+        );
+        assert!(absolute_security_descriptor(null_dacl_descriptor, "null DACL test").is_err());
     }
 
     #[test]

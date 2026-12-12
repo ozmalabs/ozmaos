@@ -105,12 +105,36 @@ def candidate_probe() -> dict:
         for action in ("stop", "start", "change-config", "delete", "write-dac", "write-owner")
     )
     lines.append(
+        "process:create:candidate-boundary:builtin-users:scm:connect=(expected=record,actual=allowed,error=0):service=OzmaScm123"
+    )
+    lines.append(
         "process:create:candidate-boundary:builtin-users:scm:revert-to-self=true:service=OzmaScm123"
     )
     return {
         "raw_trace_lines": lines,
         "boundary_checks": "diagnostic-only-unqualified",
     }
+
+
+def candidate_probe_scm_connect_denied() -> dict:
+    probe = candidate_probe()
+    changed = []
+    for line in probe["raw_trace_lines"]:
+        if ":scm:connect=" in line:
+            continue
+        if ":scm:" in line and any(f":scm:{action}=" in line for action in (
+            "stop", "start", "change-config", "delete", "write-dac", "write-owner"
+        )):
+            line = line.replace(
+                "expected=denied,actual=access-denied,error=Some(5),met=true",
+                "expected=denied,actual=blocked-manager-denial,met=true,manager-error=Some(5)",
+            )
+        changed.append(line)
+    changed.append(
+        "process:create:candidate-boundary:builtin-users:scm:connect=(expected=record,actual=access-denied,error=Some(5),control-denial-met=true):service=OzmaScm123"
+    )
+    probe["raw_trace_lines"] = changed
+    return probe
 
 
 class WindowsServiceReportTests(unittest.TestCase):
@@ -271,6 +295,49 @@ class WindowsServiceReportTests(unittest.TestCase):
                 }
                 with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
+
+    def test_candidate_probe_accepts_scm_connect_denial_with_blocked_service_rights(self) -> None:
+        value = report()
+        value["cases"]["workload_submit_running"] = {
+            "status": "passed",
+            "candidate_sid_probe": candidate_probe_scm_connect_denied(),
+        }
+        VALIDATOR.validate(value)
+
+    def test_candidate_probe_rejects_incomplete_scm_connect_denial(self) -> None:
+        value = report()
+        probe = candidate_probe_scm_connect_denied()
+        probe["raw_trace_lines"] = [
+            line.replace("actual=blocked-manager-denial,met=true", "actual=blocked-manager-denial,met=false")
+            if ":scm:write-owner=" in line
+            else line
+            for line in probe["raw_trace_lines"]
+        ]
+        value["cases"]["workload_submit_running"] = {
+            "status": "passed",
+            "candidate_sid_probe": probe,
+        }
+        with self.assertRaisesRegex(ValueError, "denied directly or blocked by denied SCM CONNECT"):
+            VALIDATOR.validate(value)
+
+    def test_candidate_probe_rejects_pipe_absolute_error(self) -> None:
+        value = report()
+        probe = candidate_probe()
+        probe["raw_trace_lines"] = [
+            line.replace(
+                ":pipe:service=OzmaScm123:sddl-sha256=" + "a" * 64,
+                ":pipe:service=OzmaScm123:absolute-error=Denied",
+            )
+            if ":pipe:" in line
+            else line
+            for line in probe["raw_trace_lines"]
+        ]
+        value["cases"]["workload_submit_running"] = {
+            "status": "passed",
+            "candidate_sid_probe": probe,
+        }
+        with self.assertRaisesRegex(ValueError, "configured pipe must report"):
+            VALIDATOR.validate(value)
 
     def test_candidate_probe_rejects_unexpected_allow_on_each_boundary_class(self) -> None:
         mutations = {

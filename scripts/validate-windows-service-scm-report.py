@@ -249,13 +249,53 @@ def validate_candidate_sid_probe(
         raise ValueError("configured pipe read/write denial expectations must be met")
 
     service_actions = ("stop", "start", "change-config", "delete", "write-dac", "write-owner")
+    action_lines: dict[str, str] = {}
     for action in service_actions:
         prefix = f"process:create:candidate-boundary:{candidate}:scm:{action}="
         line = _require_single_trace(lines, prefix, f"SCM {action} denial")
-        if not re.search(r"\(expected=denied,actual=access-denied,error=Some\(5\),met=true\):service=", line):
-            raise ValueError(f"BUILTIN\\Users SCM {action} access must be denied")
         if not line.endswith(f":service={service_name}"):
             raise ValueError(f"BUILTIN\\Users SCM {action} service identity does not match report service_name")
+        action_lines[action] = line
+
+    direct_denials = all(
+        re.search(
+            r"\(expected=denied,actual=access-denied,error=Some\(5\),met=true\):service=",
+            line,
+        )
+        for line in action_lines.values()
+    )
+    connect_prefix = f"process:create:candidate-boundary:{candidate}:scm:connect="
+    connect_lines = _trace_matches(lines, connect_prefix)
+    connect_denied = len(connect_lines) == 1 and re.search(
+        r"\(expected=record,actual=access-denied,error=Some\(5\),control-denial-met=true\):service=",
+        connect_lines[0],
+    ) is not None and connect_lines[0].endswith(f":service={service_name}")
+    connect_allowed = len(connect_lines) == 1 and re.search(
+        r"\(expected=record,actual=allowed,error=0\):service=",
+        connect_lines[0],
+    ) is not None and connect_lines[0].endswith(f":service={service_name}")
+
+    def blocked_by_scm(line: str) -> bool:
+        start = line.find("=(")
+        end = line.rfind("):service=")
+        if start < 0 or end < start:
+            return False
+        fields = dict(
+            field.split("=", 1)
+            for field in line[start + 2 : end].split(",")
+            if "=" in field
+        )
+        return (
+            fields.get("expected") == "denied"
+            and fields.get("actual") == "blocked-manager-denial"
+            and fields.get("met") == "true"
+            and fields.get("manager-error") == "Some(5)"
+        )
+
+    if not (connect_allowed and direct_denials) and not (
+        connect_denied and all(blocked_by_scm(line) for line in action_lines.values())
+    ):
+        raise ValueError("BUILTIN\\Users SCM access must be denied directly or blocked by denied SCM CONNECT")
     revert_prefix = f"process:create:candidate-boundary:{candidate}:scm:revert-to-self=true:service="
     revert_line = _require_single_trace(lines, revert_prefix, "SCM revert-to-self")
     if not service_name or not revert_line.endswith(f":service={service_name}"):
