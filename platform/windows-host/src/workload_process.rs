@@ -1763,7 +1763,9 @@ impl WindowsWorkloadProcessManager {
             }
         };
         self.submit_trace("submit:process-creation:start");
-        let staged = match create_contained_suspended(launch, root) {
+        let staged = match create_contained_suspended(launch, root, &mut |stage| {
+            self.submit_trace(&format!("submit:process:{stage}"))
+        }) {
             Ok(staged) => {
                 self.submit_trace("submit:process-creation:ready");
                 staged
@@ -3271,17 +3273,32 @@ fn query_job_resource_limits(job: HANDLE) -> Result<WindowsJobResourceLimits, Br
 fn create_contained_suspended(
     launch: &NativeProcessLaunch,
     root: &TrustedLaunchRoot,
+    observe: &mut impl FnMut(&str),
 ) -> Result<StagedChild, BrokerFault> {
-    launch.resource_limits.validate()?;
+    observe("resource-policy:validate");
+    if let Err(error) = launch.resource_limits.validate() {
+        observe(&format!("resource-policy:error:{error:?}"));
+        return Err(error);
+    }
+    observe("resource-policy:valid");
     let mut job_attributes: SECURITY_ATTRIBUTES = unsafe { zeroed() };
     job_attributes.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
     job_attributes.bInheritHandle = 0;
+    observe("job:create:start");
     let job_handle = unsafe { CreateJobObjectW(&job_attributes, null()) };
     if job_handle.is_null() {
-        return Err(last_error());
+        let error = unsafe { GetLastError() };
+        observe(&format!("job:create:error:win32={error}"));
+        return Err(map_win32_error(error));
     }
+    observe("job:create:ready");
     let job = OwnedHandle(job_handle);
-    apply_and_verify_job_resource_limits(job.0, launch.resource_limits)?;
+    observe("job:resource-limits:start");
+    if let Err(error) = apply_and_verify_job_resource_limits(job.0, launch.resource_limits) {
+        observe(&format!("job:resource-limits:error:{error:?}"));
+        return Err(error);
+    }
+    observe("job:resource-limits:ready");
 
     let image: Vec<u16> = launch
         .image
@@ -3301,6 +3318,7 @@ fn create_contained_suspended(
     let mut startup: STARTUPINFOW = unsafe { zeroed() };
     startup.cb = size_of::<STARTUPINFOW>() as u32;
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
+    observe("process:create:start");
     let created = if let Some(token) = root.workload_token.as_ref() {
         unsafe {
             CreateProcessWithTokenW(
@@ -3332,18 +3350,24 @@ fn create_contained_suspended(
         }
     };
     if created == 0 {
-        return Err(last_error());
+        let error = unsafe { GetLastError() };
+        observe(&format!("process:create:error:win32={error}"));
+        return Err(map_win32_error(error));
     }
+    observe("process:create:ready");
     let process = OwnedHandle(info.hProcess);
     let thread = OwnedHandle(info.hThread);
+    observe("job:assign:start");
     if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
         let error = unsafe { GetLastError() };
+        observe(&format!("job:assign:error:win32={error}"));
         unsafe {
             TerminateProcess(process.0, 1);
             WaitForSingleObject(process.0, 30_000);
         }
         return Err(map_win32_error(error));
     }
+    observe("job:assign:ready");
     Ok(StagedChild {
         process: Some(process),
         thread: Some(thread),

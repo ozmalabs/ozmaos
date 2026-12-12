@@ -209,6 +209,14 @@ must apply to the restricted token used for launch. The unconditional service
 token check is removed for configured restricted-token launches, while the
 legacy no-token path remains fail-closed. Native SCM validation is pending.
 
+Run `48977297568` on `6a64a56` passed root policy, launch-directory and image
+ACL checks, and image digest verification. The provider then returned `Denied`
+inside `create_contained_suspended`, before Submit could commit. The service
+remained Running. The next diagnostic increment separates job creation and
+limit setup, `CreateProcessWithTokenW`, and process-to-job assignment. Native
+Windows evidence is still required to identify the failure and exercise the
+remaining lifecycle cases.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

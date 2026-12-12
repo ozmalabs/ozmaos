@@ -143,6 +143,14 @@ The unconditional service-token check is removed when an explicit workload
 token exists, while the no-token path retains the inherited-token policy. The
 native SCM rerun remains required; 2C stays `in_progress`.
 
+Hosted run `48977297568` on `6a64a56` passed trusted-root validation, launch
+directory checks, image open, ACL validation, and digest verification. Submit
+then failed with `Denied` in `create_contained_suspended`; the service remained
+Running. The current increment records job creation and resource-limit setup,
+`CreateProcessWithTokenW`, and job assignment separately. Native SCM rerun is
+required to identify the process-creation failure and continue lifecycle
+acceptance; 2C remains `in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 
