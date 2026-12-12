@@ -352,6 +352,18 @@ debug-only probe now compares the restricted and service tokens' access to the
 three Windows runtime DLLs before changing any token policy. Lifecycle acceptance
 remains open; 2C stays `in_progress`.
 
+Hosted run `49013608252` on `b93bda1` then directly checked the actual System32
+DLL file ACLs. The restricted token failed read/execute AccessCheck for
+`ntdll.dll`, `kernelbase.dll`, and `kernel32.dll`; the service token passed all
+three. Process creation, Job assignment, resume, and station/desktop full-access
+checks passed, but the child again exited `0xc0000022`. Report SHA-256
+`62e76e317b83fcde10e27ef2f3f0157eca3b08a010d98331a42b3f78995ca562`; artifact ZIP
+SHA-256 `a2fcc69e644137f9723fa07da7b032bcc2119f99a4f63835743f409a3ca9bba2`. This
+confirms a core-DLL access gap consistent with loader failure. A debug-only native
+probe now compares candidate restricting SIDs against those same DLL descriptors;
+no production token policy changes until the least permissive working candidate
+and service pipe isolation are established. 2C remains `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

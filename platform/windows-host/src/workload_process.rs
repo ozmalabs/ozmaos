@@ -217,6 +217,27 @@ pub(super) const OZMA_WORKLOAD_SID_AUTHORITY: [u8; 6] = [0x4f, 0x5a, 0x4d, 0x41,
 #[repr(C, align(4))]
 struct WorkloadRestrictingSid([u8; SECURITY_MAX_SID_SIZE as usize]);
 
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy)]
+#[repr(C, align(4))]
+struct RestrictionProbeSid([u8; 16]);
+
+#[cfg(debug_assertions)]
+const RESTRICTION_PROBE_SIDS: [(&str, RestrictionProbeSid); 3] = [
+    (
+        "builtin-users",
+        RestrictionProbeSid([1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0]),
+    ),
+    (
+        "all-application-packages",
+        RestrictionProbeSid([1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 0, 0, 0]),
+    ),
+    (
+        "all-restricted-application-packages",
+        RestrictionProbeSid([1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 2, 0, 0, 0]),
+    ),
+];
+
 impl WorkloadRestrictingSid {
     fn for_service_name(service_name: &str) -> Result<Self, BrokerFault> {
         if service_name.is_empty()
@@ -1326,6 +1347,52 @@ fn access_check_outcome(
 }
 
 #[cfg(debug_assertions)]
+fn create_restriction_probe_token(
+    source_primary_token: HANDLE,
+    sid: &RestrictionProbeSid,
+) -> Result<OwnedHandle, u32> {
+    if unsafe { IsValidSid(sid.0.as_ptr().cast_mut().cast()) } == 0 {
+        return Err(0);
+    }
+    let restriction = SID_AND_ATTRIBUTES {
+        Sid: sid.0.as_ptr().cast_mut().cast(),
+        Attributes: 0,
+    };
+    let mut restricted_primary = null_mut();
+    if unsafe {
+        CreateRestrictedToken(
+            source_primary_token,
+            0,
+            0,
+            null(),
+            0,
+            null(),
+            1,
+            &restriction,
+            &mut restricted_primary,
+        )
+    } == 0
+        || restricted_primary.is_null()
+    {
+        return Err(unsafe { GetLastError() });
+    }
+    let restricted_primary = OwnedHandle(restricted_primary);
+    let mut impersonation = null_mut();
+    if unsafe {
+        DuplicateToken(
+            restricted_primary.0,
+            SecurityImpersonation,
+            &mut impersonation,
+        )
+    } == 0
+        || impersonation.is_null()
+    {
+        return Err(unsafe { GetLastError() });
+    }
+    Ok(OwnedHandle(impersonation))
+}
+
+#[cfg(debug_assertions)]
 fn observe_restricted_system_dll_access(
     target_primary_token: HANDLE,
     expected_restricting_sid: &WorkloadRestrictingSid,
@@ -1366,6 +1433,20 @@ fn observe_restricted_system_dll_access(
         return;
     }
     let service_token = OwnedHandle(service_token);
+    let restriction_probes = RESTRICTION_PROBE_SIDS
+        .iter()
+        .filter_map(
+            |(name, sid)| match create_restriction_probe_token(service_primary.0, sid) {
+                Ok(token) => Some((*name, token)),
+                Err(error) => {
+                    observe(&format!(
+                        "process:create:system-dll-access:{name}:candidate-token-error={error}"
+                    ));
+                    None
+                }
+            },
+        )
+        .collect::<Vec<_>>();
 
     let mut capacity = 260usize;
     let system_root = loop {
@@ -1468,8 +1549,24 @@ fn observe_restricted_system_dll_access(
             &mapping,
             FILE_READ_DATA | FILE_EXECUTE,
         );
+        let candidates = restriction_probes
+            .iter()
+            .map(|(candidate, probe_token)| {
+                let outcome = access_check_outcome(
+                    absolute.descriptor(),
+                    probe_token.0,
+                    &mapping,
+                    FILE_READ_DATA | FILE_EXECUTE,
+                );
+                format!(
+                    "{candidate}=(api={},allowed={},granted={:#010x},error={})",
+                    outcome.api_succeeded, outcome.allowed, outcome.granted, outcome.error
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         observe(&format!(
-            "process:create:system-dll-access:{name}:restricted=(api={},allowed={},granted={:#010x},error={}):service=(api={},allowed={},granted={:#010x},error={})",
+            "process:create:system-dll-access:{name}:restricted=(api={},allowed={},granted={:#010x},error={}):service=(api={},allowed={},granted={:#010x},error={}):candidate-restrictions=[{}]",
             target.api_succeeded,
             target.allowed,
             target.granted,
@@ -1478,6 +1575,7 @@ fn observe_restricted_system_dll_access(
             service.allowed,
             service.granted,
             service.error,
+            candidates,
         ));
     }
 }

@@ -399,6 +399,16 @@ SHA-256 `6b2ee56c6ce8fef08b43a26030e0189764b5e74c3902a03d0caab548ebf79a02`. The 
 revision adds debug-only token-access comparisons for System32 runtime DLLs. Keep
 2C `in_progress` until native workload and remaining service lifecycle evidence passes.
 
+Hosted run `49013608252` on `b93bda1` confirmed an OS-file access gap: the
+restricted token fails read/execute AccessCheck on System32 `ntdll.dll`,
+`kernelbase.dll`, and `kernel32.dll`, while the service token passes. The child
+still exits `0xc0000022` after creation/job assignment/resume. Report SHA-256
+`62e76e317b83fcde10e27ef2f3f0157eca3b08a010d98331a42b3f78995ca562`; artifact ZIP
+SHA-256 `a2fcc69e644137f9723fa07da7b032bcc2119f99a4f63835743f409a3ca9bba2`. The
+current debug-only diagnostic compares candidate restriction SIDs against the real
+DLL ACLs. Choose the narrowest SID that resolves access and retain pipe denial
+before changing production token policy. 2C remains `in_progress`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
