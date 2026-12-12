@@ -28,17 +28,37 @@ use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+use windows_sys::Win32::Security::{
+    AccessCheck, AclSizeInformation, CopySid, DuplicateToken, GetAce, GetAclInformation,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl,
+    IsValidSecurityDescriptor, IsValidSid, SecurityImpersonation, TokenElevation, TokenGroups,
+    TokenPrivileges, TokenUser, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, GENERIC_MAPPING, INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES,
+    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES, SE_DACL_PROTECTED,
+    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
+    DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    OPEN_EXISTING, READ_CONTROL, VOLUME_NAME_DOS, WRITE_DAC, WRITE_OWNER,
+};
+#[cfg(test)]
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateSymbolicLinkW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY,
+};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
     JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
@@ -56,9 +76,23 @@ use windows_sys::Win32::System::Memory::{
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetCurrentProcess, OpenProcessToken, ResumeThread, TerminateProcess,
+    WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
 };
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn GetSecurityInfo(
+        handle: HANDLE,
+        object_type: u32,
+        security_info: u32,
+        owner: *mut *mut core::ffi::c_void,
+        group: *mut *mut core::ffi::c_void,
+        dacl: *mut *mut ACL,
+        sacl: *mut *mut ACL,
+        descriptor: *mut *mut core::ffi::c_void,
+    ) -> u32;
+}
 
 const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 1;
 const WORKLOAD_SQLITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -130,6 +164,580 @@ impl Default for WindowsJobResourceLimits {
 pub struct NativeProcessLaunchRegistry {
     entries: BTreeMap<String, NativeProcessLaunch>,
     ambiguous_digests: BTreeSet<String>,
+    trusted_root: Option<Arc<TrustedLaunchRoot>>,
+}
+
+/// A host-configured, immutable namespace from which workload images may be
+/// launched. Directory handles for the root and its ancestors remain open so
+/// CreateProcessW cannot follow a replaced ancestor while a launch is checked.
+pub struct TrustedLaunchRoot {
+    path: PathBuf,
+    _components: Vec<OwnedHandle>,
+    #[cfg(test)]
+    test_only_untrusted: bool,
+}
+
+impl std::fmt::Debug for TrustedLaunchRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustedLaunchRoot")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TrustedLaunchRoot {
+    /// Validate the configured root and retain protected directory handles.
+    /// The root must be owned by SYSTEM or TrustedInstaller;
+    /// the inherited service token must be unprivileged and unable to mutate
+    /// any ancestor or the root itself.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, BrokerFault> {
+        let path = path.as_ref();
+        if !path.is_absolute()
+            || path.components().any(|part| {
+                matches!(
+                    part,
+                    std::path::Component::CurDir | std::path::Component::ParentDir
+                )
+            })
+        {
+            return Err(BrokerFault::Denied);
+        }
+        reject_privileged_inherited_token()?;
+
+        let mut candidates = path
+            .ancestors()
+            .filter(|candidate| !candidate.as_os_str().is_empty())
+            .collect::<Vec<_>>();
+        candidates.reverse();
+        let mut handles = Vec::with_capacity(candidates.len());
+        let mut final_root = None;
+        for (index, candidate) in candidates.iter().enumerate() {
+            let handle = open_directory_component(candidate)?;
+            validate_directory_handle(
+                handle.0,
+                index + 1 == candidates.len(),
+                index + 1 == candidates.len(),
+            )?;
+            let final_path = final_path_for_handle(handle.0)?;
+            if !same_windows_path(candidate, &final_path) {
+                return Err(BrokerFault::Denied);
+            }
+            if index + 1 == candidates.len() {
+                final_root = Some(final_path);
+            }
+            handles.push(handle);
+        }
+        let path = final_root.ok_or(BrokerFault::Denied)?;
+        let normalized = windows_path_units(&path);
+        if normalized.len() < 3 {
+            return Err(BrokerFault::Denied);
+        }
+        let drive_letter = (b'a' as u16..=b'z' as u16).contains(&normalized[0])
+            || (b'A' as u16..=b'Z' as u16).contains(&normalized[0]);
+        if !drive_letter || normalized[1] != b':' as u16 || normalized[2] != b'\\' as u16 {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(Self {
+            path,
+            _components: handles,
+            #[cfg(test)]
+            test_only_untrusted: false,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn validate_for_launch(&self) -> Result<(), BrokerFault> {
+        if self.test_acl_bypass() {
+            return Ok(());
+        }
+        reject_privileged_inherited_token()?;
+        let last = self
+            ._components
+            .len()
+            .checked_sub(1)
+            .ok_or(BrokerFault::Denied)?;
+        for (index, handle) in self._components.iter().enumerate() {
+            let is_root = index == last;
+            validate_directory_handle(handle.0, is_root, is_root)?;
+            if is_root && !same_windows_path(&self.path, &final_path_for_handle(handle.0)?) {
+                return Err(BrokerFault::Denied);
+            }
+        }
+        Ok(())
+    }
+
+    fn test_acl_bypass(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.test_only_untrusted
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+}
+
+fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
+    let mut process_token = null_mut();
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            &mut process_token,
+        )
+    } == 0
+        || process_token.is_null()
+    {
+        return Err(last_error());
+    }
+    let process_token = OwnedHandle(process_token);
+    let mut token = null_mut();
+    if unsafe { DuplicateToken(process_token.0, SecurityImpersonation, &mut token) } == 0
+        || token.is_null()
+    {
+        return Err(last_error());
+    }
+    let token = OwnedHandle(token);
+
+    let user = token_information(token.0, TokenUser)?;
+    if user.byte_len < size_of::<TOKEN_USER>() {
+        return Err(BrokerFault::Denied);
+    }
+    let user = unsafe { &*user.words.as_ptr().cast::<TOKEN_USER>() };
+    let user_sid = user.User.Sid;
+    if user_sid.is_null() || unsafe { IsValidSid(user_sid) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let user_sid = copied_sid(user_sid)?;
+    if user_sid == SYSTEM_SID || user_sid == ADMINISTRATORS_SID {
+        return Err(BrokerFault::Denied);
+    }
+
+    let groups = token_information(token.0, TokenGroups)?;
+    if groups.byte_len
+        < std::mem::offset_of!(TOKEN_GROUPS, Groups)
+            + size_of::<windows_sys::Win32::Security::SID_AND_ATTRIBUTES>()
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let count = unsafe { *(groups.words.as_ptr().cast::<u32>()) } as usize;
+    let group_bytes = count
+        .checked_mul(size_of::<windows_sys::Win32::Security::SID_AND_ATTRIBUTES>())
+        .and_then(|length| std::mem::offset_of!(TOKEN_GROUPS, Groups).checked_add(length))
+        .ok_or(BrokerFault::Denied)?;
+    if group_bytes > groups.byte_len {
+        return Err(BrokerFault::Denied);
+    }
+    let first = unsafe {
+        groups
+            .words
+            .as_ptr()
+            .cast::<u8>()
+            .add(std::mem::offset_of!(TOKEN_GROUPS, Groups))
+    };
+    for index in 0..count {
+        let group = unsafe {
+            &*first
+                .add(index * size_of::<windows_sys::Win32::Security::SID_AND_ATTRIBUTES>())
+                .cast::<windows_sys::Win32::Security::SID_AND_ATTRIBUTES>()
+        };
+        if group.Sid.is_null() || unsafe { IsValidSid(group.Sid) } == 0 {
+            return Err(BrokerFault::Denied);
+        }
+        if group.Attributes & 0x0000_0004 != 0 && copied_sid(group.Sid)? == ADMINISTRATORS_SID {
+            return Err(BrokerFault::Denied);
+        }
+    }
+
+    let elevation = token_information(token.0, TokenElevation)?;
+    if elevation.byte_len < size_of::<TOKEN_ELEVATION>() {
+        return Err(BrokerFault::Denied);
+    }
+    let elevation = unsafe { &*elevation.words.as_ptr().cast::<TOKEN_ELEVATION>() };
+
+    let privilege_information = token_information(token.0, TokenPrivileges)?;
+    if privilege_information.byte_len < std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges) {
+        return Err(BrokerFault::Denied);
+    }
+    let privileges = unsafe {
+        &*privilege_information
+            .words
+            .as_ptr()
+            .cast::<TOKEN_PRIVILEGES>()
+    };
+    let privilege_count = privileges.PrivilegeCount as usize;
+    let privilege_bytes = privilege_count
+        .checked_mul(size_of::<LUID_AND_ATTRIBUTES>())
+        .and_then(|length| std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges).checked_add(length))
+        .ok_or(BrokerFault::Denied)?;
+    if privilege_bytes > privilege_information.byte_len {
+        return Err(BrokerFault::Denied);
+    }
+    let privileges =
+        unsafe { std::slice::from_raw_parts(privileges.Privileges.as_ptr(), privilege_count) };
+    let privilege_records = privileges
+        .iter()
+        .map(|privilege| {
+            (
+                privilege.Luid.LowPart,
+                privilege.Luid.HighPart,
+                privilege.Attributes,
+            )
+        })
+        .collect::<Vec<_>>();
+    validate_launch_token_privileges(elevation.TokenIsElevated != 0, &privilege_records)?;
+    Ok(token)
+}
+
+/// Accept only an unprivileged inherited token. A child can enable any
+/// privilege still present in its inherited token, so this is an allowlist of
+/// privileges that do not grant host authority, independent of enabled state.
+/// Windows assigns a few non-authority privileges to ordinary Users tokens:
+/// SeUndock (21), SeChangeNotify (23), SeIncreaseWorkingSet (33), and
+/// SeTimeZone (34). These do not bypass the protected launch-root ACL or grant
+/// token, backup, restore, or process-control authority. Removed privileges
+/// are absent. SeShutdown is intentionally excluded because it lets a workload
+/// shut down the host.
+fn validate_launch_token_privileges(
+    elevated: bool,
+    privileges: &[(u32, i32, u32)],
+) -> Result<(), BrokerFault> {
+    if elevated {
+        return Err(BrokerFault::Denied);
+    }
+    const ALLOWED_PRIVILEGE_LUIDS: &[(u32, i32)] = &[
+        (21, 0), // SeUndockPrivilege
+        (23, 0), // SeChangeNotifyPrivilege
+        (33, 0), // SeIncreaseWorkingSetPrivilege
+        (34, 0), // SeTimeZonePrivilege
+    ];
+    if privileges.iter().any(|(low, high, attributes)| {
+        *attributes & windows_sys::Win32::Security::SE_PRIVILEGE_REMOVED == 0
+            && !ALLOWED_PRIVILEGE_LUIDS.contains(&(*low, *high))
+    }) {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(())
+}
+
+const SYSTEM_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+const ADMINISTRATORS_SID: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+const TRUSTED_INSTALLER_SID: [u8; 32] = [
+    1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 181, 137, 251, 56, 25, 132, 194, 203, 92, 108, 35, 109,
+    87, 0, 119, 110, 192, 2, 100, 135,
+];
+
+struct AlignedTokenInformation {
+    words: Vec<u64>,
+    byte_len: usize,
+}
+
+fn token_information(token: HANDLE, class: i32) -> Result<AlignedTokenInformation, BrokerFault> {
+    let mut required = 0;
+    unsafe { GetTokenInformation(token, class, null_mut(), 0, &mut required) };
+    if required == 0 || required > 1024 * 1024 {
+        return Err(BrokerFault::Denied);
+    }
+    let mut words = vec![0u64; (required as usize).div_ceil(size_of::<u64>())];
+    let mut written = 0;
+    if unsafe {
+        GetTokenInformation(
+            token,
+            class,
+            words.as_mut_ptr().cast(),
+            (words.len() * size_of::<u64>()) as u32,
+            &mut written,
+        )
+    } == 0
+        || written > required
+    {
+        return Err(last_error());
+    }
+    words.truncate((written as usize).div_ceil(size_of::<u64>()));
+    Ok(AlignedTokenInformation {
+        words,
+        byte_len: written as usize,
+    })
+}
+
+fn copied_sid(sid: *mut core::ffi::c_void) -> Result<Vec<u8>, BrokerFault> {
+    let length = unsafe { windows_sys::Win32::Security::GetLengthSid(sid) } as usize;
+    if length < 8 || length > 4096 || unsafe { IsValidSid(sid) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let mut bytes = vec![0; length];
+    if unsafe { CopySid(length as u32, bytes.as_mut_ptr().cast(), sid) } == 0 {
+        return Err(last_error());
+    }
+    Ok(bytes)
+}
+
+fn open_directory_component(path: &Path) -> Result<OwnedHandle, BrokerFault> {
+    let wide = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL,
+            FILE_SHARE_READ,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if handle.is_null() || handle == -1isize as HANDLE {
+        return Err(last_error());
+    }
+    Ok(OwnedHandle(handle))
+}
+
+fn validate_directory_handle(
+    handle: HANDLE,
+    strict_content: bool,
+    configured_root: bool,
+) -> Result<(), BrokerFault> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(BrokerFault::Denied);
+    }
+    validate_handle_security(handle, true, strict_content, configured_root)
+}
+
+fn validate_handle_security(
+    handle: HANDLE,
+    directory: bool,
+    strict_content: bool,
+    configured_root: bool,
+) -> Result<(), BrokerFault> {
+    let mut owner = null_mut();
+    let mut dacl = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            1, // SE_FILE_OBJECT
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 || descriptor.is_null() {
+        return Err(BrokerFault::Denied);
+    }
+    struct Descriptor(*mut core::ffi::c_void);
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+    let _descriptor = Descriptor(descriptor);
+    if unsafe { IsValidSecurityDescriptor(descriptor) } == 0
+        || owner.is_null()
+        || dacl.is_null()
+        || unsafe { IsValidAcl(dacl) } == 0
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let owner_sid = copied_sid(owner)?;
+    if configured_root && owner_sid != SYSTEM_SID && owner_sid != TRUSTED_INSTALLER_SID {
+        return Err(BrokerFault::Denied);
+    }
+    let mut present = 0;
+    let mut descriptor_dacl = null_mut();
+    let mut defaulted = 0;
+    if unsafe {
+        GetSecurityDescriptorDacl(
+            descriptor,
+            &mut present,
+            &mut descriptor_dacl,
+            &mut defaulted,
+        )
+    } == 0
+        || present == 0
+        || descriptor_dacl.is_null()
+    {
+        return Err(BrokerFault::Denied);
+    }
+    validate_no_untrusted_mutation_aces(descriptor_dacl, directory, strict_content)?;
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0
+        || (configured_root && control & SE_DACL_PROTECTED == 0)
+    {
+        return Err(BrokerFault::Denied);
+    }
+
+    let token = reject_privileged_inherited_token()?;
+    let mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: 0x001f_01ff,
+    };
+    if directory {
+        let mut rights = vec![FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER];
+        if strict_content {
+            rights.extend([FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY]);
+        }
+        rights.push(FILE_DELETE_CHILD);
+        for right in rights {
+            check_access_denied(descriptor, token.0, &mapping, right)?;
+        }
+    } else {
+        for right in [
+            FILE_WRITE_DATA,
+            FILE_APPEND_DATA,
+            FILE_WRITE_EA,
+            FILE_WRITE_ATTRIBUTES,
+            DELETE,
+            WRITE_DAC,
+            WRITE_OWNER,
+        ] {
+            check_access_denied(descriptor, token.0, &mapping, right)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_access_denied(
+    descriptor: *mut core::ffi::c_void,
+    token: HANDLE,
+    mapping: &GENERIC_MAPPING,
+    desired: u32,
+) -> Result<(), BrokerFault> {
+    let mut privilege_storage = [0u64; 64];
+    let mut privilege_length = size_of_val(&privilege_storage) as u32;
+    let mut granted = 0;
+    let mut allowed = 0;
+    if unsafe {
+        AccessCheck(
+            descriptor,
+            token,
+            desired,
+            mapping,
+            privilege_storage.as_mut_ptr().cast::<PRIVILEGE_SET>(),
+            &mut privilege_length,
+            &mut granted,
+            &mut allowed,
+        )
+    } == 0
+        || allowed != 0
+    {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(())
+}
+
+fn validate_no_untrusted_mutation_aces(
+    dacl: *mut ACL,
+    directory: bool,
+    strict_content: bool,
+) -> Result<(), BrokerFault> {
+    let mut stats = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut stats as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+        || stats.AceCount > 4096
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let mut mutation = DELETE | WRITE_DAC | WRITE_OWNER | 0x1000_0000; // GENERIC_ALL
+    if directory {
+        mutation |= FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD;
+        if strict_content {
+            mutation |= FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | 0x4000_0000; // GENERIC_WRITE
+        }
+    } else {
+        mutation |= FILE_WRITE_DATA
+            | FILE_APPEND_DATA
+            | FILE_WRITE_EA
+            | FILE_WRITE_ATTRIBUTES
+            | 0x4000_0000; // GENERIC_WRITE
+    }
+    for index in 0..stats.AceCount {
+        let mut raw = null_mut();
+        if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
+            return Err(BrokerFault::Denied);
+        }
+        let header = unsafe { &*raw.cast::<ACE_HEADER>() };
+        if header.AceType == 0 {
+            let ace_size = usize::from(header.AceSize);
+            let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+            if ace_size < sid_offset + 8 {
+                return Err(BrokerFault::Denied);
+            }
+            let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
+            if ace.Mask & mutation == 0 || u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+                continue;
+            }
+            let sid = (&ace.SidStart as *const u32)
+                .cast_mut()
+                .cast::<core::ffi::c_void>();
+            let subauthorities = unsafe { *sid.cast::<u8>().add(1) } as usize;
+            let sid_size = 8usize.saturating_add(subauthorities.saturating_mul(size_of::<u32>()));
+            if sid_size > ace_size - sid_offset || unsafe { IsValidSid(sid) } == 0 {
+                return Err(BrokerFault::Denied);
+            }
+            let sid = copied_sid(sid)?;
+            if sid != SYSTEM_SID && sid != ADMINISTRATORS_SID && sid != TRUSTED_INSTALLER_SID {
+                return Err(BrokerFault::Denied);
+            }
+        } else if header.AceType != 1 {
+            // Only standard allow and deny ACEs are understood here. Reject
+            // object, callback, audit, mandatory-label, and other ACE forms
+            // rather than risk missing a conditional or object-scoped grant.
+            return Err(BrokerFault::Denied);
+        }
+    }
+    Ok(())
+}
+
+fn final_path_for_handle(handle: HANDLE) -> Result<PathBuf, BrokerFault> {
+    let mut wide = vec![0u16; 32768];
+    let count = unsafe {
+        GetFinalPathNameByHandleW(
+            handle,
+            wide.as_mut_ptr(),
+            wide.len() as u32,
+            VOLUME_NAME_DOS,
+        )
+    };
+    if count == 0 || count as usize >= wide.len() {
+        return Err(BrokerFault::Denied);
+    }
+    wide.truncate(count as usize);
+    Ok(PathBuf::from(OsString::from_wide(&wide)))
+}
+
+fn same_windows_path(left: &Path, right: &Path) -> bool {
+    let left = trim_windows_trailing_separator(windows_path_units(left));
+    let right = trim_windows_trailing_separator(windows_path_units(right));
+    ordinal_windows_equal(&left, &right)
 }
 
 impl NativeProcessLaunchRegistry {
@@ -138,6 +746,17 @@ impl NativeProcessLaunchRegistry {
         for (digest, launch) in entries {
             registry.insert(digest, launch);
         }
+        registry
+    }
+
+    /// Construct a launch registry with an explicitly validated host root.
+    /// A registry created with `new` has no root and cannot launch workloads.
+    pub fn with_trusted_root(
+        root: Arc<TrustedLaunchRoot>,
+        entries: impl IntoIterator<Item = (String, NativeProcessLaunch)>,
+    ) -> Self {
+        let mut registry = Self::new(entries);
+        registry.trusted_root = Some(root);
         registry
     }
 
@@ -170,18 +789,21 @@ pub struct WindowsWorkloadProcessManager {
 impl WindowsWorkloadProcessManager {
     fn scoped_to_authorized_session(&self, session: &super::AuthorizedWindowsSession) -> Self {
         let mut scoped = self.clone();
-        scoped.registry = Arc::new(NativeProcessLaunchRegistry::new(
-            session
-                .allowed_workload_artifact_digests
-                .iter()
-                .filter_map(|digest| {
-                    self.registry
-                        .entries
-                        .get(digest)
-                        .cloned()
-                        .map(|launch| (digest.clone(), launch))
-                }),
-        ));
+        let entries = session
+            .allowed_workload_artifact_digests
+            .iter()
+            .filter_map(|digest| {
+                self.registry
+                    .entries
+                    .get(digest)
+                    .cloned()
+                    .map(|launch| (digest.clone(), launch))
+            })
+            .collect::<Vec<_>>();
+        scoped.registry = Arc::new(match &self.registry.trusted_root {
+            Some(root) => NativeProcessLaunchRegistry::with_trusted_root(root.clone(), entries),
+            None => NativeProcessLaunchRegistry::new(entries),
+        });
         scoped
     }
 
@@ -524,6 +1146,11 @@ impl WindowsWorkloadProcessManager {
         reservation: &Reservation,
         request: &WorkloadSubmitRequest,
     ) -> Result<WorkloadMutationResponse, BrokerFault> {
+        let root = self
+            .registry
+            .trusted_root
+            .as_deref()
+            .ok_or(BrokerFault::Unavailable)?;
         let launch = self
             .registry
             .entries
@@ -540,12 +1167,13 @@ impl WindowsWorkloadProcessManager {
             .image_verification_attempts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let _verified_image = verify_image_digest(
+            root,
             launch,
             &request.artifact_digest,
             #[cfg(test)]
             image_gate.as_deref(),
         )?;
-        let staged = create_contained_suspended(launch)?;
+        let staged = create_contained_suspended(launch, root)?;
         #[cfg(test)]
         self.test_hooks
             .launch_count
@@ -2037,7 +2665,10 @@ fn query_job_resource_limits(job: HANDLE) -> Result<WindowsJobResourceLimits, Br
     })
 }
 
-fn create_contained_suspended(launch: &NativeProcessLaunch) -> Result<StagedChild, BrokerFault> {
+fn create_contained_suspended(
+    launch: &NativeProcessLaunch,
+    root: &TrustedLaunchRoot,
+) -> Result<StagedChild, BrokerFault> {
     launch.resource_limits.validate()?;
     let mut job_attributes: SECURITY_ATTRIBUTES = unsafe { zeroed() };
     job_attributes.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
@@ -2056,10 +2687,14 @@ fn create_contained_suspended(launch: &NativeProcessLaunch) -> Result<StagedChil
         .chain(Some(0))
         .collect();
     let mut command = make_command_line(&launch.image, &launch.arguments);
-    let directory: Option<Vec<u16>> = launch
+    let directory: Vec<u16> = launch
         .working_directory
-        .as_ref()
-        .map(|path| path.as_os_str().encode_wide().chain(Some(0)).collect());
+        .as_deref()
+        .unwrap_or(root.path())
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
     let mut startup: STARTUPINFOW = unsafe { zeroed() };
     startup.cb = size_of::<STARTUPINFOW>() as u32;
     let mut info: PROCESS_INFORMATION = unsafe { zeroed() };
@@ -2072,7 +2707,7 @@ fn create_contained_suspended(launch: &NativeProcessLaunch) -> Result<StagedChil
             0,
             CREATE_SUSPENDED,
             null(),
-            directory.as_ref().map_or(null(), |value| value.as_ptr()),
+            directory.as_ptr(),
             &startup,
             &mut info,
         )
@@ -2097,16 +2732,44 @@ fn create_contained_suspended(launch: &NativeProcessLaunch) -> Result<StagedChil
     })
 }
 
+struct VerifiedImage {
+    _file: std::fs::File,
+    _directory_handles: Vec<OwnedHandle>,
+}
+
 fn verify_image_digest(
+    root: &TrustedLaunchRoot,
     launch: &NativeProcessLaunch,
     expected_digest: &str,
     #[cfg(test)] gate: Option<&TestGate>,
-) -> Result<std::fs::File, BrokerFault> {
+) -> Result<VerifiedImage, BrokerFault> {
+    if !path_is_within_root(root.path(), &launch.image) {
+        return Err(BrokerFault::Denied);
+    }
+    root.validate_for_launch()?;
+    let image_parent = launch.image.parent().ok_or(BrokerFault::Denied)?;
+    let mut directories = protect_directory_tree(root, image_parent)?;
+    if let Some(working_directory) = launch.working_directory.as_deref() {
+        directories.extend(protect_directory_tree(root, working_directory)?);
+    }
     let mut file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&launch.image)
         .map_err(|_| BrokerFault::Denied)?;
+    let raw = std::os::windows::io::AsRawHandle::as_raw_handle(&file) as HANDLE;
+    let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    if unsafe { GetFileInformationByHandle(raw, &mut file_info) } == 0
+        || file_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        || !same_windows_path(&launch.image, &final_path_for_handle(raw)?)
+    {
+        return Err(BrokerFault::Denied);
+    }
+    if !root.test_acl_bypass() {
+        validate_handle_security(raw, false, false, false)?;
+    }
     #[cfg(test)]
     if let Some(gate) = gate {
         // Pause after opening the image and immediately before reading bytes,
@@ -2130,7 +2793,134 @@ fn verify_image_digest(
     if actual != expected_digest {
         return Err(BrokerFault::Denied);
     }
-    Ok(file)
+    Ok(VerifiedImage {
+        _file: file,
+        _directory_handles: directories,
+    })
+}
+
+fn protect_directory_tree(
+    root: &TrustedLaunchRoot,
+    directory: &Path,
+) -> Result<Vec<OwnedHandle>, BrokerFault> {
+    if same_windows_path(root.path(), directory) {
+        return Ok(Vec::new());
+    }
+    if !path_is_within_root(root.path(), directory) {
+        return Err(BrokerFault::Denied);
+    }
+    let relative = windows_path_relative(root.path(), directory).ok_or(BrokerFault::Denied)?;
+    let relative = PathBuf::from(OsString::from_wide(&relative));
+    let mut current = root.path().to_path_buf();
+    let mut handles = Vec::new();
+    for component in relative.components() {
+        if let std::path::Component::Normal(part) = component {
+            current.push(part);
+            let handle = open_directory_component(&current)?;
+            if !root.test_acl_bypass() {
+                validate_directory_handle(handle.0, true, false)?;
+            } else {
+                let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+                if unsafe { GetFileInformationByHandle(handle.0, &mut info) } == 0
+                    || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+                    || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                {
+                    return Err(BrokerFault::Denied);
+                }
+            }
+            if !same_windows_path(&current, &final_path_for_handle(handle.0)?) {
+                return Err(BrokerFault::Denied);
+            }
+            handles.push(handle);
+        } else {
+            return Err(BrokerFault::Denied);
+        }
+    }
+    Ok(handles)
+}
+
+fn path_is_within_root(root: &Path, candidate: &Path) -> bool {
+    windows_path_relative(root, candidate).is_some()
+}
+
+fn windows_path_units(path: &Path) -> Vec<u16> {
+    let mut units = path
+        .as_os_str()
+        .encode_wide()
+        .map(|unit| {
+            if unit == b'/' as u16 {
+                b'\\' as u16
+            } else {
+                unit
+            }
+        })
+        .collect::<Vec<_>>();
+    if units.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]) {
+        units.drain(..4);
+    }
+    units
+}
+
+fn trim_windows_trailing_separator(mut units: Vec<u16>) -> Vec<u16> {
+    while units.len() > 3 && units.last() == Some(&(b'\\' as u16)) {
+        units.pop();
+    }
+    units
+}
+
+fn ordinal_windows_equal(left: &[u16], right: &[u16]) -> bool {
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+    else {
+        return false;
+    };
+    unsafe {
+        CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) == CSTR_EQUAL
+    }
+}
+
+fn windows_path_relative(root: &Path, candidate: &Path) -> Option<Vec<u16>> {
+    let root = trim_windows_trailing_separator(windows_path_units(root));
+    let candidate = windows_path_units(candidate);
+    if candidate.len() <= root.len() || !ordinal_windows_equal(&root, &candidate[..root.len()]) {
+        return None;
+    }
+    let root_ends_with_separator = root.last() == Some(&(b'\\' as u16));
+    if !root_ends_with_separator && candidate[root.len()] != b'\\' as u16 {
+        return None;
+    }
+    let relative_start = root.len() + usize::from(!root_ends_with_separator);
+    Some(candidate[relative_start..].to_vec())
+}
+
+#[cfg(test)]
+pub(crate) fn configured_test_launch_root() -> Arc<TrustedLaunchRoot> {
+    static ROOT: std::sync::OnceLock<Arc<TrustedLaunchRoot>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        if let Some(path) = std::env::var_os("OZMAOS_WINDOWS_TEST_LAUNCH_ROOT") {
+            return Arc::new(
+                TrustedLaunchRoot::open(path).expect("validate protected Windows launch root"),
+            );
+        }
+
+        // Local/Wine-only fixture fallback. Hosted Windows tests always
+        // supply a SYSTEM-owned root and exercise the production ACL path.
+        let source = std::env::current_exe().expect("current test executable");
+        let path = std::env::temp_dir().join(format!("ozmaos-launch-test-{}", std::process::id()));
+        std::fs::create_dir_all(&path).expect("create local fixture root");
+        let image = path.join(source.file_name().expect("test executable name"));
+        if !image.exists() {
+            std::fs::copy(&source, &image).expect("copy test executable to fixture root");
+        }
+        let handle = open_directory_component(&path).expect("open local fixture root");
+        let final_path = final_path_for_handle(handle.0).expect("resolve local fixture root");
+        assert!(same_windows_path(&path, &final_path));
+        Arc::new(TrustedLaunchRoot {
+            path: final_path,
+            _components: vec![handle],
+            test_only_untrusted: true,
+        })
+    })
+    .clone()
 }
 
 fn make_command_line(image: &PathBuf, args: &[OsString]) -> Vec<u16> {
@@ -2234,6 +3024,139 @@ fn map_win32_error(error: u32) -> BrokerFault {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(crate) fn trusted_fixture_root() -> Arc<TrustedLaunchRoot> {
+        configured_test_launch_root()
+    }
+
+    fn test_registry(
+        entries: impl IntoIterator<Item = (String, NativeProcessLaunch)>,
+    ) -> NativeProcessLaunchRegistry {
+        NativeProcessLaunchRegistry::with_trusted_root(trusted_fixture_root(), entries)
+    }
+
+    #[test]
+    fn launch_token_privilege_policy_allows_only_ordinary_user_privileges() {
+        const ENABLED: u32 = windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED;
+        for luid in [21, 23, 33, 34] {
+            assert!(validate_launch_token_privileges(false, &[(luid, 0, ENABLED)]).is_ok());
+            assert!(validate_launch_token_privileges(false, &[(luid, 0, 0)]).is_ok());
+        }
+        assert_eq!(
+            validate_launch_token_privileges(false, &[(18, 0, 0)]),
+            Err(BrokerFault::Denied),
+            "disabled SeRestorePrivilege can still be enabled by the child"
+        );
+        assert!(validate_launch_token_privileges(
+            false,
+            &[(18, 0, windows_sys::Win32::Security::SE_PRIVILEGE_REMOVED)]
+        )
+        .is_ok());
+        assert!(validate_launch_token_privileges(
+            false,
+            &[(
+                0xffff,
+                1,
+                windows_sys::Win32::Security::SE_PRIVILEGE_REMOVED
+            )]
+        )
+        .is_ok());
+        for (low, high) in [
+            (9, 0),  // SeTakeOwnershipPrivilege
+            (18, 0), // SeRestorePrivilege
+            (19, 0), // SeShutdownPrivilege can shut down the host
+            (23, 1), // Unknown LUID sharing the low part of SeChangeNotifyPrivilege
+            (24, 0), // Unlisted privilege
+            (0xffff, 0),
+        ] {
+            assert_eq!(
+                validate_launch_token_privileges(false, &[(low, high, ENABLED)]),
+                Err(BrokerFault::Denied),
+                "unlisted privilege LUID ({low}, {high}) was accepted"
+            );
+        }
+        assert_eq!(
+            validate_launch_token_privileges(true, &[]),
+            Err(BrokerFault::Denied)
+        );
+    }
+
+    #[test]
+    fn hosted_standard_user_token_has_no_privileged_launch_rights() {
+        if std::env::var_os("OZMAOS_WINDOWS_REQUIRE_SECURITY_FIXTURES").is_none() {
+            eprintln!("native standard-user token assertion skipped outside hosted Windows CI");
+            return;
+        }
+        let mut process_token = null_mut();
+        assert_ne!(
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut process_token) },
+            0,
+            "query hosted standard-user token"
+        );
+        let process_token = OwnedHandle(process_token);
+        let information = token_information(process_token.0, TokenPrivileges)
+            .expect("read hosted standard-user privileges");
+        let privilege_offset = std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges);
+        assert!(information.byte_len >= privilege_offset);
+        let token_privileges = unsafe { &*information.words.as_ptr().cast::<TOKEN_PRIVILEGES>() };
+        let count = token_privileges.PrivilegeCount as usize;
+        let required = count
+            .checked_mul(size_of::<LUID_AND_ATTRIBUTES>())
+            .and_then(|bytes| privilege_offset.checked_add(bytes))
+            .expect("host token privilege list size");
+        assert!(required <= information.byte_len);
+        let records =
+            unsafe { std::slice::from_raw_parts(token_privileges.Privileges.as_ptr(), count) }
+                .iter()
+                .map(|privilege| {
+                    (
+                        privilege.Luid.LowPart,
+                        privilege.Luid.HighPart,
+                        privilege.Attributes,
+                    )
+                })
+                .collect::<Vec<_>>();
+        eprintln!("native standard-user token privileges (LUID, attributes): {records:?}");
+        assert_eq!(
+            validate_launch_token_privileges(false, &records),
+            Ok(()),
+            "the native helper account has privileges outside the documented allowlist"
+        );
+        drop(reject_privileged_inherited_token().expect("validate non-admin launch token"));
+    }
+
+    fn writable_launch_fixture() -> (Arc<TrustedLaunchRoot>, NativeProcessLaunch) {
+        let source = std::env::current_exe().expect("current test executable");
+        let base = std::env::temp_dir().join(format!(
+            "ozmaos-writable-launch-{}-{}-{}",
+            std::process::id(),
+            NEXT_DATABASE.fetch_add(1, Ordering::SeqCst),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let binary = base.join("bin");
+        std::fs::create_dir_all(&binary).expect("create writable launch fixture");
+        let image = binary.join(source.file_name().expect("test executable name"));
+        std::fs::copy(source, &image).expect("copy launch fixture image");
+        let handle = open_directory_component(&base).expect("open writable fixture root");
+        let path = final_path_for_handle(handle.0).expect("resolve writable fixture root");
+        drop(handle);
+        let root = Arc::new(TrustedLaunchRoot {
+            path,
+            _components: Vec::new(),
+            test_only_untrusted: true,
+        });
+        let launch = NativeProcessLaunch {
+            image,
+            arguments: Vec::new(),
+            working_directory: None,
+            resource_limits: WindowsJobResourceLimits::default(),
+        };
+        (root, launch)
+    }
 
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 
@@ -2354,8 +3277,13 @@ mod tests {
     }
 
     fn fixture_launch(test_name: &str) -> NativeProcessLaunch {
+        let source = std::env::current_exe().unwrap();
+        let root = trusted_fixture_root();
+        let image = root
+            .path()
+            .join(source.file_name().expect("test executable name"));
         NativeProcessLaunch {
-            image: std::env::current_exe().unwrap(),
+            image,
             arguments: vec![
                 OsString::from("--exact"),
                 OsString::from(format!("workload_process::tests::{test_name}")),
@@ -2443,7 +3371,7 @@ mod tests {
         launch.image = PathBuf::from("missing-image-for-invalid-resource-policy.exe");
         launch.resource_limits.active_process_limit = 0;
         let digest = "a".repeat(64);
-        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let registry = test_registry([(digest.clone(), launch)]);
         let mut manager = WindowsWorkloadProcessManager::new(registry);
         let session = test_session("owner-invalid-limits", "app-invalid-limits", "session");
         let request = WorkloadSubmitRequest {
@@ -2470,10 +3398,285 @@ mod tests {
     }
 
     #[test]
+    fn launch_registry_without_configured_root_denies_before_image_verification() {
+        let launch = long_running_launch();
+        let digest = digest_path(&launch.image);
+        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
+            digest.clone(),
+            launch,
+        )]));
+        let session = test_session("owner-no-root", "app-no-root", "session-no-root");
+        let request = WorkloadSubmitRequest {
+            workload_id: "no-root".to_owned(),
+            expected_store_revision: 0,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: digest,
+        };
+
+        assert_eq!(
+            manager.submit(&session, "no-root-request", &request),
+            Err(BrokerFault::Unavailable)
+        );
+        assert_eq!(manager.image_verification_attempts_for_test(), 0);
+        assert_eq!(manager.launch_count_for_test(), 0);
+    }
+
+    #[test]
+    fn configured_launch_root_rejects_untrusted_user_owned_directory() {
+        let path = std::env::temp_dir().join(format!(
+            "ozmaos-untrusted-launch-root-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(matches!(
+            TrustedLaunchRoot::open(&path),
+            Err(BrokerFault::Denied)
+        ));
+    }
+
+    #[test]
+    fn configured_launch_root_rejects_mutation_acl_grants() {
+        let Some(path) = std::env::var_os("OZMAOS_WINDOWS_TEST_UNSAFE_LAUNCH_ROOT") else {
+            eprintln!("unsafe launch-root ACL fixture unavailable; native ACL case skipped");
+            return;
+        };
+        assert!(matches!(
+            TrustedLaunchRoot::open(path),
+            Err(BrokerFault::Denied)
+        ));
+    }
+
+    #[test]
+    fn configured_launch_root_rejects_hosted_reparse_fixture() {
+        let Some(path) = std::env::var_os("OZMAOS_WINDOWS_TEST_REPARSE_LAUNCH_ROOT") else {
+            if std::env::var_os("OZMAOS_WINDOWS_REQUIRE_SECURITY_FIXTURES").is_some() {
+                panic!("native Windows test requires the junction launch-root fixture");
+            }
+            eprintln!("junction launch-root fixture unavailable; local/Wine case skipped");
+            return;
+        };
+        let path = PathBuf::from(path);
+        let handle = open_directory_component(&path).expect("open junction without following it");
+        let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        assert_ne!(
+            unsafe { GetFileInformationByHandle(handle.0, &mut information) },
+            0
+        );
+        assert_ne!(
+            information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT,
+            0,
+            "host fixture is not a reparse point"
+        );
+        assert!(matches!(
+            TrustedLaunchRoot::open(path),
+            Err(BrokerFault::Denied)
+        ));
+    }
+
+    #[test]
+    fn launch_root_acl_rejects_broad_write_grants() {
+        let sddl: Vec<u16> = "D:P(A;;FA;;;WD)".encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                crate::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    crate::SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let _descriptor = crate::SecurityDescriptorAllocation(descriptor.cast());
+        let mut present = 0;
+        let mut dacl = null_mut();
+        let mut defaulted = 0;
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+            },
+            0
+        );
+        assert_ne!(present, 0);
+        assert_eq!(
+            validate_no_untrusted_mutation_aces(dacl, true, true),
+            Err(BrokerFault::Denied)
+        );
+    }
+
+    #[test]
+    fn launch_root_acl_rejects_object_callback_and_other_ace_forms() {
+        for ace_type in 2u8..=17 {
+            let sddl: Vec<u16> = "D:P(A;;FA;;;WD)".encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = null_mut();
+            assert_ne!(
+                unsafe {
+                    crate::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        crate::SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            let _descriptor = crate::SecurityDescriptorAllocation(descriptor.cast());
+            let mut present = 0;
+            let mut dacl = null_mut();
+            let mut defaulted = 0;
+            assert_ne!(
+                unsafe {
+                    GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+                },
+                0
+            );
+            assert_ne!(present, 0);
+            let mut raw = null_mut();
+            assert_ne!(unsafe { GetAce(dacl, 0, &mut raw) }, 0);
+            assert!(!raw.is_null());
+            unsafe { (*raw.cast::<ACE_HEADER>()).AceType = ace_type };
+            assert_eq!(
+                validate_no_untrusted_mutation_aces(dacl, true, true),
+                Err(BrokerFault::Denied),
+                "ACE form {ace_type} was accepted without decoding"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_ordinal_path_comparison_handles_unicode_and_component_boundaries() {
+        let root = Path::new(r"\\?\C:\OzmaOS\Café");
+        let ordinary_image = Path::new(r"c:\ozmaos\CAFÉ\bin\app.exe");
+        assert!(same_windows_path(
+            Path::new(r"\\?\C:\OzmaOS\Café\bin\app.exe"),
+            Path::new(r"c:\ozmaos\CAFÉ\bin\app.exe")
+        ));
+        assert!(path_is_within_root(root, ordinary_image));
+        assert_eq!(
+            windows_path_relative(root, ordinary_image),
+            Some("bin\\app.exe".encode_utf16().collect())
+        );
+        assert!(!path_is_within_root(
+            root,
+            Path::new(r"C:\OzmaOS\Café-escape\app.exe")
+        ));
+        assert!(!path_is_within_root(
+            root,
+            Path::new(r"C:\OzmaOS\Cafe\app.exe")
+        ));
+    }
+
+    #[test]
+    fn launch_root_component_open_rejects_directory_reparse_points() {
+        let base = std::env::temp_dir().join(format!("ozmaos-reparse-test-{}", std::process::id()));
+        let target = base.join("target");
+        let link = base.join("link");
+        std::fs::create_dir_all(&target).unwrap();
+        let target_wide = target
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let link_wide = link
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        let created = unsafe {
+            CreateSymbolicLinkW(
+                link_wide.as_ptr(),
+                target_wide.as_ptr(),
+                SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+            )
+        };
+        if created == 0 {
+            eprintln!("directory symlink creation unavailable; reparse test skipped");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let handle = match open_directory_component(&link) {
+            Ok(handle) => handle,
+            Err(_) => {
+                eprintln!("directory reparse handles unavailable; reparse test skipped");
+                let _ = std::fs::remove_dir_all(&base);
+                return;
+            }
+        };
+        assert_eq!(
+            validate_directory_handle(handle.0, true, false),
+            Err(BrokerFault::Denied)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn verified_image_and_parent_handles_block_replacement_until_dropped() {
+        let (root, launch) = writable_launch_fixture();
+        let digest = digest_path(&launch.image);
+        let renamed = launch.image.with_extension("replacement.exe");
+        let parent = launch.image.parent().unwrap().to_path_buf();
+        let renamed_parent = parent.with_file_name("bin-replacement");
+        let verified = verify_image_digest(&root, &launch, &digest, None).unwrap();
+
+        assert!(
+            std::fs::rename(&launch.image, &renamed).is_err(),
+            "verified launch image was replaceable while its handles were held"
+        );
+        match std::fs::rename(&parent, &renamed_parent) {
+            Err(_) => {}
+            Ok(()) if std::env::var_os("OZMAOS_WINDOWS_REQUIRE_SECURITY_FIXTURES").is_some() => {
+                panic!("verified image parent was replaceable while its handles were held");
+            }
+            Ok(()) => {
+                eprintln!("Wine allowed directory rename despite the held handle; native case required in CI");
+                std::fs::rename(&renamed_parent, &parent)
+                    .expect("restore directory after unsupported Wine rename behavior");
+            }
+        }
+        drop(verified);
+        std::fs::rename(&launch.image, &renamed)
+            .expect("image replacement should be possible after launch guards close");
+        std::fs::rename(&parent, &renamed_parent)
+            .expect("parent replacement should be possible after launch guards close");
+        let fixture_root = renamed_parent.parent().expect("fixture root");
+        let _ = std::fs::remove_dir_all(fixture_root);
+    }
+
+    #[test]
+    fn launch_image_outside_configured_root_is_denied_before_launch() {
+        let mut launch = long_running_launch();
+        launch.image = PathBuf::from(
+            std::env::var_os("SystemRoot")
+                .expect("Windows SystemRoot")
+                .to_string_lossy()
+                .to_string(),
+        )
+        .join("System32")
+        .join("ping.exe");
+        let digest = digest_path(&launch.image);
+        let mut manager =
+            WindowsWorkloadProcessManager::new(test_registry([(digest.clone(), launch)]));
+        let session = test_session("owner-outside-root", "app-outside-root", "session");
+        let request = WorkloadSubmitRequest {
+            workload_id: "outside-root".to_owned(),
+            expected_store_revision: 0,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: digest,
+        };
+
+        assert_eq!(
+            manager.submit(&session, "outside-root-request", &request),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(manager.launch_count_for_test(), 0);
+    }
+
+    #[test]
     fn launch_is_bound_replay_safe_and_stopped_before_commit() {
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
-        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let registry = test_registry([(digest.clone(), launch)]);
         let mut manager = WindowsWorkloadProcessManager::new(registry);
         let session = test_session("owner-a", "app-a", "session-a");
         let submit = WorkloadSubmitRequest {
@@ -2545,7 +3748,7 @@ mod tests {
         let database = TestDatabase::new();
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
-        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let registry = test_registry([(digest.clone(), launch)]);
         let session = test_session("owner-db", "app-db", "session-db");
         let submit = WorkloadSubmitRequest {
             workload_id: "durable-workload".to_owned(),
@@ -2654,7 +3857,7 @@ mod tests {
         let database = TestDatabase::new();
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
-        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let registry = test_registry([(digest.clone(), launch)]);
         let session = test_session("owner-cut-resume", "app-cut-resume", "session-cut-resume");
         let request = WorkloadSubmitRequest {
             workload_id: "commit-before-resume".to_owned(),
@@ -2701,7 +3904,7 @@ mod tests {
         let digest = digest_path(&launch.image);
         let mut manager = WindowsWorkloadProcessManager::open_sqlite(
             &database.path,
-            NativeProcessLaunchRegistry::new([(digest.clone(), launch)]),
+            test_registry([(digest.clone(), launch)]),
         )
         .unwrap();
         let session = test_session(
@@ -2775,7 +3978,7 @@ mod tests {
         let digest = digest_path(&launch.image);
         let mut manager = WindowsWorkloadProcessManager::open_sqlite(
             &database.path,
-            NativeProcessLaunchRegistry::new([(digest.clone(), launch)]),
+            test_registry([(digest.clone(), launch)]),
         )
         .unwrap();
         let journal = manager.journal.as_ref().unwrap().clone();
@@ -2824,7 +4027,7 @@ mod tests {
         let digest = digest_path(&launch.image);
         let mut manager = WindowsWorkloadProcessManager::open_sqlite(
             &database.path,
-            NativeProcessLaunchRegistry::new([(digest.clone(), launch)]),
+            test_registry([(digest.clone(), launch)]),
         )
         .unwrap();
         let session = test_session("owner-stop-cut", "app-stop-cut", "session-stop-cut");
@@ -2886,7 +4089,7 @@ mod tests {
         let digest = digest_path(&launch.image);
         let mut manager = WindowsWorkloadProcessManager::open_sqlite(
             &database.path,
-            NativeProcessLaunchRegistry::new([(digest.clone(), launch)]),
+            test_registry([(digest.clone(), launch)]),
         )
         .unwrap();
         let session = test_session("owner-corrupt", "app-corrupt", "session-corrupt");
@@ -2953,7 +4156,7 @@ mod tests {
     #[test]
     fn wrong_registry_digest_is_denied_before_process_recording() {
         let launch = long_running_launch();
-        let registry = NativeProcessLaunchRegistry::new([("0".repeat(64), launch)]);
+        let registry = test_registry([("0".repeat(64), launch)]);
         let mut manager = WindowsWorkloadProcessManager::new(registry);
         let session = test_session("owner-a", "app-a", "session-a");
         let request = WorkloadSubmitRequest {
@@ -2983,7 +4186,7 @@ mod tests {
         }
         let launch = fixture_launch("natural_exit_child_fixture");
         let digest = digest_path(&launch.image);
-        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let registry = test_registry([(digest.clone(), launch)]);
         let mut manager = WindowsWorkloadProcessManager::new(registry);
         let session = test_session("owner-a", "app-a", "session-a");
         manager
@@ -3022,7 +4225,7 @@ mod tests {
         let mut launch = fixture_launch("active_process_limit_child_fixture");
         launch.resource_limits.active_process_limit = 1;
         let digest = digest_path(&launch.image);
-        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let registry = test_registry([(digest.clone(), launch)]);
         let mut manager = WindowsWorkloadProcessManager::new(registry);
         let session = test_session("owner-process-limit", "app-process-limit", "session");
         manager
@@ -3070,7 +4273,7 @@ mod tests {
         let mut launch = fixture_launch("cpu_hard_cap_child_fixture");
         launch.resource_limits.cpu_rate_basis_points = cpu_rate_basis_points;
         let digest = digest_path(&launch.image);
-        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let registry = test_registry([(digest.clone(), launch)]);
         let mut manager = WindowsWorkloadProcessManager::new(registry);
         let session = test_session("owner-cpu-limit", "app-cpu-limit", "session-cpu-limit");
         manager
@@ -3190,7 +4393,7 @@ mod tests {
         launch.resource_limits.cpu_rate_basis_points = 10_000;
         launch.resource_limits.job_memory_limit_bytes = WindowsJobResourceLimits::MIN_MEMORY_BYTES;
         let digest = digest_path(&launch.image);
-        let registry = NativeProcessLaunchRegistry::new([(digest.clone(), launch)]);
+        let registry = test_registry([(digest.clone(), launch)]);
         let mut manager = WindowsWorkloadProcessManager::new(registry);
         let session = test_session(
             "owner-memory-limit",
@@ -3270,10 +4473,8 @@ mod tests {
     fn blocked_submit_does_not_block_unrelated_get_and_retry_is_single_launch() {
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
-        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
-            digest.clone(),
-            launch,
-        )]));
+        let mut manager =
+            WindowsWorkloadProcessManager::new(test_registry([(digest.clone(), launch)]));
         let session = test_session(
             "owner-concurrency",
             "app-concurrency",
@@ -3364,10 +4565,8 @@ mod tests {
     fn concurrent_memory_submits_compare_and_swap_store_revision() {
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
-        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
-            digest.clone(),
-            launch,
-        )]));
+        let mut manager =
+            WindowsWorkloadProcessManager::new(test_registry([(digest.clone(), launch)]));
         let session = test_session("owner-cas", "app-cas", "session-cas");
         manager
             .submit(
@@ -3424,10 +4623,8 @@ mod tests {
     fn stop_after_submit_commit_preserves_submit_response_revision_on_replay() {
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
-        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
-            digest.clone(),
-            launch,
-        )]));
+        let mut manager =
+            WindowsWorkloadProcessManager::new(test_registry([(digest.clone(), launch)]));
         let session = test_session("owner-revision", "app-revision", "session-revision");
         manager
             .submit(
@@ -3495,10 +4692,8 @@ mod tests {
     fn blocked_stop_does_not_block_unrelated_get_and_exposes_stopping() {
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
-        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
-            digest.clone(),
-            launch,
-        )]));
+        let mut manager =
+            WindowsWorkloadProcessManager::new(test_registry([(digest.clone(), launch)]));
         let session = test_session(
             "owner-stop-concurrency",
             "app-stop-concurrency",
@@ -3575,10 +4770,7 @@ mod tests {
     #[test]
     fn duplicate_registry_digests_are_denied() {
         let launch = long_running_launch();
-        let duplicate = NativeProcessLaunchRegistry::new([
-            ("a".repeat(64), launch.clone()),
-            ("a".repeat(64), launch),
-        ]);
+        let duplicate = test_registry([("a".repeat(64), launch.clone()), ("a".repeat(64), launch)]);
         assert!(!duplicate.entries.contains_key(&"a".repeat(64)));
         assert!(duplicate.ambiguous_digests.contains(&"a".repeat(64)));
     }

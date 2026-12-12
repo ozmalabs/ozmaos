@@ -91,6 +91,32 @@ pass locally; native enforcement results are pending hosted Windows CI. Job
 memory limit is commit charge, not RSS or physical resident memory. Production
 launcher authority remains open, so 2C.5 is still in progress.
 
+The current 2C.5 launch-authority increment adds a configured `TrustedLaunchRoot`
+and fails closed when a registry has no root. It accepts only an unprivileged
+inherited token with the ordinary Windows user privileges `SeUndock` (21),
+`SeChangeNotify` (23), `SeIncreaseWorkingSet` (33), and `SeTimeZone` (34).
+These do not bypass the launch-root ACL or grant token, backup, restore, or
+process-control authority. `SeShutdown` is excluded because it permits host
+shutdown. Other present privileges are rejected, including disabled ones that
+the child could enable. It verifies
+SYSTEM/TrustedInstaller ownership, a protected root DACL, effective mutation
+denial, and absence of untrusted write-capable ACEs. DACL parsing accepts only
+standard allow/deny ACEs and rejects object, callback, audit, mandatory-label
+and unknown ACE forms. It
+rejects non-local roots, reparse components, and image or working-directory
+paths outside the root; UTF-16 ordinal comparison checks canonical Windows
+paths. Root ancestors, image parents, working directories, and verified image
+handles remain open through `CreateProcessW`. Tests now cover no-root denial,
+unsafe roots, outside-root images, Unicode/component boundaries, reparse
+denial, and image/parent replacement while handles are held. Windows GNU
+compilation and test-harness compilation pass, focused privilege-policy and
+DACL-form tests pass under Wine, and the full local `scripts/check.sh` passes.
+Wine allows a parent rename and skips native ACL/reparse fixtures; hosted Windows
+under the temporary standard identity must prove those cases. The host crate
+still lacks a composed Windows service that configures the root, and recovery,
+durable OzmaFS, and service lifecycle remain open. These results do not close
+2C.5 or 2C.
+
 1. Reserve the scoped request and revisions under a short lock. Serialize
    conflicting work per workload and expose starting or stopping observations.
 2. Verify and launch or stop outside the global lock with a bounded deadline.

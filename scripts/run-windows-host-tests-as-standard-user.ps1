@@ -74,6 +74,8 @@ if ([string]::IsNullOrWhiteSpace($protectedParent) -or !(Test-Path -LiteralPath 
 }
 $accountRoot = Join-Path $protectedParent "OzmaOSWindowsHost-$suffix"
 $binaryRoot = Join-Path $accountRoot 'bin'
+$unsafeBinaryRoot = Join-Path $accountRoot 'unsafe-bin'
+$reparseBinaryRoot = Join-Path $accountRoot 'junction-bin'
 $workRoot = Join-Path $accountRoot 'work'
 $rootRenamed = "$accountRoot.renamed"
 $rootWriteProbe = Join-Path $accountRoot 'write-probe.txt'
@@ -146,8 +148,17 @@ try {
 
         New-Item -ItemType Directory -Path $accountRoot -Force | Out-Null
         Set-Acl -LiteralPath $accountRoot -AclObject (New-RestrictedAcl $true $userSid $false)
-        New-Item -ItemType Directory -Path $binaryRoot, $workRoot -Force | Out-Null
+        New-Item -ItemType Directory -Path $binaryRoot, $unsafeBinaryRoot, $workRoot -Force | Out-Null
+        $junctionOutput = @(& $env:ComSpec /d /c "mklink /J `"$reparseBinaryRoot`" `"$binaryRoot`"" 2>&1)
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $reparseBinaryRoot -PathType Container)) {
+            throw "Failed to create the native launch-root junction fixture: $($junctionOutput -join ' ')"
+        }
+        $junctionItem = Get-Item -LiteralPath $reparseBinaryRoot -Force
+        if (($junctionItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0) {
+            throw 'The native launch-root junction fixture is not marked as a reparse point.'
+        }
         Set-Acl -LiteralPath $binaryRoot -AclObject (New-RestrictedAcl $true $userSid $false)
+        Set-Acl -LiteralPath $unsafeBinaryRoot -AclObject (New-RestrictedAcl $true $userSid $true)
         Set-Acl -LiteralPath $workRoot -AclObject (New-RestrictedAcl $true $userSid $true)
         $isolatedBinary = Join-Path $binaryRoot (Split-Path -Leaf $testBinary)
         Copy-Item -LiteralPath $testBinary -Destination $isolatedBinary
@@ -170,6 +181,8 @@ param(
     [Parameter(Mandatory = $true)][string]$TestBinary,
     [Parameter(Mandatory = $true)][string]$ExpectedUserSid,
     [Parameter(Mandatory = $true)][string]$LaunchRoot,
+    [Parameter(Mandatory = $true)][string]$UnsafeLaunchRoot,
+    [Parameter(Mandatory = $true)][string]$ReparseLaunchRoot,
     [Parameter(Mandatory = $true)][string]$ProtectedRoot,
     [Parameter(Mandatory = $true)][string]$WriteProbe
 )
@@ -222,11 +235,9 @@ if (Test-Path -LiteralPath "$ProtectedRoot.renamed") {
     Write-Error 'The temporary test identity can rename entries in RUNNER_TEMP.'
     exit 95
 }
-$profileRoot = $env:USERPROFILE
-if ([string]::IsNullOrWhiteSpace($profileRoot) -or !(Test-Path -LiteralPath $profileRoot -PathType Container)) {
-    Write-Error 'The loaded temporary-user profile is unavailable.'
-    exit 98
-}
+$profileRoot = Join-Path (Split-Path -Parent $PSCommandPath) 'profile'
+New-Item -ItemType Directory -Path $profileRoot -Force | Out-Null
+$env:USERPROFILE = $profileRoot
 $profileTemp = Join-Path $profileRoot 'AppData\Local\Temp'
 New-Item -ItemType Directory -Path $profileTemp -Force | Out-Null
 $env:TEMP = $profileTemp
@@ -234,8 +245,13 @@ $env:TMP = $profileTemp
 Write-Output "Test profile: $profileRoot"
 Write-Output "Test temp directory: $profileTemp"
 $env:OZMAOS_WINDOWS_TEST_LAUNCH_ROOT = $LaunchRoot
+$env:OZMAOS_WINDOWS_TEST_UNSAFE_LAUNCH_ROOT = $UnsafeLaunchRoot
+$env:OZMAOS_WINDOWS_TEST_REPARSE_LAUNCH_ROOT = $ReparseLaunchRoot
+$env:OZMAOS_WINDOWS_REQUIRE_SECURITY_FIXTURES = '1'
 $env:OZMAOS_WINDOWS_TEST_PING_IMAGE = Join-Path $LaunchRoot 'ping.exe'
 Write-Output "OZMAOS_WINDOWS_TEST_LAUNCH_ROOT=$LaunchRoot"
+Write-Output "OZMAOS_WINDOWS_TEST_UNSAFE_LAUNCH_ROOT=$UnsafeLaunchRoot"
+Write-Output "OZMAOS_WINDOWS_TEST_REPARSE_LAUNCH_ROOT=$ReparseLaunchRoot"
 Write-Output "OZMAOS_WINDOWS_TEST_PING_IMAGE=$env:OZMAOS_WINDOWS_TEST_PING_IMAGE"
 & $TestBinary --nocapture
 $testExitCode = $LASTEXITCODE
@@ -243,7 +259,7 @@ exit $testExitCode
 '@ | Set-Content -LiteralPath $wrapperPath -Encoding utf8
 
         $pwshPath = (Get-Process -Id $PID).Path
-        $arguments = "-NoLogo -NoProfile -File `"$wrapperPath`" -TestBinary `"$isolatedBinary`" -ExpectedUserSid `"$($userSid.Value)`" -LaunchRoot `"$binaryRoot`" -ProtectedRoot `"$accountRoot`" -WriteProbe `"$rootWriteProbe`""
+        $arguments = "-NoLogo -NoProfile -File `"$wrapperPath`" -TestBinary `"$isolatedBinary`" -ExpectedUserSid `"$($userSid.Value)`" -LaunchRoot `"$binaryRoot`" -UnsafeLaunchRoot `"$unsafeBinaryRoot`" -ReparseLaunchRoot `"$reparseBinaryRoot`" -ProtectedRoot `"$accountRoot`" -WriteProbe `"$rootWriteProbe`""
         $process = Start-Process `
             -FilePath $pwshPath `
             -ArgumentList $arguments `

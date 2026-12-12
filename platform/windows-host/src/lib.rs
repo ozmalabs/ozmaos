@@ -84,7 +84,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 pub use workload_process::{
-    NativeProcessLaunch, NativeProcessLaunchRegistry, WindowsJobResourceLimits,
+    NativeProcessLaunch, NativeProcessLaunchRegistry, TrustedLaunchRoot, WindowsJobResourceLimits,
     WindowsWorkloadProcessManager,
 };
 
@@ -2374,12 +2374,18 @@ mod sqlite_private_settings_tests {
     }
 
     fn development_ping_launch() -> (NativeProcessLaunch, String) {
+        let launch_root = workload_process::configured_test_launch_root();
         let image = std::env::var_os("OZMAOS_WINDOWS_TEST_PING_IMAGE")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let system_root = std::env::var_os("SystemRoot").expect("Windows SystemRoot");
-                PathBuf::from(system_root).join("System32").join("ping.exe")
-            });
+            .unwrap_or_else(|| launch_root.path().join("ping.exe"));
+        if !image.exists() {
+            let system_root = std::env::var_os("SystemRoot").expect("Windows SystemRoot");
+            fs::copy(
+                PathBuf::from(system_root).join("System32").join("ping.exe"),
+                &image,
+            )
+            .expect("copy ping.exe into trusted test fixture root");
+        }
         let digest = Sha256::digest(fs::read(&image).expect("read trusted ping fixture"));
         let digest = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         (
@@ -3260,10 +3266,11 @@ mod sqlite_private_settings_tests {
     fn signed_named_pipe_workload_submit_get_stop_uses_host_owned_launch_record() {
         let database = TestDatabase::new();
         let (launch, digest) = development_ping_launch();
-        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([(
-            digest.clone(),
-            launch,
-        )]));
+        let registry = NativeProcessLaunchRegistry::with_trusted_root(
+            workload_process::configured_test_launch_root(),
+            [(digest.clone(), launch)],
+        );
+        let mut manager = WindowsWorkloadProcessManager::new(registry);
         let authorized = workload_lifecycle_session()
             .with_allowed_workload_artifact_digests([digest.clone()])
             .unwrap();
@@ -3347,10 +3354,14 @@ mod sqlite_private_settings_tests {
             working_directory: None,
             resource_limits: WindowsJobResourceLimits::default(),
         };
-        let mut manager = WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::new([
-            (digest.clone(), launch),
-            (ungranted_digest.clone(), ungranted_launch),
-        ]));
+        let registry = NativeProcessLaunchRegistry::with_trusted_root(
+            workload_process::configured_test_launch_root(),
+            [
+                (digest.clone(), launch),
+                (ungranted_digest.clone(), ungranted_launch),
+            ],
+        );
+        let mut manager = WindowsWorkloadProcessManager::new(registry);
         let base = workload_lifecycle_session()
             .with_allowed_workload_artifact_digests([digest.clone()])
             .unwrap();

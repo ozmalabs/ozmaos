@@ -223,6 +223,31 @@ for this increment are pending. Job memory is commit charge rather than RSS;
 production launch authority remains open. This does not complete 2C.5 or change
 the gate status.
 
+The next 2C.5 increment adds an explicit `TrustedLaunchRoot`; registries without
+one deny workload launch before image verification. Root construction requires
+an unprivileged inherited token containing only the ordinary Windows user
+privileges `SeUndock` (21), `SeChangeNotify` (23), `SeIncreaseWorkingSet` (33),
+and `SeTimeZone` (34). These do not bypass the launch-root ACL or grant token,
+backup, restore, or process-control authority. `SeShutdown` is excluded because
+it permits host shutdown. Removed privileges are absent and accepted; unknown
+present privileges are rejected regardless of enabled state. The root must have a
+SYSTEM- or TrustedInstaller-owned protected DACL, no effective mutation rights
+for the service identity, and no untrusted write-capable ACEs. DACL validation
+decodes only standard allow/deny ACEs and rejects object, callback, audit,
+mandatory-label and unknown ACE forms. It opens and validates each local drive path component,
+rejects reparse points, checks final paths with Win32 ordinal UTF-16 comparison,
+and retains ancestor, image-parent, working-directory, and image handles
+through `CreateProcessW`. Tests cover missing roots, untrusted and unsafe roots,
+outside-root images, reparse roots, Unicode and component-boundary checks, and
+image/parent replacement while handles remain open. The Windows GNU test
+harness compiles, focused privilege-policy and DACL-form tests pass under Wine,
+and the full local `scripts/check.sh` passes. Wine permits
+the parent-directory rename and cannot exercise the hosted ACL/reparse fixture;
+the standard-user native Windows run is required for those results. The host
+crate still has no composed Windows service that configures this root, and
+2C.5 recovery, 2C.6 durable OzmaFS, and 2C.7 service lifecycle remain open.
+This is development evidence and does not change 2C status.
+
 1. **Finish and record current pipeline runs.** Local `scripts/check.sh` passes
    with the target-neutral broker and settings crates, mesh
    observation-to-admission path and enrollment-to-membership bridge, bounded
