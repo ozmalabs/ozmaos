@@ -845,6 +845,46 @@ fn has_restriction_probe_sid(token: HANDLE, expected_sid: &[u8]) -> Result<bool,
     has_restricting_sid_bytes(token, expected_sid)
 }
 
+#[cfg(debug_assertions)]
+fn restriction_sid_summary(token: HANDLE) -> Result<String, BrokerFault> {
+    let restricted = token_information(token, TokenRestrictedSids)?;
+    if restricted.byte_len < std::mem::offset_of!(TOKEN_GROUPS, Groups) {
+        return Err(BrokerFault::Denied);
+    }
+    let count = unsafe { *(restricted.words.as_ptr().cast::<u32>()) } as usize;
+    let bytes = count
+        .checked_mul(size_of::<SID_AND_ATTRIBUTES>())
+        .and_then(|length| std::mem::offset_of!(TOKEN_GROUPS, Groups).checked_add(length))
+        .ok_or(BrokerFault::Denied)?;
+    if bytes > restricted.byte_len || count > 4096 {
+        return Err(BrokerFault::Denied);
+    }
+    let first = unsafe {
+        restricted
+            .words
+            .as_ptr()
+            .cast::<u8>()
+            .add(std::mem::offset_of!(TOKEN_GROUPS, Groups))
+    };
+    let mut entries = Vec::with_capacity(count);
+    for index in 0..count {
+        let entry = unsafe {
+            &*first
+                .add(index * size_of::<SID_AND_ATTRIBUTES>())
+                .cast::<SID_AND_ATTRIBUTES>()
+        };
+        if entry.Sid.is_null() || unsafe { IsValidSid(entry.Sid) } == 0 {
+            return Err(BrokerFault::Denied);
+        }
+        let sid = copied_sid(entry.Sid)?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        entries.push(format!("{sid}:{:#010x}", entry.Attributes));
+    }
+    Ok(entries.join(","))
+}
+
 fn has_restricting_sid_bytes(token: HANDLE, expected_sid: &[u8]) -> Result<bool, BrokerFault> {
     let restricted = token_information(token, TokenRestrictedSids)?;
     if restricted.byte_len < std::mem::offset_of!(TOKEN_GROUPS, Groups) {
@@ -1369,6 +1409,8 @@ fn create_restriction_probe_token(
     source_primary_token: HANDLE,
     sid: &RestrictionProbeSid,
     expected_private_sid: &WorkloadRestrictingSid,
+    candidate_name: &str,
+    observe: &mut impl FnMut(&str),
 ) -> Result<OwnedHandle, u32> {
     if unsafe { IsValidSid(sid.0.as_ptr().cast_mut().cast()) } == 0 {
         return Err(0);
@@ -1426,6 +1468,12 @@ fn create_restriction_probe_token(
         return Err(unsafe { GetLastError() });
     }
     let restricted_primary = OwnedHandle(restricted_primary);
+    let summary = restriction_sid_summary(restricted_primary.0)
+        .map(|summary| format!("entries={summary}"))
+        .unwrap_or_else(|error| format!("error={error:?}"));
+    observe(&format!(
+        "process:create:system-dll-access:{candidate_name}:candidate-restricted-sids:{summary}"
+    ));
     let private_sid_retained =
         has_expected_restricting_sid(restricted_primary.0, expected_private_sid)
             .map_err(|_| 3_u32)?;
@@ -1497,9 +1545,11 @@ fn observe_restricted_system_dll_access(
         .iter()
         .filter_map(|(name, sid)| {
             match create_restriction_probe_token(
-                target_primary_token,
+                service_primary.0,
                 sid,
                 expected_restricting_sid,
+                name,
+                observe,
             ) {
                 Ok(token) => Some((*name, token)),
                 Err(error) => {

@@ -406,6 +406,16 @@ validator now rejects BUILTIN Users allow ACEs. The next probe tests the standar
 S-1-5-12 Restricted SID with the actual private SID and privilege removals.
 2C remains `in_progress`.
 
+Hosted run `49016546885` on `3e990f5` again did not reach candidate AccessCheck.
+The local probe was still calling `CreateRestrictedToken` on the existing restricted
+token, which omits the added Users and S-1-5-12 SIDs; App Packages returned Win32 87.
+This does not prove candidate SIDs are unusable. Report SHA-256
+`93ea4440eed73adc6ca417498ee9a71203c07aee890ea4dd750ad8935c835f24`; artifact ZIP
+SHA-256 `ae510adabdb8f1e8132f4374ddc89c5546aaf4e4ddc8a211fa4907d8085773eb`. The local
+call site now builds candidates from the original service token with both the
+private SID and production privilege deletions, and records the resulting SID list.
+2C remains `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

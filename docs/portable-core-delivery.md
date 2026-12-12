@@ -447,6 +447,16 @@ SHA-256 `0cc5269791f6f3e3f0279351dbda4f7f0565f29724273f9722c917569fb67fe4`. The 
 validator now rejects BUILTIN Users allow ACEs. A probe now tests S-1-5-12 with the
 private SID and production privilege removals. Keep 2C `in_progress`.
 
+Hosted run `49016546885` on `3e990f5` did not reach candidate AccessCheck. The
+probe was still calling `CreateRestrictedToken` on the existing restricted token,
+which omitted Users and S-1-5-12; App Packages candidates returned Win32 87. This
+does not establish that the SIDs are unusable. Report SHA-256
+`93ea4440eed73adc6ca417498ee9a71203c07aee890ea4dd750ad8935c835f24`; artifact ZIP
+SHA-256 `ae510adabdb8f1e8132f4374ddc89c5546aaf4e4ddc8a211fa4907d8085773eb`. The local
+probe now builds candidates from the original service token with both the private
+SID and production privilege deletions, and logs the restricted SID entries. Keep
+2C `in_progress`.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,
