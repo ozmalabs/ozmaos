@@ -35,7 +35,8 @@ use std::ptr::{null, null_mut};
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, SetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, SetLastError, ERROR_NO_TOKEN, HANDLE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows_sys::Win32::Security::Authorization::{
@@ -89,9 +90,9 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, CreateProcessWithTokenW, GetCurrentProcess, GetCurrentThreadId,
-    OpenProcessToken, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, CreateProcessWithTokenW, GetCurrentProcess, GetCurrentThread,
+    GetCurrentThreadId, OpenProcessToken, OpenThreadToken, ResumeThread, TerminateProcess,
+    WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 #[link(name = "advapi32")]
@@ -3629,8 +3630,30 @@ fn create_contained_suspended(
         let target_type = token_scalar_information(token.handle(), TokenType);
         let target_session = token_scalar_information(token.handle(), TokenSessionId);
         let target_restricted = unsafe { IsTokenRestricted(token.handle()) } != 0;
+        let mut caller_thread_token = null_mut();
+        let caller_thread_token_result = unsafe {
+            OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut caller_thread_token)
+        };
+        let (caller_thread_token_present, caller_thread_seimpersonate) =
+            if caller_thread_token_result != 0 && !caller_thread_token.is_null() {
+                let caller_thread_token = OwnedHandle(caller_thread_token);
+                (
+                    true,
+                    token_privilege_presence_enabled(caller_thread_token.0, 29, 0),
+                )
+            } else {
+                let error = unsafe { GetLastError() };
+                (
+                    false,
+                    if error == ERROR_NO_TOKEN {
+                        caller_privilege
+                    } else {
+                        None
+                    },
+                )
+            };
         observe(&format!(
-            "process:create:token-state:caller-seimpersonate={caller_privilege:?}:caller-seincreasequota={caller_quota_privilege:?}:target-type={target_type:?}:target-session={target_session:?}:target-restricted={target_restricted}"
+            "process:create:token-state:caller-seimpersonate={caller_privilege:?}:caller-thread-token-present={caller_thread_token_present}:caller-effective-seimpersonate={caller_thread_seimpersonate:?}:caller-seincreasequota={caller_quota_privilege:?}:target-type={target_type:?}:target-session={target_session:?}:target-restricted={target_restricted}"
         ));
         if let Err(error) =
             grant_workload_sid_to_inherited_window_objects(&token.restricting_sid, observe)
@@ -3678,6 +3701,16 @@ fn create_contained_suspended(
     if created == 0 {
         let error = unsafe { GetLastError() };
         observe(&format!("process:create:error:win32={error}"));
+        if let Some(token) = root.workload_token.as_ref() {
+            let access = observe_window_object_process_access(
+                token.handle(),
+                &token.restricting_sid,
+                observe,
+            );
+            observe(&format!(
+                "process:create:window-object-access:after-create-failure={access}"
+            ));
+        }
         return Err(map_win32_error(error));
     }
     observe("process:create:ready");

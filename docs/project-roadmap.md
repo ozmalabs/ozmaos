@@ -233,8 +233,12 @@ the trace shows the preflight required target `GENERIC_ALL` on inherited window
 objects before `CreateProcessWithTokenW` had applied its documented user ACE.
 The current fix requires the per-service restricting-SID ACE and caller
 `WRITE_DAC` before process creation, then checks target access after the API
-returns. Native confirmation and later restart/recovery/removal cases remain
-open; 2C stays `in_progress`. The per-service full-access ACE added to the
+returns. Run `48991567362` on `17de5d3` confirmed both restricting-SID ACEs
+read back successfully, but `CreateProcessWithTokenW` still returned Win32 5.
+The next diagnostic records the effective thread-token privilege and target
+access after a failed API call. Native confirmation and later
+restart/recovery/removal cases remain open; 2C stays `in_progress`. The
+per-service full-access ACE added to the
 inherited window station and desktop is currently persistent; define and verify
 its lifetime/cleanup policy before closing 2C.
 
