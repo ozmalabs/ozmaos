@@ -471,6 +471,16 @@ and desktop access, and tests candidate-token fixture launch. Shared station and
 desktop ACE lifetime remains open; do not change production token policy yet.
 2C remains `in_progress`.
 
+Hosted run `49025386347` on `bb352db` did not reach workload submission. The
+service reported Running, but Settings Put saw its pipe peer close with error 233
+after runtime startup; report SHA-256
+`e91fc5c4553be4ce623ff6940907aa8a04b5f48f862f6a7ad233b8697ef65e95`; artifact
+digest `sha256:65b3d81c19c474536a473916872e359dd28c5ca2275b36a6727184fc8a3ddf3e`.
+This run provides no candidate evidence. The debug probe now also screens
+Authenticated Users and records each candidate's inherited window-station and
+desktop AccessCheck, to determine whether these objects explain the token's
+startup failure. Native rerun required; 2C remains `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

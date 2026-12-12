@@ -95,6 +95,10 @@ def candidate_probe() -> dict:
         lines.append(
             f"process:create:system-dll-access:{candidate}:{object_name}:path={path}:identity={identity}:expectations-met=true:{right_results}"
         )
+    for object_name in ("window-station", "desktop"):
+        lines.append(
+            f"process:create:candidate-boundary:builtin-users:{object_name}=(expected=allow,actual=allowed,api=true,allowed=true,granted=0x000f01ff,error=0,met=true):object=WinSta0\\Default"
+        )
     lines.append(
         "process:create:candidate-boundary:builtin-users:pipe:service=OzmaScm123:sddl-sha256="
         + "a" * 64
@@ -338,6 +342,27 @@ class WindowsServiceReportTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(ValueError, "configured pipe must report"):
             VALIDATOR.validate(value)
+
+    def test_candidate_probe_rejects_window_station_or_desktop_denial(self) -> None:
+        for object_name in ("window-station", "desktop"):
+            with self.subTest(object_name=object_name):
+                value = report()
+                probe = candidate_probe()
+                probe["raw_trace_lines"] = [
+                    line.replace(
+                        "actual=allowed,api=true,allowed=true",
+                        "actual=denied,api=true,allowed=false",
+                    )
+                    if f":builtin-users:{object_name}=" in line
+                    else line
+                    for line in probe["raw_trace_lines"]
+                ]
+                value["cases"]["workload_submit_running"] = {
+                    "status": "passed",
+                    "candidate_sid_probe": probe,
+                }
+                with self.assertRaisesRegex(ValueError, f"must pass {object_name} access"):
+                    VALIDATOR.validate(value)
 
     def test_candidate_probe_rejects_unexpected_allow_on_each_boundary_class(self) -> None:
         mutations = {

@@ -1731,6 +1731,7 @@ fn observe_restricted_system_dll_access(
     }
 
     for (candidate, candidate_token) in &restriction_probes {
+        observe_candidate_window_object_access(candidate, candidate_token.0, observe);
         observe_candidate_trusted_path_access(
             candidate,
             candidate_token.0,
@@ -1783,6 +1784,63 @@ fn observe_restricted_system_dll_access(
             observe(&format!(
                 "process:create:candidate-boundary:{candidate}:context-unavailable"
             ));
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn observe_candidate_window_object_access(
+    candidate: &str,
+    token: HANDLE,
+    observe: &mut impl FnMut(&str),
+) {
+    let station = unsafe { GetProcessWindowStation() };
+    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) };
+    for (label, object, generic_all_mapping) in [
+        ("window-station", station, WINDOW_STATION_ALL_ACCESS),
+        ("desktop", desktop, DESKTOP_ALL_ACCESS),
+    ] {
+        if object.is_null() {
+            observe(&format!(
+                "process:create:candidate-boundary:{candidate}:{label}=(expected=allow,actual=unavailable,api=false,allowed=false,granted=0x00000000,error={},met=false)",
+                unsafe { GetLastError() }
+            ));
+            continue;
+        }
+        let object_name = user_object_name(object, label)
+            .map(|name| String::from_utf16_lossy(&name))
+            .unwrap_or_else(|error| format!("error:{error:?}"));
+        let result =
+            get_user_object_security_descriptor(object, label).and_then(|(descriptor, _)| {
+                let absolute = absolute_security_descriptor(descriptor.0, label)?;
+                let mapping = GENERIC_MAPPING {
+                    GenericRead: 0,
+                    GenericWrite: 0,
+                    GenericExecute: 0,
+                    GenericAll: generic_all_mapping,
+                };
+                Ok(access_check_outcome(
+                    absolute.descriptor(),
+                    token,
+                    &mapping,
+                    generic_all_mapping,
+                ))
+            });
+        match result {
+            Ok(outcome) => {
+                let met = outcome.api_succeeded && outcome.allowed;
+                observe(&format!(
+                    "process:create:candidate-boundary:{candidate}:{label}=(expected=allow,actual={},api={},allowed={},granted={:#010x},error={},met={met}):object={object_name}",
+                    if outcome.allowed { "allowed" } else { "denied" },
+                    outcome.api_succeeded,
+                    outcome.allowed,
+                    outcome.granted,
+                    outcome.error,
+                ));
+            }
+            Err(error) => observe(&format!(
+                "process:create:candidate-boundary:{candidate}:{label}=(expected=allow,actual=error,api=false,allowed=false,granted=0x00000000,error={error:?},met=false):object={object_name}"
+            )),
         }
     }
 }

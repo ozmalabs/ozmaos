@@ -227,6 +227,16 @@ def validate_candidate_sid_probe(
             if expected != should or api != "true" or allowed != ("true" if should == "allow" else "false") or met != "true":
                 raise ValueError(f"{object_name} access right {right} did not meet its expected {should} result")
 
+    for object_name in ("window-station", "desktop"):
+        prefix = f"process:create:candidate-boundary:{candidate}:{object_name}="
+        line = _require_single_trace(lines, prefix, f"candidate {object_name} access")
+        if not re.search(
+            r"\(expected=allow,actual=allowed,api=true,allowed=true,"
+            r"granted=0x[0-9a-fA-F]{8},error=0,met=true\):object=.+$",
+            line,
+        ):
+            raise ValueError(f"BUILTIN\\Users candidate must pass {object_name} access")
+
     pipe_prefix = f"process:create:candidate-boundary:{candidate}:pipe:"
     pipe_line = _require_single_trace(lines, pipe_prefix, "configured pipe access")
     pipe_match = re.search(
