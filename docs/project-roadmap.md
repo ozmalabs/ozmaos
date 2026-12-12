@@ -537,6 +537,20 @@ the private service SID, then repeats the same boundary checks and bounded launc
 This is a test candidate only; production token policy remains unchanged. 2C
 stays `in_progress`.
 
+Hosted run `49029331570` on `eeb5c7b` passed native host/configuration and service
+setup, but Get still observed the production process exit with `0xc0000022`.
+The combined Users+NT AUTHORITY\RESTRICTED candidate passed the checked DLL-file
+AccessChecks, KnownDll directory and section opens, launch and state ACLs,
+station/desktop, pipe, and SCM checks. Its fixture was created, job-assigned,
+resumed, and reaped, but exited `0xc0000142` (`STATUS_DLL_INIT_FAILED`) before the
+bounded wait. Report SHA-256
+`6a16fefbff5a24676a4df3c3053de748f3d753735b20d4fe211eca91cb38f64c`; artifact
+digest `sha256:2d1503dc67adea0d6327c3fcc1f03e3a19876fd4365153c9aa037da543b4ba59`.
+The next diagnostic uses a custom-entry no-CRT executable with only an ntdll.dll
+import to separate its launch path from Kernel32 and CRT startup. It retains the
+same combined candidate and all measured boundary checks; production token
+policy remains unchanged. 2C stays `in_progress`.
+
 The
 per-service full-access ACEs added to the inherited window station and desktop
 are currently persistent; define and verify their lifetime/cleanup policy

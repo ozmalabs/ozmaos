@@ -566,6 +566,19 @@ The diagnostic matrix now also tests a candidate carrying both SIDs together
 with the private service SID. Production token policy remains unchanged pending
 native startup and boundary evidence; 2C remains `in_progress`.
 
+Hosted run `49029331570` on `eeb5c7b` showed that the combined
+BUILTIN Users + NT AUTHORITY\RESTRICTED candidate passes the measured DLL-file,
+KnownDll, launch/state, station/desktop, pipe, and SCM checks. Its diagnostic
+`/MT` Sleep fixture exited `0xc0000142` (`STATUS_DLL_INIT_FAILED`) after resume;
+the production child still exited `0xc0000022`, so later lifecycle cases were
+deferred. Report SHA-256
+`6a16fefbff5a24676a4df3c3053de748f3d753735b20d4fe211eca91cb38f64c`; artifact
+digest `sha256:2d1503dc67adea0d6327c3fcc1f03e3a19876fd4365153c9aa037da543b4ba59`.
+The harness now builds a custom-entry no-CRT fixture that imports only
+`ntdll.dll` and checks that import table before the hosted run. This isolates the
+NTDLL launch path; it does not qualify Kernel32, CRT, or general workload
+startup. Production token policy remains unchanged.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

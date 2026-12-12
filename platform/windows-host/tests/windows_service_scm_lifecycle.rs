@@ -731,12 +731,16 @@ fn build_workload_fixture(control_dir: &Path, launch_root: &Path) -> Result<Path
     command
         .arg("/nologo")
         .arg("/O2")
-        .arg("/MT")
+        .arg("/GS-")
         .arg(format!("/Fo{}", object.display()))
         .arg(format!("/Fe{}", image.display()))
         .arg(&source)
         .arg("/link")
-        .arg("/SUBSYSTEM:CONSOLE");
+        .arg("/NODEFAULTLIB")
+        .arg("/ENTRY:workload_entry")
+        .arg("/SUBSYSTEM:CONSOLE")
+        .arg("/MACHINE:X64")
+        .arg("ntdll.lib");
     let output = output_bounded(
         command,
         "native workload fixture compiler",
@@ -748,6 +752,33 @@ fn build_workload_fixture(control_dir: &Path, launch_root: &Path) -> Result<Path
             output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let mut inspect = Command::new("dumpbin.exe");
+    inspect.arg("/imports").arg(&image);
+    let imports = output_bounded(
+        inspect,
+        "native workload fixture import inspection",
+        Duration::from_secs(30),
+    )?;
+    if !imports.status.success() {
+        return Err(format!(
+            "native workload fixture import inspection exited {}: stdout={} stderr={}",
+            imports.status,
+            String::from_utf8_lossy(&imports.stdout),
+            String::from_utf8_lossy(&imports.stderr)
+        ));
+    }
+    let imported_modules = String::from_utf8_lossy(&imports.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.to_ascii_lowercase().ends_with(".dll"))
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>();
+    if imported_modules != ["ntdll.dll"] {
+        return Err(format!(
+            "native workload fixture must import only ntdll.dll, found {imported_modules:?}: {}",
+            String::from_utf8_lossy(&imports.stdout)
         ));
     }
     Ok(image)

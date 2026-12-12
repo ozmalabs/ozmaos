@@ -1,7 +1,17 @@
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+typedef long NTSTATUS;
+typedef unsigned char BOOLEAN;
+typedef struct LARGE_INTEGER {
+    long long QuadPart;
+} LARGE_INTEGER;
 
-int main(void) {
-    Sleep(INFINITE);
-    return 0;
+__declspec(dllimport) NTSTATUS __stdcall NtDelayExecution(
+    BOOLEAN alertable,
+    const LARGE_INTEGER *delay_interval
+);
+
+__declspec(noreturn) void workload_entry(void) {
+    const LARGE_INTEGER interval = {-10000000LL};
+    for (;;) {
+        (void)NtDelayExecution(0, &interval);
+    }
 }
