@@ -2374,8 +2374,12 @@ mod sqlite_private_settings_tests {
     }
 
     fn development_ping_launch() -> (NativeProcessLaunch, String) {
-        let system_root = std::env::var_os("SystemRoot").expect("Windows SystemRoot");
-        let image = PathBuf::from(system_root).join("System32").join("ping.exe");
+        let image = std::env::var_os("OZMAOS_WINDOWS_TEST_PING_IMAGE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let system_root = std::env::var_os("SystemRoot").expect("Windows SystemRoot");
+                PathBuf::from(system_root).join("System32").join("ping.exe")
+            });
         let digest = Sha256::digest(fs::read(&image).expect("read trusted ping fixture"));
         let digest = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         (

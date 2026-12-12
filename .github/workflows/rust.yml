@@ -14,6 +14,7 @@ on:
       - 'docs/**'
       - 'scripts/*.sh'
       - 'scripts/*.py'
+      - 'scripts/*.ps1'
       - 'scripts/quic-independent-peer/**'
       - 'scripts/qemu-kernel-quic-independent-peer.sh'
       - 'scripts/qemu_kernel_quic_independent_peer_report.py'
@@ -32,6 +33,7 @@ on:
       - 'docs/**'
       - 'scripts/*.sh'
       - 'scripts/*.py'
+      - 'scripts/*.ps1'
       - 'scripts/quic-independent-peer/**'
       - 'scripts/qemu-kernel-quic-independent-peer.sh'
       - 'scripts/qemu_kernel_quic_independent_peer_report.py'
@@ -60,7 +62,7 @@ jobs:
         run: cargo test -p ozmaos-sdk-c-abi
       - name: Run native Windows host boundary tests
         if: matrix.os == 'windows-latest'
-        run: cargo test -p ozmaos-windows-host
+        run: pwsh -NoProfile -File scripts/run-windows-host-tests-as-standard-user.ps1
       - name: Run target-neutral Core runtime service tests on Windows
         if: matrix.os == 'windows-latest'
         run: cargo test -p ozmaos-core-runtime-services
