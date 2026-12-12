@@ -192,6 +192,15 @@ service status on Submit failure. Windows GNU all-target compilation,
 formatting, and preflight pass; native Windows rerun is required. The diagnosis
 is pending and 2C.5–2C.7 remain open.
 
+Run `48976572004` on `47fdbd1` repeated the native boundary, service
+configuration, install/start, Settings, and OzmaFS passes. Provider tracing
+showed the signed session's digest grant and registry entry both matched, then
+image verification returned `Denied` before process creation; the service
+stayed Running and cleanup passed. The next diagnostic increment records
+containment, launch-root policy, directory ACL, image open, metadata/final path,
+image ACL, and hash stages. The exact image-validation denial remains
+unresolved, and 2C.5–2C.7 stay open.
+
 The current 2C.6 development increment adds a durable SQLite OzmaFS item and
 file-entry provider for the Windows host. Reopen validates integrity, required
 columns, primary/unique/foreign-key constraints, foreign-key consistency,

@@ -125,6 +125,15 @@ Windows GNU all-target compilation, formatting, and `scripts/preflight.sh`
 pass; native rerun is required to identify and resolve the denial. 2C remains
 `in_progress`.
 
+Hosted run `48976572004` on `47fdbd1` repeated those passes and added provider
+trace evidence: the authorized session had one allowed digest, the launch
+registry matched it, and image verification returned `Denied` before process
+creation. The service remained Running and cleanup passed. The new local
+diagnostic increment records the image containment, trusted-root policy,
+directory ACL, image-open, metadata/final-path, image ACL, and hash stages so
+the next native report can isolate the failing check. Diagnosis and lifecycle
+acceptance remain open; 2C stays `in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 

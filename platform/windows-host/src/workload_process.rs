@@ -1752,6 +1752,7 @@ impl WindowsWorkloadProcessManager {
             &request.artifact_digest,
             #[cfg(test)]
             image_gate.as_deref(),
+            &mut |stage| self.submit_trace(&format!("submit:image:{stage}")),
         ) {
             Ok(image) => {
                 self.submit_trace("submit:image-verification:ready");
@@ -3361,22 +3362,58 @@ fn verify_image_digest(
     launch: &NativeProcessLaunch,
     expected_digest: &str,
     #[cfg(test)] gate: Option<&TestGate>,
+    observe: &mut impl FnMut(&str),
 ) -> Result<VerifiedImage, BrokerFault> {
+    observe("root-containment:start");
     if !path_is_within_root(root.path(), &launch.image) {
+        observe("root-containment:denied");
         return Err(BrokerFault::Denied);
     }
-    root.validate_for_launch()?;
-    let image_parent = launch.image.parent().ok_or(BrokerFault::Denied)?;
-    let mut directories = protect_directory_tree(root, image_parent)?;
-    if let Some(working_directory) = launch.working_directory.as_deref() {
-        directories.extend(protect_directory_tree(root, working_directory)?);
+    observe("root-containment:ready");
+    observe("root-policy:start");
+    if let Err(error) = root.validate_for_launch() {
+        observe(&format!("root-policy:error:{error:?}"));
+        return Err(error);
     }
+    observe("root-policy:ready");
+    let image_parent = match launch.image.parent() {
+        Some(parent) => parent,
+        None => {
+            observe("image-parent:missing");
+            return Err(BrokerFault::Denied);
+        }
+    };
+    observe("image-directories:start");
+    let mut directories = match protect_directory_tree(root, image_parent) {
+        Ok(directories) => directories,
+        Err(error) => {
+            observe(&format!("image-directories:error:{error:?}"));
+            return Err(error);
+        }
+    };
+    observe("image-directories:ready");
+    if let Some(working_directory) = launch.working_directory.as_deref() {
+        observe("working-directory:start");
+        match protect_directory_tree(root, working_directory) {
+            Ok(working_directories) => directories.extend(working_directories),
+            Err(error) => {
+                observe(&format!("working-directory:error:{error:?}"));
+                return Err(error);
+            }
+        }
+        observe("working-directory:ready");
+    }
+    observe("image-open:start");
     let mut file = OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(&launch.image)
-        .map_err(|_| BrokerFault::Denied)?;
+        .map_err(|error| {
+            observe(&format!("image-open:error:os={:?}", error.raw_os_error()));
+            BrokerFault::Denied
+        })?;
+    observe("image-open:ready");
     let raw = std::os::windows::io::AsRawHandle::as_raw_handle(&file) as HANDLE;
     let mut file_info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
     if unsafe { GetFileInformationByHandle(raw, &mut file_info) } == 0
@@ -3384,12 +3421,27 @@ fn verify_image_digest(
         || file_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
         || !same_windows_path(&launch.image, &final_path_for_handle(raw)?)
     {
+        observe("image-metadata-or-final-path:denied");
         return Err(BrokerFault::Denied);
     }
+    observe("image-metadata-or-final-path:ready");
     if !root.test_acl_bypass() {
         let context = launch.image.to_string_lossy();
-        let access_token = root.access_check_token()?;
-        validate_handle_security(raw, false, false, false, &context, access_token.0)?;
+        observe("image-acl:start");
+        let access_token = match root.access_check_token() {
+            Ok(token) => token,
+            Err(error) => {
+                observe(&format!("image-acl:token-error:{error:?}"));
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            validate_handle_security(raw, false, false, false, &context, access_token.0)
+        {
+            observe(&format!("image-acl:error:{error:?}"));
+            return Err(error);
+        }
+        observe("image-acl:ready");
     }
     #[cfg(test)]
     if let Some(gate) = gate {
@@ -3399,8 +3451,12 @@ fn verify_image_digest(
     }
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
+    observe("image-hash:start");
     loop {
-        let count = file.read(&mut buffer).map_err(|_| BrokerFault::Denied)?;
+        let count = file.read(&mut buffer).map_err(|error| {
+            observe(&format!("image-hash:error:os={:?}", error.raw_os_error()));
+            BrokerFault::Denied
+        })?;
         if count == 0 {
             break;
         }
@@ -3412,8 +3468,10 @@ fn verify_image_digest(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     if actual != expected_digest {
+        observe("image-hash:digest-mismatch");
         return Err(BrokerFault::Denied);
     }
+    observe("image-hash:ready");
     Ok(VerifiedImage {
         _file: file,
         _directory_handles: directories,
@@ -4313,7 +4371,7 @@ mod tests {
         let renamed = launch.image.with_extension("replacement.exe");
         let parent = launch.image.parent().unwrap().to_path_buf();
         let renamed_parent = parent.with_file_name("bin-replacement");
-        let verified = verify_image_digest(&root, &launch, &digest, None).unwrap();
+        let verified = verify_image_digest(&root, &launch, &digest, None, &mut |_| {}).unwrap();
 
         assert!(
             std::fs::rename(&launch.image, &renamed).is_err(),
