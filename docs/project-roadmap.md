@@ -200,6 +200,15 @@ Hosted run `48983926160` on `017e900` then passed the native host-boundary
 suite but failed SCM fixture setup because Windows PowerShell 5 rejected a
 trailing comma in its ACL script; no SCM lifecycle cases ran. The comma is
 removed locally, and another hosted run is required.
+Hosted run `48986895757` on `028a3cf` passed native Windows host-boundary and
+service-configuration tests, then timed out in the initial fixture ACL helper
+after 90 seconds. Fixture destruction retried the ACL helper for another 90
+seconds; the incomplete report did not capture that cleanup attempt, and the
+workflow's following validator test masked the report-validator failure. The
+current increment writes per-operation ACL markers, places the partial fixture
+in the report/cleanup path before ACL setup, caps cleanup helper time, and makes
+the workflow stop on report-validation failure. Native SCM lifecycle acceptance
+remains open; 2C stays `in_progress`.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.

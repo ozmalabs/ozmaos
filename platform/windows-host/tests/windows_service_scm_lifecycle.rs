@@ -58,6 +58,8 @@ function Update-WorkloadAncestorTraversal([string]$Path, [string]$Sid, [bool]$Re
     $identity = [System.Security.Principal.SecurityIdentifier]::new($Sid)
     $current = [System.IO.DirectoryInfo]::new($Path)
     while ($null -ne $current) {
+        [Console]::Out.WriteLine("acl:ancestor:begin:$($current.FullName):remove=$Remove")
+        [Console]::Out.Flush()
         $acl = Get-Acl -LiteralPath $current.FullName
         $rule = [System.Security.AccessControl.FileSystemAccessRule]::new(
             $identity,
@@ -68,6 +70,8 @@ function Update-WorkloadAncestorTraversal([string]$Path, [string]$Sid, [bool]$Re
         )
         if ($Remove) { $acl.RemoveAccessRuleSpecific($rule) } else { $acl.SetAccessRule($rule) }
         Set-Acl -LiteralPath $current.FullName -AclObject $acl
+        [Console]::Out.WriteLine("acl:ancestor:done:$($current.FullName)")
+        [Console]::Out.Flush()
         $current = $current.Parent
     }
 }
@@ -78,6 +82,8 @@ if ($Cleanup) {
 }
 
 function Set-FixtureAcl([string]$Path, [bool]$Directory, [System.Security.AccessControl.FileSystemRights]$ServiceRights, [string]$WorkloadRights = '', [bool]$WorkloadInherit = $false) {
+    [Console]::Out.WriteLine("acl:fixture:begin:$Path")
+    [Console]::Out.Flush()
     if ($Directory) {
         $acl = [System.Security.AccessControl.DirectorySecurity]::new()
         $inheritance = [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
@@ -121,6 +127,8 @@ function Set-FixtureAcl([string]$Path, [bool]$Directory, [System.Security.Access
         ))
     }
     Set-Acl -LiteralPath $Path -AclObject $acl
+    [Console]::Out.WriteLine("acl:fixture:done:$Path")
+    [Console]::Out.Flush()
 }
 
 $read = [System.Security.AccessControl.FileSystemRights]::ReadAndExecute
@@ -170,15 +178,21 @@ struct Fixture {
     client_sid: String,
     artifact_sha256: String,
     installed_or_attempted: bool,
+    cleanup_attempted: bool,
+    acl_setup_attempted: bool,
 }
 
 impl Fixture {
     fn cleanup(&mut self) -> Result<(), String> {
+        if self.cleanup_attempted {
+            return Ok(());
+        }
+        self.cleanup_attempted = true;
         if self.installed_or_attempted {
             let timeout = Duration::from_secs(20);
             let _ = stop_service(&self.service_name, timeout);
         }
-        let traversal_cleanup = if self.root.exists() {
+        let traversal_cleanup = if self.root.exists() && self.acl_setup_attempted {
             run_acl_script(&self.root, &self.service_name, false, true)
         } else {
             Ok(None)
@@ -250,8 +264,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     let mut fixture = None;
     let result = (|| -> Result<(), String> {
         set_stage(&mut evidence, "create_fixture");
-        let created = create_fixture(&mut evidence)?;
-        fixture = Some(created);
+        create_fixture(&mut evidence, &mut fixture)?;
         let fixture = fixture.as_mut().expect("fixture was just installed");
         evidence
             .cases
@@ -541,7 +554,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     }
 }
 
-fn create_fixture(evidence: &mut Evidence) -> Result<Fixture, String> {
+fn create_fixture(
+    evidence: &mut Evidence,
+    fixture_slot: &mut Option<Fixture>,
+) -> Result<(), String> {
     let program_files = std::env::var_os("ProgramFiles").ok_or("ProgramFiles is missing")?;
     let nonce = format!(
         "{}{:x}",
@@ -554,13 +570,15 @@ fn create_fixture(evidence: &mut Evidence) -> Result<Fixture, String> {
     );
     let service_name = OsString::from(format!("OzmaScm{nonce}"));
     let root = PathBuf::from(program_files).join(format!("OzmaScmFixture-{nonce}"));
+    evidence.fixture_root = Some(root.to_string_lossy().into_owned());
+    evidence.service_name = Some(service_name.to_string_lossy().into_owned());
     let bin_dir = root.join("bin");
     let control_dir = root.join("control");
     let state_dir = root.join("state");
     let launch_root = root.join("launch");
     let service_exe = bin_dir.join("ozmaos-windows-service.exe");
     let config_path = control_dir.join("service.json");
-    let mut fixture = Fixture {
+    *fixture_slot = Some(Fixture {
         root: root.clone(),
         service_name: service_name.clone(),
         service_exe: service_exe.clone(),
@@ -569,7 +587,9 @@ fn create_fixture(evidence: &mut Evidence) -> Result<Fixture, String> {
         client_sid: String::new(),
         artifact_sha256: String::new(),
         installed_or_attempted: false,
-    };
+        cleanup_attempted: false,
+        acl_setup_attempted: false,
+    });
     for directory in [&bin_dir, &control_dir, &state_dir, &launch_root] {
         fs::create_dir_all(directory)
             .map_err(|error| format!("create fixture directory: {error}"))?;
@@ -577,6 +597,7 @@ fn create_fixture(evidence: &mut Evidence) -> Result<Fixture, String> {
     fs::copy(SERVICE_BINARY, &service_exe)
         .map_err(|error| format!("copy service executable: {error}"))?;
     let service_sha = sha256_file(&service_exe)?;
+    evidence.service_binary_sha256 = Some(service_sha.clone());
     let source_ping = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot is missing")?)
         .join("System32")
         .join("ping.exe");
@@ -584,10 +605,12 @@ fn create_fixture(evidence: &mut Evidence) -> Result<Fixture, String> {
     fs::copy(&source_ping, &launch_image)
         .map_err(|error| format!("copy launch fixture: {error}"))?;
     let artifact_sha256 = sha256_file(&launch_image)?;
-    fixture.artifact_sha256 = artifact_sha256.clone();
+    evidence.launch_artifact_sha256 = Some(artifact_sha256.clone());
+    fixture_slot.as_mut().unwrap().artifact_sha256 = artifact_sha256.clone();
 
     let client = current_peer()?;
-    fixture.client_sid = sid_to_sddl(&client.sid)?;
+    let client_sid = sid_to_sddl(&client.sid)?;
+    fixture_slot.as_mut().unwrap().client_sid = client_sid.clone();
     let signing_key = SigningKey::from_bytes(&[0x4a; 32]);
     let context = AppSessionContext {
         app_instance: "windows-scm-integration-instance".into(),
@@ -659,7 +682,7 @@ fn create_fixture(evidence: &mut Evidence) -> Result<Fixture, String> {
         },
         "pipe": {
             "name": pipe_name,
-            "dacl_sddl": format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{})", fixture.client_sid)
+            "dacl_sddl": format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{})", client_sid)
         },
         "catalog": {"path":catalog_path,"public_key_hex":hex(&signing_key.verifying_key().to_bytes())},
         "trusted_launch_root": launch_root,
@@ -685,14 +708,14 @@ fn create_fixture(evidence: &mut Evidence) -> Result<Fixture, String> {
     // Before service creation, config and catalog are readable only to SYSTEM
     // and Administrators. The service SID is resolved and granted read access
     // after CreateService has registered the virtual account.
-    run_acl_script(&root, &service_name, false, false)?;
-    evidence.fixture_root = Some(root.to_string_lossy().into_owned());
-    evidence.service_name = Some(service_name_string);
-    evidence.service_binary_sha256 = Some(service_sha);
     evidence.catalog_sha256 = Some(catalog_sha);
-    evidence.launch_artifact_sha256 = Some(artifact_sha256);
-    fixture.pipe_name = pipe_name;
-    Ok(fixture)
+    fixture_slot.as_mut().unwrap().pipe_name = pipe_name;
+    let fixture = fixture_slot.as_ref().expect("fixture was just stored");
+    let fixture_root = fixture.root.clone();
+    let fixture_service_name = fixture.service_name.clone();
+    fixture_slot.as_mut().unwrap().acl_setup_attempted = true;
+    run_acl_script(&fixture_root, &fixture_service_name, false, false)?;
+    Ok(())
 }
 
 fn apply_service_acl(fixture: &Fixture) -> Result<String, String> {
@@ -742,7 +765,12 @@ fn run_acl_script(
     if cleanup {
         command.arg("-Cleanup");
     }
-    let result = match output_bounded(command, "PowerShell ACL helper", Duration::from_secs(90)) {
+    let timeout = if cleanup {
+        Duration::from_secs(20)
+    } else {
+        Duration::from_secs(90)
+    };
+    let result = match output_bounded(command, "PowerShell ACL helper", timeout) {
         Ok(result) => result,
         Err(error) => {
             let _ = fs::remove_file(&script);

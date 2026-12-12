@@ -78,6 +78,7 @@ jobs:
         if: always() && matrix.os == 'windows-latest'
         run: |
           python scripts/validate-windows-service-scm-report.py "${{ runner.temp }}/ozmaos-windows-service-scm.json"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test_validate_windows_service_scm_report.py
       - name: Run target-neutral Core runtime service tests on Windows
         if: matrix.os == 'windows-latest'
