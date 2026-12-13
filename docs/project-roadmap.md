@@ -829,6 +829,15 @@ The focused `sqlite_private_settings_tests::interrupted_` selectors pass 2/2 und
 Windows GNU test compilation passes, and the provider formatting and whitespace checks pass. This covers process termination,
 not physical power loss or the full provider matrix.
 
+Hosted run `49078162140` passed native host-boundary and service-configuration
+tests, then failed before the hard-crash scenario because the workload root
+remained active but the harness found no direct fixture child. The report shows
+PID 836 parented to service PID 6344, with no process parented to PID 836; crash
+recovery, service stop, and removal were deferred. The cause is not established.
+The fixture now uses an explicit `--child` argument parsed independently from
+environment state and records an early child exit code. Native SCM rerun is
+required; 2C remains `in_progress`.
+
 The Windows 2C.4 development increment adds an authenticated bridge route for
 log operations 20–22 (append, tail, export), with an injectable provider and an
 explicit `Unavailable` result when no provider is installed. Its bounded

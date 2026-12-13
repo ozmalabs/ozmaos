@@ -197,13 +197,20 @@ impl Drop for Fixture {
 }
 
 #[test]
-fn workload_fixture_child_mode_uses_explicit_environment() {
-    assert!(WORKLOAD_FIXTURE_SOURCE.contains("OZMAOS_WORKLOAD_FIXTURE_CHILD"));
-    assert!(WORKLOAD_FIXTURE_SOURCE.contains("GetEnvironmentVariableW"));
-    assert!(WORKLOAD_FIXTURE_SOURCE.contains("CREATE_UNICODE_ENVIRONMENT"));
+fn workload_fixture_child_mode_uses_an_exact_quoted_command_line_argument() {
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("GetCommandLineW"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("next_argument_matches"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("L\"--child\""));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("\\\" --child"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("text[slashes] == L'\"'"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("slashes / 2"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("(slashes & 1) != 0"));
+    assert!(!WORKLOAD_FIXTURE_SOURCE.contains("OZMAOS_WORKLOAD_FIXTURE_CHILD"));
+    assert!(!WORKLOAD_FIXTURE_SOURCE.contains("GetEnvironmentVariableW"));
+    assert!(!WORKLOAD_FIXTURE_SOURCE.contains("CREATE_UNICODE_ENVIRONMENT"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("WaitForSingleObject(child.hProcess, 250)"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("0xe4000000"));
     assert!(WORKLOAD_FIXTURE_SOURCE.contains("ExitProcess(0xe2000000"));
-    assert!(!WORKLOAD_FIXTURE_SOURCE.contains("contains_flag"));
-    assert!(!WORKLOAD_FIXTURE_SOURCE.contains("GetCommandLineW"));
 }
 
 #[test]

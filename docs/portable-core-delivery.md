@@ -81,6 +81,14 @@ validator suite passes 41 tests. This is process-crash evidence only; it does
 not establish physical power-loss durability or close the remaining 2C.6
 provider matrix.
 
+Hosted run `49078162140` passed native host-boundary and service-configuration
+tests, but did not reach crash recovery: the workload root stayed active and
+the harness found no direct fixture child. The report's process snapshot
+identified only the root, parented to the service. The cause is not established.
+The fixture now selects child mode with an explicit `--child` argument and
+records an early child exit code. Native SCM rerun remains required; 2C stays
+`in_progress`.
+
 The first native rerun, hosted run `49068930028`, failed before workload
 launch: the service runs as `NT AUTHORITY\\LocalService` and Windows rejected
 SYSTEM as the Job Object owner with Win32 1307. The descriptor now assigns

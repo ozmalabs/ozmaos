@@ -10,106 +10,96 @@ __declspec(dllimport) NTSTATUS __stdcall NtDelayExecution(
 
 static wchar_t workload_image[32768];
 static wchar_t workload_command[65536];
-static wchar_t child_environment_block[32768];
-static const wchar_t child_environment_name[] = L"OZMAOS_WORKLOAD_FIXTURE_CHILD";
-static const wchar_t child_environment_entry[] = L"OZMAOS_WORKLOAD_FIXTURE_CHILD=1";
+
+static void compare_argument_character(wchar_t value, const wchar_t *expected,
+                                       unsigned long *index, int *matches) {
+    if (expected[*index] == 0 || expected[*index] != value) {
+        *matches = 0;
+    }
+    if (expected[*index] != 0) {
+        ++*index;
+    }
+}
+
+/* Parse one Windows command-line argument without depending on an inherited
+ * environment or the CRT. Backslashes before a quote follow CreateProcess'
+ * standard argv convention: pairs escape backslashes; an odd remainder makes
+ * the quote literal, and an even run toggles quoting. */
+static int next_argument_matches(const wchar_t **cursor, const wchar_t *expected) {
+    const wchar_t *text = *cursor;
+    unsigned long expected_index = 0;
+    int matches = 1;
+    int in_quotes = 0;
+
+    while (*text == L' ' || *text == L'\t') {
+        ++text;
+    }
+    if (*text == 0) {
+        *cursor = text;
+        return 0;
+    }
+
+    while (*text != 0 && (in_quotes || (*text != L' ' && *text != L'\t'))) {
+        if (*text == L'\\') {
+            unsigned long slashes = 0;
+            while (text[slashes] == L'\\') {
+                ++slashes;
+            }
+            if (text[slashes] == L'"') {
+                unsigned long index;
+                for (index = 0; index < slashes / 2; ++index) {
+                    compare_argument_character(L'\\', expected, &expected_index, &matches);
+                }
+                text += slashes;
+                if ((slashes & 1) != 0) {
+                    compare_argument_character(L'"', expected, &expected_index, &matches);
+                    ++text;
+                } else {
+                    in_quotes = !in_quotes;
+                    ++text;
+                }
+            } else {
+                unsigned long index;
+                for (index = 0; index < slashes; ++index) {
+                    compare_argument_character(L'\\', expected, &expected_index, &matches);
+                }
+                text += slashes;
+            }
+            continue;
+        }
+        if (*text == L'"') {
+            in_quotes = !in_quotes;
+            ++text;
+            continue;
+        }
+        compare_argument_character(*text++, expected, &expected_index, &matches);
+    }
+    if (in_quotes) {
+        return -1;
+    }
+    *cursor = text;
+    return matches && expected[expected_index] == 0 ? 1 : 0;
+}
 
 static int is_child_process(void) {
-    wchar_t value[2];
-    unsigned long length = GetEnvironmentVariableW(child_environment_name, value, 2);
-    if (length == 0) {
-        return GetLastError() == ERROR_ENVVAR_NOT_FOUND ? 0 : -1;
+    const wchar_t *command_line = GetCommandLineW();
+    int argument_index = 0;
+    if (command_line == NULL) {
+        return -1;
     }
-    return length == 1 && value[0] == L'1' && value[1] == 0 ? 1 : -1;
-}
-
-static unsigned long environment_name_length(const wchar_t *entry) {
-    unsigned long index = entry[0] == L'=' ? 1 : 0;
-    while (entry[index] != 0 && entry[index] != L'=') {
-        ++index;
-    }
-    return index;
-}
-
-static int append_environment_entry(unsigned long *offset, const wchar_t *entry,
-                                    unsigned long length) {
-    unsigned long index;
-    volatile wchar_t *target;
-    if (*offset + length + 2 >= sizeof(child_environment_block) / sizeof(wchar_t)) {
-        SetLastError(ERROR_BUFFER_OVERFLOW);
-        return 0;
-    }
-    target = child_environment_block + *offset;
-    for (index = 0; index < length; ++index) {
-        target[index] = entry[index];
-    }
-    *offset += length;
-    child_environment_block[(*offset)++] = 0;
-    return 1;
-}
-
-static int build_child_environment(void) {
-    wchar_t *environment = GetEnvironmentStringsW();
-    wchar_t *source = environment;
-    unsigned long offset = 0;
-    int marker_inserted = 0;
-    if (environment == NULL) {
-        return 0;
-    }
-
-    while (*source != 0) {
-        unsigned long length = 0;
-        unsigned long name_length;
-        int compare;
-        while (source[length] != 0) {
-            ++length;
+    for (;;) {
+        int matches = next_argument_matches(&command_line, L"--child");
+        if (matches < 0) {
+            return -1;
         }
-        name_length = environment_name_length(source);
-        compare = CompareStringOrdinal(source, (int)name_length, child_environment_name,
-                                       (int)(sizeof(child_environment_name) / sizeof(wchar_t) - 1),
-                                       TRUE);
-        if (compare == 0) {
-            FreeEnvironmentStringsW(environment);
+        if (matches == 0 && *command_line == 0) {
             return 0;
         }
-        if (!marker_inserted && compare == CSTR_GREATER_THAN) {
-            if (!append_environment_entry(
-                    &offset, child_environment_entry,
-                    (unsigned long)(sizeof(child_environment_entry) / sizeof(wchar_t) - 1))) {
-                FreeEnvironmentStringsW(environment);
-                return 0;
-            }
-            marker_inserted = 1;
+        if (matches == 1 && argument_index > 0) {
+            return 1;
         }
-        if (compare == CSTR_EQUAL) {
-            if (!marker_inserted &&
-                !append_environment_entry(
-                    &offset, child_environment_entry,
-                    (unsigned long)(sizeof(child_environment_entry) / sizeof(wchar_t) - 1))) {
-                FreeEnvironmentStringsW(environment);
-                return 0;
-            }
-            marker_inserted = 1;
-        } else if (!append_environment_entry(&offset, source, length)) {
-            FreeEnvironmentStringsW(environment);
-            return 0;
-        }
-        source += length + 1;
+        ++argument_index;
     }
-    if (!marker_inserted &&
-        !append_environment_entry(
-            &offset, child_environment_entry,
-            (unsigned long)(sizeof(child_environment_entry) / sizeof(wchar_t) - 1))) {
-        FreeEnvironmentStringsW(environment);
-        return 0;
-    }
-    if (offset >= sizeof(child_environment_block) / sizeof(wchar_t)) {
-        FreeEnvironmentStringsW(environment);
-        return 0;
-    }
-    child_environment_block[offset] = 0;
-    FreeEnvironmentStringsW(environment);
-    return 1;
 }
 
 static unsigned long append(wchar_t *target, unsigned long offset, const wchar_t *value) {
@@ -135,7 +125,7 @@ static void spawn_descendant(void) {
     workload_command[0] = 0;
     offset = append(workload_command, 0, L"\"");
     offset = append(workload_command, offset, workload_image);
-    offset = append(workload_command, offset, L"\"");
+    offset = append(workload_command, offset, L"\" --child");
 
     for (length = 0; length < sizeof(startup) / sizeof(wchar_t); ++length) {
         ((wchar_t *)&startup)[length] = 0;
@@ -144,15 +134,25 @@ static void spawn_descendant(void) {
     for (length = 0; length < sizeof(child) / sizeof(unsigned long); ++length) {
         ((unsigned long *)&child)[length] = 0;
     }
-    if (!build_child_environment()) {
-        unsigned long error = GetLastError();
-        ExitProcess(0xe1000000 | (error & 0xffff));
-    }
-    if (!CreateProcessW(workload_image, workload_command, NULL, NULL, FALSE,
-                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, child_environment_block,
-                        NULL, &startup, &child)) {
+    if (!CreateProcessW(workload_image, workload_command, NULL, NULL, FALSE, CREATE_NO_WINDOW,
+                        NULL, NULL, &startup, &child)) {
         unsigned long error = GetLastError();
         ExitProcess(0xe2000000 | (error & 0xffff));
+    }
+    {
+        DWORD wait = WaitForSingleObject(child.hProcess, 250);
+        if (wait == WAIT_OBJECT_0) {
+            DWORD exit_code = 0;
+            if (!GetExitCodeProcess(child.hProcess, &exit_code)) {
+                unsigned long error = GetLastError();
+                ExitProcess(0xe3000000 | (error & 0xffff));
+            }
+            ExitProcess(0xe4000000 | (exit_code & 0xffff));
+        }
+        if (wait == WAIT_FAILED) {
+            unsigned long error = GetLastError();
+            ExitProcess(0xe5000000 | (error & 0xffff));
+        }
     }
     CloseHandle(child.hThread);
     CloseHandle(child.hProcess);
