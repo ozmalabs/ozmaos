@@ -1530,8 +1530,13 @@ Qualification remains `none`. Native run `49161821502` on `94ae1bc` then passed
 the complete SCM lifecycle, but report validation found that Windows CRLF
 checkout bytes gave different source and runtime-manifest digests from Unix
 validation. Source digests now normalize line endings; the rendered runtime
-manifest now uses sorted compact JSON with a single LF terminator. Native
-validation of this correction is pending.
+manifest now uses indented JSON bytes with a single LF terminator, preserving
+the native Dashboard smoke's declared input format. Native validation of this
+correction is pending. The next native run, `49162637644` on `87823b0`, passed
+the SCM lifecycle and its report validator, but the separate Dashboard smoke
+rejected the earlier compact runtime manifest because its development broker
+expects indented JSON. The runtime renderer now preserves that format while
+keeping LF-only output; a complete native rerun is pending.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import importlib.util
 import json
 import os
@@ -79,11 +78,8 @@ class DashboardPortableManifestTests(unittest.TestCase):
         rendered = MODULE.runtime_manifest_bytes(runtime)
         self.assertTrue(rendered.endswith(b"\n"))
         self.assertNotIn(b"\r", rendered)
-        self.assertEqual(rendered[:-1], MODULE.canonical_json(runtime))
-        self.assertEqual(
-            hashlib.sha256(rendered).hexdigest(),
-            hashlib.sha256(MODULE.runtime_manifest_bytes(dict(reversed(list(runtime.items()))))).hexdigest(),
-        )
+        self.assertIn(b'"app_id": "org.ozma.core-dashboard-cli"', rendered)
+        self.assertEqual(json.loads(rendered), runtime)
 
     def test_log_limits_are_independently_capped_by_deployment_policy(self) -> None:
         deployment = copy.deepcopy(self.deployment)

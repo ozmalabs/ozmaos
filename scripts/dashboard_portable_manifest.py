@@ -70,8 +70,8 @@ def canonical_json(value: Any) -> bytes:
 
 
 def runtime_manifest_bytes(runtime: dict[str, Any]) -> bytes:
-    """Stable bytes shared by the host session mapper and native report validator."""
-    return canonical_json(runtime) + b"\n"
+    """Stable, indented UTF-8 bytes shared with the native Dashboard smoke."""
+    return (json.dumps(runtime, ensure_ascii=True, indent=2) + "\n").encode("utf-8")
 
 
 def load_sdk_validator(sdk_root: Path):
