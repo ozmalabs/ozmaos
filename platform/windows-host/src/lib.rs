@@ -2810,6 +2810,84 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn file_entry_change_capacity_rejects_write_without_partial_rows_after_reopen() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("file-entry-change-capacity.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let baseline = provider
+            .seed_file_entry("alice", "/base/kept", "kept", b"old")
+            .unwrap();
+        drop(provider);
+
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;")
+            .unwrap();
+        {
+            let mut insert = connection
+                .prepare(
+                    "INSERT INTO file_entry_changes(owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id) \
+                     VALUES('alice',?1,'created',?2,NULL,'/base/kept','kept',1,NULL)",
+                )
+                .unwrap();
+            for sequence in 2..=WINDOWS_OZMAFS_MAX_FILE_ENTRY_CHANGES {
+                insert
+                    .execute(params![sequence, baseline.entry_id as i64])
+                    .unwrap();
+            }
+        }
+        connection.execute_batch("COMMIT;").unwrap();
+        drop(connection);
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let connection = reopened.connection.lock().unwrap();
+        let before = ["revisions", "heads", "file_entries", "file_entry_changes"].map(|table| {
+            connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .unwrap()
+        });
+        drop(connection);
+
+        assert_eq!(
+            reopened.seed_file_entry("alice", "/quota/overflow", "overflow", b"new"),
+            Err(PipeBrokerFault::ResourceExhausted)
+        );
+
+        assert_eq!(reopened.lookup("alice", "/base/kept").unwrap(), baseline);
+        assert_eq!(
+            reopened.lookup("alice", "/quota/overflow"),
+            Err(PipeBrokerFault::NotFound)
+        );
+        assert_eq!(
+            reopened.get("alice", "overflow", None),
+            Err(PipeBrokerFault::NotFound)
+        );
+        drop(reopened);
+
+        let reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let connection = reopened.connection.lock().unwrap();
+        let after = ["revisions", "heads", "file_entries", "file_entry_changes"].map(|table| {
+            connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .unwrap()
+        });
+        assert_eq!(before, after);
+        assert_eq!(after, [1, 1, 1, WINDOWS_OZMAFS_MAX_FILE_ENTRY_CHANGES]);
+        let overflow_revisions: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM revisions WHERE owner='alice' AND item='overflow'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(overflow_revisions, 0);
+    }
+
+    #[test]
     fn durable_file_entry_sqlite_feed_cursor_resumes_across_reopen_without_cross_owner_leakage() {
         let directory = TestDirectory::new();
         let database = directory.path().join("file-entry-feed-pages.sqlite");

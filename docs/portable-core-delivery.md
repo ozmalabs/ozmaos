@@ -1425,6 +1425,22 @@ feed entry to survive, with no replacement revision. The new focused test and
 the existing interrupted-insert case pass under Wine; Windows GNU test
 compilation passes. Native confirmation is pending, so this adds process-crash
 model coverage but does not close the full provider matrix or establish power
+loss durability; native confirmation follows below.
+
+Hosted run `49150264342` on `c49bd35` passed the native Windows host-boundary
+suite, service configuration, SCM lifecycle, and report validation on Windows
+Server 2025 Datacenter build 26100. This confirms the replacement crash-cut
+regression natively. The retained SCM report SHA-256 is
+`5970f50e476ab4c6110392767d52b8977f89056eb673356ecdc721f874911732`; its
+sidecar ACL case also passed, while qualification remains `none`. The overall
+Core/QEMU workflow is still running.
+
+The following local 2C.6 test fills the valid file-entry change feed to its
+65,536-row cap in one SQLite transaction, then attempts a new entry. It
+requires `ResourceExhausted` and, after reopen, unchanged revision, head,
+file-entry, and change counts with no overflow item. The focused test runs in
+0.59 seconds under Wine and Windows GNU compilation passes. Native confirmation
+is pending; this does not close the broader provider matrix or establish power
 loss durability.
 
 The SCM runner and strict-config service executable now compose the signed
