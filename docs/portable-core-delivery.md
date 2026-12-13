@@ -558,6 +558,14 @@ focused test passes under Wine. Native host-suite confirmation is pending; this
 covers receipt retention behavior, not workload concurrency limits or the full
 2C.5 gate.
 
+The Submit receipt ceiling now reserves up to one additional durable Stop
+receipt per workload record. This keeps the total receipt table bounded at
+8,192 while allowing existing workloads to be stopped after the 4,096 Submit
+receipt ceiling is reached. A reopen test fills the ordinary receipt budget,
+loads a previously lost workload, commits Stop, and verifies its exact retry.
+Both receipt-cap selectors pass under Wine; native confirmation is pending.
+This does not add receipt pruning or define expiry semantics.
+
 The follow-up host-owned launch policy applies a 50% CPU hard cap, 512 MiB
 aggregate Job commit limit, and 16-process ceiling per artifact by default.
 The provider configures and queries these limits before creating the child,

@@ -204,6 +204,11 @@ const WORKLOAD_SQLITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const WORKLOAD_SQLITE_MAX_ROW_BYTES: i32 = 1_100_000;
 const WORKLOAD_SQLITE_MAX_RECORDS: i64 = 4096;
 const WORKLOAD_SQLITE_MAX_RECEIPTS: i64 = 4096;
+// Keep one durable Stop receipt available for each possible workload record,
+// even after the ordinary Submit/replay receipt budget is exhausted.
+const WORKLOAD_SQLITE_MAX_STOP_RESERVE: i64 = WORKLOAD_SQLITE_MAX_RECORDS;
+const WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS: i64 =
+    WORKLOAD_SQLITE_MAX_RECEIPTS + WORKLOAD_SQLITE_MAX_STOP_RESERVE;
 const WINDOW_STATION_ALL_ACCESS: u32 = 0x000f_037f;
 const DESKTOP_ALL_ACCESS: u32 = 0x000f_01ff;
 const WINSTA_READATTRIBUTES: u32 = 0x0000_0002;
@@ -4418,7 +4423,7 @@ impl WindowsWorkloadProcessManager {
                     BrokerFault::NotFound
                 });
             }
-            ensure_reservation_capacity(&state, true)?;
+            ensure_reservation_capacity(&state, true, None)?;
             let desired = WorkloadGetDesired {
                 id: request.workload_id.clone(),
                 revision: 1,
@@ -4502,7 +4507,7 @@ impl WindowsWorkloadProcessManager {
             if state.store_revision >= i64::MAX as u64 {
                 return Err(BrokerFault::Unavailable);
             }
-            ensure_reservation_capacity(&state, false)?;
+            ensure_reservation_capacity(&state, false, Some(&request.workload_id))?;
             let token = next_reservation_token(&mut state)?;
             let reservation = Reservation {
                 token,
@@ -4955,9 +4960,33 @@ struct StopCommit {
     response: WorkloadMutationResponse,
 }
 
-fn ensure_reservation_capacity(state: &State, new_record: bool) -> Result<(), BrokerFault> {
+fn ensure_reservation_capacity(
+    state: &State,
+    new_record: bool,
+    stopping_workload_id: Option<&str>,
+) -> Result<(), BrokerFault> {
+    let receipt_count = state.replay.len() + state.reservations.len();
+    let active_records = state
+        .records
+        .values()
+        .filter(|record| record.desired.phase == WorkloadDesiredPhase::Running)
+        .count()
+        + state
+            .reservations
+            .values()
+            .filter(|reservation| reservation.desired.is_some())
+            .count();
+    let active_after = if new_record {
+        active_records + 1
+    } else {
+        let target_is_active = stopping_workload_id
+            .and_then(|id| state.records.get(id))
+            .is_some_and(|record| record.desired.phase == WorkloadDesiredPhase::Running);
+        active_records.saturating_sub(usize::from(target_is_active))
+    };
     if (new_record && state.records.len() >= WORKLOAD_SQLITE_MAX_RECORDS as usize)
-        || state.replay.len() + state.reservations.len() >= WORKLOAD_SQLITE_MAX_RECEIPTS as usize
+        || (new_record && receipt_count >= WORKLOAD_SQLITE_MAX_RECEIPTS as usize)
+        || receipt_count + 1 + active_after > WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS as usize
     {
         return Err(BrokerFault::ResourceExhausted);
     }
@@ -5004,7 +5033,7 @@ fn commit_durable_submit(
     if store != request.expected_store_revision {
         return Err(BrokerFault::Conflict);
     }
-    ensure_journal_capacity(&tx, true)?;
+    ensure_journal_capacity(&tx, true, None)?;
     let next = store
         .checked_add(1)
         .filter(|v| *v <= i64::MAX as u64)
@@ -5199,7 +5228,7 @@ fn commit_durable_stop(
             |row| row.get(0),
         )
         .map_err(map_journal_sqlite_error)?;
-    ensure_journal_capacity(&tx, false)?;
+    ensure_journal_capacity(&tx, false, Some(&request.workload_id))?;
     let response = mutation_response(next_store, next_revision, false);
     if let Some(job_name) = job_name.as_deref() {
         enqueue_keeper_release(&tx, job_name)?;
@@ -5787,7 +5816,7 @@ fn load_workload_state(
         })
         .map_err(map_journal_sqlite_error)?;
     if !(0..=WORKLOAD_SQLITE_MAX_RECORDS).contains(&record_count)
-        || !(0..=WORKLOAD_SQLITE_MAX_RECEIPTS).contains(&receipt_count)
+        || !(0..=WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS).contains(&receipt_count)
     {
         return Err(BrokerFault::Unavailable);
     }
@@ -5939,7 +5968,7 @@ fn load_workload_state(
         );
     }
     drop(statement);
-    if state.replay.len() as i64 > WORKLOAD_SQLITE_MAX_RECEIPTS {
+    if state.replay.len() as i64 > WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS {
         return Err(BrokerFault::Unavailable);
     }
     // The rows above are fully parsed and cross-checked before we persist the
@@ -6509,7 +6538,11 @@ fn read_record_revision(
     ))
 }
 
-fn ensure_journal_capacity(connection: &Connection, new_record: bool) -> Result<(), BrokerFault> {
+fn ensure_journal_capacity(
+    connection: &Connection,
+    new_record: bool,
+    stopping_workload_id: Option<&str>,
+) -> Result<(), BrokerFault> {
     let record_count: i64 = connection
         .query_row("SELECT count(*) FROM workload_records", [], |row| {
             row.get(0)
@@ -6520,8 +6553,33 @@ fn ensure_journal_capacity(connection: &Connection, new_record: bool) -> Result<
             row.get(0)
         })
         .map_err(map_journal_sqlite_error)?;
+    let active_count: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM workload_records WHERE desired_phase='running'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_journal_sqlite_error)?;
+    let active_after = if new_record {
+        active_count + 1
+    } else {
+        let target_is_active = stopping_workload_id
+            .map(|workload_id| {
+                connection
+                    .query_row(
+                        "SELECT desired_phase='running' FROM workload_records WHERE workload_id=?1",
+                        [workload_id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(map_journal_sqlite_error)
+            })
+            .transpose()?
+            .unwrap_or(false);
+        active_count - i64::from(target_is_active)
+    };
     if (new_record && record_count >= WORKLOAD_SQLITE_MAX_RECORDS)
-        || receipt_count >= WORKLOAD_SQLITE_MAX_RECEIPTS
+        || (new_record && receipt_count >= WORKLOAD_SQLITE_MAX_RECEIPTS)
+        || receipt_count + 1 + active_after > WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS
     {
         Err(BrokerFault::ResourceExhausted)
     } else {
@@ -13812,6 +13870,92 @@ mod tests {
         assert_eq!(state.store_revision, 1);
         assert_eq!(state.records.len(), 1);
         assert_eq!(state.replay.len(), WORKLOAD_SQLITE_MAX_RECEIPTS as usize);
+    }
+
+    #[test]
+    fn durable_workload_receipt_cap_reserves_stop_capacity_for_existing_workloads() {
+        let database = TestDatabase::new();
+        let registry = NativeProcessLaunchRegistry::new(std::iter::empty());
+        let manager = WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone())
+            .expect("open workload journal");
+        let session = test_session("owner-stop-cap", "app-stop-cap", "session-stop-cap");
+        let submit = WorkloadSubmitRequest {
+            workload_id: "stop-cap-seed".into(),
+            expected_store_revision: 0,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: "b".repeat(64),
+        };
+        let submit_hash = request_hash("submit", &submit).unwrap();
+        {
+            let mut journal = manager.journal.as_ref().unwrap().lock().unwrap();
+            journal
+                .execute(
+                    "UPDATE workload_meta SET store_revision=1 WHERE singleton=1",
+                    [],
+                )
+                .unwrap();
+            journal
+                .execute(
+                    "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name) \
+                     VALUES('stop-cap-seed','owner-stop-cap','app-stop-cap','session-stop-cap',1,'native_process',?1,'running','lost',NULL,NULL,NULL)",
+                    [&submit.artifact_digest],
+                )
+                .unwrap();
+            journal
+                .execute(
+                    "INSERT INTO workload_receipts(owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision) \
+                     VALUES('owner-stop-cap','app-stop-cap','session-stop-cap','stop-cap-submit','submit',?1,1,1)",
+                    [submit_hash.as_slice()],
+                )
+                .unwrap();
+            let fill = journal.transaction().unwrap();
+            for index in 0..WORKLOAD_SQLITE_MAX_RECEIPTS - 1 {
+                let request_id = format!("stop-cap-fill-{index:04}");
+                let hash = [(index % 251) as u8; 32];
+                fill
+                    .execute(
+                        "INSERT INTO workload_receipts(owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision) \
+                         VALUES('owner-fill','app-fill','session-fill',?1,'submit',?2,1,1)",
+                        params![request_id, hash.as_slice()],
+                    )
+                    .unwrap();
+            }
+            fill.commit().unwrap();
+        }
+        drop(manager);
+
+        let mut reopened = WindowsWorkloadProcessManager::open_sqlite(&database.path, registry)
+            .expect("reopen full but valid workload journal");
+        let stop = WorkloadStopRequest {
+            workload_id: submit.workload_id.clone(),
+            expected_workload_revision: 1,
+        };
+        let response = reopened
+            .stop(&session, "stop-cap-stop", &stop)
+            .expect("Stop has reserved receipt capacity at the Submit cap");
+        assert_eq!(
+            (response.store_revision, response.workload_revision),
+            (2, 2)
+        );
+        assert_eq!(
+            reopened
+                .stop(&session, "stop-cap-stop", &stop)
+                .expect("Stop retry replays its durable receipt"),
+            WorkloadMutationResponse {
+                replayed: true,
+                ..response
+            }
+        );
+        let state = reopened.state.lock().unwrap();
+        assert_eq!(state.store_revision, 2);
+        assert_eq!(
+            state.records["stop-cap-seed"].desired.phase,
+            WorkloadDesiredPhase::Stopped
+        );
+        assert_eq!(
+            state.replay.len(),
+            WORKLOAD_SQLITE_MAX_RECEIPTS as usize + 1
+        );
     }
 
     #[test]
