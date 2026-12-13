@@ -36,6 +36,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Condvar;
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 #[cfg(debug_assertions)]
 use windows_service::service::ServiceAccess;
@@ -61,11 +62,11 @@ use windows_sys::Win32::Security::{
     SetUserObjectSecurity, TokenElevation, TokenGroups, TokenPrimary, TokenPrivileges,
     TokenRestrictedSids, TokenSessionId, TokenType, TokenUser, ACCESS_ALLOWED_ACE,
     ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
-    LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES,
-    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES,
-    TOKEN_QUERY, TOKEN_USER,
+    DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
+    INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+    SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 #[cfg(any(debug_assertions, test))]
 use windows_sys::Win32::Security::{
@@ -203,8 +204,15 @@ const DESKTOP_ALL_ACCESS: u32 = 0x000f_01ff;
 const WINSTA_READATTRIBUTES: u32 = 0x0000_0002;
 const DESKTOP_READOBJECTS: u32 = 0x0000_0001;
 const JOB_OBJECT_ALL_ACCESS_MASK: u32 = 0x001f_001f;
-#[cfg(test)]
 const JOB_OBJECT_SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+const JOB_OBJECT_QUERY_ACCESS: u32 = 0x0000_0004;
+const JOB_OBJECT_TERMINATE_ACCESS: u32 = 0x0000_0008;
+const JOB_OBJECT_SET_ATTRIBUTES_ACCESS: u32 = 0x0000_0002;
+const JOB_OBJECT_RECOVERY_ACCESS: u32 = READ_CONTROL
+    | JOB_OBJECT_QUERY_ACCESS
+    | JOB_OBJECT_TERMINATE_ACCESS
+    | JOB_OBJECT_SYNCHRONIZE_ACCESS;
+const OWNER_RIGHTS_SID: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0];
 const WORKLOAD_META_SCHEMA: &str =
     "CREATE TABLE workload_meta (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1), store_revision INTEGER NOT NULL CHECK(store_revision>=0)) WITHOUT ROWID";
 const WORKLOAD_RECORDS_SCHEMA_V3: &str =
@@ -304,6 +312,7 @@ pub struct TrustedLaunchRoot {
     path: PathBuf,
     _components: Vec<OwnedHandle>,
     workload_token: Option<RestrictedWorkloadLaunchToken>,
+    keeper_token: OnceLock<Result<RestrictedJobKeeperToken, BrokerFault>>,
     #[cfg(test)]
     test_only_untrusted: bool,
 }
@@ -475,6 +484,7 @@ impl WorkloadRestrictingSid {
 pub struct RestrictedWorkloadLaunchToken {
     token: OwnedHandle,
     restricting_sid: WorkloadRestrictingSid,
+    keeper_sid: WorkloadKeeperSid,
 }
 
 impl std::fmt::Debug for RestrictedWorkloadLaunchToken {
@@ -501,6 +511,7 @@ impl RestrictedWorkloadLaunchToken {
     /// the service token itself remains unchanged for SCM and pipe authority.
     pub fn from_current_process(service_name: &str) -> Result<Self, BrokerFault> {
         let restricting_sid = WorkloadRestrictingSid::for_service_name(service_name)?;
+        let keeper_sid = WorkloadKeeperSid::for_service_name(service_name)?;
         let mut source_token = null_mut();
         if unsafe {
             OpenProcessToken(
@@ -635,6 +646,7 @@ impl RestrictedWorkloadLaunchToken {
         Ok(Self {
             token: launch_token,
             restricting_sid,
+            keeper_sid,
         })
     }
 }
@@ -648,6 +660,18 @@ impl std::fmt::Debug for TrustedLaunchRoot {
 }
 
 impl TrustedLaunchRoot {
+    fn job_keeper_token(&self) -> Result<&RestrictedJobKeeperToken, BrokerFault> {
+        let sid = self
+            .workload_token
+            .as_ref()
+            .ok_or(BrokerFault::Denied)?
+            .keeper_sid;
+        self.keeper_token
+            .get_or_init(|| RestrictedJobKeeperToken::from_current_process(sid))
+            .as_ref()
+            .map_err(|_| BrokerFault::Denied)
+    }
+
     /// Validate the configured root and retain protected directory handles.
     /// The root must be owned by SYSTEM or TrustedInstaller;
     /// the inherited service token must be unprivileged and unable to mutate
@@ -774,6 +798,7 @@ impl TrustedLaunchRoot {
             path,
             _components: handles,
             workload_token,
+            keeper_token: OnceLock::new(),
             #[cfg(test)]
             test_only_untrusted: false,
         })
@@ -1168,6 +1193,171 @@ impl std::fmt::Display for WorkloadRestrictingSid {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, align(4))]
+struct WorkloadKeeperSid([u8; SECURITY_MAX_SID_SIZE as usize]);
+
+impl WorkloadKeeperSid {
+    fn for_service_name(service_name: &str) -> Result<Self, BrokerFault> {
+        if service_name.is_empty()
+            || service_name.len() > 256
+            || !service_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(BrokerFault::Denied);
+        }
+        let normalized = service_name.to_ascii_lowercase();
+        let mut hash = Sha256::new();
+        hash.update(b"org.ozma.workload-job-keeper-sid.v1\0");
+        hash.update(normalized.as_bytes());
+        let digest = hash.finalize();
+        let authorities = [
+            2,
+            u32::from_be_bytes(digest[0..4].try_into().map_err(|_| BrokerFault::Denied)?),
+            u32::from_be_bytes(digest[4..8].try_into().map_err(|_| BrokerFault::Denied)?),
+            u32::from_be_bytes(digest[8..12].try_into().map_err(|_| BrokerFault::Denied)?),
+        ];
+        let mut sid = Self([0; SECURITY_MAX_SID_SIZE as usize]);
+        sid.0[0] = 1;
+        sid.0[1] = authorities.len() as u8;
+        sid.0[2..8].copy_from_slice(&OZMA_WORKLOAD_SID_AUTHORITY);
+        for (index, authority) in authorities.iter().enumerate() {
+            let offset = 8 + index * 4;
+            sid.0[offset..offset + 4].copy_from_slice(&authority.to_le_bytes());
+        }
+        if unsafe { IsValidSid(sid.as_ptr()) } == 0 {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(sid)
+    }
+    fn as_bytes(&self) -> &[u8] {
+        &self.0[..8 + usize::from(self.0[1]) * 4]
+    }
+    fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0.as_ptr().cast_mut().cast()
+    }
+}
+
+impl std::fmt::Display for WorkloadKeeperSid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let authority = self.0[2..8]
+            .iter()
+            .fold(0u64, |v, b| (v << 8) | u64::from(*b));
+        write!(f, "S-{}-{authority}", self.0[0])?;
+        for index in 0..usize::from(self.0[1]) {
+            let offset = 8 + index * 4;
+            write!(
+                f,
+                "-{}",
+                u32::from_le_bytes(
+                    self.0[offset..offset + 4]
+                        .try_into()
+                        .map_err(|_| std::fmt::Error)?
+                )
+            )?;
+        }
+        Ok(())
+    }
+}
+
+struct RestrictedJobKeeperToken {
+    token: OwnedHandle,
+}
+
+impl RestrictedJobKeeperToken {
+    fn from_current_process(sid: WorkloadKeeperSid) -> Result<Self, BrokerFault> {
+        let mut source = null_mut();
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE,
+                &mut source,
+            )
+        } == 0
+            || source.is_null()
+        {
+            return Err(win32_failure("OpenProcessToken(job keeper)"));
+        }
+        let source = OwnedHandle(source);
+        if unsafe { IsTokenRestricted(source.0) } != 0 {
+            return Err(BrokerFault::Denied);
+        }
+        let attr = SID_AND_ATTRIBUTES {
+            Sid: sid.as_ptr(),
+            Attributes: 0,
+        };
+        let mut restricted = null_mut();
+        if unsafe {
+            CreateRestrictedToken(
+                source.0,
+                DISABLE_MAX_PRIVILEGE,
+                0,
+                null(),
+                0,
+                null(),
+                1,
+                &attr,
+                &mut restricted,
+            )
+        } == 0
+            || restricted.is_null()
+        {
+            return Err(win32_failure("CreateRestrictedToken(job keeper)"));
+        }
+        let restricted = OwnedHandle(restricted);
+        let mut primary = null_mut();
+        if unsafe {
+            DuplicateTokenEx(
+                restricted.0,
+                TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY,
+                null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut primary,
+            )
+        } == 0
+            || primary.is_null()
+        {
+            return Err(win32_failure("DuplicateTokenEx(job keeper)"));
+        }
+        let token = OwnedHandle(primary);
+        if unsafe { IsTokenRestricted(token.0) } == 0 || !has_expected_keeper_sid(token.0, &sid)? {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(Self { token })
+    }
+}
+
+fn has_expected_keeper_sid(
+    token: HANDLE,
+    expected: &WorkloadKeeperSid,
+) -> Result<bool, BrokerFault> {
+    let groups = token_information(token, TokenRestrictedSids)?;
+    if groups.byte_len < std::mem::offset_of!(TOKEN_GROUPS, Groups) {
+        return Err(BrokerFault::Denied);
+    }
+    let raw = unsafe { &*groups.words.as_ptr().cast::<TOKEN_GROUPS>() };
+    let count = raw.GroupCount as usize;
+    let first = unsafe {
+        groups
+            .words
+            .as_ptr()
+            .add(std::mem::offset_of!(TOKEN_GROUPS, Groups))
+            .cast::<SID_AND_ATTRIBUTES>()
+    };
+    for index in 0..count {
+        let item = unsafe { &*first.add(index) };
+        if item.Sid.is_null() || unsafe { IsValidSid(item.Sid) } == 0 {
+            return Err(BrokerFault::Denied);
+        }
+        if copied_sid(item.Sid)? == expected.as_bytes() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Accept only an unprivileged inherited token. A child can enable any
@@ -3318,26 +3508,51 @@ fn recover_named_workload_jobs(
         }
         let wide = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
         unsafe { SetLastError(0) };
-        let handle = unsafe { OpenJobObjectW(JOB_OBJECT_ALL_ACCESS_MASK, 0, wide.as_ptr()) };
+        let handle = unsafe { OpenJobObjectW(JOB_OBJECT_RECOVERY_ACCESS, 0, wide.as_ptr()) };
         let Some(handle) = (!handle.is_null()).then_some(OwnedHandle(handle)) else {
             let error = unsafe { GetLastError() };
+            #[cfg(test)]
+            eprintln!("workload recovery stage=open_job name={name} error={error}");
             if error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND {
                 return Err(BrokerFault::Unavailable);
             }
             return Err(map_win32_error(error));
         };
         if let Some(root) = root {
-            verify_recovered_job_security(handle.0, root)?;
-            verify_restricted_token_cannot_open_job(name, root)?;
+            if let Err(error) = verify_recovered_job_security(handle.0, root) {
+                #[cfg(test)]
+                eprintln!("workload recovery stage=job_security name={name} fault={error:?}");
+                return Err(error);
+            }
+            if let Err(error) = verify_restricted_token_cannot_open_job(name, root) {
+                #[cfg(test)]
+                eprintln!(
+                    "workload recovery stage=restricted_token_open name={name} fault={error:?}"
+                );
+                return Err(error);
+            }
         }
-        let before = job_active_processes(handle.0)?;
+        let before = match job_active_processes(handle.0) {
+            Ok(active) => active,
+            Err(error) => {
+                #[cfg(test)]
+                eprintln!("workload recovery stage=query_before name={name} fault={error:?}");
+                return Err(error);
+            }
+        };
         opened_jobs.push((workload_id.clone(), name.to_owned(), handle, before));
     }
 
     for (workload_id, name, handle, before) in opened_jobs {
         let terminated = before != 0;
         if terminated && unsafe { TerminateJobObject(handle.0, 1) } == 0 {
-            return Err(last_error());
+            let error = unsafe { GetLastError() };
+            #[cfg(test)]
+            eprintln!(
+                "workload recovery stage=terminate name={name} error={:?}",
+                error
+            );
+            return Err(map_win32_error(error));
         }
         if terminated {
             wait_for_job_empty_until(
@@ -3345,7 +3560,14 @@ fn recover_named_workload_jobs(
                 std::time::Instant::now() + std::time::Duration::from_secs(30),
             )?;
         }
-        let after = job_active_processes(handle.0)?;
+        let after = match job_active_processes(handle.0) {
+            Ok(active) => active,
+            Err(error) => {
+                #[cfg(test)]
+                eprintln!("workload recovery stage=query_after name={name} fault={error:?}");
+                return Err(error);
+            }
+        };
         if after != 0 {
             return Err(BrokerFault::Uncertain);
         }
@@ -3402,6 +3624,8 @@ fn verify_recovered_job_security(job: HANDLE, root: &TrustedLaunchRoot) -> Resul
         )
     };
     if status != 0 || descriptor.is_null() || owner.is_null() || dacl.is_null() {
+        #[cfg(test)]
+        eprintln!("workload recovery stage=get_security_info status={status} descriptor_null={} owner_null={} dacl_null={}", descriptor.is_null(), owner.is_null(), dacl.is_null());
         if !descriptor.is_null() {
             unsafe { LocalFree(descriptor) };
         }
@@ -8376,10 +8600,14 @@ fn workload_job_security_descriptor(
     root: &TrustedLaunchRoot,
 ) -> Result<LocalSecurityDescriptor, BrokerFault> {
     let service_sid = current_user_sid_string()?;
+    let keeper_sid = root.workload_token.as_ref().map(|token| token.keeper_sid);
     // A LocalService process cannot assign SYSTEM as the object owner. Make
     // the running service account the owner and retain SYSTEM plus that same
     // account as the only principals granted access.
-    let sddl = format!("O:{service_sid}G:{service_sid}D:P(A;;GA;;;SY)(A;;GA;;;{service_sid})");
+    let keeper_ace = keeper_sid
+        .map(|sid| format!("(A;;0x{JOB_OBJECT_SYNCHRONIZE_ACCESS:08x};;;{sid})"))
+        .unwrap_or_default();
+    let sddl = format!("O:{service_sid}G:{service_sid}D:P(A;;0x{JOB_OBJECT_ALL_ACCESS_MASK:08x};;;SY)(A;;0x{JOB_OBJECT_ALL_ACCESS_MASK:08x};;;{service_sid}){keeper_ace}(A;;0x{JOB_OBJECT_SYNCHRONIZE_ACCESS:08x};;;OW)");
     let wide = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let mut descriptor = null_mut();
     if unsafe {
@@ -8395,6 +8623,9 @@ fn workload_job_security_descriptor(
         return Err(last_error());
     }
     let descriptor = LocalSecurityDescriptor(descriptor);
+    if let (Some(keeper_sid), Some(token)) = (keeper_sid.as_ref(), root.workload_token.as_ref()) {
+        verify_job_dacl(descriptor.0, keeper_sid, &token_user_sid(token.handle())?)?;
+    }
     let Some(token) = root.workload_token.as_ref() else {
         // Unit tests may exercise the inherited-token control path against a
         // protected fixture root. Production roots must carry a restricted
@@ -8404,24 +8635,105 @@ fn workload_job_security_descriptor(
         }
         return Ok(descriptor);
     };
+    let absolute = absolute_security_descriptor(descriptor.0, "workload Job Object")?;
     let mapping = GENERIC_MAPPING {
         GenericRead: 0x0002_0004,
         GenericWrite: 0x0002_000b,
         GenericExecute: 0x0012_0000,
         GenericAll: JOB_OBJECT_ALL_ACCESS_MASK,
     };
-    let absolute = absolute_security_descriptor(descriptor.0, "workload Job Object")?;
-    let token = duplicate_token_for_access_check(token.handle())?;
+    let workload_access_token = duplicate_token_for_access_check(token.handle())?;
     check_access_denied(
         absolute.descriptor(),
-        token.0,
+        workload_access_token.0,
         &mapping,
         JOB_OBJECT_ALL_ACCESS_MASK,
         "restricted workload Job Object access",
     )?;
+    check_access_denied(
+        absolute.descriptor(),
+        workload_access_token.0,
+        &mapping,
+        JOB_OBJECT_SYNCHRONIZE_ACCESS,
+        "restricted workload Job Object synchronize access",
+    )?;
+    let keeper = root.job_keeper_token()?;
+    let keeper_access_token = duplicate_token_for_access_check(keeper.token.0)?;
+    check_access_granted(
+        absolute.descriptor(),
+        keeper_access_token.0,
+        &mapping,
+        JOB_OBJECT_SYNCHRONIZE_ACCESS,
+        "job keeper synchronize access",
+    )?;
+    check_access_denied(
+        absolute.descriptor(),
+        keeper_access_token.0,
+        &mapping,
+        JOB_OBJECT_QUERY_ACCESS | JOB_OBJECT_TERMINATE_ACCESS | JOB_OBJECT_SET_ATTRIBUTES_ACCESS,
+        "job keeper management access",
+    )?;
     // Keep the self-relative descriptor alive through CreateJobObjectW; the
     // absolute conversion is only needed for the fail-closed AccessCheck.
     Ok(descriptor)
+}
+
+fn verify_job_dacl(
+    descriptor: *mut core::ffi::c_void,
+    keeper: &WorkloadKeeperSid,
+    service: &[u8],
+) -> Result<(), BrokerFault> {
+    let mut present = 0;
+    let mut dacl = null_mut();
+    let mut defaulted = 0;
+    if unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) }
+        == 0
+        || present == 0
+        || dacl.is_null()
+        || unsafe { IsValidAcl(dacl) } == 0
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let mut info: ACL_SIZE_INFORMATION = unsafe { zeroed() };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+        || info.AceCount != 4
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let system = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+    let expected = [
+        (system.as_slice(), JOB_OBJECT_ALL_ACCESS_MASK),
+        (service, JOB_OBJECT_ALL_ACCESS_MASK),
+        (keeper.as_bytes(), JOB_OBJECT_SYNCHRONIZE_ACCESS),
+        (OWNER_RIGHTS_SID.as_slice(), JOB_OBJECT_SYNCHRONIZE_ACCESS),
+    ];
+    for (index, (sid, mask)) in expected.iter().enumerate() {
+        let mut ace = null_mut();
+        if unsafe { GetAce(dacl, index as u32, &mut ace) } == 0 || ace.is_null() {
+            return Err(BrokerFault::Denied);
+        }
+        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        if header.AceType != 0 {
+            return Err(BrokerFault::Denied);
+        }
+        let allowed = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+        let sid_ptr = unsafe {
+            ace.cast::<u8>()
+                .add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
+                .cast()
+        };
+        if allowed.Mask != *mask || copied_sid(sid_ptr)? != *sid {
+            return Err(BrokerFault::Denied);
+        }
+    }
+    Ok(())
 }
 
 fn observe_user_object_process_access(
@@ -8917,6 +9229,7 @@ pub(crate) fn configured_test_launch_root() -> Arc<TrustedLaunchRoot> {
             path: final_path,
             _components: vec![handle],
             workload_token: None,
+            keeper_token: OnceLock::new(),
             test_only_untrusted: true,
         })
     })
@@ -9070,6 +9383,40 @@ mod tests {
     }
 
     #[test]
+    fn keeper_sid_is_stable_distinct_and_service_specific() {
+        let a = WorkloadKeeperSid::for_service_name("Ozma.Service-1").unwrap();
+        let normalized = WorkloadKeeperSid::for_service_name("ozma.service-1").unwrap();
+        let other = WorkloadKeeperSid::for_service_name("ozma.service-2").unwrap();
+        assert_eq!(a, normalized);
+        assert_ne!(a, other);
+        assert_ne!(
+            a.as_bytes(),
+            WorkloadRestrictingSid::for_service_name("ozma.service-1")
+                .unwrap()
+                .as_bytes()
+        );
+        assert!(WorkloadKeeperSid::for_service_name("invalid/service").is_err());
+    }
+
+    #[test]
+    fn keeper_primary_token_has_only_the_keeper_restricting_sid() {
+        if std::env::var_os("OZMAOS_SKIP_WINE_TOKEN_RESTRICTION_TESTS").is_some() {
+            return;
+        }
+        let sid = WorkloadKeeperSid::for_service_name("OzmaKeeperTokenTest").unwrap();
+        let keeper = RestrictedJobKeeperToken::from_current_process(sid).unwrap();
+        assert_ne!(unsafe { IsTokenRestricted(keeper.token.0) }, 0);
+        assert_eq!(
+            token_scalar_information(keeper.token.0, TokenType),
+            Some(TokenPrimary as u32)
+        );
+        assert!(has_expected_keeper_sid(keeper.token.0, &sid).unwrap());
+        let groups = token_information(keeper.token.0, TokenRestrictedSids).unwrap();
+        let raw = unsafe { &*groups.words.as_ptr().cast::<TOKEN_GROUPS>() };
+        assert_eq!(raw.GroupCount, 1);
+    }
+
+    #[test]
     fn restricted_workload_token_removes_unapproved_privileges_and_has_service_restriction() {
         if std::env::var_os("OZMAOS_SKIP_WINE_TOKEN_RESTRICTION_TESTS").is_some() {
             eprintln!("skipping native restricted-token verification under Wine");
@@ -9119,6 +9466,7 @@ mod tests {
             path: PathBuf::new(),
             _components: Vec::new(),
             workload_token: Some(token),
+            keeper_token: OnceLock::new(),
             test_only_untrusted: false,
         };
         let name = new_workload_job_name().unwrap();
@@ -9438,6 +9786,7 @@ mod tests {
             path,
             _components: Vec::new(),
             workload_token: None,
+            keeper_token: OnceLock::new(),
             test_only_untrusted: true,
         });
         let launch = NativeProcessLaunch {
