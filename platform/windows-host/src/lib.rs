@@ -5346,33 +5346,17 @@ mod sqlite_private_settings_tests {
         }
     }
 
-    #[test]
-    fn signed_named_pipe_get_completes_while_submit_is_blocked_in_core_provider() {
-        let database = TestDatabase::new();
-        let digest = "a".repeat(64);
-        let authorized = workload_lifecycle_session()
-            .with_allowed_workload_artifact_digests([digest.clone()])
-            .unwrap();
-        let entry = current_process_catalog_entry(authorized);
-        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
-        let pipe_name = format!(
-            r"\\.\pipe\ozmaos-workload-concurrent-e2e-{}",
-            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
-        );
-        let gate = Arc::new(PipeWorkloadSubmitGate::default());
-        let bridge = CoreServicesRuntimeBridge::open_sqlite(
-            database.path(),
-            HealthSnapshot {
-                supervisor_generation: 4,
-                desired_workloads: 0,
-                workload_backend: "native_process_test".into(),
-            },
-        )
-        .unwrap()
-        .with_workload_lifecycle_provider_factory(GatedPipeWorkloadFactory(gate.clone()));
+    fn spawn_gated_pipe_listener(
+        pipe_name: String,
+        authority: SignedCatalogSessionAuthority,
+        mut bridge: CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend>,
+        max_workers: usize,
+    ) -> (
+        Arc<std::sync::atomic::AtomicBool>,
+        thread::JoinHandle<usize>,
+    ) {
         let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_shutdown = shutting_down.clone();
-        let server_pipe_name = pipe_name.clone();
         let server = thread::spawn(move || {
             let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
             let mut descriptor = null_mut();
@@ -5391,20 +5375,55 @@ mod sqlite_private_settings_tests {
             let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
             let mut security =
                 unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
-            let mut bridge = bridge;
             serve_core_runtime_listener_concurrent_until_with_exchange_timeout_and_observer(
-                &server_pipe_name,
+                &pipe_name,
                 &mut security,
                 &authority,
                 Instant::now() + Duration::from_secs(15),
                 Duration::from_secs(10),
                 || server_shutdown.load(std::sync::atomic::Ordering::Acquire),
                 &mut bridge,
-                4,
+                max_workers,
                 |_| {},
             )
             .unwrap()
         });
+        (shutting_down, server)
+    }
+
+    fn gated_pipe_bridge(
+        database_path: &Path,
+        gate: Arc<PipeWorkloadSubmitGate>,
+    ) -> CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend> {
+        CoreServicesRuntimeBridge::open_sqlite(
+            database_path,
+            HealthSnapshot {
+                supervisor_generation: 4,
+                desired_workloads: 0,
+                workload_backend: "native_process_test".into(),
+            },
+        )
+        .unwrap()
+        .with_workload_lifecycle_provider_factory(GatedPipeWorkloadFactory(gate))
+    }
+
+    #[test]
+    fn signed_named_pipe_get_completes_while_submit_is_blocked_in_core_provider() {
+        let database = TestDatabase::new();
+        let digest = "a".repeat(64);
+        let authorized = workload_lifecycle_session()
+            .with_allowed_workload_artifact_digests([digest.clone()])
+            .unwrap();
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-workload-concurrent-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let gate = Arc::new(PipeWorkloadSubmitGate::default());
+        let bridge = gated_pipe_bridge(database.path(), gate.clone());
+        let (shutting_down, server) =
+            spawn_gated_pipe_listener(pipe_name.clone(), authority, bridge, 4);
 
         let submit_pipe_name = pipe_name.clone();
         let submit = thread::spawn(move || {
@@ -5455,6 +5474,150 @@ mod sqlite_private_settings_tests {
         assert_eq!(
             get_response["result"]["Ok"]["desired"]["id"],
             "concurrent-get"
+        );
+    }
+
+    #[test]
+    fn concurrent_pipe_listener_queues_at_worker_limit_and_accepts_after_release() {
+        let database = TestDatabase::new();
+        let digest = "a".repeat(64);
+        let authorized = workload_lifecycle_session()
+            .with_allowed_workload_artifact_digests([digest.clone()])
+            .unwrap();
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-workload-saturation-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let gate = Arc::new(PipeWorkloadSubmitGate::default());
+        let bridge = gated_pipe_bridge(database.path(), gate.clone());
+        let (shutting_down, server) =
+            spawn_gated_pipe_listener(pipe_name.clone(), authority, bridge, 1);
+
+        let submit_pipe_name = pipe_name.clone();
+        let submit = thread::spawn(move || {
+            named_pipe_exchange(
+                &submit_pipe_name,
+                2,
+                json!({
+                    "workload_id":"saturated-submit",
+                    "expected_store_revision":0,
+                    "backend":"native_process",
+                    "artifact_digest":digest
+                }),
+            )
+        });
+        assert!(
+            gate.wait_until_entered(Duration::from_secs(5)),
+            "Submit did not reach its provider gate"
+        );
+
+        let get_pipe_name = pipe_name.clone();
+        let (get_started_tx, get_started_rx) = std::sync::mpsc::channel();
+        let (get_sent_tx, get_sent_rx) = std::sync::mpsc::channel();
+        let (get_response_tx, get_response_rx) = std::sync::mpsc::channel();
+        let get = thread::spawn(move || {
+            get_started_tx.send(()).unwrap();
+            let mut pipe = open_test_pipe(&get_pipe_name);
+            pipe.write_all(&pipe_request(3, json!({"workload_id":"queued-get"})))
+                .unwrap();
+            get_sent_tx.send(()).unwrap();
+            let mut prefix = [0; 4];
+            pipe.read_exact(&mut prefix).unwrap();
+            let length = u32::from_be_bytes(prefix) as usize;
+            let mut body = vec![0; length];
+            pipe.read_exact(&mut body).unwrap();
+            get_response_tx
+                .send(serde_json::from_slice::<Value>(&body).unwrap())
+                .unwrap();
+        });
+        get_started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Get client did not start connecting");
+        get_sent_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("Get client did not send its queued request");
+        assert!(
+            get_response_rx
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "worker saturation must keep the queued Get from completing"
+        );
+
+        gate.release();
+        let submit_response = submit.join().unwrap();
+        get.join().unwrap();
+        let get_response = get_response_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("queued Get did not complete after worker capacity returned");
+        shutting_down.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(server.join().unwrap(), 2);
+        assert_eq!(
+            submit_response["result"]["Ok"]["disposition"],
+            "desired_committed"
+        );
+        assert_eq!(get_response["result"]["Ok"]["desired"]["id"], "queued-get");
+    }
+
+    #[test]
+    fn concurrent_pipe_listener_drains_blocked_worker_before_shutdown_returns() {
+        let database = TestDatabase::new();
+        let digest = "a".repeat(64);
+        let authorized = workload_lifecycle_session()
+            .with_allowed_workload_artifact_digests([digest.clone()])
+            .unwrap();
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-workload-drain-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let gate = Arc::new(PipeWorkloadSubmitGate::default());
+        let bridge = gated_pipe_bridge(database.path(), gate.clone());
+        let (shutting_down, server) =
+            spawn_gated_pipe_listener(pipe_name.clone(), authority, bridge, 2);
+        let (server_done_tx, server_done_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let accepted = server.join().unwrap();
+            let _ = server_done_tx.send(accepted);
+        });
+
+        let submit_pipe_name = pipe_name.clone();
+        let submit = thread::spawn(move || {
+            named_pipe_exchange(
+                &submit_pipe_name,
+                2,
+                json!({
+                    "workload_id":"shutdown-submit",
+                    "expected_store_revision":0,
+                    "backend":"native_process",
+                    "artifact_digest":digest
+                }),
+            )
+        });
+        assert!(
+            gate.wait_until_entered(Duration::from_secs(5)),
+            "Submit did not reach its provider gate"
+        );
+        shutting_down.store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            server_done_rx
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "listener returned while its authorized Submit worker was blocked"
+        );
+
+        gate.release();
+        let submit_response = submit.join().unwrap();
+        let accepted = server_done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("listener did not return after the blocked worker drained");
+        server.join().unwrap();
+        assert_eq!(accepted, 1);
+        assert_eq!(
+            submit_response["result"]["Ok"]["disposition"],
+            "desired_committed"
         );
     }
 

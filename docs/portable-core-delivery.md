@@ -150,8 +150,11 @@ dispatch through cloned per-session lifecycle factories; other Core operations
 retain serialized bridge dispatch. The service uses eight workers and a
 30-second exchange timeout. The signed Named Pipe test blocks Submit inside
 the Core provider and requires a second client's Get to finish within three
-seconds. The focused test passes under Wine, Windows GNU service and test
-harness compilation pass, and `scripts/check.sh` passes locally. Hosted run
+seconds. Additional tests hold the sole worker at its cap and check that a
+queued Get completes after release, then request shutdown during a blocked
+Submit and verify the listener waits for the worker to drain. All three
+focused tests pass under Wine; Windows GNU service and test harness
+compilation pass, and `scripts/check.sh` passes locally. Hosted run
 `49125183343` on `a1f0be9` passed the native Windows host-boundary suite,
 service configuration, SCM lifecycle and report validation on Windows Server
 2025 Datacenter build 26100. The SCM report SHA-256 is
