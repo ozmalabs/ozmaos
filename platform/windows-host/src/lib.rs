@@ -101,6 +101,37 @@ pub use workload_process::{
     TrustedLaunchRoot, WindowsJobResourceLimits, WindowsWorkloadProcessManager,
 };
 
+/// Retain a synchronization-only Job Object handle until the service signals
+/// its private keeper release event. The service launcher is responsible for
+/// duplicating these handles into this restricted helper process.
+pub fn wait_for_job_keeper_release(
+    job_handle_value: usize,
+    release_event_value: usize,
+) -> io::Result<()> {
+    if job_handle_value == 0 || release_event_value == 0 || job_handle_value == release_event_value
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "job keeper handles must be nonzero and distinct",
+        ));
+    }
+    let job = job_handle_value as HANDLE;
+    let release_event = release_event_value as HANDLE;
+    // Keep the job handle open for the entire wait. Capture a wait error
+    // before closing either handle so the returned OS error remains precise.
+    let wait = unsafe { WaitForSingleObject(release_event, u32::MAX) };
+    let result = if wait == WAIT_OBJECT_0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    };
+    unsafe {
+        CloseHandle(release_event);
+        CloseHandle(job);
+    }
+    result
+}
+
 const MAX_TOKEN_INFORMATION_BYTES: usize = 64 * 1024;
 const MAX_SID_BYTES: usize = 68;
 const MAX_ACL_ACE_COUNT: u32 = 4096;

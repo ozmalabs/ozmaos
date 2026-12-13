@@ -1283,6 +1283,8 @@ impl RestrictedJobKeeperToken {
         }
         let source = OwnedHandle(source);
         if unsafe { IsTokenRestricted(source.0) } != 0 {
+            #[cfg(test)]
+            eprintln!("job keeper token stage=source-restricted");
             return Err(BrokerFault::Denied);
         }
         let attr = SID_AND_ATTRIBUTES {
@@ -1305,6 +1307,8 @@ impl RestrictedJobKeeperToken {
         } == 0
             || restricted.is_null()
         {
+            #[cfg(test)]
+            eprintln!("job keeper token stage=create-restricted failed");
             return Err(win32_failure("CreateRestrictedToken(job keeper)"));
         }
         let restricted = OwnedHandle(restricted);
@@ -1321,10 +1325,19 @@ impl RestrictedJobKeeperToken {
         } == 0
             || primary.is_null()
         {
+            #[cfg(test)]
+            eprintln!("job keeper token stage=duplicate-primary failed");
             return Err(win32_failure("DuplicateTokenEx(job keeper)"));
         }
         let token = OwnedHandle(primary);
-        if unsafe { IsTokenRestricted(token.0) } == 0 || !has_expected_keeper_sid(token.0, &sid)? {
+        if unsafe { IsTokenRestricted(token.0) } == 0 {
+            #[cfg(test)]
+            eprintln!("job keeper token stage=restricted-check failed");
+            return Err(BrokerFault::Denied);
+        }
+        if !has_expected_keeper_sid(token.0, &sid)? {
+            #[cfg(test)]
+            eprintln!("job keeper token stage=restricted-sid missing expected={sid}");
             return Err(BrokerFault::Denied);
         }
         Ok(Self { token })
@@ -1337,6 +1350,11 @@ fn has_expected_keeper_sid(
 ) -> Result<bool, BrokerFault> {
     let groups = token_information(token, TokenRestrictedSids)?;
     if groups.byte_len < std::mem::offset_of!(TOKEN_GROUPS, Groups) {
+        #[cfg(test)]
+        eprintln!(
+            "job keeper token stage=restricted-groups header-too-short bytes={}",
+            groups.byte_len
+        );
         return Err(BrokerFault::Denied);
     }
     let raw = unsafe { &*groups.words.as_ptr().cast::<TOKEN_GROUPS>() };
@@ -1357,6 +1375,8 @@ fn has_expected_keeper_sid(
             return Ok(true);
         }
     }
+    #[cfg(test)]
+    eprintln!("job keeper token stage=restricted-groups expected-missing count={count}");
     Ok(false)
 }
 
@@ -1436,10 +1456,17 @@ fn token_information(token: HANDLE, class: i32) -> Result<AlignedTokenInformatio
             "GetTokenInformation(TokenElevation)"
         } else if class == TokenPrivileges {
             "GetTokenInformation(TokenPrivileges)"
+        } else if class == TokenRestrictedSids {
+            "GetTokenInformation(TokenRestrictedSids)"
         } else {
             "GetTokenInformation(other class)"
         };
-        return Err(win32_failure(class_name));
+        let error = unsafe { GetLastError() };
+        #[cfg(test)]
+        eprintln!("{class_name} failed written={written} required={required} Win32={error}");
+        #[cfg(not(test))]
+        let _ = class_name;
+        return Err(map_win32_error(error));
     }
     words.truncate((written as usize).div_ceil(size_of::<u64>()));
     Ok(AlignedTokenInformation {
@@ -3632,17 +3659,34 @@ fn verify_recovered_job_security(job: HANDLE, root: &TrustedLaunchRoot) -> Resul
         return Err(BrokerFault::Unavailable);
     }
     let descriptor = LocalSecurityDescriptor(descriptor);
-    if copied_sid(owner)? != current_process_user_sid()? {
+    let owner_sid = copied_sid(owner)?;
+    let process_sid = current_process_user_sid().map_err(|error| {
+        #[cfg(test)]
+        eprintln!("workload recovery stage=process_sid fault={error:?}");
+        error
+    })?;
+    if owner_sid != process_sid {
+        #[cfg(test)]
+        eprintln!("workload recovery stage=owner_sid mismatch");
         return Err(BrokerFault::Denied);
     }
-    let absolute = absolute_security_descriptor(descriptor.0, "recovered workload Job Object")?;
+    let absolute = absolute_security_descriptor(descriptor.0, "recovered workload Job Object")
+        .map_err(|error| {
+            #[cfg(test)]
+            eprintln!("workload recovery stage=absolute_descriptor fault={error:?}");
+            error
+        })?;
     let mapping = GENERIC_MAPPING {
         GenericRead: 0x0002_0004,
         GenericWrite: 0x0002_000b,
         GenericExecute: 0x0012_0000,
         GenericAll: JOB_OBJECT_ALL_ACCESS_MASK,
     };
-    let token = duplicate_token_for_access_check(token.handle())?;
+    let token = duplicate_token_for_access_check(token.handle()).map_err(|error| {
+        #[cfg(test)]
+        eprintln!("workload recovery stage=duplicate_workload_token fault={error:?}");
+        error
+    })?;
     check_access_denied(
         absolute.descriptor(),
         token.0,
@@ -8650,7 +8694,10 @@ fn workload_job_security_descriptor(
         JOB_OBJECT_ALL_ACCESS_MASK,
         "restricted workload Job Object access",
     )?;
-    check_access_denied(
+    // The workload token retains its service owner SID, so OWNER RIGHTS can
+    // grant SYNCHRONIZE. This only observes job completion; the management
+    // access check above must still deny all Job Object control rights.
+    check_access_granted(
         absolute.descriptor(),
         workload_access_token.0,
         &mapping,

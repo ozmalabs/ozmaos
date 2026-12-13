@@ -372,6 +372,37 @@ mod windows_main {
         result.ok_or_else(|| "missing --config <absolute-path>".into())
     }
 
+    fn parse_job_keeper_args(args: &[OsString]) -> Result<Option<(usize, usize)>, String> {
+        if !args
+            .first()
+            .is_some_and(|arg| arg == OsStr::new("--job-keeper"))
+        {
+            return Ok(None);
+        }
+        if args.len() != 3 {
+            return Err("private keeper mode requires exactly two handle values".into());
+        }
+        let parse_handle = |arg: &OsStr| -> Result<usize, String> {
+            let value = arg
+                .to_str()
+                .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                .ok_or_else(|| "private keeper handle must be unsigned decimal".to_owned())?;
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| "private keeper handle is out of range".to_owned())?;
+            if parsed == 0 {
+                return Err("private keeper handle must be nonzero".into());
+            }
+            Ok(parsed)
+        };
+        let job = parse_handle(&args[1])?;
+        let release = parse_handle(&args[2])?;
+        if job == release {
+            return Err("private keeper handles must be distinct".into());
+        }
+        Ok(Some((job, release)))
+    }
+
     fn service_main(args: Vec<OsString>) {
         let result = (|| {
             // SCM service-main arguments are separate from the executable's
@@ -545,6 +576,20 @@ mod windows_main {
 
     pub fn main() {
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+        match parse_job_keeper_args(&args) {
+            Ok(Some((job, release))) => {
+                if let Err(error) = ozmaos_windows_host::wait_for_job_keeper_release(job, release) {
+                    eprintln!("private workload keeper failed: {error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+            Ok(None) => {}
+        }
         if args
             .first()
             .is_some_and(|arg| arg == OsStr::new("--service"))
@@ -574,6 +619,42 @@ mod windows_main {
         } else if let Err(error) = run_cli(args) {
             eprintln!("{error}");
             std::process::exit(2);
+        }
+    }
+
+    #[cfg(test)]
+    mod keeper_argument_tests {
+        use super::parse_job_keeper_args;
+        use std::ffi::OsString;
+
+        fn args(values: &[&str]) -> Vec<OsString> {
+            values.iter().map(OsString::from).collect()
+        }
+
+        #[test]
+        fn private_keeper_mode_requires_two_distinct_decimal_handles() {
+            assert_eq!(
+                parse_job_keeper_args(&args(&["--job-keeper", "123", "456"])).unwrap(),
+                Some((123, 456))
+            );
+            for invalid in [
+                vec!["--job-keeper"],
+                vec!["--job-keeper", "123"],
+                vec!["--job-keeper", "123", "456", "extra"],
+                vec!["--job-keeper", "0", "456"],
+                vec!["--job-keeper", "+123", "456"],
+                vec!["--job-keeper", "123", "123"],
+                vec!["--job-keeper", "184467440737095516160", "456"],
+            ] {
+                assert!(
+                    parse_job_keeper_args(&args(&invalid)).is_err(),
+                    "{invalid:?}"
+                );
+            }
+            assert_eq!(
+                parse_job_keeper_args(&args(&["--service", "--config", "x"])).unwrap(),
+                None
+            );
         }
     }
 }
