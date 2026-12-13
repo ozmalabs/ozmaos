@@ -62,14 +62,15 @@ use windows_sys::Win32::Security::{
     GetSecurityDescriptorOwner, GetTokenInformation, InitializeAcl, IsTokenRestricted, IsValidAcl,
     IsValidSecurityDescriptor, IsValidSid, LookupAccountNameW, MakeAbsoluteSD, MapGenericMask,
     SecurityImpersonation, SetSecurityDescriptorDacl, SetUserObjectSecurity, SidTypeUser,
-    TokenElevation, TokenGroups, TokenPrimary, TokenPrivileges, TokenRestrictedSids,
-    TokenSessionId, TokenType, TokenUser, ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL,
-    ACL_REVISION, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
-    GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES,
-    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION,
-    SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
-    SID_NAME_USE, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-    TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    SidTypeWellKnownGroup, TokenElevation, TokenGroups, TokenPrimary, TokenPrivileges,
+    TokenRestrictedSids, TokenSessionId, TokenType, TokenUser, ACCESS_ALLOWED_ACE,
+    ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
+    INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+    PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
+    SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, SID_NAME_USE, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES,
+    TOKEN_QUERY, TOKEN_USER,
 };
 #[cfg(any(debug_assertions, test))]
 use windows_sys::Win32::Security::{
@@ -976,7 +977,7 @@ pub fn provision_trusted_launch_root(
         ));
     }
 
-    let service_sid = lookup_service_account_sid(service_account_name)
+    let service_sid = lookup_service_account_sid(service_name, service_account_name)
         .map_err(|error| launch_root_provision_error("service account SID lookup", error))?;
     let service_sid_text = sid_to_string(service_sid.as_ptr().cast_mut().cast())
         .map_err(|error| launch_root_provision_error("service SID formatting", error))?;
@@ -1090,6 +1091,24 @@ fn validate_service_account_binding(
     Ok(())
 }
 
+fn service_account_sid_type_is_valid(
+    service_name: &str,
+    account_name: &str,
+    account_use: SID_NAME_USE,
+) -> bool {
+    let is_virtual_service_account = account_name
+        .get(.."NT SERVICE\\".len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("NT SERVICE\\"));
+    if is_virtual_service_account {
+        // Windows resolves `NT SERVICE\\<name>` to a service SID, which
+        // LookupAccountNameW classifies as a well-known group SID.
+        account_name.eq_ignore_ascii_case(&format!(r"NT SERVICE\{service_name}"))
+            && account_use == SidTypeWellKnownGroup
+    } else {
+        account_use == SidTypeUser
+    }
+}
+
 fn trusted_launch_root_sddl(service_sid: &str, workload_sid: &str) -> String {
     format!(
         "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;{service_sid})(A;;0x000000a0;;;{workload_sid})"
@@ -1105,7 +1124,10 @@ fn is_local_drive_path(path: &Path) -> bool {
         && normalized[2] == b'\\' as u16
 }
 
-fn lookup_service_account_sid(account_name: &str) -> Result<AlignedSid, BrokerFault> {
+fn lookup_service_account_sid(
+    service_name: &str,
+    account_name: &str,
+) -> Result<AlignedSid, BrokerFault> {
     let wide_name = account_name
         .encode_utf16()
         .chain(Some(0))
@@ -1166,12 +1188,12 @@ fn lookup_service_account_sid(account_name: &str) -> Result<AlignedSid, BrokerFa
     if !lookup_succeeded
         || actual_sid_length != sid_length
         || actual_domain_length > domain_length
-        || account_use != SidTypeUser
+        || !service_account_sid_type_is_valid(service_name, account_name, account_use)
         || unsafe { IsValidSid(sid.as_ptr().cast_mut().cast()) } == 0
         || unsafe { GetLengthSid(sid.as_ptr().cast_mut().cast()) } != actual_sid_length
     {
         eprintln!(
-            "trusted launch-root service SID lookup result rejected: success={} win32={} sid_length={}/{} domain_length={}/{} account_use={} expected_user={}",
+            "trusted launch-root service SID lookup result rejected: success={} win32={} sid_length={}/{} domain_length={}/{} account_use={} account_name_matches_service={}",
             lookup_succeeded,
             lookup_error,
             actual_sid_length,
@@ -1179,7 +1201,7 @@ fn lookup_service_account_sid(account_name: &str) -> Result<AlignedSid, BrokerFa
             actual_domain_length,
             domain_length,
             account_use,
-            SidTypeUser
+            account_name.eq_ignore_ascii_case(&format!(r"NT SERVICE\{service_name}"))
         );
         return Err(BrokerFault::Denied);
     }
@@ -10893,6 +10915,35 @@ mod tests {
             trusted_launch_root_sddl("S-1-5-80-123", "S-1-5-21-1-2-3"),
             "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;S-1-5-80-123)(A;;0x000000a0;;;S-1-5-21-1-2-3)"
         );
+    }
+
+    #[test]
+    fn launch_root_service_sid_type_matches_account_kind() {
+        assert!(service_account_sid_type_is_valid(
+            "OzmaExample",
+            r"NT SERVICE\OzmaExample",
+            SidTypeWellKnownGroup
+        ));
+        assert!(!service_account_sid_type_is_valid(
+            "OzmaExample",
+            r"NT SERVICE\OzmaExample",
+            SidTypeUser
+        ));
+        assert!(!service_account_sid_type_is_valid(
+            "OzmaExample",
+            r"NT SERVICE\AnotherService",
+            SidTypeWellKnownGroup
+        ));
+        assert!(service_account_sid_type_is_valid(
+            "OzmaExample",
+            r"CONTOSO\ozma-gmsa$",
+            SidTypeUser
+        ));
+        assert!(!service_account_sid_type_is_valid(
+            "OzmaExample",
+            r"CONTOSO\ozma-gmsa$",
+            SidTypeWellKnownGroup
+        ));
     }
 
     #[test]

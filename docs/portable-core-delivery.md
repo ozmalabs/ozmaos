@@ -1006,9 +1006,13 @@ configuration suites but failed install with `Denied` during root provisioning; 
 records cleanup and service removal. Run `49141970709` on `81a375a` also failed during service-account SID lookup;
 its report SHA-256 is
 `02cbdcd4eaea7d92accafb8b3ced854450026023c9856f8c00d289758f7978a9`. The
-first diagnostic run did not identify the stage; the follow-up narrowed it to
-SID lookup but lacked raw API status/type/length values. Current local logging
-adds those values for the next native run.
+first diagnostic run did not identify the stage. The follow-up captured a
+successful exact `NT SERVICE\<configured-name>` lookup classified as
+`SidTypeWellKnownGroup (5)`; the implementation had incorrectly required
+`SidTypeUser (1)`. The local correction accepts the group type only for the
+exact configured virtual service account and keeps managed service accounts
+restricted to `SidTypeUser`. A focused account-kind regression was added; native
+SCM confirmation of the corrected lookup is pending.
 Wine does not verify Windows ownership or SCM semantics. Keep 2C
 `in_progress` and qualification `none` pending the native rerun and broader
 provider matrix.
