@@ -127,6 +127,15 @@ commit. The focused Windows GNU test compiles and its Wine execution passes.
 Native hosted confirmation is pending; this is provider-test evidence, not
 2C.6 closure.
 
+The follow-up extends snapshot paging through the signed Named Pipe/Core route.
+It obtains page one, closes and reopens the SQLite provider, resumes the cursor
+without skipping entries, then checks foreign-owner and stale-cursor denials
+after a subsequent commit while confirming the denials leave the change-row
+count unchanged. Windows GNU host-test compilation passes and the focused
+`signed_named_pipe_file_entry_snapshot_resumes_after_sqlite_reopen` selector
+passes under Wine. This is simulated local development evidence; native hosted
+confirmation, the remaining 2C.6 matrix and power-loss durability remain open.
+
 The current 2C.6 local path-replacement increment adds a lifetime Windows
 handle lease for each configured SQLite database used by Settings, OzmaFS,
 Workloads, and Logs. It opens path components from the volume root toward the
