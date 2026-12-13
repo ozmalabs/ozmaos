@@ -2229,6 +2229,64 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "OzmaFS item unavailable after crash recovery: {recovered_item}"
             ));
         }
+        let crash_settings_replay =
+            pipe_request(&fixture.pipe_name, "settings_put", settings_put.clone())?;
+        let crash_item_replay = pipe_request(&fixture.pipe_name, "ozma_fs_put", item_put.clone())?;
+        let crash_log_replay =
+            pipe_request(&fixture.pipe_name, "ozma_log_append", log_append.clone())?;
+        let crash_log_head = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_head",
+            json!({"stream":"stdout"}),
+        )?;
+        let crash_log_tail = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_tail",
+            json!({"stream":"stdout","after_sequence":0,"limit":16}),
+        )?;
+        if crash_settings_replay["replayed"] != true
+            || crash_settings_replay["revision"] != settings_receipt["revision"]
+            || crash_item_replay["replayed"] != true
+            || crash_item_replay["revision"] != item_receipt["revision"]
+            || crash_log_replay["replayed"] != true
+            || crash_log_replay["sequence"] != log_receipt["sequence"]
+            || crash_log_replay["digest"] != log_receipt["digest"]
+            || crash_log_head["latest_sequence"] != 4
+            || crash_log_tail["latest_sequence"] != 4
+            || crash_log_tail["dropped_records"] != 3
+            || crash_log_tail["dropped_bytes"] != 15
+        {
+            return Err(format!(
+                "durable receipts changed after hard crash: settings={crash_settings_replay}; item={crash_item_replay}; log={crash_log_replay}; head={crash_log_head}; tail={crash_log_tail}"
+            ));
+        }
+        evidence.cases.insert(
+            "durable_receipts_after_hard_crash".into(),
+            json!({
+                "status":"passed",
+                "settings":{
+                    "replayed":crash_settings_replay["replayed"],
+                    "revision":crash_settings_replay["revision"],
+                    "value_after_replay":after_recovery["value"]
+                },
+                "ozmafs":{
+                    "replayed":crash_item_replay["replayed"],
+                    "revision":crash_item_replay["revision"],
+                    "bytes_after_replay":recovered_item["bytes"]
+                },
+                "logs":{
+                    "replayed":crash_log_replay["replayed"],
+                    "sequence":crash_log_replay["sequence"],
+                    "digest":crash_log_replay["digest"],
+                    "head_after_replay":crash_log_head["latest_sequence"],
+                    "tail_after_replay":{
+                        "latest_sequence":crash_log_tail["latest_sequence"],
+                        "dropped_records":crash_log_tail["dropped_records"],
+                        "dropped_bytes":crash_log_tail["dropped_bytes"]
+                    }
+                }
+            }),
+        );
         let startup_trace_full =
             fs::read_to_string(fixture.root.join("state/workload.startup-trace"))
                 .map_err(|error| format!("read hard-crash startup trace: {error}"))?;

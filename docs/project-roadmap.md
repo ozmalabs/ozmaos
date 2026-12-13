@@ -1843,6 +1843,16 @@ report-validator tests pass, and `scripts/preflight.sh` passes. Native Windows
 suite and SCM lifecycle evidence remain required before accepting the
 migration slice; qualification remains `none`.
 
+The next local 2C recovery increment extends `crash_recovery` in the installed
+service harness. After terminating and restarting the service, it replays the
+original SettingsPut, OzmaFsPut, and log append request IDs, then checks the
+original revisions, value and bytes, log sequence and digest, head, and drop
+counters. The strict report validator requires this as
+`durable_receipts_after_hard_crash` and mutation tests reject missing or altered
+receipt evidence. This is process-termination recovery evidence only; the
+native SCM lifecycle run and full 2C matrix remain required, and qualification
+stays `none`.
+
 ### 0B and 2C execution checkpoint (2026-12-12)
 
 The status broker now has static, simulated-development, and unavailable

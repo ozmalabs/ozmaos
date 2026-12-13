@@ -498,6 +498,30 @@ CASES["crash_recovery"] = {
         "startup:window-station:ace-journal=stale-object-absent:object=Service-0x0-1$",
     ],
 }
+CASES["durable_receipts_after_hard_crash"] = {
+    "status": "passed",
+    "settings": {
+        "replayed": True,
+        "revision": 1,
+        "value_after_replay": "blue",
+    },
+    "ozmafs": {
+        "replayed": True,
+        "revision": 1,
+        "bytes_after_replay": [111, 122, 109, 97],
+    },
+    "logs": {
+        "replayed": True,
+        "sequence": 1,
+        "digest": hashlib.sha256(bytes([111, 107, 49])).hexdigest(),
+        "head_after_replay": 4,
+        "tail_after_replay": {
+            "latest_sequence": 4,
+            "dropped_records": 3,
+            "dropped_bytes": 15,
+        },
+    },
+}
 CASES["window_object_lifecycle"] = {
     "status": "passed",
     "normal_stop": {
@@ -932,6 +956,67 @@ class WindowsServiceReportTests(unittest.TestCase):
         del value["cases"]["crash_recovery"]
         with self.assertRaisesRegex(ValueError, "missing required lifecycle cases"):
             VALIDATOR.validate(value)
+
+        value = report()
+        del value["cases"]["durable_receipts_after_hard_crash"]
+        with self.assertRaisesRegex(ValueError, "missing required lifecycle cases"):
+            VALIDATOR.validate(value)
+
+    def test_hard_crash_requires_exact_app_receipt_replay_without_mutation(self) -> None:
+        mutations = (
+            ("settings replay", ("settings", "replayed"), False),
+            ("settings revision", ("settings", "revision"), 2),
+            ("settings readback", ("settings", "value_after_replay"), "red"),
+            ("OzmaFS replay", ("ozmafs", "replayed"), False),
+            ("OzmaFS revision", ("ozmafs", "revision"), 2),
+            ("OzmaFS bytes", ("ozmafs", "bytes_after_replay"), [9]),
+            ("log replay", ("logs", "replayed"), False),
+            ("log sequence", ("logs", "sequence"), 2),
+            ("log digest", ("logs", "digest"), "f" * 64),
+            ("log head", ("logs", "head_after_replay"), 5),
+            (
+                "tail sequence",
+                ("logs", "tail_after_replay", "latest_sequence"),
+                5,
+            ),
+            (
+                "dropped records",
+                ("logs", "tail_after_replay", "dropped_records"),
+                4,
+            ),
+            (
+                "dropped bytes",
+                ("logs", "tail_after_replay", "dropped_bytes"),
+                16,
+            ),
+        )
+        for name, path, invalid in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                target = value["cases"]["durable_receipts_after_hard_crash"]
+                for field in path[:-1]:
+                    target = target[field]
+                target[path[-1]] = invalid
+                with self.assertRaisesRegex(
+                    ValueError, "durable_receipts_after_hard_crash must prove"
+                ):
+                    VALIDATOR.validate(value)
+
+    def test_hard_crash_receipt_report_shape_is_closed(self) -> None:
+        mutations = (
+            lambda case: case["settings"].pop("revision"),
+            lambda case: case["ozmafs"].pop("bytes_after_replay"),
+            lambda case: case["logs"].pop("tail_after_replay"),
+            lambda case: case["settings"].__setitem__("extra", True),
+        )
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                value = report()
+                mutate(value["cases"]["durable_receipts_after_hard_crash"])
+                with self.assertRaisesRegex(
+                    ValueError, "durable_receipts_after_hard_crash must prove"
+                ):
+                    VALIDATOR.validate(value)
 
     def test_settings_restart_requires_distinct_id_stale_cas_conflict_and_no_effect(self) -> None:
         mutations = (

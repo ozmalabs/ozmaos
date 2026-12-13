@@ -30,6 +30,7 @@ REQUIRED_CASES = {
     "workload_recovery_lost_stop",
     "restart_and_durable_replay",
     "crash_recovery",
+    "durable_receipts_after_hard_crash",
     "ace_journal_crash_recovery",
     "service_stop_workload_drain",
     "stop",
@@ -1295,6 +1296,49 @@ def validate(report: Any) -> None:
         or any(not isinstance(line, str) for line in startup_trace)
     ):
         raise ValueError("crash_recovery must prove the root and descendant survived service termination and were drained before ACE pruning")
+    crash_receipts = cases["durable_receipts_after_hard_crash"]
+    settings_receipt = crash_receipts.get("settings") if isinstance(crash_receipts, dict) else None
+    ozmafs_receipt = crash_receipts.get("ozmafs") if isinstance(crash_receipts, dict) else None
+    log_receipt = crash_receipts.get("logs") if isinstance(crash_receipts, dict) else None
+    log_tail = log_receipt.get("tail_after_replay") if isinstance(log_receipt, dict) else None
+    if (
+        not isinstance(crash_receipts, dict)
+        or crash_receipts.keys() != {"status", "settings", "ozmafs", "logs"}
+        or crash_receipts.get("status") != "passed"
+        or not isinstance(settings_receipt, dict)
+        or settings_receipt.keys() != {"replayed", "revision", "value_after_replay"}
+        or settings_receipt.get("replayed") is not True
+        or type(settings_receipt.get("revision")) is not int
+        or settings_receipt.get("revision") != 1
+        or settings_receipt.get("value_after_replay") != "blue"
+        or not isinstance(ozmafs_receipt, dict)
+        or ozmafs_receipt.keys() != {"replayed", "revision", "bytes_after_replay"}
+        or ozmafs_receipt.get("replayed") is not True
+        or type(ozmafs_receipt.get("revision")) is not int
+        or ozmafs_receipt.get("revision") != 1
+        or ozmafs_receipt.get("bytes_after_replay") != [111, 122, 109, 97]
+        or not isinstance(log_receipt, dict)
+        or log_receipt.keys() != {
+            "replayed", "sequence", "digest", "head_after_replay", "tail_after_replay"
+        }
+        or log_receipt.get("replayed") is not True
+        or type(log_receipt.get("sequence")) is not int
+        or log_receipt.get("sequence") != 1
+        or not isinstance(log_receipt.get("digest"), str)
+        or log_receipt.get("digest") != logs_case["append"].get("digest")
+        or log_receipt.get("head_after_replay") != 4
+        or not isinstance(log_tail, dict)
+        or log_tail.keys() != {"latest_sequence", "dropped_records", "dropped_bytes"}
+        or type(log_tail.get("latest_sequence")) is not int
+        or log_tail.get("latest_sequence") != 4
+        or type(log_tail.get("dropped_records")) is not int
+        or log_tail.get("dropped_records") != 3
+        or type(log_tail.get("dropped_bytes")) is not int
+        or log_tail.get("dropped_bytes") != 15
+    ):
+        raise ValueError(
+            "durable_receipts_after_hard_crash must prove exact settings, OzmaFS, and log replay without changing stored state"
+        )
     job_lines = [
         line for line in startup_trace
         if line.startswith("startup:workload-job:recovered:name=")
