@@ -87,9 +87,14 @@ found the C fixture never spawned its descendant: the quoted
 The parser now accepts that delimiter; cross-build and native SCM rerun remain
 pending.
 
-Run `49070918714` still found no live child. The fixture now spawns one for
-every workload root and reports a child-creation Win32 error in the root exit
-code if creation fails. Native rerun is pending.
+Run `49071522668` still found no live child; the root remained active, so the
+crash and removal cases were deferred. Run `49073227284` then showed process
+enumeration found only the root, with the SCM service as its parent. The
+fixture now marks child mode through an explicit entry in a copied, sorted
+Unicode environment block instead of parsing command-line text. Environment
+setup and `CreateProcessW` failures have distinct root exit codes. A source
+regression, MinGW fixture cross-build/import check, Windows GNU test compile,
+and focused Wine test pass; another native SCM run is required.
 
 The Windows Core bridge now has an injectable development log provider for
 operations 20–22, with owner/app-scoped append, tail and digest-bound NDJSON

@@ -197,6 +197,16 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn workload_fixture_child_mode_uses_explicit_environment() {
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("OZMAOS_WORKLOAD_FIXTURE_CHILD"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("GetEnvironmentVariableW"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("CREATE_UNICODE_ENVIRONMENT"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("ExitProcess(0xe2000000"));
+    assert!(!WORKLOAD_FIXTURE_SOURCE.contains("contains_flag"));
+    assert!(!WORKLOAD_FIXTURE_SOURCE.contains("GetCommandLineW"));
+}
+
+#[test]
 fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     if std::env::var_os("OZMA_RUN_WINDOWS_SCM_INTEGRATION").as_deref() != Some(OsStr::new("1")) {
         eprintln!("SCM integration skipped; set OZMA_RUN_WINDOWS_SCM_INTEGRATION=1 on an elevated Windows runner");

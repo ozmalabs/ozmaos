@@ -790,6 +790,14 @@ change. The fixture now creates one direct child for every workload root (the
 child mode does not recurse) and encodes a `CreateProcessW` failure code in the
 root exit status. Native rerun is pending; 2C remains `in_progress`.
 
+Hosted run `49073227284` passed native host-boundary and service-configuration
+tests but again deferred crash recovery/removal: process enumeration saw only
+the workload root, whose parent was the SCM service. This rules out the
+previously suspected child `OpenProcess` access denial. The fixture now uses a
+dedicated sorted Unicode environment block to mark child mode and emits
+distinct root exit codes for environment setup and `CreateProcessW` failures.
+The regression and cross-build pass locally; native SCM rerun is pending.
+
 The Windows 2C.4 development increment adds an authenticated bridge route for
 log operations 20–22 (append, tail, export), with an injectable provider and an
 explicit `Unavailable` result when no provider is installed. Its bounded
