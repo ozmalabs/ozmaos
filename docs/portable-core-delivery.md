@@ -1458,10 +1458,12 @@ foreign-key corruption check but does not establish physical durability.
 The SCM suite now has a local 2C.7 increment for the live file-entry routes.
 The signed catalog grants operations 35–37; the installed service is exercised
 for lookup, feed paging, and snapshot paging, then restarted and required to
-preserve lookup results and resume both owner-scoped cursors. The report
-validator requires the service PID to change and checks cursor watermarks and
-terminal pages. Windows GNU SCM harness compilation and 58 validator tests
-pass locally. Native validation of this new case is pending. Native run
+preserve lookup results and resume both owner-scoped cursors. Runtime assertions
+and report validation check complete records, including entry IDs, feed kind,
+revision, and replacement metadata; mutation tests reject missing or altered
+fields. The validator requires the service PID to change and checks cursor
+watermarks and terminal pages. Windows GNU SCM harness compilation and 58
+validator tests pass locally. Native validation of this new case is pending. Native run
 `49151834405` on `9a94af3` separately confirms the orphaned-row reopen test
 passed in the host-boundary suite on Windows Server 2025 Datacenter build
 26100; its SCM artifact predates this case and has SHA-256

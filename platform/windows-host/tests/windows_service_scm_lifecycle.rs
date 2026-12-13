@@ -213,6 +213,8 @@ struct ServiceAclSetupEvidence {
 struct FileEntryServiceRouteState {
     owner: String,
     service_pid_before: u32,
+    entry_a_id: u64,
+    entry_b_id: u64,
     lookup: Value,
     feed_first: Value,
     snapshot_first: Value,
@@ -495,7 +497,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             }
         }
         let ozmafs_database = fixture.root.join("state").join("ozmafs.sqlite");
-        seed_scm_file_entries(
+        let seeded_entry_ids = seed_scm_file_entries(
             &ozmafs_database,
             SCM_FILE_ENTRY_OWNER,
             &[
@@ -503,6 +505,11 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 (SCM_FILE_ENTRY_B_PATH, SCM_FILE_ENTRY_B_ITEM),
             ],
         )?;
+        if seeded_entry_ids != [1, 2] {
+            return Err(format!(
+                "SCM file-entry fixture received unexpected entry IDs: {seeded_entry_ids:?}"
+            ));
+        }
         let service_pid_before_file_entries = query_status(&fixture.service_name)
             .map_err(|error| format!("query service PID before file-entry routes: {error}"))?
             .process_id
@@ -512,9 +519,13 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "ozma_fs_entry_lookup",
             json!({"path":SCM_FILE_ENTRY_A_PATH}),
         )?;
-        if file_entry_lookup["path"] != SCM_FILE_ENTRY_A_PATH
-            || file_entry_lookup["item"] != SCM_FILE_ENTRY_A_ITEM
-            || file_entry_lookup["item_revision"] != 1
+        if file_entry_lookup
+            != json!({
+                "entry_id":seeded_entry_ids[0],
+                "path":SCM_FILE_ENTRY_A_PATH,
+                "item":SCM_FILE_ENTRY_A_ITEM,
+                "item_revision":1
+            })
         {
             return Err(format!(
                 "SCM file-entry lookup returned unexpected data: {file_entry_lookup}"
@@ -526,9 +537,17 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({"cursor":null,"limit":1}),
         )?;
         if feed_first["entries"].as_array().map(Vec::len) != Some(1)
-            || feed_first["entries"][0]["sequence"] != 1
-            || feed_first["entries"][0]["path"] != SCM_FILE_ENTRY_A_PATH
-            || feed_first["entries"][0]["item"] != SCM_FILE_ENTRY_A_ITEM
+            || feed_first["entries"][0]
+                != json!({
+                    "sequence":1,
+                    "kind":"created",
+                    "entry_id":seeded_entry_ids[0],
+                    "old_path":null,
+                    "path":SCM_FILE_ENTRY_A_PATH,
+                    "item":SCM_FILE_ENTRY_A_ITEM,
+                    "item_revision":1,
+                    "replaced_entry_id":null
+                })
             || feed_first["next"]["owner"] != SCM_FILE_ENTRY_OWNER
             || feed_first["next"]["watermark"] != feed_first["watermark"]
             || feed_first["next"]["after_sequence"] != 1
@@ -543,8 +562,13 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({"cursor":null,"limit":1}),
         )?;
         if snapshot_first["entries"].as_array().map(Vec::len) != Some(1)
-            || snapshot_first["entries"][0]["path"] != SCM_FILE_ENTRY_A_PATH
-            || snapshot_first["entries"][0]["item"] != SCM_FILE_ENTRY_A_ITEM
+            || snapshot_first["entries"][0]
+                != json!({
+                    "entry_id":seeded_entry_ids[0],
+                    "path":SCM_FILE_ENTRY_A_PATH,
+                    "item":SCM_FILE_ENTRY_A_ITEM,
+                    "item_revision":1
+                })
             || snapshot_first["next"]["owner"] != SCM_FILE_ENTRY_OWNER
             || snapshot_first["next"]["entry_sequence"] != snapshot_first["entry_sequence"]
             || snapshot_first["next"]["content_sequence"] != snapshot_first["content_sequence"]
@@ -557,6 +581,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         file_entry_route_state = Some(FileEntryServiceRouteState {
             owner: SCM_FILE_ENTRY_OWNER.to_owned(),
             service_pid_before: service_pid_before_file_entries,
+            entry_a_id: seeded_entry_ids[0],
+            entry_b_id: seeded_entry_ids[1],
             lookup: file_entry_lookup,
             feed_first,
             snapshot_first,
@@ -985,9 +1011,17 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         )?;
         if feed_resumed["watermark"] != file_entry_state.feed_first["watermark"]
             || feed_resumed["entries"].as_array().map(Vec::len) != Some(1)
-            || feed_resumed["entries"][0]["sequence"] != 2
-            || feed_resumed["entries"][0]["path"] != SCM_FILE_ENTRY_B_PATH
-            || feed_resumed["entries"][0]["item"] != SCM_FILE_ENTRY_B_ITEM
+            || feed_resumed["entries"][0]
+                != json!({
+                    "sequence":2,
+                    "kind":"created",
+                    "entry_id":file_entry_state.entry_b_id,
+                    "old_path":null,
+                    "path":SCM_FILE_ENTRY_B_PATH,
+                    "item":SCM_FILE_ENTRY_B_ITEM,
+                    "item_revision":1,
+                    "replaced_entry_id":null
+                })
             || !feed_resumed["next"].is_null()
         {
             return Err(format!(
@@ -1003,8 +1037,13 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             || snapshot_resumed["content_sequence"]
                 != file_entry_state.snapshot_first["content_sequence"]
             || snapshot_resumed["entries"].as_array().map(Vec::len) != Some(1)
-            || snapshot_resumed["entries"][0]["path"] != SCM_FILE_ENTRY_B_PATH
-            || snapshot_resumed["entries"][0]["item"] != SCM_FILE_ENTRY_B_ITEM
+            || snapshot_resumed["entries"][0]
+                != json!({
+                    "entry_id":file_entry_state.entry_b_id,
+                    "path":SCM_FILE_ENTRY_B_PATH,
+                    "item":SCM_FILE_ENTRY_B_ITEM,
+                    "item_revision":1
+                })
             || !snapshot_resumed["next"].is_null()
         {
             return Err(format!(
@@ -1018,6 +1057,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "owner":file_entry_state.owner.clone(),
                 "service_pid_before":file_entry_state.service_pid_before,
                 "service_pid_after":restart_pid,
+                "entry_a_id":file_entry_state.entry_a_id,
+                "entry_b_id":file_entry_state.entry_b_id,
                 "lookup":file_entry_state.lookup.clone(),
                 "lookup_after_restart":lookup_after_restart,
                 "feed_first":file_entry_state.feed_first.clone(),
@@ -2758,7 +2799,7 @@ fn seed_scm_file_entries(
     database: &Path,
     owner: &str,
     entries: &[(&str, &str)],
-) -> Result<(), String> {
+) -> Result<Vec<u64>, String> {
     let connection =
         Connection::open(database).map_err(|error| format!("open SCM OzmaFS database: {error}"))?;
     connection
@@ -2781,6 +2822,7 @@ fn seed_scm_file_entries(
     }
 
     let mut sequence = 0_u64;
+    let mut entry_ids = Vec::with_capacity(entries.len());
     for (path, item) in entries {
         let revision: u64 = connection
             .query_row(
@@ -2796,6 +2838,7 @@ fn seed_scm_file_entries(
             )
             .map_err(|error| format!("insert SCM file entry {path}: {error}"))?;
         let entry_id = connection.last_insert_rowid() as u64;
+        entry_ids.push(entry_id);
         sequence += 1;
         connection
             .execute(
@@ -2808,7 +2851,7 @@ fn seed_scm_file_entries(
     connection
         .execute_batch("COMMIT;")
         .map_err(|error| format!("commit SCM file-entry seed: {error}"))?;
-    Ok(())
+    Ok(entry_ids)
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]

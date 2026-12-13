@@ -68,6 +68,8 @@ CASES["file_entry_service_restart"] = {
     "owner": FILE_ENTRY_OWNER,
     "service_pid_before": 10,
     "service_pid_after": 12,
+    "entry_a_id": 1,
+    "entry_b_id": 2,
     "lookup": {
         "entry_id": 1,
         "path": "/scm/a",
@@ -483,6 +485,8 @@ class WindowsServiceReportTests(unittest.TestCase):
     def test_file_entry_service_restart_binds_owner_cursors_and_service_pid(self) -> None:
         mutations = (
             ("owner", lambda case: case.__setitem__("owner", "foreign-owner")),
+            ("entry_a_id_wrong", lambda case: case.__setitem__("entry_a_id", 3)),
+            ("entry_b_id_wrong", lambda case: case.__setitem__("entry_b_id", 3)),
             (
                 "same_service_pid",
                 lambda case: case.__setitem__("service_pid_after", case["service_pid_before"]),
@@ -495,6 +499,8 @@ class WindowsServiceReportTests(unittest.TestCase):
                 "lookup_item",
                 lambda case: case["lookup"].__setitem__("item", "foreign-item"),
             ),
+            ("lookup_missing_entry_id", lambda case: case["lookup"].pop("entry_id")),
+            ("lookup_wrong_entry_id", lambda case: case["lookup"].__setitem__("entry_id", 3)),
             (
                 "lookup_after_restart_changed",
                 lambda case: case["lookup_after_restart"].__setitem__("item_revision", 2),
@@ -507,6 +513,16 @@ class WindowsServiceReportTests(unittest.TestCase):
                 "feed_first_sequence",
                 lambda case: case["feed_first"]["entries"][0].__setitem__("sequence", 2),
             ),
+            ("feed_first_missing_entry_id", lambda case: case["feed_first"]["entries"][0].pop("entry_id")),
+            ("feed_missing_kind", lambda case: case["feed_first"]["entries"][0].pop("kind")),
+            ("feed_missing_item_revision", lambda case: case["feed_first"]["entries"][0].pop("item_revision")),
+            ("feed_missing_old_path", lambda case: case["feed_first"]["entries"][0].pop("old_path")),
+            ("feed_missing_replaced_entry_id", lambda case: case["feed_first"]["entries"][0].pop("replaced_entry_id")),
+            ("feed_resume_wrong_entry_id", lambda case: case["feed_resumed"]["entries"][0].__setitem__("entry_id", 1)),
+            ("feed_kind", lambda case: case["feed_first"]["entries"][0].__setitem__("kind", "deleted")),
+            ("feed_item_revision", lambda case: case["feed_resumed"]["entries"][0].__setitem__("item_revision", 2)),
+            ("feed_old_path", lambda case: case["feed_first"]["entries"][0].__setitem__("old_path", "/prior")),
+            ("feed_replaced_entry_id", lambda case: case["feed_resumed"]["entries"][0].__setitem__("replaced_entry_id", 1)),
             (
                 "feed_resume_path",
                 lambda case: case["feed_resumed"]["entries"][0].__setitem__("path", "/wrong"),
@@ -539,6 +555,10 @@ class WindowsServiceReportTests(unittest.TestCase):
                 "snapshot_first_path",
                 lambda case: case["snapshot_first"]["entries"][0].__setitem__("path", "/wrong"),
             ),
+            ("snapshot_missing_entry_id", lambda case: case["snapshot_first"]["entries"][0].pop("entry_id")),
+            ("snapshot_missing_item_revision", lambda case: case["snapshot_first"]["entries"][0].pop("item_revision")),
+            ("snapshot_resume_wrong_entry_id", lambda case: case["snapshot_resumed"]["entries"][0].__setitem__("entry_id", 1)),
+            ("snapshot_item_revision", lambda case: case["snapshot_resumed"]["entries"][0].__setitem__("item_revision", 2)),
             (
                 "snapshot_cursor_owner",
                 lambda case: case["snapshot_first"]["next"].__setitem__("owner", "foreign-owner"),

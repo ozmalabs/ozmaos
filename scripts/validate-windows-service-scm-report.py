@@ -447,19 +447,36 @@ def validate_file_entry_service_restart(value: Any) -> None:
         raise ValueError("file_entry_service_restart must report passed")
     pid_before = value.get("service_pid_before")
     pid_after = value.get("service_pid_after")
+    entry_a_id = value.get("entry_a_id")
+    entry_b_id = value.get("entry_b_id")
     lookup = value.get("lookup")
     lookup_after_restart = value.get("lookup_after_restart")
     feed_first = value.get("feed_first")
     feed_resumed = value.get("feed_resumed")
     snapshot_first = value.get("snapshot_first")
     snapshot_resumed = value.get("snapshot_resumed")
-    def single_entry(page: Any, expected: dict[str, Any]) -> bool:
+    def exact_object(
+        candidate: Any,
+        expected: dict[str, Any],
+        integer_fields: tuple[str, ...],
+    ) -> bool:
+        return (
+            isinstance(candidate, dict)
+            and candidate.keys() == expected.keys()
+            and all(type(candidate.get(field)) is int for field in integer_fields)
+            and candidate == expected
+        )
+
+    def single_entry(
+        page: Any,
+        expected: dict[str, Any],
+        integer_fields: tuple[str, ...],
+    ) -> bool:
         entries = page.get("entries") if isinstance(page, dict) else None
         return (
             isinstance(entries, list)
             and len(entries) == 1
-            and isinstance(entries[0], dict)
-            and all(entries[0].get(field) == item for field, item in expected.items())
+            and exact_object(entries[0], expected, integer_fields)
         )
 
     valid = (
@@ -469,12 +486,30 @@ def validate_file_entry_service_restart(value: Any) -> None:
         and type(pid_after) is int
         and pid_after > 0
         and pid_before != pid_after
-        and isinstance(lookup, dict)
-        and lookup.get("path") == "/scm/a"
-        and lookup.get("item") == "scm-entry-a"
-        and type(lookup.get("item_revision")) is int
-        and lookup["item_revision"] == 1
-        and lookup_after_restart == lookup
+        and type(entry_a_id) is int
+        and entry_a_id == 1
+        and type(entry_b_id) is int
+        and entry_b_id == 2
+        and exact_object(
+            lookup,
+            {
+                "entry_id": entry_a_id,
+                "path": "/scm/a",
+                "item": "scm-entry-a",
+                "item_revision": 1,
+            },
+            ("entry_id", "item_revision"),
+        )
+        and exact_object(
+            lookup_after_restart,
+            {
+                "entry_id": entry_a_id,
+                "path": "/scm/a",
+                "item": "scm-entry-a",
+                "item_revision": 1,
+            },
+            ("entry_id", "item_revision"),
+        )
         and isinstance(feed_first, dict)
         and isinstance(feed_resumed, dict)
         and type(feed_first.get("watermark")) is int
@@ -482,11 +517,31 @@ def validate_file_entry_service_restart(value: Any) -> None:
         and feed_resumed.get("watermark") == feed_first["watermark"]
         and single_entry(
             feed_first,
-            {"sequence": 1, "path": "/scm/a", "item": "scm-entry-a"},
+            {
+                "sequence": 1,
+                "kind": "created",
+                "entry_id": entry_a_id,
+                "old_path": None,
+                "path": "/scm/a",
+                "item": "scm-entry-a",
+                "item_revision": 1,
+                "replaced_entry_id": None,
+            },
+            ("sequence", "entry_id", "item_revision"),
         )
         and single_entry(
             feed_resumed,
-            {"sequence": 2, "path": "/scm/b", "item": "scm-entry-b"},
+            {
+                "sequence": 2,
+                "kind": "created",
+                "entry_id": entry_b_id,
+                "old_path": None,
+                "path": "/scm/b",
+                "item": "scm-entry-b",
+                "item_revision": 1,
+                "replaced_entry_id": None,
+            },
+            ("sequence", "entry_id", "item_revision"),
         )
         and feed_first.get("next") == {
             "owner": owner,
@@ -502,8 +557,26 @@ def validate_file_entry_service_restart(value: Any) -> None:
         and type(snapshot_first.get("content_sequence")) is int
         and snapshot_first["content_sequence"] > 0
         and snapshot_resumed.get("content_sequence") == snapshot_first["content_sequence"]
-        and single_entry(snapshot_first, {"path": "/scm/a", "item": "scm-entry-a"})
-        and single_entry(snapshot_resumed, {"path": "/scm/b", "item": "scm-entry-b"})
+        and single_entry(
+            snapshot_first,
+            {
+                "entry_id": entry_a_id,
+                "path": "/scm/a",
+                "item": "scm-entry-a",
+                "item_revision": 1,
+            },
+            ("entry_id", "item_revision"),
+        )
+        and single_entry(
+            snapshot_resumed,
+            {
+                "entry_id": entry_b_id,
+                "path": "/scm/b",
+                "item": "scm-entry-b",
+                "item_revision": 1,
+            },
+            ("entry_id", "item_revision"),
+        )
         and snapshot_first.get("next") == {
             "owner": owner,
             "entry_sequence": snapshot_first.get("entry_sequence"),
