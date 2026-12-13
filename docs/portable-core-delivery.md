@@ -129,9 +129,22 @@ fail until each provider closes; a helper test checks database rename denial,
 SQLite WAL creation, and rename after releasing the lease. Windows GNU test
 compilation and all five focused tests pass under Wine. WAL/SHM sidecars remain
 separately path-checked because SQLite creates and removes them dynamically.
-Wine does not establish native Windows sharing semantics; require a hosted
-native rerun before closing the path-replacement gap. Physical power-loss
-durability and the rest of the 2C.6 matrix remain open.
+Hosted run `49109437819` on `4c31331` passed the native Windows host-boundary
+suite on Windows Server 2025 Datacenter build 26100: 159 passed, 0 failed,
+5 ignored. The suite includes all four provider lifetime tests and the helper
+test for leaf/ancestor replacement denial and WAL creation. The composed SCM
+lifecycle and report validator also passed. Its report SHA-256 is
+`72001a523abb66c052a8332da28f76dc88679be5988c8b5fd181f216fef03fe7`; service
+binary SHA-256 is
+`e3c0b422811727d5e6091daf36a6ecb9ed6b167f3423aef044f5ece43c93c767`; keeper
+binary SHA-256 is
+`cdd7d7b1d1583bb72d10d761abb0f2ed9289ad9cabd110f31d6446e137551716`. The
+report also verifies the one-process Job Object readback, child creation quota
+failure, `Lost/ProcessExited`, root exit, Stop commit, and fixture policy
+restoration. This is native development evidence for the recorded runner;
+qualification remains `none`, and the overall Rust Core workflow is still in
+progress. WAL/SHM sidecars remain separately checked and unpinned. Physical
+power-loss durability and the rest of the 2C.6 matrix remain open.
 
 Hosted run `49078162140` passed native host-boundary and service-configuration
 tests, but did not reach crash recovery: the workload root stayed active and
@@ -357,6 +370,21 @@ The report includes all three typed quota failures, persistent drop counts,
 the exported NDJSON content and matching digest, and exact receipt replay
 after service restart. SQLite path replacement, receipt-cap operations and
 physical power-loss durability remain open; keep 2C.4 and 2C `in_progress`.
+
+The receipt-cap audit found that memory and SQLite both replay-check before
+the global 4,096 receipt cap, then reject every new unique append permanently
+at capacity; SQLite receipts survive process restart. The public request ID is
+derived from operation and payload, so two intentional identical appends also
+collapse into one replay. Do not add a backend TTL or prune receipts under the
+current contract: a late exact retry could otherwise append a duplicate. A
+bounded replacement needs a versioned per-stream expected-sequence append:
+replay the latest exact request, accept only the current head, and reject stale
+sequences after a later append. Clients must preserve the pending sequence and
+payload across retries and reconcile after restart. Add a head query for
+append-authorized clients and keep legacy semantics explicit during migration.
+Implement the broker and C ABI contract before changing receipt retention;
+test intentional identical records, exact replay, stale retries, restart, cap
+behavior, and memory/SQLite parity.
 
 Hosted run `49102965887` on `bfeea9e` repeated the full native standard-user
 Windows host suite, service configuration, composed SCM lifecycle and report

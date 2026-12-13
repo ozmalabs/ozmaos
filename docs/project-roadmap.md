@@ -1361,6 +1361,15 @@ next native rerun; see the failure log.
    before handshake and are inconclusive. Keep `qualification=none` until
    production trust/revocation authority, authenticated app launch, ordinary
    image helper integration, and enforcing transport provenance exist.
+   Hosted run `49106934019` later failed nine signed-app runtime StatusRead
+   cases at manifest loading with `invalid portable-app manifest:
+   InvalidLogLimit`. The generated host-app fixture requested log capabilities
+   but omitted the now-required `log_limits`; this is manifest fixture drift,
+   not provisional kernel/image behavior. The smoke fixture now supplies
+   explicit record, rate, and total-byte limits. Local shell syntax and the
+   manifest limit-intersection selector pass; hosted rerun on this correction
+   remains pending. The earlier 2B guest-tested result is not extended by the
+   failed run; production qualification remains open.
 3. **Advance 2C from dispatch boundary to a host-integrated provider.** The
    reusable session-scoped private-settings dispatch boundary checks trusted
    capability and operation grants, derives namespace and limits from the
