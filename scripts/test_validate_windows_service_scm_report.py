@@ -318,7 +318,7 @@ CASES["pipe_windows_logs"] = {
         "legacy_append_operation": 20,
         "head_operation": 45,
         "sequenced_append_operation": 44,
-        "legacy_receipts_before_seed": 3,
+        "legacy_receipts_before_seed": 4,
         "legacy_receipts_at_cap": 4096,
         "legacy_append_error": "resource_exhausted",
         "legacy_receipts_after_rejection": 4096,

@@ -1521,8 +1521,12 @@ SID, image path and executable digest with the manifest-derived grants, then
 resumes it for a Settings put/get and optional log append smoke. It restores the
 admin-only catalog and restarts the service before stale-peer checks. GNU
 cross-compilation of the SCM test target, Dashboard C compilation, formatting,
-and all 61 report-validator mutation tests pass locally. Native Windows evidence
-for this follow-up is pending; qualification remains `none`.
+and all 61 report-validator mutation tests pass locally. Native run `49161161583`
+on `5a62cb2` passed the manifest-bound Dashboard case, including scoped
+Settings and log calls, then failed at the later receipt-cap fixture because
+the Dashboard append added one row to its global seed count. The fixture and
+validator now expect four prior rows; a full native rerun is pending.
+Qualification remains `none`.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,

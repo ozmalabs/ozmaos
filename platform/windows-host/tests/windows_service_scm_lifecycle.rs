@@ -1617,7 +1617,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "windows-scm-integration-owner",
             "windows-scm-integration-instance",
         )?;
-        if seeded_log_receipts.0 != 3 || seeded_log_receipts.1 != LEGACY_LOG_RECEIPT_CAP as u64 {
+        // Three administrative log writes plus the manifest-bound Dashboard
+        // append were committed before this global receipt-cap transition.
+        if seeded_log_receipts.0 != 4 || seeded_log_receipts.1 != LEGACY_LOG_RECEIPT_CAP as u64 {
             return Err(format!(
                 "unexpected legacy log receipt seed counts: before={}, after={}",
                 seeded_log_receipts.0, seeded_log_receipts.1

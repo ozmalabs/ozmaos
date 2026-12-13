@@ -1079,7 +1079,7 @@ def validate(report: Any) -> None:
         or cap_case.get("legacy_append_operation") != 20
         or cap_case.get("head_operation") != 45
         or cap_case.get("sequenced_append_operation") != 44
-        or cap_case.get("legacy_receipts_before_seed") != 3
+        or cap_case.get("legacy_receipts_before_seed") != 4
         or cap_case.get("legacy_receipts_at_cap") != 4096
         or cap_case.get("legacy_append_error") != "resource_exhausted"
         or cap_case.get("legacy_receipts_after_rejection") != 4096
