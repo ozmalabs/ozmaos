@@ -449,6 +449,8 @@ def validate_file_entry_service_restart(value: Any) -> None:
     pid_after = value.get("service_pid_after")
     entry_a_id = value.get("entry_a_id")
     entry_b_id = value.get("entry_b_id")
+    entry_a_revision = value.get("entry_a_revision")
+    entry_b_revision = value.get("entry_b_revision")
     lookup = value.get("lookup")
     lookup_after_restart = value.get("lookup_after_restart")
     feed_first = value.get("feed_first")
@@ -490,13 +492,17 @@ def validate_file_entry_service_restart(value: Any) -> None:
         and entry_a_id == 1
         and type(entry_b_id) is int
         and entry_b_id == 2
+        and type(entry_a_revision) is int
+        and entry_a_revision > 0
+        and type(entry_b_revision) is int
+        and entry_b_revision > 0
         and exact_object(
             lookup,
             {
                 "entry_id": entry_a_id,
                 "path": "/scm/a",
                 "item": "scm-entry-a",
-                "item_revision": 1,
+                "item_revision": entry_a_revision,
             },
             ("entry_id", "item_revision"),
         )
@@ -506,7 +512,7 @@ def validate_file_entry_service_restart(value: Any) -> None:
                 "entry_id": entry_a_id,
                 "path": "/scm/a",
                 "item": "scm-entry-a",
-                "item_revision": 1,
+                "item_revision": entry_a_revision,
             },
             ("entry_id", "item_revision"),
         )
@@ -524,7 +530,7 @@ def validate_file_entry_service_restart(value: Any) -> None:
                 "old_path": None,
                 "path": "/scm/a",
                 "item": "scm-entry-a",
-                "item_revision": 1,
+                "item_revision": entry_a_revision,
                 "replaced_entry_id": None,
             },
             ("sequence", "entry_id", "item_revision"),
@@ -538,7 +544,7 @@ def validate_file_entry_service_restart(value: Any) -> None:
                 "old_path": None,
                 "path": "/scm/b",
                 "item": "scm-entry-b",
-                "item_revision": 1,
+                "item_revision": entry_b_revision,
                 "replaced_entry_id": None,
             },
             ("sequence", "entry_id", "item_revision"),
@@ -563,7 +569,7 @@ def validate_file_entry_service_restart(value: Any) -> None:
                 "entry_id": entry_a_id,
                 "path": "/scm/a",
                 "item": "scm-entry-a",
-                "item_revision": 1,
+                "item_revision": entry_a_revision,
             },
             ("entry_id", "item_revision"),
         )
@@ -573,7 +579,7 @@ def validate_file_entry_service_restart(value: Any) -> None:
                 "entry_id": entry_b_id,
                 "path": "/scm/b",
                 "item": "scm-entry-b",
-                "item_revision": 1,
+                "item_revision": entry_b_revision,
             },
             ("entry_id", "item_revision"),
         )

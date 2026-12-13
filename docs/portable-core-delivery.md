@@ -1471,6 +1471,13 @@ passed in the host-boundary suite on Windows Server 2025 Datacenter build
 Qualification remains `none`; the full provider matrix, trusted-directory
 replacement race, and power-loss durability remain open.
 
+A follow-up local 2C.6 provider test fills the 4,096-receipt cap while retaining
+one real committed receipt. It requires an exact retry to replay at capacity,
+a new request to return `ResourceExhausted`, and reopened revision, head,
+receipt, and payload state to remain unchanged. Windows GNU test compilation
+and the focused Wine test pass; native Windows confirmation is pending. This
+does not close the broader provider matrix or establish power-loss durability.
+
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,
 explicit pipe DACL, and Core listener. Service control has bounded start/stop,

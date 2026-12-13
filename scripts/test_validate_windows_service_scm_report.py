@@ -70,17 +70,19 @@ CASES["file_entry_service_restart"] = {
     "service_pid_after": 12,
     "entry_a_id": 1,
     "entry_b_id": 2,
+    "entry_a_revision": 3,
+    "entry_b_revision": 4,
     "lookup": {
         "entry_id": 1,
         "path": "/scm/a",
         "item": "scm-entry-a",
-        "item_revision": 1,
+        "item_revision": 3,
     },
     "lookup_after_restart": {
         "entry_id": 1,
         "path": "/scm/a",
         "item": "scm-entry-a",
-        "item_revision": 1,
+        "item_revision": 3,
     },
     "feed_first": {
         "watermark": 2,
@@ -92,7 +94,7 @@ CASES["file_entry_service_restart"] = {
                 "old_path": None,
                 "path": "/scm/a",
                 "item": "scm-entry-a",
-                "item_revision": 1,
+                "item_revision": 3,
                 "replaced_entry_id": None,
             }
         ],
@@ -112,7 +114,7 @@ CASES["file_entry_service_restart"] = {
                 "old_path": None,
                 "path": "/scm/b",
                 "item": "scm-entry-b",
-                "item_revision": 1,
+                "item_revision": 4,
                 "replaced_entry_id": None,
             }
         ],
@@ -122,7 +124,7 @@ CASES["file_entry_service_restart"] = {
         "entry_sequence": 2,
         "content_sequence": 4,
         "entries": [
-            {"entry_id": 1, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 1}
+            {"entry_id": 1, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3}
         ],
         "next": {
             "owner": FILE_ENTRY_OWNER,
@@ -135,7 +137,7 @@ CASES["file_entry_service_restart"] = {
         "entry_sequence": 2,
         "content_sequence": 4,
         "entries": [
-            {"entry_id": 2, "path": "/scm/b", "item": "scm-entry-b", "item_revision": 1}
+            {"entry_id": 2, "path": "/scm/b", "item": "scm-entry-b", "item_revision": 4}
         ],
         "next": None,
     },
@@ -487,6 +489,8 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("owner", lambda case: case.__setitem__("owner", "foreign-owner")),
             ("entry_a_id_wrong", lambda case: case.__setitem__("entry_a_id", 3)),
             ("entry_b_id_wrong", lambda case: case.__setitem__("entry_b_id", 3)),
+            ("entry_a_revision_wrong", lambda case: case.__setitem__("entry_a_revision", 0)),
+            ("entry_b_revision_wrong", lambda case: case.__setitem__("entry_b_revision", 0)),
             (
                 "same_service_pid",
                 lambda case: case.__setitem__("service_pid_after", case["service_pid_before"]),

@@ -3691,6 +3691,128 @@ mod sqlite_private_settings_tests {
         );
     }
 
+    #[test]
+    fn windows_ozmafs_receipt_capacity_preserves_replay_and_rejects_new_put_after_reopen() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("receipt-capacity.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let committed = provider
+            .put("alice", "note", "receipt-cap-first", 0, b"kept")
+            .unwrap();
+        assert_eq!(committed.outcome, ItemPutOutcome::Committed);
+        assert_eq!(committed.revision, Some(1));
+
+        {
+            let mut connection = provider.connection.lock().unwrap();
+            connection.execute_batch("PRAGMA query_only=OFF;").unwrap();
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            for index in 1..WINDOWS_OZMAFS_MAX_RECEIPTS {
+                let request_id = format!("receipt-cap-fill-{index}");
+                transaction
+                    .execute(
+                        "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision,outcome) \
+                         VALUES('alice',?1,'fixture',0,'fixture-digest',x'',0,NULL,0,'conflict')",
+                        [request_id],
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+            connection.execute_batch("PRAGMA query_only=ON;").unwrap();
+        }
+
+        let read_state = |provider: &SqliteFileEntryReadProvider| {
+            let connection = provider.connection.lock().unwrap();
+            let revision_rows = connection
+                .query_row("SELECT count(*) FROM revisions", [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .unwrap();
+            let revision_payload_bytes = connection
+                .query_row(
+                    "SELECT COALESCE(sum(length(payload)),0) FROM revisions",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                )
+                .unwrap();
+            let head_rows = connection
+                .query_row("SELECT count(*) FROM heads", [], |row| row.get::<_, u64>(0))
+                .unwrap();
+            let head_revision = connection
+                .query_row(
+                    "SELECT revision FROM heads WHERE owner='alice' AND item='note'",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                )
+                .unwrap();
+            let receipt_rows = connection
+                .query_row("SELECT count(*) FROM receipts", [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .unwrap();
+            let receipt_payload_bytes = connection
+                .query_row(
+                    "SELECT COALESCE(sum(payload_bytes),0) FROM receipts",
+                    [],
+                    |row| row.get::<_, u64>(0),
+                )
+                .unwrap();
+            (
+                revision_rows,
+                revision_payload_bytes,
+                head_rows,
+                head_revision,
+                receipt_rows,
+                receipt_payload_bytes,
+            )
+        };
+
+        let full_state = read_state(&provider);
+        assert_eq!(full_state.0, 1);
+        assert_eq!(full_state.1, 4);
+        assert_eq!(full_state.2, 1);
+        assert_eq!(full_state.3, 1);
+        assert_eq!(full_state.4, WINDOWS_OZMAFS_MAX_RECEIPTS);
+        assert_eq!(full_state.5, 4);
+        assert_eq!(
+            provider
+                .put("alice", "note", "receipt-cap-first", 0, b"kept")
+                .unwrap(),
+            committed,
+            "an exact committed retry must resolve before receipt-cap rejection"
+        );
+        assert_eq!(
+            provider.put("alice", "overflow", "receipt-cap-overflow", 0, b"new"),
+            Err(PipeBrokerFault::ResourceExhausted)
+        );
+        assert_eq!(read_state(&provider), full_state);
+        assert_eq!(provider.get("alice", "note", None).unwrap().bytes, b"kept");
+        assert_eq!(
+            provider.get("alice", "overflow", None),
+            Err(PipeBrokerFault::NotFound)
+        );
+        drop(provider);
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .put("alice", "note", "receipt-cap-first", 0, b"kept")
+                .unwrap(),
+            committed
+        );
+        assert_eq!(
+            reopened.put("alice", "overflow", "receipt-cap-overflow", 0, b"new"),
+            Err(PipeBrokerFault::ResourceExhausted)
+        );
+        assert_eq!(read_state(&reopened), full_state);
+        assert_eq!(reopened.get("alice", "note", None).unwrap().bytes, b"kept");
+        assert_eq!(
+            reopened.get("alice", "overflow", None),
+            Err(PipeBrokerFault::NotFound)
+        );
+    }
+
     fn spawn_signed_core_file_entry_server(
         pipe_name: String,
         authority: SignedCatalogSessionAuthority,

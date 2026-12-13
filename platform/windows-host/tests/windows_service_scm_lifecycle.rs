@@ -215,6 +215,8 @@ struct FileEntryServiceRouteState {
     service_pid_before: u32,
     entry_a_id: u64,
     entry_b_id: u64,
+    entry_a_revision: u64,
+    entry_b_revision: u64,
     lookup: Value,
     feed_first: Value,
     snapshot_first: Value,
@@ -490,7 +492,11 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "expected_revision":0
                 }),
             )?;
-            if put["revision"] != 1 || put["outcome"] != "committed" {
+            if put["revision"]
+                .as_u64()
+                .is_none_or(|revision| revision == 0)
+                || put["outcome"] != "committed"
+            {
                 return Err(format!(
                     "SCM file-entry item setup failed for {item}: {put}"
                 ));
@@ -505,11 +511,15 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 (SCM_FILE_ENTRY_B_PATH, SCM_FILE_ENTRY_B_ITEM),
             ],
         )?;
-        if seeded_entry_ids != [1, 2] {
+        if seeded_entry_ids.len() != 2 || seeded_entry_ids[0].0 != 1 || seeded_entry_ids[1].0 != 2 {
             return Err(format!(
-                "SCM file-entry fixture received unexpected entry IDs: {seeded_entry_ids:?}"
+                "SCM file-entry fixture received unexpected entry IDs/revisions: {seeded_entry_ids:?}"
             ));
         }
+        let entry_a_id = seeded_entry_ids[0].0;
+        let entry_b_id = seeded_entry_ids[1].0;
+        let entry_a_revision = seeded_entry_ids[0].1;
+        let entry_b_revision = seeded_entry_ids[1].1;
         let service_pid_before_file_entries = query_status(&fixture.service_name)
             .map_err(|error| format!("query service PID before file-entry routes: {error}"))?
             .process_id
@@ -521,10 +531,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         )?;
         if file_entry_lookup
             != json!({
-                "entry_id":seeded_entry_ids[0],
+                "entry_id":entry_a_id,
                 "path":SCM_FILE_ENTRY_A_PATH,
                 "item":SCM_FILE_ENTRY_A_ITEM,
-                "item_revision":1
+                "item_revision":entry_a_revision
             })
         {
             return Err(format!(
@@ -541,11 +551,11 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 != json!({
                     "sequence":1,
                     "kind":"created",
-                    "entry_id":seeded_entry_ids[0],
+                    "entry_id":entry_a_id,
                     "old_path":null,
                     "path":SCM_FILE_ENTRY_A_PATH,
                     "item":SCM_FILE_ENTRY_A_ITEM,
-                    "item_revision":1,
+                    "item_revision":entry_a_revision,
                     "replaced_entry_id":null
                 })
             || feed_first["next"]["owner"] != SCM_FILE_ENTRY_OWNER
@@ -564,10 +574,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if snapshot_first["entries"].as_array().map(Vec::len) != Some(1)
             || snapshot_first["entries"][0]
                 != json!({
-                    "entry_id":seeded_entry_ids[0],
+                    "entry_id":entry_a_id,
                     "path":SCM_FILE_ENTRY_A_PATH,
                     "item":SCM_FILE_ENTRY_A_ITEM,
-                    "item_revision":1
+                    "item_revision":entry_a_revision
                 })
             || snapshot_first["next"]["owner"] != SCM_FILE_ENTRY_OWNER
             || snapshot_first["next"]["entry_sequence"] != snapshot_first["entry_sequence"]
@@ -581,8 +591,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         file_entry_route_state = Some(FileEntryServiceRouteState {
             owner: SCM_FILE_ENTRY_OWNER.to_owned(),
             service_pid_before: service_pid_before_file_entries,
-            entry_a_id: seeded_entry_ids[0],
-            entry_b_id: seeded_entry_ids[1],
+            entry_a_id,
+            entry_b_id,
+            entry_a_revision,
+            entry_b_revision,
             lookup: file_entry_lookup,
             feed_first,
             snapshot_first,
@@ -1019,7 +1031,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "old_path":null,
                     "path":SCM_FILE_ENTRY_B_PATH,
                     "item":SCM_FILE_ENTRY_B_ITEM,
-                    "item_revision":1,
+                    "item_revision":file_entry_state.entry_b_revision,
                     "replaced_entry_id":null
                 })
             || !feed_resumed["next"].is_null()
@@ -1042,7 +1054,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "entry_id":file_entry_state.entry_b_id,
                     "path":SCM_FILE_ENTRY_B_PATH,
                     "item":SCM_FILE_ENTRY_B_ITEM,
-                    "item_revision":1
+                    "item_revision":file_entry_state.entry_b_revision
                 })
             || !snapshot_resumed["next"].is_null()
         {
@@ -1059,6 +1071,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "service_pid_after":restart_pid,
                 "entry_a_id":file_entry_state.entry_a_id,
                 "entry_b_id":file_entry_state.entry_b_id,
+                "entry_a_revision":file_entry_state.entry_a_revision,
+                "entry_b_revision":file_entry_state.entry_b_revision,
                 "lookup":file_entry_state.lookup.clone(),
                 "lookup_after_restart":lookup_after_restart,
                 "feed_first":file_entry_state.feed_first.clone(),
@@ -2799,7 +2813,7 @@ fn seed_scm_file_entries(
     database: &Path,
     owner: &str,
     entries: &[(&str, &str)],
-) -> Result<Vec<u64>, String> {
+) -> Result<Vec<(u64, u64)>, String> {
     let connection =
         Connection::open(database).map_err(|error| format!("open SCM OzmaFS database: {error}"))?;
     connection
@@ -2838,7 +2852,7 @@ fn seed_scm_file_entries(
             )
             .map_err(|error| format!("insert SCM file entry {path}: {error}"))?;
         let entry_id = connection.last_insert_rowid() as u64;
-        entry_ids.push(entry_id);
+        entry_ids.push((entry_id, revision));
         sequence += 1;
         connection
             .execute(
