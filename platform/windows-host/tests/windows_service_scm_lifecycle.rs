@@ -298,24 +298,13 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
 
         set_stage(&mut evidence, "pipe_settings_and_ozmafs_put");
         let settings_put = json!({"key":"lifecycle/theme","value":"blue","expected_revision":0});
-        let settings_receipt =
-            pipe_request(&fixture.pipe_name, "settings_put", settings_put.clone()).map_err(
-                |error| {
-                    let trace = fs::read_to_string(
-                        fixture.root.join("state").join("workload.startup-trace"),
-                    )
-                    .unwrap_or_else(|read_error| format!("unavailable: {read_error}"));
-                    let status = query_status(&fixture.service_name)
-                        .map(|status| format!("{status:?}"))
-                        .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
-                    format!("{error}; service runtime trace: {trace:?}; SCM status: {status}")
-                },
-            )?;
-        expect_revision(&settings_receipt, 1, "initial SettingsPut")?;
-        expect_request_id(&settings_receipt, "settings_put", &settings_put)?;
-        let item_put =
-            json!({"item":"lifecycle/item","bytes":[111,122,109,97],"expected_revision":0});
-        let item_receipt = pipe_request(&fixture.pipe_name, "ozma_fs_put", item_put.clone())
+        let (settings_receipt, settings_put_attempts) =
+            retry_idempotent_pipe_request_with_attempts(
+                &fixture.pipe_name,
+                "settings_put",
+                settings_put.clone(),
+                Duration::from_secs(30),
+            )
             .map_err(|error| {
                 let trace =
                     fs::read_to_string(fixture.root.join("state").join("workload.startup-trace"))
@@ -325,12 +314,36 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
                 format!("{error}; service runtime trace: {trace:?}; SCM status: {status}")
             })?;
+        expect_revision(&settings_receipt, 1, "initial SettingsPut")?;
+        expect_request_id(&settings_receipt, "settings_put", &settings_put)?;
+        let item_put =
+            json!({"item":"lifecycle/item","bytes":[111,122,109,97],"expected_revision":0});
+        let (item_receipt, ozmafs_put_attempts) = retry_idempotent_pipe_request_with_attempts(
+            &fixture.pipe_name,
+            "ozma_fs_put",
+            item_put.clone(),
+            Duration::from_secs(30),
+        )
+        .map_err(|error| {
+            let trace =
+                fs::read_to_string(fixture.root.join("state").join("workload.startup-trace"))
+                    .unwrap_or_else(|read_error| format!("unavailable: {read_error}"));
+            let status = query_status(&fixture.service_name)
+                .map(|status| format!("{status:?}"))
+                .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
+            format!("{error}; service runtime trace: {trace:?}; SCM status: {status}")
+        })?;
         expect_revision(&item_receipt, 1, "initial OzmaFsPut")?;
         expect_request_id(&item_receipt, "ozma_fs_put", &item_put)?;
         expect_item_outcome(&item_receipt)?;
-        evidence
-            .cases
-            .insert("pipe_settings_and_ozmafs_put".into(), json!("passed"));
+        evidence.cases.insert(
+            "pipe_settings_and_ozmafs_put".into(),
+            json!({
+                "status":"passed",
+                "settings_put_attempts":settings_put_attempts,
+                "ozma_fs_put_attempts":ozmafs_put_attempts
+            }),
+        );
 
         set_stage(&mut evidence, "workload_submit_running");
         let submit_payload = json!({
@@ -1824,18 +1837,86 @@ fn retry_idempotent_pipe_request(
     payload: Value,
     timeout: Duration,
 ) -> Result<Value, String> {
+    retry_idempotent_pipe_request_with_attempts(pipe_name, operation_name, payload, timeout)
+        .map(|(response, _attempts)| response)
+}
+
+fn retry_idempotent_pipe_request_with_attempts(
+    pipe_name: &str,
+    operation_name: &str,
+    payload: Value,
+    timeout: Duration,
+) -> Result<(Value, usize), String> {
+    retry_idempotent_pipe_exchange(timeout, || {
+        pipe_request(pipe_name, operation_name, payload.clone())
+    })
+}
+
+fn retry_idempotent_pipe_exchange<F>(
+    timeout: Duration,
+    mut exchange: F,
+) -> Result<(Value, usize), String>
+where
+    F: FnMut() -> Result<Value, String>,
+{
     let deadline = Instant::now() + timeout;
     let mut last_error = "no pipe attempt completed".to_owned();
+    let mut attempts = 0usize;
     while Instant::now() < deadline {
-        match pipe_request(pipe_name, operation_name, payload.clone()) {
-            Ok(response) => return Ok(response),
-            Err(error) => last_error = error,
+        attempts += 1;
+        match exchange() {
+            Ok(response) => return Ok((response, attempts)),
+            Err(error) if is_retryable_pipe_transport_error(&error) => last_error = error,
+            Err(error) => return Err(error),
         }
         thread::sleep(Duration::from_millis(100));
     }
     Err(format!(
-        "idempotent {operation_name} did not receive a successful response within {timeout:?}: {last_error}"
+        "idempotent pipe exchange did not receive a successful response within {timeout:?} after {attempts} attempts: {last_error}"
     ))
+}
+
+fn is_retryable_pipe_transport_error(error: &str) -> bool {
+    [
+        "open service named pipe:",
+        "timed out waiting for service named pipe",
+        "request write failed:",
+        "response header read failed:",
+        "response body read failed:",
+    ]
+    .iter()
+    .any(|marker| error.contains(marker))
+}
+
+#[test]
+fn idempotent_pipe_retry_counts_transport_retries_and_stops_on_broker_errors() {
+    let request_id = request_id_for(
+        "settings_put",
+        &json!({"key":"lifecycle/theme","value":"blue","expected_revision":0}),
+    )
+    .unwrap();
+    let mut calls = 0usize;
+    let (receipt, attempts) = retry_idempotent_pipe_exchange(Duration::from_secs(2), || {
+        calls += 1;
+        if calls == 1 {
+            Err("settings_put response header read failed: No process is on the other end".into())
+        } else {
+            Ok(json!({"request_id":request_id,"revision":1}))
+        }
+    })
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(calls, 2);
+    assert_eq!(receipt["request_id"], request_id);
+
+    let mut calls = 0usize;
+    let error = retry_idempotent_pipe_exchange(Duration::from_secs(2), || {
+        calls += 1;
+        Err("pipe operation settings_put failed: {\"Err\":\"conflict\"}".into())
+    })
+    .unwrap_err();
+    assert_eq!(calls, 1, "broker errors must not be retried");
+    assert!(error.contains("conflict"));
 }
 
 fn wait_for_setting_value(

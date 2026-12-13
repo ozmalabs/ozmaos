@@ -62,8 +62,8 @@ pub use windows_logs::{
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER,
-    ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    ERROR_IO_PENDING, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(test)]
 use windows_sys::Win32::Security::Authorization::{
@@ -426,6 +426,9 @@ pub enum HostBoundaryError {
     PipeCreationFailed,
     PipeConnectFailed,
     PipeTimeout,
+    PipeConnectTimeout,
+    PipeInitialFrameTimeout,
+    PipeAuthorizationTimeout,
     InvalidPipeHandle,
     PeerPidUnavailable,
     PeerProcessUnavailable,
@@ -3428,16 +3431,34 @@ mod sqlite_private_settings_tests {
                     .err()
                     .unwrap()
             });
-            let pipe = open_test_pipe(&pipe_name);
+            let mut pipe = open_test_pipe(&pipe_name);
             if close_client {
                 drop(pipe);
                 assert_eq!(server.join().unwrap(), HostBoundaryError::PipeConnectFailed);
             } else {
-                assert_eq!(server.join().unwrap(), HostBoundaryError::PipeTimeout);
+                assert_eq!(
+                    server.join().unwrap(),
+                    HostBoundaryError::PipeInitialFrameTimeout
+                );
+                let mut late_response = [0_u8; 4];
+                assert!(
+                    pipe.read_exact(&mut late_response).is_err(),
+                    "data sent after the initial-frame deadline must not receive a late response"
+                );
                 drop(pipe);
             }
             assert!(authorized_rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn overlapped_completion_during_timeout_drain_stays_past_deadline() {
+        let drained_completion = Ok::<usize, PipeExchangeError>(1);
+        assert_eq!(
+            strict_deadline_after_drain(drained_completion),
+            Err(PipeExchangeError::DeadlineExpired),
+            "a completion observed only while draining after WAIT_TIMEOUT must not become success"
+        );
     }
 
     fn named_pipe_exchange(name: &str, operation: u32, payload: Value) -> Value {
@@ -7617,18 +7638,17 @@ fn wait_overlapped_until(
     let wait_ms = match remaining_wait_ms(deadline) {
         Ok(value) => value,
         Err(error) => {
-            cancel_and_drain(pipe, overlapped);
+            let _ = cancel_and_drain(pipe, overlapped);
             return Err(error);
         }
     };
     let waited = unsafe { WaitForSingleObject(event, wait_ms) };
     if waited == WAIT_TIMEOUT {
-        cancel_and_drain(pipe, overlapped);
-        return Err(PipeExchangeError::DeadlineExpired);
+        return strict_deadline_after_drain(cancel_and_drain(pipe, overlapped));
     }
     if waited != WAIT_OBJECT_0 {
         let error = unsafe { GetLastError() };
-        cancel_and_drain(pipe, overlapped);
+        let _ = cancel_and_drain(pipe, overlapped);
         return Err(PipeExchangeError::Io(error));
     }
     let mut transferred = 0_u32;
@@ -7647,14 +7667,67 @@ fn remaining_wait_ms(deadline: Instant) -> Result<u32, PipeExchangeError> {
     Ok(milliseconds.min((u32::MAX - 1) as u128) as u32)
 }
 
-fn cancel_and_drain(pipe: HANDLE, overlapped: &OVERLAPPED) {
+fn cancel_and_drain(pipe: HANDLE, overlapped: &OVERLAPPED) -> Result<usize, PipeExchangeError> {
     unsafe {
         CancelIoEx(pipe, overlapped);
         // bWait=TRUE keeps the OVERLAPPED and caller buffer alive until the
         // canceled operation has completed, including the completion race.
         let mut transferred = 0_u32;
-        GetOverlappedResult(pipe, overlapped, &mut transferred, 1);
+        if GetOverlappedResult(pipe, overlapped, &mut transferred, 1) != 0 {
+            return Ok(transferred as usize);
+        }
+        let error = GetLastError();
+        if error == ERROR_OPERATION_ABORTED {
+            Err(PipeExchangeError::DeadlineExpired)
+        } else {
+            Err(PipeExchangeError::Io(error))
+        }
     }
+}
+
+fn strict_deadline_after_drain<T>(
+    _drained: Result<T, PipeExchangeError>,
+) -> Result<T, PipeExchangeError> {
+    Err(PipeExchangeError::DeadlineExpired)
+}
+
+/// A listener's short accept poll may expire at the same instant that a client
+/// connects. If ConnectNamedPipe completed before cancellation took effect,
+/// retain the accepted connection and give its authenticated setup the normal
+/// bounded exchange budget. This exception applies only to accept polling;
+/// frame reads and writes keep strict absolute deadlines.
+fn wait_pipe_connect_until(
+    pipe: HANDLE,
+    overlapped: &OVERLAPPED,
+    event: HANDLE,
+    deadline: Instant,
+) -> Result<(), PipeExchangeError> {
+    let wait_ms = match remaining_wait_ms(deadline) {
+        Ok(value) => value,
+        Err(_) => {
+            return match cancel_and_drain(pipe, overlapped) {
+                Ok(_) => Ok(()),
+                Err(error) => Err(error),
+            };
+        }
+    };
+    let waited = unsafe { WaitForSingleObject(event, wait_ms) };
+    if waited == WAIT_TIMEOUT {
+        return match cancel_and_drain(pipe, overlapped) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        };
+    }
+    if waited != WAIT_OBJECT_0 {
+        let error = unsafe { GetLastError() };
+        let _ = cancel_and_drain(pipe, overlapped);
+        return Err(PipeExchangeError::Io(error));
+    }
+    let mut transferred = 0_u32;
+    if unsafe { GetOverlappedResult(pipe, overlapped, &mut transferred, 0) } == 0 {
+        return Err(PipeExchangeError::Io(unsafe { GetLastError() }));
+    }
+    Ok(())
 }
 
 /// Create a local named-pipe instance using an explicit service-selected DACL,
@@ -7698,6 +7771,18 @@ pub fn create_and_accept_authorized_pipe_with_timeout<A: VerifiedCatalogSessionA
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or(HostBoundaryError::InvalidPipeTimeout)?;
+    create_and_accept_authorized_pipe_with_deadlines(
+        pipe_name, security, authority, deadline, deadline,
+    )
+}
+
+fn create_and_accept_authorized_pipe_with_deadlines<A: VerifiedCatalogSessionAuthority>(
+    pipe_name: &str,
+    security: &mut ServicePipeSecurity<'_>,
+    authority: &A,
+    connect_deadline: Instant,
+    connection_setup_deadline: Instant,
+) -> Result<AuthorizedPipeConnection, HostBoundaryError> {
     let wide_name = local_pipe_name(pipe_name)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -7721,15 +7806,15 @@ pub fn create_and_accept_authorized_pipe_with_timeout<A: VerifiedCatalogSessionA
     }
     let pipe = OwnedPipeHandle(pipe);
 
-    connect_pipe_until(pipe.0, deadline)?;
-    let prefetched_length_high_byte = read_initial_frame_byte(pipe.0, deadline)?;
+    connect_pipe_until(pipe.0, connect_deadline)?;
+    let prefetched_length_high_byte = read_initial_frame_byte(pipe.0, connection_setup_deadline)?;
     if prefetched_length_high_byte != 0 {
         return Err(HostBoundaryError::InvalidInitialFrameByte);
     }
 
     let session = authorize_connected_pipe(pipe.0, authority)?;
-    if Instant::now() >= deadline {
-        return Err(HostBoundaryError::PipeTimeout);
+    if Instant::now() >= connection_setup_deadline {
+        return Err(HostBoundaryError::PipeAuthorizationTimeout);
     }
     Ok(AuthorizedPipeConnection {
         pipe,
@@ -7745,7 +7830,7 @@ fn read_initial_frame_byte(pipe: HANDLE, deadline: Instant) -> Result<u8, HostBo
     match overlapped_transfer_until(pipe, false, byte.as_mut_ptr(), byte.len(), deadline) {
         Ok(1) => Ok(byte[0]),
         Ok(_) => Err(HostBoundaryError::PipeConnectFailed),
-        Err(PipeExchangeError::DeadlineExpired) => Err(HostBoundaryError::PipeTimeout),
+        Err(PipeExchangeError::DeadlineExpired) => Err(HostBoundaryError::PipeInitialFrameTimeout),
         Err(PipeExchangeError::Io(_)) | Err(PipeExchangeError::Frame(_)) => {
             Err(HostBoundaryError::PipeConnectFailed)
         }
@@ -7817,11 +7902,21 @@ where
     while !shutdown() && Instant::now() < deadline {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let accept_timeout = remaining.min(LISTENER_ACCEPT_POLL);
-        match create_and_accept_authorized_pipe_with_timeout(
+        let connect_deadline = Instant::now()
+            .checked_add(accept_timeout)
+            .ok_or(ListenerError::InvalidPipeTimeout)?;
+        let connection_setup_deadline = match exchange_timeout {
+            Some(timeout) => Instant::now()
+                .checked_add(timeout)
+                .ok_or(ListenerError::InvalidPipeTimeout)?,
+            None => deadline,
+        };
+        match create_and_accept_authorized_pipe_with_deadlines(
             pipe_name,
             security,
             authority,
-            accept_timeout,
+            connect_deadline,
+            connection_setup_deadline,
         ) {
             Ok(connection) => {
                 accepted += 1;
@@ -7835,11 +7930,27 @@ where
                 if let Err(error) =
                     connection.serve_one_request_until(exchange_deadline, &mut dispatch)
                 {
-                    observe(&format!("client-exchange-error:{error:?}"));
+                    if error == PipeExchangeError::DeadlineExpired {
+                        observe("client-exchange-timeout");
+                    } else {
+                        observe(&format!("client-exchange-error:{error:?}"));
+                    }
                 }
             }
             Err(HostBoundaryError::PipeTimeout) => {
                 observe("accept-timeout");
+                continue;
+            }
+            Err(HostBoundaryError::PipeConnectTimeout) => {
+                observe("accept-connect-timeout");
+                continue;
+            }
+            Err(HostBoundaryError::PipeInitialFrameTimeout) => {
+                observe("client-prefix-timeout");
+                continue;
+            }
+            Err(HostBoundaryError::PipeAuthorizationTimeout) => {
+                observe("client-authorization-timeout");
                 continue;
             }
             Err(HostBoundaryError::AuthorityRejected) => {
@@ -8024,9 +8135,9 @@ fn connect_pipe_until(pipe: HANDLE, deadline: Instant) -> Result<(), HostBoundar
     if error != ERROR_IO_PENDING {
         return Err(HostBoundaryError::PipeConnectFailed);
     }
-    match wait_overlapped_until(pipe, &overlapped, event.0, deadline) {
+    match wait_pipe_connect_until(pipe, &overlapped, event.0, deadline) {
         Ok(_) => Ok(()),
-        Err(PipeExchangeError::DeadlineExpired) => Err(HostBoundaryError::PipeTimeout),
+        Err(PipeExchangeError::DeadlineExpired) => Err(HostBoundaryError::PipeConnectTimeout),
         Err(_) => Err(HostBoundaryError::PipeConnectFailed),
     }
 }

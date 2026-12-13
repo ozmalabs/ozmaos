@@ -98,7 +98,12 @@ and focused Wine test pass. Hosted run `49074269827` stopped during fixture
 compilation because MSVC lowered the environment-copy loop to CRT `memcpy`,
 which the fixture excludes. The copy now uses volatile writes; optimized
 MinGW linking confirms there is no CRT import. Native SCM rerun remains
-required.
+required. Run `49074680085` compiled and started the service but the first
+SettingsPut lost its pipe response (Win32 233), before any workload case. The
+listener now reports connect, first-byte, authorization, and exchange timeout
+stages separately. The harness retries only transport failures for its exact
+idempotent SettingsPut/OzmaFsPut requests and records attempt counts; native
+SCM rerun is pending.
 
 The Windows Core bridge now has an injectable development log provider for
 operations 20–22, with owner/app-scoped append, tail and digest-bound NDJSON

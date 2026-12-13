@@ -801,6 +801,13 @@ Hosted run `49074269827` stopped before SCM setup because the optimized MSVC
 fixture referenced CRT `memcpy` despite `/NODEFAULTLIB`. The environment-block
 copy loop now uses volatile writes; optimized MinGW linking confirms only
 KERNEL32 and ntdll imports. A native rerun is pending.
+Run `49074680085` then compiled the fixture and started the service, but the
+initial SettingsPut read failed with Win32 233 before workload cases. Listener
+timeouts now identify connect, prefix, authorization, or exchange stages, and
+the harness retries transport failures for the exact initial SettingsPut and
+OzmaFsPut requests while reporting attempt counts. Generic pipe I/O retains
+strict deadlines; only the short ConnectNamedPipe poll accepts a completion
+that wins cancellation. Native SCM rerun remains pending.
 
 The Windows 2C.4 development increment adds an authenticated bridge route for
 log operations 20–22 (append, tail, export), with an injectable provider and an
