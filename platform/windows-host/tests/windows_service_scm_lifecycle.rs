@@ -865,7 +865,10 @@ fn create_fixture_with_ace_crash(
     if let Some(phase) = diagnostic_crash_after_ace_phase {
         config["diagnostic_crash_after_ace_phase"] = json!(phase);
         config["service"]["recovery"]["actions"] = json!([
-            {"action":"none","delay_millis":0}
+            // Keep the required restart policy, but make automatic recovery
+            // long enough for the harness to clear the one-shot fault and
+            // explicitly start the service after verifying the crash cut.
+            {"action":"restart","delay_millis":3600000}
         ]);
     }
     let config_bytes = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
