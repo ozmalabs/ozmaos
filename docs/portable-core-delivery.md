@@ -177,6 +177,16 @@ passes. This local test is newer than hosted run `49129039343`; native
 confirmation is pending. It does not expand the hosted evidence or close the
 broader 2C.5 matrix. Keep 2C `in_progress`.
 
+Hosted run `49130714908` on `6c9abda` passed the native Windows host-boundary
+suite, including the eight-worker saturation test, and passed service
+configuration, SCM lifecycle and report validation on Windows Server 2025
+Datacenter build 26100. The retained SCM report SHA-256 is
+`29d198b162d0f929c4fad26d738490c6fbe8c58759c5126b2aeadb0d100af698`; it
+records `qualification=none`. The overall Rust Core workflow remains in
+progress. This native development result does not close the full provider
+suite, broader workload concurrency/retention limits, other Windows editions,
+SQLite path replacement or power-loss durability; keep 2C `in_progress`.
+
 Windows OzmaFS migration coverage now exercises both supported receipt schema
 predecessors: the layout before `payload_bytes` and the intermediate layout
 before `outcome`. The focused test opens each populated database and verifies
