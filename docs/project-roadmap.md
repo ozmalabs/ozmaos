@@ -861,6 +861,15 @@ focused command regression passes; rerun native SCM and verify both an empty
 probe job and a live direct child before startup-drain assertions. Keep 2C
 `in_progress`.
 
+Hosted run `49082661051` passed the host-boundary/configuration, Settings/OzmaFS,
+workload lifecycle and restart/replay cases. It terminated the service and
+observed the workload descendant remain alive, but the harness then queried its
+exit code through a `SYNCHRONIZE`-only handle and received Access Denied. A
+zero-time wait returning `WAIT_TIMEOUT` already proves liveness; the local
+harness now relies on that result and does not request additional process
+rights. Startup job drain and ACE reconciliation remain pending native
+validation. Keep 2C `in_progress`.
+
 The Windows 2C.4 development increment adds an authenticated bridge route for
 log operations 20–22 (append, tail, export), with an injectable provider and an
 explicit `Unavailable` result when no provider is installed. Its bounded

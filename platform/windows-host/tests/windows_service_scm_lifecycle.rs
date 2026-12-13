@@ -1817,17 +1817,9 @@ fn require_process_alive_after_service_termination(
             ))
         }
     }
-    let mut exit_code = 0;
-    if unsafe { GetExitCodeProcess(process, &mut exit_code) } == 0 {
-        return Err(last_error(&format!(
-            "read {label} exit state after service termination"
-        )));
-    }
-    if exit_code != 259 {
-        return Err(format!(
-            "{label} exit code changed to {exit_code} before startup recovery"
-        ));
-    }
+    // A SYNCHRONIZE-only handle is intentional for workload descendants:
+    // their restricted process DACL may deny PROCESS_QUERY_LIMITED_INFORMATION
+    // even though the service runner can wait for process termination.
     Ok(())
 }
 

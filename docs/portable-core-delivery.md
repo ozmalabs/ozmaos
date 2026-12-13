@@ -113,6 +113,15 @@ two active-process slots. The local fix makes the diagnostic use `--child`
 mode while preserving the production limit of two; its focused command
 regression passes. Native rerun remains required.
 
+Hosted run `49082661051` on `d1c5aef` passed native host-boundary and service
+configuration tests, Settings/OzmaFS, workload lifecycle and restart/replay.
+The hard-crash test terminated the service and observed the workload descendant
+remain alive (`WaitForSingleObject(..., 0)` returned `WAIT_TIMEOUT`), then failed
+because the harness called `GetExitCodeProcess` on its `SYNCHRONIZE`-only handle.
+The restricted process DACL correctly denied that query with Win32 5. The local
+harness now uses the wait result alone to establish liveness. Startup drain and
+ACE reconciliation remain unverified until the native rerun completes.
+
 The first native rerun, hosted run `49068930028`, failed before workload
 launch: the service runs as `NT AUTHORITY\\LocalService` and Windows rejected
 SYSTEM as the Job Object owner with Win32 1307. The descriptor now assigns
