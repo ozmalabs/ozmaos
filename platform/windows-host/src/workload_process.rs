@@ -4996,13 +4996,27 @@ fn ensure_reservation_capacity(
             .values()
             .filter(|reservation| reservation.desired.is_some())
             .count();
+    // Each pending Stop already consumes a receipt reservation, so its
+    // workload must no longer consume a second reserved Stop slot.
+    let pending_stops = state
+        .reservations
+        .values()
+        .filter(|reservation| {
+            reservation.desired.is_none()
+                && state
+                    .records
+                    .get(&reservation.workload_id)
+                    .is_some_and(|record| record.desired.phase == WorkloadDesiredPhase::Running)
+        })
+        .count();
+    let active_after_pending_stops = active_records.saturating_sub(pending_stops);
     let active_after = if new_record {
-        active_records + 1
+        active_after_pending_stops + 1
     } else {
         let target_is_active = stopping_workload_id
             .and_then(|id| state.records.get(id))
             .is_some_and(|record| record.desired.phase == WorkloadDesiredPhase::Running);
-        active_records.saturating_sub(usize::from(target_is_active))
+        active_after_pending_stops.saturating_sub(usize::from(target_is_active))
     };
     if (new_record && state.records.len() >= WORKLOAD_SQLITE_MAX_RECORDS as usize)
         || (new_record && receipt_count >= WORKLOAD_SQLITE_MAX_RECEIPTS as usize)
@@ -14382,6 +14396,144 @@ mod tests {
         assert_eq!(state.store_revision, 4);
         assert_eq!(state.records.len(), 2);
         assert_eq!(state.replay.len(), 4);
+    }
+
+    #[test]
+    fn durable_concurrent_stops_preserve_reserved_receipts_at_capacity_boundary() {
+        let database = TestDatabase::new();
+        let registry = NativeProcessLaunchRegistry::new(std::iter::empty());
+        let manager = WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone())
+            .expect("open workload journal");
+        let session = test_session(
+            "owner-stop-boundary",
+            "app-stop-boundary",
+            "session-stop-boundary",
+        );
+        {
+            let mut journal = manager.journal.as_ref().unwrap().lock().unwrap();
+            journal
+                .execute(
+                    "UPDATE workload_meta SET store_revision=?1 WHERE singleton=1",
+                    [WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS - 2],
+                )
+                .unwrap();
+            journal
+                .execute(
+                    "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name) \
+                     VALUES('stop-boundary-a','owner-stop-boundary','app-stop-boundary','session-stop-boundary',1,'native_process',?1,'running','lost',NULL,NULL,NULL), \
+                     ('stop-boundary-b','owner-stop-boundary','app-stop-boundary','session-stop-boundary',1,'native_process',?1,'running','lost',NULL,NULL,NULL)",
+                    ["c".repeat(64)],
+                )
+                .unwrap();
+            let fill = journal.transaction().unwrap();
+            for index in 0..WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS - 2 {
+                let request_id = format!("stop-boundary-fill-{index:05}");
+                let hash = [(index % 251) as u8; 32];
+                fill
+                    .execute(
+                        "INSERT INTO workload_receipts(owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision) \
+                         VALUES('owner-fill','app-fill','session-fill',?1,'submit',?2,1,1)",
+                        params![request_id, hash.as_slice()],
+                    )
+                    .unwrap();
+            }
+            fill.commit().unwrap();
+        }
+        drop(manager);
+
+        let manager = WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone())
+            .expect("open journal at the reserved Stop boundary");
+        let gate = Arc::new(TestGate::default());
+        *manager.test_hooks.stop_gate.lock().unwrap() = Some(gate.clone());
+        let first_session = session.clone();
+        let mut first_manager = manager.clone();
+        let first = std::thread::spawn(move || {
+            first_manager.stop(
+                &first_session,
+                "stop-boundary-a-request",
+                &WorkloadStopRequest {
+                    workload_id: "stop-boundary-a".to_owned(),
+                    expected_workload_revision: 1,
+                },
+            )
+        });
+        if !gate.wait_entered(std::time::Duration::from_secs(10)) {
+            gate.release();
+            let first_result = first.join();
+            panic!("first Stop did not reach effect gate: {first_result:?}");
+        }
+        let second_session = session.clone();
+        let mut second_manager = manager.clone();
+        let second = std::thread::spawn(move || {
+            second_manager.stop(
+                &second_session,
+                "stop-boundary-b-request",
+                &WorkloadStopRequest {
+                    workload_id: "stop-boundary-b".to_owned(),
+                    expected_workload_revision: 1,
+                },
+            )
+        });
+        if !gate.wait_entered_count(2, std::time::Duration::from_secs(10)) {
+            gate.release();
+            let first_result = first.join();
+            let second_result = second.join();
+            panic!("both Stops did not reserve capacity: {first_result:?}; {second_result:?}");
+        }
+        gate.release();
+        let first_response = first.join().unwrap().expect("first reserved Stop commits");
+        let second_response = second
+            .join()
+            .unwrap()
+            .expect("second reserved Stop commits");
+        let mut revisions = [
+            first_response.store_revision,
+            second_response.store_revision,
+        ];
+        revisions.sort_unstable();
+        assert_eq!(
+            revisions,
+            [
+                WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS as u64 - 1,
+                WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS as u64
+            ]
+        );
+        assert_eq!(first_response.workload_revision, 2);
+        assert_eq!(second_response.workload_revision, 2);
+        drop(manager);
+
+        let mut reopened = WindowsWorkloadProcessManager::open_sqlite(&database.path, registry)
+            .expect("reopen journal at the exact receipt limit");
+        for (workload_id, request_id) in [
+            ("stop-boundary-a", "stop-boundary-a-request"),
+            ("stop-boundary-b", "stop-boundary-b-request"),
+        ] {
+            let record = reopened.get(&session, workload_id).unwrap();
+            assert_eq!(record.desired.phase, WorkloadDesiredPhase::Stopped);
+            assert_eq!(record.desired.revision, 2);
+            assert!(
+                reopened
+                    .stop(
+                        &session,
+                        request_id,
+                        &WorkloadStopRequest {
+                            workload_id: workload_id.to_owned(),
+                            expected_workload_revision: 1,
+                        },
+                    )
+                    .unwrap()
+                    .replayed
+            );
+        }
+        let state = reopened.state.lock().unwrap();
+        assert_eq!(
+            state.store_revision,
+            WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS as u64
+        );
+        assert_eq!(
+            state.replay.len(),
+            WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS as usize
+        );
     }
 
     #[test]

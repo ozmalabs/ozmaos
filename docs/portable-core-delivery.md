@@ -576,8 +576,26 @@ receipt per workload record. This keeps the total receipt table bounded at
 8,192 while allowing existing workloads to be stopped after the 4,096 Submit
 receipt ceiling is reached. A reopen test fills the ordinary receipt budget,
 loads a previously lost workload, commits Stop, and verifies its exact retry.
-Both receipt-cap selectors pass under Wine; native confirmation is pending.
-This does not add receipt pruning or define expiry semantics.
+Both receipt-cap selectors pass under Wine. Hosted run `49120748676` on
+`563edef` passed the native Windows host-boundary suite, service configuration,
+SCM lifecycle and report validation on Windows Server 2025 Datacenter build
+26100. Its retained SCM report SHA-256 is
+`68ee8b81ae2d75d2e1099b6dbb509f4c33f8b6310f2979297ef4d47ee4f55bb3`; service
+binary SHA-256 is
+`8e8f3892ef8046fb256a69b20dfc50d8feac7e7e8f2027abd5035148c500532d`, and
+keeper binary SHA-256 is
+`39c6ab65d8b6e6b37b9a358d67a4bd2a1db25a46d8d71b89d7eddbdf58cb36c3`.
+This is native development evidence with `qualification=none`; other Windows
+editions and the broader 2C.5 matrix remain open. No receipt pruning or expiry
+semantics are introduced.
+
+A two-Stop boundary case fills the durable receipt journal to 8,190 while two
+lost workload records remain running. It holds both Stops before commit and
+requires both reserved operations to commit, bringing the journal to 8,192;
+reopen then verifies both stopped records and exact Stop replay. Reservation
+accounting discounts each pending Stop from the active-workload reserve because
+its receipt slot is already reserved. The focused test passes under Wine; this
+is local simulated evidence pending native hosted confirmation.
 
 The follow-up host-owned launch policy applies a 50% CPU hard cap, 512 MiB
 aggregate Job commit limit, and 16-process ceiling per artifact by default.
