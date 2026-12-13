@@ -58,7 +58,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 pub use windows_logs::{
-    MemoryWindowsLogBackend, UnavailableWindowsLogBackend, WindowsLogBackend, WindowsLogLimits,
+    MemoryWindowsLogBackend, SqliteWindowsLogBackend, UnavailableWindowsLogBackend,
+    WindowsLogBackend, WindowsLogLimits,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER,

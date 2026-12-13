@@ -303,6 +303,19 @@ log tests pass, but Wine does not establish those native workload semantics.
 The memory backend remains volatile and is not configured in the Windows SCM
 service; native service routing and durable provider evidence remain pending.
 
+The current 2C.4 increment adds an optional `stores.logs_database` path to the
+strict Windows service configuration. When selected, the service opens the
+private SQLite log provider before enabling signed log grants; when omitted,
+log grants remain stripped and routes stay unavailable. The SQLite provider
+commits append receipts, rate events, records, retention state and dropped
+counters transactionally, and it reopens the same receipts and counters after
+a process restart. Its focused reopen, replay, isolation, quota and retention
+tests pass under Wine, and Windows GNU test-target compilation passes. The
+native SCM fixture now drives append, quota rejection, drop reporting, tail,
+export digest and restart replay through the authorized pipe. Native execution
+of that increment, the SQLite path-replacement race and physical power-loss
+durability remain pending; do not mark 2C.4 or 2C passed yet.
+
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact
 transport tests separate. Dashboard fixture evidence cannot qualify production

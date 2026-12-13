@@ -22,7 +22,7 @@ mod windows_main {
         serve_core_runtime_listener_until_with_exchange_timeout_and_observer,
         CoreServicesRuntimeBridge, NativeProcessLaunch, NativeProcessLaunchRegistry,
         RestrictedWorkloadLaunchToken, ServicePipeSecurity, ServiceStopReason, ServiceStopToken,
-        ServiceTimeouts, SignedCatalogSessionAuthority, TrustedLaunchRoot,
+        ServiceTimeouts, SignedCatalogSessionAuthority, SqliteWindowsLogBackend, TrustedLaunchRoot,
         WindowsJobResourceLimits, WindowsServiceRuntime,
     };
     use std::ffi::{OsStr, OsString};
@@ -157,6 +157,20 @@ mod windows_main {
                 registry,
             )
             .map_err(|error| format!("Core runtime composition failed: {error:?}"))?;
+            let (bridge, authority) =
+                if let Some(logs_database) = self.config.stores.logs_database.as_ref() {
+                    self.startup_stage("logs-provider:start");
+                    let logs = SqliteWindowsLogBackend::open(logs_database)
+                        .map_err(|error| format!("Windows log provider failed: {error:?}"))?;
+                    self.startup_stage("logs-provider:ready");
+                    (
+                        bridge.with_windows_log_backend(logs),
+                        authority.with_log_backend_available(true),
+                    )
+                } else {
+                    self.startup_stage("logs-provider:disabled");
+                    (bridge, authority)
+                };
             self.startup_stage("sqlite-composition:ready");
 
             self.startup_stage("pipe-security:start");

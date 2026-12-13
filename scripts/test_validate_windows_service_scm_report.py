@@ -23,6 +23,17 @@ CASES = {
     for name in VALIDATOR.REQUIRED_CASES
 }
 CASES["start_and_running"] = {"status": "passed", "pid": 10}
+CASES["pipe_windows_logs"] = {
+    "status": "passed",
+    "provider": "sqlite",
+    "durability": "service-restart",
+    "append": {"sequence": 1, "replayed": False},
+    "quota_error": "resource_exhausted",
+    "dropped_records": 1,
+    "dropped_bytes": 3,
+    "export_sha256": HASH,
+    "restart_replay": {"sequence": 1, "replayed": True},
+}
 CASES["workload_overlap_lifecycle"] = {
     "status": "passed",
     "normal_stop": {
@@ -535,6 +546,20 @@ class WindowsServiceReportTests(unittest.TestCase):
                     "candidate_sid_probe": probe,
                 }
                 with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_log_case_requires_sqlite_restart_receipt_recovery(self) -> None:
+        value = report()
+        value["cases"]["pipe_windows_logs"]["restart_replay"]["replayed"] = False
+        with self.assertRaisesRegex(ValueError, "SQLite receipt recovery"):
+            VALIDATOR.validate(value)
+
+    def test_log_case_requires_drop_counts_and_export_digest(self) -> None:
+        for field, invalid in (("dropped_bytes", 0), ("export_sha256", "not-a-digest")):
+            with self.subTest(field=field):
+                value = report()
+                value["cases"]["pipe_windows_logs"][field] = invalid
+                with self.assertRaisesRegex(ValueError, "native quota, drop reporting, export"):
                     VALIDATOR.validate(value)
 
     def test_candidate_probe_accepts_scm_connect_denial_with_blocked_service_rights(self) -> None:

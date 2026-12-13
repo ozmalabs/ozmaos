@@ -17,6 +17,7 @@ REQUIRED_CASES = {
     "service_account_acl_setup",
     "start_and_running",
     "pipe_settings_and_ozmafs_put",
+    "pipe_windows_logs",
     "workload_submit_running",
     "workload_overlap_lifecycle",
     "workload_recovery_lost_stop",
@@ -425,6 +426,24 @@ def validate(report: Any) -> None:
         or overlap_stop.get("surviving_workload_observation") != "running"
     ):
         raise ValueError("workload_overlap_lifecycle must prove one workload stopped while the other remained running")
+    logs_case = cases["pipe_windows_logs"]
+    if (
+        not isinstance(logs_case, dict)
+        or logs_case.get("provider") != "sqlite"
+        or logs_case.get("durability") != "service-restart"
+        or not isinstance(logs_case.get("append"), dict)
+        or logs_case["append"].get("sequence") != 1
+        or logs_case["append"].get("replayed") is not False
+        or logs_case.get("quota_error") != "resource_exhausted"
+        or logs_case.get("dropped_records") != 1
+        or logs_case.get("dropped_bytes") != 3
+        or not isinstance(logs_case.get("export_sha256"), str)
+        or not SHA256_RE.fullmatch(logs_case["export_sha256"])
+        or not isinstance(logs_case.get("restart_replay"), dict)
+        or logs_case["restart_replay"].get("sequence") != 1
+        or logs_case["restart_replay"].get("replayed") is not True
+    ):
+        raise ValueError("pipe_windows_logs must prove native quota, drop reporting, export, and SQLite receipt recovery")
     service_drain = cases["service_stop_workload_drain"]
     if (
         not isinstance(service_drain, dict)

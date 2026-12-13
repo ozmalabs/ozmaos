@@ -109,6 +109,10 @@ mod config_impl {
         pub settings_database: PathBuf,
         pub ozmafs_database: PathBuf,
         pub workload_database: PathBuf,
+        /// Optional private SQLite log store. Omitting this disables log
+        /// routes and preserves the fail-closed default.
+        #[serde(default)]
+        pub logs_database: Option<PathBuf>,
     }
 
     #[derive(Clone, Debug, Deserialize)]
@@ -261,14 +265,20 @@ mod config_impl {
                 "workload database",
                 false,
             )?;
-            let store_paths = [
+            if let Some(path) = &self.stores.logs_database {
+                require_local_absolute_file(path, "logs database", false)?;
+            }
+            let mut store_paths = vec![
                 normalized_path_key(&self.stores.settings_database),
                 normalized_path_key(&self.stores.ozmafs_database),
                 normalized_path_key(&self.stores.workload_database),
             ];
+            if let Some(path) = &self.stores.logs_database {
+                store_paths.push(normalized_path_key(path));
+            }
             if store_paths.iter().collect::<BTreeSet<_>>().len() != store_paths.len() {
                 return Err(
-                    "settings, OzmaFS, and workload database paths must be distinct".into(),
+                    "settings, OzmaFS, workload, and logs database paths must be distinct".into(),
                 );
             }
             if self.health.workload_backend.trim().is_empty()
@@ -404,7 +414,8 @@ mod config_impl {
 
     #[cfg(test)]
     mod tests {
-        use super::{LaunchSpec, ServiceConfig};
+        use super::{LaunchSpec, ServiceConfig, StorePaths};
+        use std::path::Path;
 
         const LAUNCH_WITHOUT_WORKDIR: &str = r#"{
             "artifact_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -439,6 +450,24 @@ mod config_impl {
             let launch = serde_json::from_str::<LaunchSpec>(&launch)
                 .expect_err("unknown launch fields must be rejected");
             assert!(launch.to_string().contains("unexpected"));
+        }
+
+        #[test]
+        fn optional_log_store_preserves_fail_closed_default() {
+            let stores = serde_json::from_str::<StorePaths>(
+                r#"{"settings_database":"C:\\state\\settings.sqlite","ozmafs_database":"C:\\state\\ozmafs.sqlite","workload_database":"C:\\state\\workload.sqlite"}"#,
+            )
+            .expect("legacy strict config without a log store remains valid");
+            assert!(stores.logs_database.is_none());
+
+            let stores = serde_json::from_str::<StorePaths>(
+                r#"{"settings_database":"C:\\state\\settings.sqlite","ozmafs_database":"C:\\state\\ozmafs.sqlite","workload_database":"C:\\state\\workload.sqlite","logs_database":"C:\\state\\logs.sqlite"}"#,
+            )
+            .expect("explicit log store can be selected");
+            assert_eq!(
+                stores.logs_database.as_deref(),
+                Some(Path::new(r"C:\state\logs.sqlite"))
+            );
         }
     }
 }

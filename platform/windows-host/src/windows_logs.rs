@@ -142,6 +142,10 @@ pub trait WindowsLogBackend: Send {
     ) -> Result<WindowsLogExport, PipeBrokerFault>;
 }
 
+#[path = "windows_log_sqlite.rs"]
+mod sqlite;
+pub use sqlite::SqliteWindowsLogBackend;
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnavailableWindowsLogBackend;
 

@@ -4,7 +4,9 @@
 //! virtual-account service under a private SYSTEM-owned fixture directory.
 
 use ed25519_dalek::{Signer, SigningKey};
-use ozmaos_session_contracts::{AppSessionContext, ManifestSettingsLimits, SessionSettingsScope};
+use ozmaos_session_contracts::{
+    AppSessionContext, ManifestSettingsLimits, SessionLogLimits, SessionSettingsScope,
+};
 use ozmaos_windows_host::{
     remove_service, stop_service, RestrictedWorkloadLaunchToken, SignedCatalogEntry,
     SignedCatalogPayload,
@@ -360,6 +362,64 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             }),
         );
 
+        set_stage(&mut evidence, "pipe_windows_logs_append_quota_and_read");
+        let log_append = json!({"stream":"stdout","payload":[111,107]});
+        let log_receipt = pipe_request(&fixture.pipe_name, "ozma_log_append", log_append.clone())?;
+        if log_receipt["sequence"] != 1 || log_receipt["replayed"] != false {
+            return Err(format!("unexpected initial log receipt: {log_receipt}"));
+        }
+        let excess_log_append = json!({"stream":"stdout","payload":[98,97,100]});
+        let quota_error = pipe_request(&fixture.pipe_name, "ozma_log_append", excess_log_append)
+            .expect_err("the signed per-minute record limit must be enforced");
+        if !quota_error.contains("resource_exhausted") {
+            return Err(format!(
+                "log quota returned an unexpected error: {quota_error}"
+            ));
+        }
+        let log_tail = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_tail",
+            json!({"stream":"stdout","after_sequence":0,"limit":16}),
+        )?;
+        if log_tail["entries"].as_array().map(Vec::len) != Some(1)
+            || log_tail["entries"][0]["payload"] != json!([111, 107])
+            || log_tail["dropped_records"] != 1
+            || log_tail["dropped_bytes"] != 3
+        {
+            return Err(format!(
+                "log tail or quota drop counters are wrong: {log_tail}"
+            ));
+        }
+        let log_export = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_export",
+            json!({"stream":"stdout","after_sequence":0,"limit":16}),
+        )?;
+        let exported_ndjson = log_export["ndjson"]
+            .as_str()
+            .ok_or("log export did not return NDJSON text")?;
+        if log_export["records"] != 1
+            || log_export["sha256"] != hex(&Sha256::digest(exported_ndjson.as_bytes()))
+        {
+            return Err(format!(
+                "log export digest or record count is wrong: {log_export}"
+            ));
+        }
+        evidence.cases.insert(
+            "pipe_windows_logs".into(),
+            json!({
+                "status":"passed",
+                "provider":"sqlite",
+                "durability":"service-restart",
+                "append":log_receipt,
+                "quota_error":quota_error,
+                "dropped_records":log_tail["dropped_records"],
+                "dropped_bytes":log_tail["dropped_bytes"],
+                "export_sha256":log_export["sha256"],
+                "restart_replay":"pending"
+            }),
+        );
+
         set_stage(&mut evidence, "workload_submit_running");
         let submit_payload = json!({
             "workload_id":"lifecycle-ping",
@@ -572,6 +632,40 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if item["revision"] != 1 || item["bytes"] != json!([111, 122, 109, 97]) {
             return Err(format!("OzmaFS item did not survive restart: {item}"));
         }
+        set_stage(&mut evidence, "restart_logs_receipt_and_tail");
+        let log_replay = pipe_request(&fixture.pipe_name, "ozma_log_append", log_append.clone())?;
+        if log_replay["replayed"] != true || log_replay["sequence"] != 1 {
+            return Err(format!(
+                "log append receipt did not replay after restart: {log_replay}"
+            ));
+        }
+        let restarted_log_tail = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_tail",
+            json!({"stream":"stdout","after_sequence":0,"limit":16}),
+        )?;
+        if restarted_log_tail["latest_sequence"] != 1
+            || restarted_log_tail["dropped_records"] != 1
+            || restarted_log_tail["dropped_bytes"] != 3
+        {
+            return Err(format!(
+                "log records or quota counters did not survive restart: {restarted_log_tail}"
+            ));
+        }
+        evidence.cases.insert(
+            "pipe_windows_logs".into(),
+            json!({
+                "status":"passed",
+                "provider":"sqlite",
+                "durability":"service-restart",
+                "append":log_receipt,
+                "quota_error":"resource_exhausted",
+                "dropped_records":restarted_log_tail["dropped_records"],
+                "dropped_bytes":restarted_log_tail["dropped_bytes"],
+                "export_sha256":log_export["sha256"],
+                "restart_replay":log_replay
+            }),
+        );
         set_stage(&mut evidence, "restart_workload_get_lost");
         let lost_workload = pipe_request_with_workload_trace(
             fixture,
@@ -1144,7 +1238,11 @@ fn create_fixture_with_ace_crash(
         session: "windows-scm-integration-session".into(),
         owner: "windows-scm-integration-owner".into(),
         artifact_sha256: None,
-        session_log_limits: None,
+        session_log_limits: Some(SessionLogLimits {
+            max_record_bytes: 8,
+            max_records_per_minute: 1,
+            max_total_bytes_per_minute: 16,
+        }),
         settings: Some(SessionSettingsScope {
             app_id: "org.ozma.scm-test".into(),
             namespace: "org.ozma.scm-test.private".into(),
@@ -1170,8 +1268,10 @@ fn create_fixture_with_ace_crash(
                 "org.ozma.workload.submit".into(),
                 "org.ozma.workload.get".into(),
                 "org.ozma.workload.stop".into(),
+                "org.ozma.log.append".into(),
+                "org.ozma.log.read".into(),
             ],
-            allowed_operations: vec![2, 3, 4, 5, 6, 7, 8],
+            allowed_operations: vec![2, 3, 4, 5, 6, 7, 8, 20, 21, 22],
             allowed_workload_artifact_digests: vec![artifact_sha256.clone()],
         }],
     };
@@ -1217,7 +1317,8 @@ fn create_fixture_with_ace_crash(
         "stores": {
             "settings_database": state_dir.join("settings.sqlite"),
             "ozmafs_database": state_dir.join("ozmafs.sqlite"),
-            "workload_database": state_dir.join("workload.sqlite")
+            "workload_database": state_dir.join("workload.sqlite"),
+            "logs_database": state_dir.join("logs.sqlite")
         },
         "health": {"supervisor_generation":1,"desired_workloads":0,"workload_backend":"native_process"},
         "timeouts": {"startup_millis":30000,"shutdown_millis":30000},
