@@ -744,6 +744,11 @@ mod tests {
             OZMAFS_SESSION_PAYLOAD_READ_CAPABILITY.into(),
             OZMAFS_SESSION_WRITE_CAPABILITY.into(),
         ];
+        declaration.log_limits = Some(ozmaos_session_contracts::SessionLogLimits {
+            max_record_bytes: 2048,
+            max_records_per_minute: 40,
+            max_total_bytes_per_minute: 4096,
+        });
         let envelope =
             SignedManifestEnvelope::sign_for_development(&declaration, digest, nonce, &key)
                 .unwrap();
