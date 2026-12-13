@@ -1526,7 +1526,12 @@ on `5a62cb2` passed the manifest-bound Dashboard case, including scoped
 Settings and log calls, then failed at the later receipt-cap fixture because
 the Dashboard append added one row to its global seed count. The fixture and
 validator now expect four prior rows; a full native rerun is pending.
-Qualification remains `none`.
+Qualification remains `none`. Native run `49161821502` on `94ae1bc` then passed
+the complete SCM lifecycle, but report validation found that Windows CRLF
+checkout bytes gave different source and runtime-manifest digests from Unix
+validation. Source digests now normalize line endings; the rendered runtime
+manifest now uses sorted compact JSON with a single LF terminator. Native
+validation of this correction is pending.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,

@@ -734,9 +734,10 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
     if manifest.get("package_digest") != module.package_digest(manifest, deployment, PROJECT_ROOT):
         raise ValueError("Dashboard public manifest package digest is stale")
     runtime = module.runtime_manifest(manifest, deployment)
-    manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-    deployment_sha = hashlib.sha256(deployment_path.read_bytes()).hexdigest()
-    runtime_bytes = (json.dumps(runtime, indent=2) + "\n").encode("utf-8")
+    normalize_lines = lambda data: data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    manifest_sha = hashlib.sha256(normalize_lines(manifest_path.read_bytes())).hexdigest()
+    deployment_sha = hashlib.sha256(normalize_lines(deployment_path.read_bytes())).hexdigest()
+    runtime_bytes = module.runtime_manifest_bytes(runtime)
     runtime_sha = hashlib.sha256(runtime_bytes).hexdigest()
 
     expected = {

@@ -69,6 +69,11 @@ def canonical_json(value: Any) -> bytes:
     ).encode("utf-8")
 
 
+def runtime_manifest_bytes(runtime: dict[str, Any]) -> bytes:
+    """Stable bytes shared by the host session mapper and native report validator."""
+    return canonical_json(runtime) + b"\n"
+
+
 def load_sdk_validator(sdk_root: Path):
     sdk_root = sdk_root.resolve()
     commit = subprocess.run(
@@ -312,7 +317,9 @@ def main() -> int:
             raise ValueError("target executable digest was supplied more than once")
         report["target_artifact_hashes"] = sorted(artifact_hashes, key=lambda row: row["platform_id"])
         args.runtime_output.parent.mkdir(parents=True, exist_ok=True)
-        args.runtime_output.write_text(json.dumps(runtime, indent=2) + "\n", encoding="utf-8")
+        # Keep the bytes used by host-side manifest digests stable across
+        # Windows and Unix newline conventions and JSON object ordering.
+        args.runtime_output.write_bytes(runtime_manifest_bytes(runtime))
         args.report_output.parent.mkdir(parents=True, exist_ok=True)
         args.report_output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"SDK manifest validated: {manifest['app_id']} ({manifest['package_digest']})")

@@ -2756,8 +2756,8 @@ fn create_dashboard_service_session(
         manifest_source: "apps/core-dashboard-cli/app-manifest.json".into(),
         deployment_source: "apps/core-dashboard-cli/deployment-v1.json".into(),
         runtime_manifest_path: "control/dashboard-runtime-manifest.json".into(),
-        manifest_sha256: hex(&Sha256::digest(&manifest_bytes)),
-        deployment_sha256: hex(&Sha256::digest(&deployment_bytes)),
+        manifest_sha256: sha256_normalized_text(&manifest_bytes),
+        deployment_sha256: sha256_normalized_text(&deployment_bytes),
         runtime_manifest_sha256: sha256_file(&staged_runtime_path)?,
         runtime_manifest: runtime,
         executable_sha256,
@@ -4688,6 +4688,21 @@ fn hex(bytes: &[u8]) -> String {
 fn sha256_file(path: &Path) -> Result<String, String> {
     let bytes = fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
     Ok(hex(&Sha256::digest(bytes)))
+}
+
+fn sha256_normalized_text(bytes: &[u8]) -> String {
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' {
+            normalized.push(b'\n');
+            index += usize::from(bytes.get(index + 1) == Some(&b'\n')) + 1;
+        } else {
+            normalized.push(bytes[index]);
+            index += 1;
+        }
+    }
+    hex(&Sha256::digest(normalized))
 }
 
 fn expect_revision(value: &Value, revision: u64, operation: &str) -> Result<(), String> {

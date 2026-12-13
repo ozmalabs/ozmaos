@@ -45,7 +45,7 @@ _manifest.loader.exec_module(_manifest_module)
 _portable_manifest = _manifest_module.load_json(_manifest_path)
 _deployment = _manifest_module.load_json(_deployment_path)
 _runtime_manifest = _manifest_module.runtime_manifest(_portable_manifest, _deployment)
-_runtime_bytes = (json.dumps(_runtime_manifest, indent=2) + "\n").encode("utf-8")
+_runtime_bytes = _manifest_module.runtime_manifest_bytes(_runtime_manifest)
 _dashboard_pid = 20
 _dashboard_app_instance = f"dashboard-scm-{_dashboard_pid}"
 _dashboard_session = f"dashboard-scm-session-{_dashboard_pid}"
@@ -55,8 +55,8 @@ CASES["dashboard_service_session"] = {
     "manifest_source": "apps/core-dashboard-cli/app-manifest.json",
     "deployment_source": "apps/core-dashboard-cli/deployment-v1.json",
     "runtime_manifest_path": "control/dashboard-runtime-manifest.json",
-    "manifest_sha256": hashlib.sha256(_manifest_path.read_bytes()).hexdigest(),
-    "deployment_sha256": hashlib.sha256(_deployment_path.read_bytes()).hexdigest(),
+    "manifest_sha256": hashlib.sha256(_manifest_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest(),
+    "deployment_sha256": hashlib.sha256(_deployment_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest(),
     "runtime_manifest_sha256": hashlib.sha256(_runtime_bytes).hexdigest(),
     "runtime_manifest": _runtime_manifest,
     "app_id": _portable_manifest["app_id"],
