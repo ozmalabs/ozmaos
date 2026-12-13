@@ -604,8 +604,17 @@ lost workload records remain running. It holds both Stops before commit and
 requires both reserved operations to commit, bringing the journal to 8,192;
 reopen then verifies both stopped records and exact Stop replay. Reservation
 accounting discounts each pending Stop from the active-workload reserve because
-its receipt slot is already reserved. The focused test passes under Wine; this
-is local simulated evidence pending native hosted confirmation.
+its receipt slot is already reserved. The focused test passes under Wine.
+Hosted run `49122227936` on `7dd5881` passed the native Windows host-boundary
+suite, service configuration, SCM lifecycle and report validation on Windows
+Server 2025 Datacenter build 26100. The retained SCM report SHA-256 is
+`bb1f55ccbf6eabdf66d7ac3a79947afcf3ea4088fc14c4ae44d8a1060dccb365`; service
+binary SHA-256 is
+`0215a7adee920037bce45fb8d0173d6971622a2ad82045c1b80e77d6f3f27c55`, and
+keeper binary SHA-256 is
+`e701c49d29bebf6f1965e54713484025cb348e33b31bf8e316e6ee16c26d5a3a`.
+This is native development evidence with `qualification=none`; Windows 11,
+other Windows editions and the broader 2C.5 matrix remain open.
 
 The follow-up host-owned launch policy applies a 50% CPU hard cap, 512 MiB
 aggregate Job commit limit, and 16-process ceiling per artifact by default.
