@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::ptr::{null, null_mut};
@@ -39,9 +40,10 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
-    OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    CreateProcessW, GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes,
+    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, ResumeThread, TerminateProcess,
+    WaitForSingleObject, CREATE_SUSPENDED, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE, STARTUPINFOW,
 };
 
 const SERVICE_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-service");
@@ -231,10 +233,75 @@ struct Fixture {
     client_sid: String,
     artifact_sha256: String,
     installed_or_attempted: bool,
+    dashboard_service_session: Option<DashboardServiceSession>,
+}
+
+struct DashboardServiceSession {
+    child_process: Handle,
+    child_thread: Handle,
+    identity: ClientIdentity,
+    app_id: String,
+    package_digest: String,
+    manifest_source: String,
+    deployment_source: String,
+    runtime_manifest_path: String,
+    manifest_sha256: String,
+    deployment_sha256: String,
+    runtime_manifest_sha256: String,
+    runtime_manifest: Value,
+    executable_sha256: String,
+    settings_namespace: String,
+    settings_max_value_bytes: usize,
+    log_limits: SessionLogLimits,
+    required_capabilities: Vec<String>,
+    selected_optional_capabilities: Vec<String>,
+    granted_capabilities: Vec<String>,
+    allowed_operations: Vec<u32>,
+    catalog_entry: SignedCatalogEntry,
+    original_catalog: Vec<u8>,
+    exit_code: Option<u32>,
+}
+
+impl DashboardServiceSession {
+    fn resume_and_wait(&mut self) -> Result<u32, String> {
+        if unsafe { ResumeThread(self.child_thread.0) } == u32::MAX {
+            return Err(last_error("resume manifest-bound Dashboard child"));
+        }
+        let wait = unsafe { WaitForSingleObject(self.child_process.0, 30_000) };
+        if wait != WAIT_OBJECT_0 {
+            unsafe {
+                TerminateProcess(self.child_process.0, 0xe2000719);
+                WaitForSingleObject(self.child_process.0, 5_000);
+            }
+            return Err(format!(
+                "manifest-bound Dashboard did not finish its service smoke within 30 seconds: {wait}"
+            ));
+        }
+        let mut exit_code = 0;
+        if unsafe { GetExitCodeProcess(self.child_process.0, &mut exit_code) } == 0 {
+            return Err(last_error("query manifest-bound Dashboard exit code"));
+        }
+        if exit_code != 0 {
+            return Err(format!(
+                "manifest-bound Dashboard service smoke exited with {exit_code}"
+            ));
+        }
+        self.exit_code = Some(exit_code);
+        Ok(exit_code)
+    }
 }
 
 impl Fixture {
     fn cleanup(&mut self) -> Result<(), String> {
+        if let Some(dashboard) = self.dashboard_service_session.as_mut() {
+            if dashboard.exit_code.is_none() {
+                unsafe {
+                    TerminateProcess(dashboard.child_process.0, 0xe200071a);
+                    WaitForSingleObject(dashboard.child_process.0, 5_000);
+                }
+                dashboard.exit_code = Some(0xe200071a);
+            }
+        }
         if self.installed_or_attempted && service_exists(&self.service_name) {
             let timeout = Duration::from_secs(20);
             if let Err(error) = stop_service(&self.service_name, timeout) {
@@ -340,6 +407,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     }
     for case in [
         "fixture_and_signed_catalog",
+        "dashboard_service_session",
         "install",
         "service_account_acl_setup",
         "start_and_running",
@@ -404,6 +472,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             }),
         );
 
+        if fixture.dashboard_service_session.is_some() {
+            install_dashboard_catalog_entry(fixture)?;
+        }
+
         set_stage(&mut evidence, "start_and_running");
         run_service_cli(fixture, "start").map_err(|error| {
             let trace_path = fixture.root.join("state").join("workload.startup-trace");
@@ -419,6 +491,95 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "start_and_running".into(),
             json!({"status":"passed","pid":first_pid}),
         );
+
+        if let Some(dashboard) = fixture.dashboard_service_session.as_mut() {
+            let exit_code = dashboard.resume_and_wait()?;
+            evidence.cases.insert("dashboard_service_session".into(), json!({
+                "status":"passed",
+                "manifest_source":dashboard.manifest_source,
+                "deployment_source":dashboard.deployment_source,
+                "runtime_manifest_path":dashboard.runtime_manifest_path,
+                "manifest_sha256":dashboard.manifest_sha256,
+                "deployment_sha256":dashboard.deployment_sha256,
+                "runtime_manifest_sha256":dashboard.runtime_manifest_sha256,
+                "runtime_manifest":dashboard.runtime_manifest,
+                "package_digest":dashboard.package_digest,
+                "app_id":dashboard.app_id,
+                "app_instance":dashboard.catalog_entry.context.app_instance,
+                "session":dashboard.catalog_entry.context.session,
+                "dashboard_executable_sha256":dashboard.executable_sha256,
+                "selected_optional_capabilities":dashboard.selected_optional_capabilities,
+                "dashboard_identity":{
+                    "pid":dashboard.identity.pid,
+                    "process_created_filetime":dashboard.identity.created,
+                    "token_user_sid":sid_to_sddl(&dashboard.identity.sid)?,
+                    "executable_path":dashboard.identity.image,
+                    "executable_sha256":dashboard.executable_sha256
+                },
+                "administrative_identity":{
+                    "pid":unsafe { GetCurrentProcessId() },
+                    "process_created_filetime":current_peer()?.created,
+                    "token_user_sid":fixture.client_sid,
+                    "executable_path":current_peer()?.image,
+                    "app_id":"org.ozma.scm-test",
+                    "app_instance":"windows-scm-integration-instance",
+                    "session":"windows-scm-integration-session",
+                    "granted_capabilities":[
+                        "org.ozma.app.settings.private","org.ozma.fs.read","org.ozma.fs.write",
+                        "org.ozma.workload.submit","org.ozma.workload.get","org.ozma.workload.stop",
+                        "org.ozma.log.append","org.ozma.log.read"
+                    ],
+                    "allowed_operations":[2,3,4,5,6,7,8,20,21,22,35,36,37]
+                },
+                "required_capabilities":dashboard.required_capabilities,
+                "granted_capabilities":dashboard.granted_capabilities,
+                "allowed_operations":dashboard.allowed_operations,
+                "settings":{"namespace":dashboard.settings_namespace,"max_value_bytes":dashboard.settings_max_value_bytes},
+                "log_limits":{
+                    "max_record_bytes":dashboard.log_limits.max_record_bytes,
+                    "max_records_per_minute":dashboard.log_limits.max_records_per_minute,
+                    "max_total_bytes_per_minute":dashboard.log_limits.max_total_bytes_per_minute
+                },
+                "calls":{"settings_put":"passed","settings_get":"passed","log_append":"passed"},
+                "catalog_entry_binding":{
+                    "process_id":dashboard.catalog_entry.process_id,
+                    "process_created_filetime":dashboard.catalog_entry.process_created_filetime,
+                    "token_user_sid_hex":dashboard.catalog_entry.token_user_sid_hex,
+                    "executable_path":dashboard.catalog_entry.executable_path,
+                    "artifact_sha256":dashboard.catalog_entry.context.artifact_sha256,
+                    "app_id":dashboard.catalog_entry.context.settings.as_ref().unwrap().app_id,
+                    "app_instance":dashboard.catalog_entry.context.app_instance,
+                    "session":dashboard.catalog_entry.context.session,
+                    "granted_capabilities":dashboard.catalog_entry.granted_capabilities,
+                    "allowed_operations":dashboard.catalog_entry.allowed_operations,
+                    "settings":{
+                        "namespace":dashboard.catalog_entry.context.settings.as_ref().unwrap().namespace,
+                        "max_value_bytes":dashboard.catalog_entry.context.settings.as_ref().unwrap().limits.max_value_bytes
+                    },
+                    "log_limits":dashboard.catalog_entry.context.session_log_limits.as_ref().unwrap()
+                },
+                "catalog_entry_bound_to_child": dashboard.catalog_entry.process_id == dashboard.identity.pid
+                    && dashboard.catalog_entry.process_created_filetime == dashboard.identity.created
+                    && dashboard.catalog_entry.token_user_sid_hex == hex(&dashboard.identity.sid)
+                    && dashboard.catalog_entry.executable_path == dashboard.identity.image
+                    && dashboard.catalog_entry.context.artifact_sha256.as_deref() == Some(dashboard.executable_sha256.as_str())
+                    && dashboard.catalog_entry.context.settings.as_ref().is_some_and(|settings|
+                        settings.app_id == dashboard.app_id
+                            && settings.namespace == dashboard.settings_namespace
+                            && settings.limits.max_value_bytes == dashboard.settings_max_value_bytes)
+                    && dashboard.catalog_entry.granted_capabilities == dashboard.granted_capabilities
+                    && dashboard.catalog_entry.allowed_operations == dashboard.allowed_operations,
+                "child_exit_code":exit_code
+            }));
+            run_service_cli(fixture, "stop")?;
+            restore_dashboard_catalog(fixture)?;
+            run_service_cli(fixture, "start")?;
+            first_pid = wait_running(
+                &fixture.service_name,
+                Some(first_pid),
+                Duration::from_secs(45),
+            )?;
+        }
 
         set_stage(&mut evidence, "pipe_settings_and_ozmafs_put");
         let settings_put = json!({"key":"lifecycle/theme","value":"blue","expected_revision":0});
@@ -2254,6 +2415,7 @@ fn create_fixture(
         fixture_slot,
         diagnostic_private_window_objects,
         None,
+        true,
     )
 }
 
@@ -2262,6 +2424,7 @@ fn create_fixture_with_ace_crash(
     fixture_slot: &mut Option<Fixture>,
     diagnostic_private_window_objects: bool,
     diagnostic_crash_after_ace_phase: Option<&str>,
+    include_dashboard_service_session: bool,
 ) -> Result<(), String> {
     let program_files = std::env::var_os("ProgramFiles").ok_or("ProgramFiles is missing")?;
     let nonce = format!(
@@ -2294,6 +2457,7 @@ fn create_fixture_with_ace_crash(
         client_sid: String::new(),
         artifact_sha256: String::new(),
         installed_or_attempted: false,
+        dashboard_service_session: None,
     });
     for directory in [&bin_dir, &control_dir, &state_dir, &launch_root] {
         fs::create_dir_all(directory)
@@ -2431,12 +2595,339 @@ fn create_fixture_with_ace_crash(
     // and Administrators. The service SID is resolved and granted read access
     // after CreateService has registered the virtual account.
     evidence.catalog_sha256 = Some(catalog_sha);
-    fixture_slot.as_mut().unwrap().pipe_name = pipe_name;
+    fixture_slot.as_mut().unwrap().pipe_name = pipe_name.clone();
+    if include_dashboard_service_session {
+        let original_catalog = fs::read(&catalog_path)
+            .map_err(|error| format!("read admin-only signed catalog: {error}"))?;
+        let dashboard = create_dashboard_service_session(
+            &pipe_name,
+            &original_catalog,
+            &control_dir,
+            &bin_dir,
+        )?;
+        fixture_slot.as_mut().unwrap().dashboard_service_session = Some(dashboard);
+    }
     let fixture = fixture_slot.as_ref().expect("fixture was just stored");
     let fixture_root = fixture.root.clone();
     let fixture_service_name = fixture.service_name.clone();
     run_acl_script(&fixture_root, &fixture_service_name, false)?;
     Ok(())
+}
+
+fn create_dashboard_service_session(
+    pipe_name: &str,
+    original_catalog: &[u8],
+    control_dir: &Path,
+    bin_dir: &Path,
+) -> Result<DashboardServiceSession, String> {
+    let manifest_path = std::env::var_os("OZMA_DASHBOARD_PORTABLE_MANIFEST")
+        .map(PathBuf::from)
+        .ok_or("OZMA_DASHBOARD_PORTABLE_MANIFEST is missing")?;
+    let runtime_path = std::env::var_os("OZMA_DASHBOARD_RUNTIME_MANIFEST")
+        .map(PathBuf::from)
+        .ok_or("OZMA_DASHBOARD_RUNTIME_MANIFEST is missing")?;
+    let source_executable = std::env::var_os("OZMA_DASHBOARD_EXECUTABLE")
+        .map(PathBuf::from)
+        .ok_or("OZMA_DASHBOARD_EXECUTABLE is missing")?;
+    let deployment_path = std::env::var_os("OZMA_DASHBOARD_DEPLOYMENT_MANIFEST")
+        .map(PathBuf::from)
+        .ok_or("OZMA_DASHBOARD_DEPLOYMENT_MANIFEST is missing")?;
+    let manifest_bytes = fs::read(&manifest_path)
+        .map_err(|error| format!("read portable Dashboard manifest: {error}"))?;
+    let runtime_bytes = fs::read(&runtime_path)
+        .map_err(|error| format!("read Dashboard runtime manifest: {error}"))?;
+    let staged_runtime_path = control_dir.join("dashboard-runtime-manifest.json");
+    fs::write(&staged_runtime_path, &runtime_bytes)
+        .map_err(|error| format!("stage Dashboard runtime manifest: {error}"))?;
+    let deployment_bytes = fs::read(&deployment_path)
+        .map_err(|error| format!("read Dashboard deployment metadata: {error}"))?;
+    let manifest: Value = serde_json::from_slice(&manifest_bytes)
+        .map_err(|error| format!("parse portable Dashboard manifest: {error}"))?;
+    let runtime: Value = serde_json::from_slice(&runtime_bytes)
+        .map_err(|error| format!("parse Dashboard runtime manifest: {error}"))?;
+    let app_id = manifest["app_id"]
+        .as_str()
+        .ok_or("portable Dashboard manifest omitted app_id")?
+        .to_owned();
+    let package_digest = manifest["package_digest"]
+        .as_str()
+        .ok_or("portable Dashboard manifest omitted package_digest")?
+        .to_owned();
+    let required_capabilities =
+        string_array(&runtime["required_capabilities"], "required_capabilities")?;
+    let optional_capabilities =
+        string_array(&runtime["optional_capabilities"], "optional_capabilities")?;
+    let selected_optional_capabilities = vec!["org.ozma.log.append".to_owned()];
+    if !optional_capabilities.contains(&"org.ozma.log.append".to_owned()) {
+        return Err("runtime manifest does not declare optional org.ozma.log.append".into());
+    }
+    let mut granted_capabilities = required_capabilities.clone();
+    granted_capabilities.extend(selected_optional_capabilities.clone());
+    granted_capabilities.sort();
+    granted_capabilities.dedup();
+    let mut allowed_operations = Vec::new();
+    for capability in &granted_capabilities {
+        match capability.as_str() {
+            "org.ozma.app.settings.private" => allowed_operations.extend([5, 6]),
+            "org.ozma.status.read" => allowed_operations.push(30),
+            "org.ozma.log.append" => allowed_operations.push(20),
+            other => {
+                return Err(format!(
+                    "no SCM operation mapping for manifest capability {other}"
+                ))
+            }
+        }
+    }
+    allowed_operations.sort_unstable();
+    allowed_operations.dedup();
+    let settings_namespace = runtime["settings"]["namespace"]
+        .as_str()
+        .ok_or("runtime manifest omitted settings namespace")?
+        .to_owned();
+    let settings_max_value_bytes = runtime["settings"]["max_value_bytes"]
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or("runtime manifest has invalid settings max_value_bytes")?;
+    let log_limits = SessionLogLimits {
+        max_record_bytes: runtime["log_limits"]["max_record_bytes"]
+            .as_u64()
+            .ok_or("runtime manifest omitted max_record_bytes")? as usize,
+        max_records_per_minute: runtime["log_limits"]["max_records_per_minute"]
+            .as_u64()
+            .ok_or("runtime manifest omitted max_records_per_minute")?
+            as usize,
+        max_total_bytes_per_minute: runtime["log_limits"]["max_total_bytes_per_minute"]
+            .as_u64()
+            .ok_or("runtime manifest omitted max_total_bytes_per_minute")?
+            as usize,
+    };
+    if settings_namespace != "org.ozma.core-dashboard-cli.private"
+        || settings_max_value_bytes != 4096
+        || log_limits.max_record_bytes != 1024
+        || log_limits.max_records_per_minute != 100
+        || log_limits.max_total_bytes_per_minute != 1024
+    {
+        return Err("rendered Dashboard limits do not match the portable manifest contract".into());
+    }
+    let executable = bin_dir.join("ozma-dashboard.exe");
+    fs::copy(&source_executable, &executable)
+        .map_err(|error| format!("stage Dashboard executable in fixture: {error}"))?;
+    let source_dll = source_executable.with_file_name("ozmaos_sdk_abi.dll");
+    fs::copy(source_dll, executable.with_file_name("ozmaos_sdk_abi.dll"))
+        .map_err(|error| format!("stage Dashboard C ABI DLL in fixture: {error}"))?;
+    let executable_sha256 = sha256_file(&executable)?;
+    let (process, child_thread, identity) =
+        spawn_suspended_dashboard(&executable, pipe_name, &staged_runtime_path)?;
+    let context = AppSessionContext {
+        app_instance: format!("dashboard-scm-{}", identity.pid),
+        session: format!("dashboard-scm-session-{}", identity.pid),
+        owner: format!("dashboard-scm-owner-{}", identity.pid),
+        artifact_sha256: Some(executable_sha256.clone()),
+        session_log_limits: Some(log_limits.clone()),
+        settings: Some(SessionSettingsScope {
+            app_id: app_id.clone(),
+            namespace: settings_namespace.clone(),
+            limits: ManifestSettingsLimits {
+                max_value_bytes: settings_max_value_bytes,
+                max_total_bytes: None,
+            },
+            instance_continuity_authorized: true,
+        }),
+    };
+    let catalog_entry = SignedCatalogEntry {
+        process_id: identity.pid,
+        process_created_filetime: identity.created,
+        token_user_sid_hex: hex(&identity.sid),
+        executable_path: identity.image.clone(),
+        context,
+        granted_capabilities: granted_capabilities.clone(),
+        allowed_operations: allowed_operations.clone(),
+        allowed_workload_artifact_digests: Vec::new(),
+    };
+    Ok(DashboardServiceSession {
+        child_process: Handle(process),
+        child_thread: Handle(child_thread),
+        identity,
+        app_id,
+        package_digest,
+        manifest_source: "apps/core-dashboard-cli/app-manifest.json".into(),
+        deployment_source: "apps/core-dashboard-cli/deployment-v1.json".into(),
+        runtime_manifest_path: "control/dashboard-runtime-manifest.json".into(),
+        manifest_sha256: hex(&Sha256::digest(&manifest_bytes)),
+        deployment_sha256: hex(&Sha256::digest(&deployment_bytes)),
+        runtime_manifest_sha256: sha256_file(&staged_runtime_path)?,
+        runtime_manifest: runtime,
+        executable_sha256,
+        settings_namespace,
+        settings_max_value_bytes,
+        log_limits,
+        required_capabilities,
+        selected_optional_capabilities,
+        granted_capabilities,
+        allowed_operations,
+        catalog_entry,
+        original_catalog: original_catalog.to_vec(),
+        exit_code: None,
+    })
+}
+
+fn install_dashboard_catalog_entry(fixture: &mut Fixture) -> Result<(), String> {
+    let dashboard = fixture
+        .dashboard_service_session
+        .as_ref()
+        .ok_or("Dashboard session was not prepared")?;
+    let config: Value =
+        serde_json::from_slice(&fs::read(&fixture.config_path).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+    let catalog_path = PathBuf::from(
+        config["catalog"]["path"]
+            .as_str()
+            .ok_or("service config omitted catalog path")?,
+    );
+    let mut envelope: ScmSignedCatalogEnvelope =
+        serde_json::from_slice(&dashboard.original_catalog)
+            .map_err(|error| format!("parse admin catalog before Dashboard grant: {error}"))?;
+    if envelope.format != 1 || envelope.payload.entries.len() != 1 {
+        return Err("expected exactly one distinct administrative catalog entry".into());
+    }
+    envelope.payload.revision = "native-scm-fixture-dashboard-session-1".into();
+    envelope
+        .payload
+        .entries
+        .push(dashboard.catalog_entry.clone());
+    let signing_key = SigningKey::from_bytes(&[0x4a; 32]);
+    envelope.signature_hex = hex(&signing_key
+        .sign(&serde_json::to_vec(&envelope.payload).map_err(|error| error.to_string())?)
+        .to_bytes());
+    let bytes = serde_json::to_vec(&envelope).map_err(|error| error.to_string())?;
+    fs::write(&catalog_path, bytes)
+        .map_err(|error| format!("write Dashboard-bound signed catalog: {error}"))
+}
+
+fn restore_dashboard_catalog(fixture: &Fixture) -> Result<(), String> {
+    let dashboard = fixture
+        .dashboard_service_session
+        .as_ref()
+        .ok_or("Dashboard session was not prepared")?;
+    let config: Value =
+        serde_json::from_slice(&fs::read(&fixture.config_path).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+    let catalog_path = PathBuf::from(
+        config["catalog"]["path"]
+            .as_str()
+            .ok_or("service config omitted catalog path")?,
+    );
+    fs::write(catalog_path, &dashboard.original_catalog)
+        .map_err(|error| format!("restore admin-only catalog: {error}"))
+}
+
+fn string_array(value: &Value, label: &str) -> Result<Vec<String>, String> {
+    value
+        .as_array()
+        .ok_or_else(|| format!("runtime manifest {label} is not an array"))?
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("runtime manifest {label} contains non-string"))
+        })
+        .collect()
+}
+
+fn spawn_suspended_dashboard(
+    executable: &Path,
+    pipe_name: &str,
+    runtime_manifest_path: &Path,
+) -> Result<(HANDLE, HANDLE, ClientIdentity), String> {
+    let executable_w: Vec<u16> = executable
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let command = format!(
+        "\"{}\" --scm-service-smoke \"{}\" \"{}\"",
+        executable.display(),
+        pipe_name,
+        runtime_manifest_path.display()
+    );
+    let mut command_w: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
+    let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let created = unsafe {
+        CreateProcessW(
+            executable_w.as_ptr(),
+            command_w.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_SUSPENDED,
+            null(),
+            null(),
+            &startup,
+            &mut info,
+        )
+    };
+    if created == 0 {
+        return Err(last_error("create suspended manifest-bound Dashboard"));
+    }
+    let identity = match identity_from_process(info.hProcess, info.dwProcessId) {
+        Ok(identity) => identity,
+        Err(error) => {
+            unsafe {
+                TerminateProcess(info.hProcess, 0xe200071b);
+                WaitForSingleObject(info.hProcess, 5_000);
+                CloseHandle(info.hThread);
+                CloseHandle(info.hProcess);
+            }
+            return Err(error);
+        }
+    };
+    Ok((info.hProcess, info.hThread, identity))
+}
+
+fn identity_from_process(process: HANDLE, pid: u32) -> Result<ClientIdentity, String> {
+    let mut creation = unsafe { std::mem::zeroed() };
+    let mut exit = unsafe { std::mem::zeroed() };
+    let mut kernel = unsafe { std::mem::zeroed() };
+    let mut user = unsafe { std::mem::zeroed() };
+    if unsafe { GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) } == 0 {
+        return Err(last_error("query Dashboard process creation time"));
+    }
+    let created = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return Err(last_error("open Dashboard process token"));
+    }
+    let _guard = Handle(token);
+    let mut needed = 0;
+    unsafe { GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return Err(last_error("size Dashboard token user SID"));
+    }
+    let mut storage = vec![0u64; needed.div_ceil(8) as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            storage.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(last_error("read Dashboard token user SID"));
+    }
+    let token_user = unsafe { &*(storage.as_ptr().cast::<TOKEN_USER>()) };
+    let sid_len = unsafe { GetLengthSid(token_user.User.Sid) } as usize;
+    let sid =
+        unsafe { std::slice::from_raw_parts(token_user.User.Sid.cast::<u8>(), sid_len) }.to_vec();
+    Ok(ClientIdentity {
+        pid,
+        created,
+        sid,
+        image: process_image(process)?,
+    })
 }
 
 fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String> {
@@ -2452,6 +2943,7 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
             &mut fixture_slot,
             false,
             Some(phase),
+            false,
         )?;
         let fixture = fixture_slot.as_mut().expect("fixture was just created");
         fixture.installed_or_attempted = true;

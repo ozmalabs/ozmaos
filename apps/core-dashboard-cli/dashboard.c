@@ -270,6 +270,93 @@ static int run_dashboard(ozma_client_t *client) {
 }
 
 #if defined(_WIN32)
+static int run_windows_scm_service_smoke(const uint8_t *pipe_name,
+                                        size_t pipe_name_len,
+                                        const char *runtime_manifest_path) {
+    static const uint8_t settings_put[] =
+        "{\"key\":\"dashboard.scm-service\",\"value\":\"manifest-session\",\"expected_revision\":0}";
+    static const uint8_t settings_get[] =
+        "{\"key\":\"dashboard.scm-service\"}";
+    static const uint8_t log_stream[] = "dashboard-scm";
+    static const uint8_t log_payload[] = "manifest-session";
+    FILE *runtime_manifest = NULL;
+    if (fopen_s(&runtime_manifest, runtime_manifest_path, "rb") != 0 ||
+        !runtime_manifest) {
+        fprintf(stderr, "SCM dashboard runtime manifest open failed\n");
+        return 1;
+    }
+    const int manifest_first_byte = fgetc(runtime_manifest);
+    fclose(runtime_manifest);
+    if (manifest_first_byte == EOF) {
+        fprintf(stderr, "SCM dashboard runtime manifest was empty\n");
+        return 1;
+    }
+    ozma_windows_pipe_provider_t *transport = NULL;
+    ozma_status_t status = ozma_windows_pipe_provider_create(
+        pipe_name, pipe_name_len, 5000, &transport);
+    if (status != OZMA_STATUS_OK || transport == NULL) {
+        fprintf(stderr, "SCM dashboard pipe connect failed with status %d\n", (int)status);
+        ozma_windows_pipe_provider_destroy(transport);
+        return 1;
+    }
+    ozma_client_t *client = NULL;
+    status = ozma_client_create(ozma_windows_pipe_provider_descriptor(transport), &client);
+    if (status != OZMA_STATUS_OK || client == NULL) {
+        fprintf(stderr, "SCM dashboard client creation failed with status %d\n", (int)status);
+        ozma_client_destroy(client);
+        ozma_windows_pipe_provider_destroy(transport);
+        return 1;
+    }
+
+    ozma_buffer_t *response = NULL;
+    status = ozma_client_exchange_json(
+        client, OZMA_OPERATION_SETTINGS_PUT,
+        settings_put, sizeof(settings_put) - 1, &response);
+    if (status != OZMA_STATUS_OK || response == NULL ||
+        !bytes_contain(ozma_buffer_data(response), ozma_buffer_len(response),
+                       "\"revision\":1", sizeof("\"revision\":1") - 1)) {
+        fprintf(stderr, "SCM dashboard settings put failed with status %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        ozma_client_destroy(client);
+        ozma_windows_pipe_provider_destroy(transport);
+        return 1;
+    }
+    ozma_buffer_destroy(response);
+    response = NULL;
+
+    status = ozma_client_exchange_json(
+        client, OZMA_OPERATION_SETTINGS_GET,
+        settings_get, sizeof(settings_get) - 1, &response);
+    if (status != OZMA_STATUS_OK || response == NULL ||
+        !bytes_contain(ozma_buffer_data(response), ozma_buffer_len(response),
+                       "\"value\":\"manifest-session\"",
+                       sizeof("\"value\":\"manifest-session\"") - 1)) {
+        fprintf(stderr, "SCM dashboard settings get failed with status %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        ozma_client_destroy(client);
+        ozma_windows_pipe_provider_destroy(transport);
+        return 1;
+    }
+    ozma_buffer_destroy(response);
+    response = NULL;
+
+    status = ozma_ozmalog_append(
+        client, log_stream, sizeof(log_stream) - 1,
+        log_payload, sizeof(log_payload) - 1, &response);
+    if (status != OZMA_STATUS_OK || response == NULL) {
+        fprintf(stderr, "SCM dashboard optional log append failed with status %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        ozma_client_destroy(client);
+        ozma_windows_pipe_provider_destroy(transport);
+        return 1;
+    }
+    ozma_buffer_destroy(response);
+    ozma_client_destroy(client);
+    ozma_windows_pipe_provider_destroy(transport);
+    puts("SCM dashboard service session: settings put/get and optional log append passed");
+    return 0;
+}
+
 static int run_windows_session_revocation_probe(const uint8_t *pipe_name,
                                                 size_t pipe_name_len) {
     static const uint8_t probe_settings_request[] = "{\"key\":\"dashboard.view\"}";
@@ -368,6 +455,10 @@ int main(int argc, char **argv) {
     ozma_unix_provider_destroy(transport);
     return failed ? 1 : 0;
 #elif defined(_WIN32)
+    if (argc == 4 && strcmp(argv[1], "--scm-service-smoke") == 0) {
+        const uint8_t *service_pipe = (const uint8_t *)argv[2];
+        return run_windows_scm_service_smoke(service_pipe, strlen(argv[2]), argv[3]);
+    }
     if (argc == 3 && strcmp(argv[1], "--session-revocation-probe") == 0) {
         const uint8_t *probe_pipe = (const uint8_t *)argv[2];
         return run_windows_session_revocation_probe(probe_pipe, strlen(argv[2]));

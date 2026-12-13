@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import importlib.util
 import re
 import sys
 from pathlib import Path, PureWindowsPath
@@ -13,6 +14,7 @@ from typing import Any
 
 REQUIRED_CASES = {
     "fixture_and_signed_catalog",
+    "dashboard_service_session",
     "install",
     "service_account_acl_setup",
     "start_and_running",
@@ -35,6 +37,7 @@ REQUIRED_CASES = {
     "cleanup",
 }
 SETUP_CASES = {"fixture_and_signed_catalog", "service_account_acl_setup"}
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 SID_RE = re.compile(r"^S-1-([0-9]+)(?:-([0-9]+))+$", re.IGNORECASE)
@@ -88,6 +91,15 @@ def _valid_sid(value: Any) -> bool:
     except ValueError:
         return False
     return authority <= (1 << 48) - 1 and all(0 <= part <= 0xFFFFFFFF for part in sub_authorities)
+
+
+def _sid_hex(value: str) -> str:
+    parts = value.split("-")
+    authority = int(parts[2], 10)
+    sub_authorities = [int(part, 10) for part in parts[3:]]
+    raw = bytes((1, len(sub_authorities))) + authority.to_bytes(6, "big")
+    raw += b"".join(part.to_bytes(4, "little") for part in sub_authorities)
+    return raw.hex()
 
 
 def _expected_workload_restricting_sid(service_name: str) -> str:
@@ -702,6 +714,128 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
         )
 
 
+def validate_dashboard_service_session(value: Any, fixture_root: str) -> None:
+    """Bind the installed service's Dashboard child to the checked-in portable manifest."""
+    if not isinstance(value, dict) or value.get("status") != "passed":
+        raise ValueError("dashboard_service_session must report passed")
+    manifest_path = PROJECT_ROOT / "apps/core-dashboard-cli/app-manifest.json"
+    deployment_path = PROJECT_ROOT / "apps/core-dashboard-cli/deployment-v1.json"
+    spec = importlib.util.spec_from_file_location(
+        "ozma_dashboard_portable_manifest", PROJECT_ROOT / "scripts/dashboard_portable_manifest.py"
+    )
+    if spec is None or spec.loader is None:
+        raise ValueError("cannot load Dashboard portable manifest mapping")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    manifest = module.load_json(manifest_path)
+    deployment = module.load_json(deployment_path)
+    if manifest.get("package_digest") != module.package_digest(manifest, deployment, PROJECT_ROOT):
+        raise ValueError("Dashboard public manifest package digest is stale")
+    runtime = module.runtime_manifest(manifest, deployment)
+    manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    deployment_sha = hashlib.sha256(deployment_path.read_bytes()).hexdigest()
+    runtime_bytes = (json.dumps(runtime, indent=2) + "\n").encode("utf-8")
+    runtime_sha = hashlib.sha256(runtime_bytes).hexdigest()
+
+    expected = {
+        "manifest_source": "apps/core-dashboard-cli/app-manifest.json",
+        "deployment_source": "apps/core-dashboard-cli/deployment-v1.json",
+        "app_id": manifest["app_id"],
+        "package_digest": manifest["package_digest"],
+        "required_capabilities": runtime["required_capabilities"],
+        "manifest_sha256": manifest_sha,
+        "deployment_sha256": deployment_sha,
+        "runtime_manifest_sha256": runtime_sha,
+        "runtime_manifest": runtime,
+        "granted_capabilities": sorted(
+            set(runtime["required_capabilities"])
+            | {"org.ozma.log.append"}
+        ),
+        "selected_optional_capabilities": ["org.ozma.log.append"],
+        "allowed_operations": [5, 6, 20, 30],
+        "settings": {
+            "namespace": runtime["settings"]["namespace"],
+            "max_value_bytes": runtime["settings"]["max_value_bytes"],
+        },
+        "log_limits": runtime["log_limits"],
+        "catalog_entry_bound_to_child": True,
+    }
+    for field, expected_value in expected.items():
+        if value.get(field) != expected_value:
+            raise ValueError(f"dashboard_service_session {field} does not match the portable manifest")
+    if value.get("runtime_manifest_path") != "control/dashboard-runtime-manifest.json":
+        raise ValueError("dashboard_service_session runtime manifest must be staged under the fixture control directory")
+    executable_sha = value.get("dashboard_executable_sha256")
+    if not isinstance(executable_sha, str) or not SHA256_RE.fullmatch(executable_sha):
+        raise ValueError("dashboard_service_session must record the Dashboard executable SHA-256")
+    dashboard_app_instance = value.get("app_instance")
+    dashboard_session = value.get("session")
+    if not all(isinstance(item, str) and item for item in (dashboard_app_instance, dashboard_session)):
+        raise ValueError("dashboard_service_session must record its app-instance and session bindings")
+
+    dashboard_identity = value.get("dashboard_identity")
+    admin_identity = value.get("administrative_identity")
+    for label, identity in (("Dashboard", dashboard_identity), ("administrative", admin_identity)):
+        if not isinstance(identity, dict):
+            raise ValueError(f"dashboard_service_session must record {label} identity")
+        if (
+            type(identity.get("pid")) is not int or identity["pid"] <= 0
+            or type(identity.get("process_created_filetime")) is not int
+            or identity["process_created_filetime"] <= 0
+            or not _valid_sid(identity.get("token_user_sid"))
+            or not isinstance(identity.get("executable_path"), str)
+            or not identity["executable_path"]
+        ):
+            raise ValueError(f"dashboard_service_session {label} process identity is invalid")
+    if dashboard_identity["pid"] == admin_identity["pid"]:
+        raise ValueError("Dashboard child and administrative test session must use distinct processes")
+    if dashboard_identity["token_user_sid"] != admin_identity["token_user_sid"]:
+        raise ValueError("Dashboard and administrative test session must run under the fixture caller SID")
+    if not _path_is_within(dashboard_identity["executable_path"], fixture_root):
+        raise ValueError("Dashboard executable must be staged within the isolated fixture root")
+    if dashboard_identity.get("executable_sha256") != executable_sha:
+        raise ValueError("Dashboard process identity executable digest does not match staged executable")
+    if admin_identity.get("app_id") != "org.ozma.scm-test" or not all(
+        isinstance(admin_identity.get(field), str) and admin_identity[field]
+        for field in ("app_instance", "session")
+    ):
+        raise ValueError("administrative test session must retain its explicit SCM identity")
+    if value["app_instance"] != f"dashboard-scm-{dashboard_identity['pid']}" or value["session"] != f"dashboard-scm-session-{dashboard_identity['pid']}":
+        raise ValueError("Dashboard app/session binding must be derived from its child process identity")
+    expected_admin_capabilities = [
+        "org.ozma.app.settings.private", "org.ozma.fs.read", "org.ozma.fs.write",
+        "org.ozma.workload.submit", "org.ozma.workload.get", "org.ozma.workload.stop",
+        "org.ozma.log.append", "org.ozma.log.read",
+    ]
+    expected_admin_operations = [2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 35, 36, 37]
+    if admin_identity.get("granted_capabilities") != expected_admin_capabilities or admin_identity.get("allowed_operations") != expected_admin_operations:
+        raise ValueError("administrative session must retain the explicit SCM fixture grants separately")
+    binding = value.get("catalog_entry_binding")
+    expected_binding = {
+        "process_id": dashboard_identity["pid"],
+        "process_created_filetime": dashboard_identity["process_created_filetime"],
+        "token_user_sid_hex": _sid_hex(dashboard_identity["token_user_sid"]),
+        "executable_path": dashboard_identity["executable_path"],
+        "artifact_sha256": executable_sha,
+        "app_id": manifest["app_id"],
+        "app_instance": dashboard_app_instance,
+        "session": dashboard_session,
+        "granted_capabilities": expected["granted_capabilities"],
+        "allowed_operations": expected["allowed_operations"],
+        "settings": expected["settings"],
+        "log_limits": expected["log_limits"],
+    }
+    if binding != expected_binding:
+        raise ValueError("dashboard catalog entry must bind exact process identity and manifest-derived session grants")
+    if admin_identity["app_instance"] == value.get("app_instance") or admin_identity["session"] == value.get("session"):
+        raise ValueError("Dashboard and administrative test sessions must have distinct app/session bindings")
+    calls = value.get("calls")
+    if calls != {"settings_put": "passed", "settings_get": "passed", "log_append": "passed"}:
+        raise ValueError("dashboard_service_session must prove SettingsPut/Get and optional LogAppend")
+    if value.get("child_exit_code") != 0:
+        raise ValueError("manifest-bound Dashboard service smoke must exit successfully")
+
+
 def validate(report: Any) -> None:
     if not isinstance(report, dict):
         raise ValueError("report must be a JSON object")
@@ -769,6 +903,7 @@ def validate(report: Any) -> None:
             expected = "passed or exercised" if name in SETUP_CASES else "passed"
             raise ValueError(f"case {name} must be {expected}, got {status!r}")
     validate_service_account_acl_setup(cases["service_account_acl_setup"], report["service_name"])
+    validate_dashboard_service_session(cases["dashboard_service_session"], report["fixture_root"])
     validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
     validate_file_entry_service_restart(cases["file_entry_service_restart"])
     validate_file_entry_cursor_authorization(cases["file_entry_cursor_authorization"])

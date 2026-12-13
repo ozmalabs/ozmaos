@@ -1491,7 +1491,8 @@ with one item revision, then attempts an additional path. It requires
 `ResourceExhausted` and checks unchanged revision, head, entry and change-feed
 counts, baseline mapping and bytes, feed contents, and the absent overflow path
 both before and after reopen. Windows GNU test compilation and the focused Wine
-test pass; native validation remains pending.
+test pass. Native run `49157467399` passed the host-boundary suite on Windows
+Server 2025 Datacenter build 26100 with this regression included.
 
 The SCM harness now extends file-entry paging to cover a real foreign-owner
 cursor, stale feed and snapshot cursors, and removal of the signed
@@ -1500,13 +1501,28 @@ owner-specific entry/change counts for denials, then restores the catalog and
 requires exact page results to resume. The validator checks distinct service
 PIDs, denial types, row counts, catalog digest, and restored entry records;
 mutation tests reject altered or missing evidence. Windows GNU harness
-compilation and all 59 validator tests pass locally. Native run `49156690779`
-passed the host-boundary and SCM lifecycle steps, including these denials, but
-report validation failed because the emitted case omitted the `/scm/b` entry ID
-and item revision needed to bind the restored pages. The SCM report SHA-256 is
-`f5dc921af9c761c23a9e3f14270defa978ebc682f76fb3bdf09c492529329511`; the fix
-adds those linkage fields and requires a native rerun. Qualification remains
-`none`.
+compilation and all 59 validator tests pass locally. Run `49156690779` exposed
+missing `/scm/b` linkage fields in the report; the correction adds them. Native
+run `49157467399` on `607bdc7` then passed the host-boundary, service
+configuration, SCM lifecycle, report validation, Dashboard Named Pipe smoke,
+and authenticated portable-app report validation steps on Windows Server 2025
+Datacenter build 26100. SCM report SHA-256 is
+`32122584985c40bafb8e1d6cd476278c8436a0ff37c5b831ed0e1b52c22b10b7`; failure
+is null and qualification is `none`. The Dashboard and SCM still use separate
+app sessions: the SCM catalog is currently a dedicated administrative test
+session rather than one derived from the Dashboard runtime manifest. That
+composition requirement from the 2C closure boundary remains open.
+
+The local follow-up composes a second, PID-bound Dashboard catalog entry from
+the pinned-SDK-rendered runtime manifest. The Windows workflow builds the
+Dashboard and renders that manifest; the SCM fixture stages both the executable
+and manifest, launches the child suspended, signs its actual PID, creation time,
+SID, image path and executable digest with the manifest-derived grants, then
+resumes it for a Settings put/get and optional log append smoke. It restores the
+admin-only catalog and restarts the service before stale-peer checks. GNU
+cross-compilation of the SCM test target, Dashboard C compilation, formatting,
+and all 61 report-validator mutation tests pass locally. Native Windows evidence
+for this follow-up is pending; qualification remains `none`.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,

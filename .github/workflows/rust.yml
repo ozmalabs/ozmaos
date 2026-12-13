@@ -81,6 +81,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test_dashboard_portable_manifest.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build the manifest-bound SCM Dashboard client
+        if: matrix.os == 'windows-latest'
+        env:
+          OZMA_SDK_ROOT: ${{ github.workspace }}\target\ozma-sdk
+        run: |
+          pwsh -NoProfile -File apps/core-dashboard-cli/build-windows-native.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $Manifest = Join-Path $env:GITHUB_WORKSPACE 'apps/core-dashboard-cli/app-manifest.json'
+          $Deployment = Join-Path $env:GITHUB_WORKSPACE 'apps/core-dashboard-cli/deployment-v1.json'
+          $Dashboard = Join-Path $env:GITHUB_WORKSPACE 'target/core-dashboard-cli/windows-msvc/ozma-dashboard.exe'
+          $Runtime = Join-Path $env:RUNNER_TEMP 'ozmaos-dashboard-runtime-manifest.json'
+          $Compatibility = Join-Path $env:RUNNER_TEMP 'ozmaos-dashboard-runtime-compatibility.json'
+          python scripts/dashboard_portable_manifest.py --sdk-root $env:OZMA_SDK_ROOT --runtime-output $Runtime --report-output $Compatibility
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_ENV -Value "OZMA_DASHBOARD_PORTABLE_MANIFEST=$Manifest"
+          Add-Content -Path $env:GITHUB_ENV -Value "OZMA_DASHBOARD_DEPLOYMENT_MANIFEST=$Deployment"
+          Add-Content -Path $env:GITHUB_ENV -Value "OZMA_DASHBOARD_RUNTIME_MANIFEST=$Runtime"
+          Add-Content -Path $env:GITHUB_ENV -Value "OZMA_DASHBOARD_EXECUTABLE=$Dashboard"
       - name: Run portable C ABI and host protocol tests
         run: cargo test -p ozmaos-sdk-c-abi
       - name: Run native Windows host boundary tests

@@ -34,6 +34,87 @@ CASES = {
     name: "passed"
     for name in VALIDATOR.REQUIRED_CASES
 }
+_manifest_path = VALIDATOR.PROJECT_ROOT / "apps/core-dashboard-cli/app-manifest.json"
+_deployment_path = VALIDATOR.PROJECT_ROOT / "apps/core-dashboard-cli/deployment-v1.json"
+_manifest = VALIDATOR.importlib.util.spec_from_file_location(
+    "ozma_dashboard_portable_manifest", VALIDATOR.PROJECT_ROOT / "scripts/dashboard_portable_manifest.py"
+)
+assert _manifest and _manifest.loader
+_manifest_module = VALIDATOR.importlib.util.module_from_spec(_manifest)
+_manifest.loader.exec_module(_manifest_module)
+_portable_manifest = _manifest_module.load_json(_manifest_path)
+_deployment = _manifest_module.load_json(_deployment_path)
+_runtime_manifest = _manifest_module.runtime_manifest(_portable_manifest, _deployment)
+_runtime_bytes = (json.dumps(_runtime_manifest, indent=2) + "\n").encode("utf-8")
+_dashboard_pid = 20
+_dashboard_app_instance = f"dashboard-scm-{_dashboard_pid}"
+_dashboard_session = f"dashboard-scm-session-{_dashboard_pid}"
+CASES["dashboard_service_session"] = {
+    "status": "passed",
+    "manifest_source": "apps/core-dashboard-cli/app-manifest.json",
+    "deployment_source": "apps/core-dashboard-cli/deployment-v1.json",
+    "runtime_manifest_path": "control/dashboard-runtime-manifest.json",
+    "manifest_sha256": hashlib.sha256(_manifest_path.read_bytes()).hexdigest(),
+    "deployment_sha256": hashlib.sha256(_deployment_path.read_bytes()).hexdigest(),
+    "runtime_manifest_sha256": hashlib.sha256(_runtime_bytes).hexdigest(),
+    "runtime_manifest": _runtime_manifest,
+    "app_id": _portable_manifest["app_id"],
+    "package_digest": _portable_manifest["package_digest"],
+    "required_capabilities": _runtime_manifest["required_capabilities"],
+    "dashboard_executable_sha256": HASH,
+    "dashboard_identity": {
+        "pid": _dashboard_pid,
+        "process_created_filetime": 2000,
+        "token_user_sid": "S-1-5-21-10-20-30-1001",
+        "executable_path": r"C:\Program Files\OzmaScmFixture-123\bin\ozma-dashboard.exe",
+        "executable_sha256": HASH,
+    },
+    "administrative_identity": {
+        "pid": 10,
+        "process_created_filetime": 1000,
+        "token_user_sid": "S-1-5-21-10-20-30-1001",
+        "executable_path": r"C:\host\python.exe",
+        "app_id": "org.ozma.scm-test",
+        "app_instance": "windows-scm-integration-instance",
+        "session": "windows-scm-integration-session",
+        "granted_capabilities": [
+            "org.ozma.app.settings.private", "org.ozma.fs.read", "org.ozma.fs.write",
+            "org.ozma.workload.submit", "org.ozma.workload.get", "org.ozma.workload.stop",
+            "org.ozma.log.append", "org.ozma.log.read",
+        ],
+        "allowed_operations": [2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 35, 36, 37],
+    },
+    "app_instance": _dashboard_app_instance,
+    "session": _dashboard_session,
+    "granted_capabilities": sorted(set(_runtime_manifest["required_capabilities"]) | {"org.ozma.log.append"}),
+    "selected_optional_capabilities": ["org.ozma.log.append"],
+    "allowed_operations": [5, 6, 20, 30],
+    "settings": {
+        "namespace": _runtime_manifest["settings"]["namespace"],
+        "max_value_bytes": _runtime_manifest["settings"]["max_value_bytes"],
+    },
+    "log_limits": _runtime_manifest["log_limits"],
+    "catalog_entry_bound_to_child": True,
+    "calls": {"settings_put": "passed", "settings_get": "passed", "log_append": "passed"},
+    "child_exit_code": 0,
+    "catalog_entry_binding": {
+        "process_id": _dashboard_pid,
+        "process_created_filetime": 2000,
+        "token_user_sid_hex": VALIDATOR._sid_hex("S-1-5-21-10-20-30-1001"),
+        "executable_path": r"C:\Program Files\OzmaScmFixture-123\bin\ozma-dashboard.exe",
+        "artifact_sha256": HASH,
+        "app_id": _portable_manifest["app_id"],
+        "app_instance": _dashboard_app_instance,
+        "session": _dashboard_session,
+        "granted_capabilities": sorted(set(_runtime_manifest["required_capabilities"]) | {"org.ozma.log.append"}),
+        "allowed_operations": [5, 6, 20, 30],
+        "settings": {
+            "namespace": _runtime_manifest["settings"]["namespace"],
+            "max_value_bytes": _runtime_manifest["settings"]["max_value_bytes"],
+        },
+        "log_limits": _runtime_manifest["log_limits"],
+    },
+}
 SERVICE_SID = "S-1-5-80-12345-23456-34567-45678-56789"
 WORKLOAD_SID = VALIDATOR._expected_workload_restricting_sid("OzmaScm123")
 CASES["service_account_acl_setup"] = {
@@ -533,6 +614,39 @@ def candidate_probe_scm_connect_denied() -> dict:
 
 
 class WindowsServiceReportTests(unittest.TestCase):
+    def test_accepts_portable_manifest_bound_dashboard_session(self) -> None:
+        VALIDATOR.validate(report())
+
+    def test_rejects_dashboard_manifest_session_mutations(self) -> None:
+        mutations = [
+            ("manifest_digest", lambda c: c.__setitem__("manifest_sha256", "f" * 64)),
+            ("deployment_digest", lambda c: c.__setitem__("deployment_sha256", "f" * 64)),
+            ("runtime_digest", lambda c: c.__setitem__("runtime_manifest_sha256", "f" * 64)),
+            ("dashboard_pid", lambda c: c["dashboard_identity"].__setitem__("pid", 10)),
+            ("dashboard_sid", lambda c: c["dashboard_identity"].__setitem__("token_user_sid", "S-1-5-18")),
+            ("app_id", lambda c: c.__setitem__("app_id", "org.ozma.other")),
+            ("package_digest", lambda c: c.__setitem__("package_digest", "sha256:" + "f" * 64)),
+            ("required_grant", lambda c: c["granted_capabilities"].remove("org.ozma.status.read")),
+            ("optional_selection", lambda c: c["selected_optional_capabilities"].append("org.ozma.workload.get")),
+            ("extra_admin_grant", lambda c: c["granted_capabilities"].append("org.ozma.fs.write")),
+            ("operation_allowlist", lambda c: c["allowed_operations"].append(35)),
+            ("settings_namespace", lambda c: c["settings"].__setitem__("namespace", "org.ozma.other")),
+            ("settings_limit", lambda c: c["settings"].__setitem__("max_value_bytes", 1)),
+            ("log_limits", lambda c: c["log_limits"].__setitem__("max_total_bytes_per_minute", 1)),
+            ("catalog_child_binding", lambda c: c.__setitem__("catalog_entry_bound_to_child", False)),
+            ("catalog_entry_process", lambda c: c["catalog_entry_binding"].__setitem__("process_id", 999)),
+            ("catalog_entry_sid", lambda c: c["catalog_entry_binding"].__setitem__("token_user_sid_hex", "00")),
+            ("catalog_entry_digest", lambda c: c["catalog_entry_binding"].__setitem__("artifact_sha256", "f" * 64)),
+            ("catalog_entry_scope", lambda c: c["catalog_entry_binding"]["settings"].__setitem__("namespace", "org.ozma.other")),
+            ("catalog_entry_operations", lambda c: c["catalog_entry_binding"]["allowed_operations"].append(35)),
+        ]
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"]["dashboard_service_session"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
     def test_accepts_complete_unqualified_report(self) -> None:
         VALIDATOR.validate(report())
 

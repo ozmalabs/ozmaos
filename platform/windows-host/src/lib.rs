@@ -4710,6 +4710,63 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn unavailable_authority_rejects_framed_file_entry_before_provider_dispatch() {
+        let authority = UnavailableCatalogSessionAuthority;
+        let peer = WindowsPeerIdentity {
+            process_id: 1234,
+            process_created_filetime: 5678,
+            token_user_sid: vec![1, 2, 3],
+            executable_path: OsString::from(r"C:\test\client.exe"),
+        };
+        assert_eq!(authority.authorize(&peer), Err(AuthorityDenied));
+
+        let provider = seeded_file_entry_provider();
+        let rows = || {
+            let connection = provider.connection.lock().unwrap();
+            ["revisions", "file_entries", "file_entry_changes"].map(|table| {
+                connection
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get::<_, u64>(0)
+                    })
+                    .unwrap()
+            })
+        };
+        let before_rows = rows();
+        let before_queries = provider.query_count();
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-unavailable-authority-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let server_pipe_name = pipe_name.clone();
+        let server = thread::spawn(move || {
+            accept_test_pipe(
+                &server_pipe_name,
+                &UnavailableCatalogSessionAuthority,
+                Duration::from_secs(5),
+            )
+            .map(|_| ())
+        });
+
+        let mut client = open_test_pipe(&pipe_name);
+        client
+            .write_all(&pipe_request(35, json!({"path":"/tree/alpha.png"})))
+            .unwrap();
+        let mut response_prefix = [0; 4];
+        assert!(
+            client.read_exact(&mut response_prefix).is_err(),
+            "the fail-closed default authority must close the pipe without dispatching a response"
+        );
+        drop(client);
+
+        assert_eq!(
+            server.join().unwrap(),
+            Err(HostBoundaryError::AuthorityRejected)
+        );
+        assert_eq!(provider.query_count(), before_queries);
+        assert_eq!(rows(), before_rows);
+    }
+
+    #[test]
     fn named_pipe_authorized_session_dispatches_shared_core_settings_handler_to_sqlite() {
         let database = TestDatabase::new();
         let mut authorized = session("app-instance-pipe-e2e", true);
