@@ -90,6 +90,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 #[cfg(debug_assertions)]
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_WRITE};
+#[cfg(debug_assertions)]
 use windows_sys::Win32::System::Console::{AllocConsole, FreeConsole, GetConsoleWindow};
 #[cfg(debug_assertions)]
 use windows_sys::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
@@ -126,6 +127,7 @@ use windows_sys::Win32::System::Threading::{
     EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
     STARTUPINFOEXW, STARTUPINFOW,
 };
+#[cfg(debug_assertions)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_HIDE};
 
 #[link(name = "advapi32")]
@@ -361,13 +363,13 @@ fn candidate_launch_probe_command_line(image: &PathBuf) -> Vec<u16> {
     make_command_line(image, &[OsString::from("--child")])
 }
 
-/// Keep a hidden console attached while creating restricted console-subsystem
-/// children. Services normally have no console, and Windows loader startup may
-/// fail for a restricted child that has no console to inherit.
+/// Debug-only console ownership for the native SCM launch experiment.
+#[cfg(debug_assertions)]
 struct ScopedServiceConsole {
     allocated: bool,
 }
 
+#[cfg(debug_assertions)]
 impl ScopedServiceConsole {
     fn attach_if_missing(observe: &mut impl FnMut(&str)) -> Option<Self> {
         Self::attach_if_missing_for(observe, "process:create")
@@ -403,6 +405,7 @@ impl ScopedServiceConsole {
     }
 }
 
+#[cfg(debug_assertions)]
 impl Drop for ScopedServiceConsole {
     fn drop(&mut self) {
         if self.allocated {
@@ -6975,15 +6978,25 @@ fn start_restricted_job_keeper(
     }
     observe("keeper:attributes:handle-list:ready:count=3");
 
-    let executable = std::env::current_exe().map_err(|error| {
+    let service_executable = std::env::current_exe().map_err(|error| {
         observe(&format!(
             "keeper:executable:error:os={:?}",
             error.raw_os_error()
         ));
         BrokerFault::Unavailable
     })?;
+    let executable = service_executable.with_file_name(format!(
+        "ozmaos-windows-job-keeper{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    if let Err(error) = std::fs::metadata(&executable) {
+        observe(&format!(
+            "keeper:executable:error:os={:?}",
+            error.raw_os_error()
+        ));
+        return Err(BrokerFault::Unavailable);
+    }
     let args = [
-        OsString::from("--job-keeper"),
         OsString::from((job_inheritable.0 as usize).to_string()),
         OsString::from((release_inheritable.0 as usize).to_string()),
         OsString::from((ready_inheritable.0 as usize).to_string()),
@@ -6993,11 +7006,6 @@ fn start_restricted_job_keeper(
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.lpAttributeList = attributes.0;
     let mut information: PROCESS_INFORMATION = unsafe { zeroed() };
-    let _keeper_console = ScopedServiceConsole::attach_if_missing_for(observe, "keeper:create")
-        .ok_or_else(|| {
-            observe("keeper:console:error=attach-failed");
-            BrokerFault::Unavailable
-        })?;
     observe("keeper:create-process:start");
     if unsafe {
         CreateProcessAsUserW(

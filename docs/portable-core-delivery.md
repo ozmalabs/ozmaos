@@ -211,19 +211,24 @@ boundary evidence showed Users grants read/execute access to required system
 DLLs; Job Object and event DACLs still grant synchronization only to the
 private keeper SID. Run `49096781896` on `9a6fa7b` still exited
 `0xc0000022`, showing Users plus console inheritance was insufficient. The
-current increment adds NT AUTHORITY\\RESTRICTED, matching the previously
-successful Users+Restricted loader candidate while retaining the private
-keeper SID. Native SCM must confirm readiness, exact SID membership, and
-control-right denials; 2C remains `in_progress`.
+run `49097235970` on `a704fc8` then exited `0xc0000142`
+(`STATUS_DLL_INIT_FAILED`) with BUILTIN Users, NT AUTHORITY\\RESTRICTED, the
+private keeper SID, and console inheritance. The helper remains a
+console-subsystem build, so the next controlled experiment is a GUI-subsystem
+keeper sidecar with the same token and handles. The sidecar will be installed
+beside the service executable and its digest retained in the SCM evidence.
+Native SCM must confirm readiness, exact SID membership, and control-right
+denials; 2C remains `in_progress`.
 
-The helper starts runnable as soon as Windows creates it, after receiving only
-the explicit job-wait, release-wait, and readiness-event handles. Its private
-command mode validates all three handle values and performs only the wait,
-ready signal, and handle closure. This removes the crash cut where a suspended
-helper could retain the job forever without observing a release signaled during
-service recovery. The service still validates the helper token and readiness
-before it creates any workload process; native SCM must verify this handoff
-ordering.
+The GUI-subsystem keeper sidecar starts runnable as soon as Windows creates it,
+after receiving only the explicit job-wait, release-wait, and readiness-event
+handles. Its private command mode validates all three handle values and
+performs only the wait, ready signal, and handle closure. This removes the
+crash cut where a suspended helper could retain the job forever without
+observing a release signaled during service recovery. Install the sidecar
+beside the service executable. The service validates the helper token and
+readiness before creating a workload process; native SCM must verify this
+handoff ordering.
 
 The first native rerun, hosted run `49068930028`, failed before workload
 launch: the service runs as `NT AUTHORITY\\LocalService` and Windows rejected

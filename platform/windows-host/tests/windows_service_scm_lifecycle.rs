@@ -42,6 +42,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 const SERVICE_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-service");
+const JOB_KEEPER_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-job-keeper");
 const WORKLOAD_FIXTURE_SOURCE: &str = include_str!("fixtures/windows_workload_fixture.c");
 const ACL_SCRIPT: &str = r#"
 param(
@@ -117,6 +118,7 @@ Set-FixtureAcl (Join-Path $Root 'state') $true $modify
 Set-FixtureAcl (Join-Path $Root 'launch') $true $read 'ReadAndExecute' $true
 foreach ($leaf in @(
     (Join-Path $Root 'bin\ozmaos-windows-service.exe'),
+    (Join-Path $Root 'bin\ozmaos-windows-job-keeper.exe'),
     (Join-Path $Root 'control\service.json'),
     (Join-Path $Root 'control\catalog.json')
 )) {
@@ -137,6 +139,7 @@ struct Evidence {
     service_name: Option<String>,
     os_build: Option<String>,
     service_binary_sha256: Option<String>,
+    job_keeper_binary_sha256: Option<String>,
     launch_artifact_sha256: Option<String>,
     catalog_sha256: Option<String>,
     config_sha256: Option<String>,
@@ -1122,8 +1125,12 @@ fn create_fixture_with_ace_crash(
     let launch_image = build_workload_fixture(&control_dir, &launch_root)?;
     fs::copy(SERVICE_BINARY, &service_exe)
         .map_err(|error| format!("copy service executable: {error}"))?;
+    let job_keeper_exe = bin_dir.join("ozmaos-windows-job-keeper.exe");
+    fs::copy(JOB_KEEPER_BINARY, &job_keeper_exe)
+        .map_err(|error| format!("copy job keeper executable: {error}"))?;
     let service_sha = sha256_file(&service_exe)?;
     evidence.service_binary_sha256 = Some(service_sha.clone());
+    evidence.job_keeper_binary_sha256 = Some(sha256_file(&job_keeper_exe)?);
     let artifact_sha256 = sha256_file(&launch_image)?;
     evidence.launch_artifact_sha256 = Some(artifact_sha256.clone());
     fixture_slot.as_mut().unwrap().artifact_sha256 = artifact_sha256.clone();
@@ -1412,6 +1419,7 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
             "service_name":fixture.service_name.to_string_lossy(),
             "fixture_root":fixture.root.to_string_lossy(),
             "service_binary_sha256":fixture_metadata.service_binary_sha256,
+            "job_keeper_binary_sha256":fixture_metadata.job_keeper_binary_sha256,
             "launch_artifact_sha256":fixture_metadata.launch_artifact_sha256,
             "catalog_sha256":fixture_metadata.catalog_sha256,
             "pid_before":pid_before,
@@ -2441,6 +2449,7 @@ fn write_report(evidence: &Evidence, failure: Option<&String>) -> Result<(), Str
         "service_name":evidence.service_name,
         "fixture_root":evidence.fixture_root,
         "service_binary_sha256":evidence.service_binary_sha256,
+        "job_keeper_binary_sha256":evidence.job_keeper_binary_sha256,
         "launch_artifact_sha256":evidence.launch_artifact_sha256,
         "catalog_sha256":evidence.catalog_sha256,
         "config_sha256":evidence.config_sha256,
