@@ -1143,11 +1143,11 @@ const SETTINGS_SQLITE_RECEIPTS_TABLE: &str =
 /// The database path is never accepted from an application request. This
 /// implementation uses immediate writer transactions and SQLite FULL sync;
 /// its lifetime path lease pins the database leaf and every ancestor against
-/// replacement while SQLite uses the configured name. WAL/SHM sidecars still
-/// use separate before/after path and ACL checks because SQLite creates and
-/// removes them dynamically. The checked parent DACL excludes untrusted write
-/// grants; the path checks do not bind sidecar identity against trusted
-/// directory writers. FULL sync does not qualify storage durability.
+/// replacement while SQLite uses the configured name. It also creates or
+/// opens the WAL/SHM sidecars before SQLite starts and holds compatible handles
+/// without delete sharing for the database lifetime, preventing sidecar rename
+/// or replacement while SQLite uses them. The checked parent DACL excludes
+/// untrusted write grants. FULL sync does not qualify storage durability.
 pub struct SqlitePrivateSettingsBackend {
     connection: Connection,
     _path_lease: SqliteDatabasePathLease,
@@ -1163,6 +1163,7 @@ pub struct SqlitePrivateSettingsBackend {
 #[derive(Debug)]
 pub(crate) struct SqliteDatabasePathLease {
     _handles: Vec<File>,
+    _sidecar_handles: Vec<File>,
 }
 
 pub(crate) fn pin_sqlite_database_path(
@@ -1290,15 +1291,84 @@ pub(crate) fn pin_sqlite_database_path(
         }
     }
 
+    let sidecar_handles = pin_sqlite_database_sidecars(path, existed)?;
     Ok((
         SqliteDatabasePathLease {
             _handles: pinned_paths
                 .into_iter()
                 .map(|(_, handle, _)| handle)
                 .collect(),
+            _sidecar_handles: sidecar_handles,
         },
         existed,
     ))
+}
+
+fn pin_sqlite_database_sidecars(
+    path: &Path,
+    database_existed: bool,
+) -> Result<Vec<File>, PrivateSettingsBackendError> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let mut handles = Vec::with_capacity(2);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = PathBuf::from(sidecar);
+        let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(sharing)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&sidecar_path)
+        };
+        let handle = match open() {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let create = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .share_mode(sharing)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&sidecar_path);
+                match create {
+                    Ok(handle) => handle,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        if !database_existed {
+                            return Err(PrivateSettingsBackendError::CorruptState);
+                        }
+                        open().map_err(|_| PrivateSettingsBackendError::Denied)?
+                    }
+                    Err(_) => return Err(PrivateSettingsBackendError::Denied),
+                }
+            }
+            Err(_) => return Err(PrivateSettingsBackendError::Denied),
+        };
+        let metadata = handle
+            .metadata()
+            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        if !metadata.is_file()
+            || metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            || metadata.len() > SETTINGS_SQLITE_MAX_BYTES
+        {
+            return Err(PrivateSettingsBackendError::CorruptState);
+        }
+        validate_settings_database_path(&sidecar_path, false)?;
+        let current = open().map_err(|_| PrivateSettingsBackendError::Denied)?;
+        if !same_windows_file_object(&handle, &current) {
+            return Err(PrivateSettingsBackendError::Denied);
+        }
+        drop(current);
+        handles.push(handle);
+    }
+    Ok(handles)
 }
 
 fn same_windows_file_object(left: &File, right: &File) -> bool {
@@ -1531,8 +1601,6 @@ impl SqlitePrivateSettingsBackend {
         {
             return Err(PrivateSettingsBackendError::CorruptState);
         }
-        check_settings_sidecar(path, "-wal", !existed)?;
-        check_settings_sidecar(path, "-shm", !existed)?;
         let connection = Connection::open(path).map_err(map_sqlite_error)?;
         connection
             .busy_timeout(Duration::from_secs(2))
@@ -1644,9 +1712,9 @@ fn check_settings_sidecar(
     suffix: &str,
     allow_missing: bool,
 ) -> Result<(), PrivateSettingsBackendError> {
-    // These checks reject unsafe sidecar objects observed at each boundary.
-    // SQLite creates and removes WAL/SHM dynamically, so the database path
-    // lease intentionally pins the main database and ancestors, not sidecars.
+    // Retained sidecar handles in SqliteDatabasePathLease prevent path
+    // replacement while SQLite has the database open; this check validates
+    // the currently resolved object and its policy at provider boundaries.
     let mut sidecar = path.as_os_str().to_os_string();
     sidecar.push(suffix);
     let sidecar_path = Path::new(&sidecar);
@@ -7846,6 +7914,80 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn sqlite_path_lease_pins_wal_and_shm_before_open_and_until_drop() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("sidecar-pinned.sqlite");
+        let (lease, existed) = pin_sqlite_database_path(&database, true).unwrap();
+        assert!(!existed);
+
+        let sidecars = ["-wal", "-shm"].map(|suffix| {
+            let mut path = database.as_os_str().to_os_string();
+            path.push(suffix);
+            PathBuf::from(path)
+        });
+        let moved_path = |sidecar: &Path| {
+            let mut moved = sidecar.as_os_str().to_os_string();
+            moved.push(".moved");
+            PathBuf::from(moved)
+        };
+        for sidecar in &sidecars {
+            assert!(sidecar.is_file());
+            let moved = moved_path(sidecar);
+            assert!(fs::rename(sidecar, &moved).is_err());
+            assert!(!moved.exists());
+            assert!(OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(sidecar)
+                .is_err());
+        }
+
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE sidecar_guard(value TEXT); \
+                 INSERT INTO sidecar_guard(value) VALUES('preserved');",
+            )
+            .unwrap();
+        for sidecar in &sidecars {
+            let moved = moved_path(sidecar);
+            assert!(fs::rename(sidecar, &moved).is_err());
+            assert!(!moved.exists());
+        }
+        drop(connection);
+        for sidecar in &sidecars {
+            assert!(fs::rename(sidecar, moved_path(sidecar)).is_err());
+        }
+
+        drop(lease);
+        for sidecar in &sidecars {
+            if sidecar.exists() {
+                fs::rename(sidecar, moved_path(sidecar)).unwrap();
+            }
+        }
+        for sidecar in &sidecars {
+            let moved = moved_path(sidecar);
+            if moved.exists() {
+                fs::remove_file(moved).unwrap();
+            }
+        }
+
+        let (reopened_lease, reopened_existed) =
+            pin_sqlite_database_path(&database, false).unwrap();
+        assert!(reopened_existed);
+        let reopened = Connection::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .query_row("SELECT value FROM sidecar_guard", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "preserved"
+        );
+        drop(reopened);
+        drop(reopened_lease);
+    }
+
+    #[test]
     fn sqlite_put_uses_compare_and_swap() {
         let database = TestDatabase::new();
         let authorized = session("app-instance-sqlite", true);
@@ -8194,6 +8336,7 @@ mod sqlite_private_settings_tests {
         let mut wal = database.path().as_os_str().to_os_string();
         wal.push("-wal");
         let wal = PathBuf::from(wal);
+        let _ = fs::remove_file(&wal);
         if !make_symbolic_link(&target, &wal, false) {
             return;
         }
@@ -8582,8 +8725,6 @@ impl SqliteFileEntryReadProvider {
         {
             return Err(PipeBrokerFault::InvalidRequest);
         }
-        check_settings_sidecar(path, "-wal", !existed).map_err(|_| PipeBrokerFault::Denied)?;
-        check_settings_sidecar(path, "-shm", !existed).map_err(|_| PipeBrokerFault::Denied)?;
         let connection = Connection::open(path).map_err(|_| PipeBrokerFault::Unavailable)?;
         connection
             .busy_timeout(Duration::from_secs(2))

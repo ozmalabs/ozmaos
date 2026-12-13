@@ -6099,9 +6099,6 @@ fn open_workload_database(
     {
         return Err(BrokerFault::Unavailable);
     }
-    check_settings_sidecar(path, "-wal", !existed).map_err(map_private_settings_error)?;
-    check_settings_sidecar(path, "-shm", !existed).map_err(map_private_settings_error)?;
-
     let mut connection = Connection::open(path).map_err(map_journal_sqlite_error)?;
     connection
         .busy_timeout(std::time::Duration::from_secs(2))

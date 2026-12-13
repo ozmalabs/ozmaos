@@ -77,11 +77,6 @@ impl SqliteWindowsLogBackend {
         {
             return Err(PipeBrokerFault::Unavailable);
         }
-        crate::check_settings_sidecar(path, "-wal", !existed)
-            .map_err(|_| PipeBrokerFault::Denied)?;
-        crate::check_settings_sidecar(path, "-shm", !existed)
-            .map_err(|_| PipeBrokerFault::Denied)?;
-
         let mut connection = Connection::open(path).map_err(map_sqlite_error)?;
         connection
             .busy_timeout(Duration::from_secs(2))

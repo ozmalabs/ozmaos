@@ -1798,6 +1798,18 @@ downloaded report validates locally with SHA-256
 null, qualification `none`. That workflow's Core job remains in progress. The
 full 2C provider matrix and other deferred qualifications remain open.
 
+A local Windows SQLite lease experiment now opens or creates the database's
+WAL and SHM sidecars before SQLite and retains handles that omit delete sharing
+for the database lifetime. Its focused rename/replacement test passes under
+Wine, as do focused corrupt-database and workload-schema open tests. The
+malformed-journal workload test reaches its SQLite writes, then fails in Wine
+at the Job Object resource-limit step; native Windows validation is pending.
+The guard blocks path replacement only after acquisition. It does not prevent
+in-place writes or close the pre-acquisition identity race. A failed open can
+leave sidecars created during acquisition, and SQLite checkpoint/close cleanup
+with the retained handles needs further validation. Keep the WAL/SHM sidecar
+race open and qualification `none`.
+
 ### 0B and 2C execution checkpoint (2026-12-12)
 
 The status broker now has static, simulated-development, and unavailable
