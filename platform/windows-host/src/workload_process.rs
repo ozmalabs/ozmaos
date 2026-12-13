@@ -6414,6 +6414,37 @@ fn journaled_ace_state(
         .map_err(map_journal_sqlite_error)
 }
 
+fn has_legacy_unresolved_desktop_ace(
+    journal: &Arc<Mutex<Connection>>,
+    object_name: &str,
+    trustee_sid: &[u8],
+    access_mask: u32,
+) -> Result<bool, BrokerFault> {
+    let connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM window_object_ace_ownership WHERE object_kind='desktop' AND identity_state='legacy_unresolved' AND parent_station_name='' AND object_name COLLATE NOCASE=?1 AND ace_type=0 AND ace_flags=0 AND access_mask=?2 AND trustee_sid=?3)",
+            params![object_name, access_mask as i64, trustee_sid],
+            |row| row.get(0),
+        )
+        .map_err(map_journal_sqlite_error)
+}
+
+fn guard_legacy_unresolved_desktop_ace_write(
+    journal: &Arc<Mutex<Connection>>,
+    object_kind: &str,
+    object_name: &str,
+    trustee_sid: &[u8],
+    access_mask: u32,
+) -> Result<(), BrokerFault> {
+    if object_kind == "desktop"
+        && has_legacy_unresolved_desktop_ace(journal, object_name, trustee_sid, access_mask)?
+    {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(())
+}
+
 fn load_object_baseline_metadata(
     journal: &Arc<Mutex<Connection>>,
     object_kind: &str,
@@ -6797,7 +6828,8 @@ fn grant_exact_journaled_allow_ace(
         }
     }
     if dacl_has_exact_allow(dacl, trustee_sid, access_mask, 0)? {
-        // Equivalent pre-existing ACEs remain outside journal ownership.
+        // An existing ACE needs no write. In particular, leave any matching
+        // unresolved legacy row untouched rather than claiming its identity.
         if let Some(journal) = journal {
             if let Some((state, owner, group, _baseline)) = journaled_ace_state(
                 journal,
@@ -6818,6 +6850,22 @@ fn grant_exact_journaled_allow_ace(
         return Ok(());
     }
     let journal = journal.ok_or(BrokerFault::Unavailable)?;
+    match guard_legacy_unresolved_desktop_ace_write(
+        journal,
+        object_kind,
+        &name,
+        trustee_sid,
+        access_mask,
+    ) {
+        Ok(()) => {}
+        Err(BrokerFault::Denied) => {
+            observe(&format!(
+                "process:create:{label}:ace-journal:legacy-desktop-ownership-unresolved:object={name}"
+            ));
+            return Err(BrokerFault::Denied);
+        }
+        Err(error) => return Err(error),
+    }
     match journaled_ace_state(
         journal,
         object_kind,
@@ -9395,6 +9443,98 @@ mod tests {
                 .unwrap(),
             2
         );
+    }
+
+    #[test]
+    fn legacy_unresolved_desktop_guard_matches_only_the_exact_ace_tuple() {
+        let journal = test_ace_journal();
+        let trustee_sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 44, 0, 0, 0];
+        journal
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO window_object_ace_ownership(object_kind,object_name,parent_station_name,identity_state,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES('desktop','Default','','legacy_unresolved',0,0,?1,?2,?3,?4,?5,'installed')",
+                params![
+                    DESKTOP_ALL_ACCESS as i64,
+                    trustee_sid,
+                    vec![1u8, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0],
+                    vec![1u8, 1, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0],
+                    vec![0x55u8; 32],
+                ],
+            )
+            .unwrap();
+        let exact_sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 44, 0, 0, 0];
+        assert!(has_legacy_unresolved_desktop_ace(
+            &journal,
+            "Default",
+            &exact_sid,
+            DESKTOP_ALL_ACCESS,
+        )
+        .unwrap());
+        assert_eq!(
+            guard_legacy_unresolved_desktop_ace_write(
+                &journal,
+                "desktop",
+                "Default",
+                &exact_sid,
+                DESKTOP_ALL_ACCESS,
+            ),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            guard_legacy_unresolved_desktop_ace_write(
+                &journal,
+                "desktop",
+                "default",
+                &exact_sid,
+                DESKTOP_ALL_ACCESS,
+            ),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            guard_legacy_unresolved_desktop_ace_write(
+                &journal,
+                "desktop",
+                "OtherDesktop",
+                &exact_sid,
+                DESKTOP_ALL_ACCESS,
+            ),
+            Ok(())
+        );
+        assert!(!has_legacy_unresolved_desktop_ace(
+            &journal,
+            "OtherDesktop",
+            &exact_sid,
+            DESKTOP_ALL_ACCESS,
+        )
+        .unwrap());
+        assert_eq!(
+            guard_legacy_unresolved_desktop_ace_write(
+                &journal,
+                "desktop",
+                "Default",
+                &exact_sid,
+                DESKTOP_ALL_ACCESS - 1,
+            ),
+            Ok(())
+        );
+        assert!(!has_legacy_unresolved_desktop_ace(
+            &journal,
+            "Default",
+            &exact_sid,
+            DESKTOP_ALL_ACCESS - 1,
+        )
+        .unwrap());
+        let remaining: i64 = journal
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM window_object_ace_ownership WHERE identity_state='legacy_unresolved'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1, "lookup must not claim or mutate legacy rows");
     }
 
     #[test]
