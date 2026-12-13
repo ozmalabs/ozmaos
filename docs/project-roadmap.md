@@ -1806,14 +1806,19 @@ malformed-journal workload test reaches its SQLite writes, then fails in Wine
 at the Job Object resource-limit step; native Windows validation is pending.
 The guard blocks path replacement only after acquisition. It does not prevent
 in-place writes or close the pre-acquisition identity race. The new selector
-passes in native Windows run `49176628059`; the overall host job failed in the
-unrelated concurrent pipe-listener drain test, and SCM lifecycle later failed
-at `CreateWindowStationW` with Win32 error 5. A failed open can leave sidecars
-created during acquisition. Do not remove them by pathname: WAL may contain
-committed data needed for recovery; safe rollback needs identity-bound deletion
-while the SQLite handle is still held. SQLite checkpoint/close behavior with
-the retained handles needs broader native validation. Keep the WAL/SHM sidecar
-race open and qualification `none`.
+passes in native Windows run `49176628059`; that host job also had an unrelated
+pipe-listener drain timeout and SCM lifecycle `CreateWindowStationW` denial.
+The subsequent run `49177692996` on `93fa486` passed the native host-boundary,
+service-configuration, SCM lifecycle and report-validation steps, as well as
+the private WindowStation diagnostic and both Named Pipe smokes. Its SCM report
+validates locally with SHA-256
+`7afde1b9026d0f6f94e3ac6c5990b75aa51af558614c6b7686898932f016cef9`,
+`failure=null`, and `qualification=none`; its Core workflow remains in progress.
+A failed open can leave sidecars created during acquisition. Do not remove
+them by pathname: WAL may contain committed data needed for recovery; safe
+rollback needs identity-bound deletion while the SQLite handle is still held.
+SQLite checkpoint/close behavior with the retained handles needs broader native
+validation. Keep the WAL/SHM sidecar race open and qualification `none`.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
 
