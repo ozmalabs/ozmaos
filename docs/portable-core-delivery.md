@@ -92,9 +92,12 @@ absence, committed revision/digest/bytes, exact receipt replay after reopen,
 stale-CAS conflict, and unchanged head state after a second reopen. Windows GNU
 compilation and the focused Wine selector pass locally. The provider returns a
 terminal conflict receipt; the vector compares common state outcomes while
-preserving provider-specific response shapes. Native host-boundary confirmation
-is pending; this does not close the broader provider matrix, WAL/SHM sidecar
-race, or physical durability.
+preserving provider-specific response shapes. Hosted run `49172732801` passed
+the native Windows host-boundary suite containing this selector on Windows
+Server 2025 Datacenter build 26100. The SCM report passed validation with
+SHA-256 `4f40fd58426fec6bd14e746612e76d8d34b63e6ee334ab02559b1044b27ed166`;
+qualification remains `none`. This does not close the broader provider matrix,
+WAL/SHM sidecar race, or physical durability.
 
 Hosted run `49063536842` on `0cc904a` passed the baseline native SCM lifecycle
 and its report validator on Windows Server 2025 Datacenter build 26100. It

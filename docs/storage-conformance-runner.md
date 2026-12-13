@@ -94,7 +94,12 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p ozmaos-windows-host
 ```
 
 This is local development evidence, not native Windows SCM or power-loss
-evidence; the full provider matrix and WAL/SHM path race remain open.
+evidence. Hosted run `49172732801` passed the native Windows host-boundary
+suite containing this selector on Windows Server 2025 Datacenter build
+26100; its SCM report also passed validation with SHA-256
+`4f40fd58426fec6bd14e746612e76d8d34b63e6ee334ab02559b1044b27ed166` and
+qualification `none`. The full provider matrix and WAL/SHM path race remain
+open.
 
 The shared `file-entry-feed-v1.json` vector is consumed by Core
 `LocalItemStore`/`SqliteItemStore` through this runner and by the Windows
