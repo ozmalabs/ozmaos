@@ -151,6 +151,16 @@ rows survive. Windows GNU host-test compilation passes and
 passes under Wine. This adds local simulated migration evidence; it does not
 close the remaining 2C.6 migration matrix or establish native durability.
 
+The `payload_bytes` schema addition and backfill now run in one SQLite
+transaction. A child-process crash cut after `ALTER TABLE` but before backfill
+then reopens the database and verifies rollback followed by a successful retry
+with the original receipt bytes accounted. Windows GNU test compilation and
+`interrupted_ozmafs_receipt_migration_reopens_and_backfills_receipt_bytes`
+pass under Wine. The strengthened snapshot route test also obtains a valid
+cursor through a second signed owner session before checking cross-owner
+denial. Hosted native confirmation for these latest test changes is pending;
+this evidence does not establish physical power-loss durability.
+
 The current 2C.6 local path-replacement increment adds a lifetime Windows
 handle lease for each configured SQLite database used by Settings, OzmaFS,
 Workloads, and Logs. It opens path components from the volume root toward the
