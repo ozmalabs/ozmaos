@@ -1027,10 +1027,18 @@ read/execute mask (`0xa0000000`) is returned as its Windows file-specific mask
 comparing the exact ACE multiset independent of order. It preserves SID,
 flags, ACE count and all other ACE bytes, and rejects non-allow ACE types.
 Focused regressions cover allow-ACE reordering, changed masks, deny-ACE
-rejection, and generic-to-specific mapping. Native SCM confirmation is pending.
-Wine does not verify Windows ownership or SCM semantics. Keep 2C
-`in_progress` and qualification `none` pending the native rerun and broader
-provider matrix.
+rejection, and generic-to-specific mapping. Hosted run `49145821589` on
+`630398f` passed native Windows host-boundary, service-configuration, and SCM
+lifecycle/report validation on Windows Server 2025 Datacenter build 26100.
+Install, service-account ACL setup, start, Settings/OzmaFS/log writes, stale
+peer denial, workload submit/restart/replay/recovery/limits, crash recovery,
+ACE journal recovery, stop, removal, and cleanup passed. SCM report SHA-256 is
+`748ce89cf257c291193ca66e5a3661429b9aae38df5673586f4206d2bf893a77`; the
+report records `qualification=none`. This confirms the launch-root install
+increment as native Windows development evidence. The overall Rust Core
+workflow's QEMU job remains in progress, and the broader provider matrix stays
+open. Wine does not verify Windows ownership or SCM semantics. Keep 2C
+`in_progress` and qualification `none`.
 
 Hosted run `48997380258` on `94ed91e` (Windows Server 2025 build 26100;
 SCM artifact SHA-256 `eac0ce20edcc973cddc7193ba951160d149b09a456422624d2928666249e12d7`)
