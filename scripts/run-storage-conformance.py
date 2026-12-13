@@ -148,7 +148,7 @@ def main() -> int:
                 "--features",
                 "sqlite-provider",
                 "--lib",
-                "file_entry_snapshot_is_owner_scoped_bounded_and_portable_between_rust_stores",
+                "file_entry_snapshot_matches_shared_vector_across_rust_stores_and_reopen",
             ],
             "cargo",
         ),

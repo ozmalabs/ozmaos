@@ -43,6 +43,18 @@ provider-level development evidence only: it does not exercise the authorized
 SCM route, native Windows semantics, sidecar path races, interruption during
 file-entry writes, or the full 2C matrix; qualification remains `none`.
 
+The native SCM file-entry authorization case now also changes the content
+revision of an already mapped item through the signed pipe route. It captures
+an owner snapshot cursor first, requires that cursor to fail with
+`invalid_request` after the item put, verifies file-entry row counts and the
+path-to-item mapping remain unchanged, and confirms a fresh snapshot reports
+the new item revision with an advanced content sequence. The SCM report records
+the before/after snapshots, lookups, revisions, row counts, and denial; report
+mutation tests require each invariant. Windows GNU harness compilation, all 61
+report-validator tests, and `scripts/preflight.sh` pass locally; native SCM
+confirmation is pending. This complements provider-vector coverage and does not
+close the full provider matrix or durability gates.
+
 Hosted run `49063536842` on `0cc904a` passed the baseline native SCM lifecycle
 and its report validator on Windows Server 2025 Datacenter build 26100. It
 covers Settings/OzmaFS writes and replay, workload Submit/Get/Stop, concurrent

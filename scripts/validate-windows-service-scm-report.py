@@ -633,6 +633,7 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
         raise ValueError("file_entry_cursor_authorization must report passed for the service owner")
     foreign = value.get("foreign_owner")
     stale = value.get("stale")
+    content_update = value.get("content_revision_update")
     revoked = value.get("catalog_revocation")
     entry_b_id = value.get("entry_b_id")
     entry_b_revision = value.get("entry_b_revision")
@@ -678,6 +679,58 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
         or stale.get("feed_error") != "invalid_request"
         or stale.get("snapshot_error") != "invalid_request"
         or not unchanged_rows(stale)
+        or not isinstance(content_update, dict)
+        or content_update.get("snapshot_error") != "invalid_request"
+        or content_update.get("put_outcome") != "committed"
+        or type(content_update.get("old_item_revision")) is not int
+        or type(content_update.get("new_item_revision")) is not int
+        or content_update["new_item_revision"] <= content_update["old_item_revision"]
+        or not unchanged_rows(
+            {
+                "rows_before": content_update.get("rows_before"),
+                "rows_after": content_update.get("rows_after"),
+            }
+        )
+        or not isinstance(content_update.get("lookup_before"), dict)
+        or not isinstance(content_update.get("lookup_after"), dict)
+        or content_update["lookup_before"].get("entry_id") != 1
+        or content_update["lookup_after"].get("entry_id") != 1
+        or content_update["lookup_before"].get("path") != "/scm/a"
+        or content_update["lookup_after"].get("path") != "/scm/a"
+        or content_update["lookup_before"].get("item") != "scm-entry-a"
+        or content_update["lookup_after"].get("item") != "scm-entry-a"
+        or content_update["lookup_before"].get("item_revision")
+        != content_update.get("old_item_revision")
+        or content_update["lookup_after"].get("item_revision")
+        != content_update.get("new_item_revision")
+        or not isinstance(content_update.get("snapshot_before"), dict)
+        or not isinstance(content_update.get("snapshot_after"), dict)
+        or content_update["snapshot_before"].get("entry_sequence")
+        != content_update["snapshot_after"].get("entry_sequence")
+        or type(content_update["snapshot_before"].get("content_sequence")) is not int
+        or type(content_update["snapshot_after"].get("content_sequence")) is not int
+        or content_update["snapshot_after"]["content_sequence"]
+        <= content_update["snapshot_before"]["content_sequence"]
+        or content_update["snapshot_before"].get("entries")
+        != [
+            {
+                "entry_id": 1,
+                "path": "/scm/a",
+                "item": "scm-entry-a",
+                "item_revision": content_update.get("old_item_revision"),
+            }
+        ]
+        or content_update["snapshot_after"].get("entries")
+        != [
+            {
+                "entry_id": 1,
+                "path": "/scm/a",
+                "item": "scm-entry-a",
+                "item_revision": content_update.get("new_item_revision"),
+            }
+        ]
+        or not isinstance(content_update["snapshot_before"].get("next"), dict)
+        or content_update["snapshot_before"]["next"].get("after_path") != "/scm/a"
         or not isinstance(revoked, dict)
         or revoked.get("removed_capability") != "org.ozma.fs.read"
         or not isinstance(revoked.get("revoked_catalog_sha256"), str)

@@ -1760,6 +1760,16 @@ qualification. The bounded pass is `native-host-tested` with
 and deferred cases must remain explicit. Full 2C remains open until those are
 covered.
 
+The authorized SCM file-entry case now has a local follow-on for content
+revision invalidation. Through the signed pipe, it updates an item already
+referenced by a file entry, checks the old snapshot cursor is rejected without
+changing entry or change-feed rows or the path mapping, and checks a new
+snapshot reports the updated revision with an advanced content sequence. The
+SCM report validator requires this evidence. Windows GNU harness compilation,
+all 61 report-validator tests, and `scripts/preflight.sh` pass locally; native
+SCM confirmation is required before recording runner evidence. The full 2C
+provider matrix and other deferred qualifications remain open.
+
 ### 0B and 2C execution checkpoint (2026-12-12)
 
 The status broker now has static, simulated-development, and unavailable

@@ -1354,6 +1354,120 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             ));
         }
 
+        let content_revision_snapshot_before = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({"cursor":null,"limit":1}),
+        )?;
+        let content_revision_counts_before =
+            query_scm_file_entry_counts(&ozmafs_database, &file_entry_state.owner)?;
+        let content_revision_lookup_before = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_lookup",
+            json!({"path":SCM_FILE_ENTRY_A_PATH}),
+        )?;
+        if content_revision_snapshot_before["entries"]
+            .as_array()
+            .map(Vec::len)
+            != Some(1)
+            || content_revision_snapshot_before["entries"][0]["entry_id"]
+                != file_entry_state.entry_a_id
+            || content_revision_snapshot_before["entries"][0]["path"] != SCM_FILE_ENTRY_A_PATH
+            || content_revision_snapshot_before["entries"][0]["item"] != SCM_FILE_ENTRY_A_ITEM
+            || content_revision_snapshot_before["entries"][0]["item_revision"]
+                != file_entry_state.entry_a_revision
+            || content_revision_snapshot_before["next"].is_null()
+            || content_revision_lookup_before["item_revision"] != file_entry_state.entry_a_revision
+        {
+            return Err(format!(
+                "content-revision cursor fixture did not capture the first mapped item: snapshot={content_revision_snapshot_before}; lookup={content_revision_lookup_before}"
+            ));
+        }
+        let content_revision_put = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_put",
+            json!({
+                "item":SCM_FILE_ENTRY_A_ITEM,
+                "bytes":[115,99,109,45,101,110,116,114,121,45,97,45,118,50],
+                "expected_revision":file_entry_state.entry_a_revision
+            }),
+        )?;
+        let content_revision_denial = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({
+                "cursor":content_revision_snapshot_before["next"].clone(),
+                "limit":1
+            }),
+        )
+        .expect_err(
+            "the installed service must reject a snapshot cursor after item content changes",
+        );
+        let content_revision_counts_after =
+            query_scm_file_entry_counts(&ozmafs_database, &file_entry_state.owner)?;
+        let content_revision_lookup_after = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_lookup",
+            json!({"path":SCM_FILE_ENTRY_A_PATH}),
+        )?;
+        let content_revision_snapshot_after = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({"cursor":null,"limit":1}),
+        )?;
+        let updated_item_revision = content_revision_put["revision"].as_u64();
+        if content_revision_put["outcome"] != "committed"
+            || updated_item_revision
+                .is_none_or(|revision| revision <= file_entry_state.entry_a_revision)
+            || !content_revision_denial.contains("invalid_request")
+            || content_revision_counts_after != content_revision_counts_before
+            || content_revision_lookup_after["entry_id"] != file_entry_state.entry_a_id
+            || content_revision_lookup_after["path"] != SCM_FILE_ENTRY_A_PATH
+            || content_revision_lookup_after["item"] != SCM_FILE_ENTRY_A_ITEM
+            || content_revision_lookup_after["item_revision"] != updated_item_revision.unwrap()
+            || content_revision_snapshot_after["entry_sequence"]
+                != content_revision_snapshot_before["entry_sequence"]
+            || content_revision_snapshot_after["content_sequence"]
+                .as_u64()
+                .is_none_or(|sequence| {
+                    sequence
+                        <= content_revision_snapshot_before["content_sequence"]
+                            .as_u64()
+                            .unwrap_or(0)
+                })
+            || content_revision_snapshot_after["entries"]
+                .as_array()
+                .map(Vec::len)
+                != Some(1)
+            || content_revision_snapshot_after["entries"][0]
+                != json!({
+                    "entry_id":file_entry_state.entry_a_id,
+                    "path":SCM_FILE_ENTRY_A_PATH,
+                    "item":SCM_FILE_ENTRY_A_ITEM,
+                    "item_revision":updated_item_revision.unwrap()
+                })
+        {
+            return Err(format!(
+                "content-revision cursor invalidation was incorrect: put={content_revision_put}; cursor_error={content_revision_denial}; rows_before={content_revision_counts_before:?}; rows_after={content_revision_counts_after:?}; lookup_before={content_revision_lookup_before}; lookup_after={content_revision_lookup_after}; snapshot_before={content_revision_snapshot_before}; snapshot_after={content_revision_snapshot_after}"
+            ));
+        }
+
+        let stale_feed_cursor = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_feed",
+            json!({"cursor":null,"limit":1}),
+        )?["next"]
+            .clone();
+        let stale_snapshot_cursor = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({"cursor":null,"limit":1}),
+        )?["next"]
+            .clone();
+        if stale_feed_cursor.is_null() || stale_snapshot_cursor.is_null() {
+            return Err("SCM stale-cursor fixture did not produce fresh cursors".into());
+        }
+
         let third_item = pipe_request(
             &fixture.pipe_name,
             "ozma_fs_put",
@@ -1379,13 +1493,13 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let stale_feed_denial = pipe_request(
             &fixture.pipe_name,
             "ozma_fs_entry_feed",
-            json!({"cursor":file_entry_state.feed_first["next"].clone(),"limit":1}),
+            json!({"cursor":stale_feed_cursor,"limit":1}),
         )
         .expect_err("the installed service must reject a stale feed cursor");
         let stale_snapshot_denial = pipe_request(
             &fixture.pipe_name,
             "ozma_fs_entry_snapshot",
-            json!({"cursor":file_entry_state.snapshot_first["next"].clone(),"limit":1}),
+            json!({"cursor":stale_snapshot_cursor,"limit":1}),
         )
         .expect_err("the installed service must reject a stale snapshot cursor");
         if !stale_feed_denial.contains("invalid_request")
@@ -1520,6 +1634,18 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "snapshot_error":"invalid_request",
                     "rows_before":{"entries":stale_baseline.0,"changes":stale_baseline.1},
                     "rows_after":{"entries":stale_baseline.0,"changes":stale_baseline.1}
+                },
+                "content_revision_update":{
+                    "snapshot_error":"invalid_request",
+                    "rows_before":{"entries":content_revision_counts_before.0,"changes":content_revision_counts_before.1},
+                    "rows_after":{"entries":content_revision_counts_after.0,"changes":content_revision_counts_after.1},
+                    "put_outcome":content_revision_put["outcome"],
+                    "old_item_revision":file_entry_state.entry_a_revision,
+                    "new_item_revision":updated_item_revision.unwrap(),
+                    "lookup_before":content_revision_lookup_before,
+                    "lookup_after":content_revision_lookup_after,
+                    "snapshot_before":content_revision_snapshot_before,
+                    "snapshot_after":content_revision_snapshot_after
                 },
                 "catalog_revocation":{
                     "removed_capability":"org.ozma.fs.read",
