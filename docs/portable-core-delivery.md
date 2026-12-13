@@ -157,16 +157,15 @@ bridge test uses identical concurrent Submit requests, holds the first receipt,
 then checks replayed status, matching revisions and a single provider effect.
 All four focused tests pass under Wine; Windows GNU service and test harness
 compilation pass, and `scripts/check.sh` passes locally. Hosted run
-`49126326489` on `2404de0` passed the native Windows host-boundary suite,
+`49128203126` on `a2ff656` passed the native Windows host-boundary suite,
 service configuration, SCM lifecycle and report validation on Windows Server
 2025 Datacenter build 26100. The SCM report SHA-256 is
-`c41771ea145c78067d66cf6a7497b726e880325b7849ba8fbc8f45092675f5d0` and
+`6307e4ee1b34632f8540b5d4a242fbc536554fc4ad23a7f3958f153f1da45e88` and
 records `qualification=none`. This is native development evidence for that
-runner and includes the first three tests; native hosted confirmation of the
-fourth exact-retry test is pending. Its SCM report still defers the full
-provider suite, broader workload concurrency/retention limits, other Windows
-editions, SQLite path race and power-loss durability. The workflow's Core job
-is still running. Keep 2C `in_progress`.
+runner and includes all four bridge concurrency tests. Its SCM report still
+defers the full provider suite, broader workload concurrency/retention limits,
+other Windows editions, SQLite path race and power-loss durability. The
+workflow's Core job is still running. Keep 2C `in_progress`.
 
 Windows OzmaFS migration coverage now exercises both supported receipt schema
 predecessors: the layout before `payload_bytes` and the intermediate layout
