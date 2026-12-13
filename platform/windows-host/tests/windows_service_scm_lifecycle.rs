@@ -1338,6 +1338,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({
                 "status":"passed",
                 "owner":file_entry_state.owner,
+                "entry_b_id":file_entry_state.entry_b_id,
+                "entry_b_revision":file_entry_state.entry_b_revision,
                 "valid_owner_cursor_resume":"passed",
                 "foreign_owner":{
                     "feed_error":"invalid_request",

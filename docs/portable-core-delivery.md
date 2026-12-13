@@ -1500,8 +1500,13 @@ owner-specific entry/change counts for denials, then restores the catalog and
 requires exact page results to resume. The validator checks distinct service
 PIDs, denial types, row counts, catalog digest, and restored entry records;
 mutation tests reject altered or missing evidence. Windows GNU harness
-compilation and all 59 validator tests pass locally. Native validation is
-pending; qualification remains `none`.
+compilation and all 59 validator tests pass locally. Native run `49156690779`
+passed the host-boundary and SCM lifecycle steps, including these denials, but
+report validation failed because the emitted case omitted the `/scm/b` entry ID
+and item revision needed to bind the restored pages. The SCM report SHA-256 is
+`f5dc921af9c761c23a9e3f14270defa978ebc682f76fb3bdf09c492529329511`; the fix
+adds those linkage fields and requires a native rerun. Qualification remains
+`none`.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,

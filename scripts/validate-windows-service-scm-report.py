@@ -622,6 +622,8 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
     foreign = value.get("foreign_owner")
     stale = value.get("stale")
     revoked = value.get("catalog_revocation")
+    entry_b_id = value.get("entry_b_id")
+    entry_b_revision = value.get("entry_b_revision")
     pids = (
         [revoked.get(field) for field in ("service_pid_before", "service_pid_without_read", "service_pid_after_restore")]
         if isinstance(revoked, dict)
@@ -629,6 +631,10 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
     )
     if (
         value.get("valid_owner_cursor_resume") != "passed"
+        or type(entry_b_id) is not int
+        or entry_b_id <= 0
+        or type(entry_b_revision) is not int
+        or entry_b_revision <= 0
         or not isinstance(foreign, dict)
         or foreign.get("feed_error") != "invalid_request"
         or foreign.get("snapshot_error") != "invalid_request"
