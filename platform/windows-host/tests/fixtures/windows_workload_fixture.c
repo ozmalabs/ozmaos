@@ -18,7 +18,8 @@ static int contains_flag(const wchar_t *text, const wchar_t *flag) {
         while (flag[j] != 0 && text[i + j] == flag[j]) {
             ++j;
         }
-        if (flag[j] == 0 && (text[i + j] == 0 || text[i + j] == L' ' || text[i + j] == L'\t')) {
+        if (flag[j] == 0 && (text[i + j] == 0 || text[i + j] == L' ' ||
+                             text[i + j] == L'\t' || text[i + j] == L'"')) {
             return 1;
         }
     }

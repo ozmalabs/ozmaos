@@ -778,6 +778,13 @@ harness now checks the trace positions for the exact crash-job markers and
 serializes only those three values. Cross-compilation and 39 report-validator
 tests pass; native SCM rerun is pending. Keep 2C `in_progress`.
 
+Hosted run `49070306642` passed native host-boundary and service-configuration
+tests. Its baseline SCM scenario reached the new crash case but the fixture did
+not spawn a child: the C flag matcher rejected the closing quote around
+`--spawn-descendant`, which the Rust command builder quotes. The matcher now
+accepts a closing quote as an argument delimiter. Cross-build and native rerun
+are pending; the separate private WindowStation diagnostic remains non-gating.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 

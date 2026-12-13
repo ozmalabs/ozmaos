@@ -81,6 +81,12 @@ trace positions for the crash workload's exact job identity, token denial, and
 final resume. Windows GNU harness compilation and the report-validator suite
 pass; native SCM rerun remains pending.
 
+Hosted run `49070306642` passed native host and service configuration tests but
+found the C fixture never spawned its descendant: the quoted
+`--spawn-descendant` argument ended in a quote that the fixture parser rejected.
+The parser now accepts that delimiter; cross-build and native SCM rerun remain
+pending.
+
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact
 transport tests separate. Dashboard fixture evidence cannot qualify production
