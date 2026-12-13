@@ -642,9 +642,89 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({"status":"passed","pid_terminated":terminated_pid,"pid_after":recovered_pid}),
         );
 
-        set_stage(&mut evidence, "stop");
+        set_stage(&mut evidence, "shutdown_drain_active_workload");
+        let drain_submit = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            json!({
+                "workload_id":"lifecycle-shutdown-drain",
+                "expected_store_revision":4,
+                "backend":"native_process",
+                "artifact_digest":fixture.artifact_sha256
+            }),
+        )?;
+        if drain_submit["store_revision"] != 5 || drain_submit["workload_revision"] != 1 {
+            return Err(format!(
+                "unexpected shutdown-drain Submit receipt: {drain_submit}"
+            ));
+        }
+        let drain_running = wait_workload_phase(
+            &fixture.pipe_name,
+            "lifecycle-shutdown-drain",
+            "running",
+            "running",
+            Duration::from_secs(30),
+        )?;
+        if drain_running["observed"]["phase"] != "running" {
+            return Err(format!(
+                "shutdown-drain workload was not running: {drain_running}"
+            ));
+        }
+
+        set_stage(&mut evidence, "stop_with_active_workload");
         run_service_cli(fixture, "stop")?;
         wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+        let shutdown_trace = fs::read_to_string(fixture.root.join("state/workload.shutdown-trace"))
+            .map_err(|error| format!("read workload shutdown trace: {error}"))?;
+        let shutdown_start = shutdown_trace
+            .rfind("shutdown:begin")
+            .ok_or_else(|| format!("missing shutdown begin marker: {shutdown_trace:?}"))?;
+        let shutdown_trace = &shutdown_trace[shutdown_start..];
+        let drain_start = shutdown_trace
+            .lines()
+            .find(|line| line.starts_with("shutdown:job:start:active_processes="))
+            .ok_or_else(|| {
+                format!("missing job drain start in shutdown trace: {shutdown_trace:?}")
+            })?;
+        let active_processes = drain_start
+            .strip_prefix("shutdown:job:start:active_processes=")
+            .and_then(|value| value.parse::<u32>().ok())
+            .ok_or_else(|| format!("invalid job drain start marker: {drain_start}"))?;
+        if active_processes == 0
+            || !shutdown_trace
+                .contains("shutdown:job:empty:process_signaled=true:active_processes=0")
+            || !shutdown_trace.contains("shutdown:drain:complete:groups=1")
+        {
+            return Err(format!(
+                "service stop did not drain the active workload job: {shutdown_trace:?}"
+            ));
+        }
+        let runtime_trace = fs::read_to_string(fixture.root.join("state/workload.startup-trace"))
+            .map_err(|error| format!("read service shutdown trace: {error}"))?;
+        let runtime_shutdown_start = runtime_trace
+            .rfind("shutdown:workloads:start")
+            .ok_or_else(|| format!("missing runtime shutdown start marker: {runtime_trace:?}"))?;
+        let runtime_shutdown_trace = &runtime_trace[runtime_shutdown_start..];
+        if !runtime_shutdown_trace.contains("shutdown:workloads:drained")
+            || !runtime_shutdown_trace.contains("shutdown:bridge-dropped")
+            || runtime_shutdown_trace.find("shutdown:workloads:drained")
+                > runtime_shutdown_trace.find("shutdown:bridge-dropped")
+        {
+            return Err(format!(
+                "service bridge was dropped before workload drain: {runtime_shutdown_trace:?}"
+            ));
+        }
+        evidence.cases.insert(
+            "service_stop_workload_drain".into(),
+            json!({
+                "status":"passed",
+                "workload_id":"lifecycle-shutdown-drain",
+                "starting_active_processes":active_processes,
+                "process_signaled":true,
+                "job_empty":true,
+                "bridge_dropped_after_drain":true
+            }),
+        );
         evidence.cases.insert("stop".into(), json!("passed"));
         set_stage(&mut evidence, "remove");
         run_service_cli(fixture, "remove")?;

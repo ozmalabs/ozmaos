@@ -22,6 +22,7 @@ REQUIRED_CASES = {
     "restart_and_durable_replay",
     "crash_recovery",
     "ace_journal_crash_recovery",
+    "service_stop_workload_drain",
     "stop",
     "remove",
     "cleanup",
@@ -423,6 +424,17 @@ def validate(report: Any) -> None:
         or overlap_stop.get("surviving_workload_observation") != "running"
     ):
         raise ValueError("workload_overlap_lifecycle must prove one workload stopped while the other remained running")
+    service_drain = cases["service_stop_workload_drain"]
+    if (
+        not isinstance(service_drain, dict)
+        or service_drain.get("workload_id") != "lifecycle-shutdown-drain"
+        or not isinstance(service_drain.get("starting_active_processes"), int)
+        or service_drain["starting_active_processes"] < 1
+        or service_drain.get("process_signaled") is not True
+        or service_drain.get("job_empty") is not True
+        or service_drain.get("bridge_dropped_after_drain") is not True
+    ):
+        raise ValueError("service_stop_workload_drain must prove a live job was empty before bridge drop")
     ace_recovery = cases["ace_journal_crash_recovery"]
     if not isinstance(ace_recovery, dict) or ace_recovery.get("status") != "passed":
         raise ValueError("ace_journal_crash_recovery must report passed")

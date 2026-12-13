@@ -32,6 +32,14 @@ CASES["workload_overlap_lifecycle"] = {
         "surviving_workload_observation": "running",
     },
 }
+CASES["service_stop_workload_drain"] = {
+    "status": "passed",
+    "workload_id": "lifecycle-shutdown-drain",
+    "starting_active_processes": 1,
+    "process_signaled": True,
+    "job_empty": True,
+    "bridge_dropped_after_drain": True,
+}
 CASES["window_object_lifecycle"] = {
     "status": "passed",
     "normal_stop": {
@@ -197,6 +205,12 @@ def candidate_probe_scm_connect_denied() -> dict:
 class WindowsServiceReportTests(unittest.TestCase):
     def test_accepts_complete_unqualified_report(self) -> None:
         VALIDATOR.validate(report())
+
+    def test_rejects_service_stop_without_confirmed_job_drain(self) -> None:
+        value = report()
+        value["cases"]["service_stop_workload_drain"]["job_empty"] = False
+        with self.assertRaisesRegex(ValueError, "service_stop_workload_drain"):
+            VALIDATOR.validate(value)
 
     def test_rejects_missing_ace_journal_reconciliation_marker(self) -> None:
         value = report()

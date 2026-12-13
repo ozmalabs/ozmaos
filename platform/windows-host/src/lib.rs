@@ -6374,6 +6374,12 @@ pub trait WindowsWorkloadLifecycleProviderFactory: Send {
         &self,
         session: &AuthorizedWindowsSession,
     ) -> Box<dyn WorkloadStopProvider>;
+
+    /// Stop host-owned workload execution before the runtime bridge is dropped.
+    /// Factories without managed processes may keep the default no-op.
+    fn shutdown(&self, _deadline: Instant) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 struct BoxedWorkloadGetProvider(Box<dyn WorkloadGetProvider>);
@@ -6595,6 +6601,15 @@ impl<B, F> CoreServicesRuntimeBridge<B, F> {
     {
         self.workload_lifecycle_factory = Some(Box::new(factory));
         self
+    }
+
+    /// Drain the host-owned workload provider while its factory and journal
+    /// are still alive. The deadline is absolute and shared by every provider.
+    pub fn shutdown_workloads(&self, deadline: Instant) -> Result<(), String> {
+        match self.workload_lifecycle_factory.as_ref() {
+            Some(factory) => factory.shutdown(deadline),
+            None => Ok(()),
+        }
     }
 }
 

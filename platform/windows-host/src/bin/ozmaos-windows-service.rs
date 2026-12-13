@@ -277,10 +277,23 @@ mod windows_main {
             _reason: ServiceStopReason,
             deadline: Instant,
         ) -> Result<(), String> {
-            if Instant::now() > deadline {
+            if Instant::now() >= deadline {
                 return Err("service shutdown deadline expired".into());
             }
+            if let Some(bridge) = self.bridge.as_ref() {
+                self.startup_stage("shutdown:workloads:start");
+                if let Err(error) = bridge.shutdown_workloads(deadline) {
+                    self.startup_stage("shutdown:workloads:failed");
+                    return Err(format!("workload shutdown failed: {error}"));
+                }
+                self.startup_stage("shutdown:workloads:drained");
+            }
+            if Instant::now() >= deadline {
+                self.startup_stage("shutdown:failed:deadline-after-drain");
+                return Err("service shutdown deadline expired after workload drain".into());
+            }
             self.bridge = None;
+            self.startup_stage("shutdown:bridge-dropped");
             self.authority = None;
             self.descriptor = None;
             Ok(())

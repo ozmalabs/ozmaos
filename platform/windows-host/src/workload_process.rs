@@ -3171,6 +3171,89 @@ fn append_ace_journal_startup_trace(database_path: &Path, stage: &str) {
 }
 
 impl WindowsWorkloadProcessManager {
+    fn shutdown_trace(&self, stage: &str) {
+        #[cfg(debug_assertions)]
+        if let Some(path) = self.journal_path.as_deref() {
+            let trace_path = path.with_extension("shutdown-trace");
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(trace_path)
+            {
+                use std::io::Write;
+                let _ = writeln!(file, "{stage}");
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = stage;
+    }
+
+    /// Close workload admission and drain every process group owned by this
+    /// manager before its bridge and journal are dropped. All waits share the
+    /// supplied absolute service-stop deadline.
+    pub fn shutdown(&self, deadline: std::time::Instant) -> Result<(), String> {
+        self.shutdown_trace("shutdown:begin");
+        let groups = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "workload state lock is poisoned".to_owned())?;
+            state.shutting_down = true;
+            self.shutdown_trace("shutdown:admission-closed");
+            if !state.reservations.is_empty()
+                || !state.reserved_workloads.is_empty()
+                || state.records.values().any(|record| {
+                    record.transient_phase.is_some()
+                        || (record.observation == PersistedObservation::Active
+                            && record.process_group.is_none())
+                })
+            {
+                self.shutdown_trace("shutdown:failed:uncertain-manager-state");
+                return Err("workload manager has in-flight or uncertain state".into());
+            }
+            state
+                .records
+                .values()
+                .filter_map(|record| record.process_group.clone())
+                .collect::<Vec<_>>()
+        };
+
+        let groups_len = groups.len();
+        self.shutdown_trace(&format!("shutdown:drain:start:groups={groups_len}"));
+        for group in groups {
+            if std::time::Instant::now() >= deadline {
+                self.shutdown_trace("shutdown:failed:deadline-before-job");
+                return Err("workload drain deadline expired before job termination".into());
+            }
+            let active = job_active_processes(group.job.0).map_err(|error| {
+                self.shutdown_trace(&format!("shutdown:failed:job-query-before:{error:?}"));
+                format!("query workload job before drain failed: {error:?}")
+            })?;
+            self.shutdown_trace(&format!("shutdown:job:start:active_processes={active}"));
+            terminate_process_tree_until(&group, deadline).map_err(|error| {
+                self.shutdown_trace(&format!("shutdown:failed:job-terminate-or-wait:{error:?}"));
+                format!("workload job drain failed: {error:?}")
+            })?;
+            let active = job_active_processes(group.job.0).map_err(|error| {
+                self.shutdown_trace(&format!("shutdown:failed:job-query-after:{error:?}"));
+                format!("query workload job after drain failed: {error:?}")
+            })?;
+            if active != 0 {
+                self.shutdown_trace(&format!(
+                    "shutdown:failed:job-not-empty:active_processes={active}"
+                ));
+                return Err("workload job remained nonempty after termination".into());
+            }
+            if std::time::Instant::now() > deadline {
+                self.shutdown_trace("shutdown:failed:deadline-after-job");
+                return Err("workload drain deadline expired after job became empty".into());
+            }
+            self.shutdown_trace("shutdown:job:empty:process_signaled=true:active_processes=0");
+        }
+        self.shutdown_trace(&format!("shutdown:drain:complete:groups={}", groups_len));
+        Ok(())
+    }
+
     fn submit_trace(&self, stage: &str) {
         #[cfg(debug_assertions)]
         if let Some(path) = self.journal_path.as_deref() {
@@ -3325,6 +3408,9 @@ impl WindowsWorkloadProcessManager {
     ) -> Result<ReservationDecision, BrokerFault> {
         loop {
             let mut state = self.state.lock().map_err(|_| BrokerFault::Unavailable)?;
+            if state.shutting_down {
+                return Err(BrokerFault::Unavailable);
+            }
             if let Some(replay) = state.replay.get(&key) {
                 return Ok(ReservationDecision::Replay(replay_result(
                     replay,
@@ -3402,6 +3488,9 @@ impl WindowsWorkloadProcessManager {
     ) -> Result<ReservationDecision, BrokerFault> {
         loop {
             let mut state = self.state.lock().map_err(|_| BrokerFault::Unavailable)?;
+            if state.shutting_down {
+                return Err(BrokerFault::Unavailable);
+            }
             if let Some(replay) = state.replay.get(&key) {
                 return Ok(ReservationDecision::Replay(replay_result(
                     replay,
@@ -4191,7 +4280,13 @@ fn terminate_process_tree(
     group: &ProcessGroup,
     timeout: std::time::Duration,
 ) -> Result<(), BrokerFault> {
-    let deadline = std::time::Instant::now() + timeout;
+    terminate_process_tree_until(group, std::time::Instant::now() + timeout)
+}
+
+fn terminate_process_tree_until(
+    group: &ProcessGroup,
+    deadline: std::time::Instant,
+) -> Result<(), BrokerFault> {
     if job_active_processes(group.job.0)? > 0 && unsafe { TerminateJobObject(group.job.0, 1) } == 0
     {
         return Err(last_error());
@@ -4204,10 +4299,10 @@ fn terminate_process_tree(
         let millis = remaining.as_millis().min(u32::MAX as u128) as u32;
         match unsafe { WaitForSingleObject(group.process.0, millis) } {
             WAIT_OBJECT_0 => {
-                return wait_for_job_empty(
-                    group.job.0,
-                    deadline.saturating_duration_since(std::time::Instant::now()),
-                )
+                if std::time::Instant::now() > deadline {
+                    return Err(BrokerFault::Uncertain);
+                }
+                return wait_for_job_empty_until(group.job.0, deadline);
             }
             WAIT_TIMEOUT => return Err(BrokerFault::Uncertain),
             _ => return Err(last_error()),
@@ -4292,6 +4387,10 @@ impl WindowsWorkloadLifecycleProviderFactory for WindowsWorkloadProcessManager {
         _session: &super::AuthorizedWindowsSession,
     ) -> Box<dyn WorkloadStopProvider> {
         Box::new(self.clone())
+    }
+
+    fn shutdown(&self, deadline: std::time::Instant) -> Result<(), String> {
+        WindowsWorkloadProcessManager::shutdown(self, deadline)
     }
 }
 
@@ -4818,6 +4917,7 @@ struct ReplayReceipt {
 
 #[derive(Default)]
 struct State {
+    shutting_down: bool,
     store_revision: u64,
     records: BTreeMap<String, Record>,
     replay: BTreeMap<ReplayKey, ReplayReceipt>,
@@ -4949,6 +5049,10 @@ impl WorkloadGetProvider for WindowsWorkloadProcessManager {
                 return Err(BrokerFault::Unavailable);
             }
         };
+        if state.shutting_down {
+            self.get_trace("get:shutdown-gate:closed");
+            return Err(BrokerFault::Unavailable);
+        }
         self.get_trace("get:state-lock:ready");
         let store_revision = state.store_revision;
         let snapshot = if let Some(record) = state.records.get(workload_id) {
@@ -5250,14 +5354,22 @@ fn job_active_processes(job: HANDLE) -> Result<u32, BrokerFault> {
     }
 }
 
+#[cfg(test)]
 fn wait_for_job_empty(job: HANDLE, timeout: std::time::Duration) -> Result<(), BrokerFault> {
-    let deadline = std::time::Instant::now() + timeout;
+    wait_for_job_empty_until(job, std::time::Instant::now() + timeout)
+}
+
+fn wait_for_job_empty_until(job: HANDLE, deadline: std::time::Instant) -> Result<(), BrokerFault> {
     loop {
-        if job_active_processes(job)? == 0 {
-            return Ok(());
-        }
         if std::time::Instant::now() >= deadline {
             return Err(BrokerFault::Uncertain);
+        }
+        let active = job_active_processes(job)?;
+        if std::time::Instant::now() > deadline {
+            return Err(BrokerFault::Uncertain);
+        }
+        if active == 0 {
+            return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -8823,6 +8935,20 @@ mod tests {
             WorkloadObservedPhase::Stopped
         );
         assert!(manager.stop(&session, "stop-1", &stop).unwrap().replayed);
+    }
+
+    #[test]
+    fn shutdown_closes_provider_gate_when_no_jobs_exist() {
+        let mut manager =
+            WindowsWorkloadProcessManager::new(NativeProcessLaunchRegistry::default());
+        let session = test_session("owner-shutdown", "app-shutdown", "session-shutdown");
+        manager
+            .shutdown(std::time::Instant::now() + std::time::Duration::from_secs(10))
+            .expect("empty manager shuts down");
+        assert_eq!(
+            manager.get(&session, "missing-after-shutdown"),
+            Err(BrokerFault::Unavailable)
+        );
     }
 
     #[test]
