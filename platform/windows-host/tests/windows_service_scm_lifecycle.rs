@@ -1009,6 +1009,22 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
         fixture_metadata.config_sha256 = Some(sha256_file(&fixture.config_path)?);
         run_service_cli(fixture, "start")?;
         let pid_before = wait_running(&fixture.service_name, None, Duration::from_secs(45))?;
+        let readiness_payload = json!({
+            "key":format!("ace-crash/{phase}/readiness"),
+            "value":phase,
+            "expected_revision":0
+        });
+        let readiness_put = retry_idempotent_pipe_request(
+            &fixture.pipe_name,
+            "settings_put",
+            readiness_payload,
+            Duration::from_secs(30),
+        )?;
+        if readiness_put["revision"] != 1 {
+            return Err(format!(
+                "ACE crash readiness SettingsPut was not committed: {readiness_put}"
+            ));
+        }
 
         let workload_id = format!("ace-journal-{}", phase.replace('_', "-"));
         let submit_payload = json!({
@@ -1091,6 +1107,12 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
                 "ACE journal `{phase}` startup did not confirm the old station absent; expected `{expected_startup_marker}`; startup ACE events: {startup_ace_events:?}"
             ));
         }
+        let recovered_setting = wait_for_setting_value(
+            &fixture.pipe_name,
+            &format!("ace-crash/{phase}/readiness"),
+            phase,
+            Duration::from_secs(30),
+        )?;
         let submit = pipe_request_with_workload_trace(
             fixture,
             "ace_journal_submit_after_restart",
@@ -1142,6 +1164,8 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
             "submit_after_restart":submit,
             "get_after_restart":running,
             "reconciliation_marker":expected_reconciliation,
+            "pipe_ready_before_submit":true,
+            "recovered_setting_revision":recovered_setting["revision"],
             "crash_trace_markers":crash_trace_markers,
             "recovery_trace_markers":[expected_reconciliation]
         }))
@@ -1541,6 +1565,49 @@ fn pipe_request_with_workload_trace(
             "stage={stage}: {error}; workload get trace tail: {get_trace:?}; workload submit trace tail: {submit_trace:?}; service startup trace tail: {startup_trace:?}; SCM status: {status}"
         )
     })
+}
+
+fn retry_idempotent_pipe_request(
+    pipe_name: &str,
+    operation_name: &str,
+    payload: Value,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_error = "no pipe attempt completed".to_owned();
+    while Instant::now() < deadline {
+        match pipe_request(pipe_name, operation_name, payload.clone()) {
+            Ok(response) => return Ok(response),
+            Err(error) => last_error = error,
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!(
+        "idempotent {operation_name} did not receive a successful response within {timeout:?}: {last_error}"
+    ))
+}
+
+fn wait_for_setting_value(
+    pipe_name: &str,
+    key: &str,
+    expected_value: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    let mut last = "no SettingsGet response".to_owned();
+    while Instant::now() < deadline {
+        match pipe_request(pipe_name, "settings_get", json!({"key":key})) {
+            Ok(response) if response["value"] == expected_value && response["revision"] == 1 => {
+                return Ok(response);
+            }
+            Ok(response) => last = format!("unexpected SettingsGet response: {response}"),
+            Err(error) => last = error,
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(format!(
+        "service pipe did not return the persisted readiness setting within {timeout:?}: {last}"
+    ))
 }
 
 fn read_trace_tail(path: impl AsRef<Path>) -> String {

@@ -73,6 +73,8 @@ for phase in ("pending_persisted", "dacl_written"):
         "submit_after_restart": {"workload_revision": 1},
         "get_after_restart": {"observed": {"phase": "running"}},
         "reconciliation_marker": reconciliation,
+        "pipe_ready_before_submit": True,
+        "recovered_setting_revision": 1,
         "crash_trace_markers": (
             [
                 "process:create:window-station:ace-journal=pending",
@@ -235,6 +237,12 @@ class WindowsServiceReportTests(unittest.TestCase):
         value = report()
         value["cases"]["ace_journal_crash_pending_persisted"]["pid_after"] = 10
         with self.assertRaisesRegex(ValueError, "ACE journal crash case pending_persisted"):
+            VALIDATOR.validate(value)
+
+    def test_rejects_ace_journal_submit_before_pipe_readiness(self) -> None:
+        value = report()
+        value["cases"]["ace_journal_crash_dacl_written"]["pipe_ready_before_submit"] = False
+        with self.assertRaisesRegex(ValueError, "ACE journal crash case dacl_written"):
             VALIDATOR.validate(value)
 
     def test_accepts_submit_nested_candidate_trace_prefix(self) -> None:

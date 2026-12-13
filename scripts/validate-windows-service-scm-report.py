@@ -477,6 +477,8 @@ def validate(report: Any) -> None:
             or not case["stale_station_name"]
             or not isinstance(case.get("submit_after_restart"), dict)
             or case["submit_after_restart"].get("workload_revision") != 1
+            or case.get("pipe_ready_before_submit") is not True
+            or case.get("recovered_setting_revision") != 1
             or not isinstance(running_observation, dict)
             or running_observation.get("phase") != "running"
             or case.get("reconciliation_marker") != reconciliation
