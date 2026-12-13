@@ -94,7 +94,11 @@ fixture now marks child mode through an explicit entry in a copied, sorted
 Unicode environment block instead of parsing command-line text. Environment
 setup and `CreateProcessW` failures have distinct root exit codes. A source
 regression, MinGW fixture cross-build/import check, Windows GNU test compile,
-and focused Wine test pass; another native SCM run is required.
+and focused Wine test pass. Hosted run `49074269827` stopped during fixture
+compilation because MSVC lowered the environment-copy loop to CRT `memcpy`,
+which the fixture excludes. The copy now uses volatile writes; optimized
+MinGW linking confirms there is no CRT import. Native SCM rerun remains
+required.
 
 The Windows Core bridge now has an injectable development log provider for
 operations 20–22, with owner/app-scoped append, tail and digest-bound NDJSON

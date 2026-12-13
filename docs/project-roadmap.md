@@ -797,6 +797,10 @@ previously suspected child `OpenProcess` access denial. The fixture now uses a
 dedicated sorted Unicode environment block to mark child mode and emits
 distinct root exit codes for environment setup and `CreateProcessW` failures.
 The regression and cross-build pass locally; native SCM rerun is pending.
+Hosted run `49074269827` stopped before SCM setup because the optimized MSVC
+fixture referenced CRT `memcpy` despite `/NODEFAULTLIB`. The environment-block
+copy loop now uses volatile writes; optimized MinGW linking confirms only
+KERNEL32 and ntdll imports. A native rerun is pending.
 
 The Windows 2C.4 development increment adds an authenticated bridge route for
 log operations 20–22 (append, tail, export), with an injectable provider and an

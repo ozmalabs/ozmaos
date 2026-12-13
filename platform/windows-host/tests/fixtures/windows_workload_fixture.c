@@ -34,12 +34,14 @@ static unsigned long environment_name_length(const wchar_t *entry) {
 static int append_environment_entry(unsigned long *offset, const wchar_t *entry,
                                     unsigned long length) {
     unsigned long index;
+    volatile wchar_t *target;
     if (*offset + length + 2 >= sizeof(child_environment_block) / sizeof(wchar_t)) {
         SetLastError(ERROR_BUFFER_OVERFLOW);
         return 0;
     }
+    target = child_environment_block + *offset;
     for (index = 0; index < length; ++index) {
-        child_environment_block[*offset + index] = entry[index];
+        target[index] = entry[index];
     }
     *offset += length;
     child_environment_block[(*offset)++] = 0;
