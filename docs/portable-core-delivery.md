@@ -666,8 +666,15 @@ lost running workload, reopens it, verifies exact Submit replay, and confirms a
 new Submit is rejected without changing the store revision or records. Stop
 for the existing workload still commits at capacity, and its exact receipt
 replays after another reopen. Windows GNU test compilation and the focused
-Wine selector pass. Native hosted confirmation is pending; this remains local
-provider evidence and does not close the broader 2C.5 matrix.
+Wine selector pass. Hosted run `49131259558` on `2cd5bae` passed the native
+Windows host-boundary suite, service configuration, SCM lifecycle and report
+validation on Windows Server 2025 Datacenter build 26100. Its retained SCM
+report SHA-256 is
+`c1ed1d991c6f079c0509a4c98fb58908cab76bc1d3b72bf1c8ffe210a5cd6c4a` and it
+records `qualification=none`. This is native development evidence; the full
+provider suite, broader workload concurrency/retention limits, other Windows
+editions, path replacement and power-loss durability remain open. Keep 2C
+`in_progress`.
 
 The follow-up host-owned launch policy applies a 50% CPU hard cap, 512 MiB
 aggregate Job commit limit, and 16-process ceiling per artifact by default.
