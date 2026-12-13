@@ -3056,7 +3056,7 @@ mod sqlite_private_settings_tests {
 
     #[test]
     fn ozmafs_open_migrates_supported_legacy_receipt_columns_without_data_loss() {
-        for (fixture, receipt_columns, receipt_insert) in [
+        for (fixture, receipt_columns, receipt_insert, expected_receipts) in [
             (
                 "legacy_receipts",
                 "owner TEXT NOT NULL, request_id TEXT NOT NULL, item TEXT NOT NULL, \
@@ -3064,6 +3064,7 @@ mod sqlite_private_settings_tests {
                  result_revision INTEGER, current_revision INTEGER, PRIMARY KEY(owner,request_id)",
                 "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,result_revision,current_revision) \
                  VALUES('alice','put-once','doc',0,'receipt-digest',x'6e6577',1,1);",
+                1,
             ),
             (
                 "payload_bytes_receipts",
@@ -3073,6 +3074,20 @@ mod sqlite_private_settings_tests {
                  current_revision INTEGER, PRIMARY KEY(owner,request_id)",
                 "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision) \
                  VALUES('alice','put-once','doc',0,'receipt-digest',x'6e6577',0,1,1);",
+                1,
+            ),
+            (
+                "partially_migrated_receipts",
+                "owner TEXT NOT NULL, request_id TEXT NOT NULL, item TEXT NOT NULL, \
+                 expected_revision INTEGER NOT NULL, digest TEXT NOT NULL, payload BLOB NOT NULL, \
+                 payload_bytes INTEGER NOT NULL DEFAULT 0, result_revision INTEGER, \
+                 current_revision INTEGER, outcome TEXT NOT NULL DEFAULT 'committed', \
+                 PRIMARY KEY(owner,request_id)",
+                "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision,outcome) \
+                 VALUES('alice','put-once','doc',0,'receipt-digest',x'6e6577',0,1,1,'committed'); \
+                 INSERT INTO receipts VALUES('alice','conflict-once','doc',1,'conflict-digest',x'',7,NULL,2,'conflict'); \
+                 INSERT INTO receipts VALUES('alice','quota-once','doc',2,'quota-digest',x'',9,NULL,2,'quota_exceeded');",
+                3,
             ),
         ] {
             let directory = TestDirectory::new();
@@ -3131,13 +3146,31 @@ mod sqlite_private_settings_tests {
                 )
                 .unwrap();
             assert_eq!(receipt, (b"new".to_vec(), 3, "committed".into(), 1, 1));
+            if fixture == "partially_migrated_receipts" {
+                let preserved: Vec<(String, u64)> = connection
+                    .prepare(
+                        "SELECT outcome,payload_bytes FROM receipts \
+                         WHERE request_id IN ('conflict-once','quota-once') ORDER BY request_id",
+                    )
+                    .unwrap()
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+                assert_eq!(preserved, vec![("conflict".into(), 7), ("quota_exceeded".into(), 9)]);
+            }
             for table in ["revisions", "heads", "receipts", "file_entries"] {
                 let count: u64 = connection
                     .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
                         row.get(0)
                     })
                     .unwrap();
-                assert_eq!(count, 1, "migration lost a row from {fixture}.{table}");
+                let expected = if table == "receipts" {
+                    expected_receipts
+                } else {
+                    1
+                };
+                assert_eq!(count, expected, "migration lost a row from {fixture}.{table}");
             }
         }
     }
@@ -6614,6 +6647,28 @@ impl SqliteFileEntryReadProvider {
                     "BEGIN IMMEDIATE; \
                      ALTER TABLE receipts ADD COLUMN outcome TEXT NOT NULL DEFAULT 'committed'; \
                      UPDATE receipts SET payload_bytes=length(payload) WHERE payload_bytes=0; \
+                     COMMIT;",
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+        }
+        // Older split migrations could reach the outcome-column ALTER after
+        // leaving committed receipt payloads with the default zero byte count.
+        // Repair only committed rows: conflict/quota receipts intentionally
+        // store an empty payload while retaining the attempted byte count.
+        let has_unaccounted_committed_receipt: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM receipts \
+                 WHERE outcome='committed' AND payload_bytes=0 AND length(payload)>0)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        if has_unaccounted_committed_receipt {
+            connection
+                .execute_batch(
+                    "BEGIN IMMEDIATE; \
+                     UPDATE receipts SET payload_bytes=length(payload) \
+                       WHERE outcome='committed' AND payload_bytes=0 AND length(payload)>0; \
                      COMMIT;",
                 )
                 .map_err(|_| PipeBrokerFault::Unavailable)?;
