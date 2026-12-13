@@ -1205,6 +1205,21 @@ impl std::fmt::Display for WorkloadRestrictingSid {
 #[repr(C, align(4))]
 struct WorkloadKeeperSid([u8; SECURITY_MAX_SID_SIZE as usize]);
 
+#[derive(Clone, Copy)]
+#[repr(C, align(4))]
+struct BuiltinUsersSid([u8; 16]);
+
+impl BuiltinUsersSid {
+    const fn new() -> Self {
+        // S-1-5-32-545 (BUILTIN\\Users).
+        Self([1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0])
+    }
+
+    fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0.as_ptr().cast_mut().cast()
+    }
+}
+
 impl WorkloadKeeperSid {
     fn for_service_name(service_name: &str) -> Result<Self, BrokerFault> {
         if service_name.is_empty()
@@ -1293,10 +1308,17 @@ impl RestrictedJobKeeperToken {
             eprintln!("job keeper token stage=source-restricted");
             return Err(BrokerFault::Denied);
         }
-        let attr = SID_AND_ATTRIBUTES {
-            Sid: sid.as_ptr(),
-            Attributes: 0,
-        };
+        let users_sid = BuiltinUsersSid::new();
+        let attrs = [
+            SID_AND_ATTRIBUTES {
+                Sid: users_sid.as_ptr(),
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: sid.as_ptr(),
+                Attributes: 0,
+            },
+        ];
         let mut restricted = null_mut();
         if unsafe {
             CreateRestrictedToken(
@@ -1306,8 +1328,8 @@ impl RestrictedJobKeeperToken {
                 null(),
                 0,
                 null(),
-                1,
-                &attr,
+                attrs.len() as u32,
+                attrs.as_ptr(),
                 &mut restricted,
             )
         } == 0
@@ -10299,7 +10321,7 @@ mod tests {
     }
 
     #[test]
-    fn keeper_primary_token_has_only_the_keeper_restricting_sid() {
+    fn keeper_primary_token_has_users_and_private_keeper_restricting_sids() {
         if std::env::var_os("OZMAOS_SKIP_WINE_TOKEN_RESTRICTION_TESTS").is_some() {
             return;
         }
@@ -10313,7 +10335,12 @@ mod tests {
         assert!(has_expected_keeper_sid(keeper.token.0, &sid).unwrap());
         let groups = token_information(keeper.token.0, TokenRestrictedSids).unwrap();
         let raw = unsafe { &*groups.words.as_ptr().cast::<TOKEN_GROUPS>() };
-        assert_eq!(raw.GroupCount, 1);
+        assert_eq!(raw.GroupCount, 2);
+        let users_sid = BuiltinUsersSid::new();
+        assert!((0..raw.GroupCount as usize).any(|index| {
+            let group = unsafe { raw.Groups.as_ptr().add(index).read_unaligned() };
+            copied_sid(group.Sid).is_ok_and(|sid| sid.as_slice() == &users_sid.0)
+        }));
     }
 
     #[test]

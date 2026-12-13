@@ -203,8 +203,14 @@ recorded the helper exit code `0xc0000022` (`STATUS_ACCESS_DENIED`). An earlier
 console experiment kept a restricted console-subsystem child alive after the
 service allocated and hid a console. The keeper is created before the existing
 workload console experiment, so the current increment gives it that same
-console inheritance while preserving token and ACL policy. Native SCM must
-confirm whether the keeper now reaches readiness; 2C remains `in_progress`.
+console inheritance while preserving token and ACL policy. Run `49096197399`
+on `4c2a668` confirmed the keeper still exits `0xc0000022` with console
+inheritance. The current increment adds BUILTIN Users to the keeper token's
+restricting SID list alongside the service-specific keeper SID. Earlier
+boundary evidence showed Users grants read/execute access to required system
+DLLs; Job Object and event DACLs still grant synchronization only to the
+private keeper SID. Native SCM must confirm readiness and control-right
+denials; 2C remains `in_progress`.
 
 The helper starts runnable as soon as Windows creates it, after receiving only
 the explicit job-wait, release-wait, and readiness-event handles. Its private
