@@ -189,6 +189,8 @@ const WORKLOAD_SQLITE_MAX_RECORDS: i64 = 4096;
 const WORKLOAD_SQLITE_MAX_RECEIPTS: i64 = 4096;
 const WINDOW_STATION_ALL_ACCESS: u32 = 0x000f_037f;
 const DESKTOP_ALL_ACCESS: u32 = 0x000f_01ff;
+const WINSTA_READATTRIBUTES: u32 = 0x0000_0002;
+const DESKTOP_READOBJECTS: u32 = 0x0000_0001;
 const WORKLOAD_META_SCHEMA: &str =
     "CREATE TABLE workload_meta (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1), store_revision INTEGER NOT NULL CHECK(store_revision>=0)) WITHOUT ROWID";
 const WORKLOAD_RECORDS_SCHEMA: &str =
@@ -6490,7 +6492,16 @@ fn open_user_object_for_security(
 ) -> Result<UserObjectHandle, BrokerFault> {
     let mut name = user_object_name(inherited_object, label)?;
     name.push(0);
-    let desired_access = READ_CONTROL | WRITE_DAC;
+    // Retain the object-name query right as well as the security rights.
+    // GetUserObjectInformationW(UOI_NAME) denies a handle opened with only
+    // READ_CONTROL | WRITE_DAC on native Windows.
+    let desired_access = READ_CONTROL
+        | WRITE_DAC
+        | if desktop {
+            DESKTOP_READOBJECTS
+        } else {
+            WINSTA_READATTRIBUTES
+        };
     let handle = if desktop {
         unsafe { OpenDesktopW(name.as_ptr(), 0, 0, desired_access) }
     } else {
