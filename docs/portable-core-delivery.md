@@ -98,6 +98,14 @@ validator suite passes 41 tests. This is process-crash evidence only; it does
 not establish physical power-loss durability or close the remaining 2C.6
 provider matrix.
 
+Hosted run `49101426276` also passed the native Windows host-boundary job on
+Windows Server 2025 Datacenter build 26100. The job runs the complete host
+library test harness under a temporary standard account, including the
+interrupted item-put and file-entry-write cases and their SQLite reopen
+assertions. This is native process-termination evidence for that runner; the
+remaining owner/paging/cursor and interruption matrix, SQLite path-replacement
+race, and physical power-loss model remain open.
+
 Hosted run `49078162140` passed native host-boundary and service-configuration
 tests, but did not reach crash recovery: the workload root stayed active and
 the harness found no direct fixture child. The report's process snapshot
@@ -315,9 +323,13 @@ native SCM fixture now drives record-size, byte-rate and record-rate rejection,
 drop reporting, tail, export digest and restart replay through the authorized
 pipe. The provider currently retains at most 4,096 append receipts globally;
 the receipt expiry/reset policy and sustained-operation behavior at that cap
-remain open. Native execution
-of that increment, the SQLite path-replacement race and physical power-loss
-durability remain pending; do not mark 2C.4 or 2C passed yet.
+remain open. Hosted run `49102301063` on `efa5e82` passed the native SCM case
+and report validation on Windows Server 2025 Datacenter build 26100. Report
+SHA-256 `3506d8a48d308dc2cc360cea9728761f178533bce195a330c4f1c706240e3356`.
+The report includes all three typed quota failures, persistent drop counts,
+the exported NDJSON content and matching digest, and exact receipt replay
+after service restart. SQLite path replacement, receipt-cap operations and
+physical power-loss durability remain open; keep 2C.4 and 2C `in_progress`.
 
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact
