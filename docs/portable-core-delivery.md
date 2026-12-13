@@ -1003,9 +1003,12 @@ SCM lifecycle, and ACL report validation remain unconfirmed: hosted run
 `49140906576` on `d5399c5` passed the Windows host-boundary and service
 configuration suites but failed install with `Denied` during root provisioning; the report SHA-256 is
 `47e9094e89ca828b8874b4f81ace67df6979b460b0a30f253b2234f56939660e`. It
-records cleanup and service removal. The first failure
-report did not identify the provisioner substage. The local follow-up adds
-stage-specific failure logging and raw Win32 status for the next native run.
+records cleanup and service removal. Run `49141970709` on `81a375a` also failed during service-account SID lookup;
+its report SHA-256 is
+`02cbdcd4eaea7d92accafb8b3ced854450026023c9856f8c00d289758f7978a9`. The
+first diagnostic run did not identify the stage; the follow-up narrowed it to
+SID lookup but lacked raw API status/type/length values. Current local logging
+adds those values for the next native run.
 Wine does not verify Windows ownership or SCM semantics. Keep 2C
 `in_progress` and qualification `none` pending the native rerun and broader
 provider matrix.

@@ -1124,10 +1124,22 @@ fn lookup_service_account_sid(account_name: &str) -> Result<AlignedSid, BrokerFa
             &mut account_use,
         )
     };
-    if first != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+    let first_error = unsafe { GetLastError() };
+    if first != 0 || first_error != ERROR_INSUFFICIENT_BUFFER {
+        eprintln!(
+            "trusted launch-root service SID lookup sizing rejected: success={} win32={} sid_length={} domain_length={} account_use={account_use}",
+            first != 0,
+            first_error,
+            sid_length,
+            domain_length
+        );
         return Err(BrokerFault::Denied);
     }
     if !(8..=SECURITY_MAX_SID_SIZE).contains(&sid_length) || domain_length > 1024 {
+        eprintln!(
+            "trusted launch-root service SID lookup lengths rejected: sid_length={} domain_length={}",
+            sid_length, domain_length
+        );
         return Err(BrokerFault::Denied);
     }
     let mut sid = AlignedSid(vec![0u64; (sid_length as usize).div_ceil(size_of::<u64>())]);
@@ -1135,7 +1147,7 @@ fn lookup_service_account_sid(account_name: &str) -> Result<AlignedSid, BrokerFa
     let mut actual_sid_length = sid_length;
     let mut actual_domain_length = domain_length;
     let mut account_use: SID_NAME_USE = 0;
-    if unsafe {
+    let lookup_succeeded = unsafe {
         LookupAccountNameW(
             null(),
             wide_name.as_ptr(),
@@ -1145,13 +1157,30 @@ fn lookup_service_account_sid(account_name: &str) -> Result<AlignedSid, BrokerFa
             &mut actual_domain_length,
             &mut account_use,
         )
-    } == 0
+    } != 0;
+    let lookup_error = if lookup_succeeded {
+        0
+    } else {
+        unsafe { GetLastError() }
+    };
+    if !lookup_succeeded
         || actual_sid_length != sid_length
         || actual_domain_length > domain_length
         || account_use != SidTypeUser
         || unsafe { IsValidSid(sid.as_ptr().cast_mut().cast()) } == 0
         || unsafe { GetLengthSid(sid.as_ptr().cast_mut().cast()) } != actual_sid_length
     {
+        eprintln!(
+            "trusted launch-root service SID lookup result rejected: success={} win32={} sid_length={}/{} domain_length={}/{} account_use={} expected_user={}",
+            lookup_succeeded,
+            lookup_error,
+            actual_sid_length,
+            sid_length,
+            actual_domain_length,
+            domain_length,
+            account_use,
+            SidTypeUser
+        );
         return Err(BrokerFault::Denied);
     }
     Ok(sid)
