@@ -151,10 +151,15 @@ retain serialized bridge dispatch. The service uses eight workers and a
 30-second exchange timeout. The signed Named Pipe test blocks Submit inside
 the Core provider and requires a second client's Get to finish within three
 seconds. The focused test passes under Wine, Windows GNU service and test
-harness compilation pass, and `scripts/check.sh` passes locally. Native hosted
-validation is pending; the broader
-provider matrix, retention limits, other Windows editions, SQLite path race,
-and power-loss durability remain open. Keep 2C `in_progress`.
+harness compilation pass, and `scripts/check.sh` passes locally. Hosted run
+`49125183343` on `a1f0be9` passed the native Windows host-boundary suite,
+service configuration, SCM lifecycle and report validation on Windows Server
+2025 Datacenter build 26100. The SCM report SHA-256 is
+`bbe955b2eb07f52c94b27f602b9d8c6b25f1876913233872435d394bf1f8023b` and
+records `qualification=none`. This is native development evidence for that
+runner; the workflow's Core job is still running. The full provider matrix,
+retention limits, other Windows editions, SQLite path race and power-loss
+durability remain open. Keep 2C `in_progress`.
 
 Windows OzmaFS migration coverage now exercises both supported receipt schema
 predecessors: the layout before `payload_bytes` and the intermediate layout
