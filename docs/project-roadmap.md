@@ -760,6 +760,15 @@ account as owner. Windows GNU test compilation passes after this correction;
 the Wine-supported host suite passes 128 tests with 5 ignored. Native Windows
 rerun is pending. Keep 2C `in_progress`.
 
+Hosted run `49069385026` then exposed a host-test fixture compatibility issue:
+the standard-user unit suite uses a trusted root without a restricted token,
+and the new production guard rejected that test-only inherited-token path. The
+tokenless descriptor path is now enabled only in test builds; release service
+builds still require the restricted token. The Wine host suite again passes
+128 tests with 5 ignored. Native host and baseline SCM rerun are pending. The
+run's explicitly non-gating private WindowStation diagnostic continues to hit
+its already documented CreateWindowStationW denial.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 

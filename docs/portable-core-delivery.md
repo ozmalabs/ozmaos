@@ -67,6 +67,13 @@ allow list; startup validates that owner. Windows GNU compilation and the Wine
 host suite (128 passed, 5 ignored) pass after the correction. Native rerun is
 pending.
 
+Hosted run `49069385026` found the same new production guard rejected the
+tokenless trusted-root fixture used by the standard-user host unit suite. This
+path is now permitted only in test builds; release service builds still fail
+closed without a restricted token. Wine passes 128 tests with 5 ignored, and
+native host plus baseline SCM reruns remain pending. That run's separate
+non-gating private WindowStation diagnostic also failed as previously recorded.
+
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact
 transport tests separate. Dashboard fixture evidence cannot qualify production

@@ -8356,11 +8356,10 @@ fn workload_job_security_descriptor(
     }
     let descriptor = LocalSecurityDescriptor(descriptor);
     let Some(token) = root.workload_token.as_ref() else {
-        // Development-only roots without a restricted token do not provide
-        // the two-pass access check needed to separate the service from its
-        // child. Keep their test behavior, but production roots must carry a
-        // restricted token before a job can be launched.
-        if !root.test_acl_bypass() {
+        // Unit tests may exercise the inherited-token control path against a
+        // protected fixture root. Production roots must carry a restricted
+        // workload token before a named Job Object can be launched.
+        if !cfg!(test) && !root.test_acl_bypass() {
             return Err(BrokerFault::Denied);
         }
         return Ok(descriptor);
