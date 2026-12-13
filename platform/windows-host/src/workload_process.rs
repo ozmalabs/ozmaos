@@ -181,7 +181,8 @@ struct NativeObjectAttributes {
 }
 
 const WORKLOAD_SQLITE_SCHEMA_VERSION_V1: i64 = 1;
-const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 2;
+const WORKLOAD_SQLITE_SCHEMA_VERSION_V2: i64 = 2;
+const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 3;
 const WORKLOAD_SQLITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const WORKLOAD_SQLITE_MAX_ROW_BYTES: i32 = 1_100_000;
 const WORKLOAD_SQLITE_MAX_RECORDS: i64 = 4096;
@@ -194,7 +195,8 @@ const WORKLOAD_RECORDS_SCHEMA: &str =
     "CREATE TABLE workload_records (workload_id TEXT NOT NULL PRIMARY KEY, owner TEXT NOT NULL, app_instance TEXT NOT NULL, session_id TEXT NOT NULL, workload_revision INTEGER NOT NULL CHECK(workload_revision>0), backend TEXT NOT NULL CHECK(backend='native_process'), artifact_digest TEXT NOT NULL, desired_phase TEXT NOT NULL CHECK(desired_phase IN ('running','stopped')), observation TEXT NOT NULL CHECK(observation IN ('active','lost','failed','stopped')), failure TEXT CHECK(failure IS NULL OR failure IN ('start_failed','process_exited')), admission_reservation_id TEXT) WITHOUT ROWID";
 const WORKLOAD_RECEIPTS_SCHEMA: &str =
     "CREATE TABLE workload_receipts (owner TEXT NOT NULL, app_instance TEXT NOT NULL, session_id TEXT NOT NULL, request_id TEXT NOT NULL, operation TEXT NOT NULL CHECK(operation IN ('submit','stop')), request_hash BLOB NOT NULL CHECK(length(request_hash)=32), store_revision INTEGER NOT NULL CHECK(store_revision>0), workload_revision INTEGER NOT NULL CHECK(workload_revision>0), PRIMARY KEY(owner,app_instance,session_id,request_id)) WITHOUT ROWID";
-const WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA: &str = "CREATE TABLE window_object_ace_ownership (object_kind TEXT NOT NULL CHECK(object_kind IN ('window_station','desktop')), object_name TEXT NOT NULL CHECK(length(object_name)>0 AND length(object_name)<=32767), ace_type INTEGER NOT NULL CHECK(ace_type=0), ace_flags INTEGER NOT NULL CHECK(ace_flags BETWEEN 0 AND 255), access_mask INTEGER NOT NULL CHECK(access_mask>0 AND access_mask<=4294967295), trustee_sid BLOB NOT NULL CHECK(length(trustee_sid) BETWEEN 8 AND 68), owner_sid BLOB NOT NULL CHECK(length(owner_sid) BETWEEN 8 AND 68), group_sid BLOB NOT NULL CHECK(length(group_sid) BETWEEN 8 AND 68), baseline_dacl_sha256 BLOB NOT NULL CHECK(length(baseline_dacl_sha256)=32), ownership_state TEXT NOT NULL CHECK(ownership_state IN ('pending','installed','cleanup_pending')), PRIMARY KEY(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid)) WITHOUT ROWID";
+const WINDOW_OBJECT_ACE_OWNERSHIP_V2_SCHEMA: &str = "CREATE TABLE window_object_ace_ownership (object_kind TEXT NOT NULL CHECK(object_kind IN ('window_station','desktop')), object_name TEXT NOT NULL CHECK(length(object_name)>0 AND length(object_name)<=32767), ace_type INTEGER NOT NULL CHECK(ace_type=0), ace_flags INTEGER NOT NULL CHECK(ace_flags BETWEEN 0 AND 255), access_mask INTEGER NOT NULL CHECK(access_mask>0 AND access_mask<=4294967295), trustee_sid BLOB NOT NULL CHECK(length(trustee_sid) BETWEEN 8 AND 68), owner_sid BLOB NOT NULL CHECK(length(owner_sid) BETWEEN 8 AND 68), group_sid BLOB NOT NULL CHECK(length(group_sid) BETWEEN 8 AND 68), baseline_dacl_sha256 BLOB NOT NULL CHECK(length(baseline_dacl_sha256)=32), ownership_state TEXT NOT NULL CHECK(ownership_state IN ('pending','installed','cleanup_pending')), PRIMARY KEY(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid)) WITHOUT ROWID";
+const WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA: &str = "CREATE TABLE window_object_ace_ownership (object_kind TEXT NOT NULL CHECK(object_kind IN ('window_station','desktop')), object_name TEXT NOT NULL CHECK(length(object_name)>0 AND length(object_name)<=32767), parent_station_name TEXT NOT NULL CHECK(length(parent_station_name)<=32767), identity_state TEXT NOT NULL CHECK(identity_state IN ('resolved','legacy_unresolved')), ace_type INTEGER NOT NULL CHECK(ace_type=0), ace_flags INTEGER NOT NULL CHECK(ace_flags BETWEEN 0 AND 255), access_mask INTEGER NOT NULL CHECK(access_mask>0 AND access_mask<=4294967295), trustee_sid BLOB NOT NULL CHECK(length(trustee_sid) BETWEEN 8 AND 68), owner_sid BLOB NOT NULL CHECK(length(owner_sid) BETWEEN 8 AND 68), group_sid BLOB NOT NULL CHECK(length(group_sid) BETWEEN 8 AND 68), baseline_dacl_sha256 BLOB NOT NULL CHECK(length(baseline_dacl_sha256)=32), ownership_state TEXT NOT NULL CHECK(ownership_state IN ('pending','installed','cleanup_pending')), CHECK((object_kind='window_station' AND identity_state='resolved' AND parent_station_name=object_name) OR (object_kind='desktop' AND ((identity_state='resolved' AND length(parent_station_name)>0) OR (identity_state='legacy_unresolved' AND parent_station_name='')))), PRIMARY KEY(object_kind,parent_station_name,object_name,ace_type,ace_flags,access_mask,trustee_sid)) WITHOUT ROWID";
 
 /// Fixed host-selected invocation for an exact artifact digest. No request
 /// field can alter its image, arguments, or working directory.
@@ -3101,22 +3103,12 @@ pub struct WindowsWorkloadProcessManager {
 fn prune_absent_window_station_ace_rows(
     connection: &mut Connection,
 ) -> Result<Vec<(String, &'static str)>, BrokerFault> {
-    let mut statement = connection
-        .prepare(
-            "SELECT DISTINCT object_name FROM window_object_ace_ownership \
-             WHERE object_kind='window_station' ORDER BY object_name",
-        )
-        .map_err(map_journal_sqlite_error)?;
-    let names = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .map_err(map_journal_sqlite_error)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_journal_sqlite_error)?;
-    drop(statement);
+    let names = resolved_parent_station_names(connection)?;
 
     let mut outcomes = Vec::new();
     for name in names {
         let wide_name = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        unsafe { SetLastError(0) };
         let station = unsafe { OpenWindowStationW(wide_name.as_ptr(), 0, READ_CONTROL) };
         if !station.is_null() {
             if unsafe { CloseWindowStation(station) } == 0 {
@@ -3137,7 +3129,8 @@ fn prune_absent_window_station_ace_rows(
         let removed = transaction
             .execute(
                 "DELETE FROM window_object_ace_ownership \
-                 WHERE object_kind='window_station' AND object_name=?1",
+                 WHERE (object_kind='window_station' AND object_name=?1) \
+                    OR (object_kind='desktop' AND identity_state='resolved' AND parent_station_name=?1)",
                 params![name],
             )
             .map_err(map_journal_sqlite_error)?;
@@ -3147,6 +3140,21 @@ fn prune_absent_window_station_ace_rows(
         }
     }
     Ok(outcomes)
+}
+
+fn resolved_parent_station_names(connection: &Connection) -> Result<Vec<String>, BrokerFault> {
+    let mut statement = connection
+        .prepare(
+            "SELECT DISTINCT parent_station_name FROM window_object_ace_ownership \
+             WHERE identity_state='resolved' ORDER BY parent_station_name",
+        )
+        .map_err(map_journal_sqlite_error)?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(map_journal_sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_journal_sqlite_error)?;
+    Ok(rows)
 }
 
 #[cfg(debug_assertions)]
@@ -4427,7 +4435,45 @@ fn migrate_workload_database(connection: &mut Connection) -> Result<(), BrokerFa
             transaction
                 .execute_batch(&format!(
                     "{}; PRAGMA user_version={};",
-                    WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA, WORKLOAD_SQLITE_SCHEMA_VERSION
+                    WINDOW_OBJECT_ACE_OWNERSHIP_V2_SCHEMA, WORKLOAD_SQLITE_SCHEMA_VERSION_V2
+                ))
+                .map_err(map_journal_sqlite_error)?;
+            transaction.commit().map_err(map_journal_sqlite_error)?;
+            migrate_workload_database(connection)
+        }
+        WORKLOAD_SQLITE_SCHEMA_VERSION_V2 => {
+            validate_workload_database_schema(
+                connection,
+                WORKLOAD_SQLITE_SCHEMA_VERSION_V2,
+                &[
+                    ("workload_meta", WORKLOAD_META_SCHEMA),
+                    ("workload_records", WORKLOAD_RECORDS_SCHEMA),
+                    ("workload_receipts", WORKLOAD_RECEIPTS_SCHEMA),
+                    (
+                        "window_object_ace_ownership",
+                        WINDOW_OBJECT_ACE_OWNERSHIP_V2_SCHEMA,
+                    ),
+                ],
+            )?;
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_journal_sqlite_error)?;
+            let locked_version: i64 = transaction
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(map_journal_sqlite_error)?;
+            if locked_version != WORKLOAD_SQLITE_SCHEMA_VERSION_V2 {
+                return Err(BrokerFault::Unavailable);
+            }
+            transaction
+                .execute_batch(&format!(
+                    "ALTER TABLE window_object_ace_ownership RENAME TO window_object_ace_ownership_v2;\
+                     {};\
+                     INSERT INTO window_object_ace_ownership(object_kind,object_name,parent_station_name,identity_state,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) \
+                       SELECT object_kind,object_name,CASE WHEN object_kind='window_station' THEN object_name ELSE '' END,CASE WHEN object_kind='window_station' THEN 'resolved' ELSE 'legacy_unresolved' END,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state FROM window_object_ace_ownership_v2;\
+                     DROP TABLE window_object_ace_ownership_v2;\
+                     PRAGMA user_version={};",
+                    WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                    WORKLOAD_SQLITE_SCHEMA_VERSION
                 ))
                 .map_err(map_journal_sqlite_error)?;
             transaction.commit().map_err(map_journal_sqlite_error)?;
@@ -4453,7 +4499,7 @@ fn validate_workload_database(connection: &Connection) -> Result<(), BrokerFault
         ],
     )?;
     connection
-        .prepare("SELECT object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state FROM window_object_ace_ownership LIMIT 0")
+        .prepare("SELECT object_kind,object_name,parent_station_name,identity_state,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state FROM window_object_ace_ownership LIMIT 0")
         .map_err(|_| BrokerFault::Unavailable)?;
     Ok(())
 }
@@ -6106,12 +6152,14 @@ fn grant_workload_sid_to_inherited_window_objects(
         observe("process:create:window-station:unavailable");
         return Err(BrokerFault::Denied);
     }
+    let station_name = user_object_name(inherited_station, "window-station")?;
     let station = open_user_object_for_security(inherited_station, false, "window-station")?;
     grant_workload_sid_to_user_object(
         station.0,
         "window-station",
         "window_station",
-        &user_object_name(inherited_station, "window-station")?,
+        &station_name,
+        &station_name,
         WINDOW_STATION_ALL_ACCESS,
         user_sid,
         restricting_sid,
@@ -6132,6 +6180,7 @@ fn grant_workload_sid_to_inherited_window_objects(
         "desktop",
         "desktop",
         &user_object_name(inherited_desktop, "desktop")?,
+        &station_name,
         DESKTOP_ALL_ACCESS,
         user_sid,
         restricting_sid,
@@ -6219,6 +6268,7 @@ fn grant_workload_sid_to_user_object(
     label: &str,
     object_kind: &str,
     object_name: &[u16],
+    parent_station_name: &[u16],
     generic_all_mapping: u32,
     user_sid: &[u8],
     restricting_sid: &WorkloadRestrictingSid,
@@ -6243,9 +6293,16 @@ fn grant_workload_sid_to_user_object(
         label,
     )?;
     let object_name_text = String::from_utf16(object_name).map_err(|_| BrokerFault::Denied)?;
+    let parent_station_name_text =
+        String::from_utf16(parent_station_name).map_err(|_| BrokerFault::Denied)?;
     let baseline = if let Some(journal) = journal {
-        load_object_baseline_metadata(journal, object_kind, &object_name_text)?
-            .unwrap_or_else(|| metadata.clone())
+        load_object_baseline_metadata(
+            journal,
+            object_kind,
+            &parent_station_name_text,
+            &object_name_text,
+        )?
+        .unwrap_or_else(|| metadata.clone())
     } else {
         metadata.clone()
     };
@@ -6258,6 +6315,7 @@ fn grant_workload_sid_to_user_object(
             object,
             label,
             object_kind,
+            &parent_station_name_text,
             object_name,
             &baseline,
             sid,
@@ -6340,6 +6398,7 @@ fn sha256_acl(dacl: *mut ACL) -> Result<[u8; 32], BrokerFault> {
 fn journaled_ace_state(
     journal: &Arc<Mutex<Connection>>,
     object_kind: &str,
+    parent_station_name: &str,
     object_name: &str,
     trustee_sid: &[u8],
     access_mask: u32,
@@ -6347,8 +6406,8 @@ fn journaled_ace_state(
     let connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
     connection
         .query_row(
-            "SELECT ownership_state,owner_sid,group_sid,baseline_dacl_sha256 FROM window_object_ace_ownership WHERE object_kind=?1 AND object_name=?2 AND ace_type=0 AND ace_flags=0 AND access_mask=?3 AND trustee_sid=?4",
-            params![object_kind, object_name, access_mask as i64, trustee_sid],
+            "SELECT ownership_state,owner_sid,group_sid,baseline_dacl_sha256 FROM window_object_ace_ownership WHERE object_kind=?1 AND parent_station_name=?2 AND object_name=?3 AND identity_state='resolved' AND ace_type=0 AND ace_flags=0 AND access_mask=?4 AND trustee_sid=?5",
+            params![object_kind, parent_station_name, object_name, access_mask as i64, trustee_sid],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
@@ -6358,13 +6417,14 @@ fn journaled_ace_state(
 fn load_object_baseline_metadata(
     journal: &Arc<Mutex<Connection>>,
     object_kind: &str,
+    parent_station_name: &str,
     object_name: &str,
 ) -> Result<Option<WindowObjectMetadata>, BrokerFault> {
     let connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
     connection
         .query_row(
-            "SELECT owner_sid,group_sid,baseline_dacl_sha256 FROM window_object_ace_ownership WHERE object_kind=?1 AND object_name=?2 LIMIT 1",
-            params![object_kind, object_name],
+            "SELECT owner_sid,group_sid,baseline_dacl_sha256 FROM window_object_ace_ownership WHERE object_kind=?1 AND parent_station_name=?2 AND object_name=?3 AND identity_state='resolved' LIMIT 1",
+            params![object_kind, parent_station_name, object_name],
             |row| {
                 let owner_sid: Vec<u8> = row.get(0)?;
                 let group_sid: Vec<u8> = row.get(1)?;
@@ -6384,6 +6444,7 @@ fn load_object_baseline_metadata(
 fn verify_dacl_is_baseline_plus_installed_aces(
     journal: &Arc<Mutex<Connection>>,
     object_kind: &str,
+    parent_station_name: &str,
     object_name: &str,
     dacl: *mut ACL,
     metadata: &WindowObjectMetadata,
@@ -6396,20 +6457,23 @@ fn verify_dacl_is_baseline_plus_installed_aces(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_journal_sqlite_error)?;
     let mut statement = transaction
-        .prepare("SELECT ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state FROM window_object_ace_ownership WHERE object_kind=?1 AND object_name=?2 ORDER BY ace_flags,access_mask,trustee_sid")
+        .prepare("SELECT ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state FROM window_object_ace_ownership WHERE object_kind=?1 AND parent_station_name=?2 AND object_name=?3 AND identity_state='resolved' ORDER BY ace_flags,access_mask,trustee_sid")
         .map_err(map_journal_sqlite_error)?;
     let rows = statement
-        .query_map(params![object_kind, object_name], |row| {
-            Ok((
-                row.get::<_, u8>(0)?,
-                row.get::<_, u32>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
-                row.get::<_, Vec<u8>>(3)?,
-                row.get::<_, Vec<u8>>(4)?,
-                row.get::<_, Vec<u8>>(5)?,
-                row.get::<_, String>(6)?,
-            ))
-        })
+        .query_map(
+            params![object_kind, parent_station_name, object_name],
+            |row| {
+                Ok((
+                    row.get::<_, u8>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )
         .map_err(map_journal_sqlite_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(map_journal_sqlite_error)?;
@@ -6503,8 +6567,8 @@ fn verify_dacl_is_baseline_plus_installed_aces(
     for (mask, sid) in pending_installed {
         let changed = transaction
             .execute(
-                "UPDATE window_object_ace_ownership SET ownership_state='installed' WHERE object_kind=?1 AND object_name=?2 AND ace_type=0 AND ace_flags=0 AND access_mask=?3 AND trustee_sid=?4 AND ownership_state='pending'",
-                params![object_kind, object_name, mask as i64, sid],
+                "UPDATE window_object_ace_ownership SET ownership_state='installed' WHERE object_kind=?1 AND parent_station_name=?2 AND object_name=?3 AND identity_state='resolved' AND ace_type=0 AND ace_flags=0 AND access_mask=?4 AND trustee_sid=?5 AND ownership_state='pending'",
+                params![object_kind, parent_station_name, object_name, mask as i64, sid],
             )
             .map_err(map_journal_sqlite_error)?;
         if changed != 1 {
@@ -6514,8 +6578,8 @@ fn verify_dacl_is_baseline_plus_installed_aces(
     for (mask, sid) in pending_absent {
         let changed = transaction
             .execute(
-                "DELETE FROM window_object_ace_ownership WHERE object_kind=?1 AND object_name=?2 AND ace_type=0 AND ace_flags=0 AND access_mask=?3 AND trustee_sid=?4 AND ownership_state='pending'",
-                params![object_kind, object_name, mask as i64, sid],
+                "DELETE FROM window_object_ace_ownership WHERE object_kind=?1 AND parent_station_name=?2 AND object_name=?3 AND identity_state='resolved' AND ace_type=0 AND ace_flags=0 AND access_mask=?4 AND trustee_sid=?5 AND ownership_state='pending'",
+                params![object_kind, parent_station_name, object_name, mask as i64, sid],
             )
             .map_err(map_journal_sqlite_error)?;
         if changed != 1 {
@@ -6628,6 +6692,7 @@ fn build_dacl_without_ace_indices(
 fn persist_pending_ace(
     journal: &Arc<Mutex<Connection>>,
     object_kind: &str,
+    parent_station_name: &str,
     object_name: &str,
     trustee_sid: &[u8],
     access_mask: u32,
@@ -6639,8 +6704,8 @@ fn persist_pending_ace(
         .map_err(map_journal_sqlite_error)?;
     transaction
         .execute(
-            "INSERT INTO window_object_ace_ownership(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES(?1,?2,0,0,?3,?4,?5,?6,?7,'pending')",
-            params![object_kind, object_name, access_mask as i64, trustee_sid, metadata.owner_sid, metadata.group_sid, metadata.dacl_hash.as_slice()],
+            "INSERT INTO window_object_ace_ownership(object_kind,object_name,parent_station_name,identity_state,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES(?1,?3,?2,'resolved',0,0,?4,?5,?6,?7,?8,'pending')",
+            params![object_kind, parent_station_name, object_name, access_mask as i64, trustee_sid, metadata.owner_sid, metadata.group_sid, metadata.dacl_hash.as_slice()],
         )
         .map_err(map_journal_sqlite_error)?;
     transaction.commit().map_err(map_journal_sqlite_error)
@@ -6665,6 +6730,7 @@ fn inject_ace_journal_crash(
 fn set_ace_installed(
     journal: &Arc<Mutex<Connection>>,
     object_kind: &str,
+    parent_station_name: &str,
     object_name: &str,
     trustee_sid: &[u8],
     access_mask: u32,
@@ -6672,8 +6738,8 @@ fn set_ace_installed(
     let connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
     let changed = connection
         .execute(
-            "UPDATE window_object_ace_ownership SET ownership_state='installed' WHERE object_kind=?1 AND object_name=?2 AND ace_type=0 AND ace_flags=0 AND access_mask=?3 AND trustee_sid=?4 AND ownership_state='pending'",
-            params![object_kind, object_name, access_mask as i64, trustee_sid],
+            "UPDATE window_object_ace_ownership SET ownership_state='installed' WHERE object_kind=?1 AND parent_station_name=?2 AND object_name=?3 AND identity_state='resolved' AND ace_type=0 AND ace_flags=0 AND access_mask=?4 AND trustee_sid=?5 AND ownership_state='pending'",
+            params![object_kind, parent_station_name, object_name, access_mask as i64, trustee_sid],
         )
         .map_err(map_journal_sqlite_error)?;
     if changed != 1 {
@@ -6686,6 +6752,7 @@ fn grant_exact_journaled_allow_ace(
     object: HANDLE,
     label: &str,
     object_kind: &str,
+    parent_station_name: &str,
     object_name: &[u16],
     metadata: &WindowObjectMetadata,
     trustee_sid: &[u8],
@@ -6715,6 +6782,7 @@ fn grant_exact_journaled_allow_ace(
         for reconciliation in verify_dacl_is_baseline_plus_installed_aces(
             journal,
             object_kind,
+            parent_station_name,
             &name,
             dacl,
             metadata,
@@ -6731,9 +6799,14 @@ fn grant_exact_journaled_allow_ace(
     if dacl_has_exact_allow(dacl, trustee_sid, access_mask, 0)? {
         // Equivalent pre-existing ACEs remain outside journal ownership.
         if let Some(journal) = journal {
-            if let Some((state, owner, group, _baseline)) =
-                journaled_ace_state(journal, object_kind, &name, trustee_sid, access_mask)?
-            {
+            if let Some((state, owner, group, _baseline)) = journaled_ace_state(
+                journal,
+                object_kind,
+                parent_station_name,
+                &name,
+                trustee_sid,
+                access_mask,
+            )? {
                 if owner != metadata.owner_sid
                     || group != metadata.group_sid
                     || state != "installed"
@@ -6745,7 +6818,14 @@ fn grant_exact_journaled_allow_ace(
         return Ok(());
     }
     let journal = journal.ok_or(BrokerFault::Unavailable)?;
-    match journaled_ace_state(journal, object_kind, &name, trustee_sid, access_mask)? {
+    match journaled_ace_state(
+        journal,
+        object_kind,
+        parent_station_name,
+        &name,
+        trustee_sid,
+        access_mask,
+    )? {
         Some((state, owner, group, baseline)) => {
             if owner != metadata.owner_sid || group != metadata.group_sid {
                 observe(&format!(
@@ -6767,6 +6847,7 @@ fn grant_exact_journaled_allow_ace(
             persist_pending_ace(
                 journal,
                 object_kind,
+                parent_station_name,
                 &name,
                 trustee_sid,
                 access_mask,
@@ -6824,7 +6905,14 @@ fn grant_exact_journaled_allow_ace(
         object_kind,
         observe,
     );
-    verify_dacl_is_baseline_plus_installed_aces(journal, object_kind, &name, readback, metadata)?;
+    verify_dacl_is_baseline_plus_installed_aces(
+        journal,
+        object_kind,
+        parent_station_name,
+        &name,
+        readback,
+        metadata,
+    )?;
     observe(&format!("process:create:{label}:ace-journal=installed"));
     Ok(())
 }
@@ -9081,7 +9169,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_workload_database_has_v2_window_object_ownership_schema() {
+    fn fresh_workload_database_has_v3_window_object_ownership_schema() {
         let database = TestDatabase::new();
         let manager = WindowsWorkloadProcessManager::open_sqlite(
             &database.path,
@@ -9108,7 +9196,7 @@ mod tests {
         );
         connection
             .execute(
-                "INSERT INTO window_object_ace_ownership(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                "INSERT INTO window_object_ace_ownership(object_kind,object_name,parent_station_name,identity_state,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES(?1,?2,?2,'resolved',?3,?4,?5,?6,?7,?8,?9,?10)",
                 params![
                     "window_station",
                     "Service-0x0-1$",
@@ -9125,10 +9213,225 @@ mod tests {
             .unwrap();
         assert!(connection
             .execute(
-                "INSERT INTO window_object_ace_ownership(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES('unknown','Service-0x0-1$',0,0,1,X'0100000000000000',X'0100000000000000',X'0100000000000000',zeroblob(32),'pending')",
+                "INSERT INTO window_object_ace_ownership(object_kind,object_name,parent_station_name,identity_state,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES('unknown','Service-0x0-1$','Service-0x0-1$','resolved',0,0,1,X'0100000000000000',X'0100000000000000',X'0100000000000000',zeroblob(32),'pending')",
                 [],
             )
             .is_err());
+    }
+
+    #[test]
+    fn v2_migration_preserves_ace_rows_and_marks_desktop_identity_unresolved() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "{}; {}; {}; {}; \
+                 INSERT INTO workload_meta(singleton,store_revision) VALUES(1,7); \
+                 PRAGMA user_version={};",
+                WORKLOAD_META_SCHEMA,
+                WORKLOAD_RECORDS_SCHEMA,
+                WORKLOAD_RECEIPTS_SCHEMA,
+                WINDOW_OBJECT_ACE_OWNERSHIP_V2_SCHEMA,
+                WORKLOAD_SQLITE_SCHEMA_VERSION_V2,
+            ))
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id) VALUES('v2-workload','owner','app','session',1,'native_process',?1,'stopped','stopped',NULL,NULL)",
+                ["a".repeat(64)],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO workload_receipts(owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision) VALUES('owner','app','session','request','submit',?1,7,1)",
+                [vec![7u8; 32]],
+            )
+            .unwrap();
+        let row = |kind: &str, name: &str, trustee: u8| {
+            connection
+                .execute(
+                    "INSERT INTO window_object_ace_ownership(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES(?1,?2,0,0,?3,?4,?5,?6,?7,'pending')",
+                    params![
+                        kind,
+                        name,
+                        if kind == "desktop" { DESKTOP_ALL_ACCESS } else { WINDOW_STATION_ALL_ACCESS } as i64,
+                        vec![1u8, 1, 0, 0, 0, 0, 0, 5, trustee, 0, 0, 0],
+                        vec![1u8, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0],
+                        vec![1u8, 1, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0],
+                        vec![trustee; 32],
+                    ],
+                )
+                .unwrap();
+        };
+        row("window_station", "Service-0x0-old$", 40);
+        row("desktop", "Default", 41);
+
+        migrate_workload_database(&mut connection).unwrap();
+
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM workload_records", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM workload_receipts", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        let ace_rows = connection
+            .prepare("SELECT object_kind,object_name,parent_station_name,identity_state,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state FROM window_object_ace_ownership ORDER BY object_kind")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, Vec<u8>>(7)?,
+                    row.get::<_, Vec<u8>>(8)?,
+                    row.get::<_, Vec<u8>>(9)?,
+                    row.get::<_, Vec<u8>>(10)?,
+                    row.get::<_, String>(11)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(ace_rows.len(), 2);
+        let desktop = ace_rows.iter().find(|row| row.0 == "desktop").unwrap();
+        assert_eq!(desktop.1, "Default");
+        assert_eq!(desktop.2, "");
+        assert_eq!(desktop.3, "legacy_unresolved");
+        assert_eq!(
+            (desktop.4, desktop.5, desktop.6),
+            (0, 0, DESKTOP_ALL_ACCESS as i64)
+        );
+        assert_eq!(desktop.7, vec![1, 1, 0, 0, 0, 0, 0, 5, 41, 0, 0, 0]);
+        assert_eq!(desktop.8, vec![1, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0]);
+        assert_eq!(desktop.9, vec![1, 1, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0]);
+        assert_eq!(desktop.10, vec![41; 32]);
+        assert_eq!(desktop.11, "pending");
+        let station = ace_rows
+            .iter()
+            .find(|row| row.0 == "window_station")
+            .unwrap();
+        assert_eq!(station.2, "Service-0x0-old$");
+        assert_eq!(station.3, "resolved");
+        assert_eq!(
+            (station.4, station.5, station.6),
+            (0, 0, WINDOW_STATION_ALL_ACCESS as i64)
+        );
+        assert_eq!(station.7, vec![1, 1, 0, 0, 0, 0, 0, 5, 40, 0, 0, 0]);
+        assert_eq!(station.8, vec![1, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0]);
+        assert_eq!(station.9, vec![1, 1, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0]);
+        assert_eq!(station.10, vec![40; 32]);
+        assert_eq!(station.11, "pending");
+    }
+
+    #[test]
+    fn same_named_desktops_are_scoped_to_distinct_parent_stations() {
+        let journal = test_ace_journal();
+        let owner_sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0];
+        let group_sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0];
+        let trustee_sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 44, 0, 0, 0];
+        for (station, marker) in [("Service-0x0-a$", 0x11), ("Service-0x0-b$", 0x22)] {
+            let metadata = WindowObjectMetadata {
+                owner_sid: owner_sid.clone(),
+                group_sid: group_sid.clone(),
+                dacl_hash: [marker; 32],
+            };
+            persist_pending_ace(
+                &journal,
+                "desktop",
+                station,
+                "Default",
+                &trustee_sid,
+                DESKTOP_ALL_ACCESS,
+                &metadata,
+            )
+            .unwrap();
+        }
+        let first = journaled_ace_state(
+            &journal,
+            "desktop",
+            "Service-0x0-a$",
+            "Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+        )
+        .unwrap()
+        .unwrap();
+        let second = journaled_ace_state(
+            &journal,
+            "desktop",
+            "Service-0x0-b$",
+            "Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(first.3, vec![0x11; 32]);
+        assert_eq!(second.3, vec![0x22; 32]);
+        assert_eq!(
+            journal
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM window_object_ace_ownership",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn stale_station_scan_includes_resolved_desktop_parent_without_station_ace_row() {
+        let journal = test_ace_journal();
+        let metadata = WindowObjectMetadata {
+            owner_sid: vec![1u8, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0],
+            group_sid: vec![1u8, 1, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0],
+            dacl_hash: [0x33; 32],
+        };
+        let trustee_sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 44, 0, 0, 0];
+        persist_pending_ace(
+            &journal,
+            "desktop",
+            "Service-0x0-desktop-only$",
+            "Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+            &metadata,
+        )
+        .unwrap();
+        journal
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO window_object_ace_ownership(object_kind,object_name,parent_station_name,identity_state,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES('desktop','Default','','legacy_unresolved',0,0,?1,?2,?3,?4,?5,'pending')",
+                params![
+                    DESKTOP_ALL_ACCESS as i64,
+                    vec![1u8, 1, 0, 0, 0, 0, 0, 5, 45, 0, 0, 0],
+                    metadata.owner_sid,
+                    metadata.group_sid,
+                    metadata.dacl_hash.as_slice(),
+                ],
+            )
+            .unwrap();
+        let names = resolved_parent_station_names(&journal.lock().unwrap()).unwrap();
+        assert_eq!(names, vec!["Service-0x0-desktop-only$".to_string()]);
     }
 
     #[test]
@@ -9210,7 +9513,8 @@ mod tests {
         persist_pending_ace(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             &trustee_sid,
             DESKTOP_ALL_ACCESS,
             &metadata,
@@ -9220,7 +9524,8 @@ mod tests {
             journaled_ace_state(
                 &journal,
                 "desktop",
-                "WinSta0\\Default",
+                "WinSta0",
+                "Default",
                 &trustee_sid,
                 DESKTOP_ALL_ACCESS
             )
@@ -9235,7 +9540,8 @@ mod tests {
         set_ace_installed(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             &trustee_sid,
             DESKTOP_ALL_ACCESS,
         )
@@ -9244,7 +9550,8 @@ mod tests {
             journaled_ace_state(
                 &journal,
                 "desktop",
-                "WinSta0\\Default",
+                "WinSta0",
+                "Default",
                 &trustee_sid,
                 DESKTOP_ALL_ACCESS
             )
@@ -9282,7 +9589,8 @@ mod tests {
         persist_pending_ace(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             &trustee_sid,
             DESKTOP_ALL_ACCESS,
             &metadata,
@@ -9291,7 +9599,8 @@ mod tests {
         set_ace_installed(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             &trustee_sid,
             DESKTOP_ALL_ACCESS,
         )
@@ -9299,7 +9608,8 @@ mod tests {
         verify_dacl_is_baseline_plus_installed_aces(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             installed_dacl,
             &metadata,
         )
@@ -9312,7 +9622,8 @@ mod tests {
         assert!(verify_dacl_is_baseline_plus_installed_aces(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             modified_storage.as_mut_ptr().cast::<ACL>(),
             &metadata,
         )
@@ -9355,7 +9666,8 @@ mod tests {
         persist_pending_ace(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             &trustee_sid,
             DESKTOP_ALL_ACCESS,
             &metadata,
@@ -9363,18 +9675,15 @@ mod tests {
         .unwrap();
 
         verify_dacl_is_baseline_plus_installed_aces(
-            &journal,
-            "desktop",
-            "WinSta0\\Default",
-            changed,
-            &metadata,
+            &journal, "desktop", "WinSta0", "Default", changed, &metadata,
         )
         .unwrap();
         assert_eq!(
             journaled_ace_state(
                 &journal,
                 "desktop",
-                "WinSta0\\Default",
+                "WinSta0",
+                "Default",
                 &trustee_sid,
                 DESKTOP_ALL_ACCESS,
             )
@@ -9395,7 +9704,8 @@ mod tests {
         persist_pending_ace(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             &trustee_sid,
             DESKTOP_ALL_ACCESS,
             &metadata,
@@ -9403,17 +9713,14 @@ mod tests {
         .unwrap();
 
         verify_dacl_is_baseline_plus_installed_aces(
-            &journal,
-            "desktop",
-            "WinSta0\\Default",
-            baseline,
-            &metadata,
+            &journal, "desktop", "WinSta0", "Default", baseline, &metadata,
         )
         .unwrap();
         assert!(journaled_ace_state(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             &trustee_sid,
             DESKTOP_ALL_ACCESS,
         )
@@ -9440,7 +9747,8 @@ mod tests {
         persist_pending_ace(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             &trustee_sid,
             DESKTOP_ALL_ACCESS,
             &metadata,
@@ -9450,7 +9758,8 @@ mod tests {
         assert!(verify_dacl_is_baseline_plus_installed_aces(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             mismatched.as_mut_ptr().cast::<ACL>(),
             &metadata,
         )
@@ -9459,7 +9768,8 @@ mod tests {
             journaled_ace_state(
                 &journal,
                 "desktop",
-                "WinSta0\\Default",
+                "WinSta0",
+                "Default",
                 &trustee_sid,
                 DESKTOP_ALL_ACCESS
             )
@@ -9488,7 +9798,8 @@ mod tests {
         persist_pending_ace(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             &trustee_sid,
             DESKTOP_ALL_ACCESS,
             &metadata,
@@ -9498,7 +9809,8 @@ mod tests {
         assert!(verify_dacl_is_baseline_plus_installed_aces(
             &journal,
             "desktop",
-            "WinSta0\\Default",
+            "WinSta0",
+            "Default",
             duplicate.as_mut_ptr().cast::<ACL>(),
             &metadata,
         )
@@ -9507,7 +9819,8 @@ mod tests {
             journaled_ace_state(
                 &journal,
                 "desktop",
-                "WinSta0\\Default",
+                "WinSta0",
+                "Default",
                 &trustee_sid,
                 DESKTOP_ALL_ACCESS
             )
@@ -9519,7 +9832,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_v1_workload_database_migrates_to_v2_without_changing_records_or_receipts() {
+    fn valid_v1_workload_database_migrates_to_v3_without_changing_records_or_receipts() {
         let database = TestDatabase::new();
         let connection = Connection::open(&database.path).unwrap();
         connection
