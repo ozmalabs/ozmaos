@@ -1209,10 +1209,25 @@ struct WorkloadKeeperSid([u8; SECURITY_MAX_SID_SIZE as usize]);
 #[repr(C, align(4))]
 struct BuiltinUsersSid([u8; 16]);
 
+#[derive(Clone, Copy)]
+#[repr(C, align(4))]
+struct NtAuthorityRestrictedSid([u8; 12]);
+
 impl BuiltinUsersSid {
     const fn new() -> Self {
         // S-1-5-32-545 (BUILTIN\\Users).
         Self([1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0])
+    }
+
+    fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0.as_ptr().cast_mut().cast()
+    }
+}
+
+impl NtAuthorityRestrictedSid {
+    const fn new() -> Self {
+        // S-1-5-12 (NT AUTHORITY\\RESTRICTED).
+        Self([1, 1, 0, 0, 0, 0, 0, 5, 12, 0, 0, 0])
     }
 
     fn as_ptr(&self) -> *mut core::ffi::c_void {
@@ -1309,9 +1324,14 @@ impl RestrictedJobKeeperToken {
             return Err(BrokerFault::Denied);
         }
         let users_sid = BuiltinUsersSid::new();
+        let restricted_sid = NtAuthorityRestrictedSid::new();
         let attrs = [
             SID_AND_ATTRIBUTES {
                 Sid: users_sid.as_ptr(),
+                Attributes: 0,
+            },
+            SID_AND_ATTRIBUTES {
+                Sid: restricted_sid.as_ptr(),
                 Attributes: 0,
             },
             SID_AND_ATTRIBUTES {
@@ -10321,7 +10341,7 @@ mod tests {
     }
 
     #[test]
-    fn keeper_primary_token_has_users_and_private_keeper_restricting_sids() {
+    fn keeper_primary_token_has_proven_loader_and_private_keeper_restricting_sids() {
         if std::env::var_os("OZMAOS_SKIP_WINE_TOKEN_RESTRICTION_TESTS").is_some() {
             return;
         }
@@ -10335,11 +10355,16 @@ mod tests {
         assert!(has_expected_keeper_sid(keeper.token.0, &sid).unwrap());
         let groups = token_information(keeper.token.0, TokenRestrictedSids).unwrap();
         let raw = unsafe { &*groups.words.as_ptr().cast::<TOKEN_GROUPS>() };
-        assert_eq!(raw.GroupCount, 2);
+        assert_eq!(raw.GroupCount, 3);
         let users_sid = BuiltinUsersSid::new();
         assert!((0..raw.GroupCount as usize).any(|index| {
             let group = unsafe { raw.Groups.as_ptr().add(index).read_unaligned() };
             copied_sid(group.Sid).is_ok_and(|sid| sid.as_slice() == &users_sid.0)
+        }));
+        let restricted_sid = NtAuthorityRestrictedSid::new();
+        assert!((0..raw.GroupCount as usize).any(|index| {
+            let group = unsafe { raw.Groups.as_ptr().add(index).read_unaligned() };
+            copied_sid(group.Sid).is_ok_and(|sid| sid.as_slice() == &restricted_sid.0)
         }));
     }
 

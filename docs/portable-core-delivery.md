@@ -209,8 +209,12 @@ inheritance. The current increment adds BUILTIN Users to the keeper token's
 restricting SID list alongside the service-specific keeper SID. Earlier
 boundary evidence showed Users grants read/execute access to required system
 DLLs; Job Object and event DACLs still grant synchronization only to the
-private keeper SID. Native SCM must confirm readiness and control-right
-denials; 2C remains `in_progress`.
+private keeper SID. Run `49096781896` on `9a6fa7b` still exited
+`0xc0000022`, showing Users plus console inheritance was insufficient. The
+current increment adds NT AUTHORITY\\RESTRICTED, matching the previously
+successful Users+Restricted loader candidate while retaining the private
+keeper SID. Native SCM must confirm readiness, exact SID membership, and
+control-right denials; 2C remains `in_progress`.
 
 The helper starts runnable as soon as Windows creates it, after receiving only
 the explicit job-wait, release-wait, and readiness-event handles. Its private
