@@ -526,6 +526,7 @@ def validate(report: Any) -> None:
         != job_name
         or active_after is None
         or active_after.group(1) != "0"
+        or not marker_fields.startswith("object=present:")
         or active_before is None
         or int(active_before.group(1)) < 2
         or terminated is None

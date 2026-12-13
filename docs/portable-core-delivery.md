@@ -61,6 +61,23 @@ the fixture C cross-build, the Wine-supported workload suite, and report
 validator tests pass locally. Wine skips restricted-token runtime checks and
 does not establish native Job Object behavior.
 
+Run `49083313533` showed that startup reported a zero-member drain
+(`active_processes_before=0:terminated=false`) after the service had been
+terminated while both workload processes remained alive. The recovery path
+could not reopen the recorded named Job Object, but encoded that open failure
+as if it had opened an empty job. The current local change fails startup on
+`ERROR_FILE_NOT_FOUND`/`ERROR_PATH_NOT_FOUND`, preserves the active journal
+identity, and emits `object=present` only after opening the exact job. The
+recovery preflights every recorded job before terminating any workload, and
+the report validator rejects recovery without the presence marker. This closes
+the false success path; it does not yet preserve the named object through
+service death.
+A keeper would need an identity whose job DACL grants only synchronization
+access. A same-service-identity helper would inherit the service's broader job
+rights, so a sync-only handle alone is not an adequate boundary. Until a
+restricted keeper or separately supervised guardian preserves the object,
+hard-crash named-job recovery remains open and 2C stays `in_progress`.
+
 Hosted run `49076158723` passed its then-current lifecycle and report validator,
 but the retained trace showed `active_processes_before=0:terminated=false`.
 `KILL_ON_JOB_CLOSE` had already terminated the workload when the service

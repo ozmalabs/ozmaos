@@ -55,7 +55,7 @@ const MAX_STORAGE_CLAIM_BYTES: u64 = 1_u64 << 50;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeContext {
     Health,
-    App(AppSessionContext),
+    App(Box<AppSessionContext>),
 }
 
 /// Adapt a forced-kernel status policy that accepts authenticated app
@@ -989,10 +989,12 @@ impl RequestAuthorizer for RuntimeAuthorizer {
             return self
                 .sessions
                 .authorize(peer, request)
+                .map(Box::new)
                 .map(RuntimeContext::App);
         }
         self.sessions
             .authorize(peer, request)
+            .map(Box::new)
             .map(RuntimeContext::App)
     }
 }
@@ -2132,14 +2134,14 @@ mod tests {
     #[test]
     fn runtime_status_policy_is_app_scoped_and_profile_bound() {
         let policy = RuntimeStatusPolicy::new("org.ozma.indicators/1".into());
-        let app = RuntimeContext::App(AppSessionContext {
+        let app = RuntimeContext::App(Box::new(AppSessionContext {
             app_instance: "app@status-test".into(),
             session: "session-status-test".into(),
             owner: "user:status-test".into(),
             artifact_sha256: None,
             session_log_limits: None,
             settings: None,
-        });
+        }));
         assert_eq!(
             policy.granted_capabilities(&app),
             &[crate::manifest_policy::STATUS_READ_CAPABILITY.to_owned()]
@@ -2193,14 +2195,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir(&directory).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let context = RuntimeContext::App(AppSessionContext {
+        let context = RuntimeContext::App(Box::new(AppSessionContext {
             app_instance: "app@mesh".into(),
             session: "session-mesh".into(),
             owner: "tenant.app".into(),
             artifact_sha256: Some("aa".repeat(32)),
             session_log_limits: None,
             settings: None,
-        });
+        }));
         let mesh_request = request(
             Operation::MeshWorkloadSubmit,
             json!({
@@ -2330,7 +2332,7 @@ mod tests {
         let mut authorizer = RuntimeAuthorizer::new(peer.uid.wrapping_add(1), sessions);
         assert_eq!(
             authorizer.authorize(peer, &request(Operation::Health, Value::Null)),
-            Ok(RuntimeContext::App(context))
+            Ok(RuntimeContext::App(Box::new(context)))
         );
         assert_eq!(
             authorizer.authorize(peer, &request(Operation::Health, json!({"extra":true}))),
@@ -2373,7 +2375,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             authorizer.authorize(peer, &request),
-            Ok(RuntimeContext::App(context))
+            Ok(RuntimeContext::App(Box::new(context)))
         );
 
         authority.revoke_pid(peer.pid).unwrap();
@@ -2691,14 +2693,14 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let context = RuntimeContext::App(AppSessionContext {
+        let context = RuntimeContext::App(Box::new(AppSessionContext {
             app_instance: "dashboard.admission-deny".into(),
             session: "session-admission-deny".into(),
             owner: "user:admission-deny".into(),
             artifact_sha256: None,
             session_log_limits: None,
             settings: None,
-        });
+        }));
         let submit = request(
             Operation::WorkloadSubmit,
             json!({

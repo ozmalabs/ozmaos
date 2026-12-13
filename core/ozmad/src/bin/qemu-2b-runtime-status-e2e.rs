@@ -29,14 +29,14 @@ fn run() -> Result<(), String> {
             .map_err(|fault| format!("component load failed: {fault:?}"))?;
     let mut handler = ForcedKernelStatusBrokerService::with_source(policy, source, 30_000)
         .map_err(|fault| format!("handler construction failed: {fault:?}"))?;
-    let context = RuntimeContext::App(AppSessionContext {
+    let context = RuntimeContext::App(Box::new(AppSessionContext {
         app_instance: "dashboard-development-instance".into(),
         session: "dashboard-development-session".into(),
         owner: "development-host-authority-fixture".into(),
         artifact_sha256: Some("a".repeat(64)),
         session_log_limits: None,
         settings: None,
-    });
+    }));
     let request = BrokerRequest {
         protocol_version: PROTOCOL_VERSION,
         request_id: "qemu-2b-runtime-status".into(),

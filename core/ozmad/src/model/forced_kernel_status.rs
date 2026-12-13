@@ -522,8 +522,10 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
             5_000,
         )
         .map_err(|_| "construct runtime forced status service")?;
-    if runtime_forced.handle(&crate::broker_runtime::RuntimeContext::App(ctx), &request)
-        != Err(crate::broker::BrokerFault::BackendUnavailable)
+    if runtime_forced.handle(
+        &crate::broker_runtime::RuntimeContext::App(Box::new(ctx)),
+        &request,
+    ) != Err(crate::broker::BrokerFault::BackendUnavailable)
         || provider_calls.get() != 0
     {
         return Err("runtime forced handler adapter did not fail closed before provider");

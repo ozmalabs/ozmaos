@@ -45,7 +45,7 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, SetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_NO_TOKEN, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_NO_TOKEN, ERROR_PATH_NOT_FOUND, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows_sys::Win32::Security::Authorization::SE_WINDOW_OBJECT;
@@ -3307,6 +3307,7 @@ fn recover_named_workload_jobs(
     let drained_count = rows.len();
     let mut recovered = Vec::with_capacity(rows.len() + 1);
     let mut seen_names = BTreeSet::new();
+    let mut opened_jobs = Vec::with_capacity(rows.len());
     for (workload_id, stored_name) in &rows {
         let name = stored_name.as_deref().ok_or(BrokerFault::Unavailable)?;
         validate_workload_job_name(name)?;
@@ -3318,19 +3319,20 @@ fn recover_named_workload_jobs(
         let handle = unsafe { OpenJobObjectW(JOB_OBJECT_ALL_ACCESS_MASK, 0, wide.as_ptr()) };
         let Some(handle) = (!handle.is_null()).then_some(OwnedHandle(handle)) else {
             let error = unsafe { GetLastError() };
-            if error != ERROR_FILE_NOT_FOUND {
-                return Err(map_win32_error(error));
+            if error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND {
+                return Err(BrokerFault::Unavailable);
             }
-            recovered.push(format!(
-                "startup:workload-job:recovered:name={name}:workload={workload_id}:active_processes_before=0:terminated=false:active_processes_after=0"
-            ));
-            continue;
+            return Err(map_win32_error(error));
         };
         if let Some(root) = root {
             verify_recovered_job_security(handle.0, root)?;
             verify_restricted_token_cannot_open_job(name, root)?;
         }
         let before = job_active_processes(handle.0)?;
+        opened_jobs.push((workload_id.clone(), name.to_owned(), handle, before));
+    }
+
+    for (workload_id, name, handle, before) in opened_jobs {
         let terminated = before != 0;
         if terminated && unsafe { TerminateJobObject(handle.0, 1) } == 0 {
             return Err(last_error());
@@ -3346,7 +3348,7 @@ fn recover_named_workload_jobs(
             return Err(BrokerFault::Uncertain);
         }
         recovered.push(format!(
-            "startup:workload-job:recovered:name={name}:workload={workload_id}:active_processes_before={before}:terminated={terminated}:active_processes_after={after}"
+            "startup:workload-job:recovered:name={name}:workload={workload_id}:object=present:active_processes_before={before}:terminated={terminated}:active_processes_after={after}"
         ));
     }
 
@@ -11516,7 +11518,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_recovery_clears_exact_missing_job_as_lost() {
+    fn startup_missing_named_job_fails_closed_without_mutation() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(&format!(
@@ -11536,13 +11538,10 @@ mod tests {
             )
             .unwrap();
 
-        let markers = recover_named_workload_jobs(&mut connection, None).unwrap();
-
-        assert!(markers.iter().any(|marker| {
-            marker.contains("active_processes_before=0")
-                && marker.contains("terminated=false")
-                && marker.contains("active_processes_after=0")
-        }));
+        assert_eq!(
+            recover_named_workload_jobs(&mut connection, None).unwrap_err(),
+            BrokerFault::Unavailable
+        );
         let (observation, job_name): (String, Option<String>) = connection
             .query_row(
                 "SELECT observation,job_name FROM workload_records WHERE workload_id='crashed-active'",
@@ -11550,13 +11549,52 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
+        assert_eq!(observation, "active");
+        assert_eq!(job_name.as_deref(), Some(name.as_str()));
+    }
+
+    #[test]
+    fn startup_recovery_accepts_opened_empty_named_job() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "{}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,1); PRAGMA user_version={};",
+                WORKLOAD_META_SCHEMA,
+                WORKLOAD_RECORDS_SCHEMA,
+                WORKLOAD_RECEIPTS_SCHEMA,
+                WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                WORKLOAD_SQLITE_SCHEMA_VERSION,
+            ))
+            .unwrap();
+        let name = new_workload_job_name().unwrap();
+        let wide = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let job = unsafe { CreateJobObjectW(null(), wide.as_ptr()) };
+        assert!(!job.is_null());
+        connection
+            .execute(
+                "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name) VALUES('empty-active','owner','app','session',1,'native_process',?1,'running','active',NULL,NULL,?2)",
+                params!["a".repeat(64), name],
+            )
+            .unwrap();
+
+        let markers = recover_named_workload_jobs(&mut connection, None).unwrap();
+
+        assert!(markers.iter().any(|marker| {
+            marker.contains("object=present")
+                && marker.contains("active_processes_before=0")
+                && marker.contains("terminated=false")
+                && marker.contains("active_processes_after=0")
+        }));
+        let (observation, job_name): (String, Option<String>) = connection
+            .query_row(
+                "SELECT observation,job_name FROM workload_records WHERE workload_id='empty-active'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
         assert_eq!(observation, "lost");
         assert_eq!(job_name, None);
-        let second_startup = recover_named_workload_jobs(&mut connection, None).unwrap();
-        assert_eq!(
-            second_startup,
-            vec!["startup:workload-jobs:drained:count=0".to_owned()]
-        );
+        unsafe { CloseHandle(job) };
     }
 
     #[test]

@@ -70,7 +70,7 @@ CASES["crash_recovery"] = {
     "recovered_observation": "lost",
     "exact_submit_replay_did_not_relaunch": True,
     "startup_trace": [
-        f"startup:workload-job:recovered:name={JOB_NAME}:active_processes_before=2:terminated=true:active_processes_after=0",
+        f"startup:workload-job:recovered:name={JOB_NAME}:object=present:active_processes_before=2:terminated=true:active_processes_after=0",
         "startup:workload-jobs:drained:count=1",
         "startup:window-station:ace-journal=stale-object-absent:object=Service-0x0-1$",
     ],
@@ -372,6 +372,7 @@ class WindowsServiceReportTests(unittest.TestCase):
 
     def test_crash_recovery_requires_live_job_members_to_be_terminated(self) -> None:
         for fields in (
+            "object=missing:active_processes_before=2:terminated=true:active_processes_after=0",
             "active_processes_before=0:terminated=false:active_processes_after=0",
             "active_processes_before=1:terminated=true:active_processes_after=0",
             "active_processes_before=2:terminated=false:active_processes_after=0",
