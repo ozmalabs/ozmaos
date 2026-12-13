@@ -1438,6 +1438,7 @@ fn verify_provisioned_launch_root_acl(
 }
 
 fn sorted_acl_ace_bytes(acl: *mut ACL) -> Result<Vec<Vec<u8>>, BrokerFault> {
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
     if acl.is_null() || unsafe { IsValidAcl(acl) } == 0 {
         return Err(BrokerFault::Denied);
     }
@@ -1464,7 +1465,10 @@ fn sorted_acl_ace_bytes(acl: *mut ACL) -> Result<Vec<Vec<u8>>, BrokerFault> {
         }
         let header = unsafe { &*ace.cast::<ACE_HEADER>() };
         let size = usize::from(header.AceSize);
-        if size < size_of::<ACE_HEADER>() {
+        // Order is irrelevant only for the generated allow-only policy. Keep
+        // that premise enforced here so adding a deny ACE cannot silently make
+        // the sorted comparison accept a different access policy.
+        if header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8 || size < size_of::<ACE_HEADER>() {
             return Err(BrokerFault::Denied);
         }
         entries.push(unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), size).to_vec() });
@@ -11143,6 +11147,25 @@ mod tests {
             sorted_acl_ace_bytes(first).unwrap(),
             sorted_acl_ace_bytes(reversed).unwrap()
         );
+
+        let mut deny_storage = empty_test_acl();
+        let deny = deny_storage.as_mut_ptr().cast::<ACL>();
+        assert_ne!(
+            unsafe {
+                AddAccessAllowedAceEx(
+                    deny,
+                    ACL_REVISION,
+                    0,
+                    0x001f01ff,
+                    system_sid.as_ptr().cast_mut().cast(),
+                )
+            },
+            0
+        );
+        let mut deny_ace = null_mut();
+        assert_ne!(unsafe { GetAce(deny, 0, &mut deny_ace) }, 0);
+        unsafe { (*deny_ace.cast::<ACE_HEADER>()).AceType = 1 }; // ACCESS_DENIED_ACE_TYPE
+        assert_eq!(sorted_acl_ace_bytes(deny), Err(BrokerFault::Denied));
 
         let mut changed_storage = empty_test_acl();
         let changed = changed_storage.as_mut_ptr().cast::<ACL>();

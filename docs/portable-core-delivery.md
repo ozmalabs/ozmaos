@@ -1022,9 +1022,10 @@ verification: the protected DACL was valid and 124 bytes, but whole-ACL byte
 comparison rejected the returned representation. Report SHA-256
 `700e764ae1a23a960a6d89fd7b90d18e774054fc76c54ea624f1b7f17f8be282`. The
 current local verifier compares the exact ACE multiset independent of order;
-ACE bytes, access masks, SIDs and flags remain exact. A focused regression
-checks that only allow-ACE reordering is accepted. Native SCM confirmation is
-pending.
+ACE bytes, access masks, SIDs and flags remain exact, and the verifier rejects
+non-allow ACE types so a future deny policy cannot inherit this ordering rule.
+Focused regressions cover allow-ACE reordering, changed masks, and deny-ACE
+rejection. Native SCM confirmation is pending.
 Wine does not verify Windows ownership or SCM semantics. Keep 2C
 `in_progress` and qualification `none` pending the native rerun and broader
 provider matrix.
