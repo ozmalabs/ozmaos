@@ -1803,14 +1803,16 @@ WAL and SHM sidecars before SQLite and retains handles that omit delete sharing
 for the database lifetime. Its focused rename/replacement test passes under
 Wine, as do focused corrupt-database and workload-schema open tests. The
 malformed-journal workload test reaches its SQLite writes, then fails in Wine
-at the Job Object resource-limit step; native Windows validation is pending.
+at the Job Object resource-limit step; native Windows run `49177692996` passed
+that selector and all 198 Windows host tests.
 The guard blocks path replacement only after acquisition. It does not prevent
 in-place writes or close the pre-acquisition identity race. The new selector
 passes in native Windows run `49176628059`; that host job also had an unrelated
 pipe-listener drain timeout and SCM lifecycle `CreateWindowStationW` denial.
 The subsequent run `49177692996` on `93fa486` passed the native host-boundary,
 service-configuration, SCM lifecycle and report-validation steps, as well as
-the private WindowStation diagnostic and both Named Pipe smokes. Its SCM report
+the optional WindowStation diagnostic capture/report-validation steps and both
+Named Pipe smokes. Its SCM report
 validates locally with SHA-256
 `7afde1b9026d0f6f94e3ac6c5990b75aa51af558614c6b7686898932f016cef9`,
 `failure=null`, and `qualification=none`; its Core workflow remains in progress.
@@ -1819,6 +1821,16 @@ them by pathname: WAL may contain committed data needed for recovery; safe
 rollback needs identity-bound deletion while the SQLite handle is still held.
 SQLite checkpoint/close behavior with the retained handles needs broader native
 validation. Keep the WAL/SHM sidecar race open and qualification `none`.
+
+The next bounded 2C increment adds the v1-to-v2 Windows log database migration
+to the installed service test. The fixture creates a committed append receipt,
+stops the service, seeds the legacy schema while preserving that row, restarts
+the service, and requires the same signed-pipe append to replay with the
+original sequence and digest. The report validator checks the schema versions,
+receipt counts, replay, head, and changed service PID. The Windows GNU SCM test
+target compiles; 63 report-validator tests pass, and the existing provider
+migration selector passes under Wine. Native service-path validation is
+pending; qualification remains `none`.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
 

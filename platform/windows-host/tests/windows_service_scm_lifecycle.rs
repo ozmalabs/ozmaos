@@ -634,7 +634,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
 
         set_stage(&mut evidence, "stale_peer_authorization");
         let stale_peer_case = exercise_stale_peer_service_denial(fixture, first_pid)?;
-        first_pid = stale_peer_case["service_pid_after_catalog_restore"]
+        let stale_peer_restored_pid = stale_peer_case["service_pid_after_catalog_restore"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok())
             .ok_or("stale-peer service report omitted the restored service PID")?;
@@ -766,10 +766,71 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
 
         set_stage(&mut evidence, "pipe_windows_logs_append_quota_and_read");
         let log_append = json!({"stream":"stdout","payload":[111,107,49]});
+        let migration_request_id = request_id_for("ozma_log_append", &log_append)?;
         let log_receipt = pipe_request(&fixture.pipe_name, "ozma_log_append", log_append.clone())?;
         if log_receipt["sequence"] != 1 || log_receipt["replayed"] != false {
             return Err(format!("unexpected initial log receipt: {log_receipt}"));
         }
+        set_stage(&mut evidence, "seed_legacy_log_schema_v1");
+        let log_config: Value = serde_json::from_slice(
+            &fs::read(&fixture.config_path)
+                .map_err(|error| format!("read config for log migration fixture: {error}"))?,
+        )
+        .map_err(|error| format!("parse config for log migration fixture: {error}"))?;
+        let logs_database = PathBuf::from(
+            log_config["stores"]["logs_database"]
+                .as_str()
+                .ok_or("service config omitted stores.logs_database")?,
+        );
+        let migration_pid_before = query_status(&fixture.service_name)
+            .map_err(|error| format!("query service PID before log migration: {error}"))?
+            .process_id
+            .ok_or("service status omitted PID before log migration")?;
+        if migration_pid_before != stale_peer_restored_pid {
+            return Err(format!(
+                "log migration began in unexpected service process: current={migration_pid_before}, stale-peer-restore={stale_peer_restored_pid}"
+            ));
+        }
+        run_service_cli(fixture, "stop")?;
+        let seeded_log_schema = seed_log_schema_v1(&logs_database)?;
+        if seeded_log_schema.0 != 2
+            || seeded_log_schema.1 != 1
+            || seeded_log_schema.2 == 0
+            || seeded_log_schema.2 != seeded_log_schema.3
+        {
+            return Err(format!(
+                "unexpected legacy log schema seed: {seeded_log_schema:?}"
+            ));
+        }
+        set_stage(&mut evidence, "migrate_legacy_log_schema_v1");
+        run_service_cli(fixture, "start")?;
+        let migration_pid_after = wait_running(
+            &fixture.service_name,
+            Some(migration_pid_before),
+            Duration::from_secs(45),
+        )?;
+        let migrated_log_replay =
+            pipe_request(&fixture.pipe_name, "ozma_log_append", log_append.clone())?;
+        let migrated_log_head = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_head",
+            json!({"stream":"stdout"}),
+        )?;
+        let migrated_log_schema_version = query_log_schema_version(&logs_database)?;
+        let migrated_log_receipt_counts = query_log_receipt_counts(&logs_database)?;
+        if migrated_log_schema_version != 2
+            || migrated_log_replay["sequence"] != log_receipt["sequence"]
+            || migrated_log_replay["digest"] != log_receipt["digest"]
+            || migrated_log_replay["replayed"] != true
+            || migrated_log_head["latest_sequence"] != 1
+            || migrated_log_receipt_counts.0 != seeded_log_schema.2
+            || migrated_log_receipt_counts.1 != 0
+        {
+            return Err(format!(
+                "legacy log migration did not preserve and replay its receipt: version={migrated_log_schema_version}; replay={migrated_log_replay}; head={migrated_log_head}; receipt_counts={migrated_log_receipt_counts:?}"
+            ));
+        }
+        first_pid = migration_pid_after;
         let second_log_append = json!({"stream":"stdout","payload":[111,107,50]});
         let second_log_receipt =
             pipe_request(&fixture.pipe_name, "ozma_log_append", second_log_append)?;
@@ -1917,6 +1978,21 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "provider":"sqlite",
                 "durability":"service-restart",
                 "append":log_receipt,
+                "schema_migration":{
+                    "status":"passed",
+                    "schema_before_seed":seeded_log_schema.0,
+                    "schema_seeded":seeded_log_schema.1,
+                    "schema_after_startup":migrated_log_schema_version,
+                    "sequenced_table_absent_before_start":true,
+                    "legacy_receipts_before_seed":seeded_log_schema.2,
+                    "legacy_receipts_after_migration":migrated_log_receipt_counts.0,
+                    "sequenced_receipts_after_migration":migrated_log_receipt_counts.1,
+                    "request_id":migration_request_id,
+                    "replay":migrated_log_replay,
+                    "head":migrated_log_head,
+                    "service_pid_before":migration_pid_before,
+                    "service_pid_after":migration_pid_after
+                },
                 "quota_errors": {
                     "record_size":"resource_exhausted",
                     "byte_rate":"resource_exhausted",
@@ -4251,6 +4327,88 @@ fn query_ozmafs_effects(
 
 fn is_peer_authorization_transport_denial(error: &str) -> bool {
     error.contains("request write failed:") || error.contains("response header read failed:")
+}
+
+fn seed_log_schema_v1(database_path: &Path) -> Result<(i64, i64, u64, u64), String> {
+    let mut connection = Connection::open(database_path)
+        .map_err(|error| format!("open log database for v1 migration fixture: {error}"))?;
+    let version_before: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| format!("read log database schema before v1 fixture: {error}"))?;
+    let legacy_receipts_before: u64 = connection
+        .query_row("SELECT count(*) FROM log_receipts", [], |row| row.get(0))
+        .map_err(|error| format!("count log receipts before v1 fixture: {error}"))?;
+    let sequenced_table_exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_sequenced_receipts')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("check v2 log table before v1 fixture: {error}"))?;
+    let sequenced_receipts: u64 = connection
+        .query_row("SELECT count(*) FROM log_sequenced_receipts", [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| format!("count sequenced log receipts before v1 fixture: {error}"))?;
+    if version_before != 2
+        || legacy_receipts_before == 0
+        || !sequenced_table_exists
+        || sequenced_receipts != 0
+    {
+        return Err(format!(
+            "log database is not a v2 migration fixture: version={version_before}, legacy_receipts={legacy_receipts_before}, sequenced_table={sequenced_table_exists}, sequenced_receipts={sequenced_receipts}"
+        ));
+    }
+
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin log schema v1 fixture transaction: {error}"))?;
+    transaction
+        .execute_batch("DROP TABLE log_sequenced_receipts")
+        .map_err(|error| format!("drop v2 sequenced log table for v1 fixture: {error}"))?;
+    transaction
+        .pragma_update(None, "user_version", 1)
+        .map_err(|error| format!("set legacy log schema version: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("commit legacy log schema fixture: {error}"))?;
+
+    let version_seeded: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| format!("read seeded legacy log schema version: {error}"))?;
+    let legacy_receipts_after: u64 = connection
+        .query_row("SELECT count(*) FROM log_receipts", [], |row| row.get(0))
+        .map_err(|error| format!("count log receipts after v1 fixture: {error}"))?;
+    let sequenced_table_absent: bool = connection
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='log_sequenced_receipts')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("verify v1 log schema fixture: {error}"))?;
+    if version_seeded != 1
+        || legacy_receipts_after != legacy_receipts_before
+        || !sequenced_table_absent
+    {
+        return Err(format!(
+            "legacy log schema fixture did not preserve receipt rows: version={version_seeded}, receipts_before={legacy_receipts_before}, receipts_after={legacy_receipts_after}, sequenced_table_absent={sequenced_table_absent}"
+        ));
+    }
+    Ok((
+        version_before,
+        version_seeded,
+        legacy_receipts_before,
+        legacy_receipts_after,
+    ))
+}
+
+fn query_log_schema_version(database_path: &Path) -> Result<i64, String> {
+    let connection =
+        Connection::open_with_flags(database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("open log database to read schema version: {error}"))?;
+    connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| format!("read log database schema version: {error}"))
 }
 
 fn seed_legacy_log_receipt_cap(

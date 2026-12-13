@@ -39,6 +39,13 @@ REQUIRED_CASES = {
 SETUP_CASES = {"fixture_and_signed_catalog", "service_account_acl_setup"}
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+LOG_MIGRATION_REQUEST_ID = hashlib.sha256(
+    json.dumps(
+        ("ozma_log_append", {"payload": [111, 107, 49], "stream": "stdout"}),
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+).hexdigest()
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 SID_RE = re.compile(r"^S-1-([0-9]+)(?:-([0-9]+))+$", re.IGNORECASE)
 CANDIDATE_RESTRICTION_SIDS = {
@@ -1137,6 +1144,38 @@ def validate(report: Any) -> None:
         != logs_case.get("export_sha256")
     ):
         raise ValueError("pipe_windows_logs must prove native record/byte/rate quotas, drop reporting, export, and SQLite receipt recovery")
+    migration = logs_case.get("schema_migration")
+    migration_replay = migration.get("replay") if isinstance(migration, dict) else None
+    migration_service_pids = (
+        [migration.get("service_pid_before"), migration.get("service_pid_after")]
+        if isinstance(migration, dict)
+        else []
+    )
+    if (
+        not isinstance(migration, dict)
+        or migration.get("status") != "passed"
+        or migration.get("schema_before_seed") != 2
+        or migration.get("schema_seeded") != 1
+        or migration.get("schema_after_startup") != 2
+        or migration.get("sequenced_table_absent_before_start") is not True
+        or type(migration.get("legacy_receipts_before_seed")) is not int
+        or migration.get("legacy_receipts_before_seed", 0) < 1
+        or migration.get("legacy_receipts_after_migration")
+        != migration.get("legacy_receipts_before_seed")
+        or migration.get("sequenced_receipts_after_migration") != 0
+        or not isinstance(migration.get("request_id"), str)
+        or migration.get("request_id") != LOG_MIGRATION_REQUEST_ID
+        or not isinstance(migration_replay, dict)
+        or migration_replay.get("sequence") != 1
+        or migration_replay.get("replayed") is not True
+        or migration_replay.get("digest") != logs_case["append"].get("digest")
+        or migration.get("head") != {"latest_sequence": 1}
+        or any(type(pid) is not int for pid in migration_service_pids)
+        or len(set(migration_service_pids)) != 2
+    ):
+        raise ValueError(
+            "pipe_windows_logs schema_migration must prove service-startup migration and exact legacy receipt replay"
+        )
     cap_case = logs_case.get("legacy_receipt_cap_transition")
     cap_service_pids = (
         [

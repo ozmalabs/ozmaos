@@ -30,6 +30,13 @@ LOG_RECORDS = [
 LOG_NDJSON = "".join(
     json.dumps(record, separators=(",", ":")) + "\n" for record in LOG_RECORDS
 )
+LOG_MIGRATION_REQUEST_ID = hashlib.sha256(
+    json.dumps(
+        ("ozma_log_append", {"payload": [111, 107, 49], "stream": "stdout"}),
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+).hexdigest()
 CASES = {
     name: "passed"
     for name in VALIDATOR.REQUIRED_CASES
@@ -306,6 +313,25 @@ CASES["pipe_windows_logs"] = {
         "sequence": 1,
         "digest": hashlib.sha256(bytes([111, 107, 49])).hexdigest(),
         "replayed": False,
+    },
+    "schema_migration": {
+        "status": "passed",
+        "schema_before_seed": 2,
+        "schema_seeded": 1,
+        "schema_after_startup": 2,
+        "sequenced_table_absent_before_start": True,
+        "legacy_receipts_before_seed": 2,
+        "legacy_receipts_after_migration": 2,
+        "sequenced_receipts_after_migration": 0,
+        "request_id": LOG_MIGRATION_REQUEST_ID,
+        "replay": {
+            "sequence": 1,
+            "digest": hashlib.sha256(bytes([111, 107, 49])).hexdigest(),
+            "replayed": True,
+        },
+        "head": {"latest_sequence": 1},
+        "service_pid_before": 11,
+        "service_pid_after": 12,
     },
     "sequenced_head_before_append": {"latest_sequence": 3},
     "sequenced_append": {
@@ -1301,6 +1327,32 @@ class WindowsServiceReportTests(unittest.TestCase):
         value = report()
         value["cases"]["pipe_windows_logs"]["restart_replay"]["replayed"] = False
         with self.assertRaisesRegex(ValueError, "SQLite receipt recovery"):
+            VALIDATOR.validate(value)
+
+    def test_log_case_requires_service_startup_schema_migration_and_replay(self) -> None:
+        mutations = (
+            ("schema_after_startup", 1),
+            ("sequenced_table_absent_before_start", False),
+            ("legacy_receipts_after_migration", 0),
+            ("sequenced_receipts_after_migration", 1),
+            ("request_id", "not-a-request-id"),
+            ("service_pid_after", 11),
+        )
+        for field, invalid in mutations:
+            with self.subTest(field=field):
+                value = report()
+                value["cases"]["pipe_windows_logs"]["schema_migration"][field] = invalid
+                with self.assertRaisesRegex(
+                    ValueError, "schema_migration must prove service-startup migration"
+                ):
+                    VALIDATOR.validate(value)
+        value = report()
+        value["cases"]["pipe_windows_logs"]["schema_migration"]["replay"][
+            "replayed"
+        ] = False
+        with self.assertRaisesRegex(
+            ValueError, "schema_migration must prove service-startup migration"
+        ):
             VALIDATOR.validate(value)
 
     def test_log_case_requires_sequenced_append_replay_and_head(self) -> None:
