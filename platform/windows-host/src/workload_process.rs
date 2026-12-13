@@ -44,8 +44,8 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 #[cfg(debug_assertions)]
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, SetLastError, ERROR_NO_TOKEN, HANDLE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, SetLastError, ERROR_FILE_NOT_FOUND, ERROR_NO_TOKEN,
+    HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows_sys::Win32::Security::Authorization::SE_WINDOW_OBJECT;
@@ -3098,6 +3098,70 @@ pub struct WindowsWorkloadProcessManager {
     test_hooks: Arc<TestHooks>,
 }
 
+fn prune_absent_window_station_ace_rows(
+    connection: &mut Connection,
+) -> Result<Vec<(String, &'static str)>, BrokerFault> {
+    let mut statement = connection
+        .prepare(
+            "SELECT DISTINCT object_name FROM window_object_ace_ownership \
+             WHERE object_kind='window_station' ORDER BY object_name",
+        )
+        .map_err(map_journal_sqlite_error)?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(map_journal_sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_journal_sqlite_error)?;
+    drop(statement);
+
+    let mut outcomes = Vec::new();
+    for name in names {
+        let wide_name = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let station = unsafe { OpenWindowStationW(wide_name.as_ptr(), 0, READ_CONTROL) };
+        if !station.is_null() {
+            if unsafe { CloseWindowStation(station) } == 0 {
+                return Err(BrokerFault::Unavailable);
+            }
+            outcomes.push((name, "stale-object-live"));
+            continue;
+        }
+        if unsafe { GetLastError() } != ERROR_FILE_NOT_FOUND {
+            // Access denied and all other failures leave the row intact and
+            // stop startup because object liveness could not be established.
+            return Err(BrokerFault::Unavailable);
+        }
+
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_journal_sqlite_error)?;
+        let removed = transaction
+            .execute(
+                "DELETE FROM window_object_ace_ownership \
+                 WHERE object_kind='window_station' AND object_name=?1",
+                params![name],
+            )
+            .map_err(map_journal_sqlite_error)?;
+        transaction.commit().map_err(map_journal_sqlite_error)?;
+        if removed > 0 {
+            outcomes.push((name, "stale-object-absent"));
+        }
+    }
+    Ok(outcomes)
+}
+
+#[cfg(debug_assertions)]
+fn append_ace_journal_startup_trace(database_path: &Path, stage: &str) {
+    use std::io::Write;
+    let trace_path = database_path.with_extension("startup-trace");
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(trace_path)
+    {
+        let _ = writeln!(file, "{stage}");
+    }
+}
+
 impl WindowsWorkloadProcessManager {
     fn submit_trace(&self, stage: &str) {
         #[cfg(debug_assertions)]
@@ -3221,6 +3285,16 @@ impl WindowsWorkloadProcessManager {
         // still-live handles with a previous process's Lost workloads.
         let open_lock = acquire_workload_open_lock(path)?;
         let mut connection = open_workload_database(path)?;
+        let station_rows = prune_absent_window_station_ace_rows(&mut connection)?;
+        #[cfg(debug_assertions)]
+        for (name, outcome) in &station_rows {
+            append_ace_journal_startup_trace(
+                path,
+                &format!("startup:window-station:ace-journal={outcome}:object={name}"),
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = station_rows;
         let state = load_workload_state(&mut connection)?;
         Ok(Self {
             registry: Arc::new(registry),

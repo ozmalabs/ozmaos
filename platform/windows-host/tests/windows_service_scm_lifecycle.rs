@@ -888,13 +888,10 @@ fn create_fixture_with_ace_crash(
 }
 
 fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String> {
-    let expected_reconciliation = match phase {
-        "pending_persisted" => {
-            "process:create:window-station:ace-journal=reconciled-pending-absent"
-        }
-        "dacl_written" => "process:create:window-station:ace-journal=reconciled-pending-installed",
-        _ => return Err(format!("unsupported ACE journal crash phase: {phase}")),
-    };
+    if !matches!(phase, "pending_persisted" | "dacl_written") {
+        return Err(format!("unsupported ACE journal crash phase: {phase}"));
+    }
+    let expected_reconciliation = "startup:window-station:ace-journal=stale-object-absent";
     let mut fixture_slot = None;
     let mut fixture_metadata = Evidence::default();
     let result = (|| -> Result<Value, String> {
@@ -938,6 +935,8 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
                 "ACE journal crash hook `{phase}` did not retain `{pending_stage}`: {crash_trace:?}"
             ));
         }
+        let crashed_station = trace_object_after_marker(&crash_trace, pending_stage)
+            .ok_or_else(|| "pending ACE marker omitted its station object name".to_owned())?;
         let readback_stage = "process:create:window-station:ace-readback=passed";
         let mut crash_trace_markers = vec![pending_stage];
         if phase == "dacl_written" && crash_trace.contains(readback_stage) {
@@ -974,6 +973,15 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
             Some(pid_before),
             Duration::from_secs(45),
         )?;
+        let startup_trace = fs::read_to_string(fixture.root.join("state/workload.startup-trace"))
+            .map_err(|error| format!("read ACE recovery startup trace: {error}"))?;
+        let expected_startup_marker = format!("{expected_reconciliation}:object={crashed_station}");
+        if !startup_trace.contains(&expected_startup_marker) {
+            let startup_ace_events = relevant_ace_trace_lines(&startup_trace);
+            return Err(format!(
+                "ACE journal `{phase}` startup did not confirm the old station absent; expected `{expected_startup_marker}`; startup ACE events: {startup_ace_events:?}"
+            ));
+        }
         let submit = pipe_request_with_workload_trace(
             fixture,
             "ace_journal_submit_after_restart",
@@ -992,23 +1000,6 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
             "running",
             Duration::from_secs(30),
         )?;
-        let submit_trace_path = fixture.root.join("state/workload.submit-trace");
-        let submit_trace_bytes = fs::read(&submit_trace_path)
-            .map_err(|error| format!("read ACE recovery trace: {error}"))?;
-        let submit_trace = String::from_utf8_lossy(&submit_trace_bytes);
-        for marker in [pending_stage, expected_reconciliation] {
-            if !submit_trace.contains(marker) {
-                // Preserve the station identities and ACE events on both
-                // sides of the restart so a missing reconciliation marker
-                // can be distinguished from an object-name change.
-                let crash_ace_events = relevant_ace_trace_lines(&crash_trace);
-                let recovery_ace_events = relevant_ace_trace_lines(&submit_trace);
-                return Err(format!(
-                    "ACE journal `{phase}` recovery trace is missing `{marker}`; crash ACE events: {crash_ace_events:?}; full recovery ACE events: {recovery_ace_events:?}"
-                ));
-            }
-        }
-
         let stop = pipe_request(
             &fixture.pipe_name,
             "workload_stop",
@@ -1038,6 +1029,7 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
             "crash_request_error":crash_error,
             "crash_config_sha256":crash_config_sha256,
             "recovery_config_sha256":fixture_metadata.config_sha256,
+            "stale_station_name":crashed_station,
             "submit_after_restart":submit,
             "get_after_restart":running,
             "reconciliation_marker":expected_reconciliation,
@@ -1468,6 +1460,14 @@ fn relevant_ace_trace_lines(trace: &str) -> Vec<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+fn trace_object_after_marker(trace: &str, marker: &str) -> Option<String> {
+    trace
+        .lines()
+        .find(|line| line.contains(marker))?
+        .split_once(":object=")
+        .map(|(_, name)| name.to_owned())
 }
 
 fn wait_workload_phase(

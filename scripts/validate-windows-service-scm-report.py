@@ -426,10 +426,8 @@ def validate(report: Any) -> None:
     ace_recovery = cases["ace_journal_crash_recovery"]
     if not isinstance(ace_recovery, dict) or ace_recovery.get("status") != "passed":
         raise ValueError("ace_journal_crash_recovery must report passed")
-    for phase, reconciliation in (
-        ("pending_persisted", "reconciled-pending-absent"),
-        ("dacl_written", "reconciled-pending-installed"),
-    ):
+    reconciliation = "startup:window-station:ace-journal=stale-object-absent"
+    for phase in ("pending_persisted", "dacl_written"):
         case = cases.get(f"ace_journal_crash_{phase}")
         running_get = case.get("get_after_restart") if isinstance(case, dict) else None
         running_observation = (
@@ -458,20 +456,18 @@ def validate(report: Any) -> None:
             or not SHA256_RE.fullmatch(case["crash_config_sha256"])
             or not isinstance(case.get("recovery_config_sha256"), str)
             or not SHA256_RE.fullmatch(case["recovery_config_sha256"])
+            or not isinstance(case.get("stale_station_name"), str)
+            or not case["stale_station_name"]
             or not isinstance(case.get("submit_after_restart"), dict)
             or case["submit_after_restart"].get("workload_revision") != 1
             or not isinstance(running_observation, dict)
             or running_observation.get("phase") != "running"
-            or case.get("reconciliation_marker")
-            != f"process:create:window-station:ace-journal={reconciliation}"
+            or case.get("reconciliation_marker") != reconciliation
             or crash_markers != required_crash_markers
             or not isinstance(recovery_markers, list)
-            or recovery_markers.count(
-                f"process:create:window-station:ace-journal={reconciliation}"
-            )
-            != 1
+            or recovery_markers.count(reconciliation) != 1
         ):
-            raise ValueError(f"ACE journal crash case {phase} lacks restart and reconciliation evidence")
+            raise ValueError(f"ACE journal crash case {phase} lacks restart and stale-object cleanup evidence")
     window_objects = cases.get("window_object_lifecycle")
     if window_objects is not None:
         normal_stop = window_objects.get("normal_stop") if isinstance(window_objects, dict) else None

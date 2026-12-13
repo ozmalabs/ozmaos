@@ -45,10 +45,8 @@ CASES["window_object_lifecycle"] = {
         "trace": "stop:private-window-objects:release=passed:station=OzmaStation-1-2-3:desktop=OzmaDesktop-1-2-3:station_absent=true:desktop_absent=true",
     },
 }
-for phase, reconciliation in (
-    ("pending_persisted", "reconciled-pending-absent"),
-    ("dacl_written", "reconciled-pending-installed"),
-):
+for phase in ("pending_persisted", "dacl_written"):
+    reconciliation = "startup:window-station:ace-journal=stale-object-absent"
     CASES[f"ace_journal_crash_{phase}"] = {
         "status": "passed",
         "phase": phase,
@@ -58,9 +56,10 @@ for phase, reconciliation in (
         "crash_request_error": "pipe closed after service crash",
         "crash_config_sha256": HASH,
         "recovery_config_sha256": "c" * 64,
+        "stale_station_name": "Service-0x0-1$",
         "submit_after_restart": {"workload_revision": 1},
         "get_after_restart": {"observed": {"phase": "running"}},
-        "reconciliation_marker": f"process:create:window-station:ace-journal={reconciliation}",
+        "reconciliation_marker": reconciliation,
         "crash_trace_markers": (
             [
                 "process:create:window-station:ace-journal=pending",
@@ -69,9 +68,7 @@ for phase, reconciliation in (
             if phase == "dacl_written"
             else ["process:create:window-station:ace-journal=pending"]
         ),
-        "recovery_trace_markers": [
-            f"process:create:window-station:ace-journal={reconciliation}"
-        ],
+        "recovery_trace_markers": [reconciliation],
     }
 CASES["ace_journal_crash_recovery"] = {"status": "passed"}
 
@@ -204,7 +201,7 @@ class WindowsServiceReportTests(unittest.TestCase):
     def test_rejects_missing_ace_journal_reconciliation_marker(self) -> None:
         value = report()
         value["cases"]["ace_journal_crash_dacl_written"]["recovery_trace_markers"].remove(
-            "process:create:window-station:ace-journal=reconciled-pending-installed"
+            "startup:window-station:ace-journal=stale-object-absent"
         )
         with self.assertRaisesRegex(ValueError, "ACE journal crash case dacl_written"):
             VALIDATOR.validate(value)
