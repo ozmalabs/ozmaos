@@ -43,8 +43,11 @@ report SHA-256 is
 `c085e0e437ad8bf2ea4707fc36ba091dc58911fe99887ead5d8afa98c8408f09` and its
 qualification label is `none`. This resolves the observed live ACE cleanup
 failure for that hosted environment; 2C remains `in_progress` pending its full
-provider matrix, hard-crash named-job recovery, legacy migration coverage,
-other Windows editions, and remaining authority and durability claims.
+provider matrix, legacy migration coverage, other Windows editions, and
+remaining authority and durability claims. Hosted run `49098560941` later
+validated named-job preservation across service termination and startup drain
+on Windows Server 2025 Datacenter build 26100; this is development evidence for
+that runner, not qualification.
 
 The SCM harness now includes a composed 2C.1 stale-peer case. It signs a
 catalog entry with the current process ID but a creation time one tick newer,
@@ -85,14 +88,12 @@ as if it had opened an empty job. The current local change fails startup on
 `ERROR_FILE_NOT_FOUND`/`ERROR_PATH_NOT_FOUND`, preserves the active journal
 identity, and emits `object=present` only after opening the exact job. The
 recovery preflights every recorded job before terminating any workload, and
-the report validator rejects recovery without the presence marker. This closes
-the false success path; it does not yet preserve the named object through
-service death.
-A keeper would need an identity whose job DACL grants only synchronization
-access. A same-service-identity helper would inherit the service's broader job
-rights, so a sync-only handle alone is not an adequate boundary. Until a
-restricted keeper or separately supervised guardian preserves the object,
-hard-crash named-job recovery remains open and 2C stays `in_progress`.
+the report validator rejects recovery without the presence marker. At that
+checkpoint, this closed the false success path but did not yet preserve the
+named object through service death. A restricted helper was subsequently
+added; hosted run `49098560941` validated its service-crash preservation and
+startup drain, as recorded below. The separate keeper-crash cleanup case and
+the full 2C gate remain open.
 
 Hosted run `49076158723` passed its then-current lifecycle and report validator,
 but the retained trace showed `active_processes_before=0:terminated=false`.
@@ -315,29 +316,42 @@ The hard-crash test terminated the service and observed the workload descendant
 remain alive (`WaitForSingleObject(..., 0)` returned `WAIT_TIMEOUT`), then failed
 because the harness called `GetExitCodeProcess` on its `SYNCHRONIZE`-only handle.
 The restricted process DACL correctly denied that query with Win32 5. The local
-harness now uses the wait result alone to establish liveness. Startup drain and
-ACE reconciliation remain unverified until the native rerun completes.
+harness now uses the wait result alone to establish liveness. At that point,
+startup drain and ACE reconciliation remained unverified; hosted run
+`49098560941` later validated them as described below.
 
-The current local keeper increment adds a separate restricted helper process
+The keeper increment adds a separate restricted helper process
 that retains only Job Object synchronization, receives an explicit ready-event
 handshake, and waits on a service-owned release event. SQLite schema v5 adds a
 durable `preparing` and `release_pending` outbox: the preparation intent is
 written before job creation, successful Submit commits the job identity while
 clearing that intent, and Stop or startup recovery records release before
 clearing the active job identity. Startup preflights active and preparing jobs
-before draining, then signals and removes release intents. Windows GNU test
-target compilation, formatting, and `scripts/preflight.sh` pass locally; native
-keeper creation, hard-crash drain, and release behavior remain unverified.
-Graceful service shutdown now uses the same durable release path after each job
-is drained, so its keeper is signaled before runtime teardown. A focused journal
-test verifies that the job identity is cleared and release signal is issued;
-native helper exit and handle closure still require hosted Windows validation.
+before draining, then signals and removes release intents. Graceful service
+shutdown uses the same durable release path after each job is drained, so its
+keeper is signaled before runtime teardown. A focused journal test verifies
+that the job identity is cleared and release signal is issued.
+Hosted run `49098560941` on commit `17ec471` ran on Windows Server 2025
+Datacenter build 26100. Native host-boundary and service-configuration suites
+passed; the GUI-subsystem keeper reached readiness; and the SCM report passed
+`scripts/validate-windows-service-scm-report.py`. It records service termination
+with the root and descendant still alive, startup drain of the exact named job
+to zero before ACE reconciliation, then process exit and exact Submit replay
+without relaunch. Report SHA-256
+`b924b4609348577430d5c0e3e8fd8f2e81813034ee04b17999a5624642d7d51f`; service
+binary SHA-256
+`16f694b60fc97cb3bf974887f3a5175d9cf70d3117cdebb351cd2d04e6851457`; keeper
+binary SHA-256
+`0477f32353e2960261a6fceccdfc5c7919d5536927db44e50c492c589b782adc`. This is
+native development evidence for that runner, with `qualification=none`; it does
+not close 2C or establish behavior on other Windows versions.
 Hosted run `49088949295` failed before SCM crash recovery: the then-current
 workload synchronize-access assertion was too strict, and the hosted inherited
 token fixture returned `Unavailable` before descriptor validation. The current
 local revision restores the expected workload denial and validates recovery
-through the inherited service token without enabling test bypass. 2C remains
-`in_progress` pending a native rerun and the rest of the 2C.1–2C.7 matrix.
+through the inherited service token without enabling test bypass. The native
+rerun is recorded below; 2C remains `in_progress` pending the rest of the
+2C.1–2C.7 matrix.
 
 The Job Object now requires `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` in strict
 resource-policy readback. These are separate crash models: abrupt service exit
@@ -346,8 +360,11 @@ synchronization handle, so startup can observe and drain the exact job. If the
 keeper itself exits unexpectedly, its handle becomes the last reference and
 Windows must terminate every remaining job member. Normal release is signaled
 only after the workload is empty and durable state no longer references it.
-Native Windows evidence must verify both service-crash preservation and
-keeper-crash cleanup; Wine cannot establish either Job Object behavior.
+Hosted native Windows evidence verifies service-crash preservation and startup
+drain for run `49098560941` on Windows Server 2025 Datacenter build 26100.
+Keeper-crash cleanup remains unverified; Wine cannot establish either Job
+Object behavior. Keep 2C `in_progress` pending the full provider matrix and
+remaining service, authority, and durability requirements.
 
 Hosted run `49092802478` on `5e4c402` reached native Windows host-boundary
 tests, which failed four retained-job and keeper-token cases before service
@@ -398,8 +415,11 @@ readiness and the complete native SCM sequence passed: Submit/Get/Stop,
 restart/replay, hard-crash job recovery, shutdown drain, service removal, and
 ACE-journal crash reconciliation. The report validator rejected only the
 hard-crash marker field order (`workload` preceded `object=present`); that trace
-is corrected for the next run. The GUI sidecar digest is recorded in the SCM
-report. 2C remains `in_progress` until the corrected report validates.
+was corrected. Hosted run `49098560941` then passed the corrected report
+validator and recorded the GUI sidecar digest. The result is scoped to its
+Windows Server 2025 Datacenter build 26100 runner and has `qualification=none`;
+2C remains `in_progress` pending the remaining provider matrix and other open
+requirements.
 
 The GUI-subsystem keeper sidecar starts runnable as soon as Windows creates it,
 after receiving only the explicit job-wait, release-wait, and readiness-event
@@ -552,9 +572,21 @@ requires a new operation-20 append to return `ResourceExhausted` without
 growing the legacy receipt table, reads the stream head with operation 45,
 appends at that head with operation 44, restarts, and verifies exact v2 replay
 while the legacy table remains capped. Local Rust formatting, Windows GNU SCM
-harness compilation and report-validator tests pass. Hosted native SCM
-confirmation is pending; the rate-event deletion is test setup, not a
-user-facing reset policy. Keep 2C `in_progress`.
+harness compilation and all 53 report-validator tests pass. Hosted run
+`49135483109` on `71d658f` passed the native Windows host-boundary suite,
+service configuration, SCM lifecycle, and report validation on Windows Server
+2025 Datacenter build 26100. The report SHA-256 is
+`7b6f72d237ccd77d1b3215a8431fa3351c25490279f194a0e020326748abe8f6`; service
+binary SHA-256 is
+`2a6fd37c45c24e06a41264c74068aededb9d6e9608008529c1d70f7ed441b027`; keeper
+binary SHA-256 is
+`fde309dc3b9ed31a7bdc6fbed97e606222bb17375c364cb841edaabf73f5c7fb`. The
+report confirms operation 20 remains exhausted at 4,096 legacy receipts,
+operation 44 appends sequence 5 after operation 45 reads head 4, and exact
+replay survives another service restart. It records that the rolling rate
+window was expired by the stopped-service fixture reset; this is test setup,
+not a user-facing reset policy. Evidence is native development evidence for
+that runner with `qualification=none`; keep 2C `in_progress`.
 
 Hosted run `49102965887` on `bfeea9e` repeated the full native standard-user
 Windows host suite, service configuration, composed SCM lifecycle and report
