@@ -1021,11 +1021,13 @@ handle-based owner/DACL update and restores its prior token state. Native run
 verification: the protected DACL was valid and 124 bytes, but whole-ACL byte
 comparison rejected the returned representation. Report SHA-256
 `700e764ae1a23a960a6d89fd7b90d18e774054fc76c54ea624f1b7f17f8be282`. The
-current local verifier compares the exact ACE multiset independent of order;
-ACE bytes, access masks, SIDs and flags remain exact, and the verifier rejects
-non-allow ACE types so a future deny policy cannot inherit this ordering rule.
-Focused regressions cover allow-ACE reordering, changed masks, and deny-ACE
-rejection. Native SCM confirmation is pending.
+native run `49144958218` on `c9c6cf1` then showed the expected generic
+read/execute mask (`0xa0000000`) is returned as its Windows file-specific mask
+(`0x001200a9`). The current local verifier maps generic file rights before
+comparing the exact ACE multiset independent of order. It preserves SID,
+flags, ACE count and all other ACE bytes, and rejects non-allow ACE types.
+Focused regressions cover allow-ACE reordering, changed masks, deny-ACE
+rejection, and generic-to-specific mapping. Native SCM confirmation is pending.
 Wine does not verify Windows ownership or SCM semantics. Keep 2C
 `in_progress` and qualification `none` pending the native rerun and broader
 provider matrix.

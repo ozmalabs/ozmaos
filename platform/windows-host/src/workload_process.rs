@@ -1439,6 +1439,12 @@ fn verify_provisioned_launch_root_acl(
 
 fn sorted_acl_ace_bytes(acl: *mut ACL) -> Result<Vec<Vec<u8>>, BrokerFault> {
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    let file_mapping = GENERIC_MAPPING {
+        GenericRead: FILE_GENERIC_READ,
+        GenericWrite: FILE_GENERIC_WRITE,
+        GenericExecute: FILE_GENERIC_EXECUTE,
+        GenericAll: 0x001f01ff,
+    };
     if acl.is_null() || unsafe { IsValidAcl(acl) } == 0 {
         return Err(BrokerFault::Denied);
     }
@@ -1468,10 +1474,17 @@ fn sorted_acl_ace_bytes(acl: *mut ACL) -> Result<Vec<Vec<u8>>, BrokerFault> {
         // Order is irrelevant only for the generated allow-only policy. Keep
         // that premise enforced here so adding a deny ACE cannot silently make
         // the sorted comparison accept a different access policy.
-        if header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8 || size < size_of::<ACE_HEADER>() {
+        if header.AceType != ACCESS_ALLOWED_ACE_TYPE as u8
+            || size < std::mem::offset_of!(ACCESS_ALLOWED_ACE, Mask) + size_of::<u32>()
+        {
             return Err(BrokerFault::Denied);
         }
-        entries.push(unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), size).to_vec() });
+        let mut bytes = unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), size).to_vec() };
+        let normalized_ace = bytes.as_mut_ptr().cast::<ACCESS_ALLOWED_ACE>();
+        let mut mask = unsafe { (*normalized_ace).Mask };
+        unsafe { MapGenericMask(&mut mask, &file_mapping) };
+        unsafe { (*normalized_ace).Mask = mask };
+        entries.push(bytes);
     }
     entries.sort_unstable();
     Ok(entries)
@@ -11146,6 +11159,41 @@ mod tests {
         assert_eq!(
             sorted_acl_ace_bytes(first).unwrap(),
             sorted_acl_ace_bytes(reversed).unwrap()
+        );
+
+        // SDDL's generic read/execute ACE is mapped by Windows to the
+        // specific FILE_GENERIC_READ | FILE_GENERIC_EXECUTE mask at readback.
+        let mut generic_storage = empty_test_acl();
+        let generic = generic_storage.as_mut_ptr().cast::<ACL>();
+        assert_ne!(
+            unsafe {
+                AddAccessAllowedAceEx(
+                    generic,
+                    ACL_REVISION,
+                    0,
+                    0xa000_0000,
+                    system_sid.as_ptr().cast_mut().cast(),
+                )
+            },
+            0
+        );
+        let mut mapped_storage = empty_test_acl();
+        let mapped = mapped_storage.as_mut_ptr().cast::<ACL>();
+        assert_ne!(
+            unsafe {
+                AddAccessAllowedAceEx(
+                    mapped,
+                    ACL_REVISION,
+                    0,
+                    FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+                    system_sid.as_ptr().cast_mut().cast(),
+                )
+            },
+            0
+        );
+        assert_eq!(
+            sorted_acl_ace_bytes(generic).unwrap(),
+            sorted_acl_ace_bytes(mapped).unwrap()
         );
 
         let mut deny_storage = empty_test_acl();
