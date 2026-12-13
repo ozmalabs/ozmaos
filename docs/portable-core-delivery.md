@@ -135,6 +135,20 @@ count unchanged. Windows GNU host-test compilation passes and the focused
 `signed_named_pipe_file_entry_snapshot_resumes_after_sqlite_reopen` selector
 passes under Wine. This is simulated local development evidence; native hosted
 confirmation, the remaining 2C.6 matrix and power-loss durability remain open.
+Hosted run `49116689837` on `79736f0` subsequently passed the native
+`windows-latest` host-boundary suite, including this signed-route paging test,
+plus service configuration, SCM lifecycle and report validation. This is
+native development evidence for that runner, not qualification; physical
+power-loss durability and the remaining 2C.6 matrix stay open.
+
+Windows OzmaFS migration coverage now exercises both supported receipt schema
+predecessors: the layout before `payload_bytes` and the intermediate layout
+before `outcome`. The focused test opens each populated database and verifies
+receipt payload/accounting, committed defaults, revisions, heads and file-entry
+rows survive. Windows GNU host-test compilation passes and
+`ozmafs_open_migrates_supported_legacy_receipt_columns_without_data_loss`
+passes under Wine. This adds local simulated migration evidence; it does not
+close the remaining 2C.6 migration matrix or establish native durability.
 
 The current 2C.6 local path-replacement increment adds a lifetime Windows
 handle lease for each configured SQLite database used by Settings, OzmaFS,
