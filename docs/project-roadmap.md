@@ -1832,6 +1832,17 @@ target compiles; 63 report-validator tests pass, and the existing provider
 migration selector passes under Wine. Native service-path validation is
 pending; qualification remains `none`.
 
+Native run `49180318440` on `7c80cc3` did not execute the SCM lifecycle: the
+host suite timed out waiting three seconds for the pipe listener to return
+after its deliberately blocked worker was released. The same test had passed
+in run `49177692996`; the incomplete SCM report does not establish the migration
+case. The listener-drain test now retains its pre-release blocking assertion
+and allows ten seconds for post-release completion. The focused test passes
+under Wine in 3.07 seconds, the Windows GNU integration targets compile, 63
+report-validator tests pass, and `scripts/preflight.sh` passes. Native Windows
+suite and SCM lifecycle evidence remain required before accepting the
+migration slice; qualification remains `none`.
+
 ### 0B and 2C execution checkpoint (2026-12-12)
 
 The status broker now has static, simulated-development, and unavailable

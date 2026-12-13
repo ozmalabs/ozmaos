@@ -7032,7 +7032,7 @@ mod sqlite_private_settings_tests {
         gate.release();
         let submit_response = submit.join().unwrap();
         let accepted = server_done_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(10))
             .expect("listener did not return after the blocked worker drained");
         server.join().unwrap();
         assert_eq!(accepted, 1);
