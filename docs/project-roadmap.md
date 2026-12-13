@@ -1805,9 +1805,14 @@ Wine, as do focused corrupt-database and workload-schema open tests. The
 malformed-journal workload test reaches its SQLite writes, then fails in Wine
 at the Job Object resource-limit step; native Windows validation is pending.
 The guard blocks path replacement only after acquisition. It does not prevent
-in-place writes or close the pre-acquisition identity race. A failed open can
-leave sidecars created during acquisition, and SQLite checkpoint/close cleanup
-with the retained handles needs further validation. Keep the WAL/SHM sidecar
+in-place writes or close the pre-acquisition identity race. The new selector
+passes in native Windows run `49176628059`; the overall host job failed in the
+unrelated concurrent pipe-listener drain test, and SCM lifecycle later failed
+at `CreateWindowStationW` with Win32 error 5. A failed open can leave sidecars
+created during acquisition. Do not remove them by pathname: WAL may contain
+committed data needed for recovery; safe rollback needs identity-bound deletion
+while the SQLite handle is still held. SQLite checkpoint/close behavior with
+the retained handles needs broader native validation. Keep the WAL/SHM sidecar
 race open and qualification `none`.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
