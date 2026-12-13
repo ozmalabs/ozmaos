@@ -3198,6 +3198,62 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn ozmafs_open_rejects_foreign_key_orphan_without_mutation() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("foreign-key-orphan.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        provider
+            .seed_file_entry("alice", "/base/kept", "kept", b"old")
+            .unwrap();
+        drop(provider);
+
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 INSERT INTO heads(owner,item,revision) VALUES('alice','orphan',999);",
+            )
+            .unwrap();
+        drop(connection);
+
+        assert!(matches!(
+            SqliteFileEntryReadProvider::open(&database),
+            Err(PipeBrokerFault::Unavailable)
+        ));
+
+        let unchanged = Connection::open(&database).unwrap();
+        for (table, expected) in [
+            ("revisions", 1),
+            ("heads", 2),
+            ("file_entries", 1),
+            ("file_entry_changes", 1),
+        ] {
+            let count: u64 = unchanged
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, expected, "failed open changed {table} rows");
+        }
+        let orphan_revision: u64 = unchanged
+            .query_row(
+                "SELECT revision FROM heads WHERE owner='alice' AND item='orphan'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_revision, 999);
+        let kept_revision: u64 = unchanged
+            .query_row(
+                "SELECT revision FROM heads WHERE owner='alice' AND item='kept'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept_revision, 1);
+    }
+
+    #[test]
     fn ozmafs_open_migrates_supported_legacy_receipt_columns_without_data_loss() {
         for (fixture, receipt_columns, receipt_insert, expected_receipts) in [
             (

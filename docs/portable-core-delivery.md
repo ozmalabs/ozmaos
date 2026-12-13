@@ -1439,9 +1439,21 @@ The following local 2C.6 test fills the valid file-entry change feed to its
 65,536-row cap in one SQLite transaction, then attempts a new entry. It
 requires `ResourceExhausted` and, after reopen, unchanged revision, head,
 file-entry, and change counts with no overflow item. The focused test runs in
-0.59 seconds under Wine and Windows GNU compilation passes. Native confirmation
-is pending; this does not close the broader provider matrix or establish power
-loss durability.
+0.59 seconds under Wine and Windows GNU compilation passes. The native Windows
+host-boundary suite, service configuration, SCM lifecycle, and report
+validation in hosted run `49151254547` passed on Windows Server 2025 Datacenter
+build 26100 with this test included. The retained SCM report SHA-256 is
+`54edd247bd3726a93ff0960cc7b8794dc36338f9e7ca02b3ed0f318777656b86`; failure
+is null and qualification is `none`. The overall Core/QEMU workflow remains
+in progress. This does not close the broader provider matrix or establish
+power-loss durability.
+
+Another local 2C.6 integrity regression inserts an orphaned `heads` row into
+an otherwise valid database with foreign-key enforcement disabled. Reopen must
+fail closed, and a raw readback verifies the failed open preserved both the
+orphan and every baseline row count. The focused test and Windows GNU test
+compilation pass; native confirmation is pending. This exercises the provider's
+foreign-key corruption check but does not establish physical durability.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,
