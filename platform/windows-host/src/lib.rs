@@ -2934,6 +2934,10 @@ mod sqlite_private_settings_tests {
                 std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_AT", "seed_file_entry_after_entry");
                 let _ = provider.seed_file_entry("alice", "/crash/partial", "partial", b"new");
             }
+            "replace_file_entry" => {
+                std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_AT", "seed_file_entry_after_entry");
+                let _ = provider.seed_file_entry("alice", "/base/kept", "partial", b"new");
+            }
             "item_put" => {
                 std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_AT", "item_put_after_head");
                 let _ = provider.put("alice", "partial", "put-partial", 0, b"new");
@@ -2992,6 +2996,64 @@ mod sqlite_private_settings_tests {
             )
             .unwrap();
         assert_eq!(partial_revisions, 0, "crashed revision must not survive");
+    }
+
+    #[test]
+    fn interrupted_file_entry_replacement_restores_old_mapping_after_reopen() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("interrupted-replacement.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let baseline = provider
+            .seed_file_entry("alice", "/base/kept", "kept", b"old")
+            .unwrap();
+        drop(provider);
+
+        run_ozmafs_crash_child(&database, "replace_file_entry");
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert_eq!(reopened.lookup("alice", "/base/kept").unwrap(), baseline);
+        assert_eq!(
+            reopened.lookup("alice", "/crash/partial"),
+            Err(PipeBrokerFault::NotFound)
+        );
+        assert_eq!(reopened.get("alice", "kept", None).unwrap().bytes, b"old");
+        assert_eq!(
+            reopened.get("alice", "partial", None),
+            Err(PipeBrokerFault::NotFound)
+        );
+        let page = reopened.feed("alice", None, 8).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].path, "/base/kept");
+        assert_eq!(page.entries[0].item, "kept");
+        let connection = reopened.connection.lock().unwrap();
+        for (table, expected) in [
+            ("revisions", 1),
+            ("heads", 1),
+            ("file_entries", 1),
+            ("file_entry_changes", 1),
+            ("receipts", 0),
+        ] {
+            let count: u64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                count, expected,
+                "replacement changed recovered {table} rows"
+            );
+        }
+        let partial_revisions: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM revisions WHERE owner='alice' AND item='partial'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            partial_revisions, 0,
+            "replacement revision must not survive"
+        );
     }
 
     #[test]

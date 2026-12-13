@@ -1417,6 +1417,16 @@ Server 2025 Datacenter build 26100. The retained SCM report SHA-256 is
 qualification remains `none`, and the workflow's Core/QEMU job is still
 running.
 
+The next local 2C.6 crash-cut test replaces an existing file-entry path, then
+terminates the child after the old row is deleted and the replacement row is
+inserted but before the transaction commits. On reopen it requires the original
+path-to-item mapping and bytes, baseline revision/head/file/change counts, and
+feed entry to survive, with no replacement revision. The new focused test and
+the existing interrupted-insert case pass under Wine; Windows GNU test
+compilation passes. Native confirmation is pending, so this adds process-crash
+model coverage but does not close the full provider matrix or establish power
+loss durability.
+
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,
 explicit pipe DACL, and Core listener. Service control has bounded start/stop,
