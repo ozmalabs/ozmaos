@@ -19,6 +19,7 @@ REQUIRED_CASES = {
     "pipe_settings_and_ozmafs_put",
     "pipe_windows_logs",
     "workload_submit_running",
+    "workload_resource_limits",
     "workload_overlap_lifecycle",
     "workload_recovery_lost_stop",
     "restart_and_durable_replay",
@@ -426,6 +427,41 @@ def validate(report: Any) -> None:
         or overlap_stop.get("surviving_workload_observation") != "running"
     ):
         raise ValueError("workload_overlap_lifecycle must prove one workload stopped while the other remained running")
+    resource_limits = cases["workload_resource_limits"]
+    if (
+        not isinstance(resource_limits, dict)
+        or resource_limits.get("authorized_artifact_sha256") != report.get("launch_artifact_sha256")
+        or not isinstance(resource_limits.get("restricted_config_sha256"), str)
+        or not SHA256_RE.fullmatch(resource_limits["restricted_config_sha256"])
+        or not isinstance(resource_limits.get("restored_config_sha256"), str)
+        or not SHA256_RE.fullmatch(resource_limits["restored_config_sha256"])
+        or resource_limits.get("restored_config_sha256") != report.get("config_sha256")
+        or any(type(resource_limits.get(field)) is not int for field in (
+            "service_pid_before", "service_pid_limited", "service_pid_restored"
+        ))
+        or len({
+            resource_limits["service_pid_before"],
+            resource_limits["service_pid_limited"],
+            resource_limits["service_pid_restored"],
+        }) != 3
+        or resource_limits.get("submit_store_revision") != 7
+        or resource_limits.get("submit_workload_revision") != 1
+        or resource_limits.get("configured_readback_marker") != (
+            "job:resource-limits:readback:cpu_rate_basis_points=10000:"
+            "job_memory_limit_bytes=67108864:active_process_limit=1:verified=true"
+        )
+        or resource_limits.get("process_limit_exit_marker") != "get:process-exit:code=0xe2000718"
+        or resource_limits.get("observed") != "lost"
+        or resource_limits.get("error") != "ERROR_NOT_ENOUGH_QUOTA"
+        or resource_limits.get("root_exited") is not True
+        or resource_limits.get("descendant_created") is not False
+        or resource_limits.get("stop_workload_revision") != 2
+        or resource_limits.get("stop_store_revision") != 8
+        or resource_limits.get("restored_active_process_limit") != 2
+    ):
+        raise ValueError(
+            "workload_resource_limits must prove exact native Job Object readback, process-limit denial, cleanup, and restored fixture policy"
+        )
     logs_case = cases["pipe_windows_logs"]
     if (
         not isinstance(logs_case, dict)

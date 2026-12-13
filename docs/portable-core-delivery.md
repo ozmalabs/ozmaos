@@ -331,6 +331,21 @@ the exported NDJSON content and matching digest, and exact receipt replay
 after service restart. SQLite path replacement, receipt-cap operations and
 physical power-loss durability remain open; keep 2C.4 and 2C `in_progress`.
 
+Hosted run `49102965887` on `bfeea9e` repeated the full native standard-user
+Windows host suite, service configuration, composed SCM lifecycle and report
+validation on Windows Server 2025 Datacenter build 26100. The retained SCM
+report SHA-256 is
+`2ca586083d71a5394328c7748b15c4ec15f857b71bf838500b3b04487c1dd079`; service
+binary SHA-256 is
+`933daa2be191f4fbc02c804d8052ec62fa6b3ad267efaecae66dd5f4b54cc340`; keeper
+binary SHA-256 is
+`2c38abde612c1ac9f399a124fc7157c65ccb4a81c0beb6e1c6fff31ebddb67da`. The
+report validates and confirms the three typed log quota errors, persisted
+drops, exact export digest, and receipt replay after service restart. The
+workflow's Rust Core job is still running. The evidence applies to the recorded
+runner and is native development evidence; receipt-cap lifecycle, SQLite path
+replacement, power-loss durability and full 2C closure remain open.
+
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact
 transport tests separate. Dashboard fixture evidence cannot qualify production
@@ -403,10 +418,18 @@ budget; only bounds and invalid-policy denial run under Wine because Wine lacks
 the CPU Job Object API. Hosted run `49101426276` passed the full host test
 harness under a temporary standard account on Windows Server 2025 Datacenter
 build 26100, including those native enforcement tests. This is provider-level
-native development evidence; the SCM workload fixture still needs to record
-the effective limit checks in its composed authorized route. Job memory limit
-is commit charge, not RSS or physical resident memory. Production launcher
-authority remains open, so 2C.5 is still in progress.
+native development evidence. The current local revision adds the composed
+authorized route case: it temporarily changes only the signed fixture mapping
+to an active-process limit of one, checks Job Object policy readback on Submit,
+verifies the fixture child receives `ERROR_NOT_ENOUGH_QUOTA`, confirms the
+workload is observed Lost and cleaned up, then restores the normal limit of two
+before shutdown coverage. The SCM report validator requires the exact limits,
+denial, cleanup and restored policy. Its suite passes 46/46; Windows GNU
+lifecycle and host test targets compile, the service binary checks, and
+repository preflight passes. Native SCM execution for this composed case is
+pending. Job memory limit is commit charge, not RSS or physical resident
+memory. Production launcher authority remains open, so 2C.5 is still in
+progress.
 
 The current 2C.5 launch-authority increment adds a configured `TrustedLaunchRoot`
 and fails closed when a registry has no root. It accepts only an unprivileged

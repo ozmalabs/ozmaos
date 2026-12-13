@@ -258,6 +258,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "workload_submit_running",
         "workload_overlap_lifecycle",
         "workload_recovery_lost_stop",
+        "workload_resource_limits",
         "restart_and_durable_replay",
         "crash_recovery",
         "ace_journal_crash_recovery",
@@ -1043,18 +1044,136 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             }),
         );
 
+        set_stage(&mut evidence, "workload_resource_limits");
+        let initial_service_pid = query_status(&fixture.service_name)
+            .map_err(|error| {
+                format!("query service status before resource-limit restart: {error}")
+            })?
+            .process_id
+            .ok_or("service status omitted PID before resource-limit restart")?;
+        let restricted_config_sha256 = set_fixture_active_process_limit(fixture, 1)?;
+        let submit_trace_path = fixture.root.join("state/workload.submit-trace");
+        let get_trace_path = fixture.root.join("state/workload.get-trace");
+        let _ = fs::remove_file(&submit_trace_path);
+        let _ = fs::remove_file(&get_trace_path);
+        run_service_cli(fixture, "restart")?;
+        let limited_service_pid = wait_running(
+            &fixture.service_name,
+            Some(initial_service_pid),
+            Duration::from_secs(45),
+        )?;
+        let limited_submit = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            json!({
+                "workload_id":"lifecycle-process-limit",
+                "expected_store_revision":6,
+                "backend":"native_process",
+                "artifact_digest":fixture.artifact_sha256
+            }),
+        )?;
+        if limited_submit["store_revision"] != 7 || limited_submit["workload_revision"] != 1 {
+            return Err(format!(
+                "unexpected process-limit WorkloadSubmit receipt: {limited_submit}"
+            ));
+        }
+        let limited_lost = wait_workload_phase(
+            &fixture.pipe_name,
+            "lifecycle-process-limit",
+            "running",
+            "lost",
+            Duration::from_secs(30),
+        )?;
+        let limited_submit_trace = fs::read_to_string(&submit_trace_path)
+            .map_err(|error| format!("read process-limit Submit trace: {error}"))?;
+        let configured_readback_marker =
+            "job:resource-limits:readback:cpu_rate_basis_points=10000:job_memory_limit_bytes=67108864:active_process_limit=1:verified=true";
+        if !limited_submit_trace
+            .lines()
+            .any(|line| line == configured_readback_marker)
+        {
+            return Err(format!(
+                "authorized Submit omitted exact native Job Object readback marker `{configured_readback_marker}`: {limited_submit_trace:?}"
+            ));
+        }
+        let process_limit_exit_marker = "get:process-exit:code=0xe2000718";
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let root_pid = trace_u32_after_marker(&limited_submit_trace, "process:create:ready:pid=")
+            .ok_or_else(|| {
+            format!("process-limit root PID missing: {limited_submit_trace:?}")
+        })?;
+        let root_process = open_process_for_wait(root_pid, "open process-limit workload root")?;
+        wait_for_process_exit(
+            root_process.0,
+            deadline.saturating_duration_since(Instant::now()),
+            "process-limit workload root",
+        )?;
+        let get_trace = fs::read_to_string(&get_trace_path)
+            .map_err(|error| format!("read process-limit Get trace: {error}"))?;
+        if !get_trace
+            .lines()
+            .any(|line| line == process_limit_exit_marker)
+            || limited_lost["observed"]["phase"] != "lost"
+            || limited_lost["observed"]["failure"] != "process_exited"
+        {
+            return Err(format!(
+                "process limit did not deny the fixture child with ERROR_NOT_ENOUGH_QUOTA and report Lost: get={limited_lost}; trace={get_trace:?}"
+            ));
+        }
+        let limited_stop = pipe_request(
+            &fixture.pipe_name,
+            "workload_stop",
+            json!({"workload_id":"lifecycle-process-limit","expected_workload_revision":1}),
+        )?;
+        if limited_stop["store_revision"] != 8 || limited_stop["workload_revision"] != 2 {
+            return Err(format!(
+                "process-limit workload cleanup did not commit Stop: {limited_stop}"
+            ));
+        }
+        let restored_config_sha256 = set_fixture_active_process_limit(fixture, 2)?;
+        evidence.config_sha256 = Some(restored_config_sha256.clone());
+        run_service_cli(fixture, "restart")?;
+        let restored_service_pid = wait_running(
+            &fixture.service_name,
+            Some(limited_service_pid),
+            Duration::from_secs(45),
+        )?;
+        evidence.cases.insert(
+            "workload_resource_limits".into(),
+            json!({
+                "status":"passed",
+                "authorized_artifact_sha256":fixture.artifact_sha256,
+                "restricted_config_sha256":restricted_config_sha256,
+                "restored_config_sha256":restored_config_sha256,
+                "service_pid_before":initial_service_pid,
+                "service_pid_limited":limited_service_pid,
+                "service_pid_restored":restored_service_pid,
+                "submit_store_revision":limited_submit["store_revision"],
+                "submit_workload_revision":limited_submit["workload_revision"],
+                "configured_readback_marker":configured_readback_marker,
+                "process_limit_exit_marker":process_limit_exit_marker,
+                "observed":"lost",
+                "error":"ERROR_NOT_ENOUGH_QUOTA",
+                "root_exited":true,
+                "descendant_created":false,
+                "stop_workload_revision":limited_stop["workload_revision"],
+                "stop_store_revision":limited_stop["store_revision"],
+                "restored_active_process_limit":2
+            }),
+        );
+
         set_stage(&mut evidence, "shutdown_drain_active_workload");
         let drain_submit = pipe_request(
             &fixture.pipe_name,
             "workload_submit",
             json!({
                 "workload_id":"lifecycle-shutdown-drain",
-                "expected_store_revision":6,
+                "expected_store_revision":8,
                 "backend":"native_process",
                 "artifact_digest":fixture.artifact_sha256
             }),
         )?;
-        if drain_submit["store_revision"] != 7 || drain_submit["workload_revision"] != 1 {
+        if drain_submit["store_revision"] != 9 || drain_submit["workload_revision"] != 1 {
             return Err(format!(
                 "unexpected shutdown-drain Submit receipt: {drain_submit}"
             ));
@@ -1664,6 +1783,26 @@ fn build_workload_fixture(control_dir: &Path, launch_root: &Path) -> Result<Path
         ));
     }
     Ok(image)
+}
+
+fn set_fixture_active_process_limit(fixture: &Fixture, limit: u32) -> Result<String, String> {
+    let mut config: Value = serde_json::from_slice(
+        &fs::read(&fixture.config_path)
+            .map_err(|error| format!("read service config for process-limit fixture: {error}"))?,
+    )
+    .map_err(|error| format!("parse service config for process-limit fixture: {error}"))?;
+    let launches = config["launches"]
+        .as_array_mut()
+        .ok_or("service config launches must be an array")?;
+    let launch = launches
+        .iter_mut()
+        .find(|launch| launch["artifact_sha256"] == fixture.artifact_sha256)
+        .ok_or("service config omitted the authorized workload artifact")?;
+    launch["resources"]["active_process_limit"] = json!(limit);
+    let encoded = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
+    fs::write(&fixture.config_path, &encoded)
+        .map_err(|error| format!("write process-limit service config: {error}"))?;
+    Ok(hex(&Sha256::digest(&encoded)))
 }
 
 fn apply_service_acl(fixture: &Fixture) -> Result<String, String> {

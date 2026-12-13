@@ -70,6 +70,29 @@ CASES["workload_overlap_lifecycle"] = {
         "surviving_workload_observation": "running",
     },
 }
+CASES["workload_resource_limits"] = {
+    "status": "passed",
+    "authorized_artifact_sha256": HASH,
+    "restricted_config_sha256": "d" * 64,
+    "restored_config_sha256": HASH,
+    "service_pid_before": 10,
+    "service_pid_limited": 11,
+    "service_pid_restored": 12,
+    "submit_store_revision": 7,
+    "submit_workload_revision": 1,
+    "configured_readback_marker": (
+        "job:resource-limits:readback:cpu_rate_basis_points=10000:"
+        "job_memory_limit_bytes=67108864:active_process_limit=1:verified=true"
+    ),
+    "process_limit_exit_marker": "get:process-exit:code=0xe2000718",
+    "observed": "lost",
+    "error": "ERROR_NOT_ENOUGH_QUOTA",
+    "root_exited": True,
+    "descendant_created": False,
+    "stop_workload_revision": 2,
+    "stop_store_revision": 8,
+    "restored_active_process_limit": 2,
+}
 CASES["service_stop_workload_drain"] = {
     "status": "passed",
     "workload_id": "lifecycle-shutdown-drain",
@@ -291,6 +314,28 @@ class WindowsServiceReportTests(unittest.TestCase):
         value["cases"]["service_stop_workload_drain"]["baseline_acl_preserved"] = False
         with self.assertRaisesRegex(ValueError, "service_stop_workload_drain"):
             VALIDATOR.validate(value)
+
+    def test_rejects_resource_limit_case_without_exact_native_readback(self) -> None:
+        value = report()
+        value["cases"]["workload_resource_limits"]["configured_readback_marker"] = (
+            "job:resource-limits:ready"
+        )
+        with self.assertRaisesRegex(ValueError, "workload_resource_limits must prove"):
+            VALIDATOR.validate(value)
+
+    def test_rejects_resource_limit_case_without_enforced_cap_or_cleanup(self) -> None:
+        for field, bad_value in (
+            ("process_limit_exit_marker", "get:process-exit:code=0x00000000"),
+            ("root_exited", False),
+            ("descendant_created", True),
+            ("stop_workload_revision", 1),
+            ("restored_active_process_limit", 1),
+        ):
+            with self.subTest(field=field):
+                value = report()
+                value["cases"]["workload_resource_limits"][field] = bad_value
+                with self.assertRaisesRegex(ValueError, "workload_resource_limits must prove"):
+                    VALIDATOR.validate(value)
 
     def test_rejects_missing_ace_journal_reconciliation_marker(self) -> None:
         value = report()

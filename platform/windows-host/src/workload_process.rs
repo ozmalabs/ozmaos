@@ -7233,6 +7233,13 @@ fn create_contained_suspended(
         observe(&format!("job:resource-limits:error:{error:?}"));
         return Err(error);
     }
+    let limits_verified = !wine_fixture;
+    observe(&format!(
+        "job:resource-limits:readback:cpu_rate_basis_points={}:job_memory_limit_bytes={}:active_process_limit={}:verified={limits_verified}",
+        launch.resource_limits.cpu_rate_basis_points,
+        launch.resource_limits.job_memory_limit_bytes,
+        launch.resource_limits.active_process_limit,
+    ));
     observe("job:resource-limits:ready");
 
     let image: Vec<u16> = launch
