@@ -3805,11 +3805,12 @@ mod sqlite_private_settings_tests {
         true
     }
 
-    fn grant_everyone_write(path: &Path) {
-        let sddl: Vec<u16> = "D:P(A;OICI;FA;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+    fn grant_group_write(path: &Path, group_sid_alias: &str) {
+        let sddl: Vec<u16> =
+            format!("D:P(A;OICI;FA;;;{group_sid_alias})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect();
         let mut descriptor = null_mut();
         assert_ne!(
             unsafe {
@@ -7161,7 +7162,7 @@ mod sqlite_private_settings_tests {
         );
 
         // A direct Everyone write grant remains rejected on the parent.
-        grant_everyone_write(directory.path());
+        grant_group_write(directory.path(), "WD");
         assert_eq!(
             validate_windows_object_security(directory.path(), &service_sid, true),
             Err(PrivateSettingsBackendError::Denied),
@@ -7261,7 +7262,7 @@ mod sqlite_private_settings_tests {
     #[test]
     fn settings_path_rejects_directory_acl_granting_untrusted_write() {
         let directory = TestDirectory::new();
-        grant_everyone_write(directory.path());
+        grant_group_write(directory.path(), "WD");
         let database = directory.path().join("settings.sqlite");
         assert_eq!(
             validate_settings_database_path(&database, true),
@@ -7270,11 +7271,31 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn settings_path_rejects_builtin_users_write_ace() {
+        let directory = TestDirectory::new();
+        grant_group_write(directory.path(), "S-1-5-32-545");
+        let acl = settings_object_acl_diagnostic(directory.path());
+        if !acl.contains("SID=S-1-5-32-545") {
+            eprintln!("ACL provider did not materialize BUILTIN\\Users ACE; native Windows check required");
+            return;
+        }
+        let database = directory.path().join("settings.sqlite");
+        assert_eq!(
+            validate_settings_database_path(&database, true),
+            Err(PrivateSettingsBackendError::Denied),
+            "BUILTIN\\Users write access must be rejected: {}",
+            acl
+        );
+    }
+
+    #[test]
     fn settings_path_owner_policy_rejects_untrusted_owner_sid() {
         let service_sid = process_user_sid(unsafe { GetCurrentProcess() }).unwrap();
         let everyone_sid = [1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        let built_in_users_sid = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0];
         assert!(trusted_settings_owner(&service_sid, &service_sid));
         assert!(!trusted_settings_owner(&everyone_sid, &service_sid));
+        assert!(!trusted_settings_owner(&built_in_users_sid, &service_sid));
         let directory = TestDirectory::new();
         assert_eq!(
             validate_windows_object_security(directory.path(), &everyone_sid, true),
