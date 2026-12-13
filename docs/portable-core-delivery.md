@@ -1463,20 +1463,23 @@ and report validation check complete records, including entry IDs, feed kind,
 revision, and replacement metadata; mutation tests reject missing or altered
 fields. The validator requires the service PID to change and checks cursor
 watermarks and terminal pages. Windows GNU SCM harness compilation and 58
-validator tests pass locally. Native validation of this new case is pending. Native run
-`49151834405` on `9a94af3` separately confirms the orphaned-row reopen test
-passed in the host-boundary suite on Windows Server 2025 Datacenter build
-26100; its SCM artifact predates this case and has SHA-256
-`7503b4d28f9aab51cd153832b0ac9ac92c36e212d4c1b4f1003c5feaf130f8a7`.
-Qualification remains `none`; the full provider matrix, trusted-directory
-replacement race, and power-loss durability remain open.
+validator tests pass locally. Native run `49154545397` on `66e24f1` passed the
+Windows host-boundary suite, SCM lifecycle, and report validation on Windows
+Server 2025 Datacenter build 26100. The file-entry case passed with service
+PIDs 1992 and 2488 and item revisions 3 and 4. SCM report SHA-256 is
+`c20eddf2c756a3f18df0465e0682ca5f3b3390d2bdbeb0c3a204369072823d50`; failure
+is null and qualification is `none`. Earlier run `49151834405` on `9a94af3`
+also passed the orphaned-row reopen test in its host-boundary suite; its SCM
+artifact predates this service-route case. The full provider matrix,
+trusted-directory replacement race, and power-loss durability remain open.
 
 A follow-up local 2C.6 provider test fills the 4,096-receipt cap while retaining
 one real committed receipt. It requires an exact retry to replay at capacity,
 a new request to return `ResourceExhausted`, and reopened revision, head,
 receipt, and payload state to remain unchanged. Windows GNU test compilation
-and the focused Wine test pass; native Windows confirmation is pending. This
-does not close the broader provider matrix or establish power-loss durability.
+and the focused Wine test pass. The native host-boundary suite in run
+`49154545397` passed with this regression on Windows Server 2025 Datacenter
+build 26100. The broader provider matrix and power-loss durability remain open.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,
