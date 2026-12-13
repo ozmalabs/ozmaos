@@ -473,7 +473,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         );
 
         if fixture.dashboard_service_session.is_some() {
-            install_dashboard_catalog_entry(fixture)?;
+            evidence.catalog_sha256 = Some(install_dashboard_catalog_entry(fixture)?);
         }
 
         set_stage(&mut evidence, "start_and_running");
@@ -496,6 +496,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             let exit_code = dashboard.resume_and_wait()?;
             evidence.cases.insert("dashboard_service_session".into(), json!({
                 "status":"passed",
+                "installed_catalog_sha256":evidence.catalog_sha256,
                 "manifest_source":dashboard.manifest_source,
                 "deployment_source":dashboard.deployment_source,
                 "runtime_manifest_path":dashboard.runtime_manifest_path,
@@ -2771,7 +2772,7 @@ fn create_dashboard_service_session(
     })
 }
 
-fn install_dashboard_catalog_entry(fixture: &mut Fixture) -> Result<(), String> {
+fn install_dashboard_catalog_entry(fixture: &mut Fixture) -> Result<String, String> {
     let dashboard = fixture
         .dashboard_service_session
         .as_ref()
@@ -2801,7 +2802,8 @@ fn install_dashboard_catalog_entry(fixture: &mut Fixture) -> Result<(), String> 
         .to_bytes());
     let bytes = serde_json::to_vec(&envelope).map_err(|error| error.to_string())?;
     fs::write(&catalog_path, bytes)
-        .map_err(|error| format!("write Dashboard-bound signed catalog: {error}"))
+        .map_err(|error| format!("write Dashboard-bound signed catalog: {error}"))?;
+    sha256_file(&catalog_path)
 }
 
 fn restore_dashboard_catalog(fixture: &Fixture) -> Result<(), String> {

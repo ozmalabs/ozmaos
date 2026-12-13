@@ -51,6 +51,7 @@ _dashboard_app_instance = f"dashboard-scm-{_dashboard_pid}"
 _dashboard_session = f"dashboard-scm-session-{_dashboard_pid}"
 CASES["dashboard_service_session"] = {
     "status": "passed",
+    "installed_catalog_sha256": HASH,
     "manifest_source": "apps/core-dashboard-cli/app-manifest.json",
     "deployment_source": "apps/core-dashboard-cli/deployment-v1.json",
     "runtime_manifest_path": "control/dashboard-runtime-manifest.json",
@@ -634,6 +635,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("settings_limit", lambda c: c["settings"].__setitem__("max_value_bytes", 1)),
             ("log_limits", lambda c: c["log_limits"].__setitem__("max_total_bytes_per_minute", 1)),
             ("catalog_child_binding", lambda c: c.__setitem__("catalog_entry_bound_to_child", False)),
+            ("installed_catalog_digest", lambda c: c.__setitem__("installed_catalog_sha256", "f" * 64)),
             ("catalog_entry_process", lambda c: c["catalog_entry_binding"].__setitem__("process_id", 999)),
             ("catalog_entry_sid", lambda c: c["catalog_entry_binding"].__setitem__("token_user_sid_hex", "00")),
             ("catalog_entry_digest", lambda c: c["catalog_entry_binding"].__setitem__("artifact_sha256", "f" * 64)),

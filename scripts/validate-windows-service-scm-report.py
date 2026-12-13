@@ -714,10 +714,12 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
         )
 
 
-def validate_dashboard_service_session(value: Any, fixture_root: str) -> None:
+def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sha256: str) -> None:
     """Bind the installed service's Dashboard child to the checked-in portable manifest."""
     if not isinstance(value, dict) or value.get("status") != "passed":
         raise ValueError("dashboard_service_session must report passed")
+    if value.get("installed_catalog_sha256") != catalog_sha256:
+        raise ValueError("dashboard session report digest must match the catalog installed for service start")
     manifest_path = PROJECT_ROOT / "apps/core-dashboard-cli/app-manifest.json"
     deployment_path = PROJECT_ROOT / "apps/core-dashboard-cli/deployment-v1.json"
     spec = importlib.util.spec_from_file_location(
@@ -903,7 +905,9 @@ def validate(report: Any) -> None:
             expected = "passed or exercised" if name in SETUP_CASES else "passed"
             raise ValueError(f"case {name} must be {expected}, got {status!r}")
     validate_service_account_acl_setup(cases["service_account_acl_setup"], report["service_name"])
-    validate_dashboard_service_session(cases["dashboard_service_session"], report["fixture_root"])
+    validate_dashboard_service_session(
+        cases["dashboard_service_session"], report["fixture_root"], report["catalog_sha256"]
+    )
     validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
     validate_file_entry_service_restart(cases["file_entry_service_restart"])
     validate_file_entry_cursor_authorization(cases["file_entry_cursor_authorization"])
