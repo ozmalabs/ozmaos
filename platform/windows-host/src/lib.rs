@@ -3982,6 +3982,130 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn signed_named_pipe_cursor_is_denied_after_read_grant_revocation_and_reopen() {
+        let settings_database = TestDatabase::new();
+        let ozmafs_directory = TestDirectory::new();
+        let ozmafs_database = ozmafs_directory.path().join("ozmafs.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&ozmafs_database).unwrap();
+        provider
+            .seed_file_entry("owner-sqlite-test", "/tree/alpha.png", "image", b"a1")
+            .unwrap();
+        provider
+            .seed_file_entry("owner-sqlite-test", "/tree/zeta.txt", "doc", b"z1")
+            .unwrap();
+
+        // The first service instance issues a durable snapshot cursor while
+        // this exact app instance and owner have the file-read grant.
+        let mut granted = session("app-instance-file-entry-revocation", false);
+        granted.allowed_operations = BTreeSet::from([35, 36, 37]);
+        granted
+            .granted_capabilities
+            .insert(OZMAFS_READ_CAPABILITY.to_owned());
+        let granted_entry = current_process_catalog_entry(granted.clone());
+        let (granted_authority, _granted_catalog) = signed_test_catalog_authority(granted_entry);
+        let first_pipe = format!(
+            r"\\.\pipe\ozmaos-file-entry-revocation-first-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let first_bridge = CoreServicesRuntimeBridge::open_sqlite_with_file_entry_read_provider(
+            settings_database.path(),
+            HealthSnapshot {
+                supervisor_generation: 4,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+            provider.clone(),
+        )
+        .unwrap();
+        let first_server = spawn_signed_core_file_entry_server(
+            first_pipe.clone(),
+            granted_authority,
+            first_bridge,
+            1,
+        );
+        let first_page = named_pipe_exchange(&first_pipe, 37, json!({"cursor":null,"limit":1}));
+        assert_eq!(
+            first_page["result"]["Ok"]["entries"][0]["path"],
+            "/tree/alpha.png"
+        );
+        let cursor = first_page["result"]["Ok"]["next"].clone();
+        assert_eq!(cursor["owner"], "owner-sqlite-test");
+        first_server.join().unwrap();
+        assert_eq!(provider.query_count(), 1);
+
+        let row_counts = || {
+            let connection = provider.connection.lock().unwrap();
+            (
+                connection
+                    .query_row("SELECT count(*) FROM revisions", [], |row| {
+                        row.get::<_, u64>(0)
+                    })
+                    .unwrap(),
+                connection
+                    .query_row("SELECT count(*) FROM file_entries", [], |row| {
+                        row.get::<_, u64>(0)
+                    })
+                    .unwrap(),
+                connection
+                    .query_row("SELECT count(*) FROM file_entry_changes", [], |row| {
+                        row.get::<_, u64>(0)
+                    })
+                    .unwrap(),
+            )
+        };
+        let before_reopen = row_counts();
+        assert_eq!(before_reopen, (2, 2, 2));
+        drop(provider);
+
+        // Reopen the same durable OzmaFS database for the same app identity,
+        // but construct a newly signed catalog entry with its read grant gone.
+        granted.granted_capabilities.remove(OZMAFS_READ_CAPABILITY);
+        let revoked_entry = current_process_catalog_entry(granted);
+        let (revoked_authority, _revoked_catalog) = signed_test_catalog_authority(revoked_entry);
+        let reopened_provider = SqliteFileEntryReadProvider::open(&ozmafs_database).unwrap();
+        let bridge = CoreServicesRuntimeBridge::open_sqlite_with_file_entry_read_provider(
+            settings_database.path(),
+            HealthSnapshot {
+                supervisor_generation: 5,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+            reopened_provider.clone(),
+        )
+        .unwrap();
+        let revoked_pipe = format!(
+            r"\\.\pipe\ozmaos-file-entry-revocation-second-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let revoked_server =
+            spawn_signed_core_file_entry_server(revoked_pipe.clone(), revoked_authority, bridge, 1);
+        let denied = named_pipe_exchange(&revoked_pipe, 37, json!({"cursor":cursor,"limit":1}));
+        assert_eq!(denied["result"]["Err"], "denied");
+        revoked_server.join().unwrap();
+
+        assert_eq!(reopened_provider.query_count(), 0);
+        let connection = reopened_provider.connection.lock().unwrap();
+        let after_reopen = (
+            connection
+                .query_row("SELECT count(*) FROM revisions", [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .unwrap(),
+            connection
+                .query_row("SELECT count(*) FROM file_entries", [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .unwrap(),
+            connection
+                .query_row("SELECT count(*) FROM file_entry_changes", [], |row| {
+                    row.get::<_, u64>(0)
+                })
+                .unwrap(),
+        );
+        assert_eq!(after_reopen, before_reopen);
+    }
+
+    #[test]
     fn signed_named_pipe_file_entry_denials_precede_provider_effects() {
         let settings_database = TestDatabase::new();
         let provider = seeded_file_entry_provider();
