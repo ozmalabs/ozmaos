@@ -1397,7 +1397,17 @@ existing state sentinel. The report validator requires both operations to
 return access denied, the sentinel to remain unchanged, and the workload to
 remain running across repeated observations. This tests the untrusted-workload
 boundary; it does not make SQLite's sidecar open atomic against trusted
-directory writers. Native hosted confirmation of the new case is pending.
+directory writers. Hosted run `49148154724` on `54ccfac` passed the native
+Windows host-boundary, service configuration, SCM lifecycle, and report
+validation jobs on Windows Server 2025 Datacenter build 26100. The retained
+SCM report SHA-256 is
+`16bae7218809dcc9149a53cc3c6deddc7d816840a9331eb7b0824f4b69486d63`. Its
+`sqlite_sidecar_path_acl` case records `ERROR_ACCESS_DENIED` for both create
+and rename, an absent destination, unchanged source, and five stable Running
+observations. This confirms the restricted-workload boundary for that runner;
+it does not protect the open interval against trusted directory writers or
+establish physical power-loss durability. The overall workflow's Core/QEMU
+job is still in progress, so this is not a full workflow result.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,
