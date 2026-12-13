@@ -992,11 +992,18 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
             "running",
             Duration::from_secs(30),
         )?;
-        let submit_trace = read_trace_tail(fixture.root.join("state/workload.submit-trace"));
+        let submit_trace_path = fixture.root.join("state/workload.submit-trace");
+        let submit_trace_bytes = fs::read(&submit_trace_path)
+            .map_err(|error| format!("read ACE recovery trace: {error}"))?;
+        let submit_trace = String::from_utf8_lossy(&submit_trace_bytes);
         for marker in [pending_stage, expected_reconciliation] {
             if !submit_trace.contains(marker) {
+                // Keep failure reports bounded even though the assertion
+                // scans the complete trace: debug candidate-boundary probes
+                // can push relevant ACE markers beyond the usual trace tail.
+                let trace_tail = read_trace_tail(&submit_trace_path);
                 return Err(format!(
-                    "ACE journal `{phase}` recovery trace is missing `{marker}`: {submit_trace:?}"
+                    "ACE journal `{phase}` recovery trace is missing `{marker}`: {trace_tail:?}"
                 ));
             }
         }
