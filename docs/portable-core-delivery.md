@@ -56,10 +56,11 @@ IDs. The Settings key must commit at its first revision; OzmaFS must leave its
 global revision count and maximum unchanged on denial, then add exactly one
 global revision whose head and receipt match the authorized retry. Report
 validation checks these conditions. The first native attempt exposed a test
-expectation that confused item-local and global revisions; the failure is in
-the [failure log](failure-log.md). The corrected harness, Windows GNU
-compilation and 52 SCM report-validator tests pass locally. Native rerun is
-pending; keep 2C `in_progress`.
+expectation that confused item-local and global revisions, followed by a stale
+assertion with the same value; both failures are in the
+[failure log](failure-log.md). The corrected harness, Windows GNU compilation
+and 52 SCM report-validator tests pass locally. Native rerun is pending; keep
+2C `in_progress`.
 
 The current local hard-crash recovery increment persists a random named Job
 Object identity before resuming a workload and drains recorded jobs before
@@ -236,8 +237,12 @@ The 2C.6 revision-cap test seeds 8,192 valid global revisions across 2,048
 items, then attempts a fifth revision on an existing item. The provider returns
 and replays `QuotaExceeded`, while the item's head and global revision count
 remain unchanged after provider reopen. Windows GNU compilation and the
-focused Wine selector pass. Native hosted confirmation is pending; this is
-local provider evidence and does not close the remaining 2C.6 matrix.
+focused Wine selector pass. Hosted run `49133700786` on `e2657c9` passed the
+native Windows host-boundary suite, including this test. Its later SCM
+lifecycle stage failed in the separate stale-peer test because of an obsolete
+revision assertion, as recorded in the failure log. This is native provider
+development evidence, not a passing SCM report; the remaining 2C.6 matrix is
+open.
 Opening the intermediate no-`outcome` schema repairs zero `payload_bytes`
 left by an earlier interrupted split migration, in the same transaction that
 adds the outcome column. A separate fixture verifies repair when that older

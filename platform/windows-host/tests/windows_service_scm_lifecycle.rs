@@ -47,6 +47,7 @@ use windows_sys::Win32::System::Threading::{
 const SERVICE_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-service");
 const JOB_KEEPER_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-job-keeper");
 const WORKLOAD_FIXTURE_SOURCE: &str = include_str!("fixtures/windows_workload_fixture.c");
+const LEGACY_LOG_RECEIPT_CAP: i64 = 4096;
 const ACL_SCRIPT: &str = r#"
 param(
     [Parameter(Mandatory=$true)][string]$Root,
@@ -770,6 +771,169 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "log records or quota counters did not survive restart: {restarted_log_tail}"
             ));
         }
+
+        set_stage(&mut evidence, "restart_logs_legacy_receipt_cap");
+        let log_config: Value = serde_json::from_slice(
+            &fs::read(&fixture.config_path)
+                .map_err(|error| format!("read config for log-cap fixture: {error}"))?,
+        )
+        .map_err(|error| format!("parse config for log-cap fixture: {error}"))?;
+        let logs_database = PathBuf::from(
+            log_config["stores"]["logs_database"]
+                .as_str()
+                .ok_or("service config omitted stores.logs_database")?,
+        );
+        let cap_service_pid_before = first_pid;
+        run_service_cli(fixture, "stop")?;
+        let seeded_log_receipts = seed_legacy_log_receipt_cap(
+            &logs_database,
+            "windows-scm-integration-owner",
+            "windows-scm-integration-instance",
+        )?;
+        if seeded_log_receipts.0 != 3
+            || seeded_log_receipts.1 != LEGACY_LOG_RECEIPT_CAP as u64
+        {
+            return Err(format!(
+                "unexpected legacy log receipt seed counts: before={}, after={}",
+                seeded_log_receipts.0, seeded_log_receipts.1
+            ));
+        }
+        run_service_cli(fixture, "start")?;
+        let cap_service_pid = wait_running(
+            &fixture.service_name,
+            Some(cap_service_pid_before),
+            Duration::from_secs(45),
+        )?;
+
+        let cap_legacy_append = json!({"stream":"stdout","payload":[99]});
+        let legacy_cap_error = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_append",
+            cap_legacy_append,
+        )
+        .expect_err("legacy operation 20 must reject a new request at its receipt cap");
+        if !legacy_cap_error.contains("resource_exhausted") {
+            return Err(format!(
+                "legacy operation 20 returned the wrong cap error: {legacy_cap_error}"
+            ));
+        }
+        let cap_counts_after_legacy_rejection = query_log_receipt_counts(&logs_database)?;
+        if cap_counts_after_legacy_rejection
+            != (LEGACY_LOG_RECEIPT_CAP as u64, 1)
+        {
+            return Err(format!(
+                "legacy rejection changed or lost cap receipts: {cap_counts_after_legacy_rejection:?}"
+            ));
+        }
+        let cap_head = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_head",
+            json!({"stream":"stdout"}),
+        )?;
+        if cap_head["latest_sequence"] != 4 {
+            return Err(format!("unexpected head at legacy receipt cap: {cap_head}"));
+        }
+        let cap_sequenced_append = json!({
+            "stream":"stdout",
+            "expected_previous_sequence":4,
+            "payload":[88]
+        });
+        let cap_sequenced_receipt = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_append_sequenced",
+            cap_sequenced_append.clone(),
+        )?;
+        if cap_sequenced_receipt["sequence"] != 5
+            || cap_sequenced_receipt["replayed"] != false
+        {
+            return Err(format!(
+                "sequenced operation 44 failed at the legacy receipt cap: {cap_sequenced_receipt}"
+            ));
+        }
+        let cap_counts_after_sequenced_append = query_log_receipt_counts(&logs_database)?;
+        if cap_counts_after_sequenced_append
+            != (LEGACY_LOG_RECEIPT_CAP as u64, 1)
+        {
+            return Err(format!(
+                "sequenced append changed the bounded receipt counts: {cap_counts_after_sequenced_append:?}"
+            ));
+        }
+        let cap_status_after_legacy_rejection = query_status(&fixture.service_name)
+            .map_err(|error| format!("query SCM status after log-cap operations: {error}"))?;
+        let cap_service_running_after_operations =
+            cap_status_after_legacy_rejection.current_state == ServiceState::Running
+                && cap_status_after_legacy_rejection.process_id == Some(cap_service_pid);
+        if !cap_service_running_after_operations {
+            return Err(format!(
+                "service did not stay Running while testing the log cap: {cap_status_after_legacy_rejection:?}"
+            ));
+        }
+
+        run_service_cli(fixture, "stop")?;
+        run_service_cli(fixture, "start")?;
+        let cap_replay_service_pid = wait_running(
+            &fixture.service_name,
+            Some(cap_service_pid),
+            Duration::from_secs(45),
+        )?;
+        let cap_sequenced_replay = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_append_sequenced",
+            cap_sequenced_append,
+        )?;
+        if cap_sequenced_replay["sequence"] != 5
+            || cap_sequenced_replay["replayed"] != true
+            || cap_sequenced_replay["digest"] != cap_sequenced_receipt["digest"]
+        {
+            return Err(format!(
+                "sequenced receipt did not replay at the legacy receipt cap: {cap_sequenced_replay}"
+            ));
+        }
+        let cap_head_after_restart = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_head",
+            json!({"stream":"stdout"}),
+        )?;
+        let cap_tail_after_restart = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_tail",
+            json!({"stream":"stdout","after_sequence":0,"limit":16}),
+        )?;
+        let cap_counts_after_restart = query_log_receipt_counts(&logs_database)?;
+        if cap_head_after_restart["latest_sequence"] != 5
+            || cap_tail_after_restart["latest_sequence"] != 5
+            || cap_tail_after_restart["dropped_records"] != 4
+            || cap_tail_after_restart["dropped_bytes"] != 16
+            || cap_counts_after_restart != (LEGACY_LOG_RECEIPT_CAP as u64, 1)
+        {
+            return Err(format!(
+                "log-cap state did not survive restart: head={cap_head_after_restart}; tail={cap_tail_after_restart}; counts={cap_counts_after_restart:?}"
+            ));
+        }
+        first_pid = cap_replay_service_pid;
+        let legacy_receipt_cap = json!({
+            "status":"passed",
+            "legacy_receipts_before_seed":seeded_log_receipts.0,
+            "legacy_receipts_at_cap":seeded_log_receipts.1,
+            "legacy_append_error":"resource_exhausted",
+            "legacy_receipts_after_rejection":cap_counts_after_legacy_rejection.0,
+            "head_before_sequenced_append":cap_head,
+            "sequenced_append":cap_sequenced_receipt,
+            "sequenced_receipts_after_append":cap_counts_after_sequenced_append.1,
+            "service_running_after_operations":cap_service_running_after_operations,
+            "sequenced_restart_replay":cap_sequenced_replay,
+            "head_after_restart":cap_head_after_restart,
+            "tail_after_restart":{
+                "latest_sequence":cap_tail_after_restart["latest_sequence"],
+                "dropped_records":cap_tail_after_restart["dropped_records"],
+                "dropped_bytes":cap_tail_after_restart["dropped_bytes"]
+            },
+            "legacy_receipts_after_restart":cap_counts_after_restart.0,
+            "sequenced_receipts_after_restart":cap_counts_after_restart.1,
+            "service_pid_before":cap_service_pid_before,
+            "service_pid_at_cap":cap_service_pid,
+            "service_pid_after_replay_restart":cap_replay_service_pid
+        });
         evidence.cases.insert(
             "pipe_windows_logs".into(),
             json!({
@@ -792,7 +956,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "sequenced_append":sequenced_receipt,
                 "sequenced_restart_replay":sequenced_replay,
                 "sequenced_head_after_restart":sequenced_head_after_restart,
-                "stale_sequence_error":"conflict"
+                "stale_sequence_error":"conflict",
+                "legacy_receipt_cap_transition":legacy_receipt_cap
             }),
         );
         set_stage(&mut evidence, "restart_workload_get_lost");
@@ -2438,9 +2603,9 @@ fn exercise_stale_peer_service_denial(
     )?;
     let settings_commit = pipe_request(&fixture.pipe_name, "settings_put", settings_payload)?;
     let ozmafs_commit = pipe_request(&fixture.pipe_name, "ozma_fs_put", ozmafs_payload)?;
-    if settings_commit["revision"] != 1 || ozmafs_commit["revision"] != 1 {
+    if settings_commit["revision"] != 1 {
         return Err(format!(
-            "valid peer retries did not create first revisions after denial: settings={settings_commit}; ozmafs={ozmafs_commit}"
+            "valid peer SettingsPut did not create revision 1 after denial: {settings_commit}"
         ));
     }
     let settings_after_retry =
