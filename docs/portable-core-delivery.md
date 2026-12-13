@@ -398,9 +398,19 @@ request ID. Core tests (590), C ABI tests (25), Windows sequenced-log Wine
 tests (4), Dashboard probes and SCM report-validator tests (47) pass;
 `scripts/check.sh`, Windows GNU test compilation, and the Windows pipe Wine
 smoke pass. The SCM fixture and validator now require head, append, exact
-replay after restart, stale conflict, and exported records. Native SCM
-execution of this new fixture is pending, so this remains local development
-evidence and 2C is still `in_progress`.
+replay after restart, stale conflict, and exported records. Hosted run
+`49114713730` passed the native Windows host-boundary suite (165 passed, 0
+failed, 5 ignored), service configuration, SCM lifecycle, and report validation
+on Windows Server 2025 Datacenter build 26100. The SCM report SHA-256 is
+`1304b45cf2d89c1cd29e335f2b9b014e79c268abcf29a4b22a89608d20994856`; service
+binary SHA-256 is
+`883768fb9255a472ec62553e2686f2198b5f72ed4cc8867c74dda07ff7d33c68`; keeper
+binary SHA-256 is
+`e075fc45212680c47ef86850a4af02cbb17c702a59ff458e62568d0667789e82`. The
+report confirms head 3, append sequence 4, restart replay, head 4 after restart,
+stale conflict, three typed quota failures, retained drop counts and matching
+NDJSON digest. This is native development evidence for the recorded runner,
+not qualification; 2C remains `in_progress`.
 
 Hosted run `49102965887` on `bfeea9e` repeated the full native standard-user
 Windows host suite, service configuration, composed SCM lifecycle and report
