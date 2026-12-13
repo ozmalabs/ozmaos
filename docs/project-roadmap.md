@@ -1731,6 +1731,35 @@ fallback recovery and a test-signed boot claim, in one repeatable run. Full 3B
 remains blocked until 2B forced-kernel transport and 2C native Windows provider
 pass; do not claim the full gate from the local sub-slice.
 
+### 2C closure boundary
+
+The bounded 2C pass is the installed Windows native service on the named
+Windows Server 2025 Datacenter CI runner, using the same portable app manifest
+and authenticated app-session boundary. In scope:
+
+- SCM install/start/stop/removal and service restart;
+- connected-pipe peer identity (PID, creation time, SID) and a fail-closed
+  default authority;
+- signed-catalog authorization and app-scoped settings, bounded logs,
+  file-entry lookup/feed/snapshot, and workload Submit/Get/Stop;
+- durable receipts, exact replay, service restart, hard-crash named-job drain,
+  shutdown drain, and removal;
+- SQLite path pinning, supported schema migrations, and the exercised capacity
+  and integrity checks;
+- native host-boundary, service-configuration, SCM lifecycle and report
+  validator green on the recorded runner.
+
+Deferred to separate gates: Windows 11 client and other editions/builds, the
+full cross-provider matrix, broader workload concurrency/retention limits,
+physical power-loss durability, production signing/authority, general
+storage/process capability qualification, compact transport, and hardware
+qualification. The bounded pass is `native-host-tested` with
+`qualification=none`.
+
+3B may use the bounded 2C result as development evidence, but its Windows 11
+and deferred cases must remain explicit. Full 2C remains open until those are
+covered.
+
 ### 0B and 2C execution checkpoint (2026-12-12)
 
 The status broker now has static, simulated-development, and unavailable
