@@ -11,7 +11,7 @@ use ozmaos_windows_host::{
     remove_service, stop_service, RestrictedWorkloadLaunchToken, SignedCatalogEntry,
     SignedCatalogPayload,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
@@ -48,6 +48,11 @@ const SERVICE_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-service");
 const JOB_KEEPER_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-job-keeper");
 const WORKLOAD_FIXTURE_SOURCE: &str = include_str!("fixtures/windows_workload_fixture.c");
 const LEGACY_LOG_RECEIPT_CAP: i64 = 4096;
+const SCM_FILE_ENTRY_OWNER: &str = "windows-scm-integration-owner";
+const SCM_FILE_ENTRY_A_PATH: &str = "/scm/a";
+const SCM_FILE_ENTRY_B_PATH: &str = "/scm/b";
+const SCM_FILE_ENTRY_A_ITEM: &str = "scm-entry-a";
+const SCM_FILE_ENTRY_B_ITEM: &str = "scm-entry-b";
 const ACL_SCRIPT: &str = r#"
 param(
     [Parameter(Mandatory=$true)][string]$Root,
@@ -205,6 +210,14 @@ struct ServiceAclSetupEvidence {
     trusted_launch_root: TrustedLaunchRootAclEvidence,
 }
 
+struct FileEntryServiceRouteState {
+    owner: String,
+    service_pid_before: u32,
+    lookup: Value,
+    feed_first: Value,
+    snapshot_first: Value,
+}
+
 struct Fixture {
     root: PathBuf,
     service_name: OsString,
@@ -327,6 +340,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "service_account_acl_setup",
         "start_and_running",
         "pipe_settings_and_ozmafs_put",
+        "file_entry_service_restart",
         "stale_peer_authorization",
         "workload_submit_running",
         "sqlite_sidecar_path_acl",
@@ -347,6 +361,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     set_stage(&mut evidence, "runner_metadata");
     evidence.os_build = windows_os_build().ok();
     let mut fixture = None;
+    let mut file_entry_route_state = None;
     let result = (|| -> Result<(), String> {
         set_stage(&mut evidence, "create_fixture");
         create_fixture(
@@ -458,6 +473,94 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         evidence
             .cases
             .insert("stale_peer_authorization".into(), stale_peer_case);
+
+        set_stage(&mut evidence, "file_entry_service_routes_before_restart");
+        for (item, bytes) in [
+            (SCM_FILE_ENTRY_A_ITEM, b"scm-entry-a".as_slice()),
+            (SCM_FILE_ENTRY_B_ITEM, b"scm-entry-b".as_slice()),
+        ] {
+            let put = pipe_request(
+                &fixture.pipe_name,
+                "ozma_fs_put",
+                json!({
+                    "item":item,
+                    "bytes":bytes,
+                    "expected_revision":0
+                }),
+            )?;
+            if put["revision"] != 1 || put["outcome"] != "committed" {
+                return Err(format!(
+                    "SCM file-entry item setup failed for {item}: {put}"
+                ));
+            }
+        }
+        let ozmafs_database = fixture.root.join("state").join("ozmafs.sqlite");
+        seed_scm_file_entries(
+            &ozmafs_database,
+            SCM_FILE_ENTRY_OWNER,
+            &[
+                (SCM_FILE_ENTRY_A_PATH, SCM_FILE_ENTRY_A_ITEM),
+                (SCM_FILE_ENTRY_B_PATH, SCM_FILE_ENTRY_B_ITEM),
+            ],
+        )?;
+        let service_pid_before_file_entries = query_status(&fixture.service_name)
+            .map_err(|error| format!("query service PID before file-entry routes: {error}"))?
+            .process_id
+            .ok_or("service status omitted PID before file-entry routes")?;
+        let file_entry_lookup = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_lookup",
+            json!({"path":SCM_FILE_ENTRY_A_PATH}),
+        )?;
+        if file_entry_lookup["path"] != SCM_FILE_ENTRY_A_PATH
+            || file_entry_lookup["item"] != SCM_FILE_ENTRY_A_ITEM
+            || file_entry_lookup["item_revision"] != 1
+        {
+            return Err(format!(
+                "SCM file-entry lookup returned unexpected data: {file_entry_lookup}"
+            ));
+        }
+        let feed_first = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_feed",
+            json!({"cursor":null,"limit":1}),
+        )?;
+        if feed_first["entries"].as_array().map(Vec::len) != Some(1)
+            || feed_first["entries"][0]["sequence"] != 1
+            || feed_first["entries"][0]["path"] != SCM_FILE_ENTRY_A_PATH
+            || feed_first["entries"][0]["item"] != SCM_FILE_ENTRY_A_ITEM
+            || feed_first["next"]["owner"] != SCM_FILE_ENTRY_OWNER
+            || feed_first["next"]["watermark"] != feed_first["watermark"]
+            || feed_first["next"]["after_sequence"] != 1
+        {
+            return Err(format!(
+                "SCM file-entry feed first page was invalid: {feed_first}"
+            ));
+        }
+        let snapshot_first = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({"cursor":null,"limit":1}),
+        )?;
+        if snapshot_first["entries"].as_array().map(Vec::len) != Some(1)
+            || snapshot_first["entries"][0]["path"] != SCM_FILE_ENTRY_A_PATH
+            || snapshot_first["entries"][0]["item"] != SCM_FILE_ENTRY_A_ITEM
+            || snapshot_first["next"]["owner"] != SCM_FILE_ENTRY_OWNER
+            || snapshot_first["next"]["entry_sequence"] != snapshot_first["entry_sequence"]
+            || snapshot_first["next"]["content_sequence"] != snapshot_first["content_sequence"]
+            || snapshot_first["next"]["after_path"] != SCM_FILE_ENTRY_A_PATH
+        {
+            return Err(format!(
+                "SCM file-entry snapshot first page was invalid: {snapshot_first}"
+            ));
+        }
+        file_entry_route_state = Some(FileEntryServiceRouteState {
+            owner: SCM_FILE_ENTRY_OWNER.to_owned(),
+            service_pid_before: service_pid_before_file_entries,
+            lookup: file_entry_lookup,
+            feed_first,
+            snapshot_first,
+        });
 
         set_stage(&mut evidence, "pipe_windows_logs_append_quota_and_read");
         let log_append = json!({"stream":"stdout","payload":[111,107,49]});
@@ -860,6 +963,69 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if item["revision"] != 1 || item["bytes"] != json!([111, 122, 109, 97]) {
             return Err(format!("OzmaFS item did not survive restart: {item}"));
         }
+        set_stage(&mut evidence, "restart_file_entry_lookup_and_cursor_resume");
+        let file_entry_state = file_entry_route_state
+            .as_ref()
+            .ok_or("initial file-entry route state was not recorded")?;
+        let lookup_after_restart = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_lookup",
+            json!({"path":SCM_FILE_ENTRY_A_PATH}),
+        )?;
+        if lookup_after_restart != file_entry_state.lookup {
+            return Err(format!(
+                "file-entry lookup changed after restart: before={}, after={lookup_after_restart}",
+                file_entry_state.lookup
+            ));
+        }
+        let feed_resumed = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_feed",
+            json!({"cursor":file_entry_state.feed_first["next"].clone(),"limit":1}),
+        )?;
+        if feed_resumed["watermark"] != file_entry_state.feed_first["watermark"]
+            || feed_resumed["entries"].as_array().map(Vec::len) != Some(1)
+            || feed_resumed["entries"][0]["sequence"] != 2
+            || feed_resumed["entries"][0]["path"] != SCM_FILE_ENTRY_B_PATH
+            || feed_resumed["entries"][0]["item"] != SCM_FILE_ENTRY_B_ITEM
+            || !feed_resumed["next"].is_null()
+        {
+            return Err(format!(
+                "file-entry feed cursor did not resume after restart: {feed_resumed}"
+            ));
+        }
+        let snapshot_resumed = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({"cursor":file_entry_state.snapshot_first["next"].clone(),"limit":1}),
+        )?;
+        if snapshot_resumed["entry_sequence"] != file_entry_state.snapshot_first["entry_sequence"]
+            || snapshot_resumed["content_sequence"]
+                != file_entry_state.snapshot_first["content_sequence"]
+            || snapshot_resumed["entries"].as_array().map(Vec::len) != Some(1)
+            || snapshot_resumed["entries"][0]["path"] != SCM_FILE_ENTRY_B_PATH
+            || snapshot_resumed["entries"][0]["item"] != SCM_FILE_ENTRY_B_ITEM
+            || !snapshot_resumed["next"].is_null()
+        {
+            return Err(format!(
+                "file-entry snapshot cursor did not resume after restart: {snapshot_resumed}"
+            ));
+        }
+        evidence.cases.insert(
+            "file_entry_service_restart".into(),
+            json!({
+                "status":"passed",
+                "owner":file_entry_state.owner.clone(),
+                "service_pid_before":file_entry_state.service_pid_before,
+                "service_pid_after":restart_pid,
+                "lookup":file_entry_state.lookup.clone(),
+                "lookup_after_restart":lookup_after_restart,
+                "feed_first":file_entry_state.feed_first.clone(),
+                "feed_resumed":feed_resumed,
+                "snapshot_first":file_entry_state.snapshot_first.clone(),
+                "snapshot_resumed":snapshot_resumed
+            }),
+        );
         set_stage(&mut evidence, "restart_logs_receipt_and_tail");
         let log_replay = pipe_request(&fixture.pipe_name, "ozma_log_append", log_append.clone())?;
         if log_replay["replayed"] != true
@@ -1839,7 +2005,7 @@ fn create_fixture_with_ace_crash(
                 "org.ozma.log.append".into(),
                 "org.ozma.log.read".into(),
             ],
-            allowed_operations: vec![2, 3, 4, 5, 6, 7, 8, 20, 21, 22],
+            allowed_operations: vec![2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 35, 36, 37],
             allowed_workload_artifact_digests: vec![artifact_sha256.clone()],
         }],
     };
@@ -2586,6 +2752,63 @@ fn pipe_request(pipe_name: &str, operation_name: &str, payload: Value) -> Result
         Some(error) => Err(format!("pipe operation {operation_name} failed: {error}")),
         None => Err("pipe response has no result".into()),
     }
+}
+
+fn seed_scm_file_entries(
+    database: &Path,
+    owner: &str,
+    entries: &[(&str, &str)],
+) -> Result<(), String> {
+    let connection =
+        Connection::open(database).map_err(|error| format!("open SCM OzmaFS database: {error}"))?;
+    connection
+        .busy_timeout(Duration::from_secs(10))
+        .map_err(|error| format!("set SCM OzmaFS seed timeout: {error}"))?;
+    connection
+        .execute_batch("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;")
+        .map_err(|error| format!("begin SCM file-entry seed: {error}"))?;
+    let existing: u64 = connection
+        .query_row(
+            "SELECT count(*) FROM file_entries WHERE owner=?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("inspect SCM file-entry baseline: {error}"))?;
+    if existing != 0 {
+        return Err(format!(
+            "SCM file-entry fixture unexpectedly has {existing} rows"
+        ));
+    }
+
+    let mut sequence = 0_u64;
+    for (path, item) in entries {
+        let revision: u64 = connection
+            .query_row(
+                "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
+                params![owner, item],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("read SCM item head for {item}: {error}"))?;
+        connection
+            .execute(
+                "INSERT INTO file_entries(owner,path,item) VALUES(?1,?2,?3)",
+                params![owner, path, item],
+            )
+            .map_err(|error| format!("insert SCM file entry {path}: {error}"))?;
+        let entry_id = connection.last_insert_rowid() as u64;
+        sequence += 1;
+        connection
+            .execute(
+                "INSERT INTO file_entry_changes(owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id) \
+                 VALUES(?1,?2,'created',?3,NULL,?4,?5,?6,NULL)",
+                params![owner, sequence, entry_id, path, item, revision],
+            )
+            .map_err(|error| format!("insert SCM file-entry feed row for {path}: {error}"))?;
+    }
+    connection
+        .execute_batch("COMMIT;")
+        .map_err(|error| format!("commit SCM file-entry seed: {error}"))?;
+    Ok(())
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]

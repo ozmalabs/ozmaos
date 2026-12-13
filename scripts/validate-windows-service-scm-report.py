@@ -17,6 +17,7 @@ REQUIRED_CASES = {
     "service_account_acl_setup",
     "start_and_running",
     "pipe_settings_and_ozmafs_put",
+    "file_entry_service_restart",
     "stale_peer_authorization",
     "pipe_windows_logs",
     "workload_submit_running",
@@ -440,6 +441,83 @@ def validate_sqlite_sidecar_path_acl(value: Any, fixture_root: Any) -> None:
         raise ValueError("sqlite_sidecar_path_acl must retain five stable workload observations")
 
 
+def validate_file_entry_service_restart(value: Any) -> None:
+    owner = "windows-scm-integration-owner"
+    if not isinstance(value, dict) or value.get("status") != "passed":
+        raise ValueError("file_entry_service_restart must report passed")
+    pid_before = value.get("service_pid_before")
+    pid_after = value.get("service_pid_after")
+    lookup = value.get("lookup")
+    lookup_after_restart = value.get("lookup_after_restart")
+    feed_first = value.get("feed_first")
+    feed_resumed = value.get("feed_resumed")
+    snapshot_first = value.get("snapshot_first")
+    snapshot_resumed = value.get("snapshot_resumed")
+    def single_entry(page: Any, expected: dict[str, Any]) -> bool:
+        entries = page.get("entries") if isinstance(page, dict) else None
+        return (
+            isinstance(entries, list)
+            and len(entries) == 1
+            and isinstance(entries[0], dict)
+            and all(entries[0].get(field) == item for field, item in expected.items())
+        )
+
+    valid = (
+        value.get("owner") == owner
+        and type(pid_before) is int
+        and pid_before > 0
+        and type(pid_after) is int
+        and pid_after > 0
+        and pid_before != pid_after
+        and isinstance(lookup, dict)
+        and lookup.get("path") == "/scm/a"
+        and lookup.get("item") == "scm-entry-a"
+        and type(lookup.get("item_revision")) is int
+        and lookup["item_revision"] == 1
+        and lookup_after_restart == lookup
+        and isinstance(feed_first, dict)
+        and isinstance(feed_resumed, dict)
+        and type(feed_first.get("watermark")) is int
+        and feed_first["watermark"] > 0
+        and feed_resumed.get("watermark") == feed_first["watermark"]
+        and single_entry(
+            feed_first,
+            {"sequence": 1, "path": "/scm/a", "item": "scm-entry-a"},
+        )
+        and single_entry(
+            feed_resumed,
+            {"sequence": 2, "path": "/scm/b", "item": "scm-entry-b"},
+        )
+        and feed_first.get("next") == {
+            "owner": owner,
+            "watermark": feed_first.get("watermark"),
+            "after_sequence": 1,
+        }
+        and feed_resumed.get("next") is None
+        and isinstance(snapshot_first, dict)
+        and isinstance(snapshot_resumed, dict)
+        and type(snapshot_first.get("entry_sequence")) is int
+        and snapshot_first["entry_sequence"] > 0
+        and snapshot_resumed.get("entry_sequence") == snapshot_first["entry_sequence"]
+        and type(snapshot_first.get("content_sequence")) is int
+        and snapshot_first["content_sequence"] > 0
+        and snapshot_resumed.get("content_sequence") == snapshot_first["content_sequence"]
+        and single_entry(snapshot_first, {"path": "/scm/a", "item": "scm-entry-a"})
+        and single_entry(snapshot_resumed, {"path": "/scm/b", "item": "scm-entry-b"})
+        and snapshot_first.get("next") == {
+            "owner": owner,
+            "entry_sequence": snapshot_first.get("entry_sequence"),
+            "content_sequence": snapshot_first.get("content_sequence"),
+            "after_path": "/scm/a",
+        }
+        and snapshot_resumed.get("next") is None
+    )
+    if not valid:
+        raise ValueError(
+            "file_entry_service_restart must prove owner-scoped lookup, feed and snapshot cursor resume across a service PID change"
+        )
+
+
 def validate(report: Any) -> None:
     if not isinstance(report, dict):
         raise ValueError("report must be a JSON object")
@@ -508,6 +586,7 @@ def validate(report: Any) -> None:
             raise ValueError(f"case {name} must be {expected}, got {status!r}")
     validate_service_account_acl_setup(cases["service_account_acl_setup"], report["service_name"])
     validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
+    validate_file_entry_service_restart(cases["file_entry_service_restart"])
     overlap_case = cases["workload_overlap_lifecycle"]
     overlap_stop = overlap_case.get("normal_stop") if isinstance(overlap_case, dict) else None
     if (

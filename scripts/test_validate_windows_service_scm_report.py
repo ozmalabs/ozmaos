@@ -62,6 +62,82 @@ CASES["sqlite_sidecar_path_acl"] = {
     "stable_running_observations": 5,
 }
 CASES["start_and_running"] = {"status": "passed", "pid": 10}
+FILE_ENTRY_OWNER = "windows-scm-integration-owner"
+CASES["file_entry_service_restart"] = {
+    "status": "passed",
+    "owner": FILE_ENTRY_OWNER,
+    "service_pid_before": 10,
+    "service_pid_after": 12,
+    "lookup": {
+        "entry_id": 1,
+        "path": "/scm/a",
+        "item": "scm-entry-a",
+        "item_revision": 1,
+    },
+    "lookup_after_restart": {
+        "entry_id": 1,
+        "path": "/scm/a",
+        "item": "scm-entry-a",
+        "item_revision": 1,
+    },
+    "feed_first": {
+        "watermark": 2,
+        "entries": [
+            {
+                "sequence": 1,
+                "kind": "created",
+                "entry_id": 1,
+                "old_path": None,
+                "path": "/scm/a",
+                "item": "scm-entry-a",
+                "item_revision": 1,
+                "replaced_entry_id": None,
+            }
+        ],
+        "next": {
+            "owner": FILE_ENTRY_OWNER,
+            "watermark": 2,
+            "after_sequence": 1,
+        },
+    },
+    "feed_resumed": {
+        "watermark": 2,
+        "entries": [
+            {
+                "sequence": 2,
+                "kind": "created",
+                "entry_id": 2,
+                "old_path": None,
+                "path": "/scm/b",
+                "item": "scm-entry-b",
+                "item_revision": 1,
+                "replaced_entry_id": None,
+            }
+        ],
+        "next": None,
+    },
+    "snapshot_first": {
+        "entry_sequence": 2,
+        "content_sequence": 4,
+        "entries": [
+            {"entry_id": 1, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 1}
+        ],
+        "next": {
+            "owner": FILE_ENTRY_OWNER,
+            "entry_sequence": 2,
+            "content_sequence": 4,
+            "after_path": "/scm/a",
+        },
+    },
+    "snapshot_resumed": {
+        "entry_sequence": 2,
+        "content_sequence": 4,
+        "entries": [
+            {"entry_id": 2, "path": "/scm/b", "item": "scm-entry-b", "item_revision": 1}
+        ],
+        "next": None,
+    },
+}
 CASES["pipe_windows_logs"] = {
     "status": "passed",
     "provider": "sqlite",
@@ -403,6 +479,87 @@ def candidate_probe_scm_connect_denied() -> dict:
 class WindowsServiceReportTests(unittest.TestCase):
     def test_accepts_complete_unqualified_report(self) -> None:
         VALIDATOR.validate(report())
+
+    def test_file_entry_service_restart_binds_owner_cursors_and_service_pid(self) -> None:
+        mutations = (
+            ("owner", lambda case: case.__setitem__("owner", "foreign-owner")),
+            (
+                "same_service_pid",
+                lambda case: case.__setitem__("service_pid_after", case["service_pid_before"]),
+            ),
+            (
+                "lookup_path",
+                lambda case: case["lookup"].__setitem__("path", "/other/a"),
+            ),
+            (
+                "lookup_item",
+                lambda case: case["lookup"].__setitem__("item", "foreign-item"),
+            ),
+            (
+                "lookup_after_restart_changed",
+                lambda case: case["lookup_after_restart"].__setitem__("item_revision", 2),
+            ),
+            (
+                "feed_watermark_changed",
+                lambda case: case["feed_resumed"].__setitem__("watermark", 3),
+            ),
+            (
+                "feed_first_sequence",
+                lambda case: case["feed_first"]["entries"][0].__setitem__("sequence", 2),
+            ),
+            (
+                "feed_resume_path",
+                lambda case: case["feed_resumed"]["entries"][0].__setitem__("path", "/wrong"),
+            ),
+            (
+                "feed_cursor_owner",
+                lambda case: case["feed_first"]["next"].__setitem__("owner", "foreign-owner"),
+            ),
+            (
+                "feed_cursor_watermark",
+                lambda case: case["feed_first"]["next"].__setitem__("watermark", 3),
+            ),
+            (
+                "feed_cursor_sequence",
+                lambda case: case["feed_first"]["next"].__setitem__("after_sequence", 2),
+            ),
+            (
+                "feed_resume_not_terminal",
+                lambda case: case["feed_resumed"].__setitem__("next", {}),
+            ),
+            (
+                "snapshot_sequence_changed",
+                lambda case: case["snapshot_resumed"].__setitem__("entry_sequence", 3),
+            ),
+            (
+                "snapshot_content_changed",
+                lambda case: case["snapshot_resumed"].__setitem__("content_sequence", 5),
+            ),
+            (
+                "snapshot_first_path",
+                lambda case: case["snapshot_first"]["entries"][0].__setitem__("path", "/wrong"),
+            ),
+            (
+                "snapshot_cursor_owner",
+                lambda case: case["snapshot_first"]["next"].__setitem__("owner", "foreign-owner"),
+            ),
+            (
+                "snapshot_cursor_path",
+                lambda case: case["snapshot_first"]["next"].__setitem__("after_path", "/wrong"),
+            ),
+            (
+                "snapshot_resume_not_terminal",
+                lambda case: case["snapshot_resumed"].__setitem__("next", {}),
+            ),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"]["file_entry_service_restart"])
+                with self.assertRaisesRegex(
+                    ValueError, "file_entry_service_restart must prove"
+                ):
+                    VALIDATOR.validate(value)
 
     def test_rejects_service_stop_without_confirmed_job_drain(self) -> None:
         value = report()

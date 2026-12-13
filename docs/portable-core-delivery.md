@@ -1455,6 +1455,20 @@ orphan and every baseline row count. The focused test and Windows GNU test
 compilation pass; native confirmation is pending. This exercises the provider's
 foreign-key corruption check but does not establish physical durability.
 
+The SCM suite now has a local 2C.7 increment for the live file-entry routes.
+The signed catalog grants operations 35–37; the installed service is exercised
+for lookup, feed paging, and snapshot paging, then restarted and required to
+preserve lookup results and resume both owner-scoped cursors. The report
+validator requires the service PID to change and checks cursor watermarks and
+terminal pages. Windows GNU SCM harness compilation and 58 validator tests
+pass locally. Native validation of this new case is pending. Native run
+`49151834405` on `9a94af3` separately confirms the orphaned-row reopen test
+passed in the host-boundary suite on Windows Server 2025 Datacenter build
+26100; its SCM artifact predates this case and has SHA-256
+`7503b4d28f9aab51cd153832b0ac9ac92c36e212d4c1b4f1003c5feaf130f8a7`.
+Qualification remains `none`; the full provider matrix, trusted-directory
+replacement race, and power-loss durability remain open.
+
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,
 explicit pipe DACL, and Core listener. Service control has bounded start/stop,
