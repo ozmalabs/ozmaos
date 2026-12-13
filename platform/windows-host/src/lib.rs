@@ -5346,6 +5346,138 @@ mod sqlite_private_settings_tests {
         }
     }
 
+    #[derive(Default)]
+    struct ExactRetryPipeState {
+        inner: Mutex<ExactRetryPipeStateInner>,
+        changed: std::sync::Condvar,
+        effects: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Default)]
+    struct ExactRetryPipeStateInner {
+        first_entered: bool,
+        retry_entered: bool,
+        released: bool,
+        in_flight: Option<(String, WorkloadSubmitRequest)>,
+        receipt: Option<(String, WorkloadSubmitRequest, WorkloadMutationResponse)>,
+    }
+
+    impl ExactRetryPipeState {
+        fn wait_for(
+            &self,
+            predicate: impl Fn(&ExactRetryPipeStateInner) -> bool,
+            timeout: Duration,
+        ) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.inner.lock().unwrap();
+            while !predicate(&state) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (next, result) = self.changed.wait_timeout(state, remaining).unwrap();
+                state = next;
+                if result.timed_out() && !predicate(&state) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn release_first(&self) {
+            self.inner.lock().unwrap().released = true;
+            self.changed.notify_all();
+        }
+    }
+
+    #[derive(Clone)]
+    struct ExactRetryPipeFactory(Arc<ExactRetryPipeState>);
+
+    impl WindowsWorkloadLifecycleProviderFactory for ExactRetryPipeFactory {
+        fn clone_box(&self) -> Box<dyn WindowsWorkloadLifecycleProviderFactory> {
+            Box::new(self.clone())
+        }
+
+        fn get_provider_for_authorized_session(
+            &self,
+            _session: &AuthorizedWindowsSession,
+        ) -> Box<dyn WorkloadGetProvider> {
+            Box::new(GatedPipeWorkloadGetProvider)
+        }
+
+        fn submit_provider_for_authorized_session(
+            &self,
+            _session: &AuthorizedWindowsSession,
+        ) -> Box<dyn WorkloadSubmitProvider> {
+            Box::new(ExactRetryPipeSubmitProvider(self.0.clone()))
+        }
+
+        fn stop_provider_for_authorized_session(
+            &self,
+            _session: &AuthorizedWindowsSession,
+        ) -> Box<dyn WorkloadStopProvider> {
+            Box::new(GatedPipeWorkloadStopProvider)
+        }
+    }
+
+    struct ExactRetryPipeSubmitProvider(Arc<ExactRetryPipeState>);
+
+    impl WorkloadSubmitProvider for ExactRetryPipeSubmitProvider {
+        fn submit(
+            &mut self,
+            _session: &AppSessionContext,
+            request_id: &str,
+            request: &WorkloadSubmitRequest,
+        ) -> Result<WorkloadMutationResponse, PipeBrokerFault> {
+            let mut state = self.0.inner.lock().unwrap();
+            if let Some((receipt_id, receipt_request, response)) = &state.receipt {
+                if receipt_id != request_id || receipt_request != request {
+                    return Err(PipeBrokerFault::InvalidRequest);
+                }
+                return Ok(WorkloadMutationResponse {
+                    replayed: true,
+                    ..response.clone()
+                });
+            }
+            if let Some((in_flight_id, in_flight_request)) = &state.in_flight {
+                if in_flight_id != request_id || in_flight_request != request {
+                    return Err(PipeBrokerFault::InvalidRequest);
+                }
+                state.retry_entered = true;
+                self.0.changed.notify_all();
+                while state.receipt.is_none() {
+                    state = self.0.changed.wait(state).unwrap();
+                }
+                let (_, _, response) = state.receipt.as_ref().unwrap();
+                return Ok(WorkloadMutationResponse {
+                    replayed: true,
+                    ..response.clone()
+                });
+            }
+
+            state.in_flight = Some((request_id.to_owned(), request.clone()));
+            state.first_entered = true;
+            self.0.changed.notify_all();
+            while !state.released {
+                state = self.0.changed.wait(state).unwrap();
+            }
+            let response = WorkloadMutationResponse {
+                disposition:
+                    ozmaos_core_runtime_services::WorkloadMutationDisposition::DesiredCommitted,
+                execution: ozmaos_core_runtime_services::WorkloadMutationExecution::Pending,
+                store_revision: 1,
+                workload_revision: 1,
+                replayed: false,
+            };
+            state.receipt = Some((request_id.to_owned(), request.clone(), response.clone()));
+            self.0
+                .effects
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.0.changed.notify_all();
+            Ok(response)
+        }
+    }
+
     fn spawn_gated_pipe_listener(
         pipe_name: String,
         authority: SignedCatalogSessionAuthority,
@@ -5619,6 +5751,107 @@ mod sqlite_private_settings_tests {
             submit_response["result"]["Ok"]["disposition"],
             "desired_committed"
         );
+    }
+
+    #[test]
+    fn signed_concurrent_pipe_exact_submit_retry_waits_and_replays_core_receipt() {
+        let settings_database = TestDatabase::new();
+        let digest = "a".repeat(64);
+        let authorized = workload_lifecycle_session()
+            .with_allowed_workload_artifact_digests([digest.clone()])
+            .unwrap();
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-workload-exact-retry-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let retry_state = Arc::new(ExactRetryPipeState::default());
+        let bridge = CoreServicesRuntimeBridge::open_sqlite(
+            settings_database.path(),
+            HealthSnapshot {
+                supervisor_generation: 4,
+                desired_workloads: 0,
+                workload_backend: "native_process_test".into(),
+            },
+        )
+        .unwrap()
+        .with_workload_lifecycle_provider_factory(ExactRetryPipeFactory(retry_state.clone()));
+        let (shutting_down, server) =
+            spawn_gated_pipe_listener(pipe_name.clone(), authority, bridge, 4);
+
+        let payload = json!({
+            "workload_id":"exact-retry-workload",
+            "expected_store_revision":0,
+            "backend":"native_process",
+            "artifact_digest":digest
+        });
+        let first_pipe_name = pipe_name.clone();
+        let first_payload = payload.clone();
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        let first = thread::spawn(move || {
+            let response = named_pipe_exchange(&first_pipe_name, 2, first_payload);
+            let _ = first_tx.send(response);
+        });
+        if !retry_state.wait_for(|state| state.first_entered, Duration::from_secs(5)) {
+            retry_state.release_first();
+            shutting_down.store(true, std::sync::atomic::Ordering::Release);
+            let _ = first.join();
+            let _ = server.join();
+            panic!("first signed Submit did not reach the Core provider gate");
+        }
+
+        let retry_pipe_name = pipe_name.clone();
+        let (retry_tx, retry_rx) = std::sync::mpsc::channel();
+        let retry = thread::spawn(move || {
+            let response = named_pipe_exchange(&retry_pipe_name, 2, payload);
+            let _ = retry_tx.send(response);
+        });
+        if !retry_state.wait_for(|state| state.retry_entered, Duration::from_secs(5)) {
+            retry_state.release_first();
+            let _ = first.join();
+            let _ = retry.join();
+            shutting_down.store(true, std::sync::atomic::Ordering::Release);
+            let _ = server.join();
+            panic!("exact signed retry did not reach the Core provider's in-flight request");
+        }
+        let early_retry_response = retry_rx.recv_timeout(Duration::from_millis(250)).ok();
+        let retry_completed_early = early_retry_response.is_some();
+
+        retry_state.release_first();
+        let first_response = first_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first signed Submit did not return after gate release");
+        let retry_response = match early_retry_response {
+            Some(response) => response,
+            None => retry_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("exact signed retry did not replay the Core receipt"),
+        };
+        first.join().unwrap();
+        retry.join().unwrap();
+        assert!(
+            !retry_completed_early,
+            "exact retry must wait for the first in-flight Submit"
+        );
+        assert_eq!(first_response["result"]["Ok"]["replayed"], false);
+        assert_eq!(retry_response["result"]["Ok"]["replayed"], true);
+        assert_eq!(
+            first_response["result"]["Ok"]["store_revision"],
+            retry_response["result"]["Ok"]["store_revision"]
+        );
+        assert_eq!(
+            first_response["result"]["Ok"]["workload_revision"],
+            retry_response["result"]["Ok"]["workload_revision"]
+        );
+        assert_eq!(
+            retry_state
+                .effects
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        shutting_down.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(server.join().unwrap(), 2);
     }
 
     #[test]
