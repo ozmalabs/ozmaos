@@ -6943,23 +6943,30 @@ fn cleanup_current_manager_ace_object(
     tracked_tuples: &BTreeSet<CurrentAceTuple>,
     observe: &mut impl FnMut(&'static str),
 ) -> Result<CurrentAceCleanupOutcome, BrokerFault> {
-    observe("validate-object-identity");
+    observe("validate-handle-kind");
     let is_desktop = key.object_kind == CurrentAceObjectKind::Desktop;
     if handle.1 != is_desktop || tracked_tuples.is_empty() {
         return Err(BrokerFault::Denied);
     }
+    observe("read-retained-object-name");
     let actual_name = user_object_name(handle.0, key.object_kind.as_journal_name())?;
-    if String::from_utf16(&actual_name).map_err(|_| BrokerFault::Denied)? != key.object_name {
+    observe("decode-retained-object-name");
+    let actual_name = String::from_utf16(&actual_name).map_err(|_| BrokerFault::Denied)?;
+    observe("compare-retained-object-name");
+    if actual_name != key.object_name {
         return Err(BrokerFault::Denied);
     }
+    observe("validate-parent-station-handle");
     match (key.object_kind, parent_station_handle) {
         (CurrentAceObjectKind::WindowStation, None)
             if key.parent_station_name == key.object_name => {}
         (CurrentAceObjectKind::Desktop, Some(parent)) if !parent.1 => {
+            observe("read-parent-station-name");
             let parent_name = user_object_name(parent.0, "desktop-parent-window-station")?;
-            if String::from_utf16(&parent_name).map_err(|_| BrokerFault::Denied)?
-                != key.parent_station_name
-            {
+            observe("decode-parent-station-name");
+            let parent_name = String::from_utf16(&parent_name).map_err(|_| BrokerFault::Denied)?;
+            observe("compare-parent-station-name");
+            if parent_name != key.parent_station_name {
                 return Err(BrokerFault::Denied);
             }
         }
