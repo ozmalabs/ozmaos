@@ -471,6 +471,10 @@ mod windows_main {
             OsString::from("--config"),
             config_path.as_os_str().to_owned(),
         ];
+        let service_account_name = match &config.service.account {
+            ServiceAccount::VirtualService => format!(r"NT SERVICE\{}", config.service.name),
+            ServiceAccount::ManagedService { account_name } => account_name.clone(),
+        };
         let info = ServiceInfo {
             name: OsString::from(&config.service.name),
             display_name: OsString::from(&config.service.display_name),
@@ -483,25 +487,27 @@ mod windows_main {
             executable_path: config.service.binary_path.clone(),
             launch_arguments,
             dependencies: vec![],
-            account_name: match &config.service.account {
-                ServiceAccount::VirtualService => Some(OsString::from(format!(
-                    r"NT SERVICE\{}",
-                    config.service.name
-                ))),
-                ServiceAccount::ManagedService { account_name } => {
-                    Some(OsString::from(account_name))
-                }
-            },
+            account_name: Some(OsString::from(&service_account_name)),
             account_password: None,
         };
         service_control::install_service(&info, None).map_err(|error| error.to_string())?;
-        if let Err(configure_error) = configure_recovery(config, &info.name) {
+        let post_install = (|| {
+            configure_recovery(config, &info.name)
+                .map_err(|error| format!("recovery policy configuration failed: {error}"))?;
+            service_control::provision_trusted_launch_root(
+                &config.trusted_launch_root,
+                &config.service.name,
+                &service_account_name,
+            )
+            .map_err(|error| format!("trusted launch root provisioning failed: {error:?}"))
+        })();
+        if let Err(install_error) = post_install {
             return match service_control::remove_service(&info.name, timeout) {
                 Ok(()) => Err(format!(
-                    "recovery policy configuration failed; newly installed service was removed: {configure_error}"
+                    "post-install configuration failed; newly installed service was removed: {install_error}"
                 )),
                 Err(cleanup_error) => Err(format!(
-                    "recovery policy configuration failed: {configure_error}; service cleanup also failed: {cleanup_error}"
+                    "post-install configuration failed: {install_error}; service cleanup also failed: {cleanup_error}"
                 )),
             };
         }

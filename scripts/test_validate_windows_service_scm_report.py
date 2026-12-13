@@ -34,6 +34,21 @@ CASES = {
     name: "passed"
     for name in VALIDATOR.REQUIRED_CASES
 }
+SERVICE_SID = "S-1-5-80-12345-23456-34567-45678-56789"
+WORKLOAD_SID = VALIDATOR._expected_workload_restricting_sid("OzmaScm123")
+CASES["service_account_acl_setup"] = {
+    "status": "passed",
+    "service_sid": SERVICE_SID,
+    "pipe_server_acl": "explicit",
+    "trusted_launch_root": {
+        "owner_sid": "S-1-5-18",
+        "dacl_protected": True,
+        "service_sid": SERVICE_SID,
+        "service_read_execute": True,
+        "workload_sid": WORKLOAD_SID,
+        "workload_traverse_read_attributes": True,
+    },
+}
 CASES["start_and_running"] = {"status": "passed", "pid": 10}
 CASES["pipe_windows_logs"] = {
     "status": "passed",
@@ -488,11 +503,80 @@ class WindowsServiceReportTests(unittest.TestCase):
     def test_setup_cases_may_be_exercised(self) -> None:
         value = report()
         value["cases"]["fixture_and_signed_catalog"] = "exercised"
-        value["cases"]["service_account_acl_setup"] = {
-            "status": "exercised",
-            "service_sid": "S-1-5-80-1",
-        }
+        value["cases"]["service_account_acl_setup"]["status"] = "exercised"
         VALIDATOR.validate(value)
+
+    def test_service_acl_setup_requires_trusted_launch_root_readback(self) -> None:
+        mutations = (
+            ("missing_root", lambda root: root.pop("trusted_launch_root")),
+            ("missing_owner_sid", lambda root: root["trusted_launch_root"].pop("owner_sid")),
+            (
+                "wrong_owner_sid",
+                lambda root: root["trusted_launch_root"].__setitem__("owner_sid", "S-1-5-32-544"),
+            ),
+            (
+                "missing_dacl_protection",
+                lambda root: root["trusted_launch_root"].pop("dacl_protected"),
+            ),
+            (
+                "unprotected_dacl",
+                lambda root: root["trusted_launch_root"].__setitem__("dacl_protected", False),
+            ),
+            (
+                "missing_service_sid",
+                lambda root: root["trusted_launch_root"].pop("service_sid"),
+            ),
+            (
+                "mismatched_service_sid",
+                lambda root: root["trusted_launch_root"].__setitem__("service_sid", "S-1-5-80-1-2-3-4-5"),
+            ),
+            (
+                "invalid_case_service_sid",
+                lambda root: root.__setitem__("service_sid", "not-a-sid"),
+            ),
+            (
+                "missing_case_service_sid",
+                lambda root: root.pop("service_sid"),
+            ),
+            (
+                "missing_service_read_execute",
+                lambda root: root["trusted_launch_root"].pop("service_read_execute"),
+            ),
+            (
+                "service_read_execute_denied",
+                lambda root: root["trusted_launch_root"].__setitem__("service_read_execute", False),
+            ),
+            (
+                "missing_workload_sid",
+                lambda root: root["trusted_launch_root"].pop("workload_sid"),
+            ),
+            (
+                "invalid_workload_sid",
+                lambda root: root["trusted_launch_root"].__setitem__("workload_sid", "not-a-sid"),
+            ),
+            (
+                "wrong_valid_workload_sid",
+                lambda root: root["trusted_launch_root"].__setitem__("workload_sid", "S-1-5-18"),
+            ),
+            (
+                "missing_workload_traverse_read_attributes",
+                lambda root: root["trusted_launch_root"].pop("workload_traverse_read_attributes"),
+            ),
+            (
+                "workload_traverse_read_attributes_denied",
+                lambda root: root["trusted_launch_root"].__setitem__(
+                    "workload_traverse_read_attributes", False
+                ),
+            ),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"]["service_account_acl_setup"])
+                with self.assertRaisesRegex(
+                    ValueError, "service_account_acl_setup must prove"
+                ):
+                    VALIDATOR.validate(value)
 
     def test_stale_peer_service_denial_requires_empty_provider_effects(self) -> None:
         value = report()

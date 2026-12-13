@@ -99,8 +99,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 pub use workload_process::{
-    NativeProcessLaunch, NativeProcessLaunchRegistry, RestrictedWorkloadLaunchToken,
-    TrustedLaunchRoot, WindowsJobResourceLimits, WindowsWorkloadProcessManager,
+    provision_trusted_launch_root, NativeProcessLaunch, NativeProcessLaunchRegistry,
+    RestrictedWorkloadLaunchToken, TrustedLaunchRoot, WindowsJobResourceLimits,
+    WindowsWorkloadProcessManager,
 };
 
 /// Retain a synchronization-only Job Object handle until the service signals

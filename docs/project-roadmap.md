@@ -191,10 +191,11 @@ directory ACLs; every ancestor remains checked for reparse points and workload
 mutation access. The pipe ACL rejects this SID namespace; service state and
 control ACLs exclude it. Workloads belonging to the same service share this
 SID, so this does not establish isolation between workloads of that service.
-The SCM fixture provisions filesystem ACLs for its temporary launch tree; a
-general installer/provisioner for arbitrary trusted launch roots is still
-absent. Hosted native lifecycle validation remains required; keep 2C
-`in_progress`. Hosted run `48983302032` on `539f3b6` failed
+The SCM fixture provisions filesystem ACLs for its temporary launch tree; at
+this checkpoint, a general installer/provisioner for arbitrary trusted launch
+roots was still absent. A local install-time provisioner has since been added;
+hosted native lifecycle validation remains required. Keep 2C `in_progress`.
+Hosted run `48983302032` on `539f3b6` failed
 one native host-boundary test because it sampled Job Object active-process
 count immediately after the fixture process signaled exit; service configuration
 and SCM lifecycle steps were skipped. The local test now polls the bounded

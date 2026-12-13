@@ -119,7 +119,6 @@ Set-FixtureAcl $Root $true $read 'Traverse, ReadAttributes'
 Set-FixtureAcl (Join-Path $Root 'bin') $true $read
 Set-FixtureAcl (Join-Path $Root 'control') $true $read
 Set-FixtureAcl (Join-Path $Root 'state') $true $modify
-Set-FixtureAcl (Join-Path $Root 'launch') $true $read 'ReadAndExecute' $true
 foreach ($leaf in @(
     (Join-Path $Root 'bin\ozmaos-windows-service.exe'),
     (Join-Path $Root 'bin\ozmaos-windows-job-keeper.exe'),
@@ -129,6 +128,44 @@ foreach ($leaf in @(
     Set-FixtureAcl $leaf $false $read
 }
 Set-FixtureAcl (Join-Path $Root 'launch\workload-fixture.exe') $false $read 'ReadAndExecute'
+if ($AfterInstall) {
+    $launchPath = Join-Path $Root 'launch'
+    $launchAcl = Get-Acl -LiteralPath $launchPath
+    $ownerSid = $launchAcl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    $daclProtected = $launchAcl.AreAccessRulesProtected
+    $rules = $launchAcl.GetAccessRules(
+        $true,
+        $true,
+        [System.Security.Principal.SecurityIdentifier]
+    )
+    $serviceRequired = [int][System.Security.AccessControl.FileSystemRights]::ReadAndExecute
+    $serviceReadExecute = $false
+    $workloadRequired = [int]([System.Security.AccessControl.FileSystemRights]::Traverse -bor [System.Security.AccessControl.FileSystemRights]::ReadAttributes)
+    $workloadTraverseReadAttributes = $false
+    foreach ($rule in $rules) {
+        if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) {
+            continue
+        }
+        $rights = [int]$rule.FileSystemRights
+        if ($rule.IdentityReference.Value -eq $service.Value -and ($rights -band $serviceRequired) -eq $serviceRequired) {
+            $serviceReadExecute = $true
+        }
+        if ($rule.IdentityReference.Value -eq $WorkloadSid -and ($rights -band $workloadRequired) -eq $workloadRequired -and $rule.InheritanceFlags -eq [System.Security.AccessControl.InheritanceFlags]::None) {
+            $workloadTraverseReadAttributes = $true
+        }
+    }
+    if ($ownerSid -ne 'S-1-5-18' -or !$daclProtected -or !$serviceReadExecute -or !$workloadTraverseReadAttributes) {
+        throw "trusted launch root ACL rejected: owner=$ownerSid protected=$daclProtected service_read_execute=$serviceReadExecute workload_traverse_read_attributes=$workloadTraverseReadAttributes"
+    }
+    [PSCustomObject]@{
+        owner_sid = $ownerSid
+        dacl_protected = $daclProtected
+        service_sid = $service.Value
+        service_read_execute = $serviceReadExecute
+        workload_sid = $WorkloadSid
+        workload_traverse_read_attributes = $workloadTraverseReadAttributes
+    } | ConvertTo-Json -Compress | ForEach-Object { "launch_root_acl=$($_)" }
+}
 "service_sid=$($service.Value)"
 "workload_sid=$WorkloadSid"
 "service_identity=$($service.Value)"
@@ -150,6 +187,22 @@ struct Evidence {
     cleanup: Option<String>,
     current_stage: Option<String>,
     stages: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedLaunchRootAclEvidence {
+    owner_sid: String,
+    dacl_protected: bool,
+    service_sid: String,
+    service_read_execute: bool,
+    workload_sid: String,
+    workload_traverse_read_attributes: bool,
+}
+
+struct ServiceAclSetupEvidence {
+    service_sid: String,
+    trusted_launch_root: TrustedLaunchRootAclEvidence,
 }
 
 struct Fixture {
@@ -226,6 +279,18 @@ fn workload_fixture_child_mode_uses_an_exact_quoted_command_line_argument() {
 }
 
 #[test]
+fn scm_fixture_leaves_trusted_launch_root_acl_to_service_install() {
+    assert!(!ACL_SCRIPT.contains("Set-FixtureAcl (Join-Path $Root 'launch')"));
+    assert!(ACL_SCRIPT.contains("Set-FixtureAcl (Join-Path $Root 'launch\\workload-fixture.exe')"));
+    assert!(ACL_SCRIPT.contains("Get-Acl -LiteralPath $launchPath"));
+    assert!(ACL_SCRIPT.contains("$ownerSid -ne 'S-1-5-18'"));
+    assert!(ACL_SCRIPT.contains("$daclProtected"));
+    assert!(ACL_SCRIPT.contains("$serviceReadExecute"));
+    assert!(ACL_SCRIPT.contains("$workloadTraverseReadAttributes"));
+    assert!(ACL_SCRIPT.contains("launch_root_acl="));
+}
+
+#[test]
 fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     if std::env::var_os("OZMA_RUN_WINDOWS_SCM_INTEGRATION").as_deref() != Some(OsStr::new("1")) {
         eprintln!("SCM integration skipped; set OZMA_RUN_WINDOWS_SCM_INTEGRATION=1 on an elevated Windows runner");
@@ -294,11 +359,23 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         evidence.cases.insert("install".into(), json!("passed"));
 
         set_stage(&mut evidence, "service_account_acl_setup");
-        let service_sid = apply_service_acl(fixture)?;
+        let service_acl = apply_service_acl(fixture)?;
         evidence.config_sha256 = Some(sha256_file(&fixture.config_path)?);
         evidence.cases.insert(
             "service_account_acl_setup".into(),
-            json!({"status":"exercised","service_sid":service_sid,"pipe_server_acl":"explicit"}),
+            json!({
+                "status":"exercised",
+                "service_sid":service_acl.service_sid,
+                "pipe_server_acl":"explicit",
+                "trusted_launch_root":{
+                    "owner_sid":service_acl.trusted_launch_root.owner_sid,
+                    "dacl_protected":service_acl.trusted_launch_root.dacl_protected,
+                    "service_sid":service_acl.trusted_launch_root.service_sid,
+                    "service_read_execute":service_acl.trusted_launch_root.service_read_execute,
+                    "workload_sid":service_acl.trusted_launch_root.workload_sid,
+                    "workload_traverse_read_attributes":service_acl.trusted_launch_root.workload_traverse_read_attributes
+                }
+            }),
         );
 
         set_stage(&mut evidence, "start_and_running");
@@ -2057,9 +2134,10 @@ fn set_fixture_active_process_limit(fixture: &Fixture, limit: u32) -> Result<Str
     Ok(hex(&Sha256::digest(&encoded)))
 }
 
-fn apply_service_acl(fixture: &Fixture) -> Result<String, String> {
-    let service_sid = run_acl_script(&fixture.root, &fixture.service_name, true)?
-        .ok_or("ACL helper did not resolve the virtual service SID")?;
+fn apply_service_acl(fixture: &Fixture) -> Result<ServiceAclSetupEvidence, String> {
+    let (service_sid, trusted_launch_root) =
+        run_acl_script(&fixture.root, &fixture.service_name, true)?
+            .ok_or("ACL helper did not resolve the virtual service SID")?;
     let mut config: Value = serde_json::from_slice(
         &fs::read(&fixture.config_path).map_err(|error| format!("read service config: {error}"))?,
     )
@@ -2071,14 +2149,17 @@ fn apply_service_acl(fixture: &Fixture) -> Result<String, String> {
     let encoded = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
     fs::write(&fixture.config_path, encoded)
         .map_err(|error| format!("write explicit service pipe DACL: {error}"))?;
-    Ok(service_sid)
+    Ok(ServiceAclSetupEvidence {
+        service_sid,
+        trusted_launch_root,
+    })
 }
 
 fn run_acl_script(
     root: &Path,
     service_name: &OsStr,
     after_install: bool,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, TrustedLaunchRootAclEvidence)>, String> {
     let workload_sid = RestrictedWorkloadLaunchToken::restricting_sid_string_for_service(
         &service_name.to_string_lossy(),
     )
@@ -2122,7 +2203,13 @@ fn run_acl_script(
             .find_map(|line| line.strip_prefix("service_sid="))
             .filter(|sid| sid.starts_with("S-1-"))
             .ok_or("ACL helper output did not include a valid service SID")?;
-        Ok(Some(sid.to_owned()))
+        let launch_root_acl = output
+            .lines()
+            .find_map(|line| line.strip_prefix("launch_root_acl="))
+            .ok_or("ACL helper output omitted trusted launch root readback")?;
+        let launch_root_acl = serde_json::from_str::<TrustedLaunchRootAclEvidence>(launch_root_acl)
+            .map_err(|error| format!("parse trusted launch root ACL readback: {error}"))?;
+        Ok(Some((sid.to_owned(), launch_root_acl)))
     } else {
         Ok(None)
     }

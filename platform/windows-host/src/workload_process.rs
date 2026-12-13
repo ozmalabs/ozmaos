@@ -46,33 +46,35 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::{
     CloseHandle, DuplicateHandle, GetLastError, LocalFree, SetLastError, ERROR_ALREADY_EXISTS,
-    ERROR_FILE_NOT_FOUND, ERROR_NO_TOKEN, ERROR_PATH_NOT_FOUND, HANDLE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_TOKEN, ERROR_PATH_NOT_FOUND, HANDLE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows_sys::Win32::Security::Authorization::SE_WINDOW_OBJECT;
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT,
 };
 use windows_sys::Win32::Security::{
     AccessCheck, AclSizeInformation, AddAccessAllowedAceEx, AddAce, AdjustTokenPrivileges, CopySid,
     CreateRestrictedToken, DuplicateToken, DuplicateTokenEx, GetAce, GetAclInformation,
-    GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
-    InitializeAcl, IsTokenRestricted, IsValidAcl, IsValidSecurityDescriptor, IsValidSid,
-    MakeAbsoluteSD, MapGenericMask, SecurityImpersonation, SetSecurityDescriptorDacl,
-    SetUserObjectSecurity, TokenElevation, TokenGroups, TokenPrimary, TokenPrivileges,
-    TokenRestrictedSids, TokenSessionId, TokenType, TokenUser, ACCESS_ALLOWED_ACE,
-    ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
-    DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
-    INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+    GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
+    GetSecurityDescriptorOwner, GetTokenInformation, InitializeAcl, IsTokenRestricted, IsValidAcl,
+    IsValidSecurityDescriptor, IsValidSid, LookupAccountNameW, MakeAbsoluteSD, MapGenericMask,
+    SecurityImpersonation, SetSecurityDescriptorDacl, SetUserObjectSecurity, SidTypeUser,
+    TokenElevation, TokenGroups, TokenPrimary, TokenPrivileges, TokenRestrictedSids,
+    TokenSessionId, TokenType, TokenUser, ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL,
+    ACL_REVISION, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE,
+    GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES,
+    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, PROTECTED_DACL_SECURITY_INFORMATION,
     SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS,
-    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    SID_NAME_USE, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
 };
 #[cfg(any(debug_assertions, test))]
 use windows_sys::Win32::Security::{
-    GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, SetSecurityDescriptorGroup,
-    SetSecurityDescriptorOwner, TokenOwner, TokenPrimaryGroup, TOKEN_OWNER, TOKEN_PRIMARY_GROUP,
+    GetSecurityDescriptorGroup, SetSecurityDescriptorGroup, SetSecurityDescriptorOwner, TokenOwner,
+    TokenPrimaryGroup, TOKEN_OWNER, TOKEN_PRIMARY_GROUP,
 };
 use windows_sys::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -883,6 +885,334 @@ impl TrustedLaunchRoot {
             false
         }
     }
+}
+
+/// Apply the service's protected launch-root ownership and access policy to an
+/// existing local directory. The directory itself is updated by handle and
+/// children are deliberately left to the package/fixture provisioner.
+///
+/// `service_account_name` must be the exact account name supplied to SCM. A
+/// virtual service account is additionally bound to `service_name`; managed
+/// service account syntax is validated by the service configuration loader.
+pub fn provision_trusted_launch_root(
+    path: impl AsRef<Path>,
+    service_name: &str,
+    service_account_name: &str,
+) -> Result<(), BrokerFault> {
+    let path = path.as_ref();
+    if !path.is_absolute()
+        || path.components().any(|part| {
+            matches!(
+                part,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let workload_sid = WorkloadRestrictingSid::for_service_name(service_name)?;
+    validate_service_account_binding(service_name, service_account_name)?;
+    if service_account_name.is_empty()
+        || service_account_name.len() > 1024
+        || service_account_name.contains('\0')
+    {
+        return Err(BrokerFault::Denied);
+    }
+
+    let wide_path = path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let raw_handle = unsafe {
+        CreateFileW(
+            wide_path.as_ptr(),
+            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+            FILE_SHARE_READ,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if raw_handle.is_null() || raw_handle == -1isize as HANDLE {
+        return Err(win32_failure("CreateFileW(provision trusted launch root)"));
+    }
+    let root_handle = OwnedHandle(raw_handle);
+    let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+    if unsafe { GetFileInformationByHandle(root_handle.0, &mut information) } == 0 {
+        return Err(win32_failure(
+            "GetFileInformationByHandle(provision trusted launch root)",
+        ));
+    }
+    if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        || information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let final_path = final_path_for_handle(root_handle.0)?;
+    if !same_windows_path(path, &final_path) || !is_local_drive_path(&final_path) {
+        return Err(BrokerFault::Denied);
+    }
+
+    let service_sid = lookup_service_account_sid(service_account_name)?;
+    let service_sid_text = sid_to_string(service_sid.as_ptr().cast_mut().cast())?;
+    let workload_sid_text = workload_sid.to_string();
+    let sddl = trusted_launch_root_sddl(&service_sid_text, &workload_sid_text);
+    let wide_sddl = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let mut descriptor = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+        || descriptor.is_null()
+    {
+        if !descriptor.is_null() {
+            unsafe { LocalFree(descriptor) };
+        }
+        return Err(win32_failure(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW(launch root)",
+        ));
+    }
+    let descriptor = LocalSecurityDescriptor(descriptor);
+    if unsafe { IsValidSecurityDescriptor(descriptor.0) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let mut owner = null_mut();
+    let mut owner_defaulted = 0;
+    let mut present = 0;
+    let mut dacl = null_mut();
+    let mut dacl_defaulted = 0;
+    if unsafe { GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut owner_defaulted) } == 0
+        || owner.is_null()
+        || unsafe {
+            GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut dacl_defaulted)
+        } == 0
+        || present == 0
+        || dacl.is_null()
+        || unsafe { IsValidSid(owner) } == 0
+        || unsafe { IsValidAcl(dacl) } == 0
+        || copied_sid(owner)? != SYSTEM_SID
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let mut expected_control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut expected_control, &mut revision) }
+        == 0
+        || expected_control & SE_DACL_PROTECTED == 0
+    {
+        return Err(BrokerFault::Denied);
+    }
+
+    let status = unsafe {
+        SetSecurityInfo(
+            root_handle.0,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            owner,
+            null_mut(),
+            dacl,
+            null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(map_win32_error(status));
+    }
+
+    verify_provisioned_launch_root_acl(root_handle.0, owner, dacl)
+}
+
+fn validate_service_account_binding(
+    service_name: &str,
+    service_account_name: &str,
+) -> Result<(), BrokerFault> {
+    let prefix = "NT SERVICE\\";
+    if service_account_name
+        .get(..prefix.len())
+        .is_some_and(|value| value.eq_ignore_ascii_case(prefix))
+        && !service_account_name.eq_ignore_ascii_case(&format!("{prefix}{service_name}"))
+    {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(())
+}
+
+fn trusted_launch_root_sddl(service_sid: &str, workload_sid: &str) -> String {
+    format!(
+        "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;{service_sid})(A;;0x000000a0;;;{workload_sid})"
+    )
+}
+
+fn is_local_drive_path(path: &Path) -> bool {
+    let normalized = windows_path_units(path);
+    normalized.len() >= 3
+        && ((b'a' as u16..=b'z' as u16).contains(&normalized[0])
+            || (b'A' as u16..=b'Z' as u16).contains(&normalized[0]))
+        && normalized[1] == b':' as u16
+        && normalized[2] == b'\\' as u16
+}
+
+fn lookup_service_account_sid(account_name: &str) -> Result<AlignedSid, BrokerFault> {
+    let wide_name = account_name
+        .encode_utf16()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let mut sid_length = 0u32;
+    let mut domain_length = 0u32;
+    let mut account_use: SID_NAME_USE = 0;
+    let first = unsafe {
+        LookupAccountNameW(
+            null(),
+            wide_name.as_ptr(),
+            null_mut(),
+            &mut sid_length,
+            null_mut(),
+            &mut domain_length,
+            &mut account_use,
+        )
+    };
+    if first != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+        return Err(BrokerFault::Denied);
+    }
+    if !(8..=SECURITY_MAX_SID_SIZE).contains(&sid_length) || domain_length > 1024 {
+        return Err(BrokerFault::Denied);
+    }
+    let mut sid = AlignedSid(vec![0u64; (sid_length as usize).div_ceil(size_of::<u64>())]);
+    let mut domain = vec![0u16; domain_length.max(1) as usize];
+    let mut actual_sid_length = sid_length;
+    let mut actual_domain_length = domain_length;
+    let mut account_use: SID_NAME_USE = 0;
+    if unsafe {
+        LookupAccountNameW(
+            null(),
+            wide_name.as_ptr(),
+            sid.as_mut_ptr().cast(),
+            &mut actual_sid_length,
+            domain.as_mut_ptr(),
+            &mut actual_domain_length,
+            &mut account_use,
+        )
+    } == 0
+        || actual_sid_length != sid_length
+        || actual_domain_length > domain_length
+        || account_use != SidTypeUser
+        || unsafe { IsValidSid(sid.as_ptr().cast_mut().cast()) } == 0
+        || unsafe { GetLengthSid(sid.as_ptr().cast_mut().cast()) } != actual_sid_length
+    {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(sid)
+}
+
+struct AlignedSid(Vec<u64>);
+
+impl AlignedSid {
+    fn as_ptr(&self) -> *const core::ffi::c_void {
+        self.0.as_ptr().cast()
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut core::ffi::c_void {
+        self.0.as_mut_ptr().cast()
+    }
+}
+
+fn sid_to_string(sid: *mut core::ffi::c_void) -> Result<String, BrokerFault> {
+    if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let mut text = null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 || text.is_null() {
+        return Err(win32_failure("ConvertSidToStringSidW(service account)"));
+    }
+    let result = unsafe {
+        let mut length = 0usize;
+        while length < 256 && *text.add(length) != 0 {
+            length += 1;
+        }
+        if length == 0 || length == 256 {
+            Err(BrokerFault::Denied)
+        } else {
+            String::from_utf16(std::slice::from_raw_parts(text, length))
+                .map_err(|_| BrokerFault::Denied)
+        }
+    };
+    unsafe { LocalFree(text.cast()) };
+    result
+}
+
+fn verify_provisioned_launch_root_acl(
+    handle: HANDLE,
+    expected_owner: *mut core::ffi::c_void,
+    expected_dacl: *mut ACL,
+) -> Result<(), BrokerFault> {
+    let mut owner = null_mut();
+    let mut group = null_mut();
+    let mut dacl = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT as u32,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            &mut group,
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 || descriptor.is_null() {
+        return Err(BrokerFault::Denied);
+    }
+    let descriptor = LocalSecurityDescriptor(descriptor);
+    if unsafe { IsValidSecurityDescriptor(descriptor.0) } == 0
+        || owner.is_null()
+        || group.is_null()
+        || dacl.is_null()
+        || unsafe { IsValidAcl(dacl) } == 0
+        || copied_sid(owner)? != copied_sid(expected_owner)?
+        || acl_bytes(dacl)? != acl_bytes(expected_dacl)?
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0
+        || control & SE_DACL_PROTECTED == 0
+    {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(())
+}
+
+fn acl_bytes(acl: *mut ACL) -> Result<Vec<u8>, BrokerFault> {
+    if acl.is_null() || unsafe { IsValidAcl(acl) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let mut info: ACL_SIZE_INFORMATION = unsafe { zeroed() };
+    if unsafe {
+        GetAclInformation(
+            acl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+        || info.AclBytesInUse < size_of::<ACL>() as u32
+        || info.AclBytesInUse > unsafe { u32::from((*acl).AclSize) }
+    {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(unsafe {
+        std::slice::from_raw_parts(acl.cast::<u8>(), info.AclBytesInUse as usize).to_vec()
+    })
 }
 
 fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
@@ -10447,6 +10777,44 @@ mod tests {
                 .unwrap()
         );
         assert!(WorkloadRestrictingSid::for_service_name("invalid/service").is_err());
+    }
+
+    #[test]
+    fn launch_root_provisioning_binds_virtual_account_and_emits_exact_policy() {
+        assert!(
+            validate_service_account_binding("Ozma.Service-1", r"nt service\ozma.service-1")
+                .is_ok()
+        );
+        assert_eq!(
+            validate_service_account_binding("Ozma.Service-1", r"NT SERVICE\different-service"),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            trusted_launch_root_sddl("S-1-5-80-123", "S-1-5-21-1-2-3"),
+            "O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;S-1-5-80-123)(A;;0x000000a0;;;S-1-5-21-1-2-3)"
+        );
+    }
+
+    #[test]
+    fn launch_root_provisioning_rejects_relative_path_before_account_lookup() {
+        assert_eq!(
+            provision_trusted_launch_root("relative\\launch", "OzmaProvisionTest", "invalid"),
+            Err(BrokerFault::Denied)
+        );
+    }
+
+    #[test]
+    fn launch_root_provisioning_rejects_non_directory_target() {
+        static NEXT_PROVISION_FILE: AtomicU64 = AtomicU64::new(0);
+        let file = std::env::temp_dir().join(format!(
+            "ozmaos-launch-root-provision-file-{}-{}.tmp",
+            std::process::id(),
+            NEXT_PROVISION_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&file, b"not a directory").expect("create non-directory fixture");
+        let result = provision_trusted_launch_root(&file, "OzmaProvisionTest", "invalid");
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(result, Err(BrokerFault::Denied));
     }
 
     #[test]

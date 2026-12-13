@@ -34,6 +34,7 @@ REQUIRED_CASES = {
 SETUP_CASES = {"fixture_and_signed_catalog", "service_account_acl_setup"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+SID_RE = re.compile(r"^S-1-([0-9]+)(?:-([0-9]+))+$", re.IGNORECASE)
 CANDIDATE_RESTRICTION_SIDS = {
     "builtin-users": "01020000000000052000000021020000",
     "all-application-packages": "010200000000000f0200000001000000",
@@ -67,6 +68,56 @@ def _path_is_within(path: str, root: str) -> bool:
     path_parts = _windows_path_parts(path)
     root_parts = _windows_path_parts(root)
     return bool(root_parts) and len(path_parts) >= len(root_parts) and path_parts[: len(root_parts)] == root_parts
+
+
+def _valid_sid(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    match = SID_RE.fullmatch(value)
+    if not match:
+        return False
+    parts = value.split("-")[2:]
+    if not 1 <= len(parts[1:]) <= 15:
+        return False
+    try:
+        authority = int(parts[0], 10)
+        sub_authorities = [int(part, 10) for part in parts[1:]]
+    except ValueError:
+        return False
+    return authority <= (1 << 48) - 1 and all(0 <= part <= 0xFFFFFFFF for part in sub_authorities)
+
+
+def _expected_workload_restricting_sid(service_name: str) -> str:
+    normalized = service_name.lower().encode("ascii")
+    digest = hashlib.sha256(b"org.ozma.workload-restricting-sid.v1\0" + normalized).digest()
+    authority = int.from_bytes(bytes((0x4F, 0x5A, 0x4D, 0x41, 0x00, 0x01)), "big")
+    sub_authorities = [
+        1,
+        int.from_bytes(digest[0:4], "big"),
+        int.from_bytes(digest[4:8], "big"),
+        int.from_bytes(digest[8:12], "big"),
+    ]
+    return "S-1-" + str(authority) + "-" + "-".join(str(value) for value in sub_authorities)
+
+
+def validate_service_account_acl_setup(value: Any, service_name: str) -> None:
+    root = value.get("trusted_launch_root") if isinstance(value, dict) else None
+    service_sid = value.get("service_sid") if isinstance(value, dict) else None
+    expected_workload_sid = _expected_workload_restricting_sid(service_name)
+    if (
+        not isinstance(root, dict)
+        or not _valid_sid(service_sid)
+        or root.get("owner_sid") != "S-1-5-18"
+        or root.get("dacl_protected") is not True
+        or root.get("service_sid") != service_sid
+        or root.get("service_read_execute") is not True
+        or root.get("workload_sid") != expected_workload_sid
+        or not _valid_sid(root.get("workload_sid"))
+        or root.get("workload_traverse_read_attributes") is not True
+    ):
+        raise ValueError(
+            "service_account_acl_setup must prove a SYSTEM-owned protected trusted launch root with matching service read/execute and the service-specific workload traverse/read-attributes grant"
+        )
 
 
 def validate_candidate_sid_probe(
@@ -370,7 +421,9 @@ def validate(report: Any) -> None:
         raise ValueError("run_id must identify the hosted workflow run")
     if not isinstance(report.get("run_attempt"), str) or not report["run_attempt"].isdigit():
         raise ValueError("run_attempt must identify the hosted workflow attempt")
-    if not isinstance(report.get("service_name"), str) or not report["service_name"].startswith("OzmaScm"):
+    if not isinstance(report.get("service_name"), str) or not re.fullmatch(
+        r"OzmaScm[A-Za-z0-9._-]{1,249}", report["service_name"]
+    ):
         raise ValueError("service_name must identify the isolated test service")
     if not isinstance(report.get("fixture_root"), str) or not report["fixture_root"]:
         raise ValueError("fixture_root must be recorded")
@@ -417,6 +470,7 @@ def validate(report: Any) -> None:
         if status not in allowed:
             expected = "passed or exercised" if name in SETUP_CASES else "passed"
             raise ValueError(f"case {name} must be {expected}, got {status!r}")
+    validate_service_account_acl_setup(cases["service_account_acl_setup"], report["service_name"])
     overlap_case = cases["workload_overlap_lifecycle"]
     overlap_stop = overlap_case.get("normal_stop") if isinstance(overlap_case, dict) else None
     if (

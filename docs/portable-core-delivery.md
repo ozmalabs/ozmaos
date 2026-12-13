@@ -973,9 +973,9 @@ namespace; service state and service-control ACLs exclude it. Workloads of one
 service share this SID, so this design does not establish cross-workload
 isolation within that service.
 The SCM fixture provisions the filesystem ACEs for its temporary launch tree;
-a general installer/provisioner for arbitrary trusted launch roots is still
-absent. Native SCM launch and complete lifecycle validation remain required;
-2C stays `in_progress`. Hosted run `48983302032` on `539f3b6` failed one native
+at this checkpoint a general installer/provisioner for arbitrary trusted
+launch roots was still absent. Native SCM launch and complete lifecycle
+validation remain required; 2C stays `in_progress`. Hosted run `48983302032` on `539f3b6` failed one native
 host-boundary test because it sampled Job Object active-process count
 immediately after the process signaled exit; the service-config and SCM
 lifecycle steps were skipped. A bounded wait for Job Object emptiness now
@@ -984,6 +984,24 @@ Hosted run `48983926160` on `017e900` passed the native host-boundary suite but
 failed SCM fixture setup: Windows PowerShell 5 rejected a trailing comma in
 the inline ACL script, so no SCM lifecycle cases ran. The comma is removed
 locally; the next hosted run must exercise the fixture and lifecycle.
+
+The current local 2C.5/2C.7 increment closes the missing install-time
+launch-root ACL path. After registering the service and configuring SCM
+recovery, install resolves the configured service account, opens the existing
+local directory without following a reparse point, applies a protected
+SYSTEM-owned DACL by the pinned directory handle, and verifies owner/DACL
+readback. The service gets read/execute; its service-derived restricted
+workload SID gets traversal/read-attributes. The SCM fixture no longer writes
+the root ACL itself and reports the native ACL readback for validation; it
+continues to provision the fixture image ACL. Provisioning is non-recursive and
+does not secure package children or prove image immutability. If provisioning
+fails, install attempts to remove the newly registered service. Linux
+`scripts/check.sh`, `scripts/preflight.sh`, Windows GNU harness compilation,
+all 54 report-validator tests, and three focused provisioner tests under Wine
+pass locally. Native Windows service-account lookup, SYSTEM ownership changes,
+SCM lifecycle, and ACL report validation on the hosted runner remain pending;
+Wine does not verify those Windows semantics. Keep 2C `in_progress` and
+qualification `none` until native confirmation and the broader provider matrix.
 
 Hosted run `48997380258` on `94ed91e` (Windows Server 2025 build 26100;
 SCM artifact SHA-256 `eac0ce20edcc973cddc7193ba951160d149b09a456422624d2928666249e12d7`)
