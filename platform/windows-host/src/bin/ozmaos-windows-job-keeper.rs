@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+#[cfg(any(windows, test))]
 fn parse_handles(args: &[std::ffi::OsString]) -> Option<[usize; 3]> {
     if args.len() != 3 {
         return None;
