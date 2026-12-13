@@ -7527,6 +7527,170 @@ mod sqlite_private_settings_tests {
         assert_eq!(receipt, json!({"request_id":id,"revision":1}));
     }
 
+    fn expected_settings_fault(name: &str) -> PipeBrokerFault {
+        match name {
+            "conflict" => PipeBrokerFault::Conflict,
+            "uncertain" => PipeBrokerFault::Uncertain,
+            other => panic!("unexpected settings-vector fault: {other}"),
+        }
+    }
+
+    #[test]
+    fn sqlite_settings_provider_matches_shared_vector_across_reopen() {
+        let vector: Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/private-settings-provider-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let app_id = vector["scope"]["app_id"].as_str().unwrap();
+        let namespace = vector["scope"]["namespace"].as_str().unwrap();
+        let app_instance = vector["scope"]["app_instance"].as_str().unwrap();
+        let other_app = vector["scope"]["other_app_id"].as_str().unwrap();
+        let other_namespace = vector["scope"]["other_namespace"].as_str().unwrap();
+        let other_instance = vector["scope"]["other_app_instance"].as_str().unwrap();
+        let key = vector["key"].as_str().unwrap();
+        let primary_request_id = vector["put"]["request_id"].as_str().unwrap();
+        let database = TestDatabase::new();
+        let make_session = |instance: &str, app: &str, ns: &str| {
+            let mut authorized = session(instance, true);
+            let scope = authorized.context.settings.as_mut().unwrap();
+            scope.app_id = app.to_owned();
+            scope.namespace = ns.to_owned();
+            scope.limits = ManifestSettingsLimits {
+                max_value_bytes: vector["limits"]["max_value_bytes"].as_u64().unwrap() as usize,
+                max_total_bytes: vector["limits"]["max_total_bytes"]
+                    .as_u64()
+                    .map(|n| n as usize),
+            };
+            authorized
+        };
+        let primary = make_session(app_instance, app_id, namespace);
+        let put_payload = json!({
+            "key":key,
+            "value":vector["put"]["value"],
+            "expected_revision":vector["put"]["expected_revision"]
+        });
+        let mut backend = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+        let committed =
+            dispatch_private_settings(&primary, primary_request_id, 6, &put_payload, &mut backend)
+                .unwrap();
+        assert_eq!(committed["request_id"], primary_request_id);
+        assert_eq!(committed["revision"], vector["put"]["revision"]);
+        drop(backend);
+
+        let mut backend = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+        assert_eq!(
+            dispatch_private_settings(&primary, primary_request_id, 6, &put_payload, &mut backend)
+                .unwrap(),
+            committed
+        );
+        assert_eq!(
+            dispatch_private_settings(
+                &primary,
+                primary_request_id,
+                6,
+                &json!({
+                    "key":key,
+                    "value":vector["changed_body"]["value"],
+                    "expected_revision":vector["changed_body"]["expected_revision"]
+                }),
+                &mut backend,
+            ),
+            Err(expected_settings_fault(
+                vector["changed_body"]["error"].as_str().unwrap(),
+            ))
+        );
+        assert_eq!(
+            dispatch_private_settings(
+                &primary,
+                vector["stale_cas"]["request_id"].as_str().unwrap(),
+                6,
+                &json!({
+                    "key":key,
+                    "value":vector["stale_cas"]["value"],
+                    "expected_revision":vector["stale_cas"]["expected_revision"]
+                }),
+                &mut backend,
+            ),
+            Err(expected_settings_fault(
+                vector["stale_cas"]["error"].as_str().unwrap(),
+            ))
+        );
+        for (isolated, operation) in [
+            (
+                make_session(other_instance, other_app, namespace),
+                &vector["isolated_app_put"],
+            ),
+            (
+                make_session(app_instance, app_id, other_namespace),
+                &vector["isolated_namespace_put"],
+            ),
+        ] {
+            let receipt = dispatch_private_settings(
+                &isolated,
+                operation["request_id"].as_str().unwrap(),
+                6,
+                &json!({"key":key,"value":operation["value"],"expected_revision":0}),
+                &mut backend,
+            )
+            .unwrap();
+            assert_eq!(receipt["revision"], 1);
+            assert_eq!(
+                dispatch_private_settings(
+                    &isolated,
+                    &request_id('f'),
+                    5,
+                    &json!({"key":key}),
+                    &mut backend
+                )
+                .unwrap()["value"],
+                operation["value"]
+            );
+        }
+        assert_eq!(
+            dispatch_private_settings(
+                &primary,
+                &request_id('e'),
+                5,
+                &json!({"key":key}),
+                &mut backend
+            )
+            .unwrap(),
+            json!({
+                "revision":vector["expected"]["revision"],
+                "value":vector["expected"]["primary_value"]
+            })
+        );
+        let changed_instance = make_session(other_instance, app_id, namespace);
+        assert_eq!(primary.context.app_instance, app_instance);
+        assert_eq!(changed_instance.context.app_instance, other_instance);
+        assert_eq!(
+            dispatch_private_settings(
+                &changed_instance,
+                primary_request_id,
+                6,
+                &put_payload,
+                &mut backend
+            ),
+            Err(expected_settings_fault(
+                vector["expected"]["changed_instance_error"]
+                    .as_str()
+                    .unwrap(),
+            ))
+        );
+        assert_eq!(
+            dispatch_private_settings(
+                &primary,
+                &request_id('f'),
+                5,
+                &json!({"key":key}),
+                &mut backend
+            )
+            .unwrap()["value"],
+            vector["expected"]["primary_value"]
+        );
+    }
+
     #[test]
     fn sqlite_settings_backend_pins_database_path_until_drop() {
         let database = TestDatabase::new();

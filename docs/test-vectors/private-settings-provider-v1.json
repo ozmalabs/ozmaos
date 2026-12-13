@@ -1,0 +1,46 @@
+{
+  "vector_version": 1,
+  "limits": {
+    "max_value_bytes": 256,
+    "max_total_bytes": 1024
+  },
+  "scope": {
+    "app_id": "org.ozma.settings-vector",
+    "namespace": "org.ozma.settings-vector.private",
+    "app_instance": "settings-vector-instance-a",
+    "other_app_id": "org.ozma.settings-vector.other-app",
+    "other_namespace": "org.ozma.settings-vector.other-private",
+    "other_app_instance": "settings-vector-instance-b"
+  },
+  "key": "theme",
+  "put": {
+    "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "value": "dark",
+    "expected_revision": 0,
+    "revision": 1
+  },
+  "changed_body": {
+    "value": "light",
+    "expected_revision": 0,
+    "error": "conflict"
+  },
+  "stale_cas": {
+    "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "value": "blue",
+    "expected_revision": 0,
+    "error": "conflict"
+  },
+  "isolated_app_put": {
+    "request_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "value": "app-scope"
+  },
+  "isolated_namespace_put": {
+    "request_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "value": "namespace-scope"
+  },
+  "expected": {
+    "primary_value": "dark",
+    "revision": 1,
+    "changed_instance_error": "uncertain"
+  }
+}

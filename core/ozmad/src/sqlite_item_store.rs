@@ -2477,11 +2477,12 @@ mod tests {
         let other_owner = vector["scope"]["other_owner"].as_str().unwrap();
         let limit = vector["page_limit"].as_u64().unwrap() as usize;
         let decode = |value: &serde_json::Value| {
-            value
-                .as_str()
-                .unwrap()
-                .as_bytes()
-                .chunks_exact(2)
+            let hex = value.as_str().unwrap();
+            assert_eq!(hex.len() % 2, 0, "feed vector hex must have complete bytes");
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
                 .collect::<Vec<_>>()
         };

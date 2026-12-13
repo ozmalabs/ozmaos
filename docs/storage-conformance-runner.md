@@ -1,7 +1,8 @@
 # Local storage conformance runner
 
-Run `python3 scripts/run-storage-conformance.py` to execute development checks
-around the shared `storage-provider-v1.json` vector:
+Run `python3 scripts/run-storage-conformance.py` to execute local provider
+conformance and recovery checks around the shared storage and private-settings
+vectors:
 
 1. Validate the vector structure, initial state, CAS commit, exact replay,
    stale-write conflict, and payload digests.
@@ -26,7 +27,10 @@ around the shared `storage-provider-v1.json` vector:
 10. Run six FS6 residency selectors for broker renewal authorization, renewal
    scope/TTL/expiry, cached-digest preflight, counter-exhaustion preflight,
    cross-caller reservations under eviction pressure, and scoped cache removal.
-11. Compare owner-scoped file-entry feed pages, cursor continuation after
+11. Run the Core file-backed private-settings provider vector through the
+    shared `CoreSettingsHandler`, including reopen, exact replay, changed-body
+    conflict, stale CAS, app/namespace isolation, and changed-instance denial.
+12. Compare owner-scoped file-entry feed pages, cursor continuation after
     reopen, foreign-owner denial, and stale-cursor denial after a graph change
     across Core `LocalItemStore` and `SqliteItemStore` using
     `file-entry-feed-v1.json`.
@@ -67,6 +71,15 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p ozmaos-windows-host
 
 Wine results are simulated development evidence, not native Windows or SCM
 evidence.
+
+The Windows SQLite settings provider consumes
+`private-settings-provider-v1.json` in a focused Windows-host unit test through
+its authorized settings dispatch seam. The Core file-backed selector uses the
+shared `CoreSettingsHandler`. Native signed-SCM coverage exercises the same
+receipt replay/conflict behavior in `windows_service_scm_lifecycle`; the SCM
+runner and report validator are separate from this local provider runner.
+Neither provider tests nor SCM process-restart evidence qualify physical
+power-loss durability or close the WAL/SHM sidecar path race.
 
 The shared `file-entry-feed-v1.json` vector is consumed by Core
 `LocalItemStore`/`SqliteItemStore` through this runner and by the Windows

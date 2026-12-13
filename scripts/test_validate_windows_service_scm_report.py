@@ -513,6 +513,17 @@ for phase in ("pending_persisted", "dacl_written"):
         "recovery_trace_markers": [reconciliation],
     }
 CASES["ace_journal_crash_recovery"] = {"status": "passed"}
+CASES["restart_and_durable_replay"] = {
+    "status": "passed",
+    "pid_before": 10,
+    "pid_after": 11,
+    "settings_replay_request_id": "e" * 64,
+    "settings_replay_revision": 1,
+    "settings_changed_body_conflict": True,
+    "settings_changed_body_error": 'pipe operation settings_put failed: {"Err":"conflict"}',
+    "settings_value_after_changed_body": "blue",
+    "settings_revision_after_changed_body": 1,
+}
 
 
 def report() -> dict:
@@ -894,6 +905,22 @@ class WindowsServiceReportTests(unittest.TestCase):
         del value["cases"]["crash_recovery"]
         with self.assertRaisesRegex(ValueError, "missing required lifecycle cases"):
             VALIDATOR.validate(value)
+
+    def test_settings_restart_requires_same_id_changed_body_conflict_and_no_effect(self) -> None:
+        mutations = (
+            ("settings_replay_request_id", "not-a-sha256"),
+            ("settings_replay_revision", 2),
+            ("settings_changed_body_conflict", False),
+            ("settings_changed_body_error", 'pipe operation settings_put failed: {"Err":"denied"}'),
+            ("settings_value_after_changed_body", "red"),
+            ("settings_revision_after_changed_body", 2),
+        )
+        for field, invalid in mutations:
+            with self.subTest(field=field):
+                value = report()
+                value["cases"]["restart_and_durable_replay"][field] = invalid
+                with self.assertRaisesRegex(ValueError, "settings restart case must prove"):
+                    VALIDATOR.validate(value)
 
     def test_rejects_malformed_case_status(self) -> None:
         value = report()

@@ -584,6 +584,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
 
         set_stage(&mut evidence, "pipe_settings_and_ozmafs_put");
         let settings_put = json!({"key":"lifecycle/theme","value":"blue","expected_revision":0});
+        let settings_request_id = request_id_for("settings_put", &settings_put)?;
         let (settings_receipt, settings_put_attempts) =
             retry_idempotent_pipe_request_with_attempts(
                 &fixture.pipe_name,
@@ -1154,6 +1155,34 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         )?;
         if setting["value"] != "blue" || setting["revision"] != 1 {
             return Err(format!("settings did not survive restart: {setting}"));
+        }
+        set_stage(&mut evidence, "restart_settings_changed_body_conflict");
+        let changed_settings_body = json!({
+            "key":"lifecycle/theme",
+            "value":"red",
+            "expected_revision":0
+        });
+        let settings_changed_body_error = pipe_request_with_request_id(
+            &fixture.pipe_name,
+            "settings_put",
+            &settings_request_id,
+            changed_settings_body,
+        )
+        .unwrap_err();
+        if !settings_changed_body_error.contains(r#"{"Err":"conflict"}"#) {
+            return Err(format!(
+                "same-ID changed SettingsPut body did not conflict after restart: {settings_changed_body_error}"
+            ));
+        }
+        let setting_after_changed_body = pipe_request(
+            &fixture.pipe_name,
+            "settings_get",
+            json!({"key":"lifecycle/theme"}),
+        )?;
+        if setting_after_changed_body != setting {
+            return Err(format!(
+                "same-ID changed SettingsPut body altered the committed setting: before={setting}; after={setting_after_changed_body}"
+            ));
         }
         set_stage(&mut evidence, "restart_ozmafs_read");
         let item = pipe_request(
@@ -1981,7 +2010,17 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         );
         evidence.cases.insert(
             "restart_and_durable_replay".into(),
-            json!({"status":"passed","pid_before":first_pid,"pid_after":restart_pid}),
+            json!({
+                "status":"passed",
+                "pid_before":first_pid,
+                "pid_after":restart_pid,
+                "settings_replay_request_id":settings_request_id,
+                "settings_replay_revision":replay["revision"],
+                "settings_changed_body_conflict":true,
+                "settings_changed_body_error":settings_changed_body_error,
+                "settings_value_after_changed_body":setting_after_changed_body["value"],
+                "settings_revision_after_changed_body":setting_after_changed_body["revision"]
+            }),
         );
 
         set_stage(&mut evidence, "crash_recovery");
@@ -3689,6 +3728,15 @@ fn trace_u32_after_marker(trace: &str, marker: &str) -> Option<u32> {
 
 fn pipe_request(pipe_name: &str, operation_name: &str, payload: Value) -> Result<Value, String> {
     let request_id = request_id_for(operation_name, &payload)?;
+    pipe_request_with_request_id(pipe_name, operation_name, &request_id, payload)
+}
+
+fn pipe_request_with_request_id(
+    pipe_name: &str,
+    operation_name: &str,
+    request_id: &str,
+    payload: Value,
+) -> Result<Value, String> {
     let body = serde_json::to_vec(&json!({
         "protocol_version":1,
         "request_id":request_id,

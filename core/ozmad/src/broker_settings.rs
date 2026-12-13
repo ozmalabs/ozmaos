@@ -81,6 +81,262 @@ pub fn map_settings_error(error: SettingsError) -> BrokerFault {
 }
 
 #[cfg(test)]
+mod settings_vector_tests {
+    use super::*;
+    use crate::app_session::{AppSessionContext, ManifestSettingsLimits, SessionSettingsScope};
+    use crate::private_settings::PrivateSettingsStore;
+    use ozmaos_broker_contracts::{
+        AuthorizedRequestContext, BrokerRequest, Operation, RequestHandler, StrictJson,
+        PROTOCOL_VERSION,
+    };
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_path() -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!(
+                "ozmad-settings-vector-{}-{nonce}",
+                std::process::id()
+            ))
+            .join("settings.json")
+    }
+
+    fn dispatch(
+        handler: &mut CoreSettingsHandler<PrivateSettingsStore>,
+        app_id: &str,
+        namespace: &str,
+        app_instance: &str,
+        operation: Operation,
+        request_id: &str,
+        payload: Value,
+    ) -> Result<Value, BrokerFault> {
+        let session = AppSessionContext {
+            app_instance: app_instance.to_owned(),
+            session: format!("{app_instance}-session"),
+            owner: "settings-vector-owner".into(),
+            artifact_sha256: None,
+            session_log_limits: None,
+            settings: Some(SessionSettingsScope {
+                app_id: app_id.to_owned(),
+                namespace: namespace.to_owned(),
+                limits: ManifestSettingsLimits {
+                    max_value_bytes: 256,
+                    max_total_bytes: Some(1024),
+                },
+                instance_continuity_authorized: true,
+            }),
+        };
+        let request = BrokerRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: request_id.to_owned(),
+            operation,
+            payload: StrictJson(payload),
+        };
+        let context = AuthorizedRequestContext::authorize(
+            session,
+            &request,
+            [operation],
+            [PRIVATE_SETTINGS_CAPABILITY.to_owned()],
+        )?;
+        handler.handle(&context, &request)
+    }
+
+    fn expected_fault(name: &str) -> BrokerFault {
+        match name {
+            "conflict" => BrokerFault::Conflict,
+            "uncertain" => BrokerFault::Uncertain,
+            other => panic!("unexpected settings-vector fault: {other}"),
+        }
+    }
+
+    #[test]
+    fn file_backed_settings_provider_matches_shared_vector_across_reopen() {
+        let vector: Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/private-settings-provider-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let app_id = vector["scope"]["app_id"].as_str().unwrap();
+        let namespace = vector["scope"]["namespace"].as_str().unwrap();
+        let app_instance = vector["scope"]["app_instance"].as_str().unwrap();
+        let other_app = vector["scope"]["other_app_id"].as_str().unwrap();
+        let other_namespace = vector["scope"]["other_namespace"].as_str().unwrap();
+        let other_instance = vector["scope"]["other_app_instance"].as_str().unwrap();
+        let key = vector["key"].as_str().unwrap();
+        let request_id = vector["put"]["request_id"].as_str().unwrap();
+        let path = temp_path();
+        let mut handler = CoreSettingsHandler::new(
+            PrivateSettingsStore::open(&path).unwrap(),
+            ManifestSettingsLimits {
+                max_value_bytes: vector["limits"]["max_value_bytes"].as_u64().unwrap() as usize,
+                max_total_bytes: vector["limits"]["max_total_bytes"]
+                    .as_u64()
+                    .map(|n| n as usize),
+            },
+            true,
+        );
+
+        let put_payload = json!({
+            "key":key,
+            "value":vector["put"]["value"],
+            "expected_revision":vector["put"]["expected_revision"]
+        });
+        let committed = dispatch(
+            &mut handler,
+            app_id,
+            namespace,
+            app_instance,
+            Operation::SettingsPut,
+            request_id,
+            put_payload.clone(),
+        )
+        .unwrap();
+        assert_eq!(committed["request_id"], request_id);
+        assert_eq!(committed["revision"], vector["put"]["revision"]);
+        drop(handler);
+
+        let mut handler = CoreSettingsHandler::new(
+            PrivateSettingsStore::open(&path).unwrap(),
+            ManifestSettingsLimits {
+                max_value_bytes: vector["limits"]["max_value_bytes"].as_u64().unwrap() as usize,
+                max_total_bytes: vector["limits"]["max_total_bytes"]
+                    .as_u64()
+                    .map(|n| n as usize),
+            },
+            true,
+        );
+        assert_eq!(
+            dispatch(
+                &mut handler,
+                app_id,
+                namespace,
+                app_instance,
+                Operation::SettingsPut,
+                request_id,
+                put_payload.clone(),
+            )
+            .unwrap(),
+            committed
+        );
+        assert_eq!(
+            dispatch(
+                &mut handler,
+                app_id,
+                namespace,
+                app_instance,
+                Operation::SettingsPut,
+                request_id,
+                json!({
+                    "key":key,
+                    "value":vector["changed_body"]["value"],
+                    "expected_revision":vector["changed_body"]["expected_revision"]
+                }),
+            ),
+            Err(expected_fault(
+                vector["changed_body"]["error"].as_str().unwrap()
+            ))
+        );
+        assert_eq!(
+            dispatch(
+                &mut handler,
+                app_id,
+                namespace,
+                app_instance,
+                Operation::SettingsPut,
+                vector["stale_cas"]["request_id"].as_str().unwrap(),
+                json!({
+                    "key":key,
+                    "value":vector["stale_cas"]["value"],
+                    "expected_revision":vector["stale_cas"]["expected_revision"]
+                }),
+            ),
+            Err(expected_fault(
+                vector["stale_cas"]["error"].as_str().unwrap()
+            ))
+        );
+        for (isolated_app, isolated_namespace, operation) in [
+            (other_app, namespace, &vector["isolated_app_put"]),
+            (app_id, other_namespace, &vector["isolated_namespace_put"]),
+        ] {
+            let response = dispatch(
+                &mut handler,
+                isolated_app,
+                isolated_namespace,
+                app_instance,
+                Operation::SettingsPut,
+                operation["request_id"].as_str().unwrap(),
+                json!({"key":key,"value":operation["value"],"expected_revision":0}),
+            )
+            .unwrap();
+            assert_eq!(response["revision"], 1);
+            assert_eq!(
+                dispatch(
+                    &mut handler,
+                    isolated_app,
+                    isolated_namespace,
+                    app_instance,
+                    Operation::SettingsGet,
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                    json!({"key":key}),
+                )
+                .unwrap()["value"],
+                operation["value"]
+            );
+        }
+        assert_eq!(
+            dispatch(
+                &mut handler,
+                app_id,
+                namespace,
+                app_instance,
+                Operation::SettingsGet,
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                json!({"key":key}),
+            )
+            .unwrap(),
+            json!({"revision":vector["expected"]["revision"],"value":vector["expected"]["primary_value"]})
+        );
+        assert_eq!(
+            dispatch(
+                &mut handler,
+                app_id,
+                namespace,
+                other_instance,
+                Operation::SettingsPut,
+                request_id,
+                put_payload,
+            ),
+            Err(expected_fault(
+                vector["expected"]["changed_instance_error"]
+                    .as_str()
+                    .unwrap(),
+            ))
+        );
+        assert_eq!(
+            dispatch(
+                &mut handler,
+                app_id,
+                namespace,
+                app_instance,
+                Operation::SettingsGet,
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                json!({"key":key}),
+            )
+            .unwrap()["value"],
+            vector["expected"]["primary_value"]
+        );
+        drop(handler);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ozmaos_broker_contracts::{

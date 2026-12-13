@@ -1767,6 +1767,15 @@ and reopen, foreign cursor denial, and staleness after a graph mutation. These
 provider selectors improve 2C.6 semantic parity but do not exercise signed SCM
 feed calls or close the deferred full provider matrix.
 
+The next local provider increment adds `private-settings-provider-v1.json`
+across the Core file-backed provider/`CoreSettingsHandler` and the Windows
+SQLite settings backend. It checks commit/get, exact replay after reopen,
+changed-body and stale-CAS conflicts, app/namespace isolation, and changed
+instance denial. The signed SCM lifecycle also checks same-ID changed-body
+conflict after restart and unchanged stored value; native validation is pending
+for this increment. These provider checks do not close the remaining 2C matrix,
+the WAL/SHM sidecar race, or physical durability.
+
 The authorized SCM file-entry case now has a local follow-on for content
 revision invalidation. Through the signed pipe, it updates an item already
 referenced by a file entry, checks the old snapshot cursor is rejected without

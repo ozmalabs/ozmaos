@@ -167,6 +167,18 @@ def main() -> int:
             "cargo",
         ),
         (
+            "Core file-backed settings provider matches shared vector across reopen",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "ozmad",
+                "--lib",
+                "file_backed_settings_provider_matches_shared_vector_across_reopen",
+            ],
+            "cargo",
+        ),
+        (
             "Rust SQLite writer lock excludes a second process and releases on close",
             [
                 "cargo",
@@ -390,6 +402,9 @@ def main() -> int:
         },
         "inputs": {
             vector_path: hashlib.sha256((ROOT / vector_path).read_bytes()).hexdigest(),
+            "docs/test-vectors/private-settings-provider-v1.json": hashlib.sha256(
+                (ROOT / "docs/test-vectors/private-settings-provider-v1.json").read_bytes()
+            ).hexdigest(),
             "docs/test-vectors/file-entry-feed-v1.json": hashlib.sha256(
                 (ROOT / "docs/test-vectors/file-entry-feed-v1.json").read_bytes()
             ).hexdigest(),
@@ -401,6 +416,15 @@ def main() -> int:
             ).hexdigest(),
             "core/ozmad/src/sqlite_item_store.rs": hashlib.sha256(
                 (ROOT / "core/ozmad/src/sqlite_item_store.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/broker_settings.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/broker_settings.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/private_settings.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/private_settings.rs").read_bytes()
+            ).hexdigest(),
+            "core/settings-broker/src/lib.rs": hashlib.sha256(
+                (ROOT / "core/settings-broker/src/lib.rs").read_bytes()
             ).hexdigest(),
             "platform/windows-host/src/lib.rs": hashlib.sha256(
                 (ROOT / "platform/windows-host/src/lib.rs").read_bytes()

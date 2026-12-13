@@ -767,6 +767,26 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
         )
 
 
+def validate_settings_replay_conflict(value: Any) -> None:
+    if not isinstance(value, dict):
+        raise ValueError("restart_and_durable_replay must include settings replay evidence")
+    request_id = value.get("settings_replay_request_id")
+    conflict = value.get("settings_changed_body_error")
+    if (
+        not isinstance(request_id, str)
+        or not SHA256_RE.fullmatch(request_id)
+        or value.get("settings_replay_revision") != 1
+        or value.get("settings_changed_body_conflict") is not True
+        or not isinstance(conflict, str)
+        or not re.search(r'\{"Err":"conflict"\}', conflict)
+        or value.get("settings_value_after_changed_body") != "blue"
+        or value.get("settings_revision_after_changed_body") != 1
+    ):
+        raise ValueError(
+            "settings restart case must prove exact replay, same-ID changed-body conflict, and unchanged committed value"
+        )
+
+
 def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sha256: str) -> None:
     """Bind the installed service's Dashboard child to the checked-in portable manifest."""
     if not isinstance(value, dict) or value.get("status") != "passed":
@@ -965,6 +985,7 @@ def validate(report: Any) -> None:
     validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
     validate_file_entry_service_restart(cases["file_entry_service_restart"])
     validate_file_entry_cursor_authorization(cases["file_entry_cursor_authorization"])
+    validate_settings_replay_conflict(cases["restart_and_durable_replay"])
     overlap_case = cases["workload_overlap_lifecycle"]
     overlap_stop = overlap_case.get("normal_stop") if isinstance(overlap_case, dict) else None
     if (
