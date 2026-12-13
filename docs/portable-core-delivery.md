@@ -549,6 +549,17 @@ stopping while unrelated Gets must complete within two seconds; they also
 cover same-request Submit retry, in-memory revision CAS, and stable replay
 revisions across a concurrent Stop.
 
+The concurrency matrix now repeats the blocked Submit and Stop cases through
+the durable SQLite manager. During image verification, unrelated Gets must
+complete within two seconds; a changed-body retry conflicts, an exact Submit
+retry launches once, and reopen preserves the receipt and revisions. During a
+blocked Stop, Gets observe `Stopping`, an exact concurrent retry replays, and
+the committed receipt survives reopen. Windows GNU test-target compilation
+passes. Wine cannot execute these process-launch cases because its Job Object
+resource-limit API is unavailable; native hosted Windows confirmation is
+pending. These provider tests do not prove concurrent request dispatch by the
+single-instance Named Pipe listener.
+
 The durable Windows workload journal now has a cap-boundary regression. It
 fills the SQLite receipt table to 4,096, reopens the manager, verifies an exact
 Submit retry still returns its original receipt, and verifies a new Submit is

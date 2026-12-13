@@ -13733,6 +13733,142 @@ mod tests {
     }
 
     #[test]
+    fn durable_sqlite_blocked_submit_does_not_block_get_and_replay_is_single_launch() {
+        let database = TestDatabase::new();
+        let launch = long_running_launch();
+        let digest = digest_path(&launch.image);
+        let registry = test_registry([(digest.clone(), launch)]);
+        let mut manager =
+            WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone()).unwrap();
+        let session = test_session(
+            "owner-durable-concurrency",
+            "app-durable-concurrency",
+            "session-durable-concurrency",
+        );
+        manager
+            .submit(
+                &session,
+                "durable-seed",
+                &WorkloadSubmitRequest {
+                    workload_id: "durable-existing".to_owned(),
+                    expected_store_revision: 0,
+                    backend: WorkloadBackend::NativeProcess,
+                    artifact_digest: digest.clone(),
+                },
+            )
+            .unwrap();
+        let gate = Arc::new(TestGate::default());
+        *manager.test_hooks.image_gate.lock().unwrap() = Some(gate.clone());
+        let request = WorkloadSubmitRequest {
+            workload_id: "durable-concurrent".to_owned(),
+            expected_store_revision: 1,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: digest,
+        };
+        let first_session = session.clone();
+        let mut first_manager = manager.clone();
+        let first_request = request.clone();
+        let first = std::thread::spawn(move || {
+            first_manager.submit(&first_session, "durable-same-id", &first_request)
+        });
+        if !gate.wait_entered(std::time::Duration::from_secs(10)) {
+            gate.release();
+            panic!("durable Submit did not enter image gate");
+        }
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let mut read_manager = manager.clone();
+        let read_session = session.clone();
+        let read = std::thread::spawn(move || {
+            let existing = read_manager.get(&read_session, "durable-existing").unwrap();
+            let starting = read_manager
+                .get(&read_session, "durable-concurrent")
+                .unwrap();
+            let _ = read_tx.send((existing.observed.phase, starting.observed.phase));
+        });
+        let phases = match read_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(phases) => phases,
+            Err(error) => {
+                gate.release();
+                panic!("SQLite-backed Gets did not complete during image hash: {error}");
+            }
+        };
+        read.join().unwrap();
+        assert_eq!(phases.0, WorkloadObservedPhase::Running);
+        assert_eq!(phases.1, WorkloadObservedPhase::Starting);
+        assert_eq!(
+            manager.submit(
+                &session,
+                "durable-same-id",
+                &WorkloadSubmitRequest {
+                    artifact_digest: "0".repeat(64),
+                    ..request.clone()
+                }
+            ),
+            Err(BrokerFault::InvalidRequest)
+        );
+        assert_eq!(
+            manager.submit(&session, "durable-different-id", &request),
+            Err(BrokerFault::Conflict)
+        );
+        let second_session = session.clone();
+        let mut second_manager = manager.clone();
+        let second_request = request.clone();
+        let second = std::thread::spawn(move || {
+            second_manager.submit(&second_session, "durable-same-id", &second_request)
+        });
+        gate.release();
+        let first_response = first.join().unwrap().unwrap();
+        let second_response = second.join().unwrap().unwrap();
+        assert_ne!(first_response.replayed, second_response.replayed);
+        assert_eq!(
+            manager
+                .test_hooks
+                .launch_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert!(
+            manager
+                .submit(&session, "durable-same-id", &request)
+                .unwrap()
+                .replayed
+        );
+        manager
+            .stop(
+                &session,
+                "durable-stop-existing",
+                &WorkloadStopRequest {
+                    workload_id: "durable-existing".to_owned(),
+                    expected_workload_revision: 1,
+                },
+            )
+            .unwrap();
+        manager
+            .stop(
+                &session,
+                "durable-stop-concurrent",
+                &WorkloadStopRequest {
+                    workload_id: "durable-concurrent".to_owned(),
+                    expected_workload_revision: 1,
+                },
+            )
+            .unwrap();
+        drop(manager);
+        let mut reopened = WindowsWorkloadProcessManager::open_sqlite(&database.path, registry)
+            .expect("reopen durable concurrency journal");
+        assert!(
+            reopened
+                .submit(&session, "durable-same-id", &request)
+                .unwrap()
+                .replayed
+        );
+        let state = reopened.state.lock().unwrap();
+        assert_eq!(state.store_revision, 4);
+        assert_eq!(state.records.len(), 2);
+        assert_eq!(state.replay.len(), 4);
+    }
+
+    #[test]
     fn concurrent_memory_submits_compare_and_swap_store_revision() {
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
@@ -14089,6 +14225,115 @@ mod tests {
         assert_eq!(phases.1, WorkloadObservedPhase::Running);
         gate.release();
         stop.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn durable_sqlite_blocked_stop_does_not_block_get_and_exact_retry_replays() {
+        let database = TestDatabase::new();
+        let launch = long_running_launch();
+        let digest = digest_path(&launch.image);
+        let registry = test_registry([(digest.clone(), launch)]);
+        let mut manager =
+            WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone()).unwrap();
+        let session = test_session(
+            "owner-durable-stop",
+            "app-durable-stop",
+            "session-durable-stop",
+        );
+        for (id, request_id, revision) in [
+            ("durable-stopping", "durable-first", 0),
+            ("durable-unrelated", "durable-second", 1),
+        ] {
+            manager
+                .submit(
+                    &session,
+                    request_id,
+                    &WorkloadSubmitRequest {
+                        workload_id: id.to_owned(),
+                        expected_store_revision: revision,
+                        backend: WorkloadBackend::NativeProcess,
+                        artifact_digest: digest.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        let gate = Arc::new(TestGate::default());
+        *manager.test_hooks.stop_gate.lock().unwrap() = Some(gate.clone());
+        let stop_request = WorkloadStopRequest {
+            workload_id: "durable-stopping".to_owned(),
+            expected_workload_revision: 1,
+        };
+        let stopping_session = session.clone();
+        let mut stopping_manager = manager.clone();
+        let first_stop_request = stop_request.clone();
+        let first_stop = std::thread::spawn(move || {
+            stopping_manager.stop(&stopping_session, "durable-stop-id", &first_stop_request)
+        });
+        if !gate.wait_entered(std::time::Duration::from_secs(10)) {
+            gate.release();
+            panic!("durable Stop did not enter effect gate");
+        }
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let mut read_manager = manager.clone();
+        let read_session = session.clone();
+        let read = std::thread::spawn(move || {
+            let stopping = read_manager.get(&read_session, "durable-stopping").unwrap();
+            let unrelated = read_manager
+                .get(&read_session, "durable-unrelated")
+                .unwrap();
+            let _ = read_tx.send((stopping.observed.phase, unrelated.observed.phase));
+        });
+        let phases = match read_rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(phases) => phases,
+            Err(error) => {
+                gate.release();
+                panic!("SQLite-backed Gets did not complete during Stop: {error}");
+            }
+        };
+        read.join().unwrap();
+        assert_eq!(phases.0, WorkloadObservedPhase::Stopping);
+        assert_eq!(phases.1, WorkloadObservedPhase::Running);
+        let retry_session = session.clone();
+        let mut retry_manager = manager.clone();
+        let retry_request = stop_request.clone();
+        let retry = std::thread::spawn(move || {
+            retry_manager.stop(&retry_session, "durable-stop-id", &retry_request)
+        });
+        gate.release();
+        let first_response = first_stop.join().unwrap().unwrap();
+        let retry_response = retry.join().unwrap().unwrap();
+        assert!(!first_response.replayed);
+        assert!(retry_response.replayed);
+        assert_eq!(
+            (
+                first_response.store_revision,
+                first_response.workload_revision
+            ),
+            (3, 2)
+        );
+        manager
+            .stop(
+                &session,
+                "durable-stop-unrelated",
+                &WorkloadStopRequest {
+                    workload_id: "durable-unrelated".to_owned(),
+                    expected_workload_revision: 1,
+                },
+            )
+            .unwrap();
+        drop(manager);
+        let mut reopened = WindowsWorkloadProcessManager::open_sqlite(&database.path, registry)
+            .expect("reopen durable stop journal");
+        assert!(
+            reopened
+                .stop(&session, "durable-stop-id", &stop_request)
+                .unwrap()
+                .replayed
+        );
+        let state = reopened.state.lock().unwrap();
+        assert_eq!(state.store_revision, 4);
+        assert_eq!(state.records.len(), 2);
+        assert_eq!(state.replay.len(), 4);
     }
 
     #[test]
