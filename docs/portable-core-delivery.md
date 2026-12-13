@@ -119,6 +119,14 @@ resource-limit case; this is native development evidence for the cursor
 authorization transition only. SQLite path-replacement race, full owner/paging
 matrix, physical power-loss durability and 2C.6 closure remain open.
 
+The next 2C.6 local test adds four SQLite feed entries for one owner interleaved
+with entries for a second owner. It consumes the first bounded page, closes
+and reopens the provider, resumes the cursor without skips or duplicates,
+rejects the foreign owner's cursor, then rejects the saved cursor after a new
+commit. The focused Windows GNU test compiles and its Wine execution passes.
+Native hosted confirmation is pending; this is provider-test evidence, not
+2C.6 closure.
+
 The current 2C.6 local path-replacement increment adds a lifetime Windows
 handle lease for each configured SQLite database used by Settings, OzmaFS,
 Workloads, and Logs. It opens path components from the volume root toward the

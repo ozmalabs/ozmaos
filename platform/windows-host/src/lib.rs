@@ -2807,6 +2807,72 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn durable_file_entry_sqlite_feed_cursor_resumes_across_reopen_without_cross_owner_leakage() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("file-entry-feed-pages.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        provider
+            .seed_file_entry("alice", "/feed/a", "a", b"a")
+            .unwrap();
+        provider
+            .seed_file_entry("bob", "/private/b", "b", b"b")
+            .unwrap();
+        provider
+            .seed_file_entry("alice", "/feed/b", "b", b"b")
+            .unwrap();
+        provider
+            .seed_file_entry("bob", "/private/c", "c", b"c")
+            .unwrap();
+        provider
+            .seed_file_entry("alice", "/feed/c", "c", b"c")
+            .unwrap();
+        provider
+            .seed_file_entry("bob", "/private/d", "d", b"d")
+            .unwrap();
+        provider
+            .seed_file_entry("alice", "/feed/d", "d", b"d")
+            .unwrap();
+
+        let first = provider.feed("alice", None, 2).unwrap();
+        assert_eq!(
+            first
+                .entries
+                .iter()
+                .map(|entry| (entry.sequence, entry.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "/feed/a"), (2, "/feed/b")]
+        );
+        let resume = first.next.clone().expect("Alice has a second page");
+        let bob_cursor = provider.feed("bob", None, 1).unwrap().next.unwrap();
+        assert_eq!(
+            provider.feed("alice", Some(&bob_cursor), 2),
+            Err(PipeBrokerFault::InvalidRequest)
+        );
+        drop(provider);
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let second = reopened.feed("alice", Some(&resume), 2).unwrap();
+        assert_eq!(
+            second
+                .entries
+                .iter()
+                .map(|entry| (entry.sequence, entry.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(3, "/feed/c"), (4, "/feed/d")]
+        );
+        assert!(second.next.is_none());
+
+        let stale = reopened.feed("alice", None, 2).unwrap().next.unwrap();
+        reopened
+            .seed_file_entry("alice", "/feed/e", "e", b"e")
+            .unwrap();
+        assert_eq!(
+            reopened.feed("alice", Some(&stale), 2),
+            Err(PipeBrokerFault::InvalidRequest)
+        );
+    }
+
+    #[test]
     fn durable_file_entry_provider_pins_database_path_until_drop() {
         let directory = TestDirectory::new();
         let database = directory.path().join("pinned-file-entries.sqlite");
