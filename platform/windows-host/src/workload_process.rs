@@ -203,6 +203,8 @@ const DESKTOP_ALL_ACCESS: u32 = 0x000f_01ff;
 const WINSTA_READATTRIBUTES: u32 = 0x0000_0002;
 const DESKTOP_READOBJECTS: u32 = 0x0000_0001;
 const JOB_OBJECT_ALL_ACCESS_MASK: u32 = 0x001f_001f;
+#[cfg(test)]
+const JOB_OBJECT_SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
 const WORKLOAD_META_SCHEMA: &str =
     "CREATE TABLE workload_meta (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1), store_revision INTEGER NOT NULL CHECK(store_revision>=0)) WITHOUT ROWID";
 const WORKLOAD_RECORDS_SCHEMA_V3: &str =
@@ -9562,6 +9564,29 @@ mod tests {
         }
     }
 
+    // Simulate the external keeper's object reference while a manager is
+    // dropped. It deliberately retains only synchronization access; startup
+    // must reopen the named job with its own service rights.
+    fn retain_named_job_for_restart(
+        manager: &WindowsWorkloadProcessManager,
+        workload_id: &str,
+    ) -> OwnedHandle {
+        let name = manager
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .get(workload_id)
+            .and_then(|record| record.process_group.as_ref())
+            .expect("submitted workload has a process group")
+            .job_name
+            .clone();
+        let wide = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let handle = unsafe { OpenJobObjectW(JOB_OBJECT_SYNCHRONIZE_ACCESS, 0, wide.as_ptr()) };
+        assert!(!handle.is_null(), "OpenJobObjectW: {:?}", last_error());
+        OwnedHandle(handle)
+    }
+
     fn long_running_launch() -> NativeProcessLaunch {
         fixture_launch("launch_tree_child_fixture")
     }
@@ -10112,7 +10137,7 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_reopen_preserves_replay_and_never_relaunches_lost_processes() {
+    fn sqlite_reopen_with_retained_job_preserves_replay_without_relaunch() {
         let database = TestDatabase::new();
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
@@ -10124,16 +10149,19 @@ mod tests {
             backend: WorkloadBackend::NativeProcess,
             artifact_digest: digest,
         };
-        let first = {
+        let (first, retained_job) = {
             let mut manager =
                 WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone())
                     .unwrap();
-            manager.submit(&session, "durable-submit", &submit).unwrap()
+            let response = manager.submit(&session, "durable-submit", &submit).unwrap();
+            let retained_job = retain_named_job_for_restart(&manager, "durable-workload");
+            (response, retained_job)
         };
         assert_eq!(first.store_revision, 1);
 
         let mut reopened =
             WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone()).unwrap();
+        drop(retained_job);
         let recovered = reopened.get(&session, "durable-workload").unwrap();
         assert_eq!(recovered.desired.phase, WorkloadDesiredPhase::Running);
         assert_eq!(recovered.observed.phase, WorkloadObservedPhase::Lost);
@@ -10225,7 +10253,7 @@ mod tests {
     }
 
     #[test]
-    fn committed_submit_recovers_lost_and_replays_without_launch() {
+    fn committed_submit_with_retained_job_recovers_lost_and_replays_without_launch() {
         let database = TestDatabase::new();
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
@@ -10240,9 +10268,11 @@ mod tests {
         let mut manager =
             WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone()).unwrap();
         manager.submit(&session, "cut-submit", &request).unwrap();
+        let retained_job = retain_named_job_for_restart(&manager, "commit-before-resume");
         drop(manager);
         let mut reopened =
             WindowsWorkloadProcessManager::open_sqlite(&database.path, registry).unwrap();
+        drop(retained_job);
         assert_eq!(
             reopened
                 .get(&session, "commit-before-resume")
