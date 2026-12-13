@@ -6624,6 +6624,9 @@ fn grant_exact_journaled_allow_ace(
         return Err(BrokerFault::Denied);
     }
     let name = String::from_utf16(object_name).map_err(|_| BrokerFault::Denied)?;
+    observe(&format!(
+        "process:create:{label}:ace-journal-verify:object={name}"
+    ));
     let (current_descriptor, dacl, current_metadata) =
         get_user_object_security_descriptor(object, label)?;
     if current_metadata.owner_sid != metadata.owner_sid
@@ -6646,7 +6649,9 @@ fn grant_exact_journaled_allow_ace(
                 PendingAceReconciliation::Absent => "reconciled-pending-absent",
                 PendingAceReconciliation::Installed => "reconciled-pending-installed",
             };
-            observe(&format!("process:create:{label}:ace-journal={outcome}"));
+            observe(&format!(
+                "process:create:{label}:ace-journal={outcome}:object={name}"
+            ));
         }
     }
     if dacl_has_exact_allow(dacl, trustee_sid, access_mask, 0)? {
@@ -6693,7 +6698,9 @@ fn grant_exact_journaled_allow_ace(
                 access_mask,
                 metadata,
             )?;
-            observe(&format!("process:create:{label}:ace-journal=pending"));
+            observe(&format!(
+                "process:create:{label}:ace-journal=pending:object={name}"
+            ));
             #[cfg(debug_assertions)]
             inject_ace_journal_crash(
                 crash_point,

@@ -998,12 +998,13 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
         let submit_trace = String::from_utf8_lossy(&submit_trace_bytes);
         for marker in [pending_stage, expected_reconciliation] {
             if !submit_trace.contains(marker) {
-                // Keep failure reports bounded even though the assertion
-                // scans the complete trace: debug candidate-boundary probes
-                // can push relevant ACE markers beyond the usual trace tail.
-                let trace_tail = read_trace_tail(&submit_trace_path);
+                // Preserve the station identities and ACE events on both
+                // sides of the restart so a missing reconciliation marker
+                // can be distinguished from an object-name change.
+                let crash_ace_events = relevant_ace_trace_lines(&crash_trace);
+                let recovery_ace_events = relevant_ace_trace_lines(&submit_trace);
                 return Err(format!(
-                    "ACE journal `{phase}` recovery trace is missing `{marker}`: {trace_tail:?}"
+                    "ACE journal `{phase}` recovery trace is missing `{marker}`; crash ACE events: {crash_ace_events:?}; full recovery ACE events: {recovery_ace_events:?}"
                 ));
             }
         }
@@ -1455,6 +1456,18 @@ fn read_trace_tail(path: impl AsRef<Path>) -> String {
         }
         Err(error) => format!("unavailable: {error}"),
     }
+}
+
+fn relevant_ace_trace_lines(trace: &str) -> Vec<String> {
+    trace
+        .lines()
+        .filter(|line| {
+            line.contains("ace-journal")
+                || line.contains("ace-readback")
+                || line.contains("window-station=")
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 fn wait_workload_phase(
