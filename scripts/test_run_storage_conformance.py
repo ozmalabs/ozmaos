@@ -27,6 +27,15 @@ class SelectorCountTests(unittest.TestCase):
         self.assertEqual(MODULE.selected_count("cargo", "running 0 tests\n"), 0)
         self.assertEqual(MODULE.selected_count("python", "Ran 0 tests in 0.01s\n"), 0)
 
+    def test_runner_executes_and_hashes_shared_file_entry_feed_vector(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(
+            "file_entry_feed_matches_shared_vector_across_rust_stores_and_reopen",
+            source,
+        )
+        self.assertIn('"docs/test-vectors/file-entry-feed-v1.json"', source)
+        self.assertIn('"platform/windows-host/src/lib.rs"', source)
+
 
 if __name__ == "__main__":
     unittest.main()

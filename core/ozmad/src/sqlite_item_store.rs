@@ -2467,6 +2467,157 @@ mod tests {
     }
 
     #[test]
+    fn file_entry_feed_matches_shared_vector_across_rust_stores_and_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/file-entry-feed-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let other_owner = vector["scope"]["other_owner"].as_str().unwrap();
+        let limit = vector["page_limit"].as_u64().unwrap() as usize;
+        let decode = |value: &serde_json::Value| {
+            value
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let project = |entries: &[FileEntryChange]| {
+            entries
+                .iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "sequence":entry.sequence,
+                        "kind":serde_json::to_value(entry.kind).unwrap(),
+                        "old_path":entry.old_path,
+                        "path":entry.path,
+                        "item":entry.item,
+                        "item_revision":entry.item_revision,
+                        "replaced":entry.replaced_entry_id.is_some()
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected_alice = vector["expected"]["alice_changes"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let expected_bob = vector["expected"]["bob_changes"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let base = path("file-entry-feed-vector");
+        private_dir(&base);
+        let sqlite_path = base.join("items.sqlite");
+        let local_path = base.join("local");
+        let mut sqlite = SqliteItemStore::open(&sqlite_path).unwrap();
+        let mut local = crate::ozmafs::LocalItemStore::open(&local_path).unwrap();
+
+        for seed in vector["seeds"].as_array().unwrap() {
+            let seed_owner = seed["owner"].as_str().unwrap();
+            let item = seed["item"].as_str().unwrap();
+            let payload = decode(&seed["payload_hex"]);
+            sqlite
+                .put(
+                    seed_owner,
+                    item,
+                    seed["request_id"].as_str().unwrap(),
+                    0,
+                    &payload,
+                )
+                .unwrap();
+            local
+                .put(
+                    seed_owner,
+                    item,
+                    seed["request_id"].as_str().unwrap(),
+                    0,
+                    &payload,
+                )
+                .unwrap();
+            sqlite
+                .create_file_entry(seed_owner, seed["path"].as_str().unwrap(), item, false)
+                .unwrap();
+            local
+                .create_file_entry(seed_owner, seed["path"].as_str().unwrap(), item, false)
+                .unwrap();
+        }
+
+        let sqlite_first = sqlite.file_entry_feed(owner, None, limit).unwrap();
+        let local_first = local.file_entry_feed(owner, None, limit).unwrap();
+        assert_eq!(
+            sqlite_first.watermark,
+            vector["expected"]["alice_watermark"]
+        );
+        assert_eq!(local_first.watermark, vector["expected"]["alice_watermark"]);
+        assert_eq!(project(&sqlite_first.entries), expected_alice[..1]);
+        assert_eq!(project(&local_first.entries), expected_alice[..1]);
+        let sqlite_cursor = sqlite_first.next.clone().unwrap();
+        let local_cursor = local_first.next.clone().unwrap();
+        assert!(matches!(
+            sqlite.file_entry_feed(other_owner, Some(&sqlite_cursor), limit),
+            Err(StoreError::InvalidPosition)
+        ));
+        assert!(matches!(
+            local.file_entry_feed(other_owner, Some(&local_cursor), limit),
+            Err(StoreError::InvalidPosition)
+        ));
+        let sqlite_bob = sqlite.file_entry_feed(other_owner, None, 8).unwrap();
+        let local_bob = local.file_entry_feed(other_owner, None, 8).unwrap();
+        assert_eq!(sqlite_bob.watermark, vector["expected"]["bob_watermark"]);
+        assert_eq!(local_bob.watermark, vector["expected"]["bob_watermark"]);
+        assert_eq!(project(&sqlite_bob.entries), expected_bob);
+        assert_eq!(project(&local_bob.entries), expected_bob);
+        drop(sqlite);
+        drop(local);
+
+        let mut sqlite = SqliteItemStore::open(&sqlite_path).unwrap();
+        let mut local = crate::ozmafs::LocalItemStore::open(&local_path).unwrap();
+        let sqlite_second = sqlite
+            .file_entry_feed(owner, Some(&sqlite_cursor), limit)
+            .unwrap();
+        let local_second = local
+            .file_entry_feed(owner, Some(&local_cursor), limit)
+            .unwrap();
+        assert_eq!(project(&sqlite_second.entries), expected_alice[1..]);
+        assert_eq!(project(&local_second.entries), expected_alice[1..]);
+        assert!(sqlite_second.next.is_none());
+        assert!(local_second.next.is_none());
+
+        let mutation = &vector["graph_mutation"];
+        sqlite
+            .create_file_entry(
+                mutation["owner"].as_str().unwrap(),
+                mutation["path"].as_str().unwrap(),
+                mutation["item"].as_str().unwrap(),
+                false,
+            )
+            .unwrap();
+        local
+            .create_file_entry(
+                mutation["owner"].as_str().unwrap(),
+                mutation["path"].as_str().unwrap(),
+                mutation["item"].as_str().unwrap(),
+                false,
+            )
+            .unwrap();
+        assert!(matches!(
+            sqlite.file_entry_feed(owner, Some(&sqlite_cursor), limit),
+            Err(StoreError::InvalidPosition)
+        ));
+        assert!(matches!(
+            local.file_entry_feed(owner, Some(&local_cursor), limit),
+            Err(StoreError::InvalidPosition)
+        ));
+        drop(sqlite);
+        drop(local);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn sqlite_provider_bounds_inputs_and_scopes_receipts() {
         let base = path("bounds");
         private_dir(&base);

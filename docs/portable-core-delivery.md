@@ -51,9 +51,14 @@ path-to-item mapping remain unchanged, and confirms a fresh snapshot reports
 the new item revision with an advanced content sequence. The SCM report records
 the before/after snapshots, lookups, revisions, row counts, and denial; report
 mutation tests require each invariant. Windows GNU harness compilation, all 61
-report-validator tests, and `scripts/preflight.sh` pass locally; native SCM
-confirmation is pending. This complements provider-vector coverage and does not
-close the full provider matrix or durability gates.
+report-validator tests, and `scripts/preflight.sh` pass locally. Hosted run
+`49166819560` on commit `9e6ee3b` passed native Windows host-boundary,
+service-configuration, SCM lifecycle, and report validation on Windows Server
+2025 Datacenter build 26100. The SCM report SHA-256 is
+`cec323ad3e11690dc24309c5faef41aa532368b6dab1530c5250e285135d3a74`; failure is
+null and qualification is `none`. The full workflow's Core job remains in
+progress. This validates the authorized cursor invalidation on that runner; it
+does not close the full provider matrix or durability gates.
 
 Hosted run `49063536842` on `0cc904a` passed the baseline native SCM lifecycle
 and its report validator on Windows Server 2025 Datacenter build 26100. It

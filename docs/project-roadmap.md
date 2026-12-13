@@ -1760,15 +1760,25 @@ qualification. The bounded pass is `native-host-tested` with
 and deferred cases must remain explicit. Full 2C remains open until those are
 covered.
 
+The bounded file-entry provider increment also shares a change-feed vector
+across Core `LocalItemStore`, Core `SqliteItemStore`, and the Windows
+`SqliteFileEntryReadProvider`. It checks owner-local change projections, paging
+and reopen, foreign cursor denial, and staleness after a graph mutation. These
+provider selectors improve 2C.6 semantic parity but do not exercise signed SCM
+feed calls or close the deferred full provider matrix.
+
 The authorized SCM file-entry case now has a local follow-on for content
 revision invalidation. Through the signed pipe, it updates an item already
 referenced by a file entry, checks the old snapshot cursor is rejected without
 changing entry or change-feed rows or the path mapping, and checks a new
 snapshot reports the updated revision with an advanced content sequence. The
-SCM report validator requires this evidence. Windows GNU harness compilation,
-all 61 report-validator tests, and `scripts/preflight.sh` pass locally; native
-SCM confirmation is required before recording runner evidence. The full 2C
-provider matrix and other deferred qualifications remain open.
+SCM report validator requires this evidence. Hosted run `49166819560` on
+`9e6ee3b` passed the native host-boundary, service-configuration, SCM lifecycle,
+and report-validation jobs on Windows Server 2025 Datacenter build 26100. The
+SCM report SHA-256 is
+`cec323ad3e11690dc24309c5faef41aa532368b6dab1530c5250e285135d3a74`; failure is
+null and qualification is `none`. The workflow's Core job remains in progress.
+The full 2C provider matrix and other deferred qualifications remain open.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
 

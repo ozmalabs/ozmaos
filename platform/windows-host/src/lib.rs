@@ -2813,6 +2813,107 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn file_entry_feed_matches_shared_vector_after_reopen() {
+        let vector: Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/file-entry-feed-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let other_owner = vector["scope"]["other_owner"].as_str().unwrap();
+        let limit = vector["page_limit"].as_u64().unwrap() as usize;
+        let decode = |value: &Value| {
+            value
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let project = |entries: &[FileEntryChange]| {
+            entries
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "sequence":entry.sequence,
+                        "kind":serde_json::to_value(entry.kind).unwrap(),
+                        "old_path":entry.old_path,
+                        "path":entry.path,
+                        "item":entry.item,
+                        "item_revision":entry.item_revision,
+                        "replaced":entry.replaced_entry_id.is_some()
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected_alice = vector["expected"]["alice_changes"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let expected_bob = vector["expected"]["bob_changes"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let directory = TestDirectory::new();
+        let database = directory.path().join("entry-feed-vector.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        for seed in vector["seeds"].as_array().unwrap() {
+            provider
+                .seed_file_entry(
+                    seed["owner"].as_str().unwrap(),
+                    seed["path"].as_str().unwrap(),
+                    seed["item"].as_str().unwrap(),
+                    &decode(&seed["payload_hex"]),
+                )
+                .unwrap();
+        }
+
+        let first = FileEntryReadProvider::feed(&mut provider, owner, None, limit).unwrap();
+        assert_eq!(first.watermark, vector["expected"]["alice_watermark"]);
+        assert_eq!(project(&first.entries), expected_alice[..1]);
+        let cursor = first.next.unwrap();
+        assert_eq!(
+            FileEntryReadProvider::feed(&mut provider, other_owner, None, 8)
+                .unwrap()
+                .watermark,
+            vector["expected"]["bob_watermark"]
+        );
+        assert_eq!(
+            project(
+                &FileEntryReadProvider::feed(&mut provider, other_owner, None, 8)
+                    .unwrap()
+                    .entries
+            ),
+            expected_bob
+        );
+        assert!(matches!(
+            FileEntryReadProvider::feed(&mut provider, other_owner, Some(&cursor), limit),
+            Err(PipeBrokerFault::InvalidRequest)
+        ));
+        drop(provider);
+
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let second =
+            FileEntryReadProvider::feed(&mut provider, owner, Some(&cursor), limit).unwrap();
+        assert_eq!(project(&second.entries), expected_alice[1..]);
+        assert!(second.next.is_none());
+        let mutation = &vector["graph_mutation"];
+        provider
+            .seed_file_entry(
+                mutation["owner"].as_str().unwrap(),
+                mutation["path"].as_str().unwrap(),
+                mutation["item"].as_str().unwrap(),
+                &decode(&mutation["payload_hex"]),
+            )
+            .unwrap();
+        assert!(matches!(
+            FileEntryReadProvider::feed(&mut provider, owner, Some(&cursor), limit),
+            Err(PipeBrokerFault::InvalidRequest)
+        ));
+    }
+
+    #[test]
     fn durable_file_entry_sqlite_reopens_and_denies_stale_or_foreign_cursors() {
         let directory = TestDirectory::new();
         let database = directory.path().join("file-entries.sqlite");

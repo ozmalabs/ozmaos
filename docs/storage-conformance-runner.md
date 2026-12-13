@@ -26,6 +26,10 @@ around the shared `storage-provider-v1.json` vector:
 10. Run six FS6 residency selectors for broker renewal authorization, renewal
    scope/TTL/expiry, cached-digest preflight, counter-exhaustion preflight,
    cross-caller reservations under eviction pressure, and scoped cache removal.
+11. Compare owner-scoped file-entry feed pages, cursor continuation after
+    reopen, foreign-owner denial, and stale-cursor denial after a graph change
+    across Core `LocalItemStore` and `SqliteItemStore` using
+    `file-entry-feed-v1.json`.
 
 The runner rejects a successful test command if its output shows that the
 selector matched zero tests. Pass `--report PATH` to write a JSON report with
@@ -63,3 +67,19 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p ozmaos-windows-host
 
 Wine results are simulated development evidence, not native Windows or SCM
 evidence.
+
+The shared `file-entry-feed-v1.json` vector is consumed by Core
+`LocalItemStore`/`SqliteItemStore` through this runner and by the Windows
+`SqliteFileEntryReadProvider` test
+`file_entry_feed_matches_shared_vector_after_reopen`. The native Windows
+host-boundary suite runs that provider test as part of its full test binary.
+For a local Wine run, use:
+
+```sh
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p ozmaos-windows-host --target x86_64-pc-windows-gnu --lib file_entry_feed_matches_shared_vector_after_reopen -- --nocapture
+```
+
+The vector compares owner-local sequences and observable change fields while
+excluding provider-local entry IDs. It does not exercise the signed SCM route,
+write interruption, WAL/SHM path replacement, power loss, or the full provider
+matrix; qualification remains `none`.

@@ -153,6 +153,20 @@ def main() -> int:
             "cargo",
         ),
         (
+            "owner-scoped file-entry feeds match the shared vector across LocalItemStore and SQLite",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "ozmad",
+                "--features",
+                "sqlite-provider",
+                "--lib",
+                "file_entry_feed_matches_shared_vector_across_rust_stores_and_reopen",
+            ],
+            "cargo",
+        ),
+        (
             "Rust SQLite writer lock excludes a second process and releases on close",
             [
                 "cargo",
@@ -376,6 +390,9 @@ def main() -> int:
         },
         "inputs": {
             vector_path: hashlib.sha256((ROOT / vector_path).read_bytes()).hexdigest(),
+            "docs/test-vectors/file-entry-feed-v1.json": hashlib.sha256(
+                (ROOT / "docs/test-vectors/file-entry-feed-v1.json").read_bytes()
+            ).hexdigest(),
             "providers/sqlite_reference.py": hashlib.sha256(
                 (ROOT / "providers/sqlite_reference.py").read_bytes()
             ).hexdigest(),
@@ -384,6 +401,9 @@ def main() -> int:
             ).hexdigest(),
             "core/ozmad/src/sqlite_item_store.rs": hashlib.sha256(
                 (ROOT / "core/ozmad/src/sqlite_item_store.rs").read_bytes()
+            ).hexdigest(),
+            "platform/windows-host/src/lib.rs": hashlib.sha256(
+                (ROOT / "platform/windows-host/src/lib.rs").read_bytes()
             ).hexdigest(),
             "core/ozmad/src/ozmafs_checkpoint_target.rs": hashlib.sha256(
                 (ROOT / "core/ozmad/src/ozmafs_checkpoint_target.rs").read_bytes()
