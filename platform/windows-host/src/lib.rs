@@ -5354,6 +5354,140 @@ mod sqlite_private_settings_tests {
     }
 
     #[derive(Default)]
+    struct PipeWorkerPermitGate {
+        state: Mutex<PipeWorkerPermitState>,
+        changed: std::sync::Condvar,
+    }
+
+    #[derive(Default)]
+    struct PipeWorkerPermitState {
+        entered: usize,
+        active: usize,
+        peak_active: usize,
+        permits: usize,
+    }
+
+    impl PipeWorkerPermitGate {
+        fn enter_and_wait(&self) {
+            let mut state = self.state.lock().unwrap();
+            state.entered += 1;
+            state.active += 1;
+            state.peak_active = state.peak_active.max(state.active);
+            let permit = state.entered;
+            self.changed.notify_all();
+            while state.permits < permit {
+                state = self.changed.wait(state).unwrap();
+            }
+            state.active -= 1;
+            self.changed.notify_all();
+        }
+
+        fn wait_for_entered(&self, count: usize, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.state.lock().unwrap();
+            while state.entered < count {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (next, result) = self.changed.wait_timeout(state, remaining).unwrap();
+                state = next;
+                if result.timed_out() && state.entered < count {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn snapshot(&self) -> (usize, usize, usize) {
+            let state = self.state.lock().unwrap();
+            (state.entered, state.active, state.peak_active)
+        }
+
+        fn release_one(&self) {
+            self.state.lock().unwrap().permits += 1;
+            self.changed.notify_all();
+        }
+
+        fn release_all(&self) {
+            self.state.lock().unwrap().permits = usize::MAX;
+            self.changed.notify_all();
+        }
+    }
+
+    #[derive(Clone)]
+    struct PipeWorkerPermitFactory(Arc<PipeWorkerPermitGate>);
+
+    impl WindowsWorkloadLifecycleProviderFactory for PipeWorkerPermitFactory {
+        fn clone_box(&self) -> Box<dyn WindowsWorkloadLifecycleProviderFactory> {
+            Box::new(self.clone())
+        }
+
+        fn get_provider_for_authorized_session(
+            &self,
+            _session: &AuthorizedWindowsSession,
+        ) -> Box<dyn WorkloadGetProvider> {
+            Box::new(GatedPipeWorkloadGetProvider)
+        }
+
+        fn submit_provider_for_authorized_session(
+            &self,
+            _session: &AuthorizedWindowsSession,
+        ) -> Box<dyn WorkloadSubmitProvider> {
+            Box::new(PipeWorkerPermitSubmitProvider(self.0.clone()))
+        }
+
+        fn stop_provider_for_authorized_session(
+            &self,
+            _session: &AuthorizedWindowsSession,
+        ) -> Box<dyn WorkloadStopProvider> {
+            Box::new(GatedPipeWorkloadStopProvider)
+        }
+    }
+
+    struct PipeWorkerPermitSubmitProvider(Arc<PipeWorkerPermitGate>);
+
+    impl WorkloadSubmitProvider for PipeWorkerPermitSubmitProvider {
+        fn submit(
+            &mut self,
+            _session: &AppSessionContext,
+            _request_id: &str,
+            _request: &WorkloadSubmitRequest,
+        ) -> Result<WorkloadMutationResponse, PipeBrokerFault> {
+            self.0.enter_and_wait();
+            Ok(WorkloadMutationResponse {
+                disposition:
+                    ozmaos_core_runtime_services::WorkloadMutationDisposition::DesiredCommitted,
+                execution: ozmaos_core_runtime_services::WorkloadMutationExecution::Pending,
+                store_revision: 1,
+                workload_revision: 1,
+                replayed: false,
+            })
+        }
+    }
+
+    struct PipeWorkerTestCleanup {
+        gate: Arc<PipeWorkerPermitGate>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        clients: Vec<thread::JoinHandle<()>>,
+        server: Option<thread::JoinHandle<usize>>,
+    }
+
+    impl Drop for PipeWorkerTestCleanup {
+        fn drop(&mut self) {
+            self.gate.release_all();
+            self.shutdown
+                .store(true, std::sync::atomic::Ordering::Release);
+            for client in self.clients.drain(..) {
+                let _ = client.join();
+            }
+            if let Some(server) = self.server.take() {
+                let _ = server.join();
+            }
+        }
+    }
+
+    #[derive(Default)]
     struct ExactRetryPipeState {
         inner: Mutex<ExactRetryPipeStateInner>,
         changed: std::sync::Condvar,
@@ -5725,6 +5859,174 @@ mod sqlite_private_settings_tests {
             "desired_committed"
         );
         assert_eq!(get_response["result"]["Ok"]["desired"]["id"], "queued-get");
+    }
+
+    #[test]
+    fn signed_pipe_listener_saturates_eight_workers_then_drains_on_shutdown() {
+        const SERVICE_WORKER_LIMIT: usize = 8;
+
+        let database = TestDatabase::new();
+        let digest = "a".repeat(64);
+        let authorized = workload_lifecycle_session()
+            .with_allowed_workload_artifact_digests([digest.clone()])
+            .unwrap();
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-workload-eight-worker-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let gate = Arc::new(PipeWorkerPermitGate::default());
+        let bridge = CoreServicesRuntimeBridge::open_sqlite(
+            database.path(),
+            HealthSnapshot {
+                supervisor_generation: 4,
+                desired_workloads: 0,
+                workload_backend: "native_process_worker_cap_test".into(),
+            },
+        )
+        .unwrap()
+        .with_workload_lifecycle_provider_factory(PipeWorkerPermitFactory(gate.clone()));
+        let (shutdown, server) =
+            spawn_gated_pipe_listener(pipe_name.clone(), authority, bridge, SERVICE_WORKER_LIMIT);
+        let mut cleanup = PipeWorkerTestCleanup {
+            gate: gate.clone(),
+            shutdown: shutdown.clone(),
+            clients: Vec::with_capacity(SERVICE_WORKER_LIMIT + 1),
+            server: Some(server),
+        };
+
+        let (responses_tx, responses_rx) = std::sync::mpsc::channel();
+        for index in 0..SERVICE_WORKER_LIMIT {
+            let client_pipe_name = pipe_name.clone();
+            let client_responses = responses_tx.clone();
+            let payload = json!({
+                "workload_id":format!("worker-{index}"),
+                "expected_store_revision":0,
+                "backend":"native_process",
+                "artifact_digest":digest
+            });
+            cleanup.clients.push(thread::spawn(move || {
+                let response = named_pipe_exchange(&client_pipe_name, 2, payload);
+                let _ = client_responses.send((index, response));
+            }));
+        }
+
+        assert!(
+            gate.wait_for_entered(SERVICE_WORKER_LIMIT, Duration::from_secs(10)),
+            "the service worker cap did not admit all first eight Submit requests"
+        );
+        assert_eq!(
+            gate.snapshot(),
+            (
+                SERVICE_WORKER_LIMIT,
+                SERVICE_WORKER_LIMIT,
+                SERVICE_WORKER_LIMIT
+            ),
+            "the first eight Submit providers should be simultaneously blocked"
+        );
+
+        let ninth_pipe_name = pipe_name.clone();
+        let (ninth_sent_tx, ninth_sent_rx) = std::sync::mpsc::channel();
+        let (ninth_response_tx, ninth_response_rx) = std::sync::mpsc::channel();
+        cleanup.clients.push(thread::spawn(move || {
+            let mut pipe = open_test_pipe(&ninth_pipe_name);
+            let payload = json!({
+                "workload_id":"worker-8",
+                "expected_store_revision":0,
+                "backend":"native_process",
+                "artifact_digest":"a".repeat(64)
+            });
+            pipe.write_all(&pipe_request(2, payload)).unwrap();
+            let _ = ninth_sent_tx.send(());
+            let mut prefix = [0; 4];
+            pipe.read_exact(&mut prefix).unwrap();
+            let length = u32::from_be_bytes(prefix) as usize;
+            let mut body = vec![0; length];
+            pipe.read_exact(&mut body).unwrap();
+            let _ = ninth_response_tx.send(serde_json::from_slice::<Value>(&body).unwrap());
+        }));
+        ninth_sent_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ninth signed Submit did not reach the pipe while saturated");
+        assert_eq!(
+            gate.snapshot(),
+            (
+                SERVICE_WORKER_LIMIT,
+                SERVICE_WORKER_LIMIT,
+                SERVICE_WORKER_LIMIT
+            ),
+            "the ninth request must not enter a provider before a worker frees"
+        );
+        assert!(
+            ninth_response_rx
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "the ninth Submit must not receive a response while the worker cap is full"
+        );
+
+        gate.release_one();
+        let first_response = responses_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("releasing one permit did not complete an original Submit");
+        cleanup.clients.retain(|client| !client.is_finished());
+        assert!(
+            gate.wait_for_entered(SERVICE_WORKER_LIMIT + 1, Duration::from_secs(5)),
+            "ninth Submit did not enter after one worker slot freed"
+        );
+        assert_eq!(
+            gate.snapshot(),
+            (
+                SERVICE_WORKER_LIMIT + 1,
+                SERVICE_WORKER_LIMIT,
+                SERVICE_WORKER_LIMIT
+            ),
+            "the listener must keep peak provider concurrency at exactly eight"
+        );
+        assert!(
+            ninth_response_rx
+                .recv_timeout(Duration::from_millis(250))
+                .is_err(),
+            "the ninth Submit must remain pending inside its provider"
+        );
+
+        shutdown.store(true, std::sync::atomic::Ordering::Release);
+        thread::sleep(Duration::from_millis(250));
+        assert!(
+            cleanup
+                .server
+                .as_ref()
+                .is_some_and(|server| !server.is_finished()),
+            "listener shutdown must wait for all eight remaining blocked workers"
+        );
+
+        gate.release_all();
+        let ninth_response = ninth_response_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ninth Submit did not complete after releasing all permits");
+        let mut completed = vec![first_response];
+        for _ in 1..SERVICE_WORKER_LIMIT {
+            completed.push(
+                responses_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("an original Submit response was lost during listener drain"),
+            );
+        }
+        for client in cleanup.clients.drain(..) {
+            client.join().unwrap();
+        }
+        let accepted = cleanup.server.take().unwrap().join().unwrap();
+
+        assert_eq!(accepted, SERVICE_WORKER_LIMIT + 1);
+        assert_eq!(completed.len(), SERVICE_WORKER_LIMIT);
+        assert!(completed.iter().all(|(_, response)| {
+            response["result"]["Ok"]["disposition"] == "desired_committed"
+        }));
+        assert_eq!(
+            ninth_response["result"]["Ok"]["disposition"],
+            "desired_committed"
+        );
+        assert_eq!(gate.snapshot(), (9, 0, 8));
     }
 
     #[test]

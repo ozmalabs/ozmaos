@@ -167,6 +167,16 @@ defers the full provider suite, broader workload concurrency/retention limits,
 other Windows editions, SQLite path race and power-loss durability. The
 workflow's Core job is still running. Keep 2C `in_progress`.
 
+The follow-up saturation test blocks eight signed Submit requests at the
+configured worker cap, confirms a ninth request cannot enter or receive a
+response until one worker is released, then confirms it is admitted without
+exceeding eight active provider calls. It requests shutdown with eight calls
+still blocked and verifies listener shutdown waits for all workers to drain.
+The focused test passes under Wine, and Windows GNU test-harness compilation
+passes. This local test is newer than hosted run `49129039343`; native
+confirmation is pending. It does not expand the hosted evidence or close the
+broader 2C.5 matrix. Keep 2C `in_progress`.
+
 Windows OzmaFS migration coverage now exercises both supported receipt schema
 predecessors: the layout before `payload_bytes` and the intermediate layout
 before `outcome`. The focused test opens each populated database and verifies
