@@ -693,17 +693,30 @@ migration and records each newly added exact station/desktop allow ACE as
 `pending` before the DACL write, then verifies readback and marks it
 `installed`. It preserves existing ACE bytes and order and checks the current
 DACL against the saved baseline plus recorded ACEs before another edit. The
-Wine suite passed 112 library tests, 2 service-binary tests, and the SCM
+Wine suite passed 116 library tests, 2 service-binary tests, and the SCM
 lifecycle test, with 5 child fixtures ignored; explicit Wine skips cover the
 unsupported Job Object enforcement and restricted-token APIs. Windows GNU
-debug/release checks and `scripts/preflight.sh` pass. This does not yet recover
-pending rows after a crash, drain named jobs, or remove owned ACEs. The journal
+debug/release checks and `scripts/preflight.sh` pass. A follow-up local change
+reconciles pending rows before the next grant: it promotes a uniquely present
+ACE or deletes an absent row only when the normalized DACL matches the baseline
+plus installed ACEs. Mismatches and duplicate ACEs fail closed; focused crash
+cut tests cover these cases. Native crash/restart evidence is still required.
+The code does not yet drain named jobs or remove owned ACEs. The journal
 identifies objects by name, owner/group SIDs, and a baseline DACL fingerprint;
 a replacement matching all those values cannot be distinguished by this
 record. A v1 database migrates with no ACE ownership rows, so ACEs left by older
 code are intentionally unclaimed and are not eligible for automatic removal.
-Native Windows validation of the journal increment is still required, and 2C
-remains open.
+Hosted run `49045311454` on commit `7f44d6a` passed the native Windows host
+boundary, service configuration, shared-station SCM lifecycle, and report
+validation. The service report SHA-256 is
+`8759d800cef68773002a3cec82ce2361e30a352ee42357850c7846a88627ea11`; artifact
+digest is `sha256:70124bc0fe03734713cb30a5e9b20e251085023373fd6afeaf668e53b8c8688c`.
+Its workload trace confirms the station and desktop ACE rows reached `installed`
+and readback passed; overlapping workload stop/survival also passed. The
+separate private-station diagnostic failed at `CreateWindowStationW` with
+Win32 5 before child creation, and its partial report did not pass the full
+SCM report validator. Native crash recovery of pending ACE rows, named-job
+drain, and owned-ACE cleanup remain open; 2C remains open.
 
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.

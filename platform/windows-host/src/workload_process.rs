@@ -6273,8 +6273,14 @@ fn verify_dacl_is_baseline_plus_installed_aces(
     dacl: *mut ACL,
     metadata: &WindowObjectMetadata,
 ) -> Result<(), BrokerFault> {
-    let connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
-    let mut statement = connection
+    // The launch mutex serializes this service's object edits, and this
+    // immediate transaction serializes journal state while the live DACL is
+    // classified and pending rows are repaired.
+    let mut connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_journal_sqlite_error)?;
+    let mut statement = transaction
         .prepare("SELECT ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state FROM window_object_ace_ownership WHERE object_kind=?1 AND object_name=?2 ORDER BY ace_flags,access_mask,trustee_sid")
         .map_err(map_journal_sqlite_error)?;
     let rows = statement
@@ -6292,30 +6298,35 @@ fn verify_dacl_is_baseline_plus_installed_aces(
         .map_err(map_journal_sqlite_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(map_journal_sqlite_error)?;
-    drop(statement);
-    drop(connection);
-
     if rows.is_empty() {
-        return if sha256_acl(dacl)? == metadata.dacl_hash {
-            Ok(())
-        } else {
-            Err(BrokerFault::Denied)
-        };
+        if sha256_acl(dacl)? != metadata.dacl_hash {
+            return Err(BrokerFault::Denied);
+        }
+        drop(statement);
+        transaction.commit().map_err(map_journal_sqlite_error)?;
+        return Ok(());
     }
-    let mut expected_baseline: Option<&[u8]> = None;
+    drop(statement);
+    let mut expected_baseline: Option<[u8; 32]> = None;
     let mut owned_aces = Vec::with_capacity(rows.len());
     for (flags, mask, sid, owner, group, baseline, state) in &rows {
         if *flags != 0
-            || *state != "installed"
+            || !matches!(state.as_str(), "installed" | "pending")
             || *owner != metadata.owner_sid
             || *group != metadata.group_sid
             || baseline.len() != 32
-            || expected_baseline.is_some_and(|expected| expected != baseline.as_slice())
         {
             return Err(BrokerFault::Denied);
         }
+        let baseline: [u8; 32] = baseline
+            .as_slice()
+            .try_into()
+            .map_err(|_| BrokerFault::Denied)?;
+        if expected_baseline.is_some_and(|expected| expected != baseline) {
+            return Err(BrokerFault::Denied);
+        }
         expected_baseline.get_or_insert(baseline);
-        owned_aces.push((*flags, *mask, sid.as_slice()));
+        owned_aces.push((*flags, *mask, sid.as_slice(), state.as_str()));
     }
     let mut info = ACL_SIZE_INFORMATION {
         AceCount: 0,
@@ -6335,7 +6346,9 @@ fn verify_dacl_is_baseline_plus_installed_aces(
         return Err(BrokerFault::Denied);
     }
     let mut removed_indices = BTreeSet::new();
-    for (flags, mask, sid) in owned_aces {
+    let mut pending_installed = Vec::new();
+    let mut pending_absent = Vec::new();
+    for (flags, mask, sid, state) in owned_aces {
         let mut found = None;
         for index in 0..info.AceCount {
             let mut raw = null_mut();
@@ -6348,12 +6361,48 @@ fn verify_dacl_is_baseline_plus_installed_aces(
                 }
             }
         }
-        removed_indices.insert(found.ok_or(BrokerFault::Denied)?);
+        match (state, found) {
+            ("installed", Some(index)) => {
+                removed_indices.insert(index);
+            }
+            ("installed", None) => return Err(BrokerFault::Denied),
+            ("pending", Some(index)) => {
+                removed_indices.insert(index);
+                pending_installed.push((mask, sid.to_vec()));
+            }
+            ("pending", None) => pending_absent.push((mask, sid.to_vec())),
+            _ => return Err(BrokerFault::Denied),
+        }
     }
     let normalized = build_dacl_without_ace_indices(dacl, &removed_indices)?;
-    if sha256_acl(normalized.as_ptr().cast_mut().cast())? != *expected_baseline.unwrap() {
+    if sha256_acl(normalized.as_ptr().cast_mut().cast())?
+        != expected_baseline.ok_or(BrokerFault::Denied)?
+    {
         return Err(BrokerFault::Denied);
     }
+    for (mask, sid) in pending_installed {
+        let changed = transaction
+            .execute(
+                "UPDATE window_object_ace_ownership SET ownership_state='installed' WHERE object_kind=?1 AND object_name=?2 AND ace_type=0 AND ace_flags=0 AND access_mask=?3 AND trustee_sid=?4 AND ownership_state='pending'",
+                params![object_kind, object_name, mask as i64, sid],
+            )
+            .map_err(map_journal_sqlite_error)?;
+        if changed != 1 {
+            return Err(BrokerFault::Unavailable);
+        }
+    }
+    for (mask, sid) in pending_absent {
+        let changed = transaction
+            .execute(
+                "DELETE FROM window_object_ace_ownership WHERE object_kind=?1 AND object_name=?2 AND ace_type=0 AND ace_flags=0 AND access_mask=?3 AND trustee_sid=?4 AND ownership_state='pending'",
+                params![object_kind, object_name, mask as i64, sid],
+            )
+            .map_err(map_journal_sqlite_error)?;
+        if changed != 1 {
+            return Err(BrokerFault::Unavailable);
+        }
+    }
+    transaction.commit().map_err(map_journal_sqlite_error)?;
     Ok(())
 }
 
@@ -6471,6 +6520,7 @@ fn persist_pending_ace(
     transaction.commit().map_err(map_journal_sqlite_error)
 }
 
+#[cfg(test)]
 fn set_ace_installed(
     journal: &Arc<Mutex<Connection>>,
     object_kind: &str,
@@ -6575,6 +6625,10 @@ fn grant_exact_journaled_allow_ace(
         return Err(BrokerFault::Unavailable);
     }
     let requested = DACL_SECURITY_INFORMATION;
+    // Windows exposes no compare-and-swap DACL update. An external writer can
+    // race this read/modify/write; service-local launches are serialized, and
+    // the full readback verifier below detects a resulting mismatch, but a
+    // concurrent external update can still be overwritten by this call.
     if unsafe { SetUserObjectSecurity(object, &requested, absolute.descriptor()) } == 0 {
         let error = unsafe { GetLastError() };
         observe(&format!(
@@ -6591,7 +6645,7 @@ fn grant_exact_journaled_allow_ace(
         observe(&format!("process:create:{label}:ace-readback=invalid"));
         return Err(BrokerFault::Denied);
     }
-    set_ace_installed(journal, object_kind, &name, trustee_sid, access_mask)?;
+    verify_dacl_is_baseline_plus_installed_aces(journal, object_kind, &name, readback, metadata)?;
     observe(&format!("process:create:{label}:ace-journal=installed"));
     Ok(())
 }
@@ -9084,6 +9138,205 @@ mod tests {
             &metadata,
         )
         .is_err());
+    }
+
+    fn empty_test_acl() -> Vec<u64> {
+        let mut storage = vec![0u64; 128];
+        let acl = storage.as_mut_ptr().cast::<ACL>();
+        assert_ne!(unsafe { InitializeAcl(acl, 1024, ACL_REVISION) }, 0);
+        storage
+    }
+
+    fn test_ace_journal() -> Arc<Mutex<Connection>> {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA)
+            .unwrap();
+        Arc::new(Mutex::new(connection))
+    }
+
+    fn test_window_object_metadata(dacl: *mut ACL) -> WindowObjectMetadata {
+        WindowObjectMetadata {
+            owner_sid: vec![1u8, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0],
+            group_sid: vec![1u8, 1, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0],
+            dacl_hash: sha256_acl(dacl).unwrap(),
+        }
+    }
+
+    #[test]
+    fn pending_ace_present_after_crash_is_promoted_when_dacl_matches() {
+        let trustee_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 44, 0, 0, 0];
+        let mut baseline_storage = empty_test_acl();
+        let baseline = baseline_storage.as_mut_ptr().cast::<ACL>();
+        let metadata = test_window_object_metadata(baseline);
+        let mut changed_storage =
+            build_dacl_with_distinct_allow_ace(baseline, &trustee_sid, DESKTOP_ALL_ACCESS).unwrap();
+        let changed = changed_storage.as_mut_ptr().cast::<ACL>();
+        let journal = test_ace_journal();
+        persist_pending_ace(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+            &metadata,
+        )
+        .unwrap();
+
+        verify_dacl_is_baseline_plus_installed_aces(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            changed,
+            &metadata,
+        )
+        .unwrap();
+        assert_eq!(
+            journaled_ace_state(
+                &journal,
+                "desktop",
+                "WinSta0\\Default",
+                &trustee_sid,
+                DESKTOP_ALL_ACCESS,
+            )
+            .unwrap()
+            .unwrap()
+            .0,
+            "installed"
+        );
+    }
+
+    #[test]
+    fn pending_ace_absent_after_crash_is_deleted_when_baseline_matches() {
+        let trustee_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 44, 0, 0, 0];
+        let mut baseline_storage = empty_test_acl();
+        let baseline = baseline_storage.as_mut_ptr().cast::<ACL>();
+        let metadata = test_window_object_metadata(baseline);
+        let journal = test_ace_journal();
+        persist_pending_ace(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+            &metadata,
+        )
+        .unwrap();
+
+        verify_dacl_is_baseline_plus_installed_aces(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            baseline,
+            &metadata,
+        )
+        .unwrap();
+        assert!(journaled_ace_state(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn pending_ace_recovery_fails_closed_on_dacl_mismatch() {
+        let trustee_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 44, 0, 0, 0];
+        let unrelated_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 45, 0, 0, 0];
+        let mut baseline_storage = empty_test_acl();
+        let baseline = baseline_storage.as_mut_ptr().cast::<ACL>();
+        let metadata = test_window_object_metadata(baseline);
+        let mut with_pending =
+            build_dacl_with_distinct_allow_ace(baseline, &trustee_sid, DESKTOP_ALL_ACCESS).unwrap();
+        let mut mismatched = build_dacl_with_distinct_allow_ace(
+            with_pending.as_mut_ptr().cast::<ACL>(),
+            &unrelated_sid,
+            DESKTOP_ALL_ACCESS,
+        )
+        .unwrap();
+        let journal = test_ace_journal();
+        persist_pending_ace(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+            &metadata,
+        )
+        .unwrap();
+
+        assert!(verify_dacl_is_baseline_plus_installed_aces(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            mismatched.as_mut_ptr().cast::<ACL>(),
+            &metadata,
+        )
+        .is_err());
+        assert_eq!(
+            journaled_ace_state(
+                &journal,
+                "desktop",
+                "WinSta0\\Default",
+                &trustee_sid,
+                DESKTOP_ALL_ACCESS
+            )
+            .unwrap()
+            .unwrap()
+            .0,
+            "pending"
+        );
+    }
+
+    #[test]
+    fn pending_ace_recovery_fails_closed_on_duplicate_exact_aces() {
+        let trustee_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 44, 0, 0, 0];
+        let mut baseline_storage = empty_test_acl();
+        let baseline = baseline_storage.as_mut_ptr().cast::<ACL>();
+        let metadata = test_window_object_metadata(baseline);
+        let mut one_ace =
+            build_dacl_with_distinct_allow_ace(baseline, &trustee_sid, DESKTOP_ALL_ACCESS).unwrap();
+        let mut duplicate = build_dacl_with_distinct_allow_ace(
+            one_ace.as_mut_ptr().cast::<ACL>(),
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+        )
+        .unwrap();
+        let journal = test_ace_journal();
+        persist_pending_ace(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+            &metadata,
+        )
+        .unwrap();
+
+        assert!(verify_dacl_is_baseline_plus_installed_aces(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            duplicate.as_mut_ptr().cast::<ACL>(),
+            &metadata,
+        )
+        .is_err());
+        assert_eq!(
+            journaled_ace_state(
+                &journal,
+                "desktop",
+                "WinSta0\\Default",
+                &trustee_sid,
+                DESKTOP_ALL_ACCESS
+            )
+            .unwrap()
+            .unwrap()
+            .0,
+            "pending"
+        );
     }
 
     #[test]
