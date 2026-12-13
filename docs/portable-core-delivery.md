@@ -87,6 +87,23 @@ found the C fixture never spawned its descendant: the quoted
 The parser now accepts that delimiter; cross-build and native SCM rerun remain
 pending.
 
+Run `49070918714` still found no live child. The fixture now spawns one for
+every workload root and reports a child-creation Win32 error in the root exit
+code if creation fails. Native rerun is pending.
+
+The Windows Core bridge now has an injectable development log provider for
+operations 20–22, with owner/app-scoped append, tail and digest-bound NDJSON
+export, exact append replay, bounded retention, per-minute record/byte quotas,
+and dropped-count reporting. Without an explicitly configured backend, these
+authorized routes return `Unavailable`; missing operation or capability grants
+are denied before provider effects. The in-memory backend is volatile and is
+not installed by the normal service composition. Its defaults are host policy
+(100 records/minute, 1 MiB/minute, 8 KiB/record), because
+`AppSessionContext` does not include negotiated manifest log limits. Windows
+GNU test compilation passes; the focused Wine log suite passes 5/5 and the full
+Wine host suite passes 133 tests with 5 ignored. Native Windows execution and
+durable provider evidence remain pending.
+
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact
 transport tests separate. Dashboard fixture evidence cannot qualify production

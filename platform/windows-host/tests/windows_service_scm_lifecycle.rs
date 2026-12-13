@@ -36,8 +36,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken,
-    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, GetProcessTimes, OpenProcess,
+    OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 
@@ -1967,12 +1967,25 @@ fn wait_workload_descendant(parent_pid: u32, timeout: Duration) -> Result<(u32, 
             return Ok(found);
         }
         if Instant::now() >= deadline {
+            let exit_code = process_exit_code(parent_pid)
+                .map(|code| format!("0x{code:08x}"))
+                .unwrap_or_else(|| "unavailable".to_owned());
             return Err(format!(
-                "workload PID {parent_pid} did not create a live fixture descendant within {timeout:?}"
+                "workload PID {parent_pid} did not create a live fixture descendant within {timeout:?}; root exit code={exit_code}"
             ));
         }
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn process_exit_code(pid: u32) -> Option<u32> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let process = Handle(process);
+    let mut exit_code = 0;
+    (unsafe { GetExitCodeProcess(process.0, &mut exit_code) } != 0).then_some(exit_code)
 }
 
 fn request_id_for(operation_name: &str, payload: &Value) -> Result<String, String> {

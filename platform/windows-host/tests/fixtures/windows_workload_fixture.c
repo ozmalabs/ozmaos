@@ -60,7 +60,7 @@ static void spawn_descendant(void) {
     }
     if (!CreateProcessW(workload_image, workload_command, NULL, NULL, FALSE, CREATE_NO_WINDOW,
                         NULL, NULL, &startup, &child)) {
-        ExitProcess(0xc0000002);
+        ExitProcess(0xe0000000 | (GetLastError() & 0xffff));
     }
     CloseHandle(child.hThread);
     CloseHandle(child.hProcess);
@@ -70,8 +70,7 @@ __declspec(noreturn) void workload_entry(void) {
     LARGE_INTEGER interval;
     interval.QuadPart = -10000000LL;
     const wchar_t *command_line = GetCommandLineW();
-    if (contains_flag(command_line, L"--spawn-descendant") &&
-        !contains_flag(command_line, L"--child")) {
+    if (!contains_flag(command_line, L"--child")) {
         spawn_descendant();
     }
     for (;;) {

@@ -1,0 +1,1003 @@
+//! Bounded, authenticated Windows app log routes.
+//!
+//! The included memory backend is development-only and volatile. A service
+//! without an explicitly installed backend returns `Unavailable`.
+
+use super::{AuthorizedWindowsSession, PipeBrokerFault};
+use ozmaos_broker_contracts::{AuthorizedRequestContext, BrokerRequest, Operation};
+use ozmaos_session_contracts::AppSessionContext;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+pub const LOG_APPEND_CAPABILITY: &str = "org.ozma.log.append";
+pub const LOG_READ_CAPABILITY: &str = "org.ozma.log.read";
+const MAX_LOG_STREAM_BYTES: usize = 128;
+const MAX_LOG_RECORD_BYTES: usize = 8 * 1024;
+const MAX_LOG_PAGE: usize = 16;
+const MAX_LOG_RESPONSE_BYTES: usize = 32 * 1024;
+const RATE_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsLogLimits {
+    pub max_record_bytes: usize,
+    pub max_bytes_per_minute: usize,
+    pub max_records_per_minute: usize,
+    pub retention_per_stream: usize,
+}
+
+impl Default for WindowsLogLimits {
+    fn default() -> Self {
+        Self {
+            max_record_bytes: MAX_LOG_RECORD_BYTES,
+            max_bytes_per_minute: 1024 * 1024,
+            max_records_per_minute: 100,
+            retention_per_stream: 256,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WindowsLogRecord {
+    pub sequence: u64,
+    pub digest: String,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WindowsLogReceipt {
+    pub sequence: u64,
+    pub digest: String,
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WindowsLogPage {
+    pub first_available_sequence: u64,
+    pub latest_sequence: u64,
+    pub next_sequence: u64,
+    pub has_gap: bool,
+    pub has_more: bool,
+    pub dropped_records: u64,
+    pub dropped_bytes: u64,
+    pub entries: Vec<WindowsLogRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WindowsLogExport {
+    pub stream: String,
+    pub first_available_sequence: u64,
+    pub latest_sequence: u64,
+    pub next_sequence: u64,
+    pub has_gap: bool,
+    pub has_more: bool,
+    pub dropped_records: u64,
+    pub dropped_bytes: u64,
+    pub records: usize,
+    pub sha256: String,
+    pub ndjson: Vec<u8>,
+}
+
+/// Host-owned log backend. Implementations must scope all methods by owner,
+/// app instance and stream, and must apply rate/byte limits atomically with
+/// append receipt publication.
+pub trait WindowsLogBackend: Send {
+    fn append(
+        &mut self,
+        owner: &str,
+        app_instance: &str,
+        stream: &str,
+        request_id: &str,
+        payload: &[u8],
+    ) -> Result<WindowsLogReceipt, PipeBrokerFault>;
+
+    fn tail(
+        &mut self,
+        owner: &str,
+        app_instance: &str,
+        stream: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<WindowsLogPage, PipeBrokerFault>;
+
+    fn export(
+        &mut self,
+        owner: &str,
+        app_instance: &str,
+        stream: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<WindowsLogExport, PipeBrokerFault>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct UnavailableWindowsLogBackend;
+
+impl WindowsLogBackend for UnavailableWindowsLogBackend {
+    fn append(
+        &mut self,
+        _owner: &str,
+        _app_instance: &str,
+        _stream: &str,
+        _request_id: &str,
+        _payload: &[u8],
+    ) -> Result<WindowsLogReceipt, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
+
+    fn tail(
+        &mut self,
+        _owner: &str,
+        _app_instance: &str,
+        _stream: &str,
+        _after_sequence: u64,
+        _limit: usize,
+    ) -> Result<WindowsLogPage, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
+
+    fn export(
+        &mut self,
+        _owner: &str,
+        _app_instance: &str,
+        _stream: &str,
+        _after_sequence: u64,
+        _limit: usize,
+    ) -> Result<WindowsLogExport, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct AppKey(String, String);
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct StreamKey(String, String, String);
+
+#[derive(Debug, Clone)]
+struct StoredReceipt {
+    fingerprint: [u8; 32],
+    receipt: WindowsLogReceipt,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DropCounts {
+    records: u64,
+    bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+struct RateEntry {
+    at: Instant,
+    bytes: usize,
+}
+
+#[derive(Debug, Clone)]
+struct StreamState {
+    next_sequence: u64,
+    first_available_sequence: u64,
+    records: VecDeque<WindowsLogRecord>,
+}
+
+/// Bounded in-memory Windows log provider for development and conformance
+/// tests. It makes no restart or power-loss durability claim.
+#[derive(Debug)]
+pub struct MemoryWindowsLogBackend {
+    limits: WindowsLogLimits,
+    streams: BTreeMap<StreamKey, StreamState>,
+    receipts: BTreeMap<(StreamKey, String), StoredReceipt>,
+    rate: BTreeMap<AppKey, VecDeque<RateEntry>>,
+    dropped: BTreeMap<AppKey, DropCounts>,
+}
+
+impl Default for MemoryWindowsLogBackend {
+    fn default() -> Self {
+        Self::new(WindowsLogLimits::default()).expect("default Windows log limits are valid")
+    }
+}
+
+impl MemoryWindowsLogBackend {
+    pub fn new(limits: WindowsLogLimits) -> Result<Self, PipeBrokerFault> {
+        if limits.max_record_bytes == 0
+            || limits.max_record_bytes > MAX_LOG_RECORD_BYTES
+            || limits.max_bytes_per_minute == 0
+            || limits.max_records_per_minute == 0
+            || limits.retention_per_stream == 0
+            || limits.retention_per_stream > 4096
+        {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
+        Ok(Self {
+            limits,
+            streams: BTreeMap::new(),
+            receipts: BTreeMap::new(),
+            rate: BTreeMap::new(),
+            dropped: BTreeMap::new(),
+        })
+    }
+
+    fn mark_dropped(&mut self, app: &AppKey, bytes: usize) {
+        let count = self.dropped.entry(app.clone()).or_default();
+        count.records = count.records.saturating_add(1);
+        count.bytes = count.bytes.saturating_add(bytes as u64);
+    }
+
+    fn prune_rate(&mut self, app: &AppKey, now: Instant) {
+        if let Some(entries) = self.rate.get_mut(app) {
+            while entries
+                .front()
+                .is_some_and(|entry| now.saturating_duration_since(entry.at) >= RATE_WINDOW)
+            {
+                entries.pop_front();
+            }
+        }
+    }
+}
+
+impl WindowsLogBackend for MemoryWindowsLogBackend {
+    fn append(
+        &mut self,
+        owner: &str,
+        app_instance: &str,
+        stream: &str,
+        request_id: &str,
+        payload: &[u8],
+    ) -> Result<WindowsLogReceipt, PipeBrokerFault> {
+        validate_scope(owner, app_instance, stream)?;
+        validate_scope(request_id, "request", "id")?;
+        let app = AppKey(owner.to_owned(), app_instance.to_owned());
+        let stream_key = StreamKey(owner.to_owned(), app_instance.to_owned(), stream.to_owned());
+        let request_key = (stream_key.clone(), request_id.to_owned());
+        let digest: [u8; 32] = Sha256::digest(payload).into();
+        let fingerprint = append_fingerprint(&stream_key, request_id, payload);
+        if let Some(stored) = self.receipts.get(&request_key) {
+            if stored.fingerprint != fingerprint {
+                return Err(PipeBrokerFault::Conflict);
+            }
+            let mut receipt = stored.receipt.clone();
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+        if payload.len() > self.limits.max_record_bytes {
+            self.mark_dropped(&app, payload.len());
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        if self.receipts.len() >= 4096 {
+            self.mark_dropped(&app, payload.len());
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        let now = Instant::now();
+        self.prune_rate(&app, now);
+        let events = self.rate.entry(app.clone()).or_default();
+        let used_bytes: usize = events.iter().map(|entry| entry.bytes).sum();
+        if events.len() >= self.limits.max_records_per_minute
+            || used_bytes.saturating_add(payload.len()) > self.limits.max_bytes_per_minute
+        {
+            self.mark_dropped(&app, payload.len());
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        if !self.streams.contains_key(&stream_key) && self.streams.len() >= 256 {
+            self.mark_dropped(&app, payload.len());
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        let state = self
+            .streams
+            .entry(stream_key)
+            .or_insert_with(|| StreamState {
+                next_sequence: 1,
+                first_available_sequence: 1,
+                records: VecDeque::new(),
+            });
+        let sequence = state.next_sequence;
+        state.next_sequence = sequence
+            .checked_add(1)
+            .ok_or(PipeBrokerFault::ResourceExhausted)?;
+        state.records.push_back(WindowsLogRecord {
+            sequence,
+            digest: hex(&digest),
+            payload: payload.to_vec(),
+        });
+        while state.records.len() > self.limits.retention_per_stream {
+            state.records.pop_front();
+        }
+        state.first_available_sequence = state
+            .records
+            .front()
+            .map(|entry| entry.sequence)
+            .unwrap_or(state.next_sequence);
+        self.rate
+            .entry(app.clone())
+            .or_default()
+            .push_back(RateEntry {
+                at: now,
+                bytes: payload.len(),
+            });
+        let receipt = WindowsLogReceipt {
+            sequence,
+            digest: hex(&digest),
+            replayed: false,
+        };
+        self.receipts.insert(
+            request_key,
+            StoredReceipt {
+                fingerprint,
+                receipt: receipt.clone(),
+            },
+        );
+        Ok(receipt)
+    }
+
+    fn tail(
+        &mut self,
+        owner: &str,
+        app_instance: &str,
+        stream: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<WindowsLogPage, PipeBrokerFault> {
+        validate_scope(owner, app_instance, stream)?;
+        if limit == 0 || limit > MAX_LOG_PAGE {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
+        let app = AppKey(owner.to_owned(), app_instance.to_owned());
+        let key = StreamKey(owner.to_owned(), app_instance.to_owned(), stream.to_owned());
+        let dropped = self.dropped.get(&app).copied().unwrap_or_default();
+        let Some(state) = self.streams.get(&key) else {
+            if after_sequence != 0 {
+                return Err(PipeBrokerFault::InvalidRequest);
+            }
+            return Ok(WindowsLogPage {
+                first_available_sequence: 1,
+                latest_sequence: 0,
+                next_sequence: 0,
+                has_gap: false,
+                has_more: false,
+                dropped_records: dropped.records,
+                dropped_bytes: dropped.bytes,
+                entries: Vec::new(),
+            });
+        };
+        let latest_sequence = state.next_sequence - 1;
+        if after_sequence > latest_sequence {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
+        let has_gap = after_sequence.saturating_add(1) < state.first_available_sequence;
+        let cursor = if has_gap {
+            state.first_available_sequence - 1
+        } else {
+            after_sequence
+        };
+        let mut entries: Vec<_> = state
+            .records
+            .iter()
+            .filter(|entry| entry.sequence > cursor)
+            .take(limit + 1)
+            .cloned()
+            .collect();
+        let has_more = entries.len() > limit;
+        if has_more {
+            entries.truncate(limit);
+        }
+        let next_sequence = entries
+            .last()
+            .map(|entry| entry.sequence)
+            .unwrap_or(after_sequence);
+        Ok(WindowsLogPage {
+            first_available_sequence: state.first_available_sequence,
+            latest_sequence,
+            next_sequence,
+            has_gap,
+            has_more,
+            dropped_records: dropped.records,
+            dropped_bytes: dropped.bytes,
+            entries,
+        })
+    }
+
+    fn export(
+        &mut self,
+        owner: &str,
+        app_instance: &str,
+        stream: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<WindowsLogExport, PipeBrokerFault> {
+        let page = self.tail(owner, app_instance, stream, after_sequence, limit)?;
+        let mut ndjson = Vec::new();
+        for record in &page.entries {
+            serde_json::to_writer(&mut ndjson, record).map_err(|_| PipeBrokerFault::Unavailable)?;
+            ndjson.push(b'\n');
+        }
+        let digest = Sha256::digest(&ndjson);
+        Ok(WindowsLogExport {
+            stream: stream.to_owned(),
+            first_available_sequence: page.first_available_sequence,
+            latest_sequence: page.latest_sequence,
+            next_sequence: page.next_sequence,
+            has_gap: page.has_gap,
+            has_more: page.has_more,
+            dropped_records: page.dropped_records,
+            dropped_bytes: page.dropped_bytes,
+            records: page.entries.len(),
+            sha256: hex(&digest),
+            ndjson,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendRequest {
+    stream: String,
+    payload: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadRequest {
+    stream: String,
+    after_sequence: u64,
+    limit: usize,
+}
+
+/// Authenticated operation handler. Owner and app instance come from the
+/// session; the request can choose only a stream name within that app scope.
+pub fn dispatch_windows_log<B: WindowsLogBackend + ?Sized>(
+    session: &AuthorizedWindowsSession,
+    context: &AuthorizedRequestContext<AppSessionContext>,
+    request: &BrokerRequest,
+    backend: &mut B,
+) -> Result<Value, PipeBrokerFault> {
+    authorize_windows_log_request(context, request)?;
+    let owner = &session.context.owner;
+    let app_instance = &session.context.app_instance;
+    match request.operation {
+        Operation::OzmaLogAppend => {
+            let body: AppendRequest = serde_json::from_value(request.payload.0.clone())
+                .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+            let stream = scoped_stream(app_instance, &body.stream)?;
+            let receipt = backend.append(
+                owner,
+                app_instance,
+                &stream,
+                &request.request_id,
+                &body.payload,
+            )?;
+            serde_json::to_value(receipt).map_err(|_| PipeBrokerFault::Unavailable)
+        }
+        Operation::OzmaLogTail | Operation::OzmaLogExport => {
+            let body: ReadRequest = serde_json::from_value(request.payload.0.clone())
+                .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+            if body.limit == 0 || body.limit > MAX_LOG_PAGE {
+                return Err(PipeBrokerFault::InvalidRequest);
+            }
+            let stream = scoped_stream(app_instance, &body.stream)?;
+            let mut limit = body.limit;
+            loop {
+                let value = if request.operation == Operation::OzmaLogTail {
+                    serde_json::to_value(backend.tail(
+                        owner,
+                        app_instance,
+                        &stream,
+                        body.after_sequence,
+                        limit,
+                    )?)
+                    .map_err(|_| PipeBrokerFault::Unavailable)?
+                } else {
+                    let mut export =
+                        backend.export(owner, app_instance, &stream, body.after_sequence, limit)?;
+                    export.stream = body.stream.clone();
+                    serde_json::to_value(export).map_err(|_| PipeBrokerFault::Unavailable)?
+                };
+                if serde_json::to_vec(&value)
+                    .map(|encoded| encoded.len() <= MAX_LOG_RESPONSE_BYTES)
+                    .unwrap_or(false)
+                {
+                    return Ok(value);
+                }
+                if limit == 1 {
+                    return Err(PipeBrokerFault::ResourceExhausted);
+                }
+                limit -= 1;
+            }
+        }
+        _ => Err(PipeBrokerFault::Unsupported),
+    }
+}
+
+pub(super) fn authorize_windows_log_request(
+    context: &AuthorizedRequestContext<AppSessionContext>,
+    request: &BrokerRequest,
+) -> Result<(), PipeBrokerFault> {
+    context.authorize_request(request)?;
+    let required_capability = match request.operation {
+        Operation::OzmaLogAppend => LOG_APPEND_CAPABILITY,
+        Operation::OzmaLogTail | Operation::OzmaLogExport => LOG_READ_CAPABILITY,
+        _ => return Err(PipeBrokerFault::Unsupported),
+    };
+    if context
+        .capability_grants()
+        .iter()
+        .any(|grant| grant == required_capability)
+    {
+        Ok(())
+    } else {
+        Err(PipeBrokerFault::Denied)
+    }
+}
+
+fn scoped_stream(app_instance: &str, stream: &str) -> Result<String, PipeBrokerFault> {
+    if app_instance.is_empty()
+        || app_instance.len() > MAX_LOG_STREAM_BYTES
+        || stream.is_empty()
+        || stream.len() > 48
+        || !stream
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-:@".contains(&byte))
+    {
+        return Err(PipeBrokerFault::InvalidRequest);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"ozma-log-app-stream-v1\0");
+    digest.update(app_instance.as_bytes());
+    digest.update([0]);
+    digest.update(stream.as_bytes());
+    Ok(format!("app-{}", hex(&digest.finalize())))
+}
+
+fn validate_scope(owner: &str, app_instance: &str, stream: &str) -> Result<(), PipeBrokerFault> {
+    for value in [owner, app_instance, stream] {
+        if value.is_empty()
+            || value.len() > MAX_LOG_STREAM_BYTES
+            || value
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte == 0)
+        {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
+    }
+    Ok(())
+}
+
+fn append_fingerprint(stream: &StreamKey, request_id: &str, payload: &[u8]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"ozmaos-windows-log-append-v1\0");
+    for part in [
+        stream.0.as_str(),
+        stream.1.as_str(),
+        stream.2.as_str(),
+        request_id,
+    ] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    digest.update((payload.len() as u64).to_be_bytes());
+    digest.update(payload);
+    digest.finalize().into()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AuthorizedWindowsSession, CanonicalRuntimeBridge, CoreServicesRuntimeBridge,
+        HealthSnapshot, PipeRequestFrame, PrivateSetting, PrivateSettingsBackend,
+        PrivateSettingsBackendError, PrivateSettingsReceipt, PrivateSettingsScope,
+    };
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const APPEND_GRANT: u32 = 20;
+    const TAIL_GRANT: u32 = 21;
+    const EXPORT_GRANT: u32 = 22;
+
+    fn session(operations: &[u32], capabilities: &[&str]) -> AuthorizedWindowsSession {
+        AuthorizedWindowsSession::new(
+            AppSessionContext {
+                app_instance: "app-a".into(),
+                session: "session-a".into(),
+                owner: "owner-a".into(),
+                artifact_sha256: Some("a".repeat(64)),
+                settings: None,
+            },
+            capabilities
+                .iter()
+                .map(|capability| capability.to_string())
+                .collect(),
+            operations.iter().copied().collect(),
+        )
+        .unwrap()
+    }
+
+    fn request(
+        session: &AuthorizedWindowsSession,
+        operation: u32,
+        request_id: &str,
+        payload: Value,
+    ) -> (AuthorizedRequestContext<AppSessionContext>, BrokerRequest) {
+        let frame = PipeRequestFrame {
+            request_id: request_id.into(),
+            operation,
+            payload,
+        };
+        let request = frame.canonical_request(session).unwrap();
+        let context = AuthorizedRequestContext::authorize(
+            session.context.clone(),
+            &request,
+            session
+                .allowed_operations
+                .iter()
+                .filter_map(|code| super::super::operation_from_pipe_code(*code)),
+            session.granted_capabilities.iter().cloned(),
+        )
+        .unwrap();
+        (context, request)
+    }
+
+    fn id(value: u8) -> String {
+        format!("{:064x}", value)
+    }
+
+    #[test]
+    fn authenticated_append_tail_export_replay_and_app_scoping() {
+        let session = session(
+            &[APPEND_GRANT, TAIL_GRANT, EXPORT_GRANT],
+            &[LOG_APPEND_CAPABILITY, LOG_READ_CAPABILITY],
+        );
+        let mut provider = MemoryWindowsLogBackend::default();
+        let (context, append) = request(
+            &session,
+            APPEND_GRANT,
+            &id(1),
+            json!({"stream":"stdout","payload":[104,105]}),
+        );
+        let receipt = dispatch_windows_log(&session, &context, &append, &mut provider).unwrap();
+        assert_eq!(receipt["sequence"], 1);
+        assert_eq!(receipt["replayed"], false);
+        let replay = dispatch_windows_log(&session, &context, &append, &mut provider).unwrap();
+        assert_eq!(replay["replayed"], true);
+        let (context, changed) = request(
+            &session,
+            APPEND_GRANT,
+            &id(1),
+            json!({"stream":"stdout","payload":[110,111]}),
+        );
+        assert_eq!(
+            dispatch_windows_log(&session, &context, &changed, &mut provider),
+            Err(PipeBrokerFault::Conflict)
+        );
+
+        let (context, tail) = request(
+            &session,
+            TAIL_GRANT,
+            &id(2),
+            json!({"stream":"stdout","after_sequence":0,"limit":4}),
+        );
+        let page = dispatch_windows_log(&session, &context, &tail, &mut provider).unwrap();
+        assert_eq!(page["entries"][0]["payload"], json!([104, 105]));
+        assert_eq!(page["dropped_records"], 0);
+
+        let (context, export) = request(
+            &session,
+            EXPORT_GRANT,
+            &id(3),
+            json!({"stream":"stdout","after_sequence":0,"limit":4}),
+        );
+        let export = dispatch_windows_log(&session, &context, &export, &mut provider).unwrap();
+        let ndjson: Vec<u8> = serde_json::from_value(export["ndjson"].clone()).unwrap();
+        assert_eq!(export["records"], 1);
+        assert_eq!(export["stream"], "stdout");
+        let exported_record: Value = serde_json::from_slice(&ndjson[..ndjson.len() - 1]).unwrap();
+        assert_eq!(exported_record["payload"], json!([104, 105]));
+        assert_eq!(export["sha256"], hex(&Sha256::digest(&ndjson)));
+
+        let other = session_for_owner("owner-b", "app-b");
+        let (context, tail) = request(
+            &other,
+            TAIL_GRANT,
+            &id(4),
+            json!({"stream":"stdout","after_sequence":0,"limit":4}),
+        );
+        let page = dispatch_windows_log(&other, &context, &tail, &mut provider).unwrap();
+        assert_eq!(page["entries"], json!([]));
+    }
+
+    fn session_for_owner(owner: &str, app: &str) -> AuthorizedWindowsSession {
+        AuthorizedWindowsSession::new(
+            AppSessionContext {
+                app_instance: app.into(),
+                session: "session-a".into(),
+                owner: owner.into(),
+                artifact_sha256: Some("b".repeat(64)),
+                settings: None,
+            },
+            [LOG_READ_CAPABILITY.to_owned()].into_iter().collect(),
+            [TAIL_GRANT].into_iter().collect(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn quotas_report_dropped_records_and_replay_does_not_consume_rate() {
+        let session = session(
+            &[APPEND_GRANT, TAIL_GRANT],
+            &[LOG_APPEND_CAPABILITY, LOG_READ_CAPABILITY],
+        );
+        let mut provider = MemoryWindowsLogBackend::new(WindowsLogLimits {
+            max_record_bytes: 4,
+            max_bytes_per_minute: 4,
+            max_records_per_minute: 2,
+            retention_per_stream: 4,
+        })
+        .unwrap();
+        for (number, bytes) in [(1, vec![1, 2]), (2, vec![3, 4])] {
+            let (context, append) = request(
+                &session,
+                APPEND_GRANT,
+                &id(number),
+                json!({"stream":"stderr","payload":bytes}),
+            );
+            dispatch_windows_log(&session, &context, &append, &mut provider).unwrap();
+        }
+        let (context, append) = request(
+            &session,
+            APPEND_GRANT,
+            &id(3),
+            json!({"stream":"stderr","payload":[5]}),
+        );
+        assert_eq!(
+            dispatch_windows_log(&session, &context, &append, &mut provider),
+            Err(PipeBrokerFault::ResourceExhausted)
+        );
+        let (context, tail) = request(
+            &session,
+            TAIL_GRANT,
+            &id(4),
+            json!({"stream":"stderr","after_sequence":0,"limit":4}),
+        );
+        let page = dispatch_windows_log(&session, &context, &tail, &mut provider).unwrap();
+        assert_eq!(page["dropped_records"], 1);
+        assert_eq!(page["dropped_bytes"], 1);
+        assert_eq!(page["entries"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn retention_reports_a_gap_when_the_cursor_predates_kept_records() {
+        let mut provider = MemoryWindowsLogBackend::new(WindowsLogLimits {
+            max_record_bytes: 4,
+            max_bytes_per_minute: 16,
+            max_records_per_minute: 4,
+            retention_per_stream: 1,
+        })
+        .unwrap();
+        provider
+            .append("owner-a", "app-a", "stream-a", &id(20), &[1])
+            .unwrap();
+        provider
+            .append("owner-a", "app-a", "stream-a", &id(21), &[2])
+            .unwrap();
+        let page = provider.tail("owner-a", "app-a", "stream-a", 0, 4).unwrap();
+        assert!(page.has_gap);
+        assert_eq!(page.first_available_sequence, 2);
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].sequence, 2);
+    }
+
+    struct CountingBackend(Arc<AtomicUsize>);
+    impl WindowsLogBackend for CountingBackend {
+        fn append(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[u8],
+        ) -> Result<WindowsLogReceipt, PipeBrokerFault> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(PipeBrokerFault::Unavailable)
+        }
+        fn tail(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: u64,
+            _: usize,
+        ) -> Result<WindowsLogPage, PipeBrokerFault> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(PipeBrokerFault::Unavailable)
+        }
+        fn export(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: u64,
+            _: usize,
+        ) -> Result<WindowsLogExport, PipeBrokerFault> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(PipeBrokerFault::Unavailable)
+        }
+    }
+
+    #[test]
+    fn missing_grants_are_denied_before_provider_and_absent_provider_is_unavailable() {
+        let denied_session = session(&[APPEND_GRANT], &[]);
+        let frame = PipeRequestFrame {
+            request_id: id(5),
+            operation: APPEND_GRANT,
+            payload: json!({"stream":"s","payload":[1]}),
+        };
+        assert_eq!(
+            frame.canonical_request(&denied_session),
+            Err(PipeBrokerFault::Denied)
+        );
+
+        let allowed = session(&[APPEND_GRANT], &[LOG_APPEND_CAPABILITY]);
+        let (context, append) = request(
+            &allowed,
+            APPEND_GRANT,
+            &id(6),
+            json!({"stream":"s","payload":[1]}),
+        );
+        let mut absent = UnavailableWindowsLogBackend;
+        assert_eq!(
+            dispatch_windows_log(&allowed, &context, &append, &mut absent),
+            Err(PipeBrokerFault::Unavailable)
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut counting = CountingBackend(calls.clone());
+        assert_eq!(
+            dispatch_windows_log(&allowed, &context, &append, &mut counting),
+            Err(PipeBrokerFault::Unavailable)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    struct UnusedSettings;
+
+    impl PrivateSettingsBackend for UnusedSettings {
+        fn get(
+            &mut self,
+            _scope: &PrivateSettingsScope,
+            _key: &str,
+        ) -> Result<PrivateSetting, PrivateSettingsBackendError> {
+            Err(PrivateSettingsBackendError::BackendUnavailable)
+        }
+
+        fn put(
+            &mut self,
+            _scope: &PrivateSettingsScope,
+            _request_id: &str,
+            _key: &str,
+            _value: &Value,
+            _expected_revision: u64,
+        ) -> Result<PrivateSettingsReceipt, PrivateSettingsBackendError> {
+            Err(PrivateSettingsBackendError::BackendUnavailable)
+        }
+
+        fn lookup_receipt(
+            &mut self,
+            _scope: &PrivateSettingsScope,
+            _request_id: &str,
+        ) -> Result<Option<PrivateSettingsReceipt>, PrivateSettingsBackendError> {
+            Err(PrivateSettingsBackendError::BackendUnavailable)
+        }
+    }
+
+    fn new_bridge() -> CoreServicesRuntimeBridge<UnusedSettings> {
+        CoreServicesRuntimeBridge::new(
+            UnusedSettings,
+            HealthSnapshot {
+                supervisor_generation: 1,
+                desired_workloads: 0,
+                workload_backend: "test".into(),
+            },
+        )
+    }
+
+    fn bridge_call(
+        bridge: &mut impl CanonicalRuntimeBridge<
+            RuntimeContext = AuthorizedWindowsSession,
+            BrokerRequest = (AuthorizedRequestContext<AppSessionContext>, BrokerRequest),
+        >,
+        session: &AuthorizedWindowsSession,
+        operation: u32,
+        request_id: &str,
+        payload: Value,
+    ) -> Result<Value, PipeBrokerFault> {
+        let context = bridge.context_for(session)?;
+        let request = bridge.request_for(
+            &context,
+            request_id,
+            operation,
+            &payload,
+            Instant::now() + Duration::from_secs(5),
+        )?;
+        bridge.dispatch(&context, &request, Instant::now() + Duration::from_secs(5))
+    }
+
+    #[test]
+    fn core_runtime_bridge_routes_all_log_operations_and_keeps_absent_route_unavailable() {
+        let authorized = session(
+            &[APPEND_GRANT, TAIL_GRANT, EXPORT_GRANT],
+            &[LOG_APPEND_CAPABILITY, LOG_READ_CAPABILITY],
+        );
+        let mut bridge = new_bridge().with_windows_log_backend(MemoryWindowsLogBackend::default());
+
+        let append = bridge_call(
+            &mut bridge,
+            &authorized,
+            APPEND_GRANT,
+            &id(10),
+            json!({"stream":"stderr","payload":[111,107]}),
+        )
+        .unwrap();
+        assert_eq!(append["sequence"], 1);
+
+        let tail = bridge_call(
+            &mut bridge,
+            &authorized,
+            TAIL_GRANT,
+            &id(11),
+            json!({"stream":"stderr","after_sequence":0,"limit":4}),
+        )
+        .unwrap();
+        assert_eq!(tail["entries"][0]["payload"], json!([111, 107]));
+
+        let export = bridge_call(
+            &mut bridge,
+            &authorized,
+            EXPORT_GRANT,
+            &id(12),
+            json!({"stream":"stderr","after_sequence":0,"limit":4}),
+        )
+        .unwrap();
+        assert_eq!(export["stream"], "stderr");
+        assert_eq!(export["records"], 1);
+        assert!(!export["sha256"].as_str().unwrap().is_empty());
+
+        let missing_capability = session(&[APPEND_GRANT], &[]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut counting_bridge =
+            new_bridge().with_windows_log_backend(CountingBackend(calls.clone()));
+        let context = counting_bridge.context_for(&missing_capability).unwrap();
+        assert_eq!(
+            counting_bridge.request_for(
+                &context,
+                &id(13),
+                APPEND_GRANT,
+                &json!({"stream":"stderr","payload":[1]}),
+                Instant::now() + Duration::from_secs(5),
+            ),
+            Err(PipeBrokerFault::Denied)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let mut absent_bridge = new_bridge();
+        assert_eq!(
+            bridge_call(
+                &mut absent_bridge,
+                &authorized,
+                APPEND_GRANT,
+                &id(14),
+                json!({"stream":"stderr","payload":[1]}),
+            ),
+            Err(PipeBrokerFault::Unavailable)
+        );
+    }
+}

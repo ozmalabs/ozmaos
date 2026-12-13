@@ -785,6 +785,28 @@ not spawn a child: the C flag matcher rejected the closing quote around
 accepts a closing quote as an argument delimiter. Cross-build and native rerun
 are pending; the separate private WindowStation diagnostic remains non-gating.
 
+Hosted run `49070918714` still did not observe a live child after the matcher
+change. The fixture now creates one direct child for every workload root (the
+child mode does not recurse) and encodes a `CreateProcessW` failure code in the
+root exit status. Native rerun is pending; 2C remains `in_progress`.
+
+The Windows 2C.4 development increment adds an authenticated bridge route for
+log operations 20–22 (append, tail, export), with an injectable provider and an
+explicit `Unavailable` result when no provider is installed. Its bounded
+in-memory backend scopes by authenticated owner and app instance, hashes the
+caller-selected stream under that scope, supports exact append replay, enforces
+an 8 KiB record cap plus host-configured per-minute byte and record limits,
+retains bounded tails, exports digest-bound NDJSON, and reports dropped record
+and byte counts in tail/export responses. Five focused tests pass under Wine;
+Windows GNU `cargo check --tests` passes. This is volatile development
+scaffolding; native Windows execution, durable storage, service configuration,
+and effective quota evidence remain open. `AppSessionContext` does not carry
+negotiated `max_log_bytes` or `max_records_per_minute`, so defaults are host
+policy (1 MiB and 100 records per minute), not manifest-specific enforcement.
+The focused Wine log tests pass 5/5, and the full Wine Windows-host suite passes
+133 tests with 5 ignored.
+Keep 2C `in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 

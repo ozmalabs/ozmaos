@@ -18,6 +18,7 @@ use ozmaos_broker_contracts::{
 use ozmaos_core_runtime_services::CoreWorkloadGetHandler;
 mod service_control;
 mod window_station;
+mod windows_logs;
 mod workload_process;
 use ozmaos_core_runtime_services::{
     CoreRuntimeServices, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
@@ -56,6 +57,9 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+pub use windows_logs::{
+    MemoryWindowsLogBackend, UnavailableWindowsLogBackend, WindowsLogBackend, WindowsLogLimits,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_INVALID_PARAMETER,
     ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, HANDLE, WAIT_OBJECT_0,
@@ -6536,6 +6540,7 @@ pub struct CoreServicesRuntimeBridge<B, F = UnavailableFileEntryReadProvider> {
     settings: B,
     health: HealthSnapshot,
     file_entries: F,
+    windows_logs: Option<Box<dyn WindowsLogBackend>>,
     workload_get_factory: Option<Box<dyn WindowsWorkloadGetProviderFactory>>,
     workload_lifecycle_factory: Option<Box<dyn WindowsWorkloadLifecycleProviderFactory>>,
 }
@@ -6557,6 +6562,7 @@ impl<B> CoreServicesRuntimeBridge<B, UnavailableFileEntryReadProvider> {
             settings,
             health,
             file_entries: UnavailableFileEntryReadProvider,
+            windows_logs: None,
             workload_get_factory: None,
             workload_lifecycle_factory: None,
         }
@@ -6575,6 +6581,7 @@ impl<B, F> CoreServicesRuntimeBridge<B, F> {
             settings,
             health,
             file_entries,
+            windows_logs: None,
             workload_get_factory: None,
             workload_lifecycle_factory: None,
         }
@@ -6589,6 +6596,13 @@ impl<B, F> CoreServicesRuntimeBridge<B, F> {
         T: WindowsWorkloadGetProviderFactory + 'static,
     {
         self.workload_get_factory = Some(Box::new(factory));
+        self
+    }
+
+    /// Install a host-owned log backend. Log operations remain explicitly
+    /// unavailable when no backend is selected.
+    pub fn with_windows_log_backend<T: WindowsLogBackend + 'static>(mut self, backend: T) -> Self {
+        self.windows_logs = Some(Box::new(backend));
         self
     }
 
@@ -6622,6 +6636,7 @@ impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, UnavailableFileEntr
             settings,
             health,
             file_entries: UnavailableFileEntryReadProvider,
+            windows_logs: None,
             workload_get_factory: None,
             workload_lifecycle_factory: None,
         })
@@ -6667,6 +6682,7 @@ impl<F: FileEntryReadProvider> CoreServicesRuntimeBridge<SqlitePrivateSettingsBa
             settings,
             health,
             file_entries,
+            windows_logs: None,
             workload_get_factory: None,
             workload_lifecycle_factory: None,
         })
@@ -6786,6 +6802,21 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + ItemStoreProvider + C
         deadline: Instant,
     ) -> Result<Value, PipeBrokerFault> {
         if Instant::now() >= deadline {
+            return Err(PipeBrokerFault::Unavailable);
+        }
+        if matches!(
+            request.1.operation,
+            Operation::OzmaLogAppend | Operation::OzmaLogTail | Operation::OzmaLogExport
+        ) {
+            if let Some(backend) = self.windows_logs.as_deref_mut() {
+                let result =
+                    windows_logs::dispatch_windows_log(session, &request.0, &request.1, backend);
+                if Instant::now() >= deadline {
+                    return Err(PipeBrokerFault::Unavailable);
+                }
+                return result;
+            }
+            windows_logs::authorize_windows_log_request(&request.0, &request.1)?;
             return Err(PipeBrokerFault::Unavailable);
         }
         let mut services = CoreRuntimeServices::new(
@@ -6942,6 +6973,14 @@ impl PipeRequestFrame {
                 && !session
                     .granted_capabilities
                     .contains(ozmaos_core_runtime_services::WORKLOAD_STOP_CAPABILITY))
+            || (operation == Operation::OzmaLogAppend
+                && !session
+                    .granted_capabilities
+                    .contains(windows_logs::LOG_APPEND_CAPABILITY))
+            || (matches!(operation, Operation::OzmaLogTail | Operation::OzmaLogExport)
+                && !session
+                    .granted_capabilities
+                    .contains(windows_logs::LOG_READ_CAPABILITY))
         {
             return Err(PipeBrokerFault::Denied);
         }
