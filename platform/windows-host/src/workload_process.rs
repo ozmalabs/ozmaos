@@ -14151,6 +14151,119 @@ mod tests {
     }
 
     #[test]
+    fn durable_workload_record_cap_denies_new_submit_but_preserves_stop_replay_after_reopen() {
+        let database = TestDatabase::new();
+        let registry = NativeProcessLaunchRegistry::new(std::iter::empty());
+        let manager = WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone())
+            .expect("open workload journal");
+        let session = test_session("owner-record-cap", "app-record-cap", "session-record-cap");
+        let submit = WorkloadSubmitRequest {
+            workload_id: "record-cap-running".into(),
+            expected_store_revision: 0,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: "c".repeat(64),
+        };
+        let submit_hash = request_hash("submit", &submit).unwrap();
+        {
+            let mut journal = manager.journal.as_ref().unwrap().lock().unwrap();
+            journal
+                .execute(
+                    "UPDATE workload_meta SET store_revision=1 WHERE singleton=1",
+                    [],
+                )
+                .unwrap();
+            let fill = journal.transaction().unwrap();
+            fill.execute(
+                "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name) \
+                 VALUES(?1,'owner-record-cap','app-record-cap','session-record-cap',1,'native_process',?2,'running','lost',NULL,NULL,NULL)",
+                params![submit.workload_id, submit.artifact_digest],
+            )
+            .unwrap();
+            fill.execute(
+                "INSERT INTO workload_receipts(owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision) \
+                 VALUES('owner-record-cap','app-record-cap','session-record-cap','record-cap-submit','submit',?1,1,1)",
+                [submit_hash.as_slice()],
+            )
+            .unwrap();
+            for index in 0..WORKLOAD_SQLITE_MAX_RECORDS - 1 {
+                let workload_id = format!("record-cap-fill-{index:04}");
+                fill.execute(
+                    "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name) \
+                     VALUES(?1,'owner-fill','app-fill','session-fill',1,'native_process',?2,'stopped','stopped',NULL,NULL,NULL)",
+                    params![workload_id, submit.artifact_digest],
+                )
+                .unwrap();
+            }
+            fill.commit().unwrap();
+            assert_eq!(
+                journal
+                    .query_row("SELECT count(*) FROM workload_records", [], |row| row
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                WORKLOAD_SQLITE_MAX_RECORDS
+            );
+        }
+        drop(manager);
+
+        let mut reopened =
+            WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone())
+                .expect("reopen journal at the workload-record cap");
+        let replay = reopened
+            .submit(&session, "record-cap-submit", &submit)
+            .expect("exact Submit retry remains available at record capacity");
+        assert!(replay.replayed);
+        assert_eq!((replay.store_revision, replay.workload_revision), (1, 1));
+
+        let new_submit = WorkloadSubmitRequest {
+            workload_id: "record-cap-new".into(),
+            expected_store_revision: 1,
+            ..submit.clone()
+        };
+        assert_eq!(
+            reopened.submit(&session, "record-cap-new-submit", &new_submit),
+            Err(BrokerFault::ResourceExhausted)
+        );
+        {
+            let state = reopened.state.lock().unwrap();
+            assert_eq!(state.store_revision, 1);
+            assert_eq!(state.records.len() as i64, WORKLOAD_SQLITE_MAX_RECORDS);
+            assert_eq!(state.replay.len(), 1);
+            assert!(!state.records.contains_key(&new_submit.workload_id));
+        }
+
+        let stop = WorkloadStopRequest {
+            workload_id: submit.workload_id.clone(),
+            expected_workload_revision: 1,
+        };
+        let stopped = reopened
+            .stop(&session, "record-cap-stop", &stop)
+            .expect("Stop remains available for an existing record at capacity");
+        assert_eq!((stopped.store_revision, stopped.workload_revision), (2, 2));
+        drop(reopened);
+
+        let mut recovered = WindowsWorkloadProcessManager::open_sqlite(&database.path, registry)
+            .expect("reopen after Stop at the workload-record cap");
+        let replayed_stop = recovered
+            .stop(&session, "record-cap-stop", &stop)
+            .expect("exact Stop retry survives provider reopen");
+        assert_eq!(
+            replayed_stop,
+            WorkloadMutationResponse {
+                replayed: true,
+                ..stopped
+            }
+        );
+        let state = recovered.state.lock().unwrap();
+        assert_eq!(state.store_revision, 2);
+        assert_eq!(state.records.len() as i64, WORKLOAD_SQLITE_MAX_RECORDS);
+        assert_eq!(
+            state.records[&submit.workload_id].desired.phase,
+            WorkloadDesiredPhase::Stopped
+        );
+        assert_eq!(state.replay.len(), 2);
+    }
+
+    #[test]
     fn stop_after_submit_commit_preserves_submit_response_revision_on_replay() {
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
