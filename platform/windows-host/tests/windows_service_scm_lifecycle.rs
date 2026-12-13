@@ -1077,13 +1077,24 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "unexpected process-limit WorkloadSubmit receipt: {limited_submit}"
             ));
         }
-        let limited_lost = wait_workload_phase(
+        let limited_stopped = wait_workload_phase(
             &fixture.pipe_name,
             "lifecycle-process-limit",
             "running",
-            "lost",
+            "stopped",
             Duration::from_secs(30),
-        )?;
+        )
+        .map_err(|error| {
+            let service_status = query_status(&fixture.service_name)
+                .map(|status| format!("{status:?}"))
+                .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
+            let startup_trace = read_trace_tail(fixture.root.join("state/workload.startup-trace"));
+            let submit_trace = read_trace_tail(&submit_trace_path);
+            let get_trace = read_trace_tail(&get_trace_path);
+            format!(
+                "{error}; service status: {service_status}; workload startup trace: {startup_trace:?}; workload Submit trace: {submit_trace:?}; workload Get trace: {get_trace:?}"
+            )
+        })?;
         let limited_submit_trace = fs::read_to_string(&submit_trace_path)
             .map_err(|error| format!("read process-limit Submit trace: {error}"))?;
         let configured_readback_marker =
@@ -1113,11 +1124,11 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if !get_trace
             .lines()
             .any(|line| line == process_limit_exit_marker)
-            || limited_lost["observed"]["phase"] != "lost"
-            || limited_lost["observed"]["failure"] != "process_exited"
+            || limited_stopped["observed"]["phase"] != "stopped"
+            || limited_stopped["observed"]["failure"] != "process_exited"
         {
             return Err(format!(
-                "process limit did not deny the fixture child with ERROR_NOT_ENOUGH_QUOTA and report Lost: get={limited_lost}; trace={get_trace:?}"
+                "process limit did not deny the fixture child with ERROR_NOT_ENOUGH_QUOTA and report Stopped/ProcessExited: get={limited_stopped}; trace={get_trace:?}"
             ));
         }
         let limited_stop = pipe_request(
@@ -1152,7 +1163,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "submit_workload_revision":limited_submit["workload_revision"],
                 "configured_readback_marker":configured_readback_marker,
                 "process_limit_exit_marker":process_limit_exit_marker,
-                "observed":"lost",
+                "observed":"stopped",
+                "failure":"process_exited",
                 "error":"ERROR_NOT_ENOUGH_QUOTA",
                 "root_exited":true,
                 "descendant_created":false,

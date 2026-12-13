@@ -421,15 +421,19 @@ build 26100, including those native enforcement tests. This is provider-level
 native development evidence. The current local revision adds the composed
 authorized route case: it temporarily changes only the signed fixture mapping
 to an active-process limit of one, checks Job Object policy readback on Submit,
-verifies the fixture child receives `ERROR_NOT_ENOUGH_QUOTA`, confirms the
-workload is observed Lost and cleaned up, then restores the normal limit of two
-before shutdown coverage. The SCM report validator requires the exact limits,
-denial, cleanup and restored policy. Its suite passes 46/46; Windows GNU
-lifecycle and host test targets compile, the service binary checks, and
-repository preflight passes. Native SCM execution for this composed case is
-pending. Job memory limit is commit charge, not RSS or physical resident
-memory. Production launcher authority remains open, so 2C.5 is still in
-progress.
+checks Job Object policy readback on Submit, tests the active-process cap, and
+restores the normal limit of two before shutdown coverage. Hosted run
+`49104444505` failed in this new case: the fixture waited for `Lost`, while the
+live manager reports natural process exit as `Stopped` with failure
+`process_exited`. The last successful Get still reported Running and later Gets
+returned `Unavailable`; the report did not retain SCM status or workload
+traces, so the cause of that later error and whether the cap denied the child
+remain unresolved. The fixture now expects `Stopped`/`process_exited` and adds
+those diagnostics on failure. A native rerun is required before claiming this
+composed case. The report validator suite passes 46/46; Windows GNU lifecycle
+and host test targets compile, and the service binary checks. Job memory limit
+is commit charge, not RSS or physical resident memory. Production launcher
+authority remains open, so 2C.5 is still in progress.
 
 The current 2C.5 launch-authority increment adds a configured `TrustedLaunchRoot`
 and fails closed when a registry has no root. It accepts only an unprivileged
