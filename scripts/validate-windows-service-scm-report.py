@@ -18,6 +18,7 @@ REQUIRED_CASES = {
     "start_and_running",
     "pipe_settings_and_ozmafs_put",
     "file_entry_service_restart",
+    "file_entry_cursor_authorization",
     "stale_peer_authorization",
     "pipe_windows_logs",
     "workload_submit_running",
@@ -597,6 +598,104 @@ def validate_file_entry_service_restart(value: Any) -> None:
         )
 
 
+def validate_file_entry_cursor_authorization(value: Any) -> None:
+    owner = "windows-scm-integration-owner"
+
+    def unchanged_rows(candidate: Any) -> bool:
+        if not isinstance(candidate, dict):
+            return False
+        before = candidate.get("rows_before")
+        after = candidate.get("rows_after")
+        return (
+            isinstance(before, dict)
+            and isinstance(after, dict)
+            and before.keys() == {"entries", "changes"}
+            and after.keys() == {"entries", "changes"}
+            and all(type(before.get(field)) is int for field in ("entries", "changes"))
+            and before["entries"] > 0
+            and before["changes"] > 0
+            and before == after
+        )
+
+    if not isinstance(value, dict) or value.get("status") != "passed" or value.get("owner") != owner:
+        raise ValueError("file_entry_cursor_authorization must report passed for the service owner")
+    foreign = value.get("foreign_owner")
+    stale = value.get("stale")
+    revoked = value.get("catalog_revocation")
+    pids = (
+        [revoked.get(field) for field in ("service_pid_before", "service_pid_without_read", "service_pid_after_restore")]
+        if isinstance(revoked, dict)
+        else []
+    )
+    if (
+        value.get("valid_owner_cursor_resume") != "passed"
+        or not isinstance(foreign, dict)
+        or foreign.get("feed_error") != "invalid_request"
+        or foreign.get("snapshot_error") != "invalid_request"
+        or foreign.get("cursor_owner") != "foreign-scm-integration-owner"
+        or not unchanged_rows(foreign)
+        or not unchanged_rows(
+            {
+                "rows_before": foreign.get("foreign_rows_before"),
+                "rows_after": foreign.get("foreign_rows_after"),
+            }
+        )
+        or any(
+            type(foreign.get(field)) is not int or foreign[field] <= 0
+            for field in (
+                "service_pid_before",
+                "service_pid_as_foreign_owner",
+                "service_pid_after_owner_restore",
+            )
+        )
+        or len(
+            {
+                foreign.get("service_pid_before"),
+                foreign.get("service_pid_as_foreign_owner"),
+                foreign.get("service_pid_after_owner_restore"),
+            }
+        )
+        != 3
+        or not isinstance(stale, dict)
+        or stale.get("feed_error") != "invalid_request"
+        or stale.get("snapshot_error") != "invalid_request"
+        or not unchanged_rows(stale)
+        or not isinstance(revoked, dict)
+        or revoked.get("removed_capability") != "org.ozma.fs.read"
+        or not isinstance(revoked.get("revoked_catalog_sha256"), str)
+        or not SHA256_RE.fullmatch(revoked["revoked_catalog_sha256"])
+        or revoked.get("feed_error") != "denied"
+        or revoked.get("snapshot_error") != "denied"
+        or not unchanged_rows(revoked)
+        or revoked.get("restored_capability_requests_succeeded") is not True
+        or revoked.get("restored_feed_entries") != [
+            {
+                "sequence": 2,
+                "kind": "created",
+                "entry_id": value.get("entry_b_id"),
+                "old_path": None,
+                "path": "/scm/b",
+                "item": "scm-entry-b",
+                "item_revision": value.get("entry_b_revision"),
+                "replaced_entry_id": None,
+            }
+        ]
+        or revoked.get("restored_snapshot_entries") != [
+            {
+                "entry_id": value.get("entry_b_id"),
+                "path": "/scm/b",
+                "item": "scm-entry-b",
+                "item_revision": value.get("entry_b_revision"),
+            }
+        ]
+        or any(type(pid) is not int or pid <= 0 for pid in pids)
+        or len(set(pids)) != 3
+    ):
+        raise ValueError(
+            "file_entry_cursor_authorization must prove foreign and stale cursor denial without effects and read-grant removal/restoration across service restarts"
+        )
+
+
 def validate(report: Any) -> None:
     if not isinstance(report, dict):
         raise ValueError("report must be a JSON object")
@@ -666,6 +765,7 @@ def validate(report: Any) -> None:
     validate_service_account_acl_setup(cases["service_account_acl_setup"], report["service_name"])
     validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
     validate_file_entry_service_restart(cases["file_entry_service_restart"])
+    validate_file_entry_cursor_authorization(cases["file_entry_cursor_authorization"])
     overlap_case = cases["workload_overlap_lifecycle"]
     overlap_stop = overlap_case.get("normal_stop") if isinstance(overlap_case, dict) else None
     if (

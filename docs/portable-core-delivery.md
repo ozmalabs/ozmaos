@@ -1389,9 +1389,10 @@ The three-store Core constructor rejects path collisions. A composed restart
 regression commits settings and OzmaFS items through the bridge, drops the
 composition, reopens all stores, replays the exact request IDs, and reads both
 values. Focused provider and bridge cases pass under Wine. These are local
-development checks: native Windows provider execution, interruption during
-file-entry writes, and the SQLite path-reopen race remain open. The SCM fixture
-now provisions a state directory writable by the service identity, then runs a
+development checks: the full native Windows provider matrix, the broader
+interruption matrix for file-entry writes, and the SQLite path-reopen race
+remain open. The SCM fixture now provisions a state directory writable by the
+service identity, then runs a
 real restricted workload that tries to create a WAL-like sidecar and rename an
 existing state sentinel. The report validator requires both operations to
 return access denied, the sentinel to remain unchanged, and the workload to
@@ -1452,8 +1453,12 @@ Another local 2C.6 integrity regression inserts an orphaned `heads` row into
 an otherwise valid database with foreign-key enforcement disabled. Reopen must
 fail closed, and a raw readback verifies the failed open preserved both the
 orphan and every baseline row count. The focused test and Windows GNU test
-compilation pass; native confirmation is pending. This exercises the provider's
-foreign-key corruption check but does not establish physical durability.
+compilation pass. Native run `49151834405` confirmed this test in the Windows
+host-boundary suite on Windows Server 2025 Datacenter build 26100. Its SCM
+report SHA-256 is
+`7503b4d28f9aab51cd153832b0ac9ac92c36e212d4c1b4f1003c5feaf130f8a7`.
+This exercises the provider's foreign-key corruption check but does not
+establish physical durability.
 
 The SCM suite now has a local 2C.7 increment for the live file-entry routes.
 The signed catalog grants operations 35–37; the installed service is exercised
@@ -1480,6 +1485,23 @@ receipt, and payload state to remain unchanged. Windows GNU test compilation
 and the focused Wine test pass. The native host-boundary suite in run
 `49154545397` passed with this regression on Windows Server 2025 Datacenter
 build 26100. The broader provider matrix and power-loss durability remain open.
+
+A new local 2C.6 quota regression fills all 16,384 permitted file-entry rows
+with one item revision, then attempts an additional path. It requires
+`ResourceExhausted` and checks unchanged revision, head, entry and change-feed
+counts, baseline mapping and bytes, feed contents, and the absent overflow path
+both before and after reopen. Windows GNU test compilation and the focused Wine
+test pass; native validation remains pending.
+
+The SCM harness now extends file-entry paging to cover a real foreign-owner
+cursor, stale feed and snapshot cursors, and removal of the signed
+`org.ozma.fs.read` grant across a service restart. It records unchanged
+owner-specific entry/change counts for denials, then restores the catalog and
+requires exact page results to resume. The validator checks distinct service
+PIDs, denial types, row counts, catalog digest, and restored entry records;
+mutation tests reject altered or missing evidence. Windows GNU harness
+compilation and all 59 validator tests pass locally. Native validation is
+pending; qualification remains `none`.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,

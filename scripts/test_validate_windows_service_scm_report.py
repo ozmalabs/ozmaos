@@ -142,6 +142,58 @@ CASES["file_entry_service_restart"] = {
         "next": None,
     },
 }
+CASES["file_entry_cursor_authorization"] = {
+    "status": "passed",
+    "owner": FILE_ENTRY_OWNER,
+    "valid_owner_cursor_resume": "passed",
+    "entry_b_id": 2,
+    "entry_b_revision": 4,
+    "foreign_owner": {
+        "feed_error": "invalid_request",
+        "snapshot_error": "invalid_request",
+        "rows_before": {"entries": 2, "changes": 2},
+        "rows_after": {"entries": 2, "changes": 2},
+        "foreign_rows_before": {"entries": 2, "changes": 2},
+        "foreign_rows_after": {"entries": 2, "changes": 2},
+        "cursor_owner": "foreign-scm-integration-owner",
+        "service_pid_before": 12,
+        "service_pid_as_foreign_owner": 13,
+        "service_pid_after_owner_restore": 14,
+    },
+    "stale": {
+        "feed_error": "invalid_request",
+        "snapshot_error": "invalid_request",
+        "rows_before": {"entries": 3, "changes": 3},
+        "rows_after": {"entries": 3, "changes": 3},
+    },
+    "catalog_revocation": {
+        "removed_capability": "org.ozma.fs.read",
+        "revoked_catalog_sha256": "d" * 64,
+        "service_pid_before": 12,
+        "service_pid_without_read": 13,
+        "service_pid_after_restore": 14,
+        "feed_error": "denied",
+        "snapshot_error": "denied",
+        "rows_before": {"entries": 3, "changes": 3},
+        "rows_after": {"entries": 3, "changes": 3},
+        "restored_capability_requests_succeeded": True,
+        "restored_feed_entries": [
+            {
+                "sequence": 2,
+                "kind": "created",
+                "entry_id": 2,
+                "old_path": None,
+                "path": "/scm/b",
+                "item": "scm-entry-b",
+                "item_revision": 4,
+                "replaced_entry_id": None,
+            }
+        ],
+        "restored_snapshot_entries": [
+            {"entry_id": 2, "path": "/scm/b", "item": "scm-entry-b", "item_revision": 4}
+        ],
+    },
+}
 CASES["pipe_windows_logs"] = {
     "status": "passed",
     "provider": "sqlite",
@@ -582,6 +634,34 @@ class WindowsServiceReportTests(unittest.TestCase):
                 mutate(value["cases"]["file_entry_service_restart"])
                 with self.assertRaisesRegex(
                     ValueError, "file_entry_service_restart must prove"
+                ):
+                    VALIDATOR.validate(value)
+
+    def test_file_entry_cursor_authorization_requires_no_effect_denials_and_restart(self) -> None:
+        mutations = (
+            ("foreign_feed_allowed", lambda case: case["foreign_owner"].__setitem__("feed_error", "allowed")),
+            ("foreign_rows_changed", lambda case: case["foreign_owner"]["rows_after"].__setitem__("changes", 3)),
+            ("foreign_count_missing", lambda case: case["foreign_owner"]["rows_before"].pop("entries")),
+            ("foreign_owner_cursor_mismatch", lambda case: case["foreign_owner"].__setitem__("cursor_owner", FILE_ENTRY_OWNER)),
+            ("foreign_rows_changed_by_denial", lambda case: case["foreign_owner"]["foreign_rows_after"].__setitem__("changes", 3)),
+            ("stale_snapshot_allowed", lambda case: case["stale"].__setitem__("snapshot_error", "allowed")),
+            ("stale_rows_changed", lambda case: case["stale"]["rows_after"].__setitem__("entries", 4)),
+            ("catalog_feed_allowed", lambda case: case["catalog_revocation"].__setitem__("feed_error", "allowed")),
+            ("catalog_snapshot_allowed", lambda case: case["catalog_revocation"].__setitem__("snapshot_error", "allowed")),
+            ("catalog_rows_changed", lambda case: case["catalog_revocation"]["rows_after"].__setitem__("changes", 4)),
+            ("catalog_count_zero", lambda case: case["catalog_revocation"]["rows_before"].__setitem__("entries", 0)),
+            ("catalog_hash_missing", lambda case: case["catalog_revocation"].pop("revoked_catalog_sha256")),
+            ("same_service_pid", lambda case: case["catalog_revocation"].__setitem__("service_pid_without_read", 12)),
+            ("restore_not_proven", lambda case: case["catalog_revocation"].__setitem__("restored_capability_requests_succeeded", False)),
+            ("restored_feed_path", lambda case: case["catalog_revocation"]["restored_feed_entries"][0].__setitem__("path", "/wrong")),
+            ("restored_snapshot_item", lambda case: case["catalog_revocation"]["restored_snapshot_entries"][0].__setitem__("item", "wrong-item")),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"]["file_entry_cursor_authorization"])
+                with self.assertRaisesRegex(
+                    ValueError, "file_entry_cursor_authorization must prove"
                 ):
                     VALIDATOR.validate(value)
 

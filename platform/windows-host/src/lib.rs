@@ -2888,6 +2888,92 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn file_entry_capacity_rejects_write_without_partial_rows_after_reopen() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("file-entry-capacity.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let baseline = provider
+            .seed_file_entry("alice", "/base/kept", "kept", b"old")
+            .unwrap();
+        drop(provider);
+
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;")
+            .unwrap();
+        {
+            let mut insert = connection
+                .prepare("INSERT INTO file_entries(owner,path,item) VALUES('alice',?1,'kept')")
+                .unwrap();
+            for index in 1..WINDOWS_OZMAFS_MAX_FILE_ENTRIES {
+                let path = format!("/bulk/{index}");
+                insert.execute([path]).unwrap();
+            }
+        }
+        connection.execute_batch("COMMIT;").unwrap();
+        drop(connection);
+
+        fn state(provider: &SqliteFileEntryReadProvider) -> [u64; 4] {
+            let connection = provider.connection.lock().unwrap();
+            ["revisions", "heads", "file_entries", "file_entry_changes"].map(|table| {
+                connection
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                        row.get::<_, u64>(0)
+                    })
+                    .unwrap()
+            })
+        }
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let before = state(&reopened);
+        assert_eq!(before, [1, 1, WINDOWS_OZMAFS_MAX_FILE_ENTRIES, 1]);
+        assert_eq!(reopened.lookup("alice", "/base/kept").unwrap(), baseline);
+        assert_eq!(reopened.get("alice", "kept", None).unwrap().bytes, b"old");
+        let feed = reopened.feed("alice", None, 4).unwrap();
+        assert_eq!(feed.entries.len(), 1);
+        assert_eq!(feed.entries[0].path, "/base/kept");
+        assert!(feed.next.is_none());
+
+        assert_eq!(
+            reopened.seed_file_entry("alice", "/quota/overflow", "overflow", b"new"),
+            Err(PipeBrokerFault::ResourceExhausted)
+        );
+        assert_eq!(state(&reopened), before);
+        assert_eq!(reopened.lookup("alice", "/base/kept").unwrap(), baseline);
+        assert_eq!(reopened.get("alice", "kept", None).unwrap().bytes, b"old");
+        assert_eq!(
+            reopened.lookup("alice", "/quota/overflow"),
+            Err(PipeBrokerFault::NotFound)
+        );
+        assert_eq!(
+            reopened.get("alice", "overflow", None),
+            Err(PipeBrokerFault::NotFound)
+        );
+        let feed = reopened.feed("alice", None, 4).unwrap();
+        assert_eq!(feed.entries.len(), 1);
+        assert_eq!(feed.entries[0].path, "/base/kept");
+        assert!(feed.next.is_none());
+        drop(reopened);
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert_eq!(state(&reopened), before);
+        assert_eq!(reopened.lookup("alice", "/base/kept").unwrap(), baseline);
+        assert_eq!(reopened.get("alice", "kept", None).unwrap().bytes, b"old");
+        assert_eq!(
+            reopened.lookup("alice", "/quota/overflow"),
+            Err(PipeBrokerFault::NotFound)
+        );
+        assert_eq!(
+            reopened.get("alice", "overflow", None),
+            Err(PipeBrokerFault::NotFound)
+        );
+        let feed = reopened.feed("alice", None, 4).unwrap();
+        assert_eq!(feed.entries.len(), 1);
+        assert_eq!(feed.entries[0].path, "/base/kept");
+        assert!(feed.next.is_none());
+    }
+
+    #[test]
     fn durable_file_entry_sqlite_feed_cursor_resumes_across_reopen_without_cross_owner_leakage() {
         let directory = TestDirectory::new();
         let database = directory.path().join("file-entry-feed-pages.sqlite");

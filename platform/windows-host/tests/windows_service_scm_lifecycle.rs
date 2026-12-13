@@ -11,7 +11,7 @@ use ozmaos_windows_host::{
     remove_service, stop_service, RestrictedWorkloadLaunchToken, SignedCatalogEntry,
     SignedCatalogPayload,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
@@ -345,6 +345,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "start_and_running",
         "pipe_settings_and_ozmafs_put",
         "file_entry_service_restart",
+        "file_entry_cursor_authorization",
         "stale_peer_authorization",
         "workload_submit_running",
         "sqlite_sidecar_path_acl",
@@ -969,7 +970,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         set_stage(&mut evidence, "restart_service");
         run_service_cli(fixture, "restart")?;
         set_stage(&mut evidence, "restart_wait_for_new_pid");
-        let restart_pid = wait_running(
+        let mut restart_pid = wait_running(
             &fixture.service_name,
             Some(first_pid),
             Duration::from_secs(45),
@@ -1079,6 +1080,297 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "feed_resumed":feed_resumed,
                 "snapshot_first":file_entry_state.snapshot_first.clone(),
                 "snapshot_resumed":snapshot_resumed
+            }),
+        );
+
+        set_stage(&mut evidence, "file_entry_cursor_authorization_matrix");
+        let ozmafs_database = fixture.root.join("state").join("ozmafs.sqlite");
+        let initial_file_entry_counts =
+            query_scm_file_entry_counts(&ozmafs_database, &file_entry_state.owner)?;
+        let catalog_config: Value = serde_json::from_slice(
+            &fs::read(&fixture.config_path)
+                .map_err(|error| format!("read fixture config for catalog variant: {error}"))?,
+        )
+        .map_err(|error| format!("parse fixture config for catalog variant: {error}"))?;
+        let catalog_path = PathBuf::from(
+            catalog_config["catalog"]["path"]
+                .as_str()
+                .ok_or("fixture config omitted catalog path")?,
+        );
+        let original_catalog = fs::read(&catalog_path)
+            .map_err(|error| format!("read original catalog for cursor authorization: {error}"))?;
+        let service_pid_before_foreign_catalog = restart_pid;
+        let foreign_owner = "foreign-scm-integration-owner";
+        let foreign_catalog = scm_catalog_variant(
+            &original_catalog,
+            "native-scm-foreign-owner-cursor",
+            Some(foreign_owner),
+            None,
+        )?;
+        run_service_cli(fixture, "stop")?;
+        fs::write(&catalog_path, &foreign_catalog)
+            .map_err(|error| format!("write foreign-owner signed catalog: {error}"))?;
+        run_service_cli(fixture, "start")?;
+        let foreign_service_pid = wait_running(
+            &fixture.service_name,
+            Some(restart_pid),
+            Duration::from_secs(45),
+        )?;
+        for (item, bytes) in [
+            ("scm-foreign-a", b"foreign-a".as_slice()),
+            ("scm-foreign-b", b"foreign-b".as_slice()),
+        ] {
+            let put = pipe_request(
+                &fixture.pipe_name,
+                "ozma_fs_put",
+                json!({"item":item,"bytes":bytes,"expected_revision":0}),
+            )?;
+            if put["outcome"] != "committed" {
+                return Err(format!(
+                    "foreign-owner cursor fixture item was not committed: {put}"
+                ));
+            }
+        }
+        append_scm_file_entry(
+            &ozmafs_database,
+            foreign_owner,
+            "/foreign/a",
+            "scm-foreign-a",
+        )?;
+        append_scm_file_entry(
+            &ozmafs_database,
+            foreign_owner,
+            "/foreign/b",
+            "scm-foreign-b",
+        )?;
+        let foreign_owner_counts_before =
+            query_scm_file_entry_counts(&ozmafs_database, foreign_owner)?;
+        let foreign_feed_page = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_feed",
+            json!({"cursor":null,"limit":1}),
+        )?;
+        let foreign_snapshot_page = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({"cursor":null,"limit":1}),
+        )?;
+        if foreign_feed_page["next"].is_null() || foreign_snapshot_page["next"].is_null() {
+            return Err("foreign-owner fixture did not produce resumable cursors".into());
+        }
+        run_service_cli(fixture, "stop")?;
+        fs::write(&catalog_path, &original_catalog)
+            .map_err(|error| format!("restore owner catalog for cursor rejection: {error}"))?;
+        run_service_cli(fixture, "start")?;
+        restart_pid = wait_running(
+            &fixture.service_name,
+            Some(foreign_service_pid),
+            Duration::from_secs(45),
+        )?;
+        let foreign_feed_denial = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_feed",
+            json!({"cursor":foreign_feed_page["next"].clone(),"limit":1}),
+        )
+        .expect_err("the installed service must reject a foreign-owner feed cursor");
+        let foreign_snapshot_denial = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({"cursor":foreign_snapshot_page["next"].clone(),"limit":1}),
+        )
+        .expect_err("the installed service must reject a foreign-owner snapshot cursor");
+        let foreign_owner_counts_after =
+            query_scm_file_entry_counts(&ozmafs_database, foreign_owner)?;
+        if !foreign_feed_denial.contains("invalid_request")
+            || !foreign_snapshot_denial.contains("invalid_request")
+            || query_scm_file_entry_counts(&ozmafs_database, &file_entry_state.owner)?
+                != initial_file_entry_counts
+            || foreign_owner_counts_after != foreign_owner_counts_before
+        {
+            return Err(format!(
+                "foreign-owner file-entry cursor denial was incorrect or changed rows: feed={foreign_feed_denial}; snapshot={foreign_snapshot_denial}"
+            ));
+        }
+
+        let third_item = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_put",
+            json!({
+                "item":"scm-entry-c",
+                "bytes":[115,99,109,45,101,110,116,114,121,45,99],
+                "expected_revision":0
+            }),
+        )?;
+        if third_item["outcome"] != "committed" {
+            return Err(format!(
+                "SCM stale-cursor fixture item was not committed: {third_item}"
+            ));
+        }
+        append_scm_file_entry(
+            &ozmafs_database,
+            &file_entry_state.owner,
+            "/scm/c",
+            "scm-entry-c",
+        )?;
+        let stale_baseline =
+            query_scm_file_entry_counts(&ozmafs_database, &file_entry_state.owner)?;
+        let stale_feed_denial = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_feed",
+            json!({"cursor":file_entry_state.feed_first["next"].clone(),"limit":1}),
+        )
+        .expect_err("the installed service must reject a stale feed cursor");
+        let stale_snapshot_denial = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({"cursor":file_entry_state.snapshot_first["next"].clone(),"limit":1}),
+        )
+        .expect_err("the installed service must reject a stale snapshot cursor");
+        if !stale_feed_denial.contains("invalid_request")
+            || !stale_snapshot_denial.contains("invalid_request")
+            || query_scm_file_entry_counts(&ozmafs_database, &file_entry_state.owner)?
+                != stale_baseline
+        {
+            return Err(format!(
+                "stale file-entry cursor denial was incorrect or changed rows: feed={stale_feed_denial}; snapshot={stale_snapshot_denial}"
+            ));
+        }
+
+        let current_feed_page = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_feed",
+            json!({"cursor":null,"limit":1}),
+        )?;
+        let current_snapshot_page = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({"cursor":null,"limit":1}),
+        )?;
+        let authorization_baseline =
+            query_scm_file_entry_counts(&ozmafs_database, &file_entry_state.owner)?;
+        let service_pid_before_catalog_revocation = restart_pid;
+        let revoked_catalog = scm_catalog_variant(
+            &original_catalog,
+            "native-scm-file-entry-read-revoked",
+            None,
+            Some("org.ozma.fs.read"),
+        )?;
+        let revoked_catalog_sha256 = hex(&Sha256::digest(&revoked_catalog));
+        run_service_cli(fixture, "stop")?;
+        fs::write(&catalog_path, &revoked_catalog)
+            .map_err(|error| format!("write read-revoked signed catalog: {error}"))?;
+        run_service_cli(fixture, "start")?;
+        let service_pid_without_read = wait_running(
+            &fixture.service_name,
+            Some(restart_pid),
+            Duration::from_secs(45),
+        )?;
+        let revoked_feed_denial = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_feed",
+            json!({"cursor":current_feed_page["next"].clone(),"limit":1}),
+        )
+        .expect_err("the installed service must deny file-entry feed after catalog grant removal");
+        let revoked_snapshot_denial = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({"cursor":current_snapshot_page["next"].clone(),"limit":1}),
+        )
+        .expect_err("the installed service must deny snapshot after catalog grant removal");
+        let counts_after_revocation =
+            query_scm_file_entry_counts(&ozmafs_database, &file_entry_state.owner)?;
+        if !revoked_feed_denial.contains("denied")
+            || !revoked_snapshot_denial.contains("denied")
+            || counts_after_revocation != authorization_baseline
+        {
+            return Err(format!(
+                "catalog read-grant revocation did not deny without effects: feed={revoked_feed_denial}; snapshot={revoked_snapshot_denial}; before={authorization_baseline:?}; after={counts_after_revocation:?}"
+            ));
+        }
+        run_service_cli(fixture, "stop")?;
+        fs::write(&catalog_path, &original_catalog).map_err(|error| {
+            format!("restore original signed catalog after revocation: {error}")
+        })?;
+        run_service_cli(fixture, "start")?;
+        let service_pid_after_catalog_restore = wait_running(
+            &fixture.service_name,
+            Some(service_pid_without_read),
+            Duration::from_secs(45),
+        )?;
+        let restored_feed_page = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_feed",
+            json!({"cursor":current_feed_page["next"].clone(),"limit":1}),
+        )?;
+        let restored_snapshot_page = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_entry_snapshot",
+            json!({"cursor":current_snapshot_page["next"].clone(),"limit":1}),
+        )?;
+        if restored_feed_page["entries"].as_array().map(Vec::len) != Some(1)
+            || restored_feed_page["entries"][0]
+                != json!({
+                    "sequence":2,
+                    "kind":"created",
+                    "entry_id":file_entry_state.entry_b_id,
+                    "old_path":null,
+                    "path":SCM_FILE_ENTRY_B_PATH,
+                    "item":SCM_FILE_ENTRY_B_ITEM,
+                    "item_revision":file_entry_state.entry_b_revision,
+                    "replaced_entry_id":null
+                })
+            || restored_snapshot_page["entries"].as_array().map(Vec::len) != Some(1)
+            || restored_snapshot_page["entries"][0]
+                != json!({
+                    "entry_id":file_entry_state.entry_b_id,
+                    "path":SCM_FILE_ENTRY_B_PATH,
+                    "item":SCM_FILE_ENTRY_B_ITEM,
+                    "item_revision":file_entry_state.entry_b_revision
+                })
+        {
+            return Err(format!(
+                "file-entry requests did not recover after catalog restoration: feed={restored_feed_page}; snapshot={restored_snapshot_page}"
+            ));
+        }
+        restart_pid = service_pid_after_catalog_restore;
+        evidence.cases.insert(
+            "file_entry_cursor_authorization".into(),
+            json!({
+                "status":"passed",
+                "owner":file_entry_state.owner,
+                "valid_owner_cursor_resume":"passed",
+                "foreign_owner":{
+                    "feed_error":"invalid_request",
+                    "snapshot_error":"invalid_request",
+                    "rows_before":{"entries":initial_file_entry_counts.0,"changes":initial_file_entry_counts.1},
+                    "rows_after":{"entries":initial_file_entry_counts.0,"changes":initial_file_entry_counts.1},
+                    "foreign_rows_before":{"entries":foreign_owner_counts_before.0,"changes":foreign_owner_counts_before.1},
+                    "foreign_rows_after":{"entries":foreign_owner_counts_after.0,"changes":foreign_owner_counts_after.1},
+                    "cursor_owner":foreign_owner,
+                    "service_pid_before":service_pid_before_foreign_catalog,
+                    "service_pid_as_foreign_owner":foreign_service_pid,
+                    "service_pid_after_owner_restore":restart_pid
+                },
+                "stale":{
+                    "feed_error":"invalid_request",
+                    "snapshot_error":"invalid_request",
+                    "rows_before":{"entries":stale_baseline.0,"changes":stale_baseline.1},
+                    "rows_after":{"entries":stale_baseline.0,"changes":stale_baseline.1}
+                },
+                "catalog_revocation":{
+                    "removed_capability":"org.ozma.fs.read",
+                    "revoked_catalog_sha256":revoked_catalog_sha256,
+                    "service_pid_before":service_pid_before_catalog_revocation,
+                    "service_pid_without_read":service_pid_without_read,
+                    "service_pid_after_restore":service_pid_after_catalog_restore,
+                    "feed_error":"denied",
+                    "snapshot_error":"denied",
+                    "rows_before":{"entries":authorization_baseline.0,"changes":authorization_baseline.1},
+                    "rows_after":{"entries":counts_after_revocation.0,"changes":counts_after_revocation.1},
+                    "restored_capability_requests_succeeded":true,
+                    "restored_feed_entries":restored_feed_page["entries"],
+                    "restored_snapshot_entries":restored_snapshot_page["entries"]
+                }
             }),
         );
         set_stage(&mut evidence, "restart_logs_receipt_and_tail");
@@ -2866,6 +3158,104 @@ fn seed_scm_file_entries(
         .execute_batch("COMMIT;")
         .map_err(|error| format!("commit SCM file-entry seed: {error}"))?;
     Ok(entry_ids)
+}
+
+fn append_scm_file_entry(
+    database: &Path,
+    owner: &str,
+    path: &str,
+    item: &str,
+) -> Result<(u64, u64), String> {
+    let mut connection =
+        Connection::open(database).map_err(|error| format!("open SCM OzmaFS database: {error}"))?;
+    connection
+        .busy_timeout(Duration::from_secs(10))
+        .map_err(|error| format!("set SCM OzmaFS append timeout: {error}"))?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin SCM file-entry append: {error}"))?;
+    let revision: u64 = transaction
+        .query_row(
+            "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
+            params![owner, item],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("read SCM appended item head for {item}: {error}"))?;
+    let sequence: u64 = transaction
+        .query_row(
+            "SELECT COALESCE(MAX(sequence),0)+1 FROM file_entry_changes WHERE owner=?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("read SCM file-entry append sequence: {error}"))?;
+    transaction
+        .execute(
+            "INSERT INTO file_entries(owner,path,item) VALUES(?1,?2,?3)",
+            params![owner, path, item],
+        )
+        .map_err(|error| format!("insert SCM appended file entry {path}: {error}"))?;
+    let entry_id = transaction.last_insert_rowid() as u64;
+    transaction
+        .execute(
+            "INSERT INTO file_entry_changes(owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id) \
+             VALUES(?1,?2,'created',?3,NULL,?4,?5,?6,NULL)",
+            params![owner, sequence, entry_id, path, item, revision],
+        )
+        .map_err(|error| format!("insert SCM appended feed row for {path}: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("commit SCM file-entry append: {error}"))?;
+    Ok((entry_id, revision))
+}
+
+fn query_scm_file_entry_counts(database: &Path, owner: &str) -> Result<(u64, u64), String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open SCM OzmaFS database for row counts: {error}"))?;
+    let entries = connection
+        .query_row(
+            "SELECT count(*) FROM file_entries WHERE owner=?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count SCM owner file entries: {error}"))?;
+    let changes = connection
+        .query_row(
+            "SELECT count(*) FROM file_entry_changes WHERE owner=?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count SCM owner file-entry changes: {error}"))?;
+    Ok((entries, changes))
+}
+
+fn scm_catalog_variant(
+    original_catalog: &[u8],
+    revision: &str,
+    owner: Option<&str>,
+    removed_capability: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let mut envelope: ScmSignedCatalogEnvelope = serde_json::from_slice(original_catalog)
+        .map_err(|error| format!("parse signed catalog for capability removal: {error}"))?;
+    if envelope.format != 1 || envelope.payload.entries.len() != 1 {
+        return Err("unexpected SCM fixture catalog shape for capability removal".into());
+    }
+    if let Some(owner) = owner {
+        envelope.payload.entries[0].context.owner = owner.to_owned();
+    }
+    if let Some(capability) = removed_capability {
+        let granted = &mut envelope.payload.entries[0].granted_capabilities;
+        let old_len = granted.len();
+        granted.retain(|candidate| candidate != capability);
+        if granted.len() == old_len {
+            return Err(format!("SCM fixture catalog did not grant {capability}"));
+        }
+    }
+    envelope.payload.revision = revision.to_owned();
+    let signing_key = SigningKey::from_bytes(&[0x4a; 32]);
+    let canonical = serde_json::to_vec(&envelope.payload)
+        .map_err(|error| format!("serialize catalog variant payload: {error}"))?;
+    envelope.signature_hex = hex(&signing_key.sign(&canonical).to_bytes());
+    serde_json::to_vec(&envelope).map_err(|error| format!("serialize catalog variant: {error}"))
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
