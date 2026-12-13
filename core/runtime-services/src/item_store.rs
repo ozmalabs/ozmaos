@@ -226,6 +226,7 @@ mod tests {
                 session: "session-a".into(),
                 owner: "owner-a".into(),
                 artifact_sha256: None,
+                session_log_limits: None,
                 settings: None,
             },
             req,

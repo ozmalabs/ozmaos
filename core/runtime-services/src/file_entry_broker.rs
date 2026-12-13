@@ -327,6 +327,7 @@ mod tests {
                 session: "s".into(),
                 owner: "owner-1".into(),
                 artifact_sha256: None,
+                session_log_limits: None,
                 settings: None,
             },
             request,

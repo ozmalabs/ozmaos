@@ -10,7 +10,7 @@
 
 use crate::broker::{BrokerFault, BrokerRequest, Operation, PeerCredentials, RequestAuthorizer};
 pub use ozmaos_session_contracts::{
-    AppSessionContext, ManifestSettingsLimits, SessionSettingsScope,
+    AppSessionContext, ManifestSettingsLimits, SessionLogLimits, SessionSettingsScope,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -809,6 +809,7 @@ mod tests {
             session: "user-session-2".into(),
             owner: "user:42".into(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: None,
         }
     }

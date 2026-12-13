@@ -11,6 +11,9 @@ const MAX_APP_ID_BYTES: usize = 256;
 const MAX_SCOPE_ID_BYTES: usize = 256;
 const MAX_SETTINGS_VALUE_BYTES: usize = 1_048_576;
 const MAX_SETTINGS_TOTAL_BYTES: usize = 16_777_216;
+pub const MAX_SESSION_LOG_RECORD_BYTES: usize = 8_192;
+pub const MAX_SESSION_LOG_RECORDS_PER_MINUTE: usize = 100;
+pub const MAX_SESSION_LOG_TOTAL_BYTES_PER_MINUTE: usize = 1_048_576;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +27,10 @@ pub struct AppSessionContext {
     pub artifact_sha256: Option<String>,
     #[serde(default)]
     pub settings: Option<SessionSettingsScope>,
+    /// Authority-derived limits for app log operations. A log grant without
+    /// this scope is incomplete and log providers must fail closed.
+    #[serde(default)]
+    pub session_log_limits: Option<SessionLogLimits>,
 }
 
 impl AppSessionContext {
@@ -42,7 +49,44 @@ impl AppSessionContext {
         if let Some(settings) = &self.settings {
             settings.validate_contract()?;
         }
+        if let Some(limits) = &self.session_log_limits {
+            limits.validate_contract()?;
+        }
         Ok(())
+    }
+}
+
+/// Per-session log quotas intersected from signed app policy and host policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionLogLimits {
+    pub max_record_bytes: usize,
+    pub max_records_per_minute: usize,
+    pub max_total_bytes_per_minute: usize,
+}
+
+impl SessionLogLimits {
+    pub fn validate_contract(&self) -> Result<(), ContractError> {
+        if self.max_record_bytes == 0
+            || self.max_record_bytes > MAX_SESSION_LOG_RECORD_BYTES
+            || self.max_records_per_minute == 0
+            || self.max_records_per_minute > MAX_SESSION_LOG_RECORDS_PER_MINUTE
+            || self.max_total_bytes_per_minute == 0
+            || self.max_total_bytes_per_minute > MAX_SESSION_LOG_TOTAL_BYTES_PER_MINUTE
+        {
+            return Err(ContractError::Invalid);
+        }
+        Ok(())
+    }
+
+    pub fn intersect(self, host: Self) -> Self {
+        Self {
+            max_record_bytes: self.max_record_bytes.min(host.max_record_bytes),
+            max_records_per_minute: self.max_records_per_minute.min(host.max_records_per_minute),
+            max_total_bytes_per_minute: self
+                .max_total_bytes_per_minute
+                .min(host.max_total_bytes_per_minute),
+        }
     }
 }
 
@@ -110,4 +154,54 @@ fn valid_scope_id(value: &str, max_bytes: usize) -> bool {
         && bytes.iter().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b':' | b'/' | b'-')
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(limits: Option<SessionLogLimits>) -> AppSessionContext {
+        AppSessionContext {
+            app_instance: "app-instance".into(),
+            session: "session".into(),
+            owner: "owner".into(),
+            artifact_sha256: None,
+            settings: None,
+            session_log_limits: limits,
+        }
+    }
+
+    #[test]
+    fn app_session_log_limits_validate_and_legacy_contexts_remain_valid() {
+        assert!(context(None).validate_contract().is_ok());
+        let valid = SessionLogLimits {
+            max_record_bytes: 1024,
+            max_records_per_minute: 10,
+            max_total_bytes_per_minute: 4096,
+        };
+        assert!(context(Some(valid)).validate_contract().is_ok());
+        for invalid in [
+            SessionLogLimits {
+                max_record_bytes: 0,
+                ..valid
+            },
+            SessionLogLimits {
+                max_record_bytes: MAX_SESSION_LOG_RECORD_BYTES + 1,
+                ..valid
+            },
+            SessionLogLimits {
+                max_records_per_minute: MAX_SESSION_LOG_RECORDS_PER_MINUTE + 1,
+                ..valid
+            },
+            SessionLogLimits {
+                max_total_bytes_per_minute: MAX_SESSION_LOG_TOTAL_BYTES_PER_MINUTE + 1,
+                ..valid
+            },
+        ] {
+            assert_eq!(
+                context(Some(invalid)).validate_contract(),
+                Err(ContractError::Invalid)
+            );
+        }
+    }
 }

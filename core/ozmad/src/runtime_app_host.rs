@@ -11,7 +11,7 @@
 //! The replay journal covers process crashes, not privileged rollback of its
 //! backing storage.
 
-use crate::app_session::{AppSessionContext, SessionAuthority, SessionRegistry};
+use crate::app_session::{AppSessionContext, SessionAuthority, SessionLogLimits, SessionRegistry};
 use crate::broker::{BrokerFault, Operation};
 use crate::cgroup_v2::{CgroupManager, Limits, WorkloadUidAllocator};
 use crate::manifest_policy::{
@@ -551,6 +551,7 @@ impl AppLaunchPolicy for CatalogLaunchPolicy {
             owner: entry.owner.clone(),
             artifact_sha256: None,
             settings: None,
+            session_log_limits: None,
         };
         let local_policy = LocalAppGrantPolicy {
             app_id: entry.app_id.clone(),
@@ -601,6 +602,11 @@ impl AppLaunchPolicy for CatalogLaunchPolicy {
         let host_capabilities = HostCapabilities {
             supported,
             max_log_bytes: crate::portable_app::MAX_APP_LOG_BYTES,
+            log_limits: SessionLogLimits {
+                max_record_bytes: 8192,
+                max_records_per_minute: 100,
+                max_total_bytes_per_minute: crate::portable_app::MAX_APP_LOG_BYTES,
+            },
             max_setting_value_bytes: crate::portable_app::MAX_APP_SETTING_BYTES,
         };
         let authorization = authorize_manifest_launch(
@@ -929,6 +935,7 @@ mod tests {
                 max_value_bytes: 4096,
             }),
             max_log_bytes: 8192,
+            log_limits: None,
         };
         let digest = [0xabu8; 32];
         let envelope =
@@ -984,6 +991,11 @@ mod tests {
             optional_capabilities,
             settings: None,
             max_log_bytes: 8192,
+            log_limits: Some(SessionLogLimits {
+                max_record_bytes: 2048,
+                max_records_per_minute: 50,
+                max_total_bytes_per_minute: 4096,
+            }),
         };
         catalog.apps[0].manifest =
             SignedManifestEnvelope::sign_reusable_for_development(&manifest, [0xabu8; 32], key)
@@ -1009,6 +1021,7 @@ mod tests {
             optional_capabilities,
             settings: None,
             max_log_bytes: 8192,
+            log_limits: None,
         };
         catalog.apps[0].manifest =
             SignedManifestEnvelope::sign_reusable_for_development(&manifest, [0xabu8; 32], key)
@@ -1029,6 +1042,7 @@ mod tests {
             optional_capabilities,
             settings: None,
             max_log_bytes: 8192,
+            log_limits: None,
         };
         catalog.apps[0].manifest =
             SignedManifestEnvelope::sign_reusable_for_development(&manifest, [0xabu8; 32], key)
@@ -1112,6 +1126,7 @@ mod tests {
                     session: "session".into(),
                     owner: "owner".into(),
                     artifact_sha256: None,
+                    session_log_limits: None,
                     settings: None,
                 },
                 vec![crate::broker::Operation::SettingsGet],
@@ -1441,6 +1456,7 @@ mod tests {
         );
         let denied_optional = no_provider.authorize_launch("org.ozma.test").unwrap();
         assert_eq!(denied_optional.operations, vec![Operation::Health]);
+        assert_eq!(denied_optional.context.session_log_limits, None);
 
         let (mut enabled_catalog, key) = catalog_fixture();
         set_log_capability_manifest(
@@ -1468,6 +1484,14 @@ mod tests {
                 Operation::OzmaLogTail,
                 Operation::OzmaLogExport,
             ]
+        );
+        assert_eq!(
+            allowed.context.session_log_limits,
+            Some(SessionLogLimits {
+                max_record_bytes: 2048,
+                max_records_per_minute: 50,
+                max_total_bytes_per_minute: 4096,
+            })
         );
     }
 

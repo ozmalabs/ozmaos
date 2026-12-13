@@ -2137,6 +2137,7 @@ mod tests {
             session: "session-status-test".into(),
             owner: "user:status-test".into(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: None,
         });
         assert_eq!(
@@ -2197,6 +2198,7 @@ mod tests {
             session: "session-mesh".into(),
             owner: "tenant.app".into(),
             artifact_sha256: Some("aa".repeat(32)),
+            session_log_limits: None,
             settings: None,
         });
         let mesh_request = request(
@@ -2279,6 +2281,7 @@ mod tests {
                     session: "test-session".into(),
                     owner: "user:test".into(),
                     artifact_sha256: None,
+                    session_log_limits: None,
                     settings: None,
                 },
                 vec![Operation::SettingsGet],
@@ -2318,6 +2321,7 @@ mod tests {
             session: "session-runtime-test".into(),
             owner: "owner:runtime-test".into(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: None,
         };
         sessions
@@ -2359,6 +2363,7 @@ mod tests {
             session: "session-runtime-test".into(),
             owner: "user:runtime-test".into(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: None,
         };
         let request = request(Operation::WorkloadGet, json!({"workload_id":"dashboard"}));
@@ -2402,6 +2407,7 @@ mod tests {
                     session: "session-runtime-test".into(),
                     owner: "user:runtime-test".into(),
                     artifact_sha256: None,
+                    session_log_limits: None,
                     settings: None,
                 },
                 vec![Operation::WorkloadGet],
@@ -2489,6 +2495,7 @@ mod tests {
                     session: "session-runtime-lifecycle".into(),
                     owner: "user:runtime-lifecycle".into(),
                     artifact_sha256: Some("a".repeat(64)),
+                    session_log_limits: None,
                     settings: Some(SessionSettingsScope {
                         app_id: "org.ozma.dashboard".into(),
                         namespace: "org.ozma.dashboard.private".into(),
@@ -2689,6 +2696,7 @@ mod tests {
             session: "session-admission-deny".into(),
             owner: "user:admission-deny".into(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: None,
         });
         let submit = request(
@@ -2785,6 +2793,7 @@ mod tests {
                     session: "session-revoke-failure".into(),
                     owner: "user:revoke-failure".into(),
                     artifact_sha256: None,
+                    session_log_limits: None,
                     settings: None,
                 },
                 vec![Operation::WorkloadGet],

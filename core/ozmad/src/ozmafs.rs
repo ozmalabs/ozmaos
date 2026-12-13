@@ -3607,6 +3607,7 @@ mod tests {
             session: "user-session-1".into(),
             owner: "app-a".into(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: None,
         };
         let peer = crate::broker::PeerCredentials {
@@ -3870,6 +3871,7 @@ mod tests {
                     session: "session-attached".into(),
                     owner: "app-a".into(),
                     artifact_sha256: None,
+                    session_log_limits: None,
                     settings: None,
                 },
                 vec![crate::broker::Operation::OzmaFsGet],

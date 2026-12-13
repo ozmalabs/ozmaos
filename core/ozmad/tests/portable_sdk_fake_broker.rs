@@ -5,7 +5,7 @@
 //! launcher, real app identity, or a production authority.
 
 use ed25519_dalek::SigningKey;
-use ozmad::app_session::{AppSessionContext, SessionRegistry};
+use ozmad::app_session::{AppSessionContext, SessionLogLimits, SessionRegistry};
 use ozmad::broker::{
     serve_one, BrokerRequest, Operation, PeerCredentials, RequestAuthorizer, StrictJson,
     PROTOCOL_VERSION,
@@ -65,6 +65,7 @@ fn manifest() -> PortableAppManifest {
             max_value_bytes: 4096,
         }),
         max_log_bytes: 8192,
+        log_limits: None,
     }
 }
 
@@ -153,6 +154,11 @@ fn manifest_negotiation_drives_fake_broker_settings_and_lost_reply_replay() {
         .into_iter()
         .collect(),
         max_log_bytes: 4096,
+        log_limits: SessionLogLimits {
+            max_record_bytes: 4096,
+            max_records_per_minute: 40,
+            max_total_bytes_per_minute: 4096,
+        },
         max_setting_value_bytes: 1024,
     };
     let host_context = AppSessionContext {
@@ -160,6 +166,7 @@ fn manifest_negotiation_drives_fake_broker_settings_and_lost_reply_replay() {
         session: "fixture-session-1".into(),
         owner: "org.ozma.dashboard".into(),
         artifact_sha256: None,
+        session_log_limits: None,
         settings: None,
     };
     let local_grant = LocalAppGrantPolicy {
@@ -314,6 +321,11 @@ fn absent_optional_settings_capability_is_denied_before_store_creation() {
     let host = HostCapabilities {
         supported: BTreeSet::new(),
         max_log_bytes: 4096,
+        log_limits: SessionLogLimits {
+            max_record_bytes: 4096,
+            max_records_per_minute: 40,
+            max_total_bytes_per_minute: 4096,
+        },
         max_setting_value_bytes: 1024,
     };
     let negotiated = app.negotiate(&host).unwrap();
@@ -348,6 +360,7 @@ fn absent_optional_settings_capability_is_denied_before_store_creation() {
             session: "denied-session".into(),
             owner: app.app_id.clone(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: None,
         },
     };

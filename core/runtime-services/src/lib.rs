@@ -446,6 +446,7 @@ mod tests {
             session: "session-a".into(),
             owner: "owner-a".into(),
             artifact_sha256: Some("a".repeat(64)),
+            session_log_limits: None,
             settings: Some(SessionSettingsScope {
                 app_id: "org.example.app".into(),
                 namespace: "private".into(),

@@ -1855,6 +1855,7 @@ mod private_settings_dispatch_tests {
                 session: "session-test-1".into(),
                 owner: "owner-test".into(),
                 artifact_sha256: None,
+                session_log_limits: None,
                 settings: Some(SessionSettingsScope {
                     app_id: "org.ozma.test-app".into(),
                     namespace: "org.ozma.test-app.private".into(),
@@ -2943,6 +2944,7 @@ mod sqlite_private_settings_tests {
                 session: "dashboard-session-e2e".into(),
                 owner: "dashboard-owner-e2e".into(),
                 artifact_sha256: Some("a".repeat(64)),
+                session_log_limits: None,
                 settings: None,
             },
             BTreeSet::from([
@@ -3019,6 +3021,7 @@ mod sqlite_private_settings_tests {
                 session: "dashboard-session-lifecycle-e2e".into(),
                 owner: "dashboard-owner-lifecycle-e2e".into(),
                 artifact_sha256: None,
+                session_log_limits: None,
                 settings: None,
             },
             BTreeSet::from([
@@ -3276,6 +3279,7 @@ mod sqlite_private_settings_tests {
                 session: "session-sqlite-test".into(),
                 owner: "owner-sqlite-test".into(),
                 artifact_sha256: None,
+                session_log_limits: None,
                 settings: Some(SessionSettingsScope {
                     app_id: "org.ozma.sqlite-test".into(),
                     namespace: "org.ozma.sqlite-test.private".into(),
@@ -7214,6 +7218,7 @@ mod broker_contract_bridge_tests {
                 session: "session-wire".into(),
                 owner: "owner-wire".into(),
                 artifact_sha256: None,
+                session_log_limits: None,
                 settings: Some(SessionSettingsScope {
                     app_id: "org.ozma.wire-app".into(),
                     namespace: "org.ozma.wire-app.private".into(),

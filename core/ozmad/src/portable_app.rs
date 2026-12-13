@@ -5,6 +5,7 @@
 //! instance/session and apply policy before exposing any operation.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ozmaos_session_contracts::SessionLogLimits;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -532,6 +533,10 @@ pub struct PortableAppManifest {
     #[serde(default)]
     pub settings: Option<SettingsManifest>,
     pub max_log_bytes: usize,
+    /// Host-capped quotas for app log operations. Older manifests may omit
+    /// this field, but cannot receive log grants without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_limits: Option<SessionLogLimits>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -545,6 +550,7 @@ pub struct SettingsManifest {
 pub struct HostCapabilities {
     pub supported: BTreeSet<String>,
     pub max_log_bytes: usize,
+    pub log_limits: SessionLogLimits,
     pub max_setting_value_bytes: usize,
 }
 
@@ -557,6 +563,7 @@ pub struct NegotiatedCapabilities {
     /// is still a namespace request, not permission to access stored values.
     pub settings_namespace: Option<String>,
     pub max_log_bytes: usize,
+    pub session_log_limits: Option<SessionLogLimits>,
     pub max_setting_value_bytes: Option<usize>,
 }
 
@@ -590,6 +597,21 @@ impl PortableAppManifest {
         }
         if self.max_log_bytes == 0 || self.max_log_bytes > MAX_APP_LOG_BYTES {
             return Err(ManifestError::InvalidLogLimit);
+        }
+        let requests_logs = self
+            .required_capabilities
+            .iter()
+            .chain(self.optional_capabilities.iter())
+            .any(|capability| {
+                matches!(
+                    capability.as_str(),
+                    "org.ozma.log.append" | "org.ozma.log.read"
+                )
+            });
+        match (&self.log_limits, requests_logs) {
+            (Some(limits), true) if limits.validate_contract().is_ok() => {}
+            (None, false) => {}
+            _ => return Err(ManifestError::InvalidLogLimit),
         }
         let mut declared = BTreeSet::new();
         for capability in self
@@ -626,6 +648,9 @@ impl PortableAppManifest {
         host: &HostCapabilities,
     ) -> Result<NegotiatedCapabilities, ManifestError> {
         self.validate()?;
+        if host.log_limits.validate_contract().is_err() {
+            return Err(ManifestError::InvalidLogLimit);
+        }
         let required: Vec<_> = self
             .required_capabilities
             .iter()
@@ -657,6 +682,10 @@ impl PortableAppManifest {
             .iter()
             .chain(optional.iter())
             .any(|name| name == PRIVATE_SETTINGS_CAPABILITY);
+        let logs_active = required
+            .iter()
+            .chain(optional.iter())
+            .any(|name| matches!(name.as_str(), "org.ozma.log.append" | "org.ozma.log.read"));
         let settings = if settings_active {
             self.settings.as_ref()
         } else {
@@ -668,6 +697,19 @@ impl PortableAppManifest {
             unavailable_optional,
             settings_namespace: settings.map(|settings| settings.namespace.clone()),
             max_log_bytes: self.max_log_bytes.min(host.max_log_bytes),
+            session_log_limits: if logs_active {
+                self.log_limits.map(|limits| {
+                    let limits = SessionLogLimits {
+                        max_total_bytes_per_minute: limits
+                            .max_total_bytes_per_minute
+                            .min(self.max_log_bytes),
+                        ..limits
+                    };
+                    limits.intersect(host.log_limits)
+                })
+            } else {
+                None
+            },
             max_setting_value_bytes: settings
                 .map(|settings| settings.max_value_bytes.min(host.max_setting_value_bytes)),
         })
@@ -728,6 +770,7 @@ mod tests {
                 max_value_bytes: 8192,
             }),
             max_log_bytes: 32768,
+            log_limits: None,
         }
     }
 
@@ -735,6 +778,11 @@ mod tests {
         HostCapabilities {
             supported: supported.iter().map(|s| (*s).to_owned()).collect(),
             max_log_bytes: 16384,
+            log_limits: SessionLogLimits {
+                max_record_bytes: 4096,
+                max_records_per_minute: 50,
+                max_total_bytes_per_minute: 8192,
+            },
             max_setting_value_bytes: 4096,
         }
     }
@@ -756,6 +804,39 @@ mod tests {
         );
         assert_eq!(result.max_log_bytes, 16384);
         assert_eq!(result.max_setting_value_bytes, Some(4096));
+    }
+
+    #[test]
+    fn app_log_limits_are_narrowed_independently_by_host_capabilities() {
+        let mut app = manifest();
+        app.optional_capabilities.push("org.ozma.log.append".into());
+        app.log_limits = Some(SessionLogLimits {
+            max_record_bytes: 7000,
+            max_records_per_minute: 80,
+            max_total_bytes_per_minute: 32_000,
+        });
+        let result = app
+            .negotiate(&host(&[
+                "org.ozma.status.read",
+                PRIVATE_SETTINGS_CAPABILITY,
+                "org.ozma.log.append",
+            ]))
+            .unwrap();
+        assert_eq!(
+            result.session_log_limits,
+            Some(SessionLogLimits {
+                max_record_bytes: 4096,
+                max_records_per_minute: 50,
+                max_total_bytes_per_minute: 8192,
+            })
+        );
+    }
+
+    #[test]
+    fn log_capability_without_manifest_limits_is_rejected() {
+        let mut app = manifest();
+        app.optional_capabilities.push("org.ozma.log.append".into());
+        assert_eq!(app.validate(), Err(ManifestError::InvalidLogLimit));
     }
 
     #[test]

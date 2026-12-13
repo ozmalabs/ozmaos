@@ -430,6 +430,7 @@ pub fn qemu_smoke_denial_probes() -> Result<(), &'static str> {
         session: "qemu-session".into(),
         owner: "qemu-owner".into(),
         artifact_sha256: None,
+        session_log_limits: None,
         settings: Some(SessionSettingsScope {
             app_id: "org.ozma.dashboard".into(),
             namespace: "org.ozma.dashboard.private".into(),

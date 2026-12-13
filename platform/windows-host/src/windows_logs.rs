@@ -5,7 +5,7 @@
 
 use super::{AuthorizedWindowsSession, PipeBrokerFault};
 use ozmaos_broker_contracts::{AuthorizedRequestContext, BrokerRequest, Operation};
-use ozmaos_session_contracts::AppSessionContext;
+use ozmaos_session_contracts::{AppSessionContext, SessionLogLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -120,6 +120,7 @@ pub trait WindowsLogBackend: Send {
         stream: &str,
         request_id: &str,
         payload: &[u8],
+        session_limits: SessionLogLimits,
     ) -> Result<WindowsLogReceipt, PipeBrokerFault>;
 
     fn tail(
@@ -152,6 +153,7 @@ impl WindowsLogBackend for UnavailableWindowsLogBackend {
         _stream: &str,
         _request_id: &str,
         _payload: &[u8],
+        _session_limits: SessionLogLimits,
     ) -> Result<WindowsLogReceipt, PipeBrokerFault> {
         Err(PipeBrokerFault::Unavailable)
     }
@@ -289,9 +291,18 @@ impl WindowsLogBackend for MemoryWindowsLogBackend {
         stream: &str,
         request_id: &str,
         payload: &[u8],
+        session_limits: SessionLogLimits,
     ) -> Result<WindowsLogReceipt, PipeBrokerFault> {
         validate_scope(owner, app_instance, stream)?;
         validate_scope(request_id, "request", "id")?;
+        session_limits
+            .validate_contract()
+            .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+        let limits = session_limits.intersect(SessionLogLimits {
+            max_record_bytes: self.limits.max_record_bytes,
+            max_records_per_minute: self.limits.max_records_per_minute,
+            max_total_bytes_per_minute: self.limits.max_bytes_per_minute,
+        });
         let app = AppKey(owner.to_owned(), app_instance.to_owned());
         let stream_key = StreamKey(owner.to_owned(), app_instance.to_owned(), stream.to_owned());
         let request_key = (stream_key.clone(), request_id.to_owned());
@@ -306,7 +317,7 @@ impl WindowsLogBackend for MemoryWindowsLogBackend {
             receipt.replayed = true;
             return Ok(receipt);
         }
-        if payload.len() > self.limits.max_record_bytes {
+        if payload.len() > limits.max_record_bytes {
             self.mark_dropped(&app, payload.len());
             return Err(PipeBrokerFault::ResourceExhausted);
         }
@@ -318,8 +329,8 @@ impl WindowsLogBackend for MemoryWindowsLogBackend {
         self.prune_rate(&app, now);
         let events = self.rate.get(&app).expect("scope registered above");
         let used_bytes: usize = events.iter().map(|entry| entry.bytes).sum();
-        if events.len() >= self.limits.max_records_per_minute
-            || used_bytes.saturating_add(payload.len()) > self.limits.max_bytes_per_minute
+        if events.len() >= limits.max_records_per_minute
+            || used_bytes.saturating_add(payload.len()) > limits.max_total_bytes_per_minute
         {
             self.mark_dropped(&app, payload.len());
             return Err(PipeBrokerFault::ResourceExhausted);
@@ -536,6 +547,10 @@ pub fn dispatch_windows_log<B: WindowsLogBackend + ?Sized>(
                 &stream,
                 &request.request_id,
                 &body.payload,
+                context
+                    .session()
+                    .session_log_limits
+                    .ok_or(PipeBrokerFault::Denied)?,
             )?;
             serde_json::to_value(receipt).map_err(|_| PipeBrokerFault::Unavailable)
         }
@@ -594,6 +609,13 @@ pub(super) fn authorize_windows_log_request(
         .iter()
         .any(|grant| grant == required_capability)
     {
+        if context
+            .session()
+            .session_log_limits
+            .is_none_or(|limits| limits.validate_contract().is_err())
+        {
+            return Err(PipeBrokerFault::Denied);
+        }
         Ok(())
     } else {
         Err(PipeBrokerFault::Denied)
@@ -676,6 +698,22 @@ mod tests {
     const TAIL_GRANT: u32 = 21;
     const EXPORT_GRANT: u32 = 22;
 
+    const fn app_log_limits(
+        max_record_bytes: usize,
+        max_records_per_minute: usize,
+        max_total_bytes_per_minute: usize,
+    ) -> SessionLogLimits {
+        SessionLogLimits {
+            max_record_bytes,
+            max_records_per_minute,
+            max_total_bytes_per_minute,
+        }
+    }
+
+    const fn default_app_log_limits() -> SessionLogLimits {
+        app_log_limits(MAX_LOG_RECORD_BYTES, 100, 1024 * 1024)
+    }
+
     fn session(operations: &[u32], capabilities: &[&str]) -> AuthorizedWindowsSession {
         AuthorizedWindowsSession::new(
             AppSessionContext {
@@ -683,6 +721,12 @@ mod tests {
                 session: "session-a".into(),
                 owner: "owner-a".into(),
                 artifact_sha256: Some("a".repeat(64)),
+                session_log_limits: capabilities
+                    .iter()
+                    .any(|capability| {
+                        matches!(*capability, LOG_APPEND_CAPABILITY | LOG_READ_CAPABILITY)
+                    })
+                    .then_some(default_app_log_limits()),
                 settings: None,
             },
             capabilities
@@ -794,12 +838,23 @@ mod tests {
                 session: "session-a".into(),
                 owner: owner.into(),
                 artifact_sha256: Some("b".repeat(64)),
+                session_log_limits: Some(default_app_log_limits()),
                 settings: None,
             },
             [LOG_READ_CAPABILITY.to_owned()].into_iter().collect(),
             [TAIL_GRANT].into_iter().collect(),
         )
         .unwrap()
+    }
+
+    fn log_session(app_instance: &str, limits: SessionLogLimits) -> AuthorizedWindowsSession {
+        let mut session = session(
+            &[APPEND_GRANT, TAIL_GRANT],
+            &[LOG_APPEND_CAPABILITY, LOG_READ_CAPABILITY],
+        );
+        session.context.app_instance = app_instance.to_owned();
+        session.context.session_log_limits = Some(limits);
+        session
     }
 
     #[test]
@@ -847,6 +902,54 @@ mod tests {
     }
 
     #[test]
+    fn app_log_limits_apply_independently_under_host_backend_caps() {
+        let mut provider = MemoryWindowsLogBackend::new(WindowsLogLimits {
+            max_record_bytes: 4,
+            max_bytes_per_minute: 8,
+            max_records_per_minute: 4,
+            retention_per_stream: 8,
+        })
+        .unwrap();
+        let narrow = log_session("app-narrow", app_log_limits(2, 8, 3));
+        let wide = log_session("app-wide", default_app_log_limits());
+
+        for (session, request_id, payload) in [
+            (&narrow, id(60), vec![1, 2, 3]),
+            (&narrow, id(61), vec![1, 2]),
+            (&narrow, id(62), vec![3]),
+            (&narrow, id(63), vec![4]),
+            (&wide, id(64), vec![1, 2, 3, 4, 5]),
+            (&wide, id(65), vec![1, 2, 3, 4]),
+            (&wide, id(66), vec![5, 6, 7, 8]),
+            (&wide, id(67), vec![9]),
+        ] {
+            let (context, append) = request(
+                session,
+                APPEND_GRANT,
+                &request_id,
+                json!({"stream":"stdout","payload":payload}),
+            );
+            let result = dispatch_windows_log(session, &context, &append, &mut provider);
+            match request_id.as_str() {
+                value
+                    if value == id(61) || value == id(62) || value == id(65) || value == id(66) =>
+                {
+                    assert!(result.is_ok(), "expected append {value} to fit its limits");
+                }
+                _ => assert_eq!(result, Err(PipeBrokerFault::ResourceExhausted)),
+            }
+        }
+        assert_eq!(
+            provider.rate[&AppKey("owner-a".into(), "app-narrow".into())].len(),
+            2
+        );
+        assert_eq!(
+            provider.rate[&AppKey("owner-a".into(), "app-wide".into())].len(),
+            2
+        );
+    }
+
+    #[test]
     fn retention_reports_a_gap_when_the_cursor_predates_kept_records() {
         let mut provider = MemoryWindowsLogBackend::new(WindowsLogLimits {
             max_record_bytes: 4,
@@ -856,10 +959,24 @@ mod tests {
         })
         .unwrap();
         provider
-            .append("owner-a", "app-a", "stream-a", &id(20), &[1])
+            .append(
+                "owner-a",
+                "app-a",
+                "stream-a",
+                &id(20),
+                &[1],
+                default_app_log_limits(),
+            )
             .unwrap();
         provider
-            .append("owner-a", "app-a", "stream-a", &id(21), &[2])
+            .append(
+                "owner-a",
+                "app-a",
+                "stream-a",
+                &id(21),
+                &[2],
+                default_app_log_limits(),
+            )
             .unwrap();
         let page = provider.tail("owner-a", "app-a", "stream-a", 0, 4).unwrap();
         assert!(page.has_gap);
@@ -911,6 +1028,7 @@ mod tests {
                     "stream",
                     &format!("{index:064x}"),
                     &[index as u8],
+                    default_app_log_limits(),
                 )
                 .unwrap();
         }
@@ -919,7 +1037,14 @@ mod tests {
         assert_eq!(backend.streams.len(), MAX_LOG_STREAMS);
         assert_eq!(backend.receipts.len(), MAX_LOG_APP_SCOPES);
         assert_eq!(
-            backend.append("owner-over-cap", "app", "stream", &id(40), &[1]),
+            backend.append(
+                "owner-over-cap",
+                "app",
+                "stream",
+                &id(40),
+                &[1],
+                default_app_log_limits(),
+            ),
             Err(PipeBrokerFault::ResourceExhausted)
         );
         assert_eq!(backend.rate.len(), MAX_LOG_APP_SCOPES);
@@ -940,7 +1065,14 @@ mod tests {
         bytes_capped.ensure_app_scope(&app).unwrap();
         bytes_capped.stored_bytes = MAX_LOG_STORED_BYTES;
         assert_eq!(
-            bytes_capped.append("owner", "app", "stream", &id(41), &[1]),
+            bytes_capped.append(
+                "owner",
+                "app",
+                "stream",
+                &id(41),
+                &[1],
+                default_app_log_limits(),
+            ),
             Err(PipeBrokerFault::ResourceExhausted)
         );
         assert_eq!(bytes_capped.stored_bytes, MAX_LOG_STORED_BYTES);
@@ -984,6 +1116,7 @@ mod tests {
             _: &str,
             _: &str,
             _: &[u8],
+            _: SessionLogLimits,
         ) -> Result<WindowsLogReceipt, PipeBrokerFault> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Err(PipeBrokerFault::Unavailable)
@@ -1043,6 +1176,20 @@ mod tests {
         assert_eq!(
             dispatch_windows_log(&allowed, &context, &append, &mut counting),
             Err(PipeBrokerFault::Unavailable)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let mut missing_limits = session(&[APPEND_GRANT], &[LOG_APPEND_CAPABILITY]);
+        missing_limits.context.session_log_limits = None;
+        let (context, append) = request(
+            &missing_limits,
+            APPEND_GRANT,
+            &id(7),
+            json!({"stream":"s","payload":[1]}),
+        );
+        assert_eq!(
+            dispatch_windows_log(&missing_limits, &context, &append, &mut counting),
+            Err(PipeBrokerFault::Denied)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }

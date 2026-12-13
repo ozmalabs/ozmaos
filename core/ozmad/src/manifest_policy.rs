@@ -155,6 +155,10 @@ pub fn authorize_manifest_launch(
     if !valid_context_field(&request.context.app_instance)
         || !valid_context_field(&request.context.session)
         || !valid_context_field(&request.context.owner)
+        || request
+            .context
+            .session_log_limits
+            .is_some_and(|limits| limits.validate_contract().is_err())
     {
         return Err(ManifestLaunchError::InvalidHostContext);
     }
@@ -280,6 +284,20 @@ pub fn authorize_manifest_launch(
     } else {
         None
     };
+    context.session_log_limits = if operations.iter().any(|operation| {
+        matches!(
+            operation,
+            Operation::OzmaLogAppend | Operation::OzmaLogTail | Operation::OzmaLogExport
+        )
+    }) {
+        Some(
+            negotiated
+                .session_log_limits
+                .ok_or(ManifestLaunchError::NoPermittedOperations)?,
+        )
+    } else {
+        None
+    };
     Ok(LaunchAuthorization {
         app_id: request.local_policy.app_id.clone(),
         context,
@@ -395,6 +413,7 @@ mod tests {
             session: "host-session-7".into(),
             owner: "user:local-7".into(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: None,
         }
     }
@@ -423,6 +442,7 @@ mod tests {
                 max_value_bytes: 4096,
             }),
             max_log_bytes: 8192,
+            log_limits: None,
         }
     }
 
@@ -434,6 +454,11 @@ mod tests {
         HostCapabilities {
             supported,
             max_log_bytes: 4096,
+            log_limits: ozmaos_session_contracts::SessionLogLimits {
+                max_record_bytes: 2048,
+                max_records_per_minute: 40,
+                max_total_bytes_per_minute: 4096,
+            },
             max_setting_value_bytes: 2048,
         }
     }
@@ -886,6 +911,11 @@ mod tests {
                     host_capabilities: &HostCapabilities {
                         supported: BTreeSet::from(["org.ozma.unknown.future".into()]),
                         max_log_bytes: 4096,
+                        log_limits: ozmaos_session_contracts::SessionLogLimits {
+                            max_record_bytes: 2048,
+                            max_records_per_minute: 40,
+                            max_total_bytes_per_minute: 4096,
+                        },
                         max_setting_value_bytes: 2048,
                     },
                     local_policy: &local,

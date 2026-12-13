@@ -44,6 +44,8 @@
       "org.ozma.log.read",
       "org.ozma.workload.get"
     ],
+    "max_log_record_bytes": 8192,
+    "max_log_records_per_minute": 100,
     "max_log_bytes": 1024,
     "qualification": "development-only; does not grant authority"
   }

@@ -471,6 +471,7 @@ impl AppLaunchPolicy for ProbeLaunchPolicy {
                 owner: "owner.qemu-probe".into(),
                 artifact_sha256: None,
                 settings: None,
+                session_log_limits: None,
             },
             operations: vec![Operation::SettingsGet],
         })
@@ -539,6 +540,7 @@ fn run_trusted_launcher_probe(workload_root: &Path) -> io::Result<()> {
         session: "session.qemu-probe".into(),
         owner: "owner.qemu-probe".into(),
         artifact_sha256: None,
+        session_log_limits: None,
         settings: None,
     };
     if launcher.sessions_mut().authorize(peer, &allowed_request) != Ok(expected_context) {

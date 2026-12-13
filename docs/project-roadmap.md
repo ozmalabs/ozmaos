@@ -838,6 +838,18 @@ The fixture now uses an explicit `--child` argument parsed independently from
 environment state and records an early child exit code. Native SCM rerun is
 required; 2C remains `in_progress`.
 
+Hosted run `49079994525` passed native host-boundary and service-configuration
+tests, install/start, and Settings/OzmaFS writes. Submit initially returned
+Running, but WorkloadGet then returned `Unavailable`; the fixture's new
+startup check reported child exit `0xC0000142` (`STATUS_DLL_INIT_FAILED`),
+encoded as root exit `0xE4000142`. The fixture had launched its direct child
+with `CREATE_NO_WINDOW`, which the restricted-workload startup investigation
+identifies as a hard failure condition for console-subsystem children that
+need to inherit a console. The local follow-up retains its explicit `--child`
+argument and copied Unicode environment while omitting that flag. Its focused
+source regression passes; native SCM must confirm the console inheritance
+hypothesis. Keep 2C `in_progress`.
+
 The Windows 2C.4 development increment adds an authenticated bridge route for
 log operations 20–22 (append, tail, export), with an injectable provider and an
 explicit `Unavailable` result when no provider is installed. Its bounded

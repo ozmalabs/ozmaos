@@ -23,15 +23,19 @@ SPEC.loader.exec_module(MODULE)
 class DashboardPortableManifestTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        sdk_root = os.environ.get("OZMA_SDK_ROOT")
-        if not sdk_root or not Path(sdk_root).exists():
-            raise unittest.SkipTest("set OZMA_SDK_ROOT to the exact pinned SDK checkout")
-        cls.sdk_root = Path(sdk_root)
-        cls.validator = MODULE.load_sdk_validator(cls.sdk_root)
         cls.manifest = MODULE.load_json(MODULE.MANIFEST_PATH)
         cls.deployment = MODULE.load_json(MODULE.DEPLOYMENT_PATH)
+        sdk_root = os.environ.get("OZMA_SDK_ROOT")
+        if not sdk_root or not Path(sdk_root).exists():
+            cls.sdk_root = None
+            cls.validator = None
+            return
+        cls.sdk_root = Path(sdk_root)
+        cls.validator = MODULE.load_sdk_validator(cls.sdk_root)
 
     def test_pinned_sdk_accepts_public_manifest_and_digest_repeats(self) -> None:
+        if self.validator is None:
+            self.skipTest("set OZMA_SDK_ROOT to the exact pinned SDK checkout")
         self.assertEqual(MODULE.validate_document(self.manifest, self.validator), [])
         self.assertEqual(
             self.manifest["package_digest"],
@@ -51,8 +55,54 @@ class DashboardPortableManifestTests(unittest.TestCase):
         self.assertEqual(runtime["settings"]["namespace"], self.manifest["settings"]["namespace"])
         self.assertEqual(runtime["settings"]["max_value_bytes"], 4096)
         self.assertEqual(runtime["max_log_bytes"], 1024)
+        self.assertEqual(
+            runtime["log_limits"],
+            {
+                "max_record_bytes": 1024,
+                "max_records_per_minute": 100,
+                "max_total_bytes_per_minute": 1024,
+            },
+        )
+        report = MODULE.compatibility_report(self.manifest, self.deployment, runtime)
+        self.assertEqual(
+            report["ozmaos_runtime_limits"],
+            {
+                "max_log_record_bytes": 1024,
+                "max_log_records_per_minute": 100,
+                "max_log_bytes": 1024,
+            },
+        )
+
+    def test_log_limits_are_independently_capped_by_deployment_policy(self) -> None:
+        deployment = copy.deepcopy(self.deployment)
+        runtime_policy = deployment["ozmaos_runtime"]
+        runtime_policy["max_log_record_bytes"] = 512
+        runtime_policy["max_log_records_per_minute"] = 40
+        runtime_policy["max_log_bytes"] = 768
+        runtime = MODULE.runtime_manifest(self.manifest, deployment)
+        self.assertEqual(
+            runtime["log_limits"],
+            {
+                "max_record_bytes": 512,
+                "max_records_per_minute": 40,
+                "max_total_bytes_per_minute": 768,
+            },
+        )
+        self.assertEqual(runtime["max_log_bytes"], 768)
+
+    def test_invalid_public_or_host_log_limits_fail_closed(self) -> None:
+        for source, field in (("manifest", "max_record_bytes"), ("deployment", "max_log_bytes")):
+            with self.subTest(source=source, field=field):
+                manifest = copy.deepcopy(self.manifest)
+                deployment = copy.deepcopy(self.deployment)
+                target = manifest["logging"] if source == "manifest" else deployment["ozmaos_runtime"]
+                target[field] = 0
+                with self.assertRaisesRegex(ValueError, "logging limits"):
+                    MODULE.runtime_manifest(manifest, deployment)
 
     def test_missing_required_private_settings_is_rejected_before_translation(self) -> None:
+        if self.validator is None:
+            self.skipTest("set OZMA_SDK_ROOT to the exact pinned SDK checkout")
         changed = copy.deepcopy(self.manifest)
         changed["capabilities"] = [
             row for row in changed["capabilities"]
@@ -63,6 +113,8 @@ class DashboardPortableManifestTests(unittest.TestCase):
             MODULE.runtime_manifest(changed, self.deployment)
 
     def test_absent_optional_logging_does_not_gain_host_log_append(self) -> None:
+        if self.validator is None:
+            self.skipTest("set OZMA_SDK_ROOT to the exact pinned SDK checkout")
         changed = copy.deepcopy(self.manifest)
         changed["capabilities"] = [
             row for row in changed["capabilities"]
@@ -74,6 +126,8 @@ class DashboardPortableManifestTests(unittest.TestCase):
         self.assertIn("org.ozma.log.read", runtime["optional_capabilities"])
 
     def test_incompatible_schema_and_sdk_contract_fail_closed(self) -> None:
+        if self.validator is None:
+            self.skipTest("set OZMA_SDK_ROOT to the exact pinned SDK checkout")
         for field, value in (("schema", "org.ozma.portable-app/99"), ("sdk_contract", "99")):
             with self.subTest(field=field):
                 changed = copy.deepcopy(self.manifest)
@@ -81,6 +135,8 @@ class DashboardPortableManifestTests(unittest.TestCase):
                 self.assertTrue(MODULE.validate_document(changed, self.validator))
 
     def test_duplicate_capability_aliases_are_rejected(self) -> None:
+        if self.validator is None:
+            self.skipTest("set OZMA_SDK_ROOT to the exact pinned SDK checkout")
         changed = copy.deepcopy(self.manifest)
         changed["capabilities"].append(copy.deepcopy(changed["capabilities"][0]))
         self.assertTrue(MODULE.validate_document(changed, self.validator))

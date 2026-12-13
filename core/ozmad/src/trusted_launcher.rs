@@ -1214,6 +1214,7 @@ mod tests {
                 session: "session.1".into(),
                 owner: "owner.1".into(),
                 artifact_sha256: None,
+                session_log_limits: None,
                 settings: None,
             },
             operations: vec![Operation::SettingsGet, Operation::SettingsPut],

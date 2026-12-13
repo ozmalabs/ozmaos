@@ -89,6 +89,18 @@ The fixture now selects child mode with an explicit `--child` argument and
 records an early child exit code. Native SCM rerun remains required; 2C stays
 `in_progress`.
 
+Hosted run `49079994525` passed native host-boundary and service-configuration
+tests, install/start, and Settings/OzmaFS writes. WorkloadGet returned
+`Unavailable` after Submit, and the fixture's early-start check recorded child
+exit `0xC0000142` (`STATUS_DLL_INIT_FAILED`), encoded as root exit
+`0xE4000142`. The fixture also launched its direct child with
+`CREATE_NO_WINDOW`. The restricted workload startup investigation identifies
+that flag as a hard failure condition for console-subsystem children that need
+to inherit the service's console. The local follow-up retains the explicit
+`--child` argument and copied Unicode environment while omitting that flag; its
+focused source regression passes. This is a stronger hypothesis than the
+environment change, but native SCM validation remains required.
+
 The first native rerun, hosted run `49068930028`, failed before workload
 launch: the service runs as `NT AUTHORITY\\LocalService` and Windows rejected
 SYSTEM as the Job Object owner with Win32 1307. The descriptor now assigns
@@ -145,14 +157,20 @@ operation or capability grants are denied before provider effects. The
 in-memory backend is volatile and is not installed by the normal service
 composition. It caps app scopes and streams at 256 each, receipts at 4,096,
 retention at 256 records per stream, and retained payloads at 16 MiB. Its
-defaults are host policy (100 records/minute, 1 MiB/minute, 8 KiB/record),
-because `AppSessionContext` does not include negotiated manifest log limits.
-Windows GNU test compilation passes; the focused Wine log suite passes 8/8.
+host ceilings are 100 records/minute, 1 MiB/minute and 8 KiB/record. The
+follow-up now intersects these ceilings with record, rate and total-byte limits
+from the signed public manifest and deployment mapping, carries the result in
+the authority-derived `AppSessionContext`, and fails closed if a log grant has
+no valid limits. Focused negotiation, contract and Windows log tests pass;
+Windows GNU test-target compilation passes. The Dashboard translation has five
+local checks; five pinned-SDK checks are skipped locally because the pinned SDK
+checkout is absent.
 The current full Wine Windows-host run had 118 passed, 18 failed, and 5
 ignored; failures cluster in restricted-token and Job Object workload tests,
 including Wine's unimplemented `NtQueryInformationToken` class 11. The focused
 log tests pass, but Wine does not establish those native workload semantics.
-Native Windows execution and durable provider evidence remain pending.
+The memory backend remains volatile and is not configured in the Windows SCM
+service; native service routing and durable provider evidence remain pending.
 
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact

@@ -1826,6 +1826,7 @@ mod tests {
             session: "session-test".into(),
             owner: owner.into(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: Some(SessionSettingsScope {
                 app_id: "org.ozma.test".into(),
                 namespace: "org.ozma.test.private".into(),
@@ -1851,6 +1852,7 @@ mod tests {
             session: session.into(),
             owner: owner.into(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: Some(SessionSettingsScope {
                 app_id: "org.ozma.test".into(),
                 namespace: namespace.into(),

@@ -310,6 +310,7 @@ mod tests {
                 max_value_bytes: 4096,
             }),
             max_log_bytes: 4096,
+            log_limits: None,
         }
     }
 
@@ -350,6 +351,11 @@ mod tests {
         let host = HostCapabilities {
             supported: BTreeSet::from([PRIVATE_SETTINGS_CAPABILITY.to_owned()]),
             max_log_bytes: 4096,
+            log_limits: ozmaos_session_contracts::SessionLogLimits {
+                max_record_bytes: 4096,
+                max_records_per_minute: 40,
+                max_total_bytes_per_minute: 4096,
+            },
             max_setting_value_bytes: 4096,
         };
         let mut replay = ReplayGuard::with_capacity(2);

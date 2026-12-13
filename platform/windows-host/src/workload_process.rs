@@ -5320,6 +5320,7 @@ impl Binding {
             session: self.session.clone(),
             owner: self.owner.clone(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: None,
         };
         session
@@ -9544,6 +9545,7 @@ mod tests {
             session: session.to_owned(),
             owner: owner.to_owned(),
             artifact_sha256: None,
+            session_log_limits: None,
             settings: None,
         }
     }

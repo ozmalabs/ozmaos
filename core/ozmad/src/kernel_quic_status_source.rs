@@ -1015,6 +1015,7 @@ mod development {
                 owner: format!("owner:{instance}"),
                 artifact_sha256: None,
                 settings: None,
+                session_log_limits: None,
             }
         }
 

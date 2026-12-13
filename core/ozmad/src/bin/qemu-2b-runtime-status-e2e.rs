@@ -34,6 +34,7 @@ fn run() -> Result<(), String> {
         session: "dashboard-development-session".into(),
         owner: "development-host-authority-fixture".into(),
         artifact_sha256: Some("a".repeat(64)),
+        session_log_limits: None,
         settings: None,
     });
     let request = BrokerRequest {

@@ -21,6 +21,9 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK_REVISION = "86be6a6230b714756cad06b2cd337ea3f339c535"
+MAX_LOG_RECORD_BYTES = 8192
+MAX_LOG_RECORDS_PER_MINUTE = 100
+MAX_LOG_TOTAL_BYTES_PER_MINUTE = 1_048_576
 MANIFEST_PATH = ROOT / "apps/core-dashboard-cli/app-manifest.json"
 DEPLOYMENT_PATH = ROOT / "apps/core-dashboard-cli/deployment-v1.json"
 DOMAIN = b"ozma-core-dashboard-source-v1\0"
@@ -165,9 +168,42 @@ def runtime_manifest(manifest: dict[str, Any], deployment: dict[str, Any]) -> di
     if required & optional:
         raise ValueError("deployment maps one capability as both required and optional")
     logging = manifest.get("logging")
-    log_limit = runtime.get("max_log_bytes")
-    if not isinstance(logging, dict) or not isinstance(log_limit, int) or log_limit < 1:
+    host_log_record_bytes = runtime.get("max_log_record_bytes")
+    host_log_records_per_minute = runtime.get("max_log_records_per_minute")
+    host_log_bytes_per_minute = runtime.get("max_log_bytes")
+    log_fields = (
+        "max_record_bytes",
+        "max_records_per_minute",
+        "max_total_bytes_per_minute",
+    )
+    if not isinstance(logging, dict) or any(
+        type(logging.get(field)) is not int or logging[field] < 1 for field in log_fields
+    ):
+        raise ValueError("public manifest logging limits are missing or invalid")
+    if any(
+        type(value) is not int or value < 1
+        for value in (
+            host_log_record_bytes,
+            host_log_records_per_minute,
+            host_log_bytes_per_minute,
+        )
+    ):
         raise ValueError("logging limits or OzmaOS max_log_bytes are missing")
+    if (
+        host_log_record_bytes > MAX_LOG_RECORD_BYTES
+        or host_log_records_per_minute > MAX_LOG_RECORDS_PER_MINUTE
+        or host_log_bytes_per_minute > MAX_LOG_TOTAL_BYTES_PER_MINUTE
+    ):
+        raise ValueError("OzmaOS deployment log limits exceed host ceilings")
+    log_limits = {
+        "max_record_bytes": min(logging["max_record_bytes"], host_log_record_bytes),
+        "max_records_per_minute": min(
+            logging["max_records_per_minute"], host_log_records_per_minute
+        ),
+        "max_total_bytes_per_minute": min(
+            logging["max_total_bytes_per_minute"], host_log_bytes_per_minute
+        ),
+    }
     settings = manifest.get("settings")
     return {
         "manifest_version": 1,
@@ -178,7 +214,8 @@ def runtime_manifest(manifest: dict[str, Any], deployment: dict[str, Any]) -> di
             "namespace": settings["namespace"],
             "max_value_bytes": settings["max_value_bytes"],
         },
-        "max_log_bytes": log_limit,
+        "max_log_bytes": log_limits["max_total_bytes_per_minute"],
+        "log_limits": log_limits,
     }
 
 
@@ -205,7 +242,11 @@ def compatibility_report(
         },
         "settings_limits": manifest["settings"],
         "portable_logging_limits": manifest["logging"],
-        "ozmaos_runtime_limits": {"max_log_bytes": runtime["max_log_bytes"]},
+        "ozmaos_runtime_limits": {
+            "max_log_record_bytes": runtime["log_limits"]["max_record_bytes"],
+            "max_log_records_per_minute": runtime["log_limits"]["max_records_per_minute"],
+            "max_log_bytes": runtime["max_log_bytes"],
+        },
         "target_artifact_hash_policy": deployment["target_artifact_hash_policy"],
         "target_artifact_hashes": [],
         "native_windows_qualification": False,
@@ -214,7 +255,7 @@ def compatibility_report(
             "the SDK profile does not define package_digest hash inputs",
             "the source digest is an OzmaOS development proposal, not an SDK package-index contract",
             "target executable hashes are build outputs and are not represented by the shared source digest",
-            "the existing Windows log fixture proves an aggregate byte quota, not SDK per-minute rate enforcement",
+            "the Windows log backend remains volatile development scaffolding and is not configured in the SCM service",
         ],
     }
 

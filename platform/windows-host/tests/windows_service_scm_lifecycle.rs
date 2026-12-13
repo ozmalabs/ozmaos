@@ -207,7 +207,12 @@ fn workload_fixture_child_mode_uses_an_exact_quoted_command_line_argument() {
     assert!(WORKLOAD_FIXTURE_SOURCE.contains("(slashes & 1) != 0"));
     assert!(!WORKLOAD_FIXTURE_SOURCE.contains("OZMAOS_WORKLOAD_FIXTURE_CHILD"));
     assert!(!WORKLOAD_FIXTURE_SOURCE.contains("GetEnvironmentVariableW"));
-    assert!(!WORKLOAD_FIXTURE_SOURCE.contains("CREATE_UNICODE_ENVIRONMENT"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("CREATE_UNICODE_ENVIRONMENT"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("GetEnvironmentStringsW"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("FreeEnvironmentStringsW"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("copy_environment_block"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("volatile wchar_t *destination"));
+    assert!(!WORKLOAD_FIXTURE_SOURCE.contains("CREATE_NO_WINDOW"));
     assert!(WORKLOAD_FIXTURE_SOURCE.contains("WaitForSingleObject(child.hProcess, 250)"));
     assert!(WORKLOAD_FIXTURE_SOURCE.contains("0xe4000000"));
     assert!(WORKLOAD_FIXTURE_SOURCE.contains("ExitProcess(0xe2000000"));
@@ -1132,6 +1137,7 @@ fn create_fixture_with_ace_crash(
         session: "windows-scm-integration-session".into(),
         owner: "windows-scm-integration-owner".into(),
         artifact_sha256: None,
+        session_log_limits: None,
         settings: Some(SessionSettingsScope {
             app_id: "org.ozma.scm-test".into(),
             namespace: "org.ozma.scm-test.private".into(),

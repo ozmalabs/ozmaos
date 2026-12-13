@@ -653,6 +653,7 @@ mod tests {
             session: "session-one".into(),
             owner: "tenant.app".into(),
             artifact_sha256: Some("cd".repeat(32)),
+            session_log_limits: None,
             settings: None,
         };
         let body = MeshSubmitRequest {

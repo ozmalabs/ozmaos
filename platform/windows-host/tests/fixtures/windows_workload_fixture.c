@@ -11,6 +11,41 @@ __declspec(dllimport) NTSTATUS __stdcall NtDelayExecution(
 static wchar_t workload_image[32768];
 static wchar_t workload_command[65536];
 
+/* Copy the inherited environment into a bounded, explicit Unicode block.
+ * Keeping the destination writes volatile avoids an optimized CRT memcpy
+ * dependency in this freestanding fixture. */
+static wchar_t *copy_environment_block(void) {
+    LPWCH source = GetEnvironmentStringsW();
+    SIZE_T length;
+    wchar_t *copy;
+    volatile wchar_t *destination;
+
+    if (source == NULL) {
+        return NULL;
+    }
+    for (length = 0; length + 1 < 32767; ++length) {
+        if (source[length] == 0 && source[length + 1] == 0) {
+            ++length;
+            break;
+        }
+    }
+    if (length + 1 >= 32767) {
+        FreeEnvironmentStringsW(source);
+        return NULL;
+    }
+    copy = (wchar_t *)HeapAlloc(GetProcessHeap(), 0, (length + 1) * sizeof(wchar_t));
+    if (copy == NULL) {
+        FreeEnvironmentStringsW(source);
+        return NULL;
+    }
+    destination = (volatile wchar_t *)copy;
+    for (SIZE_T index = 0; index <= length; ++index) {
+        destination[index] = source[index];
+    }
+    FreeEnvironmentStringsW(source);
+    return copy;
+}
+
 static void compare_argument_character(wchar_t value, const wchar_t *expected,
                                        unsigned long *index, int *matches) {
     if (expected[*index] == 0 || expected[*index] != value) {
@@ -114,6 +149,7 @@ static unsigned long append(wchar_t *target, unsigned long offset, const wchar_t
 static void spawn_descendant(void) {
     STARTUPINFOW startup;
     PROCESS_INFORMATION child;
+    wchar_t *environment;
     unsigned long length;
     unsigned long offset;
 
@@ -134,11 +170,17 @@ static void spawn_descendant(void) {
     for (length = 0; length < sizeof(child) / sizeof(unsigned long); ++length) {
         ((unsigned long *)&child)[length] = 0;
     }
-    if (!CreateProcessW(workload_image, workload_command, NULL, NULL, FALSE, CREATE_NO_WINDOW,
-                        NULL, NULL, &startup, &child)) {
+    environment = copy_environment_block();
+    if (environment == NULL) {
+        ExitProcess(0xe1000000);
+    }
+    if (!CreateProcessW(workload_image, workload_command, NULL, NULL, FALSE,
+                        CREATE_UNICODE_ENVIRONMENT, environment, NULL, &startup, &child)) {
         unsigned long error = GetLastError();
+        HeapFree(GetProcessHeap(), 0, environment);
         ExitProcess(0xe2000000 | (error & 0xffff));
     }
+    HeapFree(GetProcessHeap(), 0, environment);
     {
         DWORD wait = WaitForSingleObject(child.hProcess, 250);
         if (wait == WAIT_OBJECT_0) {
