@@ -48,26 +48,25 @@ use windows_sys::Win32::Foundation::{
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+use windows_sys::Win32::Security::Authorization::SE_WINDOW_OBJECT;
 #[cfg(debug_assertions)]
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows_sys::Win32::Security::Authorization::{
-    SetEntriesInAclW, EXPLICIT_ACCESS_W, GRANT_ACCESS, NO_MULTIPLE_TRUSTEE, SE_WINDOW_OBJECT,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
-};
 use windows_sys::Win32::Security::{
-    AccessCheck, AclSizeInformation, AdjustTokenPrivileges, CopySid, CreateRestrictedToken,
-    DuplicateToken, DuplicateTokenEx, GetAce, GetAclInformation, GetSecurityDescriptorControl,
-    GetSecurityDescriptorDacl, GetTokenInformation, IsTokenRestricted, IsValidAcl,
-    IsValidSecurityDescriptor, IsValidSid, MakeAbsoluteSD, MapGenericMask, SecurityImpersonation,
-    SetSecurityDescriptorDacl, SetUserObjectSecurity, TokenElevation, TokenGroups, TokenPrimary,
-    TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenType, TokenUser, ACCESS_ALLOWED_ACE,
-    ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, DACL_SECURITY_INFORMATION,
-    GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES,
-    OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
-    SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_USER,
+    AccessCheck, AclSizeInformation, AddAccessAllowedAceEx, AddAce, AdjustTokenPrivileges, CopySid,
+    CreateRestrictedToken, DuplicateToken, DuplicateTokenEx, GetAce, GetAclInformation,
+    GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetTokenInformation,
+    InitializeAcl, IsTokenRestricted, IsValidAcl, IsValidSecurityDescriptor, IsValidSid,
+    MakeAbsoluteSD, MapGenericMask, SecurityImpersonation, SetSecurityDescriptorDacl,
+    SetUserObjectSecurity, TokenElevation, TokenGroups, TokenPrimary, TokenPrivileges,
+    TokenRestrictedSids, TokenSessionId, TokenType, TokenUser, ACCESS_ALLOWED_ACE,
+    ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+    DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, INHERIT_ONLY_ACE,
+    LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET, SECURITY_ATTRIBUTES,
+    SECURITY_MAX_SID_SIZE, SE_DACL_PROTECTED, SID_AND_ATTRIBUTES, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_GROUPS, TOKEN_PRIVILEGES,
+    TOKEN_QUERY, TOKEN_USER,
 };
 #[cfg(any(debug_assertions, test))]
 use windows_sys::Win32::Security::{
@@ -181,7 +180,8 @@ struct NativeObjectAttributes {
     security_quality_of_service: *const core::ffi::c_void,
 }
 
-const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 1;
+const WORKLOAD_SQLITE_SCHEMA_VERSION_V1: i64 = 1;
+const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 2;
 const WORKLOAD_SQLITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const WORKLOAD_SQLITE_MAX_ROW_BYTES: i32 = 1_100_000;
 const WORKLOAD_SQLITE_MAX_RECORDS: i64 = 4096;
@@ -194,6 +194,7 @@ const WORKLOAD_RECORDS_SCHEMA: &str =
     "CREATE TABLE workload_records (workload_id TEXT NOT NULL PRIMARY KEY, owner TEXT NOT NULL, app_instance TEXT NOT NULL, session_id TEXT NOT NULL, workload_revision INTEGER NOT NULL CHECK(workload_revision>0), backend TEXT NOT NULL CHECK(backend='native_process'), artifact_digest TEXT NOT NULL, desired_phase TEXT NOT NULL CHECK(desired_phase IN ('running','stopped')), observation TEXT NOT NULL CHECK(observation IN ('active','lost','failed','stopped')), failure TEXT CHECK(failure IS NULL OR failure IN ('start_failed','process_exited')), admission_reservation_id TEXT) WITHOUT ROWID";
 const WORKLOAD_RECEIPTS_SCHEMA: &str =
     "CREATE TABLE workload_receipts (owner TEXT NOT NULL, app_instance TEXT NOT NULL, session_id TEXT NOT NULL, request_id TEXT NOT NULL, operation TEXT NOT NULL CHECK(operation IN ('submit','stop')), request_hash BLOB NOT NULL CHECK(length(request_hash)=32), store_revision INTEGER NOT NULL CHECK(store_revision>0), workload_revision INTEGER NOT NULL CHECK(workload_revision>0), PRIMARY KEY(owner,app_instance,session_id,request_id)) WITHOUT ROWID";
+const WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA: &str = "CREATE TABLE window_object_ace_ownership (object_kind TEXT NOT NULL CHECK(object_kind IN ('window_station','desktop')), object_name TEXT NOT NULL CHECK(length(object_name)>0 AND length(object_name)<=32767), ace_type INTEGER NOT NULL CHECK(ace_type=0), ace_flags INTEGER NOT NULL CHECK(ace_flags BETWEEN 0 AND 255), access_mask INTEGER NOT NULL CHECK(access_mask>0 AND access_mask<=4294967295), trustee_sid BLOB NOT NULL CHECK(length(trustee_sid) BETWEEN 8 AND 68), owner_sid BLOB NOT NULL CHECK(length(owner_sid) BETWEEN 8 AND 68), group_sid BLOB NOT NULL CHECK(length(group_sid) BETWEEN 8 AND 68), baseline_dacl_sha256 BLOB NOT NULL CHECK(length(baseline_dacl_sha256)=32), ownership_state TEXT NOT NULL CHECK(ownership_state IN ('pending','installed','cleanup_pending')), PRIMARY KEY(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid)) WITHOUT ROWID";
 
 /// Fixed host-selected invocation for an exact artifact digest. No request
 /// field can alter its image, arguments, or working directory.
@@ -2168,7 +2169,7 @@ fn observe_candidate_window_object_access(
             .map(|name| String::from_utf16_lossy(&name))
             .unwrap_or_else(|error| format!("error:{error:?}"));
         let result =
-            get_user_object_security_descriptor(object, label).and_then(|(descriptor, _)| {
+            get_user_object_security_descriptor(object, label).and_then(|(descriptor, _, _)| {
                 let absolute = absolute_security_descriptor(descriptor.0, label)?;
                 let mapping = GENERIC_MAPPING {
                     GenericRead: 0,
@@ -3538,6 +3539,7 @@ impl WindowsWorkloadProcessManager {
             launch,
             root,
             self.journal_path.as_deref(),
+            self.journal.as_ref(),
             #[cfg(debug_assertions)]
             self.registry.candidate_boundary_probe.as_ref(),
             &mut |stage| self.submit_trace(&format!("submit:process:{stage}")),
@@ -4197,7 +4199,7 @@ fn open_workload_database(path: &Path) -> Result<Connection, BrokerFault> {
     check_settings_sidecar(path, "-wal", !existed).map_err(map_private_settings_error)?;
     check_settings_sidecar(path, "-shm", !existed).map_err(map_private_settings_error)?;
 
-    let connection = Connection::open(path).map_err(map_journal_sqlite_error)?;
+    let mut connection = Connection::open(path).map_err(map_journal_sqlite_error)?;
     connection
         .busy_timeout(std::time::Duration::from_secs(2))
         .map_err(map_journal_sqlite_error)?;
@@ -4216,21 +4218,23 @@ fn open_workload_database(path: &Path) -> Result<Connection, BrokerFault> {
         )
         .map_err(map_journal_sqlite_error)?;
     if existed {
-        validate_workload_database(&connection)?;
+        migrate_workload_database(&mut connection)?;
     } else {
         let transaction = connection
             .unchecked_transaction()
             .map_err(map_journal_sqlite_error)?;
         transaction
             .execute_batch(&format!(
-                "{}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,0); PRAGMA user_version={};",
+                "{}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,0); PRAGMA user_version={};",
                 WORKLOAD_META_SCHEMA,
                 WORKLOAD_RECORDS_SCHEMA,
                 WORKLOAD_RECEIPTS_SCHEMA,
+                WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
                 WORKLOAD_SQLITE_SCHEMA_VERSION
             ))
             .map_err(map_journal_sqlite_error)?;
         transaction.commit().map_err(map_journal_sqlite_error)?;
+        validate_workload_database(&connection)?;
     }
 
     let pages: i64 = connection
@@ -4291,11 +4295,73 @@ fn validate_workload_journal_path(path: &Path) -> Result<(), BrokerFault> {
     check_settings_sidecar(path, "-shm", false).map_err(map_private_settings_error)
 }
 
-fn validate_workload_database(connection: &Connection) -> Result<(), BrokerFault> {
+fn migrate_workload_database(connection: &mut Connection) -> Result<(), BrokerFault> {
     let user_version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(map_journal_sqlite_error)?;
-    if user_version != WORKLOAD_SQLITE_SCHEMA_VERSION {
+    match user_version {
+        WORKLOAD_SQLITE_SCHEMA_VERSION_V1 => {
+            validate_workload_database_schema(
+                connection,
+                WORKLOAD_SQLITE_SCHEMA_VERSION_V1,
+                &[
+                    ("workload_meta", WORKLOAD_META_SCHEMA),
+                    ("workload_records", WORKLOAD_RECORDS_SCHEMA),
+                    ("workload_receipts", WORKLOAD_RECEIPTS_SCHEMA),
+                ],
+            )?;
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_journal_sqlite_error)?;
+            let locked_version: i64 = transaction
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(map_journal_sqlite_error)?;
+            if locked_version != WORKLOAD_SQLITE_SCHEMA_VERSION_V1 {
+                return Err(BrokerFault::Unavailable);
+            }
+            transaction
+                .execute_batch(&format!(
+                    "{}; PRAGMA user_version={};",
+                    WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA, WORKLOAD_SQLITE_SCHEMA_VERSION
+                ))
+                .map_err(map_journal_sqlite_error)?;
+            transaction.commit().map_err(map_journal_sqlite_error)?;
+            validate_workload_database(connection)
+        }
+        WORKLOAD_SQLITE_SCHEMA_VERSION => validate_workload_database(connection),
+        _ => Err(BrokerFault::Unavailable),
+    }
+}
+
+fn validate_workload_database(connection: &Connection) -> Result<(), BrokerFault> {
+    validate_workload_database_schema(
+        connection,
+        WORKLOAD_SQLITE_SCHEMA_VERSION,
+        &[
+            ("workload_meta", WORKLOAD_META_SCHEMA),
+            ("workload_records", WORKLOAD_RECORDS_SCHEMA),
+            ("workload_receipts", WORKLOAD_RECEIPTS_SCHEMA),
+            (
+                "window_object_ace_ownership",
+                WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+            ),
+        ],
+    )?;
+    connection
+        .prepare("SELECT object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state FROM window_object_ace_ownership LIMIT 0")
+        .map_err(|_| BrokerFault::Unavailable)?;
+    Ok(())
+}
+
+fn validate_workload_database_schema(
+    connection: &Connection,
+    expected_version: i64,
+    expected_tables: &[(&str, &str)],
+) -> Result<(), BrokerFault> {
+    let user_version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(map_journal_sqlite_error)?;
+    if user_version != expected_version {
         return Err(BrokerFault::Unavailable);
     }
     let integrity: String = connection
@@ -4320,13 +4386,8 @@ fn validate_workload_database(connection: &Connection) -> Result<(), BrokerFault
         .map_err(map_journal_sqlite_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(map_journal_sqlite_error)?;
-    let expected = [
-        ("workload_meta", WORKLOAD_META_SCHEMA),
-        ("workload_records", WORKLOAD_RECORDS_SCHEMA),
-        ("workload_receipts", WORKLOAD_RECEIPTS_SCHEMA),
-    ];
-    if entries.len() != expected.len()
-        || expected.iter().any(|(expected_name, expected_sql)| {
+    if entries.len() != expected_tables.len()
+        || expected_tables.iter().any(|(expected_name, expected_sql)| {
             !entries.iter().any(|(kind, name, sql)| {
                 kind == "table"
                     && name == expected_name
@@ -5055,26 +5116,7 @@ fn apply_and_verify_job_resource_limits(
     job: HANDLE,
     policy: WindowsJobResourceLimits,
 ) -> Result<(), BrokerFault> {
-    policy.validate()?;
-
-    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-        | JOB_OBJECT_LIMIT_JOB_MEMORY;
-    limits.BasicLimitInformation.ActiveProcessLimit = policy.active_process_limit;
-    limits.JobMemoryLimit =
-        usize::try_from(policy.job_memory_limit_bytes).map_err(|_| BrokerFault::Unavailable)?;
-    if unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &limits as *const _ as *const _,
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    } == 0
-    {
-        return Err(last_error());
-    }
+    apply_job_memory_and_process_limits(job, policy)?;
 
     let cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
         ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
@@ -5099,6 +5141,44 @@ fn apply_and_verify_job_resource_limits(
         return Err(BrokerFault::Unavailable);
     }
     Ok(())
+}
+
+fn apply_job_memory_and_process_limits(
+    job: HANDLE,
+    policy: WindowsJobResourceLimits,
+) -> Result<(), BrokerFault> {
+    policy.validate()?;
+
+    let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    limits.BasicLimitInformation.ActiveProcessLimit = policy.active_process_limit;
+    limits.JobMemoryLimit =
+        usize::try_from(policy.job_memory_limit_bytes).map_err(|_| BrokerFault::Unavailable)?;
+    if unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &limits as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn apply_and_verify_wine_fixture_job_limits(
+    _job: HANDLE,
+    policy: WindowsJobResourceLimits,
+) -> Result<(), BrokerFault> {
+    // Wine accepts Job Object writes but reports an empty effective policy.
+    // Lifecycle fixture runs must not imply hard-limit evidence; native and
+    // production Windows paths still require strict readback.
+    policy.validate()
 }
 
 fn query_job_resource_limits(job: HANDLE) -> Result<WindowsJobResourceLimits, BrokerFault> {
@@ -5158,6 +5238,7 @@ fn create_contained_suspended(
     launch: &NativeProcessLaunch,
     root: &TrustedLaunchRoot,
     workload_journal_path: Option<&Path>,
+    workload_journal: Option<&Arc<Mutex<Connection>>>,
     #[cfg(debug_assertions)] boundary_probe: Option<&CandidateBoundaryProbeContext>,
     observe: &mut impl FnMut(&str),
 ) -> Result<StagedChild, BrokerFault> {
@@ -5191,7 +5272,25 @@ fn create_contained_suspended(
     observe("job:create:ready");
     let job = OwnedHandle(job_handle);
     observe("job:resource-limits:start");
-    if let Err(error) = apply_and_verify_job_resource_limits(job.0, launch.resource_limits) {
+    #[cfg(test)]
+    let wine_fixture =
+        root.test_only_untrusted && std::env::var_os("OZMAOS_SKIP_WINE_JOB_LIMIT_TESTS").is_some();
+    #[cfg(not(test))]
+    let wine_fixture = false;
+    let resource_limit_result = if wine_fixture {
+        observe("job:resource-limits:wine-fixture-enforcement-unavailable");
+        #[cfg(test)]
+        {
+            apply_and_verify_wine_fixture_job_limits(job.0, launch.resource_limits)
+        }
+        #[cfg(not(test))]
+        {
+            unreachable!("Wine test mode is only available in test builds")
+        }
+    } else {
+        apply_and_verify_job_resource_limits(job.0, launch.resource_limits)
+    };
+    if let Err(error) = resource_limit_result {
         observe(&format!("job:resource-limits:error:{error:?}"));
         return Err(error);
     }
@@ -5345,6 +5444,7 @@ fn create_contained_suspended(
         let user_sid = token_user_sid(token.handle())?;
         if private_window_objects.is_none() {
             if let Err(error) = grant_workload_sid_to_inherited_window_objects(
+                workload_journal,
                 &user_sid,
                 &token.restricting_sid,
                 observe,
@@ -5888,6 +5988,7 @@ fn observe_window_object_process_access(
 }
 
 fn grant_workload_sid_to_inherited_window_objects(
+    journal: Option<&Arc<Mutex<Connection>>>,
     user_sid: &[u8],
     restricting_sid: &WorkloadRestrictingSid,
     observe: &mut impl FnMut(&str),
@@ -5901,9 +6002,12 @@ fn grant_workload_sid_to_inherited_window_objects(
     grant_workload_sid_to_user_object(
         station.0,
         "window-station",
+        "window_station",
+        &user_object_name(inherited_station, "window-station")?,
         WINDOW_STATION_ALL_ACCESS,
         user_sid,
         restricting_sid,
+        journal,
         observe,
     )?;
 
@@ -5916,9 +6020,12 @@ fn grant_workload_sid_to_inherited_window_objects(
     grant_workload_sid_to_user_object(
         desktop.0,
         "desktop",
+        "desktop",
+        &user_object_name(inherited_desktop, "desktop")?,
         DESKTOP_ALL_ACCESS,
         user_sid,
         restricting_sid,
+        journal,
         observe,
     )?;
     Ok(())
@@ -5998,12 +6105,15 @@ impl Drop for UserObjectHandle {
 fn grant_workload_sid_to_user_object(
     object: HANDLE,
     label: &str,
+    object_kind: &str,
+    object_name: &[u16],
     generic_all_mapping: u32,
     user_sid: &[u8],
     restricting_sid: &WorkloadRestrictingSid,
+    journal: Option<&Arc<Mutex<Connection>>>,
     observe: &mut impl FnMut(&str),
 ) -> Result<(), BrokerFault> {
-    let (descriptor, dacl) = get_user_object_security_descriptor(object, label)?;
+    let (descriptor, _dacl, metadata) = get_user_object_security_descriptor(object, label)?;
     let absolute = absolute_security_descriptor(descriptor.0, label)?;
     let mapping = GENERIC_MAPPING {
         GenericRead: 0,
@@ -6019,79 +6129,38 @@ fn grant_workload_sid_to_user_object(
         WRITE_DAC,
         label,
     )?;
-
-    let mut entries = Vec::new();
-    if !dacl_has_sid_allow(dacl, user_sid, generic_all_mapping)? {
-        let trustee = TRUSTEE_W {
-            pMultipleTrustee: null_mut(),
-            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: user_sid.as_ptr().cast_mut().cast(),
-        };
-        entries.push(EXPLICIT_ACCESS_W {
-            grfAccessPermissions: generic_all_mapping,
-            grfAccessMode: GRANT_ACCESS,
-            grfInheritance: 0,
-            Trustee: trustee,
-        });
-    }
-    if !dacl_has_sid_allow(dacl, restricting_sid.as_bytes(), generic_all_mapping)? {
-        let trustee = TRUSTEE_W {
-            pMultipleTrustee: null_mut(),
-            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
-            TrusteeForm: TRUSTEE_IS_SID,
-            TrusteeType: TRUSTEE_IS_UNKNOWN,
-            ptstrName: restricting_sid.as_ptr().cast(),
-        };
-        entries.push(EXPLICIT_ACCESS_W {
-            grfAccessPermissions: generic_all_mapping,
-            grfAccessMode: GRANT_ACCESS,
-            grfInheritance: 0,
-            Trustee: trustee,
-        });
-    }
-    let mut new_dacl = null_mut();
-    if !entries.is_empty() {
-        let status = unsafe {
-            SetEntriesInAclW(entries.len() as u32, entries.as_ptr(), dacl, &mut new_dacl)
-        };
-        if status != 0 || new_dacl.is_null() {
-            if !new_dacl.is_null() {
-                unsafe { LocalFree(new_dacl.cast()) };
-            }
-            observe(&format!(
-                "process:create:{label}:restricted-sid-acl-build:error={status}"
-            ));
-            return Err(map_win32_error(status));
-        }
-        let _new_dacl = LocalAcl(new_dacl);
-        if unsafe { SetSecurityDescriptorDacl(absolute.descriptor(), 1, new_dacl, 0) } == 0 {
-            observe(&format!(
-                "process:create:{label}:restricted-sid-descriptor-update:error={}",
-                unsafe { GetLastError() }
-            ));
-            return Err(BrokerFault::Unavailable);
-        }
-        let requested = DACL_SECURITY_INFORMATION;
-        if unsafe { SetUserObjectSecurity(object, &requested, absolute.descriptor()) } == 0 {
-            let error = unsafe { GetLastError() };
-            observe(&format!(
-                "process:create:{label}:restricted-sid-acl-write:error={error}"
-            ));
-            return Err(map_win32_error(error));
-        }
+    let object_name_text = String::from_utf16(object_name).map_err(|_| BrokerFault::Denied)?;
+    let baseline = if let Some(journal) = journal {
+        load_object_baseline_metadata(journal, object_kind, &object_name_text)?
+            .unwrap_or_else(|| metadata.clone())
+    } else {
+        metadata.clone()
+    };
+    if baseline.owner_sid != metadata.owner_sid || baseline.group_sid != metadata.group_sid {
+        return Err(BrokerFault::Denied);
     }
 
-    // Re-open the descriptor and require both the unique virtual-service user
-    // SID and the private workload restricting SID to have launch rights. A
-    // restricted-token access check must pass for both SID sets.
-    let (_readback_descriptor, readback_dacl) = get_user_object_security_descriptor(object, label)?;
-    if !dacl_has_sid_allow(readback_dacl, user_sid, generic_all_mapping)?
-        || !dacl_has_sid_allow(
+    for sid in [user_sid, restricting_sid.as_bytes()] {
+        grant_exact_journaled_allow_ace(
+            object,
+            label,
+            object_kind,
+            object_name,
+            &baseline,
+            sid,
+            generic_all_mapping,
+            journal,
+            observe,
+        )?;
+    }
+    let (_readback_descriptor, readback_dacl, _) =
+        get_user_object_security_descriptor(object, label)?;
+    if !dacl_has_exact_allow(readback_dacl, user_sid, generic_all_mapping, 0)?
+        || !dacl_has_exact_allow(
             readback_dacl,
             restricting_sid.as_bytes(),
             generic_all_mapping,
+            0,
         )?
     {
         observe(&format!(
@@ -6105,10 +6174,512 @@ fn grant_workload_sid_to_user_object(
     Ok(())
 }
 
+#[derive(Clone)]
+struct WindowObjectMetadata {
+    // Windows exposes no durable identifier for these user objects. These
+    // fields are a fail-closed fingerprint for cleanup comparisons; a reused
+    // name with identical metadata is still ambiguous, so crash cleanup stays
+    // disabled until the owner can retain or independently identify the object.
+    owner_sid: Vec<u8>,
+    group_sid: Vec<u8>,
+    dacl_hash: [u8; 32],
+}
+
+fn sha256_acl(dacl: *mut ACL) -> Result<[u8; 32], BrokerFault> {
+    if dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let mut information = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update([unsafe { (*dacl).AclRevision }]);
+    hasher.update(information.AceCount.to_le_bytes());
+    for index in 0..information.AceCount {
+        let mut ace = null_mut();
+        if unsafe { GetAce(dacl, index, &mut ace) } == 0 || ace.is_null() {
+            return Err(BrokerFault::Denied);
+        }
+        let size = usize::from(unsafe { (*ace.cast::<ACE_HEADER>()).AceSize });
+        if size < size_of::<ACE_HEADER>() {
+            return Err(BrokerFault::Denied);
+        }
+        hasher.update(unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), size) });
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn journaled_ace_state(
+    journal: &Arc<Mutex<Connection>>,
+    object_kind: &str,
+    object_name: &str,
+    trustee_sid: &[u8],
+    access_mask: u32,
+) -> Result<Option<(String, Vec<u8>, Vec<u8>, Vec<u8>)>, BrokerFault> {
+    let connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    connection
+        .query_row(
+            "SELECT ownership_state,owner_sid,group_sid,baseline_dacl_sha256 FROM window_object_ace_ownership WHERE object_kind=?1 AND object_name=?2 AND ace_type=0 AND ace_flags=0 AND access_mask=?3 AND trustee_sid=?4",
+            params![object_kind, object_name, access_mask as i64, trustee_sid],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(map_journal_sqlite_error)
+}
+
+fn load_object_baseline_metadata(
+    journal: &Arc<Mutex<Connection>>,
+    object_kind: &str,
+    object_name: &str,
+) -> Result<Option<WindowObjectMetadata>, BrokerFault> {
+    let connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    connection
+        .query_row(
+            "SELECT owner_sid,group_sid,baseline_dacl_sha256 FROM window_object_ace_ownership WHERE object_kind=?1 AND object_name=?2 LIMIT 1",
+            params![object_kind, object_name],
+            |row| {
+                let owner_sid: Vec<u8> = row.get(0)?;
+                let group_sid: Vec<u8> = row.get(1)?;
+                let hash: Vec<u8> = row.get(2)?;
+                Ok((owner_sid, group_sid, hash))
+            },
+        )
+        .optional()
+        .map_err(map_journal_sqlite_error)?
+        .map(|(owner_sid, group_sid, hash)| {
+            let dacl_hash: [u8; 32] = hash.try_into().map_err(|_| BrokerFault::Unavailable)?;
+            Ok(WindowObjectMetadata { owner_sid, group_sid, dacl_hash })
+        })
+        .transpose()
+}
+
+fn verify_dacl_is_baseline_plus_installed_aces(
+    journal: &Arc<Mutex<Connection>>,
+    object_kind: &str,
+    object_name: &str,
+    dacl: *mut ACL,
+    metadata: &WindowObjectMetadata,
+) -> Result<(), BrokerFault> {
+    let connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    let mut statement = connection
+        .prepare("SELECT ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state FROM window_object_ace_ownership WHERE object_kind=?1 AND object_name=?2 ORDER BY ace_flags,access_mask,trustee_sid")
+        .map_err(map_journal_sqlite_error)?;
+    let rows = statement
+        .query_map(params![object_kind, object_name], |row| {
+            Ok((
+                row.get::<_, u8>(0)?,
+                row.get::<_, u32>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, Vec<u8>>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+                row.get::<_, Vec<u8>>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })
+        .map_err(map_journal_sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_journal_sqlite_error)?;
+    drop(statement);
+    drop(connection);
+
+    if rows.is_empty() {
+        return if sha256_acl(dacl)? == metadata.dacl_hash {
+            Ok(())
+        } else {
+            Err(BrokerFault::Denied)
+        };
+    }
+    let mut expected_baseline: Option<&[u8]> = None;
+    let mut owned_aces = Vec::with_capacity(rows.len());
+    for (flags, mask, sid, owner, group, baseline, state) in &rows {
+        if *flags != 0
+            || *state != "installed"
+            || *owner != metadata.owner_sid
+            || *group != metadata.group_sid
+            || baseline.len() != 32
+            || expected_baseline.is_some_and(|expected| expected != baseline.as_slice())
+        {
+            return Err(BrokerFault::Denied);
+        }
+        expected_baseline.get_or_insert(baseline);
+        owned_aces.push((*flags, *mask, sid.as_slice()));
+    }
+    let mut info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+        || info.AceCount > 4096
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let mut removed_indices = BTreeSet::new();
+    for (flags, mask, sid) in owned_aces {
+        let mut found = None;
+        for index in 0..info.AceCount {
+            let mut raw = null_mut();
+            if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
+                return Err(BrokerFault::Denied);
+            }
+            if ace_matches_exact(raw, sid, mask, flags)? {
+                if found.replace(index).is_some() {
+                    return Err(BrokerFault::Denied);
+                }
+            }
+        }
+        removed_indices.insert(found.ok_or(BrokerFault::Denied)?);
+    }
+    let normalized = build_dacl_without_ace_indices(dacl, &removed_indices)?;
+    if sha256_acl(normalized.as_ptr().cast_mut().cast())? != *expected_baseline.unwrap() {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(())
+}
+
+fn ace_matches_exact(
+    raw: *mut core::ffi::c_void,
+    sid: &[u8],
+    mask: u32,
+    flags: u8,
+) -> Result<bool, BrokerFault> {
+    if raw.is_null() {
+        return Err(BrokerFault::Denied);
+    }
+    let header = unsafe { &*raw.cast::<ACE_HEADER>() };
+    if header.AceType != 0
+        || header.AceFlags != flags
+        || usize::from(header.AceSize) < std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) + 8
+    {
+        return Ok(false);
+    }
+    let ace = unsafe { &*raw.cast::<ACCESS_ALLOWED_ACE>() };
+    let actual_sid = (&ace.SidStart as *const u32).cast_mut().cast();
+    if unsafe { IsValidSid(actual_sid) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let sid_len = unsafe { GetLengthSid(actual_sid) } as usize;
+    if sid_len == 0
+        || std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) + sid_len
+            > usize::from(header.AceSize)
+    {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(ace.Mask == mask && copied_sid(actual_sid)? == sid)
+}
+
+fn build_dacl_without_ace_indices(
+    source: *mut ACL,
+    removed: &BTreeSet<u32>,
+) -> Result<Vec<u64>, BrokerFault> {
+    let mut info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            source,
+            (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+        || info.AceCount > 4096
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let revision = unsafe { (*source).AclRevision };
+    let mut storage = vec![
+        0u64;
+        usize::try_from(info.AclBytesInUse)
+            .map_err(|_| BrokerFault::Denied)?
+            .div_ceil(size_of::<u64>())
+    ];
+    let destination = storage.as_mut_ptr().cast::<ACL>();
+    if unsafe { InitializeAcl(destination, info.AclBytesInUse, u32::from(revision)) } == 0 {
+        return Err(BrokerFault::Unavailable);
+    }
+    let mut out_index = 0;
+    for index in 0..info.AceCount {
+        if removed.contains(&index) {
+            continue;
+        }
+        let mut ace = null_mut();
+        if unsafe { GetAce(source, index, &mut ace) } == 0 || ace.is_null() {
+            return Err(BrokerFault::Denied);
+        }
+        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        if unsafe {
+            AddAce(
+                destination,
+                u32::from(revision),
+                out_index,
+                ace,
+                u32::from(header.AceSize),
+            )
+        } == 0
+        {
+            return Err(BrokerFault::Unavailable);
+        }
+        out_index += 1;
+    }
+    if unsafe { IsValidAcl(destination) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(storage)
+}
+
+fn persist_pending_ace(
+    journal: &Arc<Mutex<Connection>>,
+    object_kind: &str,
+    object_name: &str,
+    trustee_sid: &[u8],
+    access_mask: u32,
+    metadata: &WindowObjectMetadata,
+) -> Result<(), BrokerFault> {
+    let mut connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_journal_sqlite_error)?;
+    transaction
+        .execute(
+            "INSERT INTO window_object_ace_ownership(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES(?1,?2,0,0,?3,?4,?5,?6,?7,'pending')",
+            params![object_kind, object_name, access_mask as i64, trustee_sid, metadata.owner_sid, metadata.group_sid, metadata.dacl_hash.as_slice()],
+        )
+        .map_err(map_journal_sqlite_error)?;
+    transaction.commit().map_err(map_journal_sqlite_error)
+}
+
+fn set_ace_installed(
+    journal: &Arc<Mutex<Connection>>,
+    object_kind: &str,
+    object_name: &str,
+    trustee_sid: &[u8],
+    access_mask: u32,
+) -> Result<(), BrokerFault> {
+    let connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    let changed = connection
+        .execute(
+            "UPDATE window_object_ace_ownership SET ownership_state='installed' WHERE object_kind=?1 AND object_name=?2 AND ace_type=0 AND ace_flags=0 AND access_mask=?3 AND trustee_sid=?4 AND ownership_state='pending'",
+            params![object_kind, object_name, access_mask as i64, trustee_sid],
+        )
+        .map_err(map_journal_sqlite_error)?;
+    if changed != 1 {
+        return Err(BrokerFault::Unavailable);
+    }
+    Ok(())
+}
+
+fn grant_exact_journaled_allow_ace(
+    object: HANDLE,
+    label: &str,
+    object_kind: &str,
+    object_name: &[u16],
+    metadata: &WindowObjectMetadata,
+    trustee_sid: &[u8],
+    access_mask: u32,
+    journal: Option<&Arc<Mutex<Connection>>>,
+    observe: &mut impl FnMut(&str),
+) -> Result<(), BrokerFault> {
+    if unsafe { IsValidSid(trustee_sid.as_ptr().cast_mut().cast()) } == 0 {
+        return Err(BrokerFault::Denied);
+    }
+    let name = String::from_utf16(object_name).map_err(|_| BrokerFault::Denied)?;
+    let (current_descriptor, dacl, current_metadata) =
+        get_user_object_security_descriptor(object, label)?;
+    if current_metadata.owner_sid != metadata.owner_sid
+        || current_metadata.group_sid != metadata.group_sid
+    {
+        observe(&format!(
+            "process:create:{label}:ace-journal:object-identity-mismatch"
+        ));
+        return Err(BrokerFault::Denied);
+    }
+    if let Some(journal) = journal {
+        verify_dacl_is_baseline_plus_installed_aces(journal, object_kind, &name, dacl, metadata)?;
+    }
+    if dacl_has_exact_allow(dacl, trustee_sid, access_mask, 0)? {
+        // Equivalent pre-existing ACEs remain outside journal ownership.
+        if let Some(journal) = journal {
+            if let Some((state, owner, group, _baseline)) =
+                journaled_ace_state(journal, object_kind, &name, trustee_sid, access_mask)?
+            {
+                if owner != metadata.owner_sid
+                    || group != metadata.group_sid
+                    || state != "installed"
+                {
+                    return Err(BrokerFault::Denied);
+                }
+            }
+        }
+        return Ok(());
+    }
+    let journal = journal.ok_or(BrokerFault::Unavailable)?;
+    match journaled_ace_state(journal, object_kind, &name, trustee_sid, access_mask)? {
+        Some((state, owner, group, baseline)) => {
+            if owner != metadata.owner_sid || group != metadata.group_sid {
+                observe(&format!(
+                    "process:create:{label}:ace-journal:object-identity-mismatch"
+                ));
+                return Err(BrokerFault::Denied);
+            }
+            if state != "pending" || baseline.len() != 32 {
+                observe(&format!(
+                    "process:create:{label}:ace-journal:ambiguous-pending-state"
+                ));
+                return Err(BrokerFault::Denied);
+            }
+            // A pending row cannot prove whether an interrupted write changed
+            // the DACL. Leave it for explicit recovery rather than guessing.
+            return Err(BrokerFault::Denied);
+        }
+        None => persist_pending_ace(
+            journal,
+            object_kind,
+            &name,
+            trustee_sid,
+            access_mask,
+            metadata,
+        )?,
+    }
+
+    let mut new_dacl_storage = build_dacl_with_distinct_allow_ace(dacl, trustee_sid, access_mask)?;
+    let new_dacl = new_dacl_storage.as_mut_ptr().cast::<ACL>();
+    let absolute = absolute_security_descriptor(current_descriptor.0, label)?;
+    if unsafe { SetSecurityDescriptorDacl(absolute.descriptor(), 1, new_dacl, 0) } == 0 {
+        observe(&format!(
+            "process:create:{label}:ace-dacl-build:error={}",
+            unsafe { GetLastError() }
+        ));
+        return Err(BrokerFault::Unavailable);
+    }
+    let requested = DACL_SECURITY_INFORMATION;
+    if unsafe { SetUserObjectSecurity(object, &requested, absolute.descriptor()) } == 0 {
+        let error = unsafe { GetLastError() };
+        observe(&format!(
+            "process:create:{label}:ace-dacl-write:error={error}"
+        ));
+        return Err(map_win32_error(error));
+    }
+    let (_descriptor, readback, readback_metadata) =
+        get_user_object_security_descriptor(object, label)?;
+    if readback_metadata.owner_sid != metadata.owner_sid
+        || readback_metadata.group_sid != metadata.group_sid
+        || !dacl_has_exact_allow(readback, trustee_sid, access_mask, 0)?
+    {
+        observe(&format!("process:create:{label}:ace-readback=invalid"));
+        return Err(BrokerFault::Denied);
+    }
+    set_ace_installed(journal, object_kind, &name, trustee_sid, access_mask)?;
+    observe(&format!("process:create:{label}:ace-journal=installed"));
+    Ok(())
+}
+
+fn build_dacl_with_distinct_allow_ace(
+    source: *mut ACL,
+    trustee_sid: &[u8],
+    access_mask: u32,
+) -> Result<Vec<u64>, BrokerFault> {
+    if source.is_null()
+        || unsafe { IsValidAcl(source) } == 0
+        || unsafe { IsValidSid(trustee_sid.as_ptr().cast_mut().cast()) } == 0
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let mut information = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if unsafe {
+        GetAclInformation(
+            source,
+            (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+            size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    } == 0
+        || information.AceCount > 4096
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let revision = unsafe { (*source).AclRevision };
+    if u32::from(revision) < ACL_REVISION {
+        return Err(BrokerFault::Denied);
+    }
+    let ace_size = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart)
+        .checked_add(unsafe { GetLengthSid(trustee_sid.as_ptr().cast_mut().cast()) as usize })
+        .ok_or(BrokerFault::Denied)?;
+    let required = usize::try_from(information.AclBytesInUse)
+        .map_err(|_| BrokerFault::Unavailable)?
+        .checked_add(ace_size)
+        .filter(|size| *size <= u16::MAX as usize)
+        .ok_or(BrokerFault::Unavailable)?;
+    let mut storage = vec![0u64; required.div_ceil(size_of::<u64>())];
+    let destination = storage.as_mut_ptr().cast::<ACL>();
+    if unsafe { InitializeAcl(destination, required as u32, u32::from(revision)) } == 0 {
+        return Err(BrokerFault::Unavailable);
+    }
+    for index in 0..information.AceCount {
+        let mut ace = null_mut();
+        if unsafe { GetAce(source, index, &mut ace) } == 0 || ace.is_null() {
+            return Err(BrokerFault::Denied);
+        }
+        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        if unsafe {
+            AddAce(
+                destination,
+                u32::from(revision),
+                index,
+                ace,
+                u32::from(header.AceSize),
+            )
+        } == 0
+        {
+            return Err(BrokerFault::Unavailable);
+        }
+    }
+    if unsafe {
+        AddAccessAllowedAceEx(
+            destination,
+            u32::from(revision),
+            0,
+            access_mask,
+            trustee_sid.as_ptr().cast_mut().cast(),
+        )
+    } == 0
+        || unsafe { IsValidAcl(destination) } == 0
+    {
+        return Err(BrokerFault::Unavailable);
+    }
+    Ok(storage)
+}
+
 fn get_user_object_security_descriptor(
     object: HANDLE,
     label: &str,
-) -> Result<(LocalSecurityDescriptor, *mut ACL), BrokerFault> {
+) -> Result<(LocalSecurityDescriptor, *mut ACL, WindowObjectMetadata), BrokerFault> {
     let mut owner = null_mut();
     let mut group = null_mut();
     let mut dacl = null_mut();
@@ -6150,13 +6721,53 @@ fn get_user_object_security_descriptor(
         return Err(BrokerFault::Denied);
     }
     let _ = label;
-    Ok((LocalSecurityDescriptor(descriptor), dacl))
+    let owner_sid = if owner.is_null() || unsafe { IsValidSid(owner) } == 0 {
+        unsafe { LocalFree(descriptor) };
+        return Err(BrokerFault::Denied);
+    } else {
+        match copied_sid(owner) {
+            Ok(sid) => sid,
+            Err(error) => {
+                unsafe { LocalFree(descriptor) };
+                return Err(error);
+            }
+        }
+    };
+    let group_sid = if group.is_null() || unsafe { IsValidSid(group) } == 0 {
+        unsafe { LocalFree(descriptor) };
+        return Err(BrokerFault::Denied);
+    } else {
+        match copied_sid(group) {
+            Ok(sid) => sid,
+            Err(error) => {
+                unsafe { LocalFree(descriptor) };
+                return Err(error);
+            }
+        }
+    };
+    let dacl_hash = match sha256_acl(dacl) {
+        Ok(hash) => hash,
+        Err(error) => {
+            unsafe { LocalFree(descriptor) };
+            return Err(error);
+        }
+    };
+    Ok((
+        LocalSecurityDescriptor(descriptor),
+        dacl,
+        WindowObjectMetadata {
+            owner_sid,
+            group_sid,
+            dacl_hash,
+        },
+    ))
 }
 
-fn dacl_has_sid_allow(
+fn dacl_has_exact_allow(
     dacl: *mut ACL,
     expected_sid: &[u8],
-    required_mask: u32,
+    exact_mask: u32,
+    exact_flags: u8,
 ) -> Result<bool, BrokerFault> {
     let mut information = ACL_SIZE_INFORMATION {
         AceCount: 0,
@@ -6193,7 +6804,17 @@ fn dacl_has_sid_allow(
         if unsafe { IsValidSid(sid) } == 0 {
             return Err(BrokerFault::Denied);
         }
-        if ace.Mask & required_mask == required_mask && copied_sid(sid)? == expected_sid {
+        let sid_len = unsafe { GetLengthSid(sid) } as usize;
+        if sid_len == 0
+            || std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart) + sid_len
+                > usize::from(header.AceSize)
+        {
+            return Err(BrokerFault::Denied);
+        }
+        if header.AceFlags == exact_flags
+            && ace.Mask == exact_mask
+            && copied_sid(sid)? == expected_sid
+        {
             return Ok(true);
         }
     }
@@ -6233,16 +6854,6 @@ fn open_current_impersonation_token() -> Result<OwnedHandle, BrokerFault> {
         return Err(win32_failure("DuplicateToken(window object ACL update)"));
     }
     Ok(OwnedHandle(impersonation))
-}
-
-struct LocalAcl(*mut ACL);
-
-impl Drop for LocalAcl {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { LocalFree(self.0.cast()) };
-        }
-    }
 }
 
 struct LocalSecurityDescriptor(*mut core::ffi::c_void);
@@ -6902,6 +7513,10 @@ mod tests {
 
     #[test]
     fn restricted_workload_token_removes_unapproved_privileges_and_has_service_restriction() {
+        if std::env::var_os("OZMAOS_SKIP_WINE_TOKEN_RESTRICTION_TESTS").is_some() {
+            eprintln!("skipping native restricted-token verification under Wine");
+            return;
+        }
         let service_name = "OzmaWorkloadTokenTest";
         let expected_sid = WorkloadRestrictingSid::for_service_name(service_name).unwrap();
         let token = RestrictedWorkloadLaunchToken::from_current_process(service_name)
@@ -8230,6 +8845,362 @@ mod tests {
             observation, "active",
             "failed validation must not write Lost"
         );
+    }
+
+    #[test]
+    fn fresh_workload_database_has_v2_window_object_ownership_schema() {
+        let database = TestDatabase::new();
+        let manager = WindowsWorkloadProcessManager::open_sqlite(
+            &database.path,
+            NativeProcessLaunchRegistry::default(),
+        )
+        .unwrap();
+        drop(manager);
+
+        let connection = Connection::open(&database.path).unwrap();
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, WORKLOAD_SQLITE_SCHEMA_VERSION);
+        let schema: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='window_object_ace_ownership'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            normalize_sql(&schema),
+            normalize_sql(WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA)
+        );
+        connection
+            .execute(
+                "INSERT INTO window_object_ace_ownership(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                params![
+                    "window_station",
+                    "Service-0x0-1$",
+                    0,
+                    0,
+                    WINDOW_STATION_ALL_ACCESS as i64,
+                    vec![1u8, 1, 0, 0, 0, 0, 0, 5, 1, 0, 0, 0],
+                    vec![1u8, 1, 0, 0, 0, 0, 0, 5, 2, 0, 0, 0],
+                    vec![1u8, 1, 0, 0, 0, 0, 0, 5, 3, 0, 0, 0],
+                    vec![9u8; 32],
+                    "pending"
+                ],
+            )
+            .unwrap();
+        assert!(connection
+            .execute(
+                "INSERT INTO window_object_ace_ownership(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state) VALUES('unknown','Service-0x0-1$',0,0,1,X'0100000000000000',X'0100000000000000',X'0100000000000000',zeroblob(32),'pending')",
+                [],
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn distinct_allow_ace_builder_preserves_existing_entries_byte_for_byte() {
+        let existing_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 10, 0, 0, 0];
+        let granted_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0];
+        let mut source_storage = vec![0u64; 128];
+        let source = source_storage.as_mut_ptr().cast::<ACL>();
+        assert_ne!(unsafe { InitializeAcl(source, 1024, ACL_REVISION) }, 0);
+        assert_ne!(
+            unsafe {
+                AddAccessAllowedAceEx(
+                    source,
+                    ACL_REVISION,
+                    1,
+                    0x1234,
+                    existing_sid.as_ptr().cast_mut().cast(),
+                )
+            },
+            0
+        );
+        let mut old_ace = null_mut();
+        assert_ne!(unsafe { GetAce(source, 0, &mut old_ace) }, 0);
+        let old_header = unsafe { &*old_ace.cast::<ACE_HEADER>() };
+        let old_bytes = unsafe {
+            std::slice::from_raw_parts(old_ace.cast::<u8>(), usize::from(old_header.AceSize))
+                .to_vec()
+        };
+
+        let mut updated_storage =
+            build_dacl_with_distinct_allow_ace(source, &granted_sid, 0x5678).unwrap();
+        let updated = updated_storage.as_mut_ptr().cast::<ACL>();
+        let mut information = ACL_SIZE_INFORMATION {
+            AceCount: 0,
+            AclBytesInUse: 0,
+            AclBytesFree: 0,
+        };
+        assert_ne!(
+            unsafe {
+                GetAclInformation(
+                    updated,
+                    (&mut information as *mut ACL_SIZE_INFORMATION).cast(),
+                    size_of::<ACL_SIZE_INFORMATION>() as u32,
+                    AclSizeInformation,
+                )
+            },
+            0
+        );
+        assert_eq!(information.AceCount, 2);
+        let mut preserved = null_mut();
+        assert_ne!(unsafe { GetAce(updated, 0, &mut preserved) }, 0);
+        let preserved_header = unsafe { &*preserved.cast::<ACE_HEADER>() };
+        let preserved_bytes = unsafe {
+            std::slice::from_raw_parts(
+                preserved.cast::<u8>(),
+                usize::from(preserved_header.AceSize),
+            )
+        };
+        assert_eq!(preserved_bytes, old_bytes);
+        assert!(dacl_has_exact_allow(updated, &existing_sid, 0x1234, 1).unwrap());
+        assert!(dacl_has_exact_allow(updated, &granted_sid, 0x5678, 0).unwrap());
+    }
+
+    #[test]
+    fn window_ace_journal_records_pending_then_installed_with_identity_metadata() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA)
+            .unwrap();
+        let journal = Arc::new(Mutex::new(connection));
+        let owner_sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0];
+        let group_sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0];
+        let trustee_sid = vec![1u8, 1, 0, 0, 0, 0, 0, 5, 44, 0, 0, 0];
+        let metadata = WindowObjectMetadata {
+            owner_sid: owner_sid.clone(),
+            group_sid: group_sid.clone(),
+            dacl_hash: [0x5a; 32],
+        };
+        persist_pending_ace(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+            &metadata,
+        )
+        .unwrap();
+        assert_eq!(
+            journaled_ace_state(
+                &journal,
+                "desktop",
+                "WinSta0\\Default",
+                &trustee_sid,
+                DESKTOP_ALL_ACCESS
+            )
+            .unwrap(),
+            Some((
+                "pending".to_string(),
+                owner_sid.clone(),
+                group_sid.clone(),
+                vec![0x5a; 32]
+            ))
+        );
+        set_ace_installed(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+        )
+        .unwrap();
+        assert_eq!(
+            journaled_ace_state(
+                &journal,
+                "desktop",
+                "WinSta0\\Default",
+                &trustee_sid,
+                DESKTOP_ALL_ACCESS
+            )
+            .unwrap()
+            .unwrap()
+            .0,
+            "installed"
+        );
+    }
+
+    #[test]
+    fn journaled_dacl_verifier_accepts_only_baseline_plus_installed_aces() {
+        let trustee_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 44, 0, 0, 0];
+        let mut baseline_storage = vec![0u64; 128];
+        let baseline_dacl = baseline_storage.as_mut_ptr().cast::<ACL>();
+        assert_ne!(
+            unsafe { InitializeAcl(baseline_dacl, 1024, ACL_REVISION) },
+            0
+        );
+        let metadata = WindowObjectMetadata {
+            owner_sid: vec![1u8, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0],
+            group_sid: vec![1u8, 1, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0],
+            dacl_hash: sha256_acl(baseline_dacl).unwrap(),
+        };
+        let mut installed_storage =
+            build_dacl_with_distinct_allow_ace(baseline_dacl, &trustee_sid, DESKTOP_ALL_ACCESS)
+                .unwrap();
+        let installed_dacl = installed_storage.as_mut_ptr().cast::<ACL>();
+
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA)
+            .unwrap();
+        let journal = Arc::new(Mutex::new(connection));
+        persist_pending_ace(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+            &metadata,
+        )
+        .unwrap();
+        set_ace_installed(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            &trustee_sid,
+            DESKTOP_ALL_ACCESS,
+        )
+        .unwrap();
+        verify_dacl_is_baseline_plus_installed_aces(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            installed_dacl,
+            &metadata,
+        )
+        .unwrap();
+
+        let unrelated_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 45, 0, 0, 0];
+        let mut modified_storage =
+            build_dacl_with_distinct_allow_ace(installed_dacl, &unrelated_sid, DESKTOP_ALL_ACCESS)
+                .unwrap();
+        assert!(verify_dacl_is_baseline_plus_installed_aces(
+            &journal,
+            "desktop",
+            "WinSta0\\Default",
+            modified_storage.as_mut_ptr().cast::<ACL>(),
+            &metadata,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn valid_v1_workload_database_migrates_to_v2_without_changing_records_or_receipts() {
+        let database = TestDatabase::new();
+        let connection = Connection::open(&database.path).unwrap();
+        connection
+            .execute_batch(&format!(
+                "{}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,7); PRAGMA user_version={};",
+                WORKLOAD_META_SCHEMA,
+                WORKLOAD_RECORDS_SCHEMA,
+                WORKLOAD_RECEIPTS_SCHEMA,
+                WORKLOAD_SQLITE_SCHEMA_VERSION_V1,
+            ))
+            .unwrap();
+        let digest = "a".repeat(64);
+        connection
+            .execute(
+                "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id) VALUES('legacy-workload','legacy-owner','legacy-app','legacy-session',1,'native_process',?1,'stopped','stopped',NULL,NULL)",
+                [&digest],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO workload_receipts(owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision) VALUES('legacy-owner','legacy-app','legacy-session','legacy-request','submit',?1,7,1)",
+                [vec![7u8; 32]],
+            )
+            .unwrap();
+        drop(connection);
+
+        let manager = WindowsWorkloadProcessManager::open_sqlite(
+            &database.path,
+            NativeProcessLaunchRegistry::default(),
+        )
+        .unwrap();
+        assert_eq!(manager.state.lock().unwrap().store_revision, 7);
+        assert_eq!(
+            manager
+                .state
+                .lock()
+                .unwrap()
+                .records
+                .get("legacy-workload")
+                .unwrap()
+                .observation,
+            PersistedObservation::Stopped
+        );
+        drop(manager);
+
+        let connection = Connection::open(&database.path).unwrap();
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, WORKLOAD_SQLITE_SCHEMA_VERSION);
+        let workload_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM workload_records WHERE workload_id='legacy-workload' AND artifact_digest=?1 AND desired_phase='stopped' AND observation='stopped'",
+                [&digest],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let receipt_count: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM workload_receipts WHERE request_id='legacy-request' AND request_hash=?1 AND store_revision=7",
+                [vec![7u8; 32]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(workload_count, 1);
+        assert_eq!(receipt_count, 1);
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT count(*) FROM window_object_ace_ownership",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn malformed_v2_window_object_ownership_schema_is_rejected_without_repair() {
+        let database = TestDatabase::new();
+        let manager = WindowsWorkloadProcessManager::open_sqlite(
+            &database.path,
+            NativeProcessLaunchRegistry::default(),
+        )
+        .unwrap();
+        drop(manager);
+        let connection = Connection::open(&database.path).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE window_object_ace_ownership; CREATE TABLE window_object_ace_ownership(object_kind TEXT PRIMARY KEY);",
+            )
+            .unwrap();
+        drop(connection);
+
+        assert!(WindowsWorkloadProcessManager::open_sqlite(
+            &database.path,
+            NativeProcessLaunchRegistry::default(),
+        )
+        .is_err());
+        let connection = Connection::open(&database.path).unwrap();
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, WORKLOAD_SQLITE_SCHEMA_VERSION);
+        let schema: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='window_object_ace_ownership'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(schema.contains("object_kind TEXT PRIMARY KEY"));
     }
 
     #[test]

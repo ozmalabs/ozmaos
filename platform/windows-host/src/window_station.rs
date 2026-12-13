@@ -25,8 +25,8 @@ use windows_sys::Win32::Security::{
     SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::System::StationsAndDesktops::{
-    CloseDesktop, CloseWindowStation, CreateWindowStationW, OpenDesktopW, OpenWindowStationW,
-    SetProcessWindowStation, HDESK, HWINSTA,
+    CloseDesktop, CloseWindowStation, CreateWindowStationW, GetUserObjectInformationW,
+    OpenDesktopW, OpenWindowStationW, SetProcessWindowStation, HDESK, HWINSTA, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, OpenProcessToken,
@@ -167,13 +167,15 @@ impl PrivateWindowObjects {
         let (_desktop_descriptor, mut desktop_attributes) =
             security_attributes(desktop_acl.as_ptr())?;
 
-        let (station_name, desktop_name) = unique_names();
-        let station_wide = nul_terminated(&station_name);
+        let desktop_name = unique_desktop_name();
         let desktop_wide = nul_terminated(&desktop_name);
         unsafe { SetLastError(0) };
         let station_handle = unsafe {
             CreateWindowStationW(
-                station_wide.as_ptr(),
+                // A non-administrator service account cannot supply a
+                // WindowStation name. Let Windows assign the per-logon name,
+                // then bind the child through the returned object's name.
+                null(),
                 0,
                 WINSTA_ALL_ACCESS_MASK,
                 &mut station_attributes,
@@ -190,6 +192,7 @@ impl PrivateWindowObjects {
             });
         }
         let station = OwnedWindowStation(station_handle);
+        let station_name = user_object_name(station.0)?;
 
         // CreateDesktopW uses the process window station. The switch is
         // process-wide, so module callers are serialized and the original
@@ -512,21 +515,54 @@ fn current_process_user_sid() -> Result<Vec<u8>, WindowStationError> {
     Ok(sid.to_vec())
 }
 
-fn unique_names() -> (String, String) {
+fn unique_desktop_name() -> String {
     let id = NEXT_OBJECT_ID.fetch_add(1, Ordering::Relaxed);
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let suffix = format!("{:x}-{:x}-{:x}", unsafe { GetCurrentProcessId() }, time, id);
-    (
-        format!("OzmaStation-{suffix}"),
-        format!("OzmaDesktop-{suffix}"),
-    )
+    format!("OzmaDesktop-{suffix}")
 }
 
 fn nul_terminated(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
+}
+
+fn user_object_name(object: HANDLE) -> Result<String, WindowStationError> {
+    let mut required = 0;
+    let _ = unsafe { GetUserObjectInformationW(object, UOI_NAME, null_mut(), 0, &mut required) };
+    if required < size_of::<u16>() as u32 || required > 64 * 1024 {
+        return Err(WindowStationError {
+            operation: "measure private user-object name",
+            win32_error: 87,
+        });
+    }
+    let mut name = vec![0u16; (required as usize).div_ceil(size_of::<u16>())];
+    let mut written = 0;
+    if unsafe {
+        GetUserObjectInformationW(
+            object,
+            UOI_NAME,
+            name.as_mut_ptr().cast(),
+            (name.len() * size_of::<u16>()) as u32,
+            &mut written,
+        )
+    } == 0
+        || written < size_of::<u16>() as u32
+    {
+        return Err(last_error("GetUserObjectInformationW(private name)"));
+    }
+    let Some(terminator) = name.iter().position(|unit| *unit == 0) else {
+        return Err(WindowStationError {
+            operation: "terminate private user-object name",
+            win32_error: 87,
+        });
+    };
+    String::from_utf16(&name[..terminator]).map_err(|_| WindowStationError {
+        operation: "decode private user-object name",
+        win32_error: 1113,
+    })
 }
 
 fn security_attributes(

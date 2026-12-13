@@ -80,6 +80,24 @@ jobs:
           python scripts/validate-windows-service-scm-report.py "${{ runner.temp }}/ozmaos-windows-service-scm.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/test_validate_windows_service_scm_report.py
+      - name: Probe private WindowStation/Desktop cleanup (diagnostic)
+        if: always() && matrix.os == 'windows-latest'
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          OZMA_RUN_WINDOWS_SCM_INTEGRATION: '1'
+          OZMA_DIAGNOSTIC_PRIVATE_WINDOW_OBJECTS: '1'
+          OZMA_WINDOWS_SERVICE_REPORT: ${{ runner.temp }}\ozmaos-private-window-objects-scm.json
+        run: cargo test -p ozmaos-windows-host --test windows_service_scm_lifecycle -- --nocapture
+      - name: Validate diagnostic private WindowStation/Desktop report
+        if: always() && matrix.os == 'windows-latest'
+        continue-on-error: true
+        run: |
+          $report = "${{ runner.temp }}/ozmaos-private-window-objects-scm.json"
+          if (Test-Path $report) {
+            python scripts/validate-windows-service-scm-report.py $report
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Run target-neutral Core runtime service tests on Windows
         if: matrix.os == 'windows-latest'
         run: cargo test -p ozmaos-core-runtime-services
@@ -108,6 +126,12 @@ jobs:
         with:
           name: ozmaos-windows-service-scm-lifecycle
           path: ${{ runner.temp }}/ozmaos-windows-service-scm.json
+      - name: Upload diagnostic private WindowStation/Desktop report
+        if: always() && matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-private-window-objects-scm
+          path: ${{ runner.temp }}/ozmaos-private-window-objects-scm.json
       - name: Run C ABI and Unix-provider fake-broker smoke
         if: matrix.os == 'macos-latest'
         run: bash scripts/test-c-abi-sdk.sh
