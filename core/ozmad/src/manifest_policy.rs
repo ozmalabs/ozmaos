@@ -34,7 +34,7 @@ pub const OZMA_LOG_READ_CAPABILITY: &str = "org.ozma.log.read";
 pub const OZMA_LOG_APPEND_CAPABILITY: &str = "org.ozma.log.append";
 pub const GENERATION_MANAGEMENT_CAPABILITY: &str = "org.ozma.generation.manage";
 
-const OPERATIONS: [Operation; 44] = [
+const OPERATIONS: [Operation; 46] = [
     Operation::Health,
     Operation::StatusRead,
     Operation::WorkloadSubmit,
@@ -69,6 +69,8 @@ const OPERATIONS: [Operation; 44] = [
     Operation::OzmaFsEntryFeed,
     Operation::OzmaFsEntrySnapshot,
     Operation::OzmaLogAppend,
+    Operation::OzmaLogAppendSequenced,
+    Operation::OzmaLogHead,
     Operation::OzmaLogTail,
     Operation::OzmaLogExport,
     Operation::OzmaFsSessionOpen,
@@ -204,7 +206,10 @@ pub fn authorize_manifest_launch(
             .find(|operation| {
                 *operation != Operation::Health
                     && required_capability(*operation) == capability
-                    && request.local_policy.allowed_operations.contains(operation)
+                    && locally_grants_operation(
+                        &request.local_policy.allowed_operations,
+                        *operation,
+                    )
             })
             .ok_or(ManifestLaunchError::NoPermittedOperations)?;
         if matches!(operation, Operation::SettingsGet | Operation::SettingsPut) {
@@ -221,7 +226,7 @@ pub fn authorize_manifest_launch(
     }
     let mut operations = Vec::new();
     for operation in OPERATIONS {
-        if !request.local_policy.allowed_operations.contains(&operation) {
+        if !locally_grants_operation(&request.local_policy.allowed_operations, operation) {
             continue;
         }
         // Health is a built-in liveness route. It does not imply that a
@@ -287,7 +292,11 @@ pub fn authorize_manifest_launch(
     context.session_log_limits = if operations.iter().any(|operation| {
         matches!(
             operation,
-            Operation::OzmaLogAppend | Operation::OzmaLogTail | Operation::OzmaLogExport
+            Operation::OzmaLogAppend
+                | Operation::OzmaLogAppendSequenced
+                | Operation::OzmaLogHead
+                | Operation::OzmaLogTail
+                | Operation::OzmaLogExport
         )
     }) {
         Some(
@@ -374,7 +383,9 @@ fn required_capability(operation: Operation) -> &'static str {
         | Operation::OzmaFsEntrySnapshot => OZMAFS_READ_CAPABILITY,
         Operation::OzmaFsHttpOpen | Operation::OzmaFsHttpSearch => OZMAFS_HTTP_READ_CAPABILITY,
         Operation::OzmaFsPut => OZMAFS_WRITE_CAPABILITY,
-        Operation::OzmaLogAppend => OZMA_LOG_APPEND_CAPABILITY,
+        Operation::OzmaLogAppend | Operation::OzmaLogAppendSequenced | Operation::OzmaLogHead => {
+            OZMA_LOG_APPEND_CAPABILITY
+        }
         Operation::OzmaLogTail | Operation::OzmaLogExport => OZMA_LOG_READ_CAPABILITY,
         Operation::OzmaFsSessionObserve => OZMAFS_SESSION_READ_CAPABILITY,
         Operation::OzmaFsSessionObservePayloads => OZMAFS_SESSION_PAYLOAD_READ_CAPABILITY,
@@ -384,6 +395,14 @@ fn required_capability(operation: Operation) -> &'static str {
         | Operation::OzmaFsSessionRevoke
         | Operation::OzmaFsSessionClose => OZMAFS_SESSION_WRITE_CAPABILITY,
     }
+}
+
+fn locally_grants_operation(allowed: &[Operation], operation: Operation) -> bool {
+    allowed.contains(&operation)
+        || (matches!(
+            operation,
+            Operation::OzmaLogAppendSequenced | Operation::OzmaLogHead
+        ) && allowed.contains(&Operation::OzmaLogAppend))
 }
 
 fn valid_context_field(value: &str) -> bool {
@@ -807,6 +826,8 @@ mod tests {
                 Operation::OzmaFsEntryFeed,
                 Operation::OzmaFsEntrySnapshot,
                 Operation::OzmaLogAppend,
+                Operation::OzmaLogAppendSequenced,
+                Operation::OzmaLogHead,
                 Operation::OzmaLogTail,
                 Operation::OzmaLogExport,
                 Operation::OzmaFsSessionOpen,
@@ -861,6 +882,56 @@ mod tests {
         assert!(!without_local_fs
             .operations
             .contains(&Operation::OzmaFsEntrySnapshot));
+    }
+
+    #[test]
+    fn legacy_append_capability_implies_sequenced_append_and_head_without_read() {
+        let key = SigningKey::from_bytes(&[86; 32]);
+        let digest = [33; 32];
+        let nonce = [34; 32];
+        let mut declaration = manifest();
+        declaration.settings = None;
+        declaration.optional_capabilities = vec![OZMA_LOG_APPEND_CAPABILITY.into()];
+        declaration.log_limits = Some(ozmaos_session_contracts::SessionLogLimits {
+            max_record_bytes: 2048,
+            max_records_per_minute: 40,
+            max_total_bytes_per_minute: 4096,
+        });
+        let envelope =
+            SignedManifestEnvelope::sign_for_development(&declaration, digest, nonce, &key)
+                .unwrap();
+        let local = LocalAppGrantPolicy {
+            app_id: declaration.app_id.clone(),
+            allowed_operations: vec![Operation::Health, Operation::OzmaLogAppend],
+            settings: None,
+        };
+        let mut host = host(false);
+        host.supported.insert(OZMA_LOG_APPEND_CAPABILITY.into());
+        let authorization = authorize_manifest_launch(
+            ManifestLaunchRequest {
+                envelope: &envelope,
+                expected_executable_sha256: digest,
+                expected_nonce: nonce,
+                pinned_signer: &key.verifying_key(),
+                host_capabilities: &host,
+                local_policy: &local,
+                context: context(),
+            },
+            &mut ReplayGuard::with_capacity(2),
+        )
+        .unwrap();
+        assert_eq!(
+            authorization.operations,
+            vec![
+                Operation::Health,
+                Operation::OzmaLogAppend,
+                Operation::OzmaLogAppendSequenced,
+                Operation::OzmaLogHead,
+            ]
+        );
+        assert!(authorization.context.session_log_limits.is_some());
+        assert!(!authorization.operations.contains(&Operation::OzmaLogTail));
+        assert!(!authorization.operations.contains(&Operation::OzmaLogExport));
     }
 
     #[test]

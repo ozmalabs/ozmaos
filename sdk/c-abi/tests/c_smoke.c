@@ -105,6 +105,11 @@ int main(void) {
     assert(OZMA_OPERATION_OZMALOG_APPEND == 20);
     assert(OZMA_OPERATION_OZMALOG_TAIL == 21);
     assert(OZMA_OPERATION_OZMALOG_EXPORT == 22);
+    assert(OZMA_OPERATION_OZMALOG_APPEND_SEQUENCED == 44);
+    assert(OZMA_OPERATION_OZMALOG_APPEND_SEQUENCED ==
+           OZMA_VECTOR_OPERATION_OZMALOG_APPEND_SEQUENCED);
+    assert(OZMA_OPERATION_OZMALOG_HEAD == 45);
+    assert(OZMA_OPERATION_OZMALOG_HEAD == OZMA_VECTOR_OPERATION_OZMALOG_HEAD);
     assert(OZMA_OPERATION_OZMAFS_SESSION_OPEN == 23);
     assert(OZMA_OPERATION_OZMAFS_SESSION_JOIN == 24);
     assert(OZMA_OPERATION_OZMAFS_SESSION_PROPOSE == 25);
@@ -239,17 +244,32 @@ int main(void) {
     ozma_buffer_destroy(response);
     assert(fake.calls == 7 && fake.releases == 7);
 
+    fake.expected_operation = OZMA_OPERATION_OZMALOG_APPEND_SEQUENCED;
+    fake.expected_payload = "{\"expected_previous_sequence\":7,\"payload\":[0,255,10],\"stream\":\"app\"}";
+    assert(ozma_ozmalog_append_sequenced(
+               client, log_stream, sizeof(log_stream) - 1, 7,
+               log_payload, sizeof(log_payload), &response) == OZMA_STATUS_OK);
+    ozma_buffer_destroy(response);
+    assert(fake.calls == 8 && fake.releases == 8);
+
+    fake.expected_operation = OZMA_OPERATION_OZMALOG_HEAD;
+    fake.expected_payload = "{\"stream\":\"app\"}";
+    assert(ozma_ozmalog_head(client, log_stream, sizeof(log_stream) - 1,
+                             &response) == OZMA_STATUS_OK);
+    ozma_buffer_destroy(response);
+    assert(fake.calls == 9 && fake.releases == 9);
+
     static const uint8_t invalid_stream[] = "bad stream";
     assert(ozma_ozmalog_tail(client, invalid_stream, sizeof(invalid_stream) - 1,
                             0, 1, &response) == OZMA_STATUS_INVALID_ARGUMENT);
-    assert(response == NULL && fake.calls == 7);
+    assert(response == NULL && fake.calls == 9);
     assert(ozma_ozmalog_export(client, log_stream, sizeof(log_stream) - 1, 0,
                               0, &response) == OZMA_STATUS_INVALID_ARGUMENT);
-    assert(response == NULL && fake.calls == 7);
+    assert(response == NULL && fake.calls == 9);
     assert(ozma_ozmalog_append(client, log_stream, sizeof(log_stream) - 1,
                               log_payload, OZMA_LOG_MAX_RECORD_BYTES + 1,
                               &response) == OZMA_STATUS_RESOURCE_EXHAUSTED);
-    assert(response == NULL && fake.calls == 7);
+    assert(response == NULL && fake.calls == 9);
 
     fake.expected_operation = 0;
     fake.expected_payload = NULL;
@@ -262,8 +282,8 @@ int main(void) {
                sizeof(request) - 1,
                &response) == OZMA_STATUS_UNAVAILABLE);
     assert(response == NULL);
-    assert(fake.calls == 8);
-    assert(fake.releases == 8);
+    assert(fake.calls == 10);
+    assert(fake.releases == 10);
 
     fake.error_with_response = 0;
     fake.deny = 1;
@@ -274,7 +294,7 @@ int main(void) {
                sizeof(request) - 1,
                &response) == OZMA_STATUS_DENIED);
     assert(response == NULL);
-    assert(fake.calls == 9);
+    assert(fake.calls == 11);
 
     fake.deny = 0;
     fake.empty_response = 1;
@@ -285,7 +305,7 @@ int main(void) {
                sizeof(request) - 1,
                &response) == OZMA_STATUS_PROVIDER_ERROR);
     assert(response == NULL);
-    assert(fake.releases == 9);
+    assert(fake.releases == 11);
 
     assert(ozma_client_exchange_json(client, UINT32_C(999), request,
                                      sizeof(request) - 1, &response) ==
@@ -306,7 +326,7 @@ int main(void) {
                                      request, sizeof(request) - 1,
                                      &response) == OZMA_STATUS_INVALID_JSON);
     assert(response == NULL);
-    assert(fake.releases == 10);
+    assert(fake.releases == 12);
 
     ozma_client_destroy(client);
     return 0;

@@ -58,6 +58,25 @@ int main() {
     }
     assert(state.calls == 1 && state.releases == 1);
 
+    state.expected_operation = OZMA_OPERATION_OZMALOG_APPEND_SEQUENCED;
+    state.expected_request =
+        "{\"expected_previous_sequence\":7,\"payload\":[0,255,10],\"stream\":\"app\"}";
+    {
+        auto receipt = client.ozmalog_append_sequenced("app", 7, event, status);
+        assert(status == OZMA_STATUS_OK);
+        assert(receipt.as_string() == "{\"receipt\":true}");
+    }
+    assert(state.calls == 2 && state.releases == 2);
+
+    state.expected_operation = OZMA_OPERATION_OZMALOG_HEAD;
+    state.expected_request = "{\"stream\":\"app\"}";
+    {
+        auto head = client.ozmalog_head("app", status);
+        assert(status == OZMA_STATUS_OK);
+        assert(head.as_string() == "{\"receipt\":true}");
+    }
+    assert(state.calls == 3 && state.releases == 3);
+
     state.expected_operation = OZMA_OPERATION_OZMALOG_TAIL;
     state.expected_request = "{\"after_sequence\":4,\"limit\":8,\"stream\":\"app\"}";
     {
@@ -65,7 +84,7 @@ int main() {
         assert(status == OZMA_STATUS_OK);
         assert(page.as_string() == "{\"receipt\":true}");
     }
-    assert(state.calls == 2 && state.releases == 2);
+    assert(state.calls == 4 && state.releases == 4);
 
     state.expected_operation = OZMA_OPERATION_OZMALOG_EXPORT;
     state.expected_request = "{\"after_sequence\":4,\"limit\":8,\"stream\":\"app\"}";
@@ -74,7 +93,7 @@ int main() {
         assert(status == OZMA_STATUS_OK);
         assert(exported.as_string() == "{\"receipt\":true}");
     }
-    assert(state.calls == 3 && state.releases == 3);
+    assert(state.calls == 5 && state.releases == 5);
 
     state.expected_operation = OZMA_OPERATION_OZMALOG_TAIL;
     state.status = OZMA_STATUS_DENIED;
@@ -83,5 +102,5 @@ int main() {
         assert(status == OZMA_STATUS_DENIED);
         assert(denied.data() == nullptr && denied.size() == 0);
     }
-    assert(state.calls == 4 && state.releases == 4);
+    assert(state.calls == 6 && state.releases == 6);
 }

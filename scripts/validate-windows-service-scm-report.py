@@ -481,9 +481,22 @@ def validate(report: Any) -> None:
         }
         or logs_case.get("dropped_records") != 3
         or logs_case.get("dropped_bytes") != 15
+        or logs_case.get("sequenced_head_before_append") != {"latest_sequence": 3}
+        or not isinstance(logs_case.get("sequenced_append"), dict)
+        or logs_case["sequenced_append"].get("sequence") != 4
+        or logs_case["sequenced_append"].get("replayed") is not False
+        or logs_case["sequenced_append"].get("digest")
+        != hashlib.sha256(bytes([77])).hexdigest()
+        or not isinstance(logs_case.get("sequenced_restart_replay"), dict)
+        or logs_case["sequenced_restart_replay"].get("sequence") != 4
+        or logs_case["sequenced_restart_replay"].get("replayed") is not True
+        or logs_case["sequenced_restart_replay"].get("digest")
+        != logs_case["sequenced_append"].get("digest")
+        or logs_case.get("sequenced_head_after_restart") != {"latest_sequence": 4}
+        or logs_case.get("stale_sequence_error") != "conflict"
         or not isinstance(logs_case.get("export_sha256"), str)
         or not SHA256_RE.fullmatch(logs_case["export_sha256"])
-        or logs_case.get("records_after_restart") != 3
+        or logs_case.get("records_after_restart") != 4
         or not isinstance(logs_case.get("restart_replay"), dict)
         or logs_case["restart_replay"].get("sequence") != 1
         or logs_case["restart_replay"].get("replayed") is not True
@@ -501,10 +514,10 @@ def validate(report: Any) -> None:
     except (json.JSONDecodeError, TypeError) as error:
         raise ValueError("pipe_windows_logs export must contain valid NDJSON records") from error
     if (
-        len(exported_records) != 3
-        or [record.get("sequence") for record in exported_records] != [1, 2, 3]
+        len(exported_records) != 4
+        or [record.get("sequence") for record in exported_records] != [1, 2, 3, 4]
         or [record.get("payload") for record in exported_records]
-        != [[111, 107, 49], [111, 107, 50], [111, 107, 51]]
+        != [[111, 107, 49], [111, 107, 50], [111, 107, 51], [77]]
         or any(
             record.get("digest")
             != hashlib.sha256(bytes(record["payload"])).hexdigest()

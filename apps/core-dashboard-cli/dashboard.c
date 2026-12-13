@@ -1,6 +1,8 @@
 /* Development terminal dashboard for the existing local C ABI operations. */
 #include "ozmaos_sdk.h"
 
+#include <errno.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -28,6 +30,100 @@ static const uint8_t denied_log_read_request[] =
     "{\"stream\":\"dashboard\",\"after_sequence\":0,\"limit\":16}";
 #endif
 static const uint8_t settings_request[] = "{\"key\":\"dashboard.view\"}";
+
+static int read_latest_log_sequence(ozma_client_t *client,
+                                    const uint8_t *stream, size_t stream_len,
+                                    uint64_t *latest_sequence) {
+    ozma_buffer_t *response = NULL;
+    if (ozma_ozmalog_head(client, stream, stream_len, &response) != OZMA_STATUS_OK ||
+        response == NULL) {
+        ozma_buffer_destroy(response);
+        return 0;
+    }
+    const uint8_t *body = ozma_buffer_data(response);
+    size_t body_len = ozma_buffer_len(response);
+    static const char marker[] = "\"latest_sequence\":";
+    if (body == NULL || body_len == 0 || body_len >= DASHBOARD_RESPONSE_MAX) {
+        ozma_buffer_destroy(response);
+        return 0;
+    }
+    char json[DASHBOARD_RESPONSE_MAX];
+    memcpy(json, body, body_len);
+    json[body_len] = '\0';
+    const char *number = strstr(json, marker);
+    if (number == NULL) {
+        ozma_buffer_destroy(response);
+        return 0;
+    }
+    number += sizeof(marker) - 1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(number, &end, 10);
+    while (end != NULL && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) {
+        ++end;
+    }
+    int valid = errno == 0 && end != NULL && end != number &&
+                (*end == ',' || *end == '}');
+    if (valid) *latest_sequence = (uint64_t)parsed;
+    ozma_buffer_destroy(response);
+    return valid;
+}
+
+#if !defined(_WIN32)
+static int parse_log_sequence(const ozma_buffer_t *response, uint64_t *sequence) {
+    const uint8_t *body = ozma_buffer_data(response);
+    size_t body_len = ozma_buffer_len(response);
+    static const char marker[] = "\"sequence\":";
+    if (body == NULL || body_len == 0 || body_len >= DASHBOARD_RESPONSE_MAX) return 0;
+    char json[DASHBOARD_RESPONSE_MAX];
+    memcpy(json, body, body_len);
+    json[body_len] = '\0';
+    const char *number = strstr(json, marker);
+    if (number == NULL) return 0;
+    number += sizeof(marker) - 1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long parsed = strtoull(number, &end, 10);
+    while (end != NULL && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) ++end;
+    if (errno != 0 || end == NULL || end == number || (*end != ',' && *end != '}')) return 0;
+    *sequence = (uint64_t)parsed;
+    return 1;
+}
+
+static int run_unix_sequenced_log_probe(ozma_client_t *client) {
+    static const uint8_t stream[] = "dashboard";
+    static const uint8_t payload[] = "dashboard-sequenced-log";
+    uint64_t head = 0;
+    if (!read_latest_log_sequence(client, stream, sizeof(stream) - 1, &head)) {
+        puts("log-sequenced-append: unavailable (optional grant)");
+        return 0;
+    }
+    if (head == UINT64_MAX) {
+        fprintf(stderr, "log sequence exhausted\n");
+        return 1;
+    }
+    ozma_buffer_t *response = NULL;
+    ozma_status_t status = ozma_ozmalog_append_sequenced(
+        client, stream, sizeof(stream) - 1, head, payload, sizeof(payload) - 1, &response);
+    if (status == OZMA_STATUS_DENIED || status == OZMA_STATUS_UNAVAILABLE ||
+        status == OZMA_STATUS_UNSUPPORTED_OPERATION) {
+        ozma_buffer_destroy(response);
+        puts("log-sequenced-append: unavailable (optional grant)");
+        return 0;
+    }
+    uint64_t committed_sequence = 0;
+    if (status != OZMA_STATUS_OK || response == NULL ||
+        !parse_log_sequence(response, &committed_sequence) || committed_sequence != head + 1) {
+        fprintf(stderr, "sequenced log append failed with status %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    printf("log-sequenced-append: sequence=%llu replayed=false\n",
+           (unsigned long long)committed_sequence);
+    ozma_buffer_destroy(response);
+    return 0;
+}
+#endif
 
 static int print_response(
     ozma_client_t *client,
@@ -113,8 +209,15 @@ static int run_dashboard(ozma_client_t *client) {
     memset(first_log, 0x41, sizeof(first_log));
     memset(second_log, 0x42, sizeof(second_log));
     static const uint8_t stream[] = "dashboard";
-    ozma_status_t first_status = ozma_ozmalog_append(
-        client, stream, sizeof(stream) - 1, first_log, sizeof(first_log), &response);
+    uint64_t log_head = 0;
+    if (!read_latest_log_sequence(client, stream, sizeof(stream) - 1, &log_head) ||
+        log_head == UINT64_MAX) {
+        fprintf(stderr, "append-authorized log head lookup failed\n");
+        return 1;
+    }
+    ozma_status_t first_status = ozma_ozmalog_append_sequenced(
+        client, stream, sizeof(stream) - 1, log_head,
+        first_log, sizeof(first_log), &response);
     if (first_status != OZMA_STATUS_OK || response == NULL) {
         fprintf(stderr, "first bounded log append failed with status %d\n", (int)first_status);
         ozma_buffer_destroy(response);
@@ -122,8 +225,9 @@ static int run_dashboard(ozma_client_t *client) {
     }
     ozma_buffer_destroy(response);
     response = NULL;
-    ozma_status_t second_status = ozma_ozmalog_append(
-        client, stream, sizeof(stream) - 1, second_log, sizeof(second_log), &response);
+    ozma_status_t second_status = ozma_ozmalog_append_sequenced(
+        client, stream, sizeof(stream) - 1, log_head + 1,
+        second_log, sizeof(second_log), &response);
     if (second_status != OZMA_STATUS_OK || response == NULL) {
         fprintf(stderr, "second bounded log append failed with status %d\n", (int)second_status);
         ozma_buffer_destroy(response);
@@ -158,9 +262,10 @@ static int run_dashboard(ozma_client_t *client) {
     puts("typed-denial: denied");
     return 0;
 #else
-    return print_response(client, OZMA_OPERATION_SETTINGS_GET,
-                          settings_request, sizeof(settings_request) - 1,
-                          "dashboard.view", 1);
+    if (print_response(client, OZMA_OPERATION_SETTINGS_GET,
+                       settings_request, sizeof(settings_request) - 1,
+                       "dashboard.view", 1)) return 1;
+    return run_unix_sequenced_log_probe(client);
 #endif
 }
 

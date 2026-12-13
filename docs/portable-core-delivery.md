@@ -386,6 +386,22 @@ Implement the broker and C ABI contract before changing receipt retention;
 test intentional identical records, exact replay, stale retries, restart, cap
 behavior, and memory/SQLite parity.
 
+The local ABI 1.16 increment implements that migration. Broker operations 44
+and 45 provide sequenced append and append-authorized head lookup. The Core
+memory store and Windows memory/SQLite providers replay only the latest exact
+request per stream, accept a new append only at its current head, and return
+Conflict for stale, future, or mismatched retries. Legacy operation 20 and its
+receipt store remain unchanged; migration preserves existing v1 receipts,
+while sequenced receipts stay bounded beyond the legacy 4,096 cap. The C and
+C++ SDK preserve the caller's expected sequence and payload when reusing a
+request ID. Core tests (590), C ABI tests (25), Windows sequenced-log Wine
+tests (4), Dashboard probes and SCM report-validator tests (47) pass;
+`scripts/check.sh`, Windows GNU test compilation, and the Windows pipe Wine
+smoke pass. The SCM fixture and validator now require head, append, exact
+replay after restart, stale conflict, and exported records. Native SCM
+execution of this new fixture is pending, so this remains local development
+evidence and 2C is still `in_progress`.
+
 Hosted run `49102965887` on `bfeea9e` repeated the full native standard-user
 Windows host suite, service configuration, composed SCM lifecycle and report
 validation on Windows Server 2025 Datacenter build 26100. The retained SCM

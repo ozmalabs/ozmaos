@@ -25,7 +25,7 @@ LOG_RECORDS = [
         "digest": hashlib.sha256(bytes(payload)).hexdigest(),
         "payload": payload,
     }
-    for sequence, payload in enumerate(([111, 107, 49], [111, 107, 50], [111, 107, 51]), 1)
+    for sequence, payload in enumerate(([111, 107, 49], [111, 107, 50], [111, 107, 51], [77]), 1)
 ]
 LOG_NDJSON = "".join(
     json.dumps(record, separators=(",", ":")) + "\n" for record in LOG_RECORDS
@@ -44,6 +44,12 @@ CASES["pipe_windows_logs"] = {
         "digest": hashlib.sha256(bytes([111, 107, 49])).hexdigest(),
         "replayed": False,
     },
+    "sequenced_head_before_append": {"latest_sequence": 3},
+    "sequenced_append": {
+        "sequence": 4,
+        "digest": hashlib.sha256(bytes([77])).hexdigest(),
+        "replayed": False,
+    },
     "quota_errors": {
         "record_size": "resource_exhausted",
         "byte_rate": "resource_exhausted",
@@ -53,12 +59,19 @@ CASES["pipe_windows_logs"] = {
     "dropped_bytes": 15,
     "export_sha256": hashlib.sha256(LOG_NDJSON.encode("utf-8")).hexdigest(),
     "export_ndjson": LOG_NDJSON,
-    "records_after_restart": 3,
+    "records_after_restart": 4,
     "restart_replay": {
         "sequence": 1,
         "digest": hashlib.sha256(bytes([111, 107, 49])).hexdigest(),
         "replayed": True,
     },
+    "sequenced_restart_replay": {
+        "sequence": 4,
+        "digest": hashlib.sha256(bytes([77])).hexdigest(),
+        "replayed": True,
+    },
+    "sequenced_head_after_restart": {"latest_sequence": 4},
+    "stale_sequence_error": "conflict",
 }
 CASES["workload_overlap_lifecycle"] = {
     "status": "passed",
@@ -627,6 +640,21 @@ class WindowsServiceReportTests(unittest.TestCase):
         value["cases"]["pipe_windows_logs"]["restart_replay"]["replayed"] = False
         with self.assertRaisesRegex(ValueError, "SQLite receipt recovery"):
             VALIDATOR.validate(value)
+
+    def test_log_case_requires_sequenced_append_replay_and_head(self) -> None:
+        mutations = (
+            ("sequenced_head_before_append", {"latest_sequence": 2}),
+            ("sequenced_append", {"sequence": 3, "digest": HASH, "replayed": False}),
+            ("sequenced_restart_replay", {"sequence": 4, "digest": HASH, "replayed": True}),
+            ("sequenced_head_after_restart", {"latest_sequence": 3}),
+            ("stale_sequence_error", "resource_exhausted"),
+        )
+        for field, invalid in mutations:
+            with self.subTest(field=field):
+                value = report()
+                value["cases"]["pipe_windows_logs"][field] = invalid
+                with self.assertRaisesRegex(ValueError, "SQLite receipt recovery"):
+                    VALIDATOR.validate(value)
 
     def test_log_case_requires_drop_counts_and_export_digest(self) -> None:
         for field, invalid in (

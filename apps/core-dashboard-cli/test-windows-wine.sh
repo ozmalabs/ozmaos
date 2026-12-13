@@ -40,11 +40,12 @@ import json
 import sys
 
 lines = sys.argv[1].splitlines()
-if len(lines) != 4 or lines[0] != "OzmaOS Core Dashboard (development terminal client)":
+if len(lines) != 7 or lines[0] != "OzmaOS Core Dashboard (development terminal client)":
     raise SystemExit(f"unexpected dashboard output: {lines!r}")
 status = json.loads(lines[1].removeprefix("status: "))
 workload = json.loads(lines[2].removeprefix("dashboard.process: "))
-settings = json.loads(lines[3].removeprefix("dashboard.view: "))
+settings_retry = json.loads(lines[3].removeprefix("settings-retry: "))
+settings = json.loads(lines[4].removeprefix("dashboard.view: "))
 if status != {
     "profile": "org.ozma.indicators/1",
     "generation": 4,
@@ -59,6 +60,12 @@ if (workload.get("desired", {}).get("id") != "dashboard-self" or
     raise SystemExit(f"unexpected workload observation: {workload!r}")
 if settings != {"revision": 1, "value": {"density": "compact"}}:
     raise SystemExit(f"unexpected setting payload: {settings!r}")
+if settings_retry.get("revision") != 1 or len(settings_retry.get("request_id", "")) != 64:
+    raise SystemExit(f"unexpected settings retry receipt: {settings_retry!r}")
+if lines[5] != "log-drop-report: accepted=324 dropped=376 quota=1024":
+    raise SystemExit(f"unexpected log quota report: {lines[5]!r}")
+if lines[6] != "typed-denial: denied":
+    raise SystemExit(f"unexpected typed denial: {lines[6]!r}")
 print("\n".join(lines))
 PY
 echo 'core-dashboard-cli windows named pipe fixture=passed (Wine simulated)'

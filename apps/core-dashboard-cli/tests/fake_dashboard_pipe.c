@@ -200,9 +200,11 @@ int main(int argc, char **argv) {
                   "{\"Ok\":{\"revision\":1,\"value\":{\"density\":\"compact\"}}}", 0, NULL, NULL)) {
         free(pipe_name); return 1;
     }
-    if (serve_one(pipe_name, "ozma_log_append", "dashboard",
+    if (serve_one(pipe_name, "ozma_log_head", "dashboard",
+                  "{\"Ok\":{\"latest_sequence\":0}}", 0, NULL, NULL) ||
+        serve_one(pipe_name, "ozma_log_append_sequenced", "\"expected_previous_sequence\":0",
                   "{\"Ok\":{\"accepted_bytes\":700,\"dropped_bytes\":0,\"quota_bytes\":1024}}", 0, NULL, NULL) ||
-        serve_one(pipe_name, "ozma_log_append", "dashboard",
+        serve_one(pipe_name, "ozma_log_append_sequenced", "\"expected_previous_sequence\":1",
                   "{\"Ok\":{\"accepted_bytes\":324,\"dropped_bytes\":376,\"quota_bytes\":1024}}", 0, NULL, NULL)) {
         free(pipe_name); return 1;
     }

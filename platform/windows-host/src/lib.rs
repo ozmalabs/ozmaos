@@ -445,7 +445,10 @@ impl VerifiedCatalogSessionAuthority for SignedCatalogSessionAuthority {
             .granted_capabilities
             .iter()
             .any(|capability| capability == windows_logs::LOG_READ_CAPABILITY);
-        let log_append_operation = entry.allowed_operations.contains(&20);
+        let log_append_operation = entry
+            .allowed_operations
+            .iter()
+            .any(|operation| matches!(*operation, 20 | 44 | 45));
         let log_read_operation = entry
             .allowed_operations
             .iter()
@@ -483,7 +486,9 @@ impl VerifiedCatalogSessionAuthority for SignedCatalogSessionAuthority {
             allowed_operations: entry
                 .allowed_operations
                 .iter()
-                .filter(|operation| self.log_backend_available || !matches!(operation, 20..=22))
+                .filter(|operation| {
+                    self.log_backend_available || !matches!(operation, 20..=22 | 44..=45)
+                })
                 .copied()
                 .collect(),
             allowed_workload_artifact_digests: entry
@@ -7487,13 +7492,11 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + ItemStoreProvider + C
             payload: payload.clone(),
         }
         .canonical_request(session)?;
+        let granted_operations = session_broker_operations(session);
         let context = AuthorizedRequestContext::authorize(
             session.context.clone(),
             &request,
-            session
-                .allowed_operations
-                .iter()
-                .filter_map(|operation| operation_from_pipe_code(*operation)),
+            granted_operations,
             session.granted_capabilities.iter().cloned(),
         )?;
         Ok((context, request))
@@ -7510,7 +7513,11 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + ItemStoreProvider + C
         }
         if matches!(
             request.1.operation,
-            Operation::OzmaLogAppend | Operation::OzmaLogTail | Operation::OzmaLogExport
+            Operation::OzmaLogAppend
+                | Operation::OzmaLogAppendSequenced
+                | Operation::OzmaLogHead
+                | Operation::OzmaLogTail
+                | Operation::OzmaLogExport
         ) {
             if let Some(backend) = self.windows_logs.as_deref_mut() {
                 let result =
@@ -7652,7 +7659,9 @@ impl PipeRequestFrame {
         session.validate().map_err(|_| PipeBrokerFault::Denied)?;
         let operation =
             operation_from_pipe_code(self.operation).ok_or(PipeBrokerFault::Unsupported)?;
-        if !session.allowed_operations.contains(&self.operation)
+        let operation_granted = session.allowed_operations.contains(&self.operation)
+            || (matches!(self.operation, 44 | 45) && session.allowed_operations.contains(&20));
+        if !operation_granted
             || (matches!(operation, Operation::SettingsGet | Operation::SettingsPut)
                 && !session
                     .granted_capabilities
@@ -7677,10 +7686,14 @@ impl PipeRequestFrame {
                 && !session
                     .granted_capabilities
                     .contains(ozmaos_core_runtime_services::WORKLOAD_STOP_CAPABILITY))
-            || (operation == Operation::OzmaLogAppend
-                && !session
-                    .granted_capabilities
-                    .contains(windows_logs::LOG_APPEND_CAPABILITY))
+            || (matches!(
+                operation,
+                Operation::OzmaLogAppend
+                    | Operation::OzmaLogAppendSequenced
+                    | Operation::OzmaLogHead
+            ) && !session
+                .granted_capabilities
+                .contains(windows_logs::LOG_APPEND_CAPABILITY))
             || (matches!(operation, Operation::OzmaLogTail | Operation::OzmaLogExport)
                 && !session
                     .granted_capabilities
@@ -7697,6 +7710,26 @@ impl PipeRequestFrame {
         request.validate()?;
         Ok(request)
     }
+}
+
+fn session_broker_operations(session: &AuthorizedWindowsSession) -> Vec<Operation> {
+    let mut operations = session
+        .allowed_operations
+        .iter()
+        .filter_map(|operation| operation_from_pipe_code(*operation))
+        .collect::<Vec<_>>();
+    if session.allowed_operations.contains(&20)
+        && session
+            .granted_capabilities
+            .contains(windows_logs::LOG_APPEND_CAPABILITY)
+    {
+        for operation in [Operation::OzmaLogAppendSequenced, Operation::OzmaLogHead] {
+            if !operations.contains(&operation) {
+                operations.push(operation);
+            }
+        }
+    }
+    operations
 }
 
 fn operation_from_pipe_code(code: u32) -> Option<Operation> {
@@ -7738,6 +7771,8 @@ fn operation_from_pipe_code(code: u32) -> Option<Operation> {
         35 => Operation::OzmaFsEntryLookup,
         36 => Operation::OzmaFsEntryFeed,
         37 => Operation::OzmaFsEntrySnapshot,
+        44 => Operation::OzmaLogAppendSequenced,
+        45 => Operation::OzmaLogHead,
         _ => return None,
     })
 }
@@ -7839,6 +7874,51 @@ mod broker_contract_bridge_tests {
     }
 
     #[test]
+    fn legacy_append_catalog_grant_authorizes_sequenced_append_and_head_only() {
+        let mut session = authorized(false, &[20]);
+        session
+            .granted_capabilities
+            .insert(windows_logs::LOG_APPEND_CAPABILITY.to_owned());
+        session.context.session_log_limits = Some(ozmaos_session_contracts::SessionLogLimits {
+            max_record_bytes: 4096,
+            max_records_per_minute: 10,
+            max_total_bytes_per_minute: 8192,
+        });
+
+        for (code, expected_operation, payload) in [
+            (
+                44,
+                Operation::OzmaLogAppendSequenced,
+                json!({
+                    "stream":"events",
+                    "expected_previous_sequence":0,
+                    "payload":[1,2]
+                }),
+            ),
+            (45, Operation::OzmaLogHead, json!({"stream":"events"})),
+        ] {
+            let frame = PipeRequestFrame {
+                request_id: "f".repeat(64),
+                operation: code,
+                payload,
+            };
+            assert_eq!(
+                frame.canonical_request(&session).unwrap().operation,
+                expected_operation
+            );
+        }
+        let log_read = PipeRequestFrame {
+            request_id: "g".repeat(64),
+            operation: 21,
+            payload: json!({"stream":"events","after_sequence":0,"limit":4}),
+        };
+        assert_eq!(
+            log_read.canonical_request(&session),
+            Err(PipeBrokerFault::Denied)
+        );
+    }
+
+    #[test]
     fn canonical_request_conversion_maps_other_core_operation_and_rejects_unknown_code() {
         let session = authorized(false, &[31]);
         let frame = PipeRequestFrame {
@@ -7934,6 +8014,8 @@ enum PipeOperation {
     OzmaFsEntryFeed,
     OzmaFsEntrySnapshot,
     OzmaLogAppend,
+    OzmaLogAppendSequenced,
+    OzmaLogHead,
     OzmaLogTail,
     OzmaLogExport,
     OzmaFsSessionOpen,
@@ -7970,6 +8052,8 @@ impl PipeOperation {
             Self::OzmaFsResidencyRead => 18,
             Self::OzmaFsResidencyRelease => 19,
             Self::OzmaLogAppend => 20,
+            Self::OzmaLogAppendSequenced => 44,
+            Self::OzmaLogHead => 45,
             Self::OzmaLogTail => 21,
             Self::OzmaLogExport => 22,
             Self::OzmaFsSessionOpen => 23,

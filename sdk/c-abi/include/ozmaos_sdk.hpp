@@ -161,6 +161,26 @@ public:
         return response(buffer);
     }
 
+    response ozmalog_append_sequenced(const std::string &stream,
+                                      std::uint64_t expected_previous_sequence,
+                                      const log_bytes &payload,
+                                      ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmalog_append_sequenced(
+            client_, reinterpret_cast<const std::uint8_t *>(stream.data()), stream.size(),
+            expected_previous_sequence, payload.data(), payload.size(), &buffer);
+        return response(buffer);
+    }
+
+    response ozmalog_head(const std::string &stream,
+                          ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmalog_head(
+            client_, reinterpret_cast<const std::uint8_t *>(stream.data()), stream.size(),
+            &buffer);
+        return response(buffer);
+    }
+
     response ozmalog_tail(const std::string &stream, std::uint64_t after_sequence,
                           std::uint32_t limit, ozma_status_t &status) const noexcept {
         ozma_buffer_t *buffer = nullptr;

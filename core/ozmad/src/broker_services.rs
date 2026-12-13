@@ -314,6 +314,20 @@ struct LogAppendRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct LogAppendSequencedRequest {
+    stream: String,
+    expected_previous_sequence: u64,
+    payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogHeadRequest {
+    stream: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LogTailRequest {
     stream: String,
     after_sequence: u64,
@@ -1410,6 +1424,38 @@ where
                     .append(&owner, &stream, &request.request_id, &body.payload)
                     .map_err(map_log_append_error)?;
                 serde_json::to_value(receipt).map_err(|_| BrokerFault::Unavailable)
+            }
+            Operation::OzmaLogAppendSequenced => {
+                let body: LogAppendSequencedRequest = parse_payload(request)?;
+                if body.payload.len() > MAX_BROKER_LOG_RECORD_BYTES {
+                    return Err(BrokerFault::ResourceExhausted);
+                }
+                let owner = self.settings_policy.owner_for_item_store(context)?;
+                let caller = self.settings_policy.caller_for_item_store(context)?;
+                let stream = scoped_log_stream(&caller, &body.stream)?;
+                let store = self
+                    .log_store
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Unavailable)?;
+                let receipt = store
+                    .append_sequenced(
+                        &owner,
+                        &stream,
+                        &request.request_id,
+                        body.expected_previous_sequence,
+                        &body.payload,
+                    )
+                    .map_err(map_log_append_error)?;
+                serde_json::to_value(receipt).map_err(|_| BrokerFault::Unavailable)
+            }
+            Operation::OzmaLogHead => {
+                let body: LogHeadRequest = parse_payload(request)?;
+                let owner = self.settings_policy.owner_for_item_store(context)?;
+                let caller = self.settings_policy.caller_for_item_store(context)?;
+                let stream = scoped_log_stream(&caller, &body.stream)?;
+                let store = self.log_store.as_deref().ok_or(BrokerFault::Unavailable)?;
+                let latest_sequence = store.append_head(&owner, &stream).map_err(map_log_error)?;
+                Ok(serde_json::json!({"latest_sequence":latest_sequence}))
             }
             Operation::OzmaLogTail => {
                 let body: LogTailRequest = parse_payload(request)?;
@@ -4453,6 +4499,8 @@ mod tests {
                 app_a,
                 vec![
                     Operation::OzmaLogAppend,
+                    Operation::OzmaLogAppendSequenced,
+                    Operation::OzmaLogHead,
                     Operation::OzmaLogTail,
                     Operation::OzmaLogExport,
                 ],
@@ -4481,13 +4529,68 @@ mod tests {
             "conflict"
         );
 
+        let head = request(
+            "log-head",
+            Operation::OzmaLogHead,
+            json!({"stream":"events"}),
+        );
+        assert_eq!(
+            rpc(&mut sessions, &mut handler, &head)["result"]["Ok"]["latest_sequence"],
+            1
+        );
+        let sequenced = request(
+            "sequenced-log-1",
+            Operation::OzmaLogAppendSequenced,
+            json!({
+                "stream":"events",
+                "expected_previous_sequence":1,
+                "payload":[123,34,111,107,34,58,116,114,117,101,125]
+            }),
+        );
+        let sequenced_first = rpc(&mut sessions, &mut handler, &sequenced);
+        assert_eq!(sequenced_first["result"]["Ok"]["sequence"], 2);
+        assert_eq!(sequenced_first["result"]["Ok"]["replayed"], false);
+        let sequenced_replay = rpc(&mut sessions, &mut handler, &sequenced);
+        assert_eq!(sequenced_replay["result"]["Ok"]["sequence"], 2);
+        assert_eq!(sequenced_replay["result"]["Ok"]["replayed"], true);
+        let identical_next = request(
+            "sequenced-log-2",
+            Operation::OzmaLogAppendSequenced,
+            json!({
+                "stream":"events",
+                "expected_previous_sequence":2,
+                "payload":[123,34,111,107,34,58,116,114,117,101,125]
+            }),
+        );
+        assert_eq!(
+            rpc(&mut sessions, &mut handler, &identical_next)["result"]["Ok"]["sequence"],
+            3
+        );
+        let stale = request(
+            "sequenced-log-stale",
+            Operation::OzmaLogAppendSequenced,
+            json!({
+                "stream":"events",
+                "expected_previous_sequence":1,
+                "payload":[123,34,111,107,34,58,116,114,117,101,125]
+            }),
+        );
+        assert_eq!(
+            rpc(&mut sessions, &mut handler, &stale)["result"]["Err"],
+            "conflict"
+        );
+        assert_eq!(
+            rpc(&mut sessions, &mut handler, &head)["result"]["Ok"]["latest_sequence"],
+            3
+        );
+
         let tail = request(
             "log-tail",
             Operation::OzmaLogTail,
             json!({"stream":"events","after_sequence":0,"limit":4}),
         );
         let tail = rpc(&mut sessions, &mut handler, &tail);
-        assert_eq!(tail["result"]["Ok"]["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(tail["result"]["Ok"]["entries"].as_array().unwrap().len(), 3);
         assert_eq!(tail["result"]["Ok"]["entries"][0]["sequence"], 1);
 
         let export = request(
@@ -4496,7 +4599,7 @@ mod tests {
             json!({"stream":"events","after_sequence":0,"limit":4}),
         );
         let export = rpc(&mut sessions, &mut handler, &export);
-        assert_eq!(export["result"]["Ok"]["records"], 1);
+        assert_eq!(export["result"]["Ok"]["records"], 3);
         let exported_bytes = export["result"]["Ok"]["ndjson"]
             .as_str()
             .unwrap()

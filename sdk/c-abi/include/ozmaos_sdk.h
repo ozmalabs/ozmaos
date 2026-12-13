@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define OZMA_SDK_ABI_VERSION UINT32_C(0x0001000f)
+#define OZMA_SDK_ABI_VERSION UINT32_C(0x00010010)
 #define OZMA_LOG_MAX_STREAM_BYTES 128
 #define OZMA_LOG_MAX_RECORD_BYTES 8192
 #define OZMA_LOG_MAX_PAGE 16
@@ -119,7 +119,9 @@ typedef enum ozma_operation {
     OZMA_OPERATION_OZMAFS_HTTP_SEARCH = 34,
     OZMA_OPERATION_OZMAFS_ENTRY_LOOKUP = 35,
     OZMA_OPERATION_OZMAFS_ENTRY_FEED = 36,
-    OZMA_OPERATION_OZMAFS_ENTRY_SNAPSHOT = 37
+    OZMA_OPERATION_OZMAFS_ENTRY_SNAPSHOT = 37,
+    OZMA_OPERATION_OZMALOG_APPEND_SEQUENCED = 44,
+    OZMA_OPERATION_OZMALOG_HEAD = 45
 } ozma_operation_t;
 
 /*
@@ -207,6 +209,20 @@ ozma_status_t ozma_ozmalog_append(
     ozma_client_t *client,
     const uint8_t *stream, size_t stream_len,
     const uint8_t *payload, size_t payload_len,
+    ozma_buffer_t **out_response);
+/* Sequenced v2 append and append-authorized stream head query (ABI 1.16).
+ * Persist and reuse the expected sequence and payload for an ambiguous retry.
+ * Querying head and resubmitting at the new head is a new append, not recovery
+ * of the pending request. */
+ozma_status_t ozma_ozmalog_append_sequenced(
+    ozma_client_t *client,
+    const uint8_t *stream, size_t stream_len,
+    uint64_t expected_previous_sequence,
+    const uint8_t *payload, size_t payload_len,
+    ozma_buffer_t **out_response);
+ozma_status_t ozma_ozmalog_head(
+    ozma_client_t *client,
+    const uint8_t *stream, size_t stream_len,
     ozma_buffer_t **out_response);
 ozma_status_t ozma_ozmalog_tail(
     ozma_client_t *client,

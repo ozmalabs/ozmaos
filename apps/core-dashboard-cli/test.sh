@@ -21,10 +21,12 @@ import json
 import os
 
 lines = os.environ["DASHBOARD_OUTPUT"].splitlines()
-if len(lines) != 3 or lines[0] != "OzmaOS Core Dashboard (development terminal client)":
+if len(lines) != 4 or lines[0] != "OzmaOS Core Dashboard (development terminal client)":
     raise SystemExit(f"unexpected dashboard output: {lines!r}")
 status = json.loads(lines[1].removeprefix("status: "))
 settings = json.loads(lines[2].removeprefix("dashboard.view: "))
+if lines[3] != "log-sequenced-append: sequence=1 replayed=false":
+    raise SystemExit(f"unexpected sequenced log result: {lines[3]!r}")
 if status != {
     "profile": "org.ozma.indicators/1",
     "generation": 4,

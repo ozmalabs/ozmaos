@@ -123,6 +123,28 @@ pub trait WindowsLogBackend: Send {
         session_limits: SessionLogLimits,
     ) -> Result<WindowsLogReceipt, PipeBrokerFault>;
 
+    fn append_sequenced(
+        &mut self,
+        _owner: &str,
+        _app_instance: &str,
+        _stream: &str,
+        _request_id: &str,
+        _expected_previous_sequence: u64,
+        _payload: &[u8],
+        _session_limits: SessionLogLimits,
+    ) -> Result<WindowsLogReceipt, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unsupported)
+    }
+
+    fn append_head(
+        &mut self,
+        _owner: &str,
+        _app_instance: &str,
+        _stream: &str,
+    ) -> Result<u64, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unsupported)
+    }
+
     fn tail(
         &mut self,
         owner: &str,
@@ -197,6 +219,14 @@ struct StoredReceipt {
     receipt: WindowsLogReceipt,
 }
 
+#[derive(Debug, Clone)]
+struct StoredSequencedReceipt {
+    request_id: String,
+    expected_previous_sequence: u64,
+    fingerprint: [u8; 32],
+    receipt: WindowsLogReceipt,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct DropCounts {
     records: u64,
@@ -223,6 +253,7 @@ pub struct MemoryWindowsLogBackend {
     limits: WindowsLogLimits,
     streams: BTreeMap<StreamKey, StreamState>,
     receipts: BTreeMap<(StreamKey, String), StoredReceipt>,
+    sequenced_receipts: BTreeMap<StreamKey, StoredSequencedReceipt>,
     rate: BTreeMap<AppKey, VecDeque<RateEntry>>,
     dropped: BTreeMap<AppKey, DropCounts>,
     stored_bytes: usize,
@@ -251,6 +282,7 @@ impl MemoryWindowsLogBackend {
             limits,
             streams: BTreeMap::new(),
             receipts: BTreeMap::new(),
+            sequenced_receipts: BTreeMap::new(),
             rate: BTreeMap::new(),
             dropped: BTreeMap::new(),
             stored_bytes: 0,
@@ -416,6 +448,175 @@ impl WindowsLogBackend for MemoryWindowsLogBackend {
         Ok(receipt)
     }
 
+    fn append_sequenced(
+        &mut self,
+        owner: &str,
+        app_instance: &str,
+        stream: &str,
+        request_id: &str,
+        expected_previous_sequence: u64,
+        payload: &[u8],
+        session_limits: SessionLogLimits,
+    ) -> Result<WindowsLogReceipt, PipeBrokerFault> {
+        validate_scope(owner, app_instance, stream)?;
+        validate_scope(request_id, "request", "id")?;
+        session_limits
+            .validate_contract()
+            .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+        let limits = session_limits.intersect(SessionLogLimits {
+            max_record_bytes: self.limits.max_record_bytes,
+            max_records_per_minute: self.limits.max_records_per_minute,
+            max_total_bytes_per_minute: self.limits.max_bytes_per_minute,
+        });
+        let app = AppKey(owner.to_owned(), app_instance.to_owned());
+        let stream_key = StreamKey(owner.to_owned(), app_instance.to_owned(), stream.to_owned());
+        let current_sequence = self
+            .streams
+            .get(&stream_key)
+            .map(|state| state.next_sequence.saturating_sub(1))
+            .unwrap_or(0);
+        let fingerprint = sequenced_append_fingerprint(
+            &stream_key,
+            request_id,
+            expected_previous_sequence,
+            payload,
+        );
+        if expected_previous_sequence < current_sequence {
+            let is_latest_retry =
+                expected_previous_sequence.checked_add(1) == Some(current_sequence);
+            let Some(stored) = self.sequenced_receipts.get(&stream_key) else {
+                return Err(PipeBrokerFault::Conflict);
+            };
+            if is_latest_retry
+                && stored.expected_previous_sequence == expected_previous_sequence
+                && stored.request_id == request_id
+                && stored.fingerprint == fingerprint
+            {
+                let mut receipt = stored.receipt.clone();
+                receipt.replayed = true;
+                return Ok(receipt);
+            }
+            return Err(PipeBrokerFault::Conflict);
+        }
+        if expected_previous_sequence > current_sequence
+            || self
+                .sequenced_receipts
+                .get(&stream_key)
+                .is_some_and(|stored| stored.request_id == request_id)
+        {
+            return Err(PipeBrokerFault::Conflict);
+        }
+
+        self.ensure_app_scope(&app)?;
+        if payload.len() > limits.max_record_bytes {
+            self.mark_dropped(&app, payload.len());
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        let now = Instant::now();
+        self.prune_rate(&app, now);
+        let events = self.rate.get(&app).expect("scope registered above");
+        let used_bytes: usize = events.iter().map(|entry| entry.bytes).sum();
+        if events.len() >= limits.max_records_per_minute
+            || used_bytes.saturating_add(payload.len()) > limits.max_total_bytes_per_minute
+        {
+            self.mark_dropped(&app, payload.len());
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        if !self.streams.contains_key(&stream_key) && self.streams.len() >= MAX_LOG_STREAMS {
+            self.mark_dropped(&app, payload.len());
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        let digest: [u8; 32] = Sha256::digest(payload).into();
+        let evicted_bytes = self
+            .streams
+            .get(&stream_key)
+            .map(|state| {
+                let evict_count = state
+                    .records
+                    .len()
+                    .saturating_add(1)
+                    .saturating_sub(self.limits.retention_per_stream);
+                state
+                    .records
+                    .iter()
+                    .take(evict_count)
+                    .map(|record| record.payload.len())
+                    .sum::<usize>()
+            })
+            .unwrap_or(0);
+        let projected_stored_bytes = self
+            .stored_bytes
+            .saturating_sub(evicted_bytes)
+            .saturating_add(payload.len());
+        if projected_stored_bytes > MAX_LOG_STORED_BYTES {
+            self.mark_dropped(&app, payload.len());
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        let state = self
+            .streams
+            .entry(stream_key.clone())
+            .or_insert_with(|| StreamState {
+                next_sequence: 1,
+                first_available_sequence: 1,
+                records: VecDeque::new(),
+            });
+        let sequence = state.next_sequence;
+        state.next_sequence = sequence
+            .checked_add(1)
+            .ok_or(PipeBrokerFault::ResourceExhausted)?;
+        state.records.push_back(WindowsLogRecord {
+            sequence,
+            digest: hex(&digest),
+            payload: payload.to_vec(),
+        });
+        while state.records.len() > self.limits.retention_per_stream {
+            state.records.pop_front();
+        }
+        state.first_available_sequence = state
+            .records
+            .front()
+            .map(|entry| entry.sequence)
+            .unwrap_or(state.next_sequence);
+        self.rate
+            .get_mut(&app)
+            .expect("scope registered above")
+            .push_back(RateEntry {
+                at: now,
+                bytes: payload.len(),
+            });
+        self.stored_bytes = projected_stored_bytes;
+        let receipt = WindowsLogReceipt {
+            sequence,
+            digest: hex(&digest),
+            replayed: false,
+        };
+        self.sequenced_receipts.insert(
+            stream_key,
+            StoredSequencedReceipt {
+                request_id: request_id.to_owned(),
+                expected_previous_sequence,
+                fingerprint,
+                receipt: receipt.clone(),
+            },
+        );
+        Ok(receipt)
+    }
+
+    fn append_head(
+        &mut self,
+        owner: &str,
+        app_instance: &str,
+        stream: &str,
+    ) -> Result<u64, PipeBrokerFault> {
+        validate_scope(owner, app_instance, stream)?;
+        let key = StreamKey(owner.to_owned(), app_instance.to_owned(), stream.to_owned());
+        Ok(self
+            .streams
+            .get(&key)
+            .map(|state| state.next_sequence.saturating_sub(1))
+            .unwrap_or(0))
+    }
+
     fn tail(
         &mut self,
         owner: &str,
@@ -521,6 +722,20 @@ struct AppendRequest {
     payload: Vec<u8>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendSequencedRequest {
+    stream: String,
+    expected_previous_sequence: u64,
+    payload: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeadRequest {
+    stream: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadRequest {
@@ -557,6 +772,31 @@ pub fn dispatch_windows_log<B: WindowsLogBackend + ?Sized>(
                     .ok_or(PipeBrokerFault::Denied)?,
             )?;
             serde_json::to_value(receipt).map_err(|_| PipeBrokerFault::Unavailable)
+        }
+        Operation::OzmaLogAppendSequenced => {
+            let body: AppendSequencedRequest = serde_json::from_value(request.payload.0.clone())
+                .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+            let stream = scoped_stream(app_instance, &body.stream)?;
+            let receipt = backend.append_sequenced(
+                owner,
+                app_instance,
+                &stream,
+                &request.request_id,
+                body.expected_previous_sequence,
+                &body.payload,
+                context
+                    .session()
+                    .session_log_limits
+                    .ok_or(PipeBrokerFault::Denied)?,
+            )?;
+            serde_json::to_value(receipt).map_err(|_| PipeBrokerFault::Unavailable)
+        }
+        Operation::OzmaLogHead => {
+            let body: HeadRequest = serde_json::from_value(request.payload.0.clone())
+                .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+            let stream = scoped_stream(app_instance, &body.stream)?;
+            let latest_sequence = backend.append_head(owner, app_instance, &stream)?;
+            Ok(serde_json::json!({"latest_sequence":latest_sequence}))
         }
         Operation::OzmaLogTail | Operation::OzmaLogExport => {
             let body: ReadRequest = serde_json::from_value(request.payload.0.clone())
@@ -604,7 +844,9 @@ pub(super) fn authorize_windows_log_request(
 ) -> Result<(), PipeBrokerFault> {
     context.authorize_request(request)?;
     let required_capability = match request.operation {
-        Operation::OzmaLogAppend => LOG_APPEND_CAPABILITY,
+        Operation::OzmaLogAppend | Operation::OzmaLogAppendSequenced | Operation::OzmaLogHead => {
+            LOG_APPEND_CAPABILITY
+        }
         Operation::OzmaLogTail | Operation::OzmaLogExport => LOG_READ_CAPABILITY,
         _ => return Err(PipeBrokerFault::Unsupported),
     };
@@ -676,6 +918,29 @@ fn append_fingerprint(stream: &StreamKey, request_id: &str, payload: &[u8]) -> [
     digest.finalize().into()
 }
 
+fn sequenced_append_fingerprint(
+    stream: &StreamKey,
+    request_id: &str,
+    expected_previous_sequence: u64,
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"ozmaos-windows-log-append-sequenced-v1\0");
+    for part in [
+        stream.0.as_str(),
+        stream.1.as_str(),
+        stream.2.as_str(),
+        request_id,
+    ] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    digest.update(expected_previous_sequence.to_be_bytes());
+    digest.update((payload.len() as u64).to_be_bytes());
+    digest.update(payload);
+    digest.finalize().into()
+}
+
 fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
@@ -699,6 +964,8 @@ mod tests {
     use std::sync::Arc;
 
     const APPEND_GRANT: u32 = 20;
+    const SEQUENCED_APPEND_GRANT: u32 = 44;
+    const HEAD_GRANT: u32 = 45;
     const TAIL_GRANT: u32 = 21;
     const EXPORT_GRANT: u32 = 22;
 
@@ -990,6 +1257,106 @@ mod tests {
     }
 
     #[test]
+    fn sequenced_appends_replay_latest_reject_stale_and_accept_identical_events() {
+        let mut provider = MemoryWindowsLogBackend::default();
+        assert_eq!(provider.append_head("owner-a", "app-a", "stream-a"), Ok(0));
+        let first = provider
+            .append_sequenced(
+                "owner-a",
+                "app-a",
+                "stream-a",
+                "request-0",
+                0,
+                b"same payload",
+                default_app_log_limits(),
+            )
+            .unwrap();
+        assert_eq!(first.sequence, 1);
+        let replay = provider
+            .append_sequenced(
+                "owner-a",
+                "app-a",
+                "stream-a",
+                "request-0",
+                0,
+                b"same payload",
+                default_app_log_limits(),
+            )
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.sequence, 1);
+
+        let second = provider
+            .append_sequenced(
+                "owner-a",
+                "app-a",
+                "stream-a",
+                "request-1",
+                1,
+                b"same payload",
+                default_app_log_limits(),
+            )
+            .unwrap();
+        assert_eq!(second.sequence, 2);
+        assert!(!second.replayed);
+        assert_eq!(provider.append_head("owner-a", "app-a", "stream-a"), Ok(2));
+        for (request_id, expected, payload) in [
+            ("request-0", 0, b"same payload".as_slice()),
+            ("request-1", 1, b"changed payload".as_slice()),
+            ("future", 4, b"same payload".as_slice()),
+        ] {
+            assert_eq!(
+                provider.append_sequenced(
+                    "owner-a",
+                    "app-a",
+                    "stream-a",
+                    request_id,
+                    expected,
+                    payload,
+                    default_app_log_limits(),
+                ),
+                Err(PipeBrokerFault::Conflict)
+            );
+        }
+    }
+
+    #[test]
+    fn sequenced_appends_keep_one_receipt_per_stream_beyond_legacy_cap() {
+        let mut provider = MemoryWindowsLogBackend::default();
+        for expected in 0..(MAX_LOG_RECEIPTS as u64 + 2) {
+            if let Some(events) = provider
+                .rate
+                .get_mut(&AppKey("owner-a".into(), "app-a".into()))
+            {
+                events.clear();
+            }
+            let receipt = provider
+                .append_sequenced(
+                    "owner-a",
+                    "app-a",
+                    "stream-a",
+                    &format!("request-{expected}"),
+                    expected,
+                    b"repeat",
+                    default_app_log_limits(),
+                )
+                .unwrap();
+            assert_eq!(receipt.sequence, expected + 1);
+        }
+        let key = StreamKey("owner-a".into(), "app-a".into(), "stream-a".into());
+        assert!(provider.receipts.is_empty());
+        assert_eq!(provider.sequenced_receipts.len(), 1);
+        assert_eq!(
+            provider.append_head("owner-a", "app-a", "stream-a"),
+            Ok(4098)
+        );
+        assert_eq!(
+            provider.streams[&key].records.len(),
+            MAX_LOG_RETENTION_PER_STREAM
+        );
+    }
+
+    #[test]
     fn maximum_record_fits_tail_and_export_inside_full_pipe_envelope() {
         let session = session(
             &[APPEND_GRANT, TAIL_GRANT, EXPORT_GRANT],
@@ -1264,7 +1631,13 @@ mod tests {
     #[test]
     fn core_runtime_bridge_routes_all_log_operations_and_keeps_absent_route_unavailable() {
         let authorized = session(
-            &[APPEND_GRANT, TAIL_GRANT, EXPORT_GRANT],
+            &[
+                APPEND_GRANT,
+                SEQUENCED_APPEND_GRANT,
+                HEAD_GRANT,
+                TAIL_GRANT,
+                EXPORT_GRANT,
+            ],
             &[LOG_APPEND_CAPABILITY, LOG_READ_CAPABILITY],
         );
         let mut bridge = new_bridge().with_windows_log_backend(MemoryWindowsLogBackend::default());
@@ -1300,6 +1673,65 @@ mod tests {
         assert_eq!(export["stream"], "stderr");
         assert_eq!(export["records"], 1);
         assert!(!export["sha256"].as_str().unwrap().is_empty());
+
+        let append_only = session(&[APPEND_GRANT], &[LOG_APPEND_CAPABILITY]);
+        let head = bridge_call(
+            &mut bridge,
+            &append_only,
+            HEAD_GRANT,
+            &id(15),
+            json!({"stream":"stderr"}),
+        )
+        .unwrap();
+        assert_eq!(head["latest_sequence"], 1);
+        let second = bridge_call(
+            &mut bridge,
+            &append_only,
+            SEQUENCED_APPEND_GRANT,
+            &id(16),
+            json!({"stream":"stderr","expected_previous_sequence":1,"payload":[111,107]}),
+        )
+        .unwrap();
+        assert_eq!(second["sequence"], 2);
+        let second_replay = bridge_call(
+            &mut bridge,
+            &append_only,
+            SEQUENCED_APPEND_GRANT,
+            &id(16),
+            json!({"stream":"stderr","expected_previous_sequence":1,"payload":[111,107]}),
+        )
+        .unwrap();
+        assert_eq!(second_replay["sequence"], 2);
+        assert_eq!(second_replay["replayed"], true);
+        let third = bridge_call(
+            &mut bridge,
+            &append_only,
+            SEQUENCED_APPEND_GRANT,
+            &id(17),
+            json!({"stream":"stderr","expected_previous_sequence":2,"payload":[111,107]}),
+        )
+        .unwrap();
+        assert_eq!(third["sequence"], 3);
+        assert_ne!(second["sequence"], third["sequence"]);
+        assert_eq!(
+            bridge_call(
+                &mut bridge,
+                &append_only,
+                SEQUENCED_APPEND_GRANT,
+                &id(18),
+                json!({"stream":"stderr","expected_previous_sequence":1,"payload":[111,107]}),
+            ),
+            Err(PipeBrokerFault::Conflict)
+        );
+        let latest_head = bridge_call(
+            &mut bridge,
+            &append_only,
+            HEAD_GRANT,
+            &id(19),
+            json!({"stream":"stderr"}),
+        )
+        .unwrap();
+        assert_eq!(latest_head["latest_sequence"], 3);
 
         let missing_capability = session(&[APPEND_GRANT], &[]);
         let calls = Arc::new(AtomicUsize::new(0));

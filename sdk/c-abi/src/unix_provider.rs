@@ -73,6 +73,8 @@ enum Operation {
     OzmaFsEntryLookup,
     OzmaFsEntryFeed,
     OzmaFsEntrySnapshot,
+    OzmaLogAppendSequenced,
+    OzmaLogHead,
 }
 
 #[derive(Serialize)]
@@ -498,6 +500,8 @@ fn operation_from_code(code: u32) -> Option<Operation> {
         35 => Some(Operation::OzmaFsEntryLookup),
         36 => Some(Operation::OzmaFsEntryFeed),
         37 => Some(Operation::OzmaFsEntrySnapshot),
+        44 => Some(Operation::OzmaLogAppendSequenced),
+        45 => Some(Operation::OzmaLogHead),
         _ => None,
     }
 }
@@ -686,6 +690,33 @@ mod tests {
             serde_json::to_string(&operation_from_code(22).unwrap()).unwrap(),
             "\"ozma_log_export\""
         );
+        assert_eq!(
+            serde_json::to_string(&operation_from_code(44).unwrap()).unwrap(),
+            "\"ozma_log_append_sequenced\""
+        );
+        assert_eq!(
+            serde_json::to_string(&operation_from_code(45).unwrap()).unwrap(),
+            "\"ozma_log_head\""
+        );
+        let first = stable_request_id(
+            Operation::OzmaLogAppendSequenced,
+            &serde_json::json!({
+                "stream":"events",
+                "expected_previous_sequence":0,
+                "payload":[1,2,3]
+            }),
+        )
+        .unwrap();
+        let next = stable_request_id(
+            Operation::OzmaLogAppendSequenced,
+            &serde_json::json!({
+                "stream":"events",
+                "expected_previous_sequence":1,
+                "payload":[1,2,3]
+            }),
+        )
+        .unwrap();
+        assert_ne!(first, next);
         assert!(matches!(
             operation_from_code(23),
             Some(Operation::OzmaFsSessionOpen)
@@ -854,6 +885,112 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(response).unwrap(),
             json!({"value":"dark"})
+        );
+        unsafe {
+            crate::ozma_buffer_destroy(output);
+            ozma_client_destroy(client);
+            ozma_unix_provider_destroy(provider);
+        }
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unix_sequenced_log_routes_include_sequence_in_id_and_replay_exact_retry() {
+        let (path, dir) = temp_socket("sequenced-log");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let sequenced_payload = json!({
+                "stream":"events",
+                "expected_previous_sequence":7,
+                "payload":[1,2,3]
+            });
+            let (mut lost, _) = listener.accept().unwrap();
+            let first = read_frame(&mut lost);
+            assert_eq!(first["operation"], "ozma_log_append_sequenced");
+            assert_eq!(first["payload"], sequenced_payload);
+            let first_id = first["request_id"].as_str().unwrap().to_owned();
+            assert_eq!(
+                first_id,
+                stable_request_id(Operation::OzmaLogAppendSequenced, &sequenced_payload).unwrap()
+            );
+            drop(lost); // ambiguous/lost reply after the request was received
+
+            let (mut retry, _) = listener.accept().unwrap();
+            let replay = read_frame(&mut retry);
+            assert_eq!(replay["operation"], "ozma_log_append_sequenced");
+            assert_eq!(replay["payload"], sequenced_payload);
+            assert_eq!(replay["request_id"], first_id);
+            respond(
+                &mut retry,
+                &replay,
+                json!({"Ok":{"sequence":8,"digest":"event","replayed":true}}),
+            );
+
+            let (mut head, _) = listener.accept().unwrap();
+            let request = read_frame(&mut head);
+            let head_payload = json!({"stream":"events"});
+            assert_eq!(request["operation"], "ozma_log_head");
+            assert_eq!(request["payload"], head_payload);
+            assert_eq!(
+                request["request_id"],
+                stable_request_id(Operation::OzmaLogHead, &head_payload).unwrap()
+            );
+            respond(&mut head, &request, json!({"Ok":{"latest_sequence":8}}));
+        });
+
+        let provider = create(&path, 500);
+        let client = client(provider);
+        let append = br#"{"stream":"events","expected_previous_sequence":7,"payload":[1,2,3]}"#;
+        let mut output = ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                ozma_client_exchange_json(client, 44, append.as_ptr(), append.len(), &mut output)
+            },
+            OzmaStatus::Unavailable
+        );
+        assert!(output.is_null());
+
+        assert_eq!(
+            unsafe {
+                ozma_client_exchange_json(client, 44, append.as_ptr(), append.len(), &mut output)
+            },
+            OzmaStatus::Ok
+        );
+        let response = unsafe {
+            std::slice::from_raw_parts(
+                crate::ozma_buffer_data(output),
+                crate::ozma_buffer_len(output),
+            )
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(response).unwrap(),
+            json!({"sequence":8,"digest":"event","replayed":true})
+        );
+        unsafe { crate::ozma_buffer_destroy(output) };
+
+        let head_payload = br#"{"stream":"events"}"#;
+        assert_eq!(
+            unsafe {
+                ozma_client_exchange_json(
+                    client,
+                    45,
+                    head_payload.as_ptr(),
+                    head_payload.len(),
+                    &mut output,
+                )
+            },
+            OzmaStatus::Ok
+        );
+        let response = unsafe {
+            std::slice::from_raw_parts(
+                crate::ozma_buffer_data(output),
+                crate::ozma_buffer_len(output),
+            )
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(response).unwrap(),
+            json!({"latest_sequence":8})
         );
         unsafe {
             crate::ozma_buffer_destroy(output);

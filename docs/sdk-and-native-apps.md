@@ -349,9 +349,9 @@ ABI 1.13 adds C and C++17 collaboration helper symbols over existing
 operations 23–29. This consumer-library API addition leaves the provider wire
 protocol and operation schemas unchanged; ABI 1.12 providers remain sufficient
 for these existing operations, subject to operation 29's separate capability
-and operation grant. ABI 1.12, 1.13, and 1.14 consumers remain compatible with the ABI 1.15
-library; applications need the ABI 1.14 or 1.15 header for the corresponding
-entry helpers.
+and operation grant. ABI 1.12 through 1.15 consumers remain compatible with
+the ABI 1.16 library; applications need the ABI 1.14, 1.15, or 1.16 header for
+the corresponding entry or sequenced-log helpers.
 ABI 1.14 adds C and C++17 helpers for the existing metadata-only file-entry
 lookup and owner-scoped change-feed operations 35–36. They preserve the pinned
 request schemas (`path` and `{cursor, limit}`) and return opaque broker JSON.
@@ -362,6 +362,12 @@ ABI 1.15 adds typed C and C++17 support for current file-entry snapshot
 operation 37. Its cursor includes owner, entry/content sequences, and last path;
 the helper preserves those values and the broker checks owner scope. The embedding
 provider must negotiate ABI 1.15. Entry IDs remain provider-local.
+ABI 1.16 adds sequenced log append and head lookup (operations 44 and 45).
+Append carries `expected_previous_sequence`; an exact retry reuses the same
+sequence and payload, while a stale or future sequence conflicts. Head lookup
+requires the append grant and does not grant tail or export access. Legacy
+append operation 20 remains available with its original retry behavior.
+Providers must negotiate ABI 1.16 for the new helpers.
 The helpers validate
 stream IDs and bounds, build the broker wire payload, and return owned response
 JSON; owner/caller scope remains broker-derived.

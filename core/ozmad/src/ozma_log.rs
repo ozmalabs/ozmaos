@@ -15,7 +15,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
+const LEGACY_FORMAT: u32 = 1;
 const MAX_STATE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_STREAMS: usize = 256;
 const MAX_TOTAL_RECORDS: usize = 4096;
@@ -115,6 +116,22 @@ struct Persisted {
     retention_per_stream: usize,
     streams: Vec<StreamState>,
     receipts: Vec<ReceiptRecord>,
+    #[serde(default)]
+    sequenced_receipts: Vec<SequencedReceiptRecord>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedV1 {
+    format: u32,
+    retention_per_stream: usize,
+    streams: Vec<StreamState>,
+    receipts: Vec<ReceiptRecord>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PersistedFormat {
+    format: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +150,20 @@ struct ReceiptRecord {
     owner: String,
     stream: String,
     request_id: String,
+    fingerprint: String,
+    receipt: StoredAppendReceipt,
+}
+
+/// The latest v2 receipt for a single owner/stream. Unlike legacy request
+/// receipts, this can be discarded when the stream advances because stale
+/// expected-sequence values are rejected against the stream's durable head.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SequencedReceiptRecord {
+    owner: String,
+    stream: String,
+    request_id: String,
+    expected_previous_sequence: u64,
     fingerprint: String,
     receipt: StoredAppendReceipt,
 }
@@ -216,8 +247,28 @@ impl LocalLogStore {
         let state_path = root.join("logs-v1.json");
         let state = match read_private_file_optional(&state_path, MAX_STATE_BYTES)? {
             Some(bytes) => {
-                let state: Persisted =
+                let version: PersistedFormat =
                     serde_json::from_slice(&bytes).map_err(|_| LogStoreError::CorruptState)?;
+                let state = match version.format {
+                    LEGACY_FORMAT => {
+                        let legacy: PersistedV1 = serde_json::from_slice(&bytes)
+                            .map_err(|_| LogStoreError::CorruptState)?;
+                        if legacy.format != LEGACY_FORMAT {
+                            return Err(LogStoreError::CorruptState);
+                        }
+                        Persisted {
+                            format: FORMAT,
+                            retention_per_stream: legacy.retention_per_stream,
+                            streams: legacy.streams,
+                            receipts: legacy.receipts,
+                            sequenced_receipts: Vec::new(),
+                        }
+                    }
+                    FORMAT => {
+                        serde_json::from_slice(&bytes).map_err(|_| LogStoreError::CorruptState)?
+                    }
+                    _ => return Err(LogStoreError::CorruptState),
+                };
                 validate_state(&state)?;
                 if state.retention_per_stream != retention_per_stream {
                     return Err(LogStoreError::Invalid("log retention policy changed"));
@@ -229,6 +280,7 @@ impl LocalLogStore {
                 retention_per_stream,
                 streams: Vec::new(),
                 receipts: Vec::new(),
+                sequenced_receipts: Vec::new(),
             },
         };
 
@@ -331,6 +383,149 @@ impl LocalLogStore {
             digest,
             replayed: false,
         })
+    }
+
+    /// Append one record using a caller-held stream head as a compare-and-swap
+    /// token. Only the most recent sequenced receipt is retained for each
+    /// owner/stream: exact retries replay while the stream head has not moved;
+    /// older or future tokens conflict and never append a duplicate.
+    pub fn append_sequenced(
+        &mut self,
+        owner: &str,
+        stream: &str,
+        request_id: &str,
+        expected_previous_sequence: u64,
+        payload: &[u8],
+    ) -> Result<LogAppendReceipt, LogStoreError> {
+        validate_id(owner, "owner")?;
+        validate_id(stream, "stream")?;
+        validate_id(request_id, "request id")?;
+        if payload.len() > MAX_RECORD_BYTES {
+            return Err(LogStoreError::Invalid("log record exceeds byte limit"));
+        }
+
+        let stream_index = self
+            .state
+            .streams
+            .iter()
+            .position(|record| record.owner == owner && record.stream == stream);
+        let current_head = stream_index
+            .map(|index| self.state.streams[index].next_sequence - 1)
+            .unwrap_or(0);
+        let digest = hex(&Sha256::digest(payload));
+        let receipt_fingerprint = sequenced_fingerprint(
+            owner,
+            stream,
+            request_id,
+            expected_previous_sequence,
+            &digest,
+            payload.len(),
+        );
+
+        if expected_previous_sequence.checked_add(1) == Some(current_head) {
+            let receipt = self
+                .state
+                .sequenced_receipts
+                .iter()
+                .find(|record| record.owner == owner && record.stream == stream);
+            if let Some(receipt) = receipt {
+                if receipt.request_id == request_id
+                    && receipt.expected_previous_sequence == expected_previous_sequence
+                    && receipt.fingerprint == receipt_fingerprint
+                {
+                    return Ok(LogAppendReceipt {
+                        sequence: receipt.receipt.sequence,
+                        digest: receipt.receipt.digest.clone(),
+                        replayed: true,
+                    });
+                }
+            }
+            return Err(LogStoreError::RequestIdConflict);
+        }
+        if expected_previous_sequence != current_head {
+            return Err(LogStoreError::RequestIdConflict);
+        }
+        if self.state.sequenced_receipts.iter().any(|receipt| {
+            receipt.owner == owner && receipt.stream == stream && receipt.request_id == request_id
+        }) {
+            return Err(LogStoreError::RequestIdConflict);
+        }
+
+        let sequence = current_head
+            .checked_add(1)
+            .ok_or(LogStoreError::RecordCapacity)?;
+        let mut next = self.state.clone();
+        let index = match stream_index {
+            Some(index) => index,
+            None => {
+                if next.streams.len() >= MAX_STREAMS {
+                    return Err(LogStoreError::StreamCapacity);
+                }
+                next.streams.push(StreamState {
+                    owner: owner.to_owned(),
+                    stream: stream.to_owned(),
+                    next_sequence: 1,
+                    first_available_sequence: 1,
+                    records: Vec::new(),
+                });
+                next.streams.len() - 1
+            }
+        };
+        let entry = &mut next.streams[index];
+        entry.next_sequence = sequence
+            .checked_add(1)
+            .ok_or(LogStoreError::RecordCapacity)?;
+        entry.records.push(LogRecord {
+            sequence,
+            digest: digest.clone(),
+            payload: payload.to_vec(),
+        });
+        if entry.records.len() > next.retention_per_stream {
+            let remove = entry.records.len() - next.retention_per_stream;
+            entry.records.drain(..remove);
+        }
+        entry.first_available_sequence = entry
+            .records
+            .first()
+            .map(|record| record.sequence)
+            .unwrap_or(entry.next_sequence);
+        if total_records(&next) > MAX_TOTAL_RECORDS {
+            return Err(LogStoreError::RecordCapacity);
+        }
+
+        next.sequenced_receipts
+            .retain(|receipt| receipt.owner != owner || receipt.stream != stream);
+        next.sequenced_receipts.push(SequencedReceiptRecord {
+            owner: owner.to_owned(),
+            stream: stream.to_owned(),
+            request_id: request_id.to_owned(),
+            expected_previous_sequence,
+            fingerprint: receipt_fingerprint,
+            receipt: StoredAppendReceipt {
+                sequence,
+                digest: digest.clone(),
+            },
+        });
+        self.persist(next)?;
+        Ok(LogAppendReceipt {
+            sequence,
+            digest,
+            replayed: false,
+        })
+    }
+
+    /// Return the latest sequence for an append-authorized stream. An
+    /// uncreated stream has head zero.
+    pub fn append_head(&self, owner: &str, stream: &str) -> Result<u64, LogStoreError> {
+        validate_id(owner, "owner")?;
+        validate_id(stream, "stream")?;
+        Ok(self
+            .state
+            .streams
+            .iter()
+            .find(|record| record.owner == owner && record.stream == stream)
+            .map(|record| record.next_sequence - 1)
+            .unwrap_or(0))
     }
 
     /// Tail one owner-scoped stream. A cursor older than retained history
@@ -482,6 +677,7 @@ fn validate_state(state: &Persisted) -> Result<(), LogStoreError> {
         || state.retention_per_stream > MAX_RETENTION_PER_STREAM
         || state.streams.len() > MAX_STREAMS
         || state.receipts.len() > MAX_RECEIPTS
+        || state.sequenced_receipts.len() > MAX_STREAMS
         || total_records(state) > MAX_TOTAL_RECORDS
     {
         return Err(LogStoreError::CorruptState);
@@ -550,6 +746,31 @@ fn validate_state(state: &Persisted) -> Result<(), LogStoreError> {
             return Err(LogStoreError::CorruptState);
         }
     }
+    let mut sequenced_keys = std::collections::BTreeSet::new();
+    for receipt in &state.sequenced_receipts {
+        validate_id(&receipt.owner, "owner").map_err(|_| LogStoreError::CorruptState)?;
+        validate_id(&receipt.stream, "stream").map_err(|_| LogStoreError::CorruptState)?;
+        validate_id(&receipt.request_id, "request id").map_err(|_| LogStoreError::CorruptState)?;
+        if !sequenced_keys.insert((receipt.owner.as_str(), receipt.stream.as_str()))
+            || !valid_digest(&receipt.fingerprint)
+            || !valid_digest(&receipt.receipt.digest)
+            || receipt.expected_previous_sequence.checked_add(1) != Some(receipt.receipt.sequence)
+        {
+            return Err(LogStoreError::CorruptState);
+        }
+        let stream = streams_by_key
+            .get(&(receipt.owner.as_str(), receipt.stream.as_str()))
+            .ok_or(LogStoreError::CorruptState)?;
+        if receipt.receipt.sequence != stream.next_sequence - 1
+            || stream
+                .records
+                .iter()
+                .find(|record| record.sequence == receipt.receipt.sequence)
+                .is_none_or(|record| record.digest != receipt.receipt.digest)
+        {
+            return Err(LogStoreError::CorruptState);
+        }
+    }
     Ok(())
 }
 
@@ -604,6 +825,29 @@ fn fingerprint(owner: &str, stream: &str, request_id: &str, digest: &str, len: u
         hash.update((value.len() as u32).to_be_bytes());
         hash.update(value);
     }
+    hash.update((len as u64).to_be_bytes());
+    hex(&hash.finalize())
+}
+
+fn sequenced_fingerprint(
+    owner: &str,
+    stream: &str,
+    request_id: &str,
+    expected_previous_sequence: u64,
+    digest: &str,
+    len: usize,
+) -> String {
+    let mut hash = Sha256::new();
+    for value in [
+        owner.as_bytes(),
+        stream.as_bytes(),
+        request_id.as_bytes(),
+        digest.as_bytes(),
+    ] {
+        hash.update((value.len() as u32).to_be_bytes());
+        hash.update(value);
+    }
+    hash.update(expected_previous_sequence.to_be_bytes());
     hash.update((len as u64).to_be_bytes());
     hex(&hash.finalize())
 }
@@ -699,6 +943,219 @@ mod tests {
             0
         );
         assert_eq!(store.tail("bob", "system", 0, 10).unwrap().entries.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sequenced_appends_replay_latest_and_reject_stale_future_or_mismatched_requests() {
+        let root = temp_root("sequenced-replay");
+        let mut store = LocalLogStore::open(&root, 8).unwrap();
+        assert_eq!(store.append_head("alice", "system").unwrap(), 0);
+
+        let first = store
+            .append_sequenced("alice", "system", "v2-0", 0, b"same event")
+            .unwrap();
+        assert_eq!(first.sequence, 1);
+        assert!(!first.replayed);
+        let replay = store
+            .append_sequenced("alice", "system", "v2-0", 0, b"same event")
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.sequence, 1);
+        assert_eq!(
+            store.append_sequenced("alice", "system", "other-id", 0, b"same event"),
+            Err(LogStoreError::RequestIdConflict)
+        );
+        assert_eq!(
+            store.append_sequenced("alice", "system", "v2-0", 0, b"changed"),
+            Err(LogStoreError::RequestIdConflict)
+        );
+        assert_eq!(
+            store.append_sequenced("alice", "system", "v2-0", 1, b"same event"),
+            Err(LogStoreError::RequestIdConflict)
+        );
+
+        // Identical payload bytes at a new expected sequence are a new event.
+        let second = store
+            .append_sequenced("alice", "system", "v2-1", 1, b"same event")
+            .unwrap();
+        assert_eq!(second.sequence, 2);
+        assert!(!second.replayed);
+        assert_eq!(store.append_head("alice", "system").unwrap(), 2);
+        assert!(
+            store
+                .append_sequenced("alice", "system", "v2-1", 1, b"same event")
+                .unwrap()
+                .replayed
+        );
+        assert_eq!(
+            store.append_sequenced("alice", "system", "v2-0", 0, b"same event"),
+            Err(LogStoreError::RequestIdConflict)
+        );
+        assert_eq!(
+            store.append_sequenced("alice", "system", "future", 9, b"same event"),
+            Err(LogStoreError::RequestIdConflict)
+        );
+        assert_eq!(
+            store
+                .tail("alice", "system", 0, 8)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|record| record.payload.as_slice())
+                .collect::<Vec<_>>(),
+            vec![b"same event".as_slice(), b"same event".as_slice()]
+        );
+
+        drop(store);
+        let mut reopened = open_after_fork(&root, 8).unwrap();
+        assert_eq!(reopened.append_head("alice", "system").unwrap(), 2);
+        assert!(
+            reopened
+                .append_sequenced("alice", "system", "v2-1", 1, b"same event")
+                .unwrap()
+                .replayed
+        );
+        assert_eq!(
+            reopened.append_sequenced("alice", "system", "v2-0", 0, b"same event"),
+            Err(LogStoreError::RequestIdConflict)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sequenced_append_succeeds_past_legacy_cap_with_bounded_receipts() {
+        let root = temp_root("sequenced-over-cap");
+        let mut store = LocalLogStore::open(&root, 1).unwrap();
+        let previous = MAX_RECEIPTS as u64;
+        let digest = hex(&Sha256::digest(b"previous event"));
+        store.state.streams.push(StreamState {
+            owner: "alice".into(),
+            stream: "system".into(),
+            next_sequence: previous + 1,
+            first_available_sequence: previous,
+            records: vec![LogRecord {
+                sequence: previous,
+                digest: digest.clone(),
+                payload: b"previous event".to_vec(),
+            }],
+        });
+        let previous_id = format!("v2-{}", previous - 1);
+        store.state.sequenced_receipts.push(SequencedReceiptRecord {
+            owner: "alice".into(),
+            stream: "system".into(),
+            request_id: previous_id.clone(),
+            expected_previous_sequence: previous - 1,
+            fingerprint: sequenced_fingerprint(
+                "alice",
+                "system",
+                &previous_id,
+                previous - 1,
+                &digest,
+                b"previous event".len(),
+            ),
+            receipt: StoredAppendReceipt {
+                sequence: previous,
+                digest,
+            },
+        });
+        store.persist(store.state.clone()).unwrap();
+        drop(store);
+
+        // This is the durable state after MAX_RECEIPTS unique sequenced
+        // appends: the sequence is high but only one v2 receipt remains.
+        let mut reopened = open_after_fork(&root, 1).unwrap();
+        assert_eq!(reopened.append_head("alice", "system").unwrap(), previous);
+        assert!(reopened.state.receipts.is_empty());
+        assert_eq!(reopened.state.sequenced_receipts.len(), 1);
+        let next = reopened
+            .append_sequenced(
+                "alice",
+                "system",
+                &format!("v2-{previous}"),
+                previous,
+                b"repeated event",
+            )
+            .unwrap();
+        assert_eq!(next.sequence, previous + 1);
+        assert!(!next.replayed);
+        assert_eq!(reopened.state.sequenced_receipts.len(), 1);
+        assert!(
+            reopened
+                .append_sequenced(
+                    "alice",
+                    "system",
+                    &format!("v2-{previous}"),
+                    previous,
+                    b"repeated event",
+                )
+                .unwrap()
+                .replayed
+        );
+        drop(reopened);
+
+        let reopened = open_after_fork(&root, 1).unwrap();
+        assert_eq!(
+            reopened.append_head("alice", "system").unwrap(),
+            previous + 1
+        );
+        assert_eq!(reopened.state.sequenced_receipts.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v1_receipts_survive_sequenced_format_migration() {
+        let root = temp_root("sequenced-migration");
+        let mut store = LocalLogStore::open(&root, 4).unwrap();
+        let legacy = store
+            .append("alice", "system", "legacy-id", b"legacy")
+            .unwrap();
+        drop(store);
+
+        // Recreate the exact v1 representation: the new sequenced field is
+        // absent and the old legacy receipt remains in its original list.
+        let state_path = root.join("logs-v1.json");
+        let bytes = fs::read(&state_path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["format"] = serde_json::json!(LEGACY_FORMAT);
+        value.as_object_mut().unwrap().remove("sequenced_receipts");
+        fs::write(&state_path, serde_json::to_vec(&value).unwrap()).unwrap();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut migrated = open_after_fork(&root, 4).unwrap();
+        assert_eq!(migrated.state.format, FORMAT);
+        assert_eq!(migrated.state.receipts.len(), 1);
+        assert_eq!(
+            migrated
+                .append("alice", "system", "legacy-id", b"legacy")
+                .unwrap()
+                .sequence,
+            legacy.sequence
+        );
+        assert!(migrated
+            .append_sequenced("alice", "system", "v2-1", 1, b"new")
+            .is_ok());
+        drop(migrated);
+
+        let mut reopened = open_after_fork(&root, 4).unwrap();
+        assert_eq!(reopened.state.receipts.len(), 1);
+        assert_eq!(reopened.state.sequenced_receipts.len(), 1);
+        let legacy_replay = reopened
+            .append("alice", "system", "legacy-id", b"legacy")
+            .unwrap();
+        assert!(legacy_replay.replayed);
+        assert_eq!(legacy_replay.sequence, legacy.sequence);
+        assert_eq!(
+            reopened
+                .state
+                .receipts
+                .iter()
+                .find(|receipt| receipt.request_id == "legacy-id")
+                .unwrap()
+                .receipt
+                .sequence,
+            legacy.sequence
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -1481,6 +1481,8 @@ mod tests {
             vec![
                 Operation::Health,
                 Operation::OzmaLogAppend,
+                Operation::OzmaLogAppendSequenced,
+                Operation::OzmaLogHead,
                 Operation::OzmaLogTail,
                 Operation::OzmaLogExport,
             ]

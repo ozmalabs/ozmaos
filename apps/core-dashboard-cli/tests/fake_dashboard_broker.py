@@ -66,6 +66,23 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         expect(request, "settings_get", {"key": "dashboard.view"})
         respond(client, request, {"Ok": {"revision": 1, "value": {"density": "compact"}}})
 
+    with listener.accept()[0] as client:
+        request = receive(client)
+        expect(request, "ozma_log_head", {"stream": "dashboard"})
+        respond(client, request, {"Ok": {"latest_sequence": 0}})
+
+    with listener.accept()[0] as client:
+        request = receive(client)
+        payload = b"dashboard-sequenced-log"
+        expect(request, "ozma_log_append_sequenced", {
+            "stream": "dashboard",
+            "expected_previous_sequence": 0,
+            "payload": list(payload),
+        })
+        respond(client, request, {
+            "Ok": {"sequence": 1, "digest": "development-fixture", "replayed": False}
+        })
+
 try:
     os.unlink(socket_path)
 except FileNotFoundError:

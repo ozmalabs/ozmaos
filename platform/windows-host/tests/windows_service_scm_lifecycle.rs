@@ -391,6 +391,31 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if third_log_receipt["sequence"] != 3 {
             return Err(format!("unexpected third log receipt: {third_log_receipt}"));
         }
+        let sequenced_head = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_head",
+            json!({"stream":"stdout"}),
+        )?;
+        if sequenced_head["latest_sequence"] != 3 {
+            return Err(format!(
+                "unexpected log head before sequenced append: {sequenced_head}"
+            ));
+        }
+        let sequenced_append = json!({
+            "stream":"stdout",
+            "expected_previous_sequence":3,
+            "payload":[77]
+        });
+        let sequenced_receipt = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_append_sequenced",
+            sequenced_append.clone(),
+        )?;
+        if sequenced_receipt["sequence"] != 4 || sequenced_receipt["replayed"] != false {
+            return Err(format!(
+                "unexpected sequenced log receipt: {sequenced_receipt}"
+            ));
+        }
         let rate_limited_append = json!({"stream":"stdout","payload":[99]});
         let record_rate_error =
             pipe_request(&fixture.pipe_name, "ozma_log_append", rate_limited_append)
@@ -411,9 +436,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "ozma_log_tail",
             json!({"stream":"stdout","after_sequence":0,"limit":16}),
         )?;
-        if log_tail["entries"].as_array().map(Vec::len) != Some(3)
+        if log_tail["entries"].as_array().map(Vec::len) != Some(4)
             || log_tail["entries"][0]["payload"] != json!([111, 107, 49])
             || log_tail["entries"][2]["payload"] != json!([111, 107, 51])
+            || log_tail["entries"][3]["payload"] != json!([77])
             || log_tail["dropped_records"] != 3
             || log_tail["dropped_bytes"] != 15
         {
@@ -429,9 +455,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let exported_ndjson = log_export["ndjson"]
             .as_str()
             .ok_or("log export did not return NDJSON text")?;
-        if log_export["records"] != 3
+        if log_export["records"] != 4
             || log_export["sha256"] != hex(&Sha256::digest(exported_ndjson.as_bytes()))
-            || exported_ndjson.lines().count() != 3
+            || exported_ndjson.lines().count() != 4
         {
             return Err(format!(
                 "log export digest or record count is wrong: {log_export}"
@@ -444,6 +470,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "provider":"sqlite",
                 "durability":"service-restart",
                 "append":log_receipt,
+                "sequenced_head_before_append":sequenced_head,
+                "sequenced_append":sequenced_receipt,
                 "quota_errors": {
                     "record_size":record_size_error,
                     "byte_rate":byte_rate_error,
@@ -679,12 +707,50 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "log append receipt did not replay after restart: {log_replay}"
             ));
         }
+        let sequenced_replay = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_append_sequenced",
+            sequenced_append,
+        )?;
+        if sequenced_replay["replayed"] != true
+            || sequenced_replay["sequence"] != 4
+            || sequenced_replay["digest"] != sequenced_receipt["digest"]
+        {
+            return Err(format!(
+                "sequenced log receipt did not replay after restart: {sequenced_replay}"
+            ));
+        }
+        let sequenced_head_after_restart = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_head",
+            json!({"stream":"stdout"}),
+        )?;
+        if sequenced_head_after_restart["latest_sequence"] != 4 {
+            return Err(format!(
+                "sequenced log head did not persist after restart: {sequenced_head_after_restart}"
+            ));
+        }
+        let stale_sequence_error = pipe_request(
+            &fixture.pipe_name,
+            "ozma_log_append_sequenced",
+            json!({
+                "stream":"stdout",
+                "expected_previous_sequence":2,
+                "payload":[88]
+            }),
+        )
+        .expect_err("a stale sequenced append must conflict after restart");
+        if !stale_sequence_error.contains("conflict") {
+            return Err(format!(
+                "stale sequenced append returned the wrong error: {stale_sequence_error}"
+            ));
+        }
         let restarted_log_tail = pipe_request(
             &fixture.pipe_name,
             "ozma_log_tail",
             json!({"stream":"stdout","after_sequence":0,"limit":16}),
         )?;
-        if restarted_log_tail["latest_sequence"] != 3
+        if restarted_log_tail["latest_sequence"] != 4
             || restarted_log_tail["dropped_records"] != 3
             || restarted_log_tail["dropped_bytes"] != 15
         {
@@ -709,7 +775,12 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "export_sha256":log_export["sha256"],
                 "export_ndjson":exported_ndjson,
                 "records_after_restart":restarted_log_tail["latest_sequence"],
-                "restart_replay":log_replay
+                "restart_replay":log_replay,
+                "sequenced_head_before_append":sequenced_head,
+                "sequenced_append":sequenced_receipt,
+                "sequenced_restart_replay":sequenced_replay,
+                "sequenced_head_after_restart":sequenced_head_after_restart,
+                "stale_sequence_error":"conflict"
             }),
         );
         set_stage(&mut evidence, "restart_workload_get_lost");
@@ -1416,7 +1487,7 @@ fn create_fixture_with_ace_crash(
         artifact_sha256: None,
         session_log_limits: Some(SessionLogLimits {
             max_record_bytes: 8,
-            max_records_per_minute: 3,
+            max_records_per_minute: 4,
             max_total_bytes_per_minute: 10,
         }),
         settings: Some(SessionSettingsScope {

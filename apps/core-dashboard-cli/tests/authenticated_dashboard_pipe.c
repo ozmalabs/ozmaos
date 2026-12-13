@@ -427,10 +427,16 @@ static DWORD json_array_decode(const char *body, unsigned char *output,
 
 static int serve_log(const wchar_t *pipe, HANDLE child, PSID sid,
                      unsigned char *storage, DWORD *used, DWORD expected_bytes,
-                     unsigned char expected_byte, DWORD *accepted, DWORD *dropped) {
+                     unsigned char expected_byte,
+                     unsigned long long expected_previous_sequence,
+                     DWORD *accepted, DWORD *dropped) {
     Request req;
-    if (!begin_request(pipe, child, sid, "ozma_log_append", &req, NULL)) return 0;
-    if (strstr((char *)req.body, "\"stream\":\"dashboard\"") == NULL) {
+    if (!begin_request(pipe, child, sid, "ozma_log_append_sequenced", &req, NULL)) return 0;
+    char sequence_field[96];
+    snprintf(sequence_field, sizeof(sequence_field),
+             "\"expected_previous_sequence\":%llu", expected_previous_sequence);
+    if (strstr((char *)req.body, "\"stream\":\"dashboard\"") == NULL ||
+        strstr((char *)req.body, sequence_field) == NULL) {
         close_request(&req); return 0;
     }
     unsigned char payload[8192];
@@ -446,10 +452,22 @@ static int serve_log(const wchar_t *pipe, HANDLE child, PSID sid,
     *used += *accepted;
     char result[256];
     int n = snprintf(result, sizeof(result),
-        "{\"Ok\":{\"sequence\":%lu,\"digest\":\"development-fixture\",\"replayed\":false,\"accepted_bytes\":%lu,\"dropped_bytes\":%lu}}",
-        (unsigned long)(*used ? 1u + (*accepted != length) : 0u),
+        "{\"Ok\":{\"sequence\":%llu,\"digest\":\"development-fixture\",\"replayed\":false,\"accepted_bytes\":%lu,\"dropped_bytes\":%lu}}",
+        expected_previous_sequence + 1,
         (unsigned long)*accepted, (unsigned long)*dropped);
     int ok = n > 0 && (size_t)n < sizeof(result) && respond(&req, result);
+    close_request(&req);
+    return ok;
+}
+
+static int serve_log_head(const wchar_t *pipe, HANDLE child, PSID sid) {
+    Request req;
+    if (!begin_request(pipe, child, sid, "ozma_log_head", &req, NULL)) return 0;
+    if (strstr((char *)req.body, "\"stream\":\"dashboard\"") == NULL) {
+        close_request(&req);
+        return 0;
+    }
+    int ok = respond(&req, "{\"Ok\":{\"latest_sequence\":0}}");
     close_request(&req);
     return ok;
 }
@@ -623,8 +641,9 @@ int wmain(int argc, wchar_t **argv) {
     if (ok) ok = replayed && serve_settings_get(pipe_name, pi.hProcess, sid, settings_path);
     unsigned char log_storage[LOG_QUOTA_BYTES] = {0};
     DWORD used = 0, accepted1 = 0, dropped1 = 0, accepted2 = 0, dropped2 = 0;
-    if (ok) ok = serve_log(pipe_name, pi.hProcess, sid, log_storage, &used, 700, 0x41, &accepted1, &dropped1);
-    if (ok) ok = serve_log(pipe_name, pi.hProcess, sid, log_storage, &used, 700, 0x42, &accepted2, &dropped2);
+    if (ok) ok = serve_log_head(pipe_name, pi.hProcess, sid);
+    if (ok) ok = serve_log(pipe_name, pi.hProcess, sid, log_storage, &used, 700, 0x41, 0, &accepted1, &dropped1);
+    if (ok) ok = serve_log(pipe_name, pi.hProcess, sid, log_storage, &used, 700, 0x42, 1, &accepted2, &dropped2);
     if (ok) ok = accepted1 == 700 && dropped1 == 0 && accepted2 == 324 && dropped2 == 376;
     if (ok) {
         for (DWORD i = 0; i < 700; ++i) ok = ok && log_storage[i] == 0x41;

@@ -52,6 +52,8 @@ pub(crate) enum Operation {
     MappingBootstrap,
     OzmaFsSessionRevoke,
     OzmaFsSessionClose,
+    OzmaLogAppendSequenced,
+    OzmaLogHead,
 }
 impl Operation {
     #[allow(dead_code)]
@@ -94,6 +96,8 @@ impl Operation {
             35 => Some(Self::OzmaFsEntryLookup),
             36 => Some(Self::OzmaFsEntryFeed),
             37 => Some(Self::OzmaFsEntrySnapshot),
+            44 => Some(Self::OzmaLogAppendSequenced),
+            45 => Some(Self::OzmaLogHead),
             _ => None,
         }
     }
@@ -390,6 +394,53 @@ mod tests {
     }
 
     #[test]
+    fn sequenced_log_retry_after_lost_reply_reuses_id_and_expected_sequence() {
+        let deadline = Instant::now() + std::time::Duration::from_secs(1);
+        let payload = json!({
+            "stream":"events",
+            "expected_previous_sequence":7,
+            "payload":[1,2,3]
+        });
+        let mut lost_reply = FakePipe {
+            input: Cursor::new(Vec::new()),
+            output: Vec::new(),
+        };
+        assert_eq!(
+            exchange(
+                &mut lost_reply,
+                Operation::OzmaLogAppendSequenced,
+                &payload,
+                deadline
+            ),
+            Err(OzmaStatus::Unavailable)
+        );
+        let first_len = u32::from_be_bytes(lost_reply.output[..4].try_into().unwrap()) as usize;
+        let first: Value = serde_json::from_slice(&lost_reply.output[4..4 + first_len]).unwrap();
+        assert_eq!(first["operation"], "ozma_log_append_sequenced");
+        assert_eq!(first["payload"]["expected_previous_sequence"], 7);
+
+        let response = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": first["request_id"],
+            "result": {"Ok":{"sequence":8,"digest":"event","replayed":true}},
+        });
+        let mut replayed = fake_bytes(serde_json::to_vec(&response).unwrap());
+        assert_eq!(
+            exchange(
+                &mut replayed,
+                Operation::OzmaLogAppendSequenced,
+                &payload,
+                deadline
+            ),
+            Ok(json!({"sequence":8,"digest":"event","replayed":true}))
+        );
+        let retry_len = u32::from_be_bytes(replayed.output[..4].try_into().unwrap()) as usize;
+        let retry: Value = serde_json::from_slice(&replayed.output[4..4 + retry_len]).unwrap();
+        assert_eq!(retry["request_id"], first["request_id"]);
+        assert_eq!(retry["payload"]["expected_previous_sequence"], 7);
+    }
+
+    #[test]
     fn request_id_is_canonical_and_changes_with_operation_or_body() {
         let first = json!({"key":"theme","value":"dark","expected_revision":4});
         let reordered = json!({"expected_revision":4,"value":"dark","key":"theme"});
@@ -531,6 +582,43 @@ mod tests {
             serde_json::to_string(&Operation::from_code(16).unwrap()).unwrap(),
             "\"ozma_fs_observe\""
         );
+        assert_eq!(
+            serde_json::to_string(&Operation::from_code(44).unwrap()).unwrap(),
+            "\"ozma_log_append_sequenced\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Operation::from_code(45).unwrap()).unwrap(),
+            "\"ozma_log_head\""
+        );
+        let first = request_id(
+            Operation::from_code(44).unwrap(),
+            &serde_json::json!({
+                "stream":"events",
+                "expected_previous_sequence":0,
+                "payload":[1,2,3]
+            }),
+        )
+        .unwrap();
+        let retry = request_id(
+            Operation::from_code(44).unwrap(),
+            &serde_json::json!({
+                "stream":"events",
+                "expected_previous_sequence":0,
+                "payload":[1,2,3]
+            }),
+        )
+        .unwrap();
+        let next = request_id(
+            Operation::from_code(44).unwrap(),
+            &serde_json::json!({
+                "stream":"events",
+                "expected_previous_sequence":1,
+                "payload":[1,2,3]
+            }),
+        )
+        .unwrap();
+        assert_eq!(first, retry);
+        assert_ne!(first, next);
         assert!(matches!(
             Operation::from_code(17),
             Some(Operation::OzmaFsWarm)

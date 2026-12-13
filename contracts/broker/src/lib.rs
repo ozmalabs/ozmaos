@@ -56,6 +56,12 @@ pub enum Operation {
     OzmaFsEntryFeed,
     OzmaFsEntrySnapshot,
     OzmaLogAppend,
+    /// Sequence-checked append. Its payload includes the stream's expected
+    /// previous sequence so stale retries cannot append twice after their
+    /// receipt has been compacted.
+    OzmaLogAppendSequenced,
+    /// Read the current append sequence for an append-authorized stream.
+    OzmaLogHead,
     OzmaLogTail,
     OzmaLogExport,
     OzmaFsSessionOpen,

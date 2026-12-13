@@ -11,7 +11,8 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const DB_FORMAT: i64 = 1;
+const DB_SCHEMA_VERSION: i64 = 2;
+const LOG_META_FORMAT: i64 = 1;
 const DB_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const DB_MAX_ROW_BYTES: i32 = MAX_LOG_RECORD_BYTES as i32 + 4096;
 const RATE_WINDOW_MS: i64 = 60_000;
@@ -39,6 +40,10 @@ const LOG_DB_SCHEMA: &[(&str, &str)] = &[
     (
         "log_streams",
         "CREATE TABLE log_streams (owner TEXT NOT NULL, app_instance TEXT NOT NULL, stream TEXT NOT NULL, next_sequence INTEGER NOT NULL CHECK(next_sequence>0), first_available_sequence INTEGER NOT NULL CHECK(first_available_sequence>0), PRIMARY KEY(owner,app_instance,stream)) WITHOUT ROWID",
+    ),
+    (
+        "log_sequenced_receipts",
+        "CREATE TABLE log_sequenced_receipts (owner TEXT NOT NULL, app_instance TEXT NOT NULL, stream TEXT NOT NULL, request_id TEXT NOT NULL, expected_previous_sequence INTEGER NOT NULL CHECK(expected_previous_sequence>=0), fingerprint BLOB NOT NULL CHECK(length(fingerprint)=32), sequence INTEGER NOT NULL CHECK(sequence>0), digest TEXT NOT NULL CHECK(length(digest)=64), PRIMARY KEY(owner,app_instance,stream)) WITHOUT ROWID",
     ),
 ];
 
@@ -77,7 +82,7 @@ impl SqliteWindowsLogBackend {
         crate::check_settings_sidecar(path, "-shm", !existed)
             .map_err(|_| PipeBrokerFault::Denied)?;
 
-        let connection = Connection::open(path).map_err(map_sqlite_error)?;
+        let mut connection = Connection::open(path).map_err(map_sqlite_error)?;
         connection
             .busy_timeout(Duration::from_secs(2))
             .map_err(map_sqlite_error)?;
@@ -97,7 +102,7 @@ impl SqliteWindowsLogBackend {
             .map_err(map_sqlite_error)?;
 
         if existed {
-            validate_database(&connection)?;
+            migrate_and_validate_database(&mut connection)?;
         } else {
             let transaction = connection
                 .unchecked_transaction()
@@ -110,11 +115,11 @@ impl SqliteWindowsLogBackend {
             transaction
                 .execute(
                     "INSERT INTO log_meta(singleton,format) VALUES(1,?1)",
-                    params![DB_FORMAT],
+                    params![LOG_META_FORMAT],
                 )
                 .map_err(map_sqlite_error)?;
             transaction
-                .pragma_update(None, "user_version", DB_FORMAT)
+                .pragma_update(None, "user_version", DB_SCHEMA_VERSION)
                 .map_err(map_sqlite_error)?;
             transaction.commit().map_err(map_sqlite_error)?;
         }
@@ -357,6 +362,248 @@ impl WindowsLogBackend for SqliteWindowsLogBackend {
         })
     }
 
+    fn append_sequenced(
+        &mut self,
+        owner: &str,
+        app_instance: &str,
+        stream: &str,
+        request_id: &str,
+        expected_previous_sequence: u64,
+        payload: &[u8],
+        session_limits: SessionLogLimits,
+    ) -> Result<WindowsLogReceipt, PipeBrokerFault> {
+        validate_scope(owner, app_instance, stream)?;
+        validate_scope(request_id, "request", "id")?;
+        session_limits
+            .validate_contract()
+            .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+        let effective_limits = session_limits.intersect(SessionLogLimits {
+            max_record_bytes: self.limits.max_record_bytes,
+            max_records_per_minute: self.limits.max_records_per_minute,
+            max_total_bytes_per_minute: self.limits.max_bytes_per_minute,
+        });
+        let now_ms = now_millis()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_error)?;
+
+        let current_sequence: u64 = transaction
+            .query_row(
+                "SELECT next_sequence-1 FROM log_streams WHERE owner=?1 AND app_instance=?2 AND stream=?3",
+                params![owner, app_instance, stream],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_error)?
+            .unwrap_or(0);
+        let fingerprint = sequenced_fingerprint(
+            owner,
+            app_instance,
+            stream,
+            request_id,
+            expected_previous_sequence,
+            payload,
+        );
+        let latest: Option<(String, u64, Vec<u8>, u64, String)> = transaction
+            .query_row(
+                "SELECT request_id,expected_previous_sequence,fingerprint,sequence,digest FROM log_sequenced_receipts WHERE owner=?1 AND app_instance=?2 AND stream=?3",
+                params![owner, app_instance, stream],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()
+            .map_err(map_sqlite_error)?;
+
+        if expected_previous_sequence < current_sequence {
+            let is_latest_retry =
+                expected_previous_sequence.checked_add(1) == Some(current_sequence);
+            if let Some((stored_id, stored_previous, stored_fingerprint, sequence, digest)) = latest
+            {
+                if is_latest_retry
+                    && stored_previous == expected_previous_sequence
+                    && stored_id == request_id
+                    && stored_fingerprint.as_slice() == fingerprint
+                    && sequence == current_sequence
+                {
+                    transaction.commit().map_err(map_sqlite_error)?;
+                    return Ok(WindowsLogReceipt {
+                        sequence,
+                        digest,
+                        replayed: true,
+                    });
+                }
+            }
+            return Err(PipeBrokerFault::Conflict);
+        }
+        if expected_previous_sequence > current_sequence
+            || latest
+                .as_ref()
+                .is_some_and(|(stored_id, ..)| stored_id == request_id)
+        {
+            return Err(PipeBrokerFault::Conflict);
+        }
+
+        ensure_app_scope(&transaction, owner, app_instance)?;
+        transaction
+            .execute(
+                "DELETE FROM log_rate_events WHERE owner=?1 AND app_instance=?2 AND occurred_at_ms<=?3",
+                params![owner, app_instance, now_ms.saturating_sub(RATE_WINDOW_MS)],
+            )
+            .map_err(map_sqlite_error)?;
+        if payload.len() > effective_limits.max_record_bytes {
+            return reject_for_capacity(transaction, owner, app_instance, payload.len());
+        }
+        let (event_count, used_rate_bytes): (u64, u64) = transaction
+            .query_row(
+                "SELECT count(*),COALESCE(sum(bytes),0) FROM log_rate_events WHERE owner=?1 AND app_instance=?2",
+                params![owner, app_instance],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(map_sqlite_error)?;
+        if event_count >= effective_limits.max_records_per_minute as u64
+            || used_rate_bytes.saturating_add(payload.len() as u64)
+                > effective_limits.max_total_bytes_per_minute as u64
+        {
+            return reject_for_capacity(transaction, owner, app_instance, payload.len());
+        }
+
+        let stream_exists = current_sequence != 0;
+        if !stream_exists {
+            let stream_count: u64 = transaction
+                .query_row("SELECT count(*) FROM log_streams", [], |row| row.get(0))
+                .map_err(map_sqlite_error)?;
+            if stream_count >= MAX_LOG_STREAMS as u64 {
+                return reject_for_capacity(transaction, owner, app_instance, payload.len());
+            }
+        }
+        let stored_bytes: u64 = transaction
+            .query_row(
+                "SELECT COALESCE(sum(length(payload)),0) FROM log_records",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_error)?;
+        let record_count: u64 = if stream_exists {
+            transaction
+                .query_row(
+                    "SELECT count(*) FROM log_records WHERE owner=?1 AND app_instance=?2 AND stream=?3",
+                    params![owner, app_instance, stream],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_error)?
+        } else {
+            0
+        };
+        let evict_count = record_count
+            .saturating_add(1)
+            .saturating_sub(self.limits.retention_per_stream as u64);
+        let evicted_bytes: u64 = if evict_count > 0 {
+            transaction
+                .query_row(
+                    "SELECT COALESCE(sum(length(payload)),0) FROM (SELECT payload FROM log_records WHERE owner=?1 AND app_instance=?2 AND stream=?3 ORDER BY sequence LIMIT ?4)",
+                    params![owner, app_instance, stream, evict_count],
+                    |row| row.get(0),
+                )
+                .map_err(map_sqlite_error)?
+        } else {
+            0
+        };
+        if stored_bytes
+            .saturating_sub(evicted_bytes)
+            .saturating_add(payload.len() as u64)
+            > MAX_LOG_STORED_BYTES as u64
+        {
+            return reject_for_capacity(transaction, owner, app_instance, payload.len());
+        }
+
+        let sequence = current_sequence
+            .checked_add(1)
+            .ok_or(PipeBrokerFault::ResourceExhausted)?;
+        let next_sequence = sequence
+            .checked_add(1)
+            .ok_or(PipeBrokerFault::ResourceExhausted)?;
+        let digest = hex(&Sha256::digest(payload));
+        if stream_exists {
+            transaction
+                .execute(
+                    "UPDATE log_streams SET next_sequence=?4 WHERE owner=?1 AND app_instance=?2 AND stream=?3",
+                    params![owner, app_instance, stream, next_sequence],
+                )
+                .map_err(map_sqlite_error)?;
+        } else {
+            transaction
+                .execute(
+                    "INSERT INTO log_streams(owner,app_instance,stream,next_sequence,first_available_sequence) VALUES(?1,?2,?3,?4,1)",
+                    params![owner, app_instance, stream, next_sequence],
+                )
+                .map_err(map_sqlite_error)?;
+        }
+        transaction
+            .execute(
+                "INSERT INTO log_records(owner,app_instance,stream,sequence,digest,payload) VALUES(?1,?2,?3,?4,?5,?6)",
+                params![owner, app_instance, stream, sequence, digest, payload],
+            )
+            .map_err(map_sqlite_error)?;
+        let excess = sequence.saturating_sub(self.limits.retention_per_stream as u64);
+        if excess > 0 {
+            transaction
+                .execute(
+                    "DELETE FROM log_records WHERE owner=?1 AND app_instance=?2 AND stream=?3 AND sequence<=?4",
+                    params![owner, app_instance, stream, excess],
+                )
+                .map_err(map_sqlite_error)?;
+        }
+        let first_available: u64 = transaction
+            .query_row(
+                "SELECT COALESCE(min(sequence),1) FROM log_records WHERE owner=?1 AND app_instance=?2 AND stream=?3",
+                params![owner, app_instance, stream],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_error)?;
+        transaction
+            .execute(
+                "UPDATE log_streams SET first_available_sequence=?4 WHERE owner=?1 AND app_instance=?2 AND stream=?3",
+                params![owner, app_instance, stream, first_available],
+            )
+            .map_err(map_sqlite_error)?;
+        transaction
+            .execute(
+                "INSERT INTO log_rate_events(owner,app_instance,occurred_at_ms,bytes) VALUES(?1,?2,?3,?4)",
+                params![owner, app_instance, now_ms, payload.len() as u64],
+            )
+            .map_err(map_sqlite_error)?;
+        transaction
+            .execute(
+                "INSERT INTO log_sequenced_receipts(owner,app_instance,stream,request_id,expected_previous_sequence,fingerprint,sequence,digest) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(owner,app_instance,stream) DO UPDATE SET request_id=excluded.request_id,expected_previous_sequence=excluded.expected_previous_sequence,fingerprint=excluded.fingerprint,sequence=excluded.sequence,digest=excluded.digest",
+                params![owner, app_instance, stream, request_id, expected_previous_sequence, fingerprint.as_slice(), sequence, digest],
+            )
+            .map_err(map_sqlite_error)?;
+        transaction.commit().map_err(map_sqlite_error)?;
+        Ok(WindowsLogReceipt {
+            sequence,
+            digest,
+            replayed: false,
+        })
+    }
+
+    fn append_head(
+        &mut self,
+        owner: &str,
+        app_instance: &str,
+        stream: &str,
+    ) -> Result<u64, PipeBrokerFault> {
+        validate_scope(owner, app_instance, stream)?;
+        self.connection
+            .query_row(
+                "SELECT next_sequence-1 FROM log_streams WHERE owner=?1 AND app_instance=?2 AND stream=?3",
+                params![owner, app_instance, stream],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_error)
+            .map(|sequence: Option<u64>| sequence.unwrap_or(0))
+    }
+
     fn tail(
         &mut self,
         owner: &str,
@@ -569,6 +816,26 @@ fn now_millis() -> Result<i64, PipeBrokerFault> {
     i64::try_from(millis).map_err(|_| PipeBrokerFault::Unavailable)
 }
 
+fn sequenced_fingerprint(
+    owner: &str,
+    app_instance: &str,
+    stream: &str,
+    request_id: &str,
+    expected_previous_sequence: u64,
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"ozmaos-windows-log-append-sequenced-v1\0");
+    for part in [owner, app_instance, stream, request_id] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    digest.update(expected_previous_sequence.to_be_bytes());
+    digest.update((payload.len() as u64).to_be_bytes());
+    digest.update(payload);
+    digest.finalize().into()
+}
+
 fn enforce_database_size(connection: &Connection) -> Result<(), PipeBrokerFault> {
     let page_size: u64 = connection
         .query_row("PRAGMA page_size", [], |row| row.get(0))
@@ -589,14 +856,36 @@ fn enforce_database_size(connection: &Connection) -> Result<(), PipeBrokerFault>
     Ok(())
 }
 
-fn validate_database(connection: &Connection) -> Result<(), PipeBrokerFault> {
+fn migrate_and_validate_database(connection: &mut Connection) -> Result<(), PipeBrokerFault> {
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(map_sqlite_error)?;
+    if version == 1 {
+        validate_schema(connection, &LOG_DB_SCHEMA[..LOG_DB_SCHEMA.len() - 1])?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sqlite_error)?;
+        transaction
+            .execute_batch(LOG_DB_SCHEMA[LOG_DB_SCHEMA.len() - 1].1)
+            .map_err(map_sqlite_error)?;
+        transaction
+            .execute_batch("PRAGMA user_version=2")
+            .map_err(map_sqlite_error)?;
+        transaction.commit().map_err(map_sqlite_error)?;
+    } else if version != DB_SCHEMA_VERSION {
+        return Err(PipeBrokerFault::Unavailable);
+    }
+    validate_schema(connection, LOG_DB_SCHEMA)
+}
+
+fn validate_schema(
+    connection: &Connection,
+    schema: &[(&str, &str)],
+) -> Result<(), PipeBrokerFault> {
     let integrity: String = connection
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .map_err(map_sqlite_error)?;
-    if version != DB_FORMAT || integrity != "ok" {
+    if integrity != "ok" {
         return Err(PipeBrokerFault::Unavailable);
     }
     let mut statement = connection
@@ -615,8 +904,8 @@ fn validate_database(connection: &Connection) -> Result<(), PipeBrokerFault> {
         .map_err(map_sqlite_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(map_sqlite_error)?;
-    if actual.len() != LOG_DB_SCHEMA.len()
-        || LOG_DB_SCHEMA.iter().any(|(expected_name, expected_sql)| {
+    if actual.len() != schema.len()
+        || schema.iter().any(|(expected_name, expected_sql)| {
             !actual.iter().any(|(kind, name, sql)| {
                 kind == "table"
                     && name == expected_name
@@ -635,7 +924,7 @@ fn validate_database(connection: &Connection) -> Result<(), PipeBrokerFault> {
         })
         .map_err(map_sqlite_error)
         .and_then(|format| {
-            if format == DB_FORMAT {
+            if format == LOG_META_FORMAT {
                 Ok(())
             } else {
                 Err(PipeBrokerFault::Unavailable)
@@ -998,6 +1287,272 @@ mod tests {
                 .dropped_bytes,
             2
         );
+    }
+
+    #[test]
+    fn sequenced_append_replays_latest_and_rejects_stale_after_restart() {
+        let database = TestDatabase::new();
+        let mut backend = SqliteWindowsLogBackend::open(database.path()).unwrap();
+        assert_eq!(backend.append_head("owner-a", "app-a", "stdout"), Ok(0));
+        let first = backend
+            .append_sequenced(
+                "owner-a",
+                "app-a",
+                "stdout",
+                "request-0",
+                0,
+                b"same payload",
+                session_limits(),
+            )
+            .unwrap();
+        assert_eq!(first.sequence, 1);
+        assert!(!first.replayed);
+        let replay = backend
+            .append_sequenced(
+                "owner-a",
+                "app-a",
+                "stdout",
+                "request-0",
+                0,
+                b"same payload",
+                session_limits(),
+            )
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.sequence, 1);
+        let second = backend
+            .append_sequenced(
+                "owner-a",
+                "app-a",
+                "stdout",
+                "request-1",
+                1,
+                b"same payload",
+                session_limits(),
+            )
+            .unwrap();
+        assert_eq!(second.sequence, 2);
+        assert!(!second.replayed);
+        assert_eq!(backend.append_head("owner-a", "app-a", "stdout"), Ok(2));
+        drop(backend);
+
+        let mut reopened = SqliteWindowsLogBackend::open(database.path()).unwrap();
+        let latest_replay = reopened
+            .append_sequenced(
+                "owner-a",
+                "app-a",
+                "stdout",
+                "request-1",
+                1,
+                b"same payload",
+                session_limits(),
+            )
+            .unwrap();
+        assert!(latest_replay.replayed);
+        assert_eq!(latest_replay.sequence, 2);
+        assert_eq!(
+            reopened.append_sequenced(
+                "owner-a",
+                "app-a",
+                "stdout",
+                "request-0",
+                0,
+                b"same payload",
+                session_limits(),
+            ),
+            Err(PipeBrokerFault::Conflict)
+        );
+        assert_eq!(
+            reopened.append_sequenced(
+                "owner-a",
+                "app-a",
+                "stdout",
+                "future",
+                9,
+                b"same payload",
+                session_limits(),
+            ),
+            Err(PipeBrokerFault::Conflict)
+        );
+        assert_eq!(
+            reopened.append_sequenced(
+                "owner-a",
+                "app-a",
+                "stdout",
+                "request-1",
+                1,
+                b"changed payload",
+                session_limits(),
+            ),
+            Err(PipeBrokerFault::Conflict)
+        );
+        let page = reopened.tail("owner-a", "app-a", "stdout", 0, 8).unwrap();
+        assert_eq!(page.latest_sequence, 2);
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries[0].payload, b"same payload");
+        assert_eq!(page.entries[1].payload, b"same payload");
+    }
+
+    #[test]
+    fn sqlite_v2_appends_work_when_v1_receipts_are_at_capacity() {
+        let database = TestDatabase::new();
+        let mut backend = SqliteWindowsLogBackend::open(database.path()).unwrap();
+        backend
+            .connection
+            .execute(
+                "INSERT INTO log_apps(owner,app_instance) VALUES('owner-a','app-a')",
+                [],
+            )
+            .unwrap();
+        backend
+            .connection
+            .execute(
+                "INSERT INTO log_streams(owner,app_instance,stream,next_sequence,first_available_sequence) VALUES('owner-a','app-a','stdout',4097,1)",
+                [],
+            )
+            .unwrap();
+        for index in 0..MAX_LOG_RECEIPTS {
+            backend
+                .connection
+                .execute(
+                    "INSERT INTO log_receipts(owner,app_instance,stream,request_id,fingerprint,sequence,digest) VALUES('owner-a','app-a','legacy',?1,zeroblob(32),1,?2)",
+                    params![format!("legacy-{index}"), "0".repeat(64)],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            backend.append(
+                "owner-a",
+                "app-a",
+                "legacy",
+                "new-legacy",
+                b"legacy",
+                session_limits(),
+            ),
+            Err(PipeBrokerFault::ResourceExhausted)
+        );
+        let receipt = backend
+            .append_sequenced(
+                "owner-a",
+                "app-a",
+                "stdout",
+                "v2-after-cap",
+                4096,
+                b"v2",
+                session_limits(),
+            )
+            .unwrap();
+        assert_eq!(receipt.sequence, 4097);
+        let sequenced_count: u64 = backend
+            .connection
+            .query_row("SELECT count(*) FROM log_sequenced_receipts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(sequenced_count, 1);
+        let legacy_count: u64 = backend
+            .connection
+            .query_row("SELECT count(*) FROM log_receipts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(legacy_count, MAX_LOG_RECEIPTS as u64);
+        drop(backend);
+
+        let mut reopened = SqliteWindowsLogBackend::open(database.path()).unwrap();
+        assert!(
+            reopened
+                .append_sequenced(
+                    "owner-a",
+                    "app-a",
+                    "stdout",
+                    "v2-after-cap",
+                    4096,
+                    b"v2",
+                    session_limits(),
+                )
+                .unwrap()
+                .replayed
+        );
+    }
+
+    #[test]
+    fn sqlite_schema_migration_preserves_legacy_receipts() {
+        let database = TestDatabase::new();
+        let connection = Connection::open(database.path()).unwrap();
+        for (_, schema) in &LOG_DB_SCHEMA[..LOG_DB_SCHEMA.len() - 1] {
+            connection.execute_batch(schema).unwrap();
+        }
+        connection
+            .execute("INSERT INTO log_meta(singleton,format) VALUES(1,1)", [])
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO log_apps(owner,app_instance) VALUES('owner-a','app-a')",
+                [],
+            )
+            .unwrap();
+        let digest = hex(&Sha256::digest(b"legacy"));
+        connection
+            .execute(
+                "INSERT INTO log_streams(owner,app_instance,stream,next_sequence,first_available_sequence) VALUES('owner-a','app-a','stdout',2,1)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO log_records(owner,app_instance,stream,sequence,digest,payload) VALUES('owner-a','app-a','stdout',1,?1,?2)",
+                params![digest, b"legacy".as_slice()],
+            )
+            .unwrap();
+        let fingerprint = append_fingerprint(
+            &StreamKey("owner-a".into(), "app-a".into(), "stdout".into()),
+            "legacy-request",
+            b"legacy",
+        );
+        connection
+            .execute(
+                "INSERT INTO log_receipts(owner,app_instance,stream,request_id,fingerprint,sequence,digest) VALUES('owner-a','app-a','stdout','legacy-request',?1,1,?2)",
+                params![fingerprint.as_slice(), digest],
+            )
+            .unwrap();
+        connection.execute_batch("PRAGMA user_version=1").unwrap();
+        drop(connection);
+
+        let mut backend = SqliteWindowsLogBackend::open(database.path()).unwrap();
+        let version: i64 = backend
+            .connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, DB_SCHEMA_VERSION);
+        let legacy_replay = backend
+            .append(
+                "owner-a",
+                "app-a",
+                "stdout",
+                "legacy-request",
+                b"legacy",
+                session_limits(),
+            )
+            .unwrap();
+        assert!(legacy_replay.replayed);
+        assert_eq!(legacy_replay.sequence, 1);
+        assert_eq!(backend.append_head("owner-a", "app-a", "stdout"), Ok(1));
+        let new = backend
+            .append_sequenced(
+                "owner-a",
+                "app-a",
+                "stdout",
+                "sequenced-request",
+                1,
+                b"new",
+                session_limits(),
+            )
+            .unwrap();
+        assert_eq!(new.sequence, 2);
+        let legacy_count: u64 = backend
+            .connection
+            .query_row("SELECT count(*) FROM log_receipts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(legacy_count, 1);
     }
 
     #[test]

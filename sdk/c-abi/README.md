@@ -1,7 +1,7 @@
 # OzmaOS C transport ABI (development scaffold)
 
 `include/ozmaos_sdk.h` is the versioned C consumer contract. The current
-version is `1.15`; the library accepts same-major requested versions at or
+version is `1.16`; the library accepts same-major requested versions at or
 below its minor version and reports the current version through
 `ozma_sdk_negotiate_abi`. Provider creation follows the same rule and still
 checks the provider struct size before reading its v1 fields.
@@ -32,6 +32,16 @@ operations.
 ABI 1.15 adds a typed helper for current file-entry snapshots (operation 37).
 Its cursor preserves owner and graph/content continuation state; response JSON
 remains opaque.
+ABI 1.16 adds operations 44–45 and typed C/C++ helpers for sequenced log
+append and append-authorized head lookup. Sequenced append includes the
+expected previous sequence in its payload, so its stable request ID binds the
+stream, sequence precondition, and event bytes. Clients must persist and reuse
+the expected sequence and payload for an ambiguous retry. Querying head and
+resubmitting the payload at the new head creates a new append; it does not
+recover the pending request. Stale/future requests must be surfaced as
+conflicts, not automatically resent with a new sequence. The existing
+operation 20 helper and wire shape remain available for legacy clients. New
+operations require an ABI 1.16 provider.
 `examples/fake_settings_client.c`
 shows client creation, one exchange, response access, and handle destruction.
 Its provider is deliberately fake; it demonstrates the transport seam and is
@@ -93,9 +103,10 @@ The expected output is `{"value":"dark"}`. The extended contract smoke is
 - Stable broker operation IDs are 1 health, 2-4 workload, 5-6 settings, and 7 get, 8 put, 9 open, 10 read, 11 renew,
   12 release, 13 snapshot, 14 committed feed, 15 metadata index query, 16
   observe batches, 17 residency warm, 18 leased residency read, 19 residency
-  release, 20-22 log append/tail/export, 23-28 collaboration
+  release, 20-22 legacy log append/tail/export, 23-28 collaboration
   open/join/propose/observe/revoke/close, 29 payload-bearing collaboration
-  observe, 30 typed status read, and 31 mapping bootstrap. Operation 31 was
+  observe, 30 typed status read, and 31 mapping bootstrap. Operations 44–45
+  provide sequenced log append and append-authorized head lookup. Operation 31 was
   added in ABI 1.8 and requires a separate manifest capability and local
   operation grant. These operations accept the broker's
   bounded typed JSON payloads and retain the same typed error mapping as the
@@ -112,6 +123,11 @@ The expected output is `{"value":"dark"}`. The extended contract smoke is
   The returned buffer contains the broker receipt, page, or export JSON. The
   broker derives owner and caller scope from its authenticated session; these
   client helpers add no authority and do not qualify log storage.
+- ABI 1.16 provides `ozma_ozmalog_append_sequenced` and
+  `ozma_ozmalog_head`. Preserve the expected previous sequence and payload to
+  replay a pending append; a stale sequence must be surfaced for reconciliation
+  rather than retried as a new append. A head query followed by resubmission at
+  that new head starts a new append and cannot resolve an earlier lost reply.
 - A major version change is incompatible. Minor additions preserve the v1
   prefix and are accepted by newer shims when the caller requests an older
   minor version; a caller requesting a newer minor is rejected.

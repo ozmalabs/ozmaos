@@ -368,6 +368,11 @@ host = {
         "max_value_bytes": 128,
     },
     "max_log_bytes": 4096,
+    "log_limits": {
+        "max_record_bytes": 4096,
+        "max_records_per_minute": 100,
+        "max_total_bytes_per_minute": 1048576,
+    },
 }
 peer = {
     "manifest_version": 1,
@@ -410,12 +415,17 @@ dashboard = {
         "org.ozma.status.read",
         "org.ozma.app.settings.private",
     ],
-    "optional_capabilities": [],
+    "optional_capabilities": ["org.ozma.log.append"],
     "settings": {
         "namespace": "org.ozma.core-dashboard-cli.private",
         "max_value_bytes": 4096,
     },
     "max_log_bytes": 1024,
+    "log_limits": {
+        "max_record_bytes": 1024,
+        "max_records_per_minute": 100,
+        "max_total_bytes_per_minute": 65536,
+    },
 }
 pathlib.Path(sys.argv[5]).write_text(json.dumps(dashboard, sort_keys=True) + "\n", encoding="utf-8")
 PY
@@ -472,7 +482,7 @@ catalog = {
         "arguments": (["status-mapping-ready"] if negative_case == "mapping-ready" else ["status-negative", negative_case]) if negative_case else [],
         "environment": {},
         "manifest": envelope,
-        "allowed_operations": ["health", *status_operation, *mapping_operation, "settings_get", "settings_put", "ozma_fs_get", "ozma_fs_put", "ozma_fs_open", "ozma_fs_read", "ozma_fs_renew", "ozma_fs_release", "ozma_fs_snapshot", "ozma_fs_committed_feed", "ozma_fs_index_query", "ozma_fs_observe", "ozma_fs_warm", "ozma_fs_residency_read", "ozma_fs_residency_renew", "ozma_fs_session_open", "ozma_fs_session_join", "ozma_fs_session_propose", "ozma_fs_session_observe", "ozma_fs_session_observe_payloads", "ozma_fs_session_revoke", "ozma_fs_session_close", "ozma_log_append", "ozma_log_tail", "ozma_log_export"],
+        "allowed_operations": ["health", *status_operation, *mapping_operation, "settings_get", "settings_put", "ozma_fs_get", "ozma_fs_put", "ozma_fs_open", "ozma_fs_read", "ozma_fs_renew", "ozma_fs_release", "ozma_fs_snapshot", "ozma_fs_committed_feed", "ozma_fs_index_query", "ozma_fs_observe", "ozma_fs_warm", "ozma_fs_residency_read", "ozma_fs_residency_renew", "ozma_fs_session_open", "ozma_fs_session_join", "ozma_fs_session_propose", "ozma_fs_session_observe", "ozma_fs_session_observe_payloads", "ozma_fs_session_revoke", "ozma_fs_session_close", "ozma_log_append", "ozma_log_append_sequenced", "ozma_log_head", "ozma_log_tail", "ozma_log_export"],
         "owner": "owner:qemu-broker-e2e",
         "app_instance": "org.ozmaos.qemu-broker-e2e.initramfs",
         "settings": {
@@ -615,7 +625,7 @@ echo 'ozmaos-dev-initramfs: starting ozmad (development image)'
       fi
       echo 'ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed'
       if [ ! -f /etc/ozma/2b-status-case.json ]; then
-        echo 'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
+        echo 'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; sequenced log operations 44/45 passed'
         echo 'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
       elif /bin/busybox grep -q '"case":"mapping-ready"' /etc/ozma/2b-status-case.json; then
         echo 'ozmaos-app-e2e: mapping READY and StatusRead, settings, OzmaFS and FS7 checks passed'
@@ -756,7 +766,7 @@ if [[ -z "$NEGATIVE_CASE" ]]; then
     'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozmaos.qemu-cabi-status'
     'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozma.core-dashboard-cli'
     'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
-    'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
+    'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; sequenced log operations 44/45 passed'
     'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
   )
 elif [[ "$NEGATIVE_CASE" == mapping-ready ]]; then

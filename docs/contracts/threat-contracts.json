@@ -24,9 +24,9 @@
       "test_selector": "unmapped_manifest_capability_cannot_create_an_operation_grant",
       "status": "partial",
       "limitations": [
-        "Development manifest and signer policy are not production authority. ABI 1.13 collaboration helpers, ABI 1.14 file-entry lookup/feed helpers, and ABI 1.15 snapshot helper bind operation numbers and request shapes; they do not create capabilities or operation grants, and host authorization remains required."
+        "Development manifest and signer policy are not production authority. ABI 1.13 collaboration helpers, ABI 1.14 file-entry lookup/feed helpers, ABI 1.15 snapshot helper, and ABI 1.16 sequenced-log helpers bind operation numbers and request shapes; they do not create capabilities or operation grants, and host authorization remains required."
       ],
-      "normative_source_sha256": "69231c7cc1ffd038f418e1f606b2a99924bc536794bb7693568b540838138e37"
+      "normative_source_sha256": "4a31dc8c774eeb6ea218dbbf438543d019cd85c34efc476d8462e82eec32e6d3"
     },
     {
       "id": "persistence-receipts",

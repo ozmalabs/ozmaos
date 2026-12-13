@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-pub const ABI_VERSION: u32 = 0x0001_000f;
+pub const ABI_VERSION: u32 = 0x0001_0010;
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LOG_STREAM_BYTES: usize = 128;
 const MAX_LOG_RECORD_BYTES: usize = 8 * 1024;
@@ -530,6 +530,89 @@ pub unsafe extern "C" fn ozma_ozmalog_append(
                 client,
                 20,
                 serde_json::json!({"stream":stream,"payload":payload}),
+                out_response,
+            )
+        }
+    })
+}
+
+/// Append a record with an explicit previous-sequence precondition. Reusing
+/// the same expected sequence and payload replays the latest receipt; stale or
+/// future sequence values are rejected by the broker without appending.
+#[no_mangle]
+/// # Safety
+/// `client`, `out_response`, and the stream/payload ranges must be valid for
+/// this call. The stream is a 1–128 byte ASCII identifier; payload is at most
+/// 8192 bytes.
+pub unsafe extern "C" fn ozma_ozmalog_append_sequenced(
+    client: *mut OzmaClient,
+    stream: *const u8,
+    stream_len: usize,
+    expected_previous_sequence: u64,
+    payload: *const u8,
+    payload_len: usize,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if out_response.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        unsafe { *out_response = ptr::null_mut() };
+        if client.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        let stream = match unsafe { log_stream(stream, stream_len) } {
+            Ok(stream) => stream,
+            Err(error) => return error,
+        };
+        let payload = match unsafe { log_payload(payload, payload_len) } {
+            Ok(payload) => payload,
+            Err(error) => return error,
+        };
+        unsafe {
+            log_exchange(
+                client,
+                44,
+                serde_json::json!({
+                    "stream": stream,
+                    "expected_previous_sequence": expected_previous_sequence,
+                    "payload": payload
+                }),
+                out_response,
+            )
+        }
+    })
+}
+
+/// Read the current sequence head for an append-authorized stream without
+/// requiring the separate log-read grant.
+#[no_mangle]
+/// # Safety
+/// `client`, `out_response`, and the stream range must be valid for this call.
+/// The stream is a 1–128 byte ASCII identifier.
+pub unsafe extern "C" fn ozma_ozmalog_head(
+    client: *mut OzmaClient,
+    stream: *const u8,
+    stream_len: usize,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if out_response.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        unsafe { *out_response = ptr::null_mut() };
+        if client.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        let stream = match unsafe { log_stream(stream, stream_len) } {
+            Ok(stream) => stream,
+            Err(error) => return error,
+        };
+        unsafe {
+            log_exchange(
+                client,
+                45,
+                serde_json::json!({"stream": stream}),
                 out_response,
             )
         }
@@ -1194,14 +1277,15 @@ pub unsafe extern "C" fn ozma_client_destroy(client: *mut OzmaClient) {
 }
 
 fn operation_is_supported(code: u32) -> bool {
-    (1..=37).contains(&code)
+    (1..=37).contains(&code) || (44..=45).contains(&code)
 }
 
 fn operation_is_supported_for_abi(code: u32, provider_abi: u32) -> bool {
     operation_is_supported(code)
         && (code <= 34
             || ((35..=36).contains(&code) && provider_abi >> 16 == 1 && provider_abi as u16 >= 12)
-            || (code == 37 && provider_abi >> 16 == 1 && provider_abi as u16 >= 15))
+            || (code == 37 && provider_abi >> 16 == 1 && provider_abi as u16 >= 15)
+            || ((44..=45).contains(&code) && provider_abi >> 16 == 1 && provider_abi as u16 >= 16))
 }
 
 fn abi_version_supported(requested: u32) -> bool {
@@ -1347,7 +1431,10 @@ mod tests {
         assert!(operation_is_supported(35));
         assert!(operation_is_supported(36));
         assert!(operation_is_supported(37));
+        assert!(operation_is_supported(44));
+        assert!(operation_is_supported(45));
         assert!(!operation_is_supported(38));
+        assert!(!operation_is_supported(43));
     }
 
     #[test]
@@ -1361,6 +1448,10 @@ mod tests {
         assert!(!operation_is_supported_for_abi(37, 0x0001_000c));
         assert!(!operation_is_supported_for_abi(37, 0x0001_000e));
         assert!(operation_is_supported_for_abi(37, 0x0001_000f));
+        assert!(!operation_is_supported_for_abi(44, 0x0001_000f));
+        assert!(!operation_is_supported_for_abi(45, 0x0001_000f));
+        assert!(operation_is_supported_for_abi(44, 0x0001_0010));
+        assert!(operation_is_supported_for_abi(45, 0x0001_0010));
     }
 
     #[test]
@@ -1377,8 +1468,9 @@ mod tests {
         assert!(abi_version_supported(0x0001_000d));
         assert!(abi_version_supported(0x0001_000e));
         assert!(abi_version_supported(0x0001_000f));
-        assert_eq!(ABI_VERSION, 0x0001_000f);
-        assert!(!abi_version_supported(0x0001_0010));
+        assert_eq!(ABI_VERSION, 0x0001_0010);
+        assert!(abi_version_supported(0x0001_0010));
+        assert!(!abi_version_supported(0x0001_0011));
         assert!(!abi_version_supported(0x0002_0000));
         assert!(!abi_version_supported(0x0000_0000));
     }
