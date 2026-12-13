@@ -5451,6 +5451,10 @@ impl TestGate {
 }
 
 impl WindowsWorkloadLifecycleProviderFactory for WindowsWorkloadProcessManager {
+    fn clone_box(&self) -> Box<dyn WindowsWorkloadLifecycleProviderFactory> {
+        Box::new(self.clone())
+    }
+
     fn get_provider_for_authorized_session(
         &self,
         _session: &super::AuthorizedWindowsSession,

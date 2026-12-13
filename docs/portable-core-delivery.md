@@ -142,6 +142,20 @@ plus service configuration, SCM lifecycle and report validation. This is
 native development evidence for that runner, not qualification; physical
 power-loss durability and the remaining 2C.6 matrix stay open.
 
+The 2C.5 authorized-bridge concurrency increment adds a bounded concurrent
+Named Pipe listener. It authenticates each connection before starting a worker,
+keeps a first-instance-protected pipe slot alive, caps active workers, and
+drains authorized requests before workload shutdown. Workload Get/Submit/Stop
+dispatch through cloned per-session lifecycle factories; other Core operations
+retain serialized bridge dispatch. The service uses eight workers and a
+30-second exchange timeout. The signed Named Pipe test blocks Submit inside
+the Core provider and requires a second client's Get to finish within three
+seconds. The focused test passes under Wine, Windows GNU service and test
+harness compilation pass, and `scripts/check.sh` passes locally. Native hosted
+validation is pending; the broader
+provider matrix, retention limits, other Windows editions, SQLite path race,
+and power-loss durability remain open. Keep 2C `in_progress`.
+
 Windows OzmaFS migration coverage now exercises both supported receipt schema
 predecessors: the layout before `payload_bytes` and the intermediate layout
 before `outcome`. The focused test opens each populated database and verifies

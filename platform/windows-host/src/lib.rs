@@ -14,20 +14,19 @@ use ozmaos_broker_contracts::{
     AuthorizedRequestContext, BrokerRequest, Operation, RequestHandler, StrictJson,
     PROTOCOL_VERSION,
 };
-#[cfg(test)]
-use ozmaos_core_runtime_services::CoreWorkloadGetHandler;
 mod service_control;
 mod window_station;
 mod windows_logs;
 mod workload_process;
 use ozmaos_core_runtime_services::{
-    CoreRuntimeServices, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
-    FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor, FileEntrySnapshotPage,
-    HealthSnapshot, ItemPutOutcome, ItemPutReceipt, ItemStoreProvider, StoredItem, WorkloadBackend,
-    WorkloadCapability, WorkloadDesiredPhase, WorkloadGetDesired, WorkloadGetObserved,
-    WorkloadGetProvider, WorkloadGetRequest, WorkloadGetResponse, WorkloadMutationResponse,
-    WorkloadObservedPhase, WorkloadRequirements, WorkloadStopProvider, WorkloadStopRequest,
-    WorkloadSubmitProvider, WorkloadSubmitRequest, MAX_FILE_ENTRY_PAGE,
+    CoreRuntimeServices, CoreWorkloadGetHandler, CoreWorkloadStopHandler,
+    CoreWorkloadSubmitHandler, FileEntry, FileEntryChange, FileEntryChangeKind,
+    FileEntryFeedCursor, FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor,
+    FileEntrySnapshotPage, HealthSnapshot, ItemPutOutcome, ItemPutReceipt, ItemStoreProvider,
+    StoredItem, WorkloadBackend, WorkloadCapability, WorkloadDesiredPhase, WorkloadGetDesired,
+    WorkloadGetObserved, WorkloadGetProvider, WorkloadGetRequest, WorkloadGetResponse,
+    WorkloadMutationResponse, WorkloadObservedPhase, WorkloadRequirements, WorkloadStopProvider,
+    WorkloadStopRequest, WorkloadSubmitProvider, WorkloadSubmitRequest, MAX_FILE_ENTRY_PAGE,
 };
 use ozmaos_core_settings_broker::{
     CoreSettingsHandler, SettingValue, SettingsBinding, SettingsProvider, SettingsPut,
@@ -57,6 +56,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 pub use windows_logs::{
     MemoryWindowsLogBackend, SqliteWindowsLogBackend, UnavailableWindowsLogBackend,
@@ -5212,6 +5212,252 @@ mod sqlite_private_settings_tests {
         );
     }
 
+    #[derive(Default)]
+    struct PipeWorkloadSubmitGate {
+        entered: Mutex<bool>,
+        released: Mutex<bool>,
+        changed: std::sync::Condvar,
+    }
+
+    impl PipeWorkloadSubmitGate {
+        fn block_submit(&self) {
+            let mut entered = self.entered.lock().unwrap();
+            *entered = true;
+            self.changed.notify_all();
+            drop(entered);
+            let mut released = self.released.lock().unwrap();
+            while !*released {
+                released = self.changed.wait(released).unwrap();
+            }
+        }
+
+        fn wait_until_entered(&self, timeout: Duration) -> bool {
+            let deadline = Instant::now() + timeout;
+            let mut entered = self.entered.lock().unwrap();
+            while !*entered {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let (next, result) = self.changed.wait_timeout(entered, remaining).unwrap();
+                entered = next;
+                if result.timed_out() && !*entered {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn release(&self) {
+            *self.released.lock().unwrap() = true;
+            self.changed.notify_all();
+        }
+    }
+
+    #[derive(Clone)]
+    struct GatedPipeWorkloadFactory(Arc<PipeWorkloadSubmitGate>);
+
+    impl WindowsWorkloadLifecycleProviderFactory for GatedPipeWorkloadFactory {
+        fn clone_box(&self) -> Box<dyn WindowsWorkloadLifecycleProviderFactory> {
+            Box::new(self.clone())
+        }
+
+        fn get_provider_for_authorized_session(
+            &self,
+            _session: &AuthorizedWindowsSession,
+        ) -> Box<dyn WorkloadGetProvider> {
+            Box::new(GatedPipeWorkloadGetProvider)
+        }
+
+        fn submit_provider_for_authorized_session(
+            &self,
+            _session: &AuthorizedWindowsSession,
+        ) -> Box<dyn WorkloadSubmitProvider> {
+            Box::new(GatedPipeWorkloadSubmitProvider(self.0.clone()))
+        }
+
+        fn stop_provider_for_authorized_session(
+            &self,
+            _session: &AuthorizedWindowsSession,
+        ) -> Box<dyn WorkloadStopProvider> {
+            Box::new(GatedPipeWorkloadStopProvider)
+        }
+    }
+
+    struct GatedPipeWorkloadGetProvider;
+
+    impl WorkloadGetProvider for GatedPipeWorkloadGetProvider {
+        fn get(
+            &mut self,
+            _session: &AppSessionContext,
+            workload_id: &str,
+        ) -> Result<WorkloadGetResponse, PipeBrokerFault> {
+            Ok(WorkloadGetResponse {
+                store_revision: 1,
+                desired: WorkloadGetDesired {
+                    id: workload_id.to_owned(),
+                    revision: 1,
+                    backend: WorkloadBackend::NativeProcess,
+                    phase: WorkloadDesiredPhase::Running,
+                    artifact_digest: "a".repeat(64),
+                    requirements: WorkloadRequirements::default(),
+                    admission_reservation_id: None,
+                },
+                observed: WorkloadGetObserved {
+                    phase: WorkloadObservedPhase::Running,
+                    applied_revision: Some(1),
+                    failure: None,
+                },
+            })
+        }
+    }
+
+    struct GatedPipeWorkloadSubmitProvider(Arc<PipeWorkloadSubmitGate>);
+
+    impl WorkloadSubmitProvider for GatedPipeWorkloadSubmitProvider {
+        fn submit(
+            &mut self,
+            _session: &AppSessionContext,
+            _request_id: &str,
+            _request: &WorkloadSubmitRequest,
+        ) -> Result<WorkloadMutationResponse, PipeBrokerFault> {
+            self.0.block_submit();
+            Ok(WorkloadMutationResponse {
+                disposition:
+                    ozmaos_core_runtime_services::WorkloadMutationDisposition::DesiredCommitted,
+                execution: ozmaos_core_runtime_services::WorkloadMutationExecution::Pending,
+                store_revision: 1,
+                workload_revision: 1,
+                replayed: false,
+            })
+        }
+    }
+
+    struct GatedPipeWorkloadStopProvider;
+
+    impl WorkloadStopProvider for GatedPipeWorkloadStopProvider {
+        fn stop(
+            &mut self,
+            _session: &AppSessionContext,
+            _request_id: &str,
+            _request: &WorkloadStopRequest,
+        ) -> Result<WorkloadMutationResponse, PipeBrokerFault> {
+            Err(PipeBrokerFault::Unavailable)
+        }
+    }
+
+    #[test]
+    fn signed_named_pipe_get_completes_while_submit_is_blocked_in_core_provider() {
+        let database = TestDatabase::new();
+        let digest = "a".repeat(64);
+        let authorized = workload_lifecycle_session()
+            .with_allowed_workload_artifact_digests([digest.clone()])
+            .unwrap();
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-workload-concurrent-e2e-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let gate = Arc::new(PipeWorkloadSubmitGate::default());
+        let bridge = CoreServicesRuntimeBridge::open_sqlite(
+            database.path(),
+            HealthSnapshot {
+                supervisor_generation: 4,
+                desired_workloads: 0,
+                workload_backend: "native_process_test".into(),
+            },
+        )
+        .unwrap()
+        .with_workload_lifecycle_provider_factory(GatedPipeWorkloadFactory(gate.clone()));
+        let shutting_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_shutdown = shutting_down.clone();
+        let server_pipe_name = pipe_name.clone();
+        let server = thread::spawn(move || {
+            let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
+            let mut descriptor = null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        null_mut(),
+                    )
+                },
+                0
+            );
+            let _descriptor = SecurityDescriptorAllocation(descriptor);
+            let descriptor = unsafe { &mut *descriptor.cast::<SECURITY_DESCRIPTOR>() };
+            let mut security =
+                unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
+            let mut bridge = bridge;
+            serve_core_runtime_listener_concurrent_until_with_exchange_timeout_and_observer(
+                &server_pipe_name,
+                &mut security,
+                &authority,
+                Instant::now() + Duration::from_secs(15),
+                Duration::from_secs(10),
+                || server_shutdown.load(std::sync::atomic::Ordering::Acquire),
+                &mut bridge,
+                4,
+                |_| {},
+            )
+            .unwrap()
+        });
+
+        let submit_pipe_name = pipe_name.clone();
+        let submit = thread::spawn(move || {
+            named_pipe_exchange(
+                &submit_pipe_name,
+                2,
+                json!({
+                    "workload_id":"blocked-submit",
+                    "expected_store_revision":0,
+                    "backend":"native_process",
+                    "artifact_digest":digest
+                }),
+            )
+        });
+        assert!(
+            gate.wait_until_entered(Duration::from_secs(5)),
+            "Submit did not reach its provider gate"
+        );
+
+        let get_pipe_name = pipe_name.clone();
+        let (get_tx, get_rx) = std::sync::mpsc::channel();
+        let get = thread::spawn(move || {
+            let response =
+                named_pipe_exchange(&get_pipe_name, 3, json!({"workload_id":"concurrent-get"}));
+            let _ = get_tx.send(response);
+        });
+        let get_result = get_rx.recv_timeout(Duration::from_secs(3));
+
+        // Always release Submit before joining, including the serialized-path
+        // failure case, so the listener can drain its workers cleanly.
+        gate.release();
+        let submit_response = submit.join().unwrap();
+        let get_thread_result = get.join();
+        shutting_down.store(true, std::sync::atomic::Ordering::Release);
+        let accepted = server.join().unwrap();
+
+        assert_eq!(accepted, 2);
+        assert_eq!(
+            submit_response["result"]["Ok"]["disposition"],
+            "desired_committed"
+        );
+        assert!(
+            get_thread_result.is_ok(),
+            "concurrent Get client panicked before receiving its response"
+        );
+        let get_response = get_result
+            .expect("authorized Get must complete while Submit is blocked in its provider");
+        assert_eq!(
+            get_response["result"]["Ok"]["desired"]["id"],
+            "concurrent-get"
+        );
+    }
+
     #[test]
     fn signed_catalog_authority_rejects_ambiguous_matching_peer_entries() {
         let allowed = "a".repeat(64);
@@ -6248,6 +6494,15 @@ pub trait CanonicalRuntimeBridge {
         request: &Self::BrokerRequest,
         deadline: Instant,
     ) -> Result<Value, PipeBrokerFault>;
+}
+
+/// A canonical bridge that can expose an independent per-request workload
+/// lifecycle provider. The listener uses this seam to keep WorkloadGet,
+/// WorkloadSubmit and WorkloadStop off the bridge's serialized dispatch path.
+pub trait ConcurrentCanonicalRuntimeBridge: CanonicalRuntimeBridge + Send {
+    fn clone_workload_lifecycle_factory(
+        &self,
+    ) -> Option<Box<dyn WindowsWorkloadLifecycleProviderFactory>>;
 }
 
 fn dispatch_core_runtime_bridge<B: CanonicalRuntimeBridge>(
@@ -7523,6 +7778,8 @@ pub trait WindowsWorkloadGetProviderFactory: Send {
 /// validation. The factory must bind state to the complete authorized session
 /// and its authenticated pipe peer.
 pub trait WindowsWorkloadLifecycleProviderFactory: Send {
+    fn clone_box(&self) -> Box<dyn WindowsWorkloadLifecycleProviderFactory>;
+
     fn get_provider_for_authorized_session(
         &self,
         session: &AuthorizedWindowsSession,
@@ -7542,6 +7799,17 @@ pub trait WindowsWorkloadLifecycleProviderFactory: Send {
     /// Factories without managed processes may keep the default no-op.
     fn shutdown(&self, _deadline: Instant) -> Result<(), String> {
         Ok(())
+    }
+}
+
+impl<B, F> ConcurrentCanonicalRuntimeBridge for CoreServicesRuntimeBridge<B, F>
+where
+    CoreServicesRuntimeBridge<B, F>: CanonicalRuntimeBridge + Send,
+{
+    fn clone_workload_lifecycle_factory(
+        &self,
+    ) -> Option<Box<dyn WindowsWorkloadLifecycleProviderFactory>> {
+        CoreServicesRuntimeBridge::clone_workload_lifecycle_factory(self)
     }
 }
 
@@ -7729,6 +7997,14 @@ impl<B> CoreServicesRuntimeBridge<B, UnavailableFileEntryReadProvider> {
 }
 
 impl<B, F> CoreServicesRuntimeBridge<B, F> {
+    fn clone_workload_lifecycle_factory(
+        &self,
+    ) -> Option<Box<dyn WindowsWorkloadLifecycleProviderFactory>> {
+        self.workload_lifecycle_factory
+            .as_ref()
+            .map(|factory| factory.clone_box())
+    }
+
     /// Construct the bridge with an explicitly selected read-only file-entry
     /// provider. The provider and settings database are separate dependencies.
     pub fn with_file_entry_read_provider(
@@ -8057,6 +8333,69 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + ItemStoreProvider + C
         }
         Ok(value)
     }
+}
+
+fn dispatch_concurrent_workload_request(
+    factory: &dyn WindowsWorkloadLifecycleProviderFactory,
+    session: &AuthorizedWindowsSession,
+    request_id: &str,
+    operation: u32,
+    payload: &Value,
+    deadline: Instant,
+) -> Result<Value, PipeBrokerFault> {
+    if Instant::now() >= deadline {
+        return Err(PipeBrokerFault::Unavailable);
+    }
+    let (context, request) = authorized_settings_request(session, request_id, operation, payload)?;
+    context.authorize_request(&request)?;
+    let result = match request.operation {
+        Operation::WorkloadGet => {
+            require_workload_capability(
+                &context,
+                ozmaos_core_runtime_services::workload_get::WORKLOAD_GET_CAPABILITY,
+            )?;
+            let body: WorkloadGetRequest = serde_json::from_value(request.payload.0.clone())
+                .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+            ozmaos_core_runtime_services::validate_workload_id(&body.workload_id)?;
+            let provider =
+                BoxedWorkloadGetProvider(factory.get_provider_for_authorized_session(session));
+            CoreWorkloadGetHandler::new(provider).handle(&context, &request)
+        }
+        Operation::WorkloadSubmit => {
+            require_workload_capability(
+                &context,
+                ozmaos_core_runtime_services::WORKLOAD_SUBMIT_CAPABILITY,
+            )?;
+            let body: WorkloadSubmitRequest = serde_json::from_value(request.payload.0.clone())
+                .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+            ozmaos_core_runtime_services::validate_workload_id(&body.workload_id)?;
+            validate_workload_digest(&body.artifact_digest)?;
+            let provider = BoxedWorkloadSubmitProvider(
+                factory.submit_provider_for_authorized_session(session),
+            );
+            CoreWorkloadSubmitHandler::new(provider).handle(&context, &request)
+        }
+        Operation::WorkloadStop => {
+            require_workload_capability(
+                &context,
+                ozmaos_core_runtime_services::WORKLOAD_STOP_CAPABILITY,
+            )?;
+            let body: WorkloadStopRequest = serde_json::from_value(request.payload.0.clone())
+                .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+            ozmaos_core_runtime_services::validate_workload_id(&body.workload_id)?;
+            if body.expected_workload_revision == 0 {
+                return Err(PipeBrokerFault::InvalidRequest);
+            }
+            let provider =
+                BoxedWorkloadStopProvider(factory.stop_provider_for_authorized_session(session));
+            CoreWorkloadStopHandler::new(provider).handle(&context, &request)
+        }
+        _ => return Err(PipeBrokerFault::Unsupported),
+    }?;
+    if Instant::now() >= deadline {
+        return Err(PipeBrokerFault::Unavailable);
+    }
+    Ok(result)
 }
 
 fn require_workload_capability(
@@ -9007,22 +9346,7 @@ fn create_and_accept_authorized_pipe_with_deadlines<A: VerifiedCatalogSessionAut
         lpSecurityDescriptor: (security.descriptor as *mut SECURITY_DESCRIPTOR).cast(),
         bInheritHandle: 0,
     };
-    let pipe = unsafe {
-        CreateNamedPipeW(
-            wide_name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            MAX_PIPE_FRAME_BYTES,
-            MAX_PIPE_FRAME_BYTES,
-            0,
-            &attributes,
-        )
-    };
-    if pipe.is_null() || pipe as isize == -1 {
-        return Err(HostBoundaryError::PipeCreationFailed);
-    }
-    let pipe = OwnedPipeHandle(pipe);
+    let pipe = create_named_pipe_instance(&wide_name, &attributes, true, 1)?;
 
     connect_pipe_until(pipe.0, connect_deadline)?;
     let prefetched_length_high_byte = read_initial_frame_byte(pipe.0, connection_setup_deadline)?;
@@ -9039,6 +9363,34 @@ fn create_and_accept_authorized_pipe_with_deadlines<A: VerifiedCatalogSessionAut
         prefetched_length_high_byte,
         session,
     })
+}
+
+fn create_named_pipe_instance(
+    wide_name: &[u16],
+    attributes: &SECURITY_ATTRIBUTES,
+    first_instance: bool,
+    max_instances: u32,
+) -> Result<OwnedPipeHandle, HostBoundaryError> {
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if first_instance {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let pipe = unsafe {
+        CreateNamedPipeW(
+            wide_name.as_ptr(),
+            open_mode,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            max_instances,
+            MAX_PIPE_FRAME_BYTES,
+            MAX_PIPE_FRAME_BYTES,
+            0,
+            attributes,
+        )
+    };
+    if pipe.is_null() || pipe as isize == -1 {
+        return Err(HostBoundaryError::PipeCreationFailed);
+    }
+    Ok(OwnedPipeHandle(pipe))
 }
 
 /// Consume only the high byte of the frame length before impersonation.
@@ -9282,6 +9634,235 @@ where
         },
         |stage| (observer.borrow_mut())(&format!("pipe-listener:{stage}")),
     )
+}
+
+/// Serve authorized requests with a bounded set of worker threads. Pipe
+/// creation, peer identity capture, and catalog/session authorization remain
+/// on the listener thread. Only an already-authorized connection is moved to a
+/// worker. Workload lifecycle requests use an independent provider factory;
+/// all other operations retain the canonical bridge's serialized path.
+///
+/// One idle instance remains open as the accept slot while workers run. The
+/// first created instance uses `FILE_FLAG_FIRST_PIPE_INSTANCE`; every later
+/// instance uses the same explicit DACL and remote-client rejection policy.
+/// The idle slot is replaced immediately after it accepts a connection, so at
+/// least one server-owned instance keeps the pipe name claimed for the entire
+/// listener lifetime.
+pub fn serve_core_runtime_listener_concurrent_until_with_exchange_timeout_and_observer<A, S, B, O>(
+    pipe_name: &str,
+    security: &mut ServicePipeSecurity<'_>,
+    authority: &A,
+    deadline: Instant,
+    exchange_timeout: Duration,
+    mut shutdown: S,
+    bridge: &mut B,
+    max_workers: usize,
+    observe: O,
+) -> Result<usize, ListenerError>
+where
+    A: VerifiedCatalogSessionAuthority,
+    S: FnMut() -> bool,
+    B: ConcurrentCanonicalRuntimeBridge,
+    O: FnMut(&str) + Send,
+{
+    if exchange_timeout.is_zero() || exchange_timeout > MAX_PIPE_TIMEOUT {
+        return Err(ListenerError::InvalidPipeTimeout);
+    }
+    if max_workers == 0 || max_workers > 254 {
+        return Err(ListenerError::InvalidPipeTimeout);
+    }
+
+    let wide_name = local_pipe_name(pipe_name).map_err(|error| match error {
+        HostBoundaryError::InvalidPipeName => ListenerError::InvalidPipeName,
+        _ => ListenerError::PipeConnectFailed,
+    })?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: (security.descriptor as *mut SECURITY_DESCRIPTOR).cast(),
+        bInheritHandle: 0,
+    };
+    let max_instances = (max_workers + 1) as u32;
+    let mut accept_slot = create_named_pipe_instance(&wide_name, &attributes, true, max_instances)
+        .map_err(|error| match error {
+            HostBoundaryError::InvalidServiceSecurityDescriptor => {
+                ListenerError::InvalidServiceSecurityDescriptor
+            }
+            _ => ListenerError::PipeCreationFailed,
+        })?;
+    // Capture a cloneable manager factory before worker dispatch begins. A
+    // slow non-workload bridge operation must not delay workload requests
+    // while they try to clone the factory.
+    let workload_factory = bridge.clone_workload_lifecycle_factory();
+    let bridge = Mutex::new(bridge);
+    let observer = Mutex::new(observe);
+    let mut accepted = 0_usize;
+
+    thread::scope(|scope| -> Result<(), ListenerError> {
+        let mut workers: Vec<thread::ScopedJoinHandle<'_, ()>> = Vec::with_capacity(max_workers);
+        loop {
+            let mut index = 0;
+            while index < workers.len() {
+                if workers[index].is_finished() {
+                    let worker = workers.swap_remove(index);
+                    if worker.join().is_err() {
+                        (observer.lock().unwrap_or_else(|e| e.into_inner()))("worker-panicked");
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+
+            if shutdown() || Instant::now() >= deadline {
+                break;
+            }
+            if workers.len() >= max_workers {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let connect_deadline = Instant::now()
+                .checked_add(remaining.min(LISTENER_ACCEPT_POLL))
+                .ok_or(ListenerError::InvalidPipeTimeout)?;
+            let accepted_pipe = match connect_pipe_until(accept_slot.0, connect_deadline) {
+                Ok(()) => {
+                    let connected = std::mem::replace(
+                        &mut accept_slot,
+                        create_named_pipe_instance(&wide_name, &attributes, false, max_instances)
+                            .map_err(|_| ListenerError::PipeCreationFailed)?,
+                    );
+                    connected
+                }
+                Err(HostBoundaryError::PipeConnectTimeout) => {
+                    // Cancel-and-drain leaves no outstanding OVERLAPPED use.
+                    // Replacing the idle instance preserves an open server
+                    // handle while avoiding reuse of the canceled instance.
+                    let replacement =
+                        create_named_pipe_instance(&wide_name, &attributes, false, max_instances)
+                            .map_err(|_| ListenerError::PipeCreationFailed)?;
+                    accept_slot = replacement;
+                    (observer.lock().unwrap_or_else(|e| e.into_inner()))("accept-timeout");
+                    continue;
+                }
+                Err(_) => return Err(ListenerError::PipeConnectFailed),
+            };
+
+            let connection_setup_deadline = Instant::now()
+                .checked_add(exchange_timeout)
+                .ok_or(ListenerError::InvalidPipeTimeout)?;
+            let prefetched_length_high_byte =
+                match read_initial_frame_byte(accepted_pipe.0, connection_setup_deadline) {
+                    Ok(value) if value == 0 => value,
+                    Ok(_) => {
+                        (observer.lock().unwrap_or_else(|e| e.into_inner()))(
+                            "client-frame-rejected",
+                        );
+                        continue;
+                    }
+                    Err(HostBoundaryError::PipeInitialFrameTimeout) => {
+                        (observer.lock().unwrap_or_else(|e| e.into_inner()))(
+                            "client-prefix-timeout",
+                        );
+                        continue;
+                    }
+                    Err(_) => {
+                        (observer.lock().unwrap_or_else(|e| e.into_inner()))("client-prefix-error");
+                        continue;
+                    }
+                };
+            let session = match authorize_connected_pipe(accepted_pipe.0, authority) {
+                Ok(session) if Instant::now() < connection_setup_deadline => session,
+                Ok(_) => {
+                    (observer.lock().unwrap_or_else(|e| e.into_inner()))(
+                        "client-authorization-timeout",
+                    );
+                    continue;
+                }
+                Err(HostBoundaryError::AuthorityRejected) => {
+                    (observer.lock().unwrap_or_else(|e| e.into_inner()))("authority-rejected");
+                    continue;
+                }
+                Err(error) => {
+                    (observer.lock().unwrap_or_else(|e| e.into_inner()))(&format!(
+                        "peer-identity-rejected:{error:?}"
+                    ));
+                    continue;
+                }
+            };
+
+            accepted += 1;
+            (observer.lock().unwrap_or_else(|e| e.into_inner()))("client-authorized");
+            let connection = AuthorizedPipeConnection {
+                pipe: accepted_pipe,
+                prefetched_length_high_byte,
+                session,
+            };
+            let exchange_deadline = Instant::now()
+                .checked_add(exchange_timeout)
+                .ok_or(ListenerError::InvalidPipeTimeout)?;
+            let request_factory = workload_factory
+                .as_deref()
+                .map(WindowsWorkloadLifecycleProviderFactory::clone_box);
+            let bridge_ref = &bridge;
+            let observer_ref = &observer;
+            workers.push(scope.spawn(move || {
+                let exchange = connection.serve_one_request_until(
+                    exchange_deadline,
+                    |session, request_id, operation, payload, request_deadline| {
+                        let is_workload = matches!(
+                            operation_from_pipe_code(operation),
+                            Some(
+                                Operation::WorkloadGet
+                                    | Operation::WorkloadSubmit
+                                    | Operation::WorkloadStop
+                            )
+                        );
+                        if is_workload {
+                            if let Some(factory) = request_factory.as_deref() {
+                                return dispatch_concurrent_workload_request(
+                                    factory,
+                                    session,
+                                    request_id,
+                                    operation,
+                                    payload,
+                                    request_deadline,
+                                );
+                            }
+                        }
+                        let mut bridge_guard =
+                            bridge_ref.lock().unwrap_or_else(|error| error.into_inner());
+                        dispatch_core_runtime_bridge(
+                            &mut **bridge_guard,
+                            session,
+                            request_id,
+                            operation,
+                            payload,
+                            request_deadline,
+                        )
+                    },
+                );
+                let stage = match exchange {
+                    Ok(()) => "client-exchange-complete".to_owned(),
+                    Err(PipeExchangeError::DeadlineExpired) => "client-exchange-timeout".to_owned(),
+                    Err(error) => format!("client-exchange-error:{error:?}"),
+                };
+                (observer_ref
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()))(&stage);
+            }));
+        }
+
+        // Stop admission first, then join every authorized request before
+        // returning to service shutdown. The idle pipe is dropped after drain.
+        for worker in workers {
+            if worker.join().is_err() {
+                (observer.lock().unwrap_or_else(|e| e.into_inner()))("worker-panicked");
+            }
+        }
+        Ok(())
+    })?;
+    drop(accept_slot);
+    Ok(accepted)
 }
 
 /// Serve the Core runtime bridge with a listener deadline for accept polling
@@ -9622,6 +10203,10 @@ impl Drop for OwnedHandle {
 }
 
 struct OwnedPipeHandle(HANDLE);
+
+// SAFETY: the wrapper owns the pipe handle exclusively and transfers that
+// ownership into exactly one scoped listener worker at a time.
+unsafe impl Send for OwnedPipeHandle {}
 
 impl Drop for OwnedPipeHandle {
     fn drop(&mut self) {

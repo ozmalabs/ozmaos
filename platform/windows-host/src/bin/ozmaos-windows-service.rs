@@ -19,7 +19,7 @@ mod windows_main {
     use ozmaos_core_runtime_services::HealthSnapshot;
     use ozmaos_windows_host as service_control;
     use ozmaos_windows_host::{
-        serve_core_runtime_listener_until_with_exchange_timeout_and_observer,
+        serve_core_runtime_listener_concurrent_until_with_exchange_timeout_and_observer,
         CoreServicesRuntimeBridge, NativeProcessLaunch, NativeProcessLaunchRegistry,
         RestrictedWorkloadLaunchToken, ServicePipeSecurity, ServiceStopReason, ServiceStopToken,
         ServiceTimeouts, SignedCatalogSessionAuthority, SqliteWindowsLogBackend, TrustedLaunchRoot,
@@ -43,6 +43,7 @@ mod windows_main {
     use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
 
     const CORE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+    const CORE_REQUEST_WORKER_LIMIT: usize = 8;
 
     windows_service::define_windows_service!(ffi_service_main, service_main);
 
@@ -251,10 +252,13 @@ mod windows_main {
 
             let mut consecutive_accept_timeouts = 0u64;
             while !stop.is_stop_requested() {
-                // Poll accepts briefly so SCM stop requests are observed;
-                // each accepted exchange receives its own bounded deadline.
-                let deadline = Instant::now() + Duration::from_millis(500);
-                serve_core_runtime_listener_until_with_exchange_timeout_and_observer(
+                // The listener polls the stop token while it accepts. It keeps
+                // serving requests for a long window so a slow authorized
+                // exchange cannot block admission of unrelated requests. On
+                // stop or deadline, it joins all request workers before
+                // returning; shutdown then drains the workload manager.
+                let deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
+                serve_core_runtime_listener_concurrent_until_with_exchange_timeout_and_observer(
                     &pipe_name,
                     &mut security,
                     authority,
@@ -262,6 +266,7 @@ mod windows_main {
                     CORE_REQUEST_TIMEOUT,
                     || stop.is_stop_requested(),
                     bridge,
+                    CORE_REQUEST_WORKER_LIMIT,
                     |stage| {
                         let stage = stage.strip_prefix("pipe-listener:").unwrap_or(stage);
                         if stage == "accept-timeout" {
