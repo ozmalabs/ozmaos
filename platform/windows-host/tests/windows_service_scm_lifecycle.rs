@@ -1080,7 +1080,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let limited_submit_trace = fs::read_to_string(&submit_trace_path)
             .map_err(|error| format!("read process-limit Submit trace: {error}"))?;
         let configured_readback_marker =
-            "job:resource-limits:readback:cpu_rate_basis_points=10000:job_memory_limit_bytes=67108864:active_process_limit=1:verified=true";
+            "submit:process:job:resource-limits:readback:cpu_rate_basis_points=10000:job_memory_limit_bytes=67108864:active_process_limit=1:verified=true";
         if !limited_submit_trace
             .lines()
             .any(|line| line == configured_readback_marker)

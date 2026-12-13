@@ -81,7 +81,7 @@ CASES["workload_resource_limits"] = {
     "submit_store_revision": 7,
     "submit_workload_revision": 1,
     "configured_readback_marker": (
-        "job:resource-limits:readback:cpu_rate_basis_points=10000:"
+        "submit:process:job:resource-limits:readback:cpu_rate_basis_points=10000:"
         "job_memory_limit_bytes=67108864:active_process_limit=1:verified=true"
     ),
     "process_limit_exit_marker": "get:process-exit:code=0xe2000718",

@@ -106,6 +106,19 @@ assertions. This is native process-termination evidence for that runner; the
 remaining owner/paging/cursor and interruption matrix, SQLite path-replacement
 race, and physical power-loss model remain open.
 
+The 2C.6 authorization-change test obtains an OzmaFS file-entry snapshot cursor
+through the signed Named Pipe/Core route while the app has `org.ozma.fs.read`,
+closes and reopens the SQLite provider, then presents the cursor from the same
+app instance/owner under a new signed catalog without that grant. It requires
+typed denial before provider access and unchanged revision, entry and change
+row counts. The focused Wine selector passed 1/1. Hosted run `49105530666` on
+commit `55b3d4d` passed the full native Windows standard-user host suite on
+Windows Server 2025 Datacenter build 26100 (154 passed, 0 failed, 5 ignored),
+including this test. The overall workflow later failed in the separate SCM
+resource-limit case; this is native development evidence for the cursor
+authorization transition only. SQLite path-replacement race, full owner/paging
+matrix, physical power-loss durability and 2C.6 closure remain open.
+
 Hosted run `49078162140` passed native host-boundary and service-configuration
 tests, but did not reach crash recovery: the workload root stayed active and
 the harness found no direct fixture child. The report's process snapshot
@@ -431,10 +444,16 @@ WorkloadGet validator rejects failures paired with `Stopped`, so the route
 returned `Unavailable`. This confirms the cap denied child creation. The
 provider now reports an unexpected exit from an active job as `Lost` with
 `ProcessExited`, and the runtime-services contract test covers valid Lost and
-rejected Stopped-with-failure responses. A native rerun remains required to
-verify the corrected composed route and cleanup. Job memory limit is commit
-charge, not RSS or physical resident memory. Production launcher authority
-remains open, so 2C.5 is still in progress.
+rejected Stopped-with-failure responses. Hosted run `49106483873` then failed
+at the readback assertion because it omitted the `submit:process:` trace prefix;
+the report trace contained the exact verified one-process policy. Report
+SHA-256 `de2df97042f87d1bb91fb434c1c4d89b3b5bc1363cdb5d9ddecd3b89f4669cfc`.
+The fixture and validator now require the full prefixed marker and capture it
+immediately after Submit. This run did not reach the quota/Get assertions, so a
+native rerun remains required to verify the corrected composed route and
+cleanup. Job memory limit is commit charge, not RSS or physical resident
+memory. Production launcher authority remains open, so 2C.5 is still in
+progress.
 
 The current 2C.5 launch-authority increment adds a configured `TrustedLaunchRoot`
 and fails closed when a registry has no root. It accepts only an unprivileged

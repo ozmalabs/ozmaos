@@ -447,7 +447,7 @@ def validate(report: Any) -> None:
         or resource_limits.get("submit_store_revision") != 7
         or resource_limits.get("submit_workload_revision") != 1
         or resource_limits.get("configured_readback_marker") != (
-            "job:resource-limits:readback:cpu_rate_basis_points=10000:"
+            "submit:process:job:resource-limits:readback:cpu_rate_basis_points=10000:"
             "job_memory_limit_bytes=67108864:active_process_limit=1:verified=true"
         )
         or resource_limits.get("process_limit_exit_marker") != "get:process-exit:code=0xe2000718"
