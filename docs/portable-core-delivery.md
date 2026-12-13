@@ -160,6 +160,9 @@ pass under Wine. The strengthened snapshot route test also obtains a valid
 cursor through a second signed owner session before checking cross-owner
 denial. Hosted native confirmation for these latest test changes is pending;
 this evidence does not establish physical power-loss durability.
+Opening the intermediate no-`outcome` schema also repairs zero `payload_bytes`
+left by an earlier interrupted split migration, in the same transaction that
+adds the outcome column.
 
 The current 2C.6 local path-replacement increment adds a lifetime Windows
 handle lease for each configured SQLite database used by Settings, OzmaFS,

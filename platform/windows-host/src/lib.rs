@@ -3072,7 +3072,7 @@ mod sqlite_private_settings_tests {
                  payload_bytes INTEGER NOT NULL DEFAULT 0, result_revision INTEGER, \
                  current_revision INTEGER, PRIMARY KEY(owner,request_id)",
                 "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision) \
-                 VALUES('alice','put-once','doc',0,'receipt-digest',x'6e6577',3,1,1);",
+                 VALUES('alice','put-once','doc',0,'receipt-digest',x'6e6577',0,1,1);",
             ),
         ] {
             let directory = TestDirectory::new();
@@ -6613,6 +6613,7 @@ impl SqliteFileEntryReadProvider {
                 .execute_batch(
                     "BEGIN IMMEDIATE; \
                      ALTER TABLE receipts ADD COLUMN outcome TEXT NOT NULL DEFAULT 'committed'; \
+                     UPDATE receipts SET payload_bytes=length(payload) WHERE payload_bytes=0; \
                      COMMIT;",
                 )
                 .map_err(|_| PipeBrokerFault::Unavailable)?;
