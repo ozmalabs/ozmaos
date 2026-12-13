@@ -1390,7 +1390,14 @@ regression commits settings and OzmaFS items through the bridge, drops the
 composition, reopens all stores, replays the exact request IDs, and reads both
 values. Focused provider and bridge cases pass under Wine. These are local
 development checks: native Windows provider execution, interruption during
-file-entry writes, and the SQLite path-reopen race remain open.
+file-entry writes, and the SQLite path-reopen race remain open. The SCM fixture
+now provisions a state directory writable by the service identity, then runs a
+real restricted workload that tries to create a WAL-like sidecar and rename an
+existing state sentinel. The report validator requires both operations to
+return access denied, the sentinel to remain unchanged, and the workload to
+remain running across repeated observations. This tests the untrusted-workload
+boundary; it does not make SQLite's sidecar open atomic against trusted
+directory writers. Native hosted confirmation of the new case is pending.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,

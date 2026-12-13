@@ -20,6 +20,7 @@ REQUIRED_CASES = {
     "stale_peer_authorization",
     "pipe_windows_logs",
     "workload_submit_running",
+    "sqlite_sidecar_path_acl",
     "workload_resource_limits",
     "workload_overlap_lifecycle",
     "workload_recovery_lost_stop",
@@ -404,6 +405,41 @@ def validate_candidate_sid_probe(
 
 
 
+def validate_sqlite_sidecar_path_acl(value: Any, fixture_root: Any) -> None:
+    if not isinstance(value, dict) or value.get("status") != "passed":
+        raise ValueError("sqlite_sidecar_path_acl must be a passed native workload case")
+    if not isinstance(fixture_root, str) or not fixture_root:
+        raise ValueError("sqlite_sidecar_path_acl requires the fixture root")
+    expected_state = PureWindowsPath(fixture_root) / "state"
+    expected_paths = {
+        "probe_path": expected_state / "sqlite-sidecar-probe-wal",
+        "rename_source": expected_state / "sqlite-sidecar-probe-existing",
+        "rename_destination": expected_state / "sqlite-sidecar-probe-existing.moved",
+    }
+    for field, expected in expected_paths.items():
+        actual = value.get(field)
+        if (
+            not isinstance(actual, str)
+            or PureWindowsPath(actual).as_posix().casefold() != expected.as_posix().casefold()
+        ):
+            raise ValueError(f"sqlite_sidecar_path_acl {field} escaped the fixture state directory")
+    for field in (
+        "restricted_workload_create_denied",
+        "restricted_workload_rename_denied",
+        "source_unchanged",
+        "destination_absent",
+    ):
+        if value.get(field) is not True:
+            raise ValueError(f"sqlite_sidecar_path_acl must prove {field}")
+    if value.get("expected_denial") != "ERROR_ACCESS_DENIED":
+        raise ValueError("sqlite_sidecar_path_acl must retain the Windows access-denied result")
+    if (
+        not isinstance(value.get("stable_running_observations"), int)
+        or value["stable_running_observations"] < 5
+    ):
+        raise ValueError("sqlite_sidecar_path_acl must retain five stable workload observations")
+
+
 def validate(report: Any) -> None:
     if not isinstance(report, dict):
         raise ValueError("report must be a JSON object")
@@ -471,6 +507,7 @@ def validate(report: Any) -> None:
             expected = "passed or exercised" if name in SETUP_CASES else "passed"
             raise ValueError(f"case {name} must be {expected}, got {status!r}")
     validate_service_account_acl_setup(cases["service_account_acl_setup"], report["service_name"])
+    validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
     overlap_case = cases["workload_overlap_lifecycle"]
     overlap_stop = overlap_case.get("normal_stop") if isinstance(overlap_case, dict) else None
     if (

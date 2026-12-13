@@ -276,6 +276,10 @@ fn workload_fixture_child_mode_uses_an_exact_quoted_command_line_argument() {
     assert!(WORKLOAD_FIXTURE_SOURCE.contains("WaitForSingleObject(child.hProcess, 250)"));
     assert!(WORKLOAD_FIXTURE_SOURCE.contains("0xe4000000"));
     assert!(WORKLOAD_FIXTURE_SOURCE.contains("ExitProcess(0xe2000000"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("--probe-write="));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("--probe-rename="));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("ERROR_ACCESS_DENIED"));
+    assert!(WORKLOAD_FIXTURE_SOURCE.contains("MoveFileW(state_rename_source"));
 }
 
 #[test]
@@ -301,7 +305,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     evidence.deferred.extend([
         "full provider suite and workload concurrency/retention limits".to_owned(),
         "Windows edition-specific qualification beyond the recorded runner".to_owned(),
-        "power-loss durability and SQLite path-replacement race qualification".to_owned(),
+        "power-loss durability and SQLite sidecar identity against trusted directory writers"
+            .to_owned(),
     ]);
     let diagnostic_private_window_objects =
         std::env::var_os("OZMA_DIAGNOSTIC_PRIVATE_WINDOW_OBJECTS").as_deref()
@@ -324,6 +329,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "pipe_settings_and_ozmafs_put",
         "stale_peer_authorization",
         "workload_submit_running",
+        "sqlite_sidecar_path_acl",
         "workload_overlap_lifecycle",
         "workload_recovery_lost_stop",
         "workload_resource_limits",
@@ -653,6 +659,73 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "{error}; service startup trace: {startup_trace:?}; workload submit trace: {submit_trace:?}; workload get trace: {get_trace:?}; SCM status: {status}"
             )
         })?;
+        let state_dir = fixture.root.join("state");
+        let sidecar_probe_path = state_dir.join("sqlite-sidecar-probe-wal");
+        let sidecar_rename_source = state_dir.join("sqlite-sidecar-probe-existing");
+        let sidecar_rename_destination =
+            PathBuf::from(format!("{}.moved", sidecar_rename_source.display()));
+        for _ in 0..5 {
+            if sidecar_probe_path.exists()
+                || sidecar_rename_destination.exists()
+                || !sidecar_rename_source.is_file()
+                || fs::read(&sidecar_rename_source)
+                    .map_err(|error| format!("read protected sidecar rename sentinel: {error}"))?
+                    != b"protected SQLite sidecar sentinel"
+            {
+                return Err(
+                    "restricted workload changed SQLite state-directory sidecar files".into(),
+                );
+            }
+            let stable_observation = pipe_request(
+                &fixture.pipe_name,
+                "workload_get",
+                json!({"workload_id":"lifecycle-ping"}),
+            )?;
+            if stable_observation["desired"]["phase"] != "running"
+                || stable_observation["observed"]["phase"] != "running"
+            {
+                return Err(format!(
+                    "restricted workload exited instead of reporting sidecar mutations denied: {stable_observation}"
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let final_observation = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-ping"}),
+        )?;
+        if sidecar_probe_path.exists() || sidecar_rename_destination.exists() {
+            return Err(
+                "restricted workload created or renamed a SQLite sidecar probe file".into(),
+            );
+        }
+        if final_observation["desired"]["phase"] != "running"
+            || final_observation["observed"]["phase"] != "running"
+            || !sidecar_rename_source.is_file()
+            || fs::read(&sidecar_rename_source)
+                .map_err(|error| format!("read protected sidecar sentinel after probe: {error}"))?
+                != b"protected SQLite sidecar sentinel"
+        {
+            return Err(format!(
+                "restricted workload did not retain its running state and unchanged sidecar sentinel: {final_observation}"
+            ));
+        }
+        evidence.cases.insert(
+            "sqlite_sidecar_path_acl".into(),
+            json!({
+                "status":"passed",
+                "probe_path":sidecar_probe_path,
+                "rename_source":sidecar_rename_source,
+                "rename_destination":sidecar_rename_destination,
+                "restricted_workload_create_denied":true,
+                "restricted_workload_rename_denied":true,
+                "expected_denial":"ERROR_ACCESS_DENIED",
+                "source_unchanged":true,
+                "destination_absent":true,
+                "stable_running_observations":5
+            }),
+        );
         evidence.cases.insert(
             "workload_submit_running".into(),
             json!({
@@ -1692,6 +1765,8 @@ fn create_fixture_with_ace_crash(
     let bin_dir = root.join("bin");
     let control_dir = root.join("control");
     let state_dir = root.join("state");
+    let sidecar_probe_path = state_dir.join("sqlite-sidecar-probe-wal");
+    let sidecar_rename_source = state_dir.join("sqlite-sidecar-probe-existing");
     let launch_root = root.join("launch");
     let service_exe = bin_dir.join("ozmaos-windows-service.exe");
     let config_path = control_dir.join("service.json");
@@ -1819,7 +1894,7 @@ fn create_fixture_with_ace_crash(
         "launches": [{
             "artifact_sha256":artifact_sha256,
             "image":launch_image,
-            "arguments":["--spawn-descendant"],
+            "arguments":["--spawn-descendant",format!("--probe-write={}",sidecar_probe_path.display()),format!("--probe-rename={}",sidecar_rename_source.display())],
             "working_directory":null,
             "resources":{"cpu_rate_basis_points":10000,"job_memory_limit_bytes":67108864,"active_process_limit":2}
         }]
@@ -2149,6 +2224,15 @@ fn apply_service_acl(fixture: &Fixture) -> Result<ServiceAclSetupEvidence, Strin
     let encoded = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
     fs::write(&fixture.config_path, encoded)
         .map_err(|error| format!("write explicit service pipe DACL: {error}"))?;
+    let state_dir = fixture.root.join("state");
+    let probe_path = state_dir.join("sqlite-sidecar-probe-wal");
+    let rename_source = state_dir.join("sqlite-sidecar-probe-existing");
+    let rename_destination = PathBuf::from(format!("{}.moved", rename_source.display()));
+    if probe_path.exists() || rename_source.exists() || rename_destination.exists() {
+        return Err("SQLite sidecar ACL probe paths were not initially empty".into());
+    }
+    fs::write(&rename_source, b"protected SQLite sidecar sentinel")
+        .map_err(|error| format!("create protected sidecar rename sentinel: {error}"))?;
     Ok(ServiceAclSetupEvidence {
         service_sid,
         trusted_launch_root,

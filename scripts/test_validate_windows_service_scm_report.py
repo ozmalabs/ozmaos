@@ -49,6 +49,18 @@ CASES["service_account_acl_setup"] = {
         "workload_traverse_read_attributes": True,
     },
 }
+CASES["sqlite_sidecar_path_acl"] = {
+    "status": "passed",
+    "probe_path": r"C:\Program Files\OzmaScmFixture-123\state\sqlite-sidecar-probe-wal",
+    "rename_source": r"C:\Program Files\OzmaScmFixture-123\state\sqlite-sidecar-probe-existing",
+    "rename_destination": r"C:\Program Files\OzmaScmFixture-123\state\sqlite-sidecar-probe-existing.moved",
+    "restricted_workload_create_denied": True,
+    "restricted_workload_rename_denied": True,
+    "expected_denial": "ERROR_ACCESS_DENIED",
+    "source_unchanged": True,
+    "destination_absent": True,
+    "stable_running_observations": 5,
+}
 CASES["start_and_running"] = {"status": "passed", "pid": 10}
 CASES["pipe_windows_logs"] = {
     "status": "passed",
@@ -729,6 +741,37 @@ class WindowsServiceReportTests(unittest.TestCase):
             "candidate_sid_probe": candidate_probe(),
         }
         VALIDATOR.validate(value)
+
+    def test_sidecar_acl_case_requires_native_denials_and_unchanged_sentinel(self) -> None:
+        for field in (
+            "restricted_workload_create_denied",
+            "restricted_workload_rename_denied",
+            "source_unchanged",
+            "destination_absent",
+        ):
+            with self.subTest(field=field):
+                value = report()
+                value["cases"]["sqlite_sidecar_path_acl"][field] = False
+                with self.assertRaisesRegex(ValueError, "sqlite_sidecar_path_acl must prove"):
+                    VALIDATOR.validate(value)
+
+    def test_sidecar_acl_case_rejects_paths_outside_fixture_state(self) -> None:
+        value = report()
+        value["cases"]["sqlite_sidecar_path_acl"]["rename_source"] = (
+            r"C:\Program Files\OzmaScmFixture-123\launch\sentinel"
+        )
+        with self.assertRaisesRegex(ValueError, "escaped the fixture state directory"):
+            VALIDATOR.validate(value)
+
+    def test_sidecar_acl_case_requires_access_denied_and_stable_observations(self) -> None:
+        value = report()
+        value["cases"]["sqlite_sidecar_path_acl"]["expected_denial"] = "ERROR_PATH_NOT_FOUND"
+        with self.assertRaisesRegex(ValueError, "must retain the Windows access-denied result"):
+            VALIDATOR.validate(value)
+        value = report()
+        value["cases"]["sqlite_sidecar_path_acl"]["stable_running_observations"] = 4
+        with self.assertRaisesRegex(ValueError, "five stable workload observations"):
+            VALIDATOR.validate(value)
 
     def test_passed_workload_requires_candidate_probe(self) -> None:
         value = report()

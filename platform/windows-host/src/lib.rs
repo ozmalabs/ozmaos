@@ -1145,7 +1145,9 @@ const SETTINGS_SQLITE_RECEIPTS_TABLE: &str =
 /// its lifetime path lease pins the database leaf and every ancestor against
 /// replacement while SQLite uses the configured name. WAL/SHM sidecars still
 /// use separate before/after path and ACL checks because SQLite creates and
-/// removes them dynamically. FULL sync does not qualify storage durability.
+/// removes them dynamically. The checked parent DACL excludes untrusted write
+/// grants; the path checks do not bind sidecar identity against trusted
+/// directory writers. FULL sync does not qualify storage durability.
 pub struct SqlitePrivateSettingsBackend {
     connection: Connection,
     _path_lease: SqliteDatabasePathLease,

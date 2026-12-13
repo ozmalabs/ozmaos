@@ -10,6 +10,89 @@ __declspec(dllimport) NTSTATUS __stdcall NtDelayExecution(
 
 static wchar_t workload_image[32768];
 static wchar_t workload_command[65536];
+static wchar_t state_probe_path[32768];
+static wchar_t state_rename_source[32768];
+static wchar_t state_rename_destination[32768];
+
+static int extract_argument_value(const wchar_t *marker, wchar_t *output,
+                                  unsigned long capacity) {
+    const wchar_t *command = GetCommandLineW();
+    const wchar_t *text = command;
+
+    if (command == NULL) {
+        return 0;
+    }
+    while (*text != 0) {
+        const wchar_t *candidate = text;
+        unsigned long index = 0;
+        while (marker[index] != 0 && candidate[index] == marker[index]) {
+            ++index;
+        }
+        if (marker[index] == 0) {
+            unsigned long length = 0;
+            int quoted = candidate > command && candidate[-1] == L'"';
+            candidate += index;
+            while (*candidate != 0 && (quoted ? *candidate != L'"'
+                                             : (*candidate != L' ' && *candidate != L'\t'))) {
+                if (length + 1 >= capacity) {
+                    return 0;
+                }
+                output[length++] = *candidate++;
+            }
+            output[length] = 0;
+            return length != 0;
+        }
+        ++text;
+    }
+    return 0;
+}
+
+static void require_state_sidecar_mutations_denied(void) {
+    HANDLE probe;
+    DWORD error;
+    if (!extract_argument_value(L"--probe-write=", state_probe_path,
+                                sizeof(state_probe_path) / sizeof(state_probe_path[0])) ||
+        !extract_argument_value(L"--probe-rename=", state_rename_source,
+                                sizeof(state_rename_source) / sizeof(state_rename_source[0]))) {
+        ExitProcess(0xe6000001);
+    }
+    probe = CreateFileW(state_probe_path, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                        FILE_ATTRIBUTE_NORMAL, NULL);
+    if (probe != INVALID_HANDLE_VALUE) {
+        CloseHandle(probe);
+        ExitProcess(0xe6000002);
+    }
+    error = GetLastError();
+    if (error != ERROR_ACCESS_DENIED) {
+        ExitProcess(0xe6000000 | (error & 0xffff));
+    }
+
+    {
+        unsigned long length = 0;
+        while (state_rename_source[length] != 0 &&
+               length + 8 < sizeof(state_rename_destination) / sizeof(state_rename_destination[0])) {
+            state_rename_destination[length] = state_rename_source[length];
+            ++length;
+        }
+        if (state_rename_source[length] != 0) {
+            ExitProcess(0xe6000003);
+        }
+        state_rename_destination[length++] = L'.';
+        state_rename_destination[length++] = L'm';
+        state_rename_destination[length++] = L'o';
+        state_rename_destination[length++] = L'v';
+        state_rename_destination[length++] = L'e';
+        state_rename_destination[length++] = L'd';
+        state_rename_destination[length] = 0;
+    }
+    if (MoveFileW(state_rename_source, state_rename_destination)) {
+        ExitProcess(0xe6000004);
+    }
+    error = GetLastError();
+    if (error != ERROR_ACCESS_DENIED) {
+        ExitProcess(0xe6000000 | (error & 0xffff));
+    }
+}
 
 /* Copy the inherited environment into a bounded, explicit Unicode block.
  * Keeping the destination writes volatile avoids an optimized CRT memcpy
@@ -208,6 +291,7 @@ __declspec(noreturn) void workload_entry(void) {
         ExitProcess(0xe3000000);
     }
     if (child_mode == 0) {
+        require_state_sidecar_mutations_denied();
         spawn_descendant();
     }
     for (;;) {
