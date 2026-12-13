@@ -1032,8 +1032,16 @@ fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String>
         let crash_trace = read_trace_tail(fixture.root.join("state/workload.submit-trace"));
         let pending_stage = "process:create:window-station:ace-journal=pending";
         if !crash_trace.contains(pending_stage) {
+            let status = query_status(&fixture.service_name)
+                .map(|status| format!("{status:?}"))
+                .unwrap_or_else(|error| format!("unavailable: {error}"));
+            let startup_trace = read_trace_tail(fixture.root.join("state/workload.startup-trace"));
+            let journal_path = fixture.root.join("state/workload.sqlite");
+            let journal = fs::metadata(&journal_path)
+                .map(|metadata| format!("present:{}", metadata.len()))
+                .unwrap_or_else(|error| format!("unavailable: {error}"));
             return Err(format!(
-                "ACE journal crash hook `{phase}` did not retain `{pending_stage}`: {crash_trace:?}"
+                "ACE journal crash hook `{phase}` did not retain `{pending_stage}`: submit_trace={crash_trace:?}; request_error={crash_error}; service_status={status}; startup_trace={startup_trace:?}; journal={journal}"
             ));
         }
         let crashed_station = trace_object_after_marker(&crash_trace, pending_stage)
