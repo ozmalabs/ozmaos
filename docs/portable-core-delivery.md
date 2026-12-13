@@ -33,6 +33,19 @@ results for its recorded environment. Test Windows 11 separately if it differs.
 | 2C.6 OzmaFS | Reopen durable owner-scoped items and file entries. Check paging, stale cursors, authorization changes and interruption during writes. |
 | 2C.7 Service | Install, start, restart, recover and remove the composed service. Verify authority and storage survive the declared restart model and run the full provider suite. |
 
+Hosted run `49062145422` on `2ad8fdd` passed the baseline native SCM lifecycle
+and its report validator on Windows Server 2025 Datacenter build 26100. It
+covers Settings/OzmaFS writes and replay, workload Submit/Get/Stop, concurrent
+workload isolation, lost-stop replay, service restart and crash recovery,
+active-workload drain, removal, ACE journal crash cuts, and current-manager
+WindowStation/Desktop ACE cleanup with DACL baseline readback. The retained
+report SHA-256 is
+`0bd3321729a2000039ff7f9dfa69e96143d1b29b095c958b198bee2cbe306a8b` and its
+qualification label is `none`. This resolves the observed live ACE cleanup
+failure for that hosted environment; 2C remains `in_progress` pending its full
+provider matrix, hard-crash named-job recovery, legacy migration coverage,
+other Windows editions, and remaining authority and durability claims.
+
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact
 transport tests separate. Dashboard fixture evidence cannot qualify production
