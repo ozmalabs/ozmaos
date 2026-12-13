@@ -7029,6 +7029,19 @@ fn start_restricted_job_keeper(
     let ready_wait = unsafe { WaitForSingleObject(ready_event.0, 10_000) };
     if ready_wait != WAIT_OBJECT_0 {
         let error = unsafe { GetLastError() };
+        let helper_wait = unsafe { WaitForSingleObject(process.0, 0) };
+        if helper_wait == WAIT_OBJECT_0 {
+            let mut exit_code = 0;
+            let exit_query = unsafe { GetExitCodeProcess(process.0, &mut exit_code) } != 0;
+            observe(&format!(
+                "keeper:readiness:helper-exited:exit-query={exit_query}:exit-code={exit_code}"
+            ));
+        } else {
+            observe(&format!(
+                "keeper:readiness:helper-state:wait={helper_wait}:win32={}",
+                unsafe { GetLastError() }
+            ));
+        }
         observe(&format!(
             "keeper:readiness:error:wait={ready_wait}:win32={error}"
         ));

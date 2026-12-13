@@ -193,6 +193,15 @@ the cause remains open. The current increment adds bounded helper startup
 stages and inherited-handle/readiness evidence without changing privilege or
 access policy. 2C remains `in_progress`.
 
+Hosted run `49094958831` on `acdfc83` passed the native Windows host-boundary
+and service-configuration suites, including retained-job recovery. SCM
+WorkloadSubmit created the keeper and validated its restricted token, but the
+readiness event timed out after 10 seconds (`WAIT_TIMEOUT=258`). The report
+does not say whether the helper exited or stayed alive. The next diagnostic
+records the helper process wait state and exit code before termination; no
+token, privilege, or ACL change is justified yet. SCM lifecycle and the
+remaining recovery matrix are still open, so 2C remains `in_progress`.
+
 The helper starts runnable as soon as Windows creates it, after receiving only
 the explicit job-wait, release-wait, and readiness-event handles. Its private
 command mode validates all three handle values and performs only the wait,
