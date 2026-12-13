@@ -549,6 +549,15 @@ stopping while unrelated Gets must complete within two seconds; they also
 cover same-request Submit retry, in-memory revision CAS, and stable replay
 revisions across a concurrent Stop.
 
+The durable Windows workload journal now has a cap-boundary regression. It
+fills the SQLite receipt table to 4,096, reopens the manager, verifies an exact
+Submit retry still returns its original receipt, and verifies a new Submit is
+rejected with `ResourceExhausted` without changing the store revision, workload
+records or receipt count. Windows GNU host-test compilation passes and the
+focused test passes under Wine. Native host-suite confirmation is pending; this
+covers receipt retention behavior, not workload concurrency limits or the full
+2C.5 gate.
+
 The follow-up host-owned launch policy applies a 50% CPU hard cap, 512 MiB
 aggregate Job commit limit, and 16-process ceiling per artifact by default.
 The provider configures and queries these limits before creating the child,

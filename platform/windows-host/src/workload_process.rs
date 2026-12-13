@@ -13733,6 +13733,88 @@ mod tests {
     }
 
     #[test]
+    fn durable_workload_receipt_cap_preserves_replay_and_denies_new_submit_after_reopen() {
+        let database = TestDatabase::new();
+        let registry = NativeProcessLaunchRegistry::new(std::iter::empty());
+        let manager = WindowsWorkloadProcessManager::open_sqlite(&database.path, registry.clone())
+            .expect("open workload journal");
+        let session = test_session("owner-cap", "app-cap", "session-cap");
+        let request = WorkloadSubmitRequest {
+            workload_id: "cap-seed".into(),
+            expected_store_revision: 0,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: "a".repeat(64),
+        };
+        let request_hash = request_hash("submit", &request).unwrap();
+        {
+            let mut journal = manager.journal.as_ref().unwrap().lock().unwrap();
+            journal
+                .execute(
+                    "UPDATE workload_meta SET store_revision=1 WHERE singleton=1",
+                    [],
+                )
+                .unwrap();
+            journal
+                .execute(
+                    "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name) \
+                     VALUES('cap-seed','owner-cap','app-cap','session-cap',1,'native_process',?1,'stopped','stopped',NULL,NULL,NULL)",
+                    [&request.artifact_digest],
+                )
+                .unwrap();
+            journal
+                .execute(
+                    "INSERT INTO workload_receipts(owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision) \
+                     VALUES('owner-cap','app-cap','session-cap','cap-seed-request','submit',?1,1,1)",
+                    [request_hash.as_slice()],
+                )
+                .unwrap();
+            let fill = journal.transaction().unwrap();
+            for index in 0..WORKLOAD_SQLITE_MAX_RECEIPTS - 1 {
+                let request_id = format!("capacity-{index:04}");
+                let hash = [(index % 251) as u8; 32];
+                fill
+                    .execute(
+                        "INSERT INTO workload_receipts(owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision) \
+                         VALUES('owner-fill','app-fill','session-fill',?1,'submit',?2,1,1)",
+                        params![request_id, hash.as_slice()],
+                    )
+                    .unwrap();
+            }
+            fill.commit().unwrap();
+            assert_eq!(
+                journal
+                    .query_row("SELECT count(*) FROM workload_receipts", [], |row| row
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                WORKLOAD_SQLITE_MAX_RECEIPTS
+            );
+        }
+        drop(manager);
+
+        let mut reopened = WindowsWorkloadProcessManager::open_sqlite(&database.path, registry)
+            .expect("reopen a full but valid workload journal");
+        let replay = reopened
+            .submit(&session, "cap-seed-request", &request)
+            .expect("exact replay remains available at receipt capacity");
+        assert!(replay.replayed);
+        assert_eq!((replay.store_revision, replay.workload_revision), (1, 1));
+
+        let new_request = WorkloadSubmitRequest {
+            workload_id: "cap-new".into(),
+            expected_store_revision: 1,
+            ..request
+        };
+        assert_eq!(
+            reopened.submit(&session, "cap-new-request", &new_request),
+            Err(BrokerFault::ResourceExhausted)
+        );
+        let state = reopened.state.lock().unwrap();
+        assert_eq!(state.store_revision, 1);
+        assert_eq!(state.records.len(), 1);
+        assert_eq!(state.replay.len(), WORKLOAD_SQLITE_MAX_RECEIPTS as usize);
+    }
+
+    #[test]
     fn stop_after_submit_commit_preserves_submit_response_revision_on_replay() {
         let launch = long_running_launch();
         let digest = digest_path(&launch.image);
