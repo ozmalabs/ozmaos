@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -44,6 +45,33 @@ CASES["service_stop_workload_drain"] = {
     "dacl_readback_verified": True,
     "baseline_acl_preserved": True,
     "cleanup_before_bridge_drop": True,
+}
+JOB_NAME = r"Global\Ozma-Workload-0123456789abcdef"
+CASES["crash_recovery"] = {
+    "status": "passed",
+    "pid_terminated": 20,
+    "pid_after": 21,
+    "live_workload_id": "lifecycle-hard-crash",
+    "root_pid": 100,
+    "descendant_pid": 101,
+    "root_exited_before_restart": True,
+    "descendant_exited_before_restart": True,
+    "named_job_identity_sha256": hashlib.sha256(JOB_NAME.encode()).hexdigest(),
+    "persisted_job_identity_marker": f"submit:job-identity:persisted:name={JOB_NAME}:hex_safe=true",
+    "workload_job_access_denied_marker": f"submit:process:job:restricted-token-open:denied:name={JOB_NAME}:win32=5",
+    "submit_launch_order": [
+        f"submit:process:job:restricted-token-open:denied:name={JOB_NAME}:win32=5",
+        f"submit:job-identity:persisted:name={JOB_NAME}:hex_safe=true",
+        "submit:process:resume:ready",
+    ],
+    "job_empty_before_ace_pruning": True,
+    "recovered_observation": "lost",
+    "exact_submit_replay_did_not_relaunch": True,
+    "startup_trace": [
+        f"startup:workload-job:recovered:name={JOB_NAME}:active_processes_before=2:terminated=true:active_processes_after=0",
+        "startup:workload-jobs:drained:count=1",
+        "startup:window-station:ace-journal=stale-object-absent:object=Service-0x0-1$",
+    ],
 }
 CASES["window_object_lifecycle"] = {
     "status": "passed",
@@ -304,6 +332,59 @@ class WindowsServiceReportTests(unittest.TestCase):
             "service_sid": "S-1-5-80-1",
         }
         VALIDATOR.validate(value)
+
+    def test_crash_recovery_requires_a_live_root_and_descendant(self) -> None:
+        value = report()
+        value["cases"]["crash_recovery"]["descendant_exited_before_restart"] = False
+        with self.assertRaisesRegex(ValueError, "crash_recovery must prove"):
+            VALIDATOR.validate(value)
+
+    def test_crash_recovery_requires_job_drain_before_ace_pruning(self) -> None:
+        value = report()
+        value["cases"]["crash_recovery"]["startup_trace"].reverse()
+        with self.assertRaisesRegex(ValueError, "correlated and drained before ACE pruning"):
+            VALIDATOR.validate(value)
+
+    def test_crash_recovery_correlates_exact_named_job_identity(self) -> None:
+        value = report()
+        value["cases"]["crash_recovery"]["startup_trace"][0] = (
+            "startup:workload-job:recovered:name=Global\\Ozma-Other-Job:"
+            "active_processes_before=2:terminated=true:active_processes_after=0"
+        )
+        with self.assertRaisesRegex(ValueError, "correlated and drained before ACE pruning"):
+            VALIDATOR.validate(value)
+
+    def test_crash_recovery_requires_live_job_members_to_be_terminated(self) -> None:
+        for fields in (
+            "active_processes_before=0:terminated=false:active_processes_after=0",
+            "active_processes_before=1:terminated=true:active_processes_after=0",
+            "active_processes_before=2:terminated=false:active_processes_after=0",
+        ):
+            with self.subTest(fields=fields):
+                value = report()
+                value["cases"]["crash_recovery"]["startup_trace"][0] = (
+                    f"startup:workload-job:recovered:name={JOB_NAME}:{fields}"
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "correlated and drained before ACE pruning"
+                ):
+                    VALIDATOR.validate(value)
+
+    def test_crash_recovery_requires_workload_token_job_access_denial(self) -> None:
+        value = report()
+        value["cases"]["crash_recovery"]["workload_job_access_denied_marker"] = (
+            f"submit:process:job:restricted-token-open:allowed:name={JOB_NAME}:win32=0"
+        )
+        with self.assertRaisesRegex(ValueError, "crash_recovery must prove"):
+            VALIDATOR.validate(value)
+
+    def test_crash_recovery_requires_durable_identity_before_resume(self) -> None:
+        value = report()
+        value["cases"]["crash_recovery"]["persisted_job_identity_marker"] = (
+            f"submit:job-identity:pending:name={JOB_NAME}"
+        )
+        with self.assertRaisesRegex(ValueError, "crash_recovery must prove"):
+            VALIDATOR.validate(value)
 
     def test_window_object_cleanup_requires_both_names_to_be_absent(self) -> None:
         value = report()

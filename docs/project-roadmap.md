@@ -732,6 +732,25 @@ these new fault cuts is pending; this only covers reconciliation on the next gra
 startup-wide reconciliation, named-job draining, or ACE removal. Keep 2C
 `in_progress`.
 
+Current local follow-up adds workload journal schema v4 with a random opaque
+named Job Object identity committed transactionally before the suspended root
+is resumed. Job handles are non-inheritable; the job DACL grants SYSTEM and the
+service identity, and the exact restricted workload token must fail both an
+`AccessCheck` and a real impersonated `OpenJobObjectW` attempt. Startup validates
+the journal, drains every recorded job to zero processes, reconciles running
+records to Lost, and only then prunes stale WindowStation ACE rows or admits the
+pipe listener. Duplicate or malformed identities, inaccessible objects, and
+legacy active records without an identity fail closed. The SCM fixture is now
+configured to launch a direct descendant in the same job, and its report
+validator requires both process handles to signal before service restart,
+durable identity before resume, job drain before ACE reconciliation, and
+idempotent Lost/replay behavior.
+Windows GNU harness compilation and the Wine-supported workload suite pass;
+Wine skips the restricted-token runtime probes and does not establish native
+job DACL behavior. The expanded report validator passes 39 local tests. Native
+SCM execution and report validation for this change
+are pending. Keep 2C `in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 

@@ -44,14 +44,13 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 #[cfg(debug_assertions)]
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, SetLastError, ERROR_FILE_NOT_FOUND, ERROR_NO_TOKEN,
-    HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, SetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+    ERROR_NO_TOKEN, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows_sys::Win32::Security::Authorization::SE_WINDOW_OBJECT;
-#[cfg(debug_assertions)]
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
     AccessCheck, AclSizeInformation, AddAccessAllowedAceEx, AddAce, AdjustTokenPrivileges, CopySid,
@@ -73,7 +72,6 @@ use windows_sys::Win32::Security::{
     GetSecurityDescriptorGroup, GetSecurityDescriptorOwner, SetSecurityDescriptorGroup,
     SetSecurityDescriptorOwner, TokenOwner, TokenPrimaryGroup, TOKEN_OWNER, TOKEN_PRIMARY_GROUP,
 };
-#[cfg(debug_assertions)]
 use windows_sys::Win32::Security::{ImpersonateLoggedOnUser, RevertToSelf};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -96,7 +94,7 @@ use windows_sys::Win32::System::Console::{AllocConsole, FreeConsole, GetConsoleW
 use windows_sys::Win32::System::Environment::{FreeEnvironmentStringsW, GetEnvironmentStringsW};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation, OpenJobObjectW,
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -146,6 +144,18 @@ unsafe extern "system" {
     fn RtlGetLastNtStatus() -> i32;
 }
 
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    fn BCryptGenRandom(
+        algorithm: *mut core::ffi::c_void,
+        buffer: *mut u8,
+        buffer_len: u32,
+        flags: u32,
+    ) -> i32;
+}
+
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
 #[cfg(debug_assertions)]
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -182,7 +192,8 @@ struct NativeObjectAttributes {
 
 const WORKLOAD_SQLITE_SCHEMA_VERSION_V1: i64 = 1;
 const WORKLOAD_SQLITE_SCHEMA_VERSION_V2: i64 = 2;
-const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 3;
+const WORKLOAD_SQLITE_SCHEMA_VERSION_V3: i64 = 3;
+const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 4;
 const WORKLOAD_SQLITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const WORKLOAD_SQLITE_MAX_ROW_BYTES: i32 = 1_100_000;
 const WORKLOAD_SQLITE_MAX_RECORDS: i64 = 4096;
@@ -191,10 +202,13 @@ const WINDOW_STATION_ALL_ACCESS: u32 = 0x000f_037f;
 const DESKTOP_ALL_ACCESS: u32 = 0x000f_01ff;
 const WINSTA_READATTRIBUTES: u32 = 0x0000_0002;
 const DESKTOP_READOBJECTS: u32 = 0x0000_0001;
+const JOB_OBJECT_ALL_ACCESS_MASK: u32 = 0x001f_001f;
 const WORKLOAD_META_SCHEMA: &str =
     "CREATE TABLE workload_meta (singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton=1), store_revision INTEGER NOT NULL CHECK(store_revision>=0)) WITHOUT ROWID";
-const WORKLOAD_RECORDS_SCHEMA: &str =
+const WORKLOAD_RECORDS_SCHEMA_V3: &str =
     "CREATE TABLE workload_records (workload_id TEXT NOT NULL PRIMARY KEY, owner TEXT NOT NULL, app_instance TEXT NOT NULL, session_id TEXT NOT NULL, workload_revision INTEGER NOT NULL CHECK(workload_revision>0), backend TEXT NOT NULL CHECK(backend='native_process'), artifact_digest TEXT NOT NULL, desired_phase TEXT NOT NULL CHECK(desired_phase IN ('running','stopped')), observation TEXT NOT NULL CHECK(observation IN ('active','lost','failed','stopped')), failure TEXT CHECK(failure IS NULL OR failure IN ('start_failed','process_exited')), admission_reservation_id TEXT) WITHOUT ROWID";
+const WORKLOAD_RECORDS_SCHEMA: &str =
+    "CREATE TABLE workload_records (workload_id TEXT NOT NULL PRIMARY KEY, owner TEXT NOT NULL, app_instance TEXT NOT NULL, session_id TEXT NOT NULL, workload_revision INTEGER NOT NULL CHECK(workload_revision>0), backend TEXT NOT NULL CHECK(backend='native_process'), artifact_digest TEXT NOT NULL, desired_phase TEXT NOT NULL CHECK(desired_phase IN ('running','stopped')), observation TEXT NOT NULL CHECK(observation IN ('active','lost','failed','stopped')), failure TEXT CHECK(failure IS NULL OR failure IN ('start_failed','process_exited')), admission_reservation_id TEXT, job_name TEXT CHECK(job_name IS NULL OR (length(job_name)>0 AND length(job_name)<=255))) WITHOUT ROWID";
 const WORKLOAD_RECEIPTS_SCHEMA: &str =
     "CREATE TABLE workload_receipts (owner TEXT NOT NULL, app_instance TEXT NOT NULL, session_id TEXT NOT NULL, request_id TEXT NOT NULL, operation TEXT NOT NULL CHECK(operation IN ('submit','stop')), request_hash BLOB NOT NULL CHECK(length(request_hash)=32), store_revision INTEGER NOT NULL CHECK(store_revision>0), workload_revision INTEGER NOT NULL CHECK(workload_revision>0), PRIMARY KEY(owner,app_instance,session_id,request_id)) WITHOUT ROWID";
 const WINDOW_OBJECT_ACE_OWNERSHIP_V2_SCHEMA: &str = "CREATE TABLE window_object_ace_ownership (object_kind TEXT NOT NULL CHECK(object_kind IN ('window_station','desktop')), object_name TEXT NOT NULL CHECK(length(object_name)>0 AND length(object_name)<=32767), ace_type INTEGER NOT NULL CHECK(ace_type=0), ace_flags INTEGER NOT NULL CHECK(ace_flags BETWEEN 0 AND 255), access_mask INTEGER NOT NULL CHECK(access_mask>0 AND access_mask<=4294967295), trustee_sid BLOB NOT NULL CHECK(length(trustee_sid) BETWEEN 8 AND 68), owner_sid BLOB NOT NULL CHECK(length(owner_sid) BETWEEN 8 AND 68), group_sid BLOB NOT NULL CHECK(length(group_sid) BETWEEN 8 AND 68), baseline_dacl_sha256 BLOB NOT NULL CHECK(length(baseline_dacl_sha256)=32), ownership_state TEXT NOT NULL CHECK(ownership_state IN ('pending','installed','cleanup_pending')), PRIMARY KEY(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid)) WITHOUT ROWID";
@@ -3247,6 +3261,205 @@ fn prune_absent_window_station_ace_rows(
     Ok(outcomes)
 }
 
+const WORKLOAD_JOB_NAME_PREFIX: &str = "OzmaOS-Workload-";
+const SE_KERNEL_OBJECT_TYPE: u32 = 6;
+const SYSTEM_SID_BYTES: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+
+fn validate_workload_job_name(name: &str) -> Result<(), BrokerFault> {
+    let Some(suffix) = name.strip_prefix(WORKLOAD_JOB_NAME_PREFIX) else {
+        return Err(BrokerFault::Unavailable);
+    };
+    if suffix.len() != 32
+        || !suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(BrokerFault::Unavailable);
+    }
+    Ok(())
+}
+
+fn recover_named_workload_jobs(
+    connection: &mut Connection,
+    root: Option<&TrustedLaunchRoot>,
+) -> Result<Vec<String>, BrokerFault> {
+    let mut statement = connection
+        .prepare(
+            "SELECT workload_id,job_name FROM workload_records WHERE desired_phase='running' AND (job_name IS NOT NULL OR observation='active') ORDER BY workload_id",
+        )
+        .map_err(map_journal_sqlite_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(map_journal_sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_journal_sqlite_error)?;
+    drop(statement);
+
+    let drained_count = rows.len();
+    let mut recovered = Vec::with_capacity(rows.len() + 1);
+    let mut seen_names = BTreeSet::new();
+    for (workload_id, stored_name) in &rows {
+        let name = stored_name.as_deref().ok_or(BrokerFault::Unavailable)?;
+        validate_workload_job_name(name)?;
+        if !seen_names.insert(name) {
+            return Err(BrokerFault::Unavailable);
+        }
+        let wide = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        unsafe { SetLastError(0) };
+        let handle = unsafe { OpenJobObjectW(JOB_OBJECT_ALL_ACCESS_MASK, 0, wide.as_ptr()) };
+        let Some(handle) = (!handle.is_null()).then_some(OwnedHandle(handle)) else {
+            let error = unsafe { GetLastError() };
+            if error != ERROR_FILE_NOT_FOUND {
+                return Err(map_win32_error(error));
+            }
+            recovered.push(format!(
+                "startup:workload-job:recovered:name={name}:workload={workload_id}:active_processes_before=0:terminated=false:active_processes_after=0"
+            ));
+            continue;
+        };
+        if let Some(root) = root {
+            verify_recovered_job_security(handle.0, root)?;
+            verify_restricted_token_cannot_open_job(name, root)?;
+        }
+        let before = job_active_processes(handle.0)?;
+        let terminated = before != 0;
+        if terminated && unsafe { TerminateJobObject(handle.0, 1) } == 0 {
+            return Err(last_error());
+        }
+        if terminated {
+            wait_for_job_empty_until(
+                handle.0,
+                std::time::Instant::now() + std::time::Duration::from_secs(30),
+            )?;
+        }
+        let after = job_active_processes(handle.0)?;
+        if after != 0 {
+            return Err(BrokerFault::Uncertain);
+        }
+        recovered.push(format!(
+            "startup:workload-job:recovered:name={name}:workload={workload_id}:active_processes_before={before}:terminated={terminated}:active_processes_after={after}"
+        ));
+    }
+
+    if !rows.is_empty() {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_journal_sqlite_error)?;
+        for (workload_id, name) in rows {
+            let name = name.ok_or(BrokerFault::Unavailable)?;
+            let updated = transaction
+                .execute(
+                    "UPDATE workload_records SET observation='lost',failure=NULL,job_name=NULL WHERE workload_id=?1 AND desired_phase='running' AND job_name=?2",
+                    params![workload_id, name],
+                )
+                .map_err(map_journal_sqlite_error)?;
+            if updated != 1 {
+                return Err(BrokerFault::Uncertain);
+            }
+        }
+        transaction.commit().map_err(map_journal_sqlite_error)?;
+    }
+    recovered.push(format!(
+        "startup:workload-jobs:drained:count={drained_count}"
+    ));
+    Ok(recovered)
+}
+
+fn verify_recovered_job_security(job: HANDLE, root: &TrustedLaunchRoot) -> Result<(), BrokerFault> {
+    let Some(token) = root.workload_token.as_ref() else {
+        return if root.test_acl_bypass() {
+            Ok(())
+        } else {
+            Err(BrokerFault::Unavailable)
+        };
+    };
+    let mut owner = null_mut();
+    let mut dacl = null_mut();
+    let mut descriptor = null_mut();
+    let status = unsafe {
+        GetSecurityInfo(
+            job,
+            SE_KERNEL_OBJECT_TYPE,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 || descriptor.is_null() || owner.is_null() || dacl.is_null() {
+        if !descriptor.is_null() {
+            unsafe { LocalFree(descriptor) };
+        }
+        return Err(BrokerFault::Unavailable);
+    }
+    let descriptor = LocalSecurityDescriptor(descriptor);
+    if copied_sid(owner)? != SYSTEM_SID_BYTES {
+        return Err(BrokerFault::Denied);
+    }
+    let absolute = absolute_security_descriptor(descriptor.0, "recovered workload Job Object")?;
+    let mapping = GENERIC_MAPPING {
+        GenericRead: 0x0002_0004,
+        GenericWrite: 0x0002_000b,
+        GenericExecute: 0x0012_0000,
+        GenericAll: JOB_OBJECT_ALL_ACCESS_MASK,
+    };
+    let token = duplicate_token_for_access_check(token.handle())?;
+    check_access_denied(
+        absolute.descriptor(),
+        token.0,
+        &mapping,
+        JOB_OBJECT_ALL_ACCESS_MASK,
+        "recovered restricted workload Job Object access",
+    )
+}
+
+fn duplicate_token_for_access_check(token: HANDLE) -> Result<OwnedHandle, BrokerFault> {
+    let mut impersonation = null_mut();
+    if unsafe { DuplicateToken(token, SecurityImpersonation, &mut impersonation) } == 0
+        || impersonation.is_null()
+    {
+        return Err(last_error());
+    }
+    Ok(OwnedHandle(impersonation))
+}
+
+fn verify_restricted_token_cannot_open_job(
+    name: &str,
+    root: &TrustedLaunchRoot,
+) -> Result<u32, BrokerFault> {
+    let Some(token) = root.workload_token.as_ref() else {
+        return if root.test_acl_bypass() {
+            Ok(0)
+        } else {
+            Err(BrokerFault::Unavailable)
+        };
+    };
+    let wide = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    if unsafe { ImpersonateLoggedOnUser(token.handle()) } == 0 {
+        return Err(last_error());
+    }
+    unsafe { SetLastError(0) };
+    let opened = unsafe { OpenJobObjectW(JOB_OBJECT_ALL_ACCESS_MASK, 0, wide.as_ptr()) };
+    let open_error = if opened.is_null() {
+        unsafe { GetLastError() }
+    } else {
+        unsafe { CloseHandle(opened) };
+        0
+    };
+    let reverted = unsafe { RevertToSelf() } != 0;
+    if !reverted {
+        return Err(last_error());
+    }
+    if !opened.is_null() || open_error != windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(open_error)
+}
+
 fn resolved_parent_station_names(connection: &Connection) -> Result<Vec<String>, BrokerFault> {
     let mut statement = connection
         .prepare(
@@ -3538,6 +3751,18 @@ impl WindowsWorkloadProcessManager {
         // still-live handles with a previous process's Lost workloads.
         let open_lock = acquire_workload_open_lock(path)?;
         let mut connection = open_workload_database(path)?;
+        // Validate every durable workload and receipt before recovery has any
+        // process-tree side effects. A corrupt journal must not be partially
+        // rewritten to Lost merely because a later row fails validation.
+        let _validated_state = load_workload_state(&mut connection, false)?;
+        let recovered_jobs =
+            recover_named_workload_jobs(&mut connection, registry.trusted_root.as_deref())?;
+        #[cfg(debug_assertions)]
+        for marker in &recovered_jobs {
+            append_ace_journal_startup_trace(path, marker);
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = recovered_jobs;
         let station_rows = prune_absent_window_station_ace_rows(&mut connection)?;
         #[cfg(debug_assertions)]
         for (name, outcome) in &station_rows {
@@ -3548,7 +3773,7 @@ impl WindowsWorkloadProcessManager {
         }
         #[cfg(not(debug_assertions))]
         let _ = station_rows;
-        let state = load_workload_state(&mut connection)?;
+        let state = load_workload_state(&mut connection, true)?;
         Ok(Self {
             registry: Arc::new(registry),
             state: Arc::new(Mutex::new(state)),
@@ -3924,7 +4149,6 @@ impl WindowsWorkloadProcessManager {
             .launch_count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (group, thread) = staged.into_process_group();
-
         let commit = if let Some(connection) = &self.journal {
             let path = self
                 .journal_path
@@ -3933,7 +4157,7 @@ impl WindowsWorkloadProcessManager {
             validate_workload_journal_path(path)?;
             let result = {
                 let mut connection = connection.lock().map_err(|_| BrokerFault::Unavailable)?;
-                commit_durable_submit(&mut connection, reservation, request)
+                commit_durable_submit(&mut connection, reservation, request, &group.job_name)
             };
             result
         } else {
@@ -3944,7 +4168,13 @@ impl WindowsWorkloadProcessManager {
             Err(_) => "submit:journal-commit:error",
         });
         let response = match commit {
-            Ok(SubmitCommit::Committed(response)) => response,
+            Ok(SubmitCommit::Committed(response)) => {
+                self.submit_trace(&format!(
+                    "submit:job-identity:persisted:name={}:hex_safe=true",
+                    group.job_name
+                ));
+                response
+            }
             Ok(SubmitCommit::Replay(response)) => {
                 drop(thread);
                 terminate_process_tree(&group, std::time::Duration::from_secs(30))?;
@@ -3984,7 +4214,13 @@ impl WindowsWorkloadProcessManager {
         }
 
         publish_submit_record(&self.state, reservation, request, group.clone(), &response)?;
+        self.submit_trace("submit:process:resume:start");
         let resumed = resume_thread(thread);
+        self.submit_trace(if resumed {
+            "submit:process:resume:ready"
+        } else {
+            "submit:process:resume:failed"
+        });
         let (observation, retain_group) = if resumed {
             (PersistedObservation::Active, true)
         } else if terminate_process_tree(&group, std::time::Duration::from_secs(30)).is_ok() {
@@ -4096,6 +4332,7 @@ impl WindowsWorkloadProcessManager {
         let ProcessGroup {
             process,
             job,
+            job_name: _,
             _window_objects,
         } = group;
         drop(process);
@@ -4163,6 +4400,7 @@ fn commit_durable_submit(
     connection: &mut Connection,
     reservation: &Reservation,
     request: &WorkloadSubmitRequest,
+    job_name: &str,
 ) -> Result<SubmitCommit, BrokerFault> {
     let tx = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -4183,7 +4421,8 @@ fn commit_durable_submit(
         .filter(|v| *v <= i64::MAX as u64)
         .ok_or(BrokerFault::Unavailable)?;
     let response = mutation_response(next, 1, false);
-    tx.execute("INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id) VALUES(?1,?2,?3,?4,1,'native_process',?5,'running','active',NULL,NULL)", params![request.workload_id,reservation.binding.owner,reservation.binding.app_instance,reservation.binding.session,request.artifact_digest]).map_err(map_journal_sqlite_error)?;
+    validate_workload_job_name(job_name)?;
+    tx.execute("INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name) VALUES(?1,?2,?3,?4,1,'native_process',?5,'running','active',NULL,NULL,?6)", params![request.workload_id,reservation.binding.owner,reservation.binding.app_instance,reservation.binding.session,request.artifact_digest,job_name]).map_err(map_journal_sqlite_error)?;
     tx.execute(
         "UPDATE workload_meta SET store_revision=?1 WHERE singleton=1",
         [next as i64],
@@ -4357,7 +4596,7 @@ fn commit_durable_stop(
         .ok_or(BrokerFault::Unavailable)?;
     ensure_journal_capacity(&tx, false)?;
     let response = mutation_response(next_store, next_revision, false);
-    tx.execute("UPDATE workload_records SET workload_revision=?1,desired_phase='stopped',observation=?2,failure=NULL WHERE workload_id=?3", params![next_revision as i64, observation.as_str(), request.workload_id]).map_err(|_| BrokerFault::Uncertain)?;
+    tx.execute("UPDATE workload_records SET workload_revision=?1,desired_phase='stopped',observation=?2,failure=NULL,job_name=NULL WHERE workload_id=?3", params![next_revision as i64, observation.as_str(), request.workload_id]).map_err(|_| BrokerFault::Uncertain)?;
     tx.execute(
         "UPDATE workload_meta SET store_revision=?1 WHERE singleton=1",
         [next_store as i64],
@@ -4682,7 +4921,7 @@ fn migrate_workload_database(connection: &mut Connection) -> Result<(), BrokerFa
                 WORKLOAD_SQLITE_SCHEMA_VERSION_V1,
                 &[
                     ("workload_meta", WORKLOAD_META_SCHEMA),
-                    ("workload_records", WORKLOAD_RECORDS_SCHEMA),
+                    ("workload_records", WORKLOAD_RECORDS_SCHEMA_V3),
                     ("workload_receipts", WORKLOAD_RECEIPTS_SCHEMA),
                 ],
             )?;
@@ -4710,7 +4949,7 @@ fn migrate_workload_database(connection: &mut Connection) -> Result<(), BrokerFa
                 WORKLOAD_SQLITE_SCHEMA_VERSION_V2,
                 &[
                     ("workload_meta", WORKLOAD_META_SCHEMA),
-                    ("workload_records", WORKLOAD_RECORDS_SCHEMA),
+                    ("workload_records", WORKLOAD_RECORDS_SCHEMA_V3),
                     ("workload_receipts", WORKLOAD_RECEIPTS_SCHEMA),
                     (
                         "window_object_ace_ownership",
@@ -4736,6 +4975,38 @@ fn migrate_workload_database(connection: &mut Connection) -> Result<(), BrokerFa
                      DROP TABLE window_object_ace_ownership_v2;\
                      PRAGMA user_version={};",
                     WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                    WORKLOAD_SQLITE_SCHEMA_VERSION_V3
+                ))
+                .map_err(map_journal_sqlite_error)?;
+            transaction.commit().map_err(map_journal_sqlite_error)?;
+            migrate_workload_database(connection)
+        }
+        WORKLOAD_SQLITE_SCHEMA_VERSION_V3 => {
+            validate_workload_database_schema(
+                connection,
+                WORKLOAD_SQLITE_SCHEMA_VERSION_V3,
+                &[
+                    ("workload_meta", WORKLOAD_META_SCHEMA),
+                    ("workload_records", WORKLOAD_RECORDS_SCHEMA_V3),
+                    ("workload_receipts", WORKLOAD_RECEIPTS_SCHEMA),
+                    (
+                        "window_object_ace_ownership",
+                        WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                    ),
+                ],
+            )?;
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_journal_sqlite_error)?;
+            let locked_version: i64 = transaction
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(map_journal_sqlite_error)?;
+            if locked_version != WORKLOAD_SQLITE_SCHEMA_VERSION_V3 {
+                return Err(BrokerFault::Unavailable);
+            }
+            transaction
+                .execute_batch(&format!(
+                    "ALTER TABLE workload_records ADD COLUMN job_name TEXT CHECK(job_name IS NULL OR (length(job_name)>0 AND length(job_name)<=255)); PRAGMA user_version={};",
                     WORKLOAD_SQLITE_SCHEMA_VERSION
                 ))
                 .map_err(map_journal_sqlite_error)?;
@@ -4819,6 +5090,11 @@ fn validate_workload_database_schema(
     connection
         .prepare("SELECT workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id FROM workload_records LIMIT 0")
         .map_err(|_| BrokerFault::Unavailable)?;
+    if expected_version >= WORKLOAD_SQLITE_SCHEMA_VERSION {
+        connection
+            .prepare("SELECT job_name FROM workload_records LIMIT 0")
+            .map_err(|_| BrokerFault::Unavailable)?;
+    }
     connection
         .prepare("SELECT owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision FROM workload_receipts LIMIT 0")
         .map_err(|_| BrokerFault::Unavailable)?;
@@ -4832,7 +5108,10 @@ fn normalize_sql(sql: &str) -> String {
         .collect()
 }
 
-fn load_workload_state(connection: &mut Connection) -> Result<State, BrokerFault> {
+fn load_workload_state(
+    connection: &mut Connection,
+    persist_lost: bool,
+) -> Result<State, BrokerFault> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(map_journal_sqlite_error)?;
@@ -5018,12 +5297,14 @@ fn load_workload_state(connection: &mut Connection) -> Result<State, BrokerFault
     }
     // The rows above are fully parsed and cross-checked before we persist the
     // process-loss transition. Failure leaves the prior journal unchanged.
-    transaction
-        .execute(
-            "UPDATE workload_records SET observation='lost', failure=NULL WHERE desired_phase='running'",
-            [],
-        )
-        .map_err(map_journal_sqlite_error)?;
+    if persist_lost {
+        transaction
+            .execute(
+                "UPDATE workload_records SET observation='lost', failure=NULL WHERE desired_phase='running'",
+                [],
+            )
+            .map_err(map_journal_sqlite_error)?;
+    }
     transaction.commit().map_err(map_journal_sqlite_error)?;
     Ok(state)
 }
@@ -5156,6 +5437,7 @@ struct OwnedHandle(HANDLE);
 struct ProcessGroup {
     process: OwnedHandle,
     job: OwnedHandle,
+    job_name: String,
     _window_objects: Option<Arc<PrivateWindowObjects>>,
 }
 
@@ -5163,6 +5445,7 @@ struct StagedChild {
     process: Option<OwnedHandle>,
     thread: Option<OwnedHandle>,
     job: Option<OwnedHandle>,
+    job_name: String,
     window_objects: Option<Arc<PrivateWindowObjects>>,
 }
 
@@ -5171,6 +5454,7 @@ impl StagedChild {
         let group = Arc::new(ProcessGroup {
             process: self.process.take().unwrap(),
             job: self.job.take().unwrap(),
+            job_name: self.job_name.clone(),
             _window_objects: self.window_objects.take(),
         });
         (group, self.thread.take())
@@ -5690,15 +5974,36 @@ fn create_contained_suspended(
     let mut job_attributes: SECURITY_ATTRIBUTES = unsafe { zeroed() };
     job_attributes.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
     job_attributes.bInheritHandle = 0;
+    let job_name = new_workload_job_name()?;
+    let job_name_wide = job_name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let job_security = workload_job_security_descriptor(root)?;
+    job_attributes.lpSecurityDescriptor = job_security.0;
     observe("job:create:start");
-    let job_handle = unsafe { CreateJobObjectW(&job_attributes, null()) };
+    unsafe { SetLastError(0) };
+    let job_handle = unsafe { CreateJobObjectW(&job_attributes, job_name_wide.as_ptr()) };
     if job_handle.is_null() {
         let error = unsafe { GetLastError() };
         observe(&format!("job:create:error:win32={error}"));
         return Err(map_win32_error(error));
     }
-    observe("job:create:ready");
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(job_handle) };
+        observe("job:create:error:name-collision");
+        return Err(BrokerFault::Denied);
+    }
+    observe(&format!("job:create:ready:name={job_name}:hex_safe=true"));
+    observe(&format!("job:name={job_name}:hex_safe=true"));
     let job = OwnedHandle(job_handle);
+    if root.workload_token.is_some() {
+        let access_denied = verify_restricted_token_cannot_open_job(&job_name, root)?;
+        observe(&format!(
+            "job:restricted-token-open:denied:name={job_name}:win32={access_denied}"
+        ));
+    } else {
+        observe(&format!(
+            "job:restricted-token-open:denied:name={job_name}:not-applicable-test-root=true"
+        ));
+    }
     observe("job:resource-limits:start");
     #[cfg(test)]
     let wine_fixture =
@@ -6032,7 +6337,10 @@ fn create_contained_suspended(
         }
         return Err(map_win32_error(error));
     }
-    observe("process:create:ready");
+    observe(&format!(
+        "process:create:ready:pid={}:job_name={job_name}",
+        info.dwProcessId
+    ));
     let process = OwnedHandle(info.hProcess);
     let thread = OwnedHandle(info.hThread);
     if let Some(token) = root.workload_token.as_ref() {
@@ -6065,6 +6373,7 @@ fn create_contained_suspended(
         process: Some(process),
         thread: Some(thread),
         job: Some(job),
+        job_name,
         window_objects: private_window_objects,
     })
 }
@@ -7969,6 +8278,100 @@ impl Drop for LocalSecurityDescriptor {
     }
 }
 
+fn new_workload_job_name() -> Result<String, BrokerFault> {
+    let mut random = [0u8; 16];
+    if unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            random.as_mut_ptr(),
+            random.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    } != 0
+    {
+        return Err(BrokerFault::Unavailable);
+    }
+    let suffix = random
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    // Hex only: this name is safe to retain in SQLite and embed in traces.
+    Ok(format!("OzmaOS-Workload-{suffix}"))
+}
+
+fn current_user_sid_string() -> Result<String, BrokerFault> {
+    let token = open_current_impersonation_token()?;
+    let sid = token_user_sid(token.0)?;
+    let mut sid_text = null_mut();
+    if unsafe { ConvertSidToStringSidW(sid.as_ptr().cast_mut().cast(), &mut sid_text) } == 0
+        || sid_text.is_null()
+    {
+        return Err(last_error());
+    }
+    let mut length = 0usize;
+    while unsafe { *sid_text.add(length) } != 0 {
+        length = length.checked_add(1).ok_or(BrokerFault::Unavailable)?;
+        if length > 256 {
+            unsafe { LocalFree(sid_text.cast()) };
+            return Err(BrokerFault::Unavailable);
+        }
+    }
+    let value = String::from_utf16(unsafe { std::slice::from_raw_parts(sid_text, length) })
+        .map_err(|_| BrokerFault::Unavailable);
+    unsafe { LocalFree(sid_text.cast()) };
+    value
+}
+
+fn workload_job_security_descriptor(
+    root: &TrustedLaunchRoot,
+) -> Result<LocalSecurityDescriptor, BrokerFault> {
+    let service_sid = current_user_sid_string()?;
+    let sddl = format!("O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;{service_sid})");
+    let wide = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let mut descriptor = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+        || descriptor.is_null()
+    {
+        return Err(last_error());
+    }
+    let descriptor = LocalSecurityDescriptor(descriptor);
+    let Some(token) = root.workload_token.as_ref() else {
+        // Development-only roots without a restricted token do not provide
+        // the two-pass access check needed to separate the service from its
+        // child. Keep their test behavior, but production roots must carry a
+        // restricted token before a job can be launched.
+        if !root.test_acl_bypass() {
+            return Err(BrokerFault::Denied);
+        }
+        return Ok(descriptor);
+    };
+    let mapping = GENERIC_MAPPING {
+        GenericRead: 0x0002_0004,
+        GenericWrite: 0x0002_000b,
+        GenericExecute: 0x0012_0000,
+        GenericAll: JOB_OBJECT_ALL_ACCESS_MASK,
+    };
+    let absolute = absolute_security_descriptor(descriptor.0, "workload Job Object")?;
+    let token = duplicate_token_for_access_check(token.handle())?;
+    check_access_denied(
+        absolute.descriptor(),
+        token.0,
+        &mapping,
+        JOB_OBJECT_ALL_ACCESS_MASK,
+        "restricted workload Job Object access",
+    )?;
+    // Keep the self-relative descriptor alive through CreateJobObjectW; the
+    // absolute conversion is only needed for the fail-closed AccessCheck.
+    Ok(descriptor)
+}
+
 fn observe_user_object_process_access(
     object: HANDLE,
     label: &str,
@@ -8649,6 +9052,40 @@ mod tests {
             (privilege.Luid.LowPart, privilege.Luid.HighPart) == (23, 0)
                 && privilege.Attributes & windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED != 0
         }));
+    }
+
+    #[test]
+    fn restricted_workload_token_cannot_reopen_named_job() {
+        if std::env::var_os("OZMAOS_SKIP_WINE_TOKEN_RESTRICTION_TESTS").is_some() {
+            eprintln!("skipping native named Job Object token test under Wine");
+            return;
+        }
+        let service_name = "OzmaNamedJobTokenTest";
+        let token = RestrictedWorkloadLaunchToken::from_current_process(service_name)
+            .expect("create restricted workload launch token");
+        let root = TrustedLaunchRoot {
+            path: PathBuf::new(),
+            _components: Vec::new(),
+            workload_token: Some(token),
+            test_only_untrusted: false,
+        };
+        let name = new_workload_job_name().unwrap();
+        validate_workload_job_name(&name).unwrap();
+        let security = workload_job_security_descriptor(&root).unwrap();
+        let wide = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let mut attributes: SECURITY_ATTRIBUTES = unsafe { zeroed() };
+        attributes.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
+        attributes.lpSecurityDescriptor = security.0;
+        attributes.bInheritHandle = 0;
+        unsafe { SetLastError(0) };
+        let job = unsafe { CreateJobObjectW(&attributes, wide.as_ptr()) };
+        assert!(!job.is_null(), "CreateJobObjectW: {:?}", last_error());
+        assert_ne!(unsafe { GetLastError() }, ERROR_ALREADY_EXISTS);
+        let _job = OwnedHandle(job);
+        assert_eq!(
+            verify_restricted_token_cannot_open_job(&name, &root).unwrap(),
+            windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED
+        );
     }
 
     #[cfg(debug_assertions)]
@@ -10015,7 +10452,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_workload_database_has_v3_window_object_ownership_schema() {
+    fn fresh_workload_database_has_v4_named_job_and_window_object_schema() {
         let database = TestDatabase::new();
         let manager = WindowsWorkloadProcessManager::open_sqlite(
             &database.path,
@@ -10074,7 +10511,7 @@ mod tests {
                  INSERT INTO workload_meta(singleton,store_revision) VALUES(1,7); \
                  PRAGMA user_version={};",
                 WORKLOAD_META_SCHEMA,
-                WORKLOAD_RECORDS_SCHEMA,
+                WORKLOAD_RECORDS_SCHEMA_V3,
                 WORKLOAD_RECEIPTS_SCHEMA,
                 WINDOW_OBJECT_ACE_OWNERSHIP_V2_SCHEMA,
                 WORKLOAD_SQLITE_SCHEMA_VERSION_V2,
@@ -10116,7 +10553,7 @@ mod tests {
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, WORKLOAD_SQLITE_SCHEMA_VERSION);
         assert_eq!(
             connection
                 .query_row("SELECT count(*) FROM workload_records", [], |row| row
@@ -10889,14 +11326,14 @@ mod tests {
     }
 
     #[test]
-    fn valid_v1_workload_database_migrates_to_v3_without_changing_records_or_receipts() {
+    fn valid_v1_workload_database_migrates_to_v4_without_changing_records_or_receipts() {
         let database = TestDatabase::new();
         let connection = Connection::open(&database.path).unwrap();
         connection
             .execute_batch(&format!(
                 "{}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,7); PRAGMA user_version={};",
                 WORKLOAD_META_SCHEMA,
-                WORKLOAD_RECORDS_SCHEMA,
+                WORKLOAD_RECORDS_SCHEMA_V3,
                 WORKLOAD_RECEIPTS_SCHEMA,
                 WORKLOAD_SQLITE_SCHEMA_VERSION_V1,
             ))
@@ -10966,6 +11403,148 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn v3_migration_adds_nullable_named_job_identity_column() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "{}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,1); PRAGMA user_version={};",
+                WORKLOAD_META_SCHEMA,
+                WORKLOAD_RECORDS_SCHEMA_V3,
+                WORKLOAD_RECEIPTS_SCHEMA,
+                WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                WORKLOAD_SQLITE_SCHEMA_VERSION_V3,
+            ))
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id) VALUES('v3-stopped','owner','app','session',1,'native_process',?1,'stopped','stopped',NULL,NULL)",
+                ["a".repeat(64)],
+            )
+            .unwrap();
+
+        migrate_workload_database(&mut connection).unwrap();
+
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        let job_name: Option<String> = connection
+            .query_row(
+                "SELECT job_name FROM workload_records WHERE workload_id='v3-stopped'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, WORKLOAD_SQLITE_SCHEMA_VERSION);
+        assert_eq!(job_name, None);
+    }
+
+    #[test]
+    fn startup_fails_closed_for_legacy_active_record_without_job_identity() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "{}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,1); PRAGMA user_version={};",
+                WORKLOAD_META_SCHEMA,
+                WORKLOAD_RECORDS_SCHEMA,
+                WORKLOAD_RECEIPTS_SCHEMA,
+                WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                WORKLOAD_SQLITE_SCHEMA_VERSION,
+            ))
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id) VALUES('legacy-active','owner','app','session',1,'native_process',?1,'running','active',NULL,NULL)",
+                ["a".repeat(64)],
+            )
+            .unwrap();
+        assert_eq!(
+            recover_named_workload_jobs(&mut connection, None).unwrap_err(),
+            BrokerFault::Unavailable
+        );
+    }
+
+    #[test]
+    fn startup_recovery_clears_exact_missing_job_as_lost() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "{}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,1); PRAGMA user_version={};",
+                WORKLOAD_META_SCHEMA,
+                WORKLOAD_RECORDS_SCHEMA,
+                WORKLOAD_RECEIPTS_SCHEMA,
+                WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                WORKLOAD_SQLITE_SCHEMA_VERSION,
+            ))
+            .unwrap();
+        let name = new_workload_job_name().unwrap();
+        connection
+            .execute(
+                "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name) VALUES('crashed-active','owner','app','session',1,'native_process',?1,'running','active',NULL,NULL,?2)",
+                params!["a".repeat(64), name],
+            )
+            .unwrap();
+
+        let markers = recover_named_workload_jobs(&mut connection, None).unwrap();
+
+        assert!(markers.iter().any(|marker| {
+            marker.contains("active_processes_before=0")
+                && marker.contains("terminated=false")
+                && marker.contains("active_processes_after=0")
+        }));
+        let (observation, job_name): (String, Option<String>) = connection
+            .query_row(
+                "SELECT observation,job_name FROM workload_records WHERE workload_id='crashed-active'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(observation, "lost");
+        assert_eq!(job_name, None);
+        let second_startup = recover_named_workload_jobs(&mut connection, None).unwrap();
+        assert_eq!(
+            second_startup,
+            vec!["startup:workload-jobs:drained:count=0".to_owned()]
+        );
+    }
+
+    #[test]
+    fn startup_rejects_duplicate_named_job_identities_without_mutation() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "{}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,2); PRAGMA user_version={};",
+                WORKLOAD_META_SCHEMA,
+                WORKLOAD_RECORDS_SCHEMA,
+                WORKLOAD_RECEIPTS_SCHEMA,
+                WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                WORKLOAD_SQLITE_SCHEMA_VERSION,
+            ))
+            .unwrap();
+        let name = new_workload_job_name().unwrap();
+        for workload in ["duplicate-a", "duplicate-b"] {
+            connection
+                .execute(
+                    "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name) VALUES(?1,'owner','app','session',1,'native_process',?2,'running','active',NULL,NULL,?3)",
+                    params![workload, "a".repeat(64), name],
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            recover_named_workload_jobs(&mut connection, None).unwrap_err(),
+            BrokerFault::Unavailable
+        );
+        let untouched: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM workload_records WHERE desired_phase='running' AND observation='active' AND job_name=?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(untouched, 2);
     }
 
     #[test]

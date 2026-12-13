@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import sys
 from pathlib import Path, PureWindowsPath
@@ -440,6 +441,99 @@ def validate(report: Any) -> None:
         or service_drain.get("cleanup_before_bridge_drop") is not True
     ):
         raise ValueError("service_stop_workload_drain must prove owned station and desktop ACE cleanup after drain and before bridge drop")
+    hard_crash = cases["crash_recovery"]
+    startup_trace = hard_crash.get("startup_trace") if isinstance(hard_crash, dict) else None
+    if (
+        not isinstance(hard_crash, dict)
+        or hard_crash.get("status") != "passed"
+        or hard_crash.get("live_workload_id") != "lifecycle-hard-crash"
+        or type(hard_crash.get("root_pid")) is not int
+        or hard_crash["root_pid"] <= 0
+        or type(hard_crash.get("descendant_pid")) is not int
+        or hard_crash["descendant_pid"] <= 0
+        or hard_crash["root_pid"] == hard_crash["descendant_pid"]
+        or hard_crash.get("root_exited_before_restart") is not True
+        or hard_crash.get("descendant_exited_before_restart") is not True
+        or not isinstance(hard_crash.get("named_job_identity_sha256"), str)
+        or not SHA256_RE.fullmatch(hard_crash["named_job_identity_sha256"])
+        or not isinstance(hard_crash.get("persisted_job_identity_marker"), str)
+        or "submit:job-identity:persisted:name="
+        not in hard_crash["persisted_job_identity_marker"]
+        or not isinstance(hard_crash.get("submit_launch_order"), list)
+        or len(hard_crash["submit_launch_order"]) != 3
+        or any(
+            not isinstance(marker, str)
+            for marker in hard_crash["submit_launch_order"]
+        )
+        or not isinstance(hard_crash.get("workload_job_access_denied_marker"), str)
+        or "job:restricted-token-open:denied:name="
+        not in hard_crash["workload_job_access_denied_marker"]
+        or ":win32=5" not in hard_crash["workload_job_access_denied_marker"]
+        or hard_crash.get("job_empty_before_ace_pruning") is not True
+        or hard_crash.get("recovered_observation") != "lost"
+        or hard_crash.get("exact_submit_replay_did_not_relaunch") is not True
+        or not isinstance(startup_trace, list)
+        or any(not isinstance(line, str) for line in startup_trace)
+    ):
+        raise ValueError("crash_recovery must prove a live root and descendant drained before restart and ACE pruning")
+    job_lines = [
+        line for line in startup_trace
+        if line.startswith("startup:workload-job:recovered:name=")
+    ]
+    if len(job_lines) != 1:
+        raise ValueError("crash_recovery must retain exactly one recovered named-job marker")
+    job_line = job_lines[0]
+    job_name, marker_fields = job_line.removeprefix(
+        "startup:workload-job:recovered:name="
+    ).split(":", 1)
+    active_before = re.search(r"(?:^|:)active_processes_before=(\d+)(?:$|:)", marker_fields)
+    terminated = re.search(r"(?:^|:)terminated=(true|false)(?:$|:)", marker_fields)
+    active_after = re.search(r"(?:^|:)active_processes_after=(\d+)(?:$|:)", marker_fields)
+    drained_lines = [
+        line for line in startup_trace
+        if line.startswith("startup:workload-jobs:drained:")
+    ]
+    ace_lines = [
+        line for line in startup_trace
+        if line.startswith("startup:window-station:ace-journal=")
+    ]
+    if (
+        not job_name
+        or hashlib.sha256(job_name.encode("utf-8")).hexdigest()
+        != hard_crash["named_job_identity_sha256"]
+        or hard_crash["persisted_job_identity_marker"].split(
+            "submit:job-identity:persisted:name=", 1
+        )[1].split(":", 1)[0]
+        != job_name
+        or not hard_crash["submit_launch_order"][0].startswith(
+            "submit:process:job:restricted-token-open:denied:name="
+        )
+        or not hard_crash["submit_launch_order"][1].startswith(
+            "submit:job-identity:persisted:name="
+        )
+        or hard_crash["submit_launch_order"][1] != hard_crash["persisted_job_identity_marker"]
+        or not hard_crash["submit_launch_order"][2].startswith(
+            "submit:process:resume:ready"
+        )
+        or not hard_crash["submit_launch_order"][0].startswith(
+            hard_crash["workload_job_access_denied_marker"]
+        )
+        or hard_crash["workload_job_access_denied_marker"].split(
+            "job:restricted-token-open:denied:name=", 1
+        )[1].split(":", 1)[0]
+        != job_name
+        or active_after is None
+        or active_after.group(1) != "0"
+        or active_before is None
+        or int(active_before.group(1)) < 2
+        or terminated is None
+        or terminated.group(1) != "true"
+        or len(drained_lines) != 1
+        or not ace_lines
+        or startup_trace.index(job_line) > startup_trace.index(drained_lines[0])
+        or startup_trace.index(drained_lines[0]) > startup_trace.index(ace_lines[0])
+    ):
+        raise ValueError("crash_recovery named job was not correlated and drained before ACE pruning")
     ace_recovery = cases["ace_journal_crash_recovery"]
     if not isinstance(ace_recovery, dict) or ace_recovery.get("status") != "passed":
         raise ValueError("ace_journal_crash_recovery must report passed")

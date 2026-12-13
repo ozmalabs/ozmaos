@@ -31,6 +31,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, OPEN_EXISTING, SYNCHRONIZE,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenProcessToken,
@@ -609,8 +612,107 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         );
 
         set_stage(&mut evidence, "crash_recovery");
-        let terminated_pid =
+        let crash_submit_payload = json!({
+            "workload_id":"lifecycle-hard-crash",
+            "expected_store_revision":4,
+            "backend":"native_process",
+            "artifact_digest":fixture.artifact_sha256
+        });
+        let crash_submit = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            crash_submit_payload.clone(),
+        )?;
+        if crash_submit["store_revision"] != 5 || crash_submit["workload_revision"] != 1 {
+            return Err(format!(
+                "unexpected live-crash Submit receipt: {crash_submit}"
+            ));
+        }
+        wait_workload_phase(
+            &fixture.pipe_name,
+            "lifecycle-hard-crash",
+            "running",
+            "running",
+            Duration::from_secs(30),
+        )?;
+        let submit_trace = fs::read_to_string(fixture.root.join("state/workload.submit-trace"))
+            .map_err(|error| format!("read live-crash Submit trace: {error}"))?;
+        let crash_job_name = trace_value_after_marker(&submit_trace, "submit:process:job:name=")
+            .ok_or_else(|| {
+                format!("persisted named job identity missing from Submit trace: {submit_trace:?}")
+            })?;
+        let persisted_job_marker = submit_trace
+            .lines()
+            .rev()
+            .find(|line| {
+                line.contains(&format!(
+                    "submit:job-identity:persisted:name={crash_job_name}"
+                ))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Submit job identity was not durably committed before resume: {submit_trace:?}"
+                )
+            })?
+            .to_owned();
+        let workload_job_access_marker = submit_trace
+            .lines()
+            .rev()
+            .find(|line| {
+                line.contains(&format!(
+                    "job:restricted-token-open:denied:name={crash_job_name}:win32=5"
+                ))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "restricted workload token was not denied reopening its named job: {submit_trace:?}"
+                )
+            })?
+            .to_owned();
+        let workload_resume_marker = submit_trace
+            .lines()
+            .rev()
+            .find(|line| *line == "submit:process:resume:ready")
+            .ok_or_else(|| {
+                format!("workload was not resumed after its durable job commit: {submit_trace:?}")
+            })?
+            .to_owned();
+        let submit_launch_order = submit_trace
+            .lines()
+            .filter(|line| {
+                *line == persisted_job_marker.as_str()
+                    || *line == workload_job_access_marker.as_str()
+                    || *line == workload_resume_marker.as_str()
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        if submit_launch_order.len() != 3
+            || submit_launch_order[0] != workload_job_access_marker
+            || submit_launch_order[1] != persisted_job_marker
+            || submit_launch_order[2] != workload_resume_marker
+        {
+            return Err(format!(
+                "job identity, workload-token denial, and resume markers are out of order: {submit_launch_order:?}"
+            ));
+        }
+        let root_pid = trace_u32_after_marker(&submit_trace, "process:create:ready:pid=")
+            .ok_or_else(|| {
+                format!("root workload PID missing from Submit trace: {submit_trace:?}")
+            })?;
+        let root_process = open_process_for_wait(root_pid, "open live workload root")?;
+        let (child_pid, child_process) =
+            wait_workload_descendant(root_pid, Duration::from_secs(15))?;
+
+        let (terminated_pid, _service_process) =
             terminate_isolated_service(&fixture.service_name, &fixture.service_exe)?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(15))?;
+        wait_for_process_exit(root_process.0, Duration::from_secs(15), "workload root")?;
+        wait_for_process_exit(
+            child_process.0,
+            Duration::from_secs(15),
+            "workload descendant",
+        )?;
+        run_service_cli(fixture, "start")?;
         let recovered_pid = wait_running(
             &fixture.service_name,
             Some(terminated_pid),
@@ -637,9 +739,107 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "OzmaFS item unavailable after crash recovery: {recovered_item}"
             ));
         }
+        let startup_trace_full =
+            fs::read_to_string(fixture.root.join("state/workload.startup-trace"))
+                .map_err(|error| format!("read hard-crash startup trace: {error}"))?;
+        let startup_begin = startup_trace_full
+            .rfind("runtime-start:begin")
+            .ok_or_else(|| {
+                format!("service startup marker missing after hard crash: {startup_trace_full:?}")
+            })?;
+        let startup_trace = &startup_trace_full[startup_begin..];
+        let recovered_job_marker = format!("startup:workload-job:recovered:name={crash_job_name}:");
+        let recovered_job_line = startup_trace
+            .lines()
+            .find(|line| line.contains(&recovered_job_marker))
+            .ok_or_else(|| {
+                format!("startup did not report recovery of the exact named job: {startup_trace:?}")
+            })?;
+        if !recovered_job_line.contains("active_processes_after=0") {
+            return Err(format!(
+                "startup did not confirm the crashed job empty: {recovered_job_line}"
+            ));
+        }
+        let job_drain_offset = startup_trace
+            .find(recovered_job_line)
+            .ok_or("recovered job marker offset missing")?;
+        let ace_prune_offset = startup_trace
+            .find("startup:window-station:ace-journal=")
+            .ok_or_else(|| {
+                format!("startup did not record ACE reconciliation: {startup_trace:?}")
+            })?;
+        let all_jobs_drained_offset = startup_trace
+            .find("startup:workload-jobs:drained:")
+            .ok_or_else(|| {
+                format!("startup did not report workload job drain completion: {startup_trace:?}")
+            })?;
+        if job_drain_offset > all_jobs_drained_offset || all_jobs_drained_offset > ace_prune_offset
+        {
+            return Err(format!(
+                "workload job recovery must finish before ACE pruning: {startup_trace:?}"
+            ));
+        }
+        let crash_lost = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-hard-crash"}),
+        )?;
+        if crash_lost["desired"]["phase"] != "running" || crash_lost["observed"]["phase"] != "lost"
+        {
+            return Err(format!(
+                "hard-crashed workload did not recover Lost: {crash_lost}"
+            ));
+        }
+        let crash_replay = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            crash_submit_payload.clone(),
+        )?;
+        if crash_replay["replayed"] != true || crash_replay["workload_revision"] != 1 {
+            return Err(format!(
+                "hard-crashed Submit replay changed its receipt: {crash_replay}"
+            ));
+        }
+        let crash_after_replay = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-hard-crash"}),
+        )?;
+        if crash_after_replay["observed"]["phase"] != "lost" {
+            return Err(format!(
+                "hard-crashed Submit replay relaunched the workload: {crash_after_replay}"
+            ));
+        }
+        let crash_stop = pipe_request(
+            &fixture.pipe_name,
+            "workload_stop",
+            json!({"workload_id":"lifecycle-hard-crash","expected_workload_revision":1}),
+        )?;
+        if crash_stop["store_revision"] != 6 || crash_stop["workload_revision"] != 2 {
+            return Err(format!(
+                "unexpected Stop receipt for crashed workload: {crash_stop}"
+            ));
+        }
         evidence.cases.insert(
             "crash_recovery".into(),
-            json!({"status":"passed","pid_terminated":terminated_pid,"pid_after":recovered_pid}),
+            json!({
+                "status":"passed",
+                "pid_terminated":terminated_pid,
+                "pid_after":recovered_pid,
+                "live_workload_id":"lifecycle-hard-crash",
+                "root_pid":root_pid,
+                "descendant_pid":child_pid,
+                "root_exited_before_restart":true,
+                "descendant_exited_before_restart":true,
+                "named_job_identity_sha256":hex(&Sha256::digest(crash_job_name.as_bytes())),
+                "persisted_job_identity_marker":persisted_job_marker,
+                "workload_job_access_denied_marker":workload_job_access_marker,
+                "submit_launch_order":submit_launch_order,
+                "job_empty_before_ace_pruning":true,
+                "recovered_observation":"lost",
+                "exact_submit_replay_did_not_relaunch":true,
+                "startup_trace":startup_trace.lines().filter(|line| line.starts_with("startup:workload-job:") || line.starts_with("startup:workload-jobs:") || line.starts_with("startup:window-station:ace-journal=")).collect::<Vec<_>>()
+            }),
         );
 
         set_stage(&mut evidence, "shutdown_drain_active_workload");
@@ -648,12 +848,12 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "workload_submit",
             json!({
                 "workload_id":"lifecycle-shutdown-drain",
-                "expected_store_revision":4,
+                "expected_store_revision":6,
                 "backend":"native_process",
                 "artifact_digest":fixture.artifact_sha256
             }),
         )?;
-        if drain_submit["store_revision"] != 5 || drain_submit["workload_revision"] != 1 {
+        if drain_submit["store_revision"] != 7 || drain_submit["workload_revision"] != 1 {
             return Err(format!(
                 "unexpected shutdown-drain Submit receipt: {drain_submit}"
             ));
@@ -935,7 +1135,7 @@ fn create_fixture_with_ace_crash(
                 "reset_period_seconds": 86400,
                 "restart_on_non_crash_failures": true,
                 "actions": [
-                    {"action":"restart","delay_millis":1000},
+                    {"action":"restart","delay_millis":60000},
                     {"action":"restart","delay_millis":2000},
                     {"action":"none","delay_millis":0}
                 ]
@@ -958,9 +1158,9 @@ fn create_fixture_with_ace_crash(
         "launches": [{
             "artifact_sha256":artifact_sha256,
             "image":launch_image,
-            "arguments":[],
+            "arguments":["--spawn-descendant"],
             "working_directory":null,
-            "resources":{"cpu_rate_basis_points":10000,"job_memory_limit_bytes":67108864,"active_process_limit":1}
+            "resources":{"cpu_rate_basis_points":10000,"job_memory_limit_bytes":67108864,"active_process_limit":2}
         }]
     });
     if let Some(phase) = diagnostic_crash_after_ace_phase {
@@ -1206,6 +1406,7 @@ fn build_workload_fixture(control_dir: &Path, launch_root: &Path) -> Result<Path
         .arg("/ENTRY:workload_entry")
         .arg("/SUBSYSTEM:CONSOLE")
         .arg("/MACHINE:X64")
+        .arg("kernel32.lib")
         .arg("ntdll.lib");
     let output = output_bounded(
         command,
@@ -1235,15 +1436,16 @@ fn build_workload_fixture(control_dir: &Path, launch_root: &Path) -> Result<Path
             String::from_utf8_lossy(&imports.stderr)
         ));
     }
-    let imported_modules = String::from_utf8_lossy(&imports.stdout)
+    let mut imported_modules = String::from_utf8_lossy(&imports.stdout)
         .lines()
         .map(str::trim)
         .filter(|line| line.to_ascii_lowercase().ends_with(".dll"))
         .map(str::to_ascii_lowercase)
         .collect::<Vec<_>>();
-    if imported_modules != ["ntdll.dll"] {
+    imported_modules.sort();
+    if imported_modules != ["kernel32.dll", "ntdll.dll"] {
         return Err(format!(
-            "native workload fixture must import only ntdll.dll, found {imported_modules:?}: {}",
+            "native workload fixture must import only kernel32.dll and ntdll.dll, found {imported_modules:?}: {}",
             String::from_utf8_lossy(&imports.stdout)
         ));
     }
@@ -1471,7 +1673,10 @@ fn query_status(name: &OsStr) -> windows_service::Result<windows_service::servic
     service.query_status()
 }
 
-fn terminate_isolated_service(name: &OsStr, expected_image: &Path) -> Result<u32, String> {
+fn terminate_isolated_service(
+    name: &OsStr,
+    expected_image: &Path,
+) -> Result<(u32, Handle), String> {
     let status = query_status(name).map_err(|error| error.to_string())?;
     let pid = status
         .process_id
@@ -1489,17 +1694,17 @@ fn terminate_isolated_service(name: &OsStr, expected_image: &Path) -> Result<u32
     if process.is_null() {
         return Err(last_error("open isolated service process"));
     }
-    let _guard = Handle(process);
-    let actual_image = process_image(process)?;
+    let process = Handle(process);
+    let actual_image = process_image(process.0)?;
     if !actual_image.eq_ignore_ascii_case(&expected_image.to_string_lossy()) {
         return Err(format!(
             "refusing to terminate unexpected SCM pid image: {actual_image}"
         ));
     }
-    if unsafe { TerminateProcess(process, 137) } == 0 {
+    if unsafe { TerminateProcess(process.0, 137) } == 0 {
         return Err(last_error("terminate isolated service process"));
     }
-    match unsafe { WaitForSingleObject(process, 15_000) } {
+    match unsafe { WaitForSingleObject(process.0, 15_000) } {
         WAIT_OBJECT_0 => {}
         WAIT_TIMEOUT => {
             return Err("terminated service process did not exit within 15 seconds".into())
@@ -1507,7 +1712,38 @@ fn terminate_isolated_service(name: &OsStr, expected_image: &Path) -> Result<u32
         WAIT_FAILED => return Err(last_error("wait for terminated service process")),
         result => return Err(format!("unexpected service process wait result: {result}")),
     }
-    Ok(pid)
+    Ok((pid, process))
+}
+
+fn open_process_for_wait(pid: u32, operation: &str) -> Result<Handle, String> {
+    let process = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(last_error(operation));
+    }
+    Ok(Handle(process))
+}
+
+fn wait_for_process_exit(process: HANDLE, timeout: Duration, label: &str) -> Result<(), String> {
+    let milliseconds = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
+    match unsafe { WaitForSingleObject(process, milliseconds) } {
+        WAIT_OBJECT_0 => Ok(()),
+        WAIT_TIMEOUT => Err(format!("{label} remained alive after {timeout:?}")),
+        WAIT_FAILED => Err(last_error(&format!("wait for {label} exit"))),
+        result => Err(format!(
+            "wait for {label} exit returned unexpected result {result}"
+        )),
+    }
+}
+
+fn trace_value_after_marker<'a>(trace: &'a str, marker: &str) -> Option<&'a str> {
+    trace.lines().rev().find_map(|line| {
+        let (_, value) = line.split_once(marker)?;
+        Some(value.split(':').next().unwrap_or(value))
+    })
+}
+
+fn trace_u32_after_marker(trace: &str, marker: &str) -> Option<u32> {
+    trace_value_after_marker(trace, marker)?.parse().ok()
 }
 
 fn pipe_request(pipe_name: &str, operation_name: &str, payload: Value) -> Result<Value, String> {
@@ -1677,6 +1913,61 @@ fn wait_workload_phase(
     Err(format!(
         "workload did not reach desired={desired_phase}, observed={observed_phase}: last_response={last}, last_error={last_error:?}"
     ))
+}
+
+fn wait_workload_descendant(parent_pid: u32, timeout: Duration) -> Result<(u32, Handle), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            thread::sleep(Duration::from_millis(100));
+            if Instant::now() >= deadline {
+                return Err(last_error("snapshot workload descendant processes"));
+            }
+            continue;
+        }
+        let _snapshot = Handle(snapshot);
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut found = None;
+        if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+            loop {
+                let name_end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|unit| *unit == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..name_end]);
+                if entry.th32ParentProcessID == parent_pid
+                    && name.eq_ignore_ascii_case("workload-fixture.exe")
+                {
+                    let process = unsafe {
+                        OpenProcess(
+                            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                            0,
+                            entry.th32ProcessID,
+                        )
+                    };
+                    if !process.is_null() {
+                        found = Some((entry.th32ProcessID, Handle(process)));
+                        break;
+                    }
+                }
+                if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        if let Some(found) = found {
+            return Ok(found);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "workload PID {parent_pid} did not create a live fixture descendant within {timeout:?}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 fn request_id_for(operation_name: &str, payload: &Value) -> Result<String, String> {

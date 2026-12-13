@@ -46,6 +46,19 @@ failure for that hosted environment; 2C remains `in_progress` pending its full
 provider matrix, hard-crash named-job recovery, legacy migration coverage,
 other Windows editions, and remaining authority and durability claims.
 
+The current local hard-crash recovery increment persists a random named Job
+Object identity before resuming a workload and drains recorded jobs before
+startup ACE reconciliation or listener admission. The restricted workload
+token must fail an actual named-job open. The SCM fixture is configured to
+launch a direct child, hold both process handles across abrupt service
+termination, and require both exits before explicitly restarting the service.
+Its report validator correlates the durable job identity, token denial, zero
+job count, startup ordering, and exact Submit replay without relaunch. Windows
+GNU compilation, the fixture C cross-build, the Wine-supported workload suite,
+and 39 report-validator tests pass locally. Wine skips restricted-token runtime
+checks; native execution and the current-schema SCM report are still pending.
+This remains development evidence and does not close 2C.
+
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact
 transport tests separate. Dashboard fixture evidence cannot qualify production
