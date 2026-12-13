@@ -1532,11 +1532,19 @@ checkout bytes gave different source and runtime-manifest digests from Unix
 validation. Source digests now normalize line endings; the rendered runtime
 manifest now uses indented JSON bytes with a single LF terminator, preserving
 the native Dashboard smoke's declared input format. Native validation of this
-correction is pending. The next native run, `49162637644` on `87823b0`, passed
-the SCM lifecycle and its report validator, but the separate Dashboard smoke
-rejected the earlier compact runtime manifest because its development broker
-expects indented JSON. The runtime renderer now preserves that format while
-keeping LF-only output; a complete native rerun is pending.
+correction was pending in run `49162637644` on `87823b0`, which passed the SCM
+lifecycle and report validator but the separate Dashboard smoke rejected the
+earlier compact runtime manifest because its development broker expects
+indented JSON. The runtime renderer now preserves that format while keeping
+LF-only output. Native run `49163374536` on `9ce2a8f` passed Windows
+host-boundary, service configuration, SCM lifecycle and report validation,
+Dashboard Named Pipe smoke, and authenticated portable-app report validation
+on Windows Server 2025 Datacenter build 26100. The SCM report SHA-256 is
+`9ff06990fb29fe817a959d42654da3297640559c5b192135196b33e85a45b79b`; it records
+failure null and `qualification=none`. The Dashboard report SHA-256 is
+`1544d94f6c8c8ae7df33605c4201006e4389c796257a4c8e91c154ea2437fdc8`; its
+development-only report validates. This records the bounded native 2C slice;
+the broader provider matrix and other declared deferrals remain open.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,
