@@ -139,6 +139,46 @@ The restricted process DACL correctly denied that query with Win32 5. The local
 harness now uses the wait result alone to establish liveness. Startup drain and
 ACE reconciliation remain unverified until the native rerun completes.
 
+The current local keeper increment adds a separate restricted helper process
+that retains only Job Object synchronization, receives an explicit ready-event
+handshake, and waits on a service-owned release event. SQLite schema v5 adds a
+durable `preparing` and `release_pending` outbox: the preparation intent is
+written before job creation, successful Submit commits the job identity while
+clearing that intent, and Stop or startup recovery records release before
+clearing the active job identity. Startup preflights active and preparing jobs
+before draining, then signals and removes release intents. Windows GNU test
+target compilation, formatting, and `scripts/preflight.sh` pass locally; native
+keeper creation, hard-crash drain, and release behavior remain unverified.
+Graceful service shutdown now uses the same durable release path after each job
+is drained, so its keeper is signaled before runtime teardown. A focused journal
+test verifies that the job identity is cleared and release signal is issued;
+native helper exit and handle closure still require hosted Windows validation.
+Hosted run `49088949295` failed before SCM crash recovery: the then-current
+workload synchronize-access assertion was too strict, and the hosted inherited
+token fixture returned `Unavailable` before descriptor validation. The current
+local revision restores the expected workload denial and validates recovery
+through the inherited service token without enabling test bypass. 2C remains
+`in_progress` pending a native rerun and the rest of the 2C.1–2C.7 matrix.
+
+The Job Object now requires `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` in strict
+resource-policy readback. These are separate crash models: abrupt service exit
+must leave the workload alive because the restricted keeper still owns its
+synchronization handle, so startup can observe and drain the exact job. If the
+keeper itself exits unexpectedly, its handle becomes the last reference and
+Windows must terminate every remaining job member. Normal release is signaled
+only after the workload is empty and durable state no longer references it.
+Native Windows evidence must verify both service-crash preservation and
+keeper-crash cleanup; Wine cannot establish either Job Object behavior.
+
+The helper starts runnable as soon as Windows creates it, after receiving only
+the explicit job-wait, release-wait, and readiness-event handles. Its private
+command mode validates all three handle values and performs only the wait,
+ready signal, and handle closure. This removes the crash cut where a suspended
+helper could retain the job forever without observing a release signaled during
+service recovery. The service still validates the helper token and readiness
+before it creates any workload process; native SCM must verify this handoff
+ordering.
+
 The first native rerun, hosted run `49068930028`, failed before workload
 launch: the service runs as `NT AUTHORITY\\LocalService` and Windows rejected
 SYSTEM as the Job Object owner with Win32 1307. The descriptor now assigns

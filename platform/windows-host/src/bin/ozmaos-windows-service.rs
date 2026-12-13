@@ -372,15 +372,15 @@ mod windows_main {
         result.ok_or_else(|| "missing --config <absolute-path>".into())
     }
 
-    fn parse_job_keeper_args(args: &[OsString]) -> Result<Option<(usize, usize)>, String> {
+    fn parse_job_keeper_args(args: &[OsString]) -> Result<Option<(usize, usize, usize)>, String> {
         if !args
             .first()
             .is_some_and(|arg| arg == OsStr::new("--job-keeper"))
         {
             return Ok(None);
         }
-        if args.len() != 3 {
-            return Err("private keeper mode requires exactly two handle values".into());
+        if args.len() != 4 {
+            return Err("private keeper mode requires exactly three handle values".into());
         }
         let parse_handle = |arg: &OsStr| -> Result<usize, String> {
             let value = arg
@@ -397,10 +397,11 @@ mod windows_main {
         };
         let job = parse_handle(&args[1])?;
         let release = parse_handle(&args[2])?;
-        if job == release {
-            return Err("private keeper handles must be distinct".into());
+        let ready = parse_handle(&args[3])?;
+        if job == release || job == ready || release == ready {
+            return Err("private keeper handles must be pairwise distinct".into());
         }
-        Ok(Some((job, release)))
+        Ok(Some((job, release, ready)))
     }
 
     fn service_main(args: Vec<OsString>) {
@@ -577,8 +578,10 @@ mod windows_main {
     pub fn main() {
         let args = std::env::args_os().skip(1).collect::<Vec<_>>();
         match parse_job_keeper_args(&args) {
-            Ok(Some((job, release))) => {
-                if let Err(error) = ozmaos_windows_host::wait_for_job_keeper_release(job, release) {
+            Ok(Some((job, release, ready))) => {
+                if let Err(error) =
+                    ozmaos_windows_host::wait_for_job_keeper_release(job, release, ready)
+                {
                     eprintln!("private workload keeper failed: {error}");
                     std::process::exit(1);
                 }
@@ -632,19 +635,22 @@ mod windows_main {
         }
 
         #[test]
-        fn private_keeper_mode_requires_two_distinct_decimal_handles() {
+        fn private_keeper_mode_requires_three_distinct_decimal_handles() {
             assert_eq!(
-                parse_job_keeper_args(&args(&["--job-keeper", "123", "456"])).unwrap(),
-                Some((123, 456))
+                parse_job_keeper_args(&args(&["--job-keeper", "123", "456", "789"])).unwrap(),
+                Some((123, 456, 789))
             );
             for invalid in [
                 vec!["--job-keeper"],
                 vec!["--job-keeper", "123"],
-                vec!["--job-keeper", "123", "456", "extra"],
+                vec!["--job-keeper", "123", "456"],
+                vec!["--job-keeper", "123", "456", "789", "extra"],
                 vec!["--job-keeper", "0", "456"],
                 vec!["--job-keeper", "+123", "456"],
-                vec!["--job-keeper", "123", "123"],
-                vec!["--job-keeper", "184467440737095516160", "456"],
+                vec!["--job-keeper", "123", "123", "789"],
+                vec!["--job-keeper", "123", "456", "123"],
+                vec!["--job-keeper", "123", "456", "456"],
+                vec!["--job-keeper", "184467440737095516160", "456", "789"],
             ] {
                 assert!(
                     parse_job_keeper_args(&args(&invalid)).is_err(),

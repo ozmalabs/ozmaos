@@ -92,7 +92,7 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess,
-    OpenProcessToken, OpenThreadToken, QueryFullProcessImageNameW, WaitForSingleObject,
+    OpenProcessToken, OpenThreadToken, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -107,25 +107,42 @@ pub use workload_process::{
 pub fn wait_for_job_keeper_release(
     job_handle_value: usize,
     release_event_value: usize,
+    ready_event_value: usize,
 ) -> io::Result<()> {
-    if job_handle_value == 0 || release_event_value == 0 || job_handle_value == release_event_value
+    if job_handle_value == 0
+        || release_event_value == 0
+        || ready_event_value == 0
+        || job_handle_value == release_event_value
+        || job_handle_value == ready_event_value
+        || release_event_value == ready_event_value
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "job keeper handles must be nonzero and distinct",
+            "job keeper handles must be nonzero and pairwise distinct",
         ));
     }
     let job = job_handle_value as HANDLE;
     let release_event = release_event_value as HANDLE;
-    // Keep the job handle open for the entire wait. Capture a wait error
-    // before closing either handle so the returned OS error remains precise.
-    let wait = unsafe { WaitForSingleObject(release_event, u32::MAX) };
-    let result = if wait == WAIT_OBJECT_0 {
-        Ok(())
+    let ready_event = ready_event_value as HANDLE;
+    // Validate the job handle is waitable and signal readiness only after this
+    // helper owns it. The Job Object may already be empty, or still active.
+    let job_wait = unsafe { WaitForSingleObject(job, 0) };
+    let result = if job_wait == WAIT_OBJECT_0 || job_wait == WAIT_TIMEOUT {
+        if unsafe { SetEvent(ready_event) } != 0 {
+            let wait = unsafe { WaitForSingleObject(release_event, u32::MAX) };
+            if wait == WAIT_OBJECT_0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        } else {
+            Err(io::Error::last_os_error())
+        }
     } else {
         Err(io::Error::last_os_error())
     };
     unsafe {
+        CloseHandle(ready_event);
         CloseHandle(release_event);
         CloseHandle(job);
     }

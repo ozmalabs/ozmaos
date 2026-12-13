@@ -45,8 +45,9 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 #[cfg(debug_assertions)]
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, SetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_NO_TOKEN, ERROR_PATH_NOT_FOUND, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, DuplicateHandle, GetLastError, LocalFree, SetLastError, ERROR_ALREADY_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_TOKEN, ERROR_PATH_NOT_FOUND, HANDLE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 use windows_sys::Win32::Security::Authorization::SE_WINDOW_OBJECT;
@@ -101,7 +102,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_CPU_RATE_CONTROL,
-    JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 #[cfg(test)]
 use windows_sys::Win32::System::Memory::{
@@ -119,9 +120,12 @@ use windows_sys::Win32::System::Threading::CreateProcessWithTokenW;
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 use windows_sys::Win32::System::Threading::{
-    CreateProcessW, GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcessToken,
-    OpenThreadToken, ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED,
-    PROCESS_INFORMATION, STARTUPINFOW,
+    CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+    GetCurrentThread, GetCurrentThreadId, InitializeProcThreadAttributeList, OpenEventW,
+    OpenProcessToken, OpenThreadToken, ResumeThread, SetEvent, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED, EVENT_MODIFY_STATE,
+    EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    STARTUPINFOEXW, STARTUPINFOW,
 };
 #[cfg(debug_assertions)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, ShowWindow, SW_HIDE};
@@ -194,7 +198,8 @@ struct NativeObjectAttributes {
 const WORKLOAD_SQLITE_SCHEMA_VERSION_V1: i64 = 1;
 const WORKLOAD_SQLITE_SCHEMA_VERSION_V2: i64 = 2;
 const WORKLOAD_SQLITE_SCHEMA_VERSION_V3: i64 = 3;
-const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 4;
+const WORKLOAD_SQLITE_SCHEMA_VERSION_V4: i64 = 4;
+const WORKLOAD_SQLITE_SCHEMA_VERSION: i64 = 5;
 const WORKLOAD_SQLITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const WORKLOAD_SQLITE_MAX_ROW_BYTES: i32 = 1_100_000;
 const WORKLOAD_SQLITE_MAX_RECORDS: i64 = 4096;
@@ -221,6 +226,8 @@ const WORKLOAD_RECORDS_SCHEMA: &str =
     "CREATE TABLE workload_records (workload_id TEXT NOT NULL PRIMARY KEY, owner TEXT NOT NULL, app_instance TEXT NOT NULL, session_id TEXT NOT NULL, workload_revision INTEGER NOT NULL CHECK(workload_revision>0), backend TEXT NOT NULL CHECK(backend='native_process'), artifact_digest TEXT NOT NULL, desired_phase TEXT NOT NULL CHECK(desired_phase IN ('running','stopped')), observation TEXT NOT NULL CHECK(observation IN ('active','lost','failed','stopped')), failure TEXT CHECK(failure IS NULL OR failure IN ('start_failed','process_exited')), admission_reservation_id TEXT, job_name TEXT CHECK(job_name IS NULL OR (length(job_name)>0 AND length(job_name)<=255))) WITHOUT ROWID";
 const WORKLOAD_RECEIPTS_SCHEMA: &str =
     "CREATE TABLE workload_receipts (owner TEXT NOT NULL, app_instance TEXT NOT NULL, session_id TEXT NOT NULL, request_id TEXT NOT NULL, operation TEXT NOT NULL CHECK(operation IN ('submit','stop')), request_hash BLOB NOT NULL CHECK(length(request_hash)=32), store_revision INTEGER NOT NULL CHECK(store_revision>0), workload_revision INTEGER NOT NULL CHECK(workload_revision>0), PRIMARY KEY(owner,app_instance,session_id,request_id)) WITHOUT ROWID";
+const WORKLOAD_KEEPER_RELEASES_SCHEMA: &str =
+    "CREATE TABLE workload_keeper_releases (job_name TEXT NOT NULL PRIMARY KEY CHECK(length(job_name)>0 AND length(job_name)<=255), state TEXT NOT NULL CHECK(state IN ('preparing','release_pending'))) WITHOUT ROWID";
 const WINDOW_OBJECT_ACE_OWNERSHIP_V2_SCHEMA: &str = "CREATE TABLE window_object_ace_ownership (object_kind TEXT NOT NULL CHECK(object_kind IN ('window_station','desktop')), object_name TEXT NOT NULL CHECK(length(object_name)>0 AND length(object_name)<=32767), ace_type INTEGER NOT NULL CHECK(ace_type=0), ace_flags INTEGER NOT NULL CHECK(ace_flags BETWEEN 0 AND 255), access_mask INTEGER NOT NULL CHECK(access_mask>0 AND access_mask<=4294967295), trustee_sid BLOB NOT NULL CHECK(length(trustee_sid) BETWEEN 8 AND 68), owner_sid BLOB NOT NULL CHECK(length(owner_sid) BETWEEN 8 AND 68), group_sid BLOB NOT NULL CHECK(length(group_sid) BETWEEN 8 AND 68), baseline_dacl_sha256 BLOB NOT NULL CHECK(length(baseline_dacl_sha256)=32), ownership_state TEXT NOT NULL CHECK(ownership_state IN ('pending','installed','cleanup_pending')), PRIMARY KEY(object_kind,object_name,ace_type,ace_flags,access_mask,trustee_sid)) WITHOUT ROWID";
 const WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA: &str = "CREATE TABLE window_object_ace_ownership (object_kind TEXT NOT NULL CHECK(object_kind IN ('window_station','desktop')), object_name TEXT NOT NULL CHECK(length(object_name)>0 AND length(object_name)<=32767), parent_station_name TEXT NOT NULL CHECK(length(parent_station_name)<=32767), identity_state TEXT NOT NULL CHECK(identity_state IN ('resolved','legacy_unresolved')), ace_type INTEGER NOT NULL CHECK(ace_type=0), ace_flags INTEGER NOT NULL CHECK(ace_flags BETWEEN 0 AND 255), access_mask INTEGER NOT NULL CHECK(access_mask>0 AND access_mask<=4294967295), trustee_sid BLOB NOT NULL CHECK(length(trustee_sid) BETWEEN 8 AND 68), owner_sid BLOB NOT NULL CHECK(length(owner_sid) BETWEEN 8 AND 68), group_sid BLOB NOT NULL CHECK(length(group_sid) BETWEEN 8 AND 68), baseline_dacl_sha256 BLOB NOT NULL CHECK(length(baseline_dacl_sha256)=32), ownership_state TEXT NOT NULL CHECK(ownership_state IN ('pending','installed','cleanup_pending')), CHECK((object_kind='window_station' AND identity_state='resolved' AND parent_station_name=object_name) OR (object_kind='desktop' AND ((identity_state='resolved' AND length(parent_station_name)>0) OR (identity_state='legacy_unresolved' AND parent_station_name='')))), PRIMARY KEY(object_kind,parent_station_name,object_name,ace_type,ace_flags,access_mask,trustee_sid)) WITHOUT ROWID";
 
@@ -1359,19 +1366,53 @@ fn has_expected_keeper_sid(
     }
     let raw = unsafe { &*groups.words.as_ptr().cast::<TOKEN_GROUPS>() };
     let count = raw.GroupCount as usize;
+    let header_bytes = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+    let required_bytes = count
+        .checked_mul(size_of::<SID_AND_ATTRIBUTES>())
+        .and_then(|bytes| header_bytes.checked_add(bytes))
+        .ok_or(BrokerFault::Denied)?;
+    if required_bytes > groups.byte_len {
+        #[cfg(test)]
+        eprintln!(
+            "job keeper token stage=restricted-groups truncated bytes={} count={count} required={required_bytes}",
+            groups.byte_len
+        );
+        return Err(BrokerFault::Denied);
+    }
+    #[cfg(test)]
+    eprintln!(
+        "job keeper token stage=restricted-groups bytes={} count={count} required={required_bytes}",
+        groups.byte_len
+    );
     let first = unsafe {
         groups
             .words
             .as_ptr()
-            .add(std::mem::offset_of!(TOKEN_GROUPS, Groups))
+            .add(header_bytes)
             .cast::<SID_AND_ATTRIBUTES>()
     };
     for index in 0..count {
         let item = unsafe { &*first.add(index) };
-        if item.Sid.is_null() || unsafe { IsValidSid(item.Sid) } == 0 {
+        let valid = !item.Sid.is_null() && unsafe { IsValidSid(item.Sid) } != 0;
+        if !valid {
+            #[cfg(test)]
+            eprintln!(
+                "job keeper token stage=restricted-groups invalid-sid index={index} null={}",
+                item.Sid.is_null()
+            );
             return Err(BrokerFault::Denied);
         }
-        if copied_sid(item.Sid)? == expected.as_bytes() {
+        let sid = match copied_sid(item.Sid) {
+            Ok(sid) => sid,
+            Err(error) => {
+                #[cfg(test)]
+                eprintln!(
+                    "job keeper token stage=restricted-groups copy-sid index={index} fault={error:?}"
+                );
+                return Err(error);
+            }
+        };
+        if sid == expected.as_bytes() {
             return Ok(true);
         }
     }
@@ -3527,10 +3568,12 @@ fn recover_named_workload_jobs(
     let mut recovered = Vec::with_capacity(rows.len() + 1);
     let mut seen_names = BTreeSet::new();
     let mut opened_jobs = Vec::with_capacity(rows.len());
+    let (preparing_jobs, missing_preparing) =
+        preflight_preparing_keeper_jobs(connection, root, &mut seen_names)?;
     for (workload_id, stored_name) in &rows {
         let name = stored_name.as_deref().ok_or(BrokerFault::Unavailable)?;
         validate_workload_job_name(name)?;
-        if !seen_names.insert(name) {
+        if !seen_names.insert(name.to_owned()) {
             return Err(BrokerFault::Unavailable);
         }
         let wide = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
@@ -3551,12 +3594,14 @@ fn recover_named_workload_jobs(
                 eprintln!("workload recovery stage=job_security name={name} fault={error:?}");
                 return Err(error);
             }
-            if let Err(error) = verify_restricted_token_cannot_open_job(name, root) {
-                #[cfg(test)]
-                eprintln!(
-                    "workload recovery stage=restricted_token_open name={name} fault={error:?}"
-                );
-                return Err(error);
+            if root.workload_token.is_some() {
+                if let Err(error) = verify_restricted_token_cannot_open_job(name, root) {
+                    #[cfg(test)]
+                    eprintln!(
+                        "workload recovery stage=restricted_token_open name={name} fault={error:?}"
+                    );
+                    return Err(error);
+                }
             }
         }
         let before = match job_active_processes(handle.0) {
@@ -3571,35 +3616,17 @@ fn recover_named_workload_jobs(
     }
 
     for (workload_id, name, handle, before) in opened_jobs {
-        let terminated = before != 0;
-        if terminated && unsafe { TerminateJobObject(handle.0, 1) } == 0 {
-            let error = unsafe { GetLastError() };
-            #[cfg(test)]
-            eprintln!(
-                "workload recovery stage=terminate name={name} error={:?}",
-                error
-            );
-            return Err(map_win32_error(error));
-        }
-        if terminated {
-            wait_for_job_empty_until(
-                handle.0,
-                std::time::Instant::now() + std::time::Duration::from_secs(30),
-            )?;
-        }
-        let after = match job_active_processes(handle.0) {
-            Ok(active) => active,
-            Err(error) => {
-                #[cfg(test)]
-                eprintln!("workload recovery stage=query_after name={name} fault={error:?}");
-                return Err(error);
-            }
-        };
-        if after != 0 {
-            return Err(BrokerFault::Uncertain);
-        }
+        let (terminated, after) = drain_recovered_job(handle.0, &name, before)?;
         recovered.push(format!(
             "startup:workload-job:recovered:name={name}:workload={workload_id}:object=present:active_processes_before={before}:terminated={terminated}:active_processes_after={after}"
+        ));
+    }
+    let mut preparing_drained_names = Vec::with_capacity(preparing_jobs.len());
+    for (name, handle, before) in preparing_jobs {
+        let (terminated, after) = drain_recovered_job(handle.0, &name, before)?;
+        preparing_drained_names.push(name.clone());
+        recovered.push(format!(
+            "startup:workload-job:preparing-drained:name={name}:object=present:active_processes_before={before}:terminated={terminated}:active_processes_after={after}"
         ));
     }
 
@@ -3607,8 +3634,9 @@ fn recover_named_workload_jobs(
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_journal_sqlite_error)?;
-        for (workload_id, name) in rows {
-            let name = name.ok_or(BrokerFault::Unavailable)?;
+        for (workload_id, name) in &rows {
+            let name = name.as_deref().ok_or(BrokerFault::Unavailable)?;
+            enqueue_keeper_release(&transaction, name)?;
             let updated = transaction
                 .execute(
                     "UPDATE workload_records SET observation='lost',failure=NULL,job_name=NULL WHERE workload_id=?1 AND desired_phase='running' AND job_name=?2",
@@ -3621,20 +3649,198 @@ fn recover_named_workload_jobs(
         }
         transaction.commit().map_err(map_journal_sqlite_error)?;
     }
+    if !missing_preparing.is_empty() || !preparing_drained_names.is_empty() {
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_journal_sqlite_error)?;
+        for name in missing_preparing {
+            transaction
+                .execute(
+                    "DELETE FROM workload_keeper_releases WHERE job_name=?1 AND state='preparing'",
+                    [&name],
+                )
+                .map_err(map_journal_sqlite_error)?;
+        }
+        for name in preparing_drained_names {
+            let updated = transaction
+                .execute(
+                    "UPDATE workload_keeper_releases SET state='release_pending' WHERE job_name=?1 AND state='preparing'",
+                    [&name],
+                )
+                .map_err(map_journal_sqlite_error)?;
+            if updated != 1 {
+                return Err(BrokerFault::Uncertain);
+            }
+        }
+        transaction.commit().map_err(map_journal_sqlite_error)?;
+    }
+    drain_keeper_release_outbox(connection)?;
     recovered.push(format!(
         "startup:workload-jobs:drained:count={drained_count}"
     ));
     Ok(recovered)
 }
 
-fn verify_recovered_job_security(job: HANDLE, root: &TrustedLaunchRoot) -> Result<(), BrokerFault> {
-    let Some(token) = root.workload_token.as_ref() else {
-        return if root.test_acl_bypass() {
-            Ok(())
-        } else {
-            Err(BrokerFault::Unavailable)
+fn preflight_preparing_keeper_jobs(
+    connection: &Connection,
+    root: Option<&TrustedLaunchRoot>,
+    seen_names: &mut BTreeSet<String>,
+) -> Result<(Vec<(String, OwnedHandle, u32)>, Vec<String>), BrokerFault> {
+    let mut statement = connection
+        .prepare(
+            "SELECT job_name FROM workload_keeper_releases WHERE state='preparing' ORDER BY job_name",
+        )
+        .map_err(map_journal_sqlite_error)?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(map_journal_sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_journal_sqlite_error)?;
+    drop(statement);
+
+    let mut opened = Vec::with_capacity(names.len());
+    let mut missing = Vec::new();
+    for name in names {
+        validate_workload_job_name(&name)?;
+        if !seen_names.insert(name.clone()) {
+            return Err(BrokerFault::Unavailable);
+        }
+        let wide = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        unsafe { SetLastError(0) };
+        let handle = unsafe { OpenJobObjectW(JOB_OBJECT_RECOVERY_ACCESS, 0, wide.as_ptr()) };
+        let Some(handle) = (!handle.is_null()).then_some(OwnedHandle(handle)) else {
+            let error = unsafe { GetLastError() };
+            if error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND {
+                missing.push(name);
+                continue;
+            }
+            return Err(map_win32_error(error));
         };
+        if let Some(root) = root {
+            verify_recovered_job_security(handle.0, root)?;
+            if root.workload_token.is_some() {
+                verify_restricted_token_cannot_open_job(&name, root)?;
+            }
+        }
+        let before = job_active_processes(handle.0)?;
+        opened.push((name, handle, before));
+    }
+    Ok((opened, missing))
+}
+
+fn drain_recovered_job(job: HANDLE, name: &str, before: u32) -> Result<(bool, u32), BrokerFault> {
+    #[cfg(not(test))]
+    let _ = name;
+    let terminated = before != 0;
+    if terminated && unsafe { TerminateJobObject(job, 1) } == 0 {
+        let error = unsafe { GetLastError() };
+        #[cfg(test)]
+        eprintln!("workload recovery stage=terminate name={name} error={error}");
+        return Err(map_win32_error(error));
+    }
+    if terminated {
+        wait_for_job_empty_until(
+            job,
+            std::time::Instant::now() + std::time::Duration::from_secs(30),
+        )?;
+    }
+    let after = match job_active_processes(job) {
+        Ok(active) => active,
+        Err(error) => {
+            #[cfg(test)]
+            eprintln!("workload recovery stage=query_after name={name} fault={error:?}");
+            return Err(error);
+        }
     };
+    if after != 0 {
+        return Err(BrokerFault::Uncertain);
+    }
+    Ok((terminated, after))
+}
+
+fn enqueue_keeper_release(
+    transaction: &rusqlite::Transaction<'_>,
+    job_name: &str,
+) -> Result<(), BrokerFault> {
+    validate_workload_job_name(job_name)?;
+    transaction
+        .execute(
+            "INSERT INTO workload_keeper_releases(job_name,state) VALUES(?1,'release_pending') ON CONFLICT(job_name) DO UPDATE SET state='release_pending'",
+            [job_name],
+        )
+        .map_err(map_journal_sqlite_error)?;
+    Ok(())
+}
+
+fn insert_keeper_preparing_intent(
+    journal: &Arc<Mutex<Connection>>,
+    job_name: &str,
+) -> Result<(), BrokerFault> {
+    validate_workload_job_name(job_name)?;
+    let mut connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_journal_sqlite_error)?;
+    transaction
+        .execute(
+            "INSERT INTO workload_keeper_releases(job_name,state) VALUES(?1,'preparing')",
+            [job_name],
+        )
+        .map_err(map_journal_sqlite_error)?;
+    transaction.commit().map_err(map_journal_sqlite_error)
+}
+
+fn drain_keeper_release_outbox(connection: &mut Connection) -> Result<(), BrokerFault> {
+    let mut statement = connection
+        .prepare("SELECT job_name FROM workload_keeper_releases WHERE state='release_pending' ORDER BY job_name")
+        .map_err(map_journal_sqlite_error)?;
+    let names = statement
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(map_journal_sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_journal_sqlite_error)?;
+    drop(statement);
+    if names.len() > WORKLOAD_SQLITE_MAX_RECORDS as usize {
+        return Err(BrokerFault::Unavailable);
+    }
+    for name in names {
+        validate_workload_job_name(&name)?;
+        signal_named_keeper_release(&name)?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_journal_sqlite_error)?;
+        transaction
+            .execute(
+                "DELETE FROM workload_keeper_releases WHERE job_name=?1",
+                [&name],
+            )
+            .map_err(map_journal_sqlite_error)?;
+        transaction.commit().map_err(map_journal_sqlite_error)?;
+    }
+    Ok(())
+}
+
+fn persist_keeper_release_after_drain(
+    connection: &mut Connection,
+    job_name: &str,
+) -> Result<(), BrokerFault> {
+    validate_workload_job_name(job_name)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_journal_sqlite_error)?;
+    transaction
+        .execute(
+            "UPDATE workload_records SET observation='lost',failure=NULL,job_name=NULL WHERE desired_phase='running' AND job_name=?1",
+            [job_name],
+        )
+        .map_err(map_journal_sqlite_error)?;
+    enqueue_keeper_release(&transaction, job_name)?;
+    transaction.commit().map_err(map_journal_sqlite_error)?;
+    drain_keeper_release_outbox(connection)
+}
+
+fn verify_recovered_job_security(job: HANDLE, root: &TrustedLaunchRoot) -> Result<(), BrokerFault> {
+    let token = root.workload_token.as_ref();
     let mut owner = null_mut();
     let mut dacl = null_mut();
     let mut descriptor = null_mut();
@@ -3682,18 +3888,33 @@ fn verify_recovered_job_security(job: HANDLE, root: &TrustedLaunchRoot) -> Resul
         GenericExecute: 0x0012_0000,
         GenericAll: JOB_OBJECT_ALL_ACCESS_MASK,
     };
-    let token = duplicate_token_for_access_check(token.handle()).map_err(|error| {
-        #[cfg(test)]
-        eprintln!("workload recovery stage=duplicate_workload_token fault={error:?}");
-        error
-    })?;
-    check_access_denied(
-        absolute.descriptor(),
-        token.0,
-        &mapping,
-        JOB_OBJECT_ALL_ACCESS_MASK,
-        "recovered restricted workload Job Object access",
-    )
+    if let Some(token) = token {
+        let token = duplicate_token_for_access_check(token.handle()).map_err(|error| {
+            #[cfg(test)]
+            eprintln!("workload recovery stage=duplicate_workload_token fault={error:?}");
+            error
+        })?;
+        check_access_denied(
+            absolute.descriptor(),
+            token.0,
+            &mapping,
+            JOB_OBJECT_ALL_ACCESS_MASK,
+            "recovered restricted workload Job Object access",
+        )
+    } else {
+        // Legacy/inherited-token roots do not have a separate workload token.
+        // Prove that the current service identity owns the object and can
+        // perform exactly the recovery operations instead of skipping checks.
+        let service = open_current_impersonation_token()?;
+        let service = duplicate_token_for_access_check(service.0)?;
+        check_access_granted(
+            absolute.descriptor(),
+            service.0,
+            &mapping,
+            JOB_OBJECT_RECOVERY_ACCESS,
+            "inherited service Job Object recovery access",
+        )
+    }
 }
 
 fn duplicate_token_for_access_check(token: HANDLE) -> Result<OwnedHandle, BrokerFault> {
@@ -3841,6 +4062,17 @@ impl WindowsWorkloadProcessManager {
                 ));
                 return Err("workload job remained nonempty after termination".into());
             }
+            self.release_drained_group_keeper(&group).map_err(|error| {
+                self.shutdown_trace(&format!(
+                    "shutdown:failed:keeper-release:{error:?}:job={}",
+                    group.job_name
+                ));
+                format!("workload keeper release failed: {error:?}")
+            })?;
+            self.shutdown_trace(&format!(
+                "shutdown:keeper-release:complete:job={}",
+                group.job_name
+            ));
             if std::time::Instant::now() > deadline {
                 self.shutdown_trace("shutdown:failed:deadline-after-job");
                 return Err("workload drain deadline expired after job became empty".into());
@@ -4353,6 +4585,17 @@ impl WindowsWorkloadProcessManager {
         self.changed.notify_all();
     }
 
+    fn release_drained_group_keeper(&self, group: &ProcessGroup) -> Result<(), BrokerFault> {
+        if let Some(journal) = &self.journal {
+            let mut connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+            persist_keeper_release_after_drain(&mut connection, &group.job_name)
+        } else if let Some(keeper) = group._keeper.as_ref() {
+            keeper.release()
+        } else {
+            Ok(())
+        }
+    }
+
     fn run_submit(
         &self,
         reservation: &Reservation,
@@ -4457,6 +4700,7 @@ impl WindowsWorkloadProcessManager {
             Ok(SubmitCommit::Replay(response)) => {
                 drop(thread);
                 terminate_process_tree(&group, std::time::Duration::from_secs(30))?;
+                self.release_drained_group_keeper(&group)?;
                 return Ok(WorkloadMutationResponse {
                     replayed: true,
                     ..response
@@ -4464,13 +4708,11 @@ impl WindowsWorkloadProcessManager {
             }
             Err(error) => {
                 drop(thread);
-                return Err(
-                    if terminate_process_tree(&group, std::time::Duration::from_secs(30)).is_err() {
-                        BrokerFault::Uncertain
-                    } else {
-                        error
-                    },
-                );
+                if terminate_process_tree(&group, std::time::Duration::from_secs(30)).is_err() {
+                    return Err(BrokerFault::Uncertain);
+                }
+                self.release_drained_group_keeper(&group)?;
+                return Err(error);
             }
         };
 
@@ -4503,6 +4745,7 @@ impl WindowsWorkloadProcessManager {
         let (observation, retain_group) = if resumed {
             (PersistedObservation::Active, true)
         } else if terminate_process_tree(&group, std::time::Duration::from_secs(30)).is_ok() {
+            self.release_drained_group_keeper(&group)?;
             (PersistedObservation::Failed, false)
         } else {
             (PersistedObservation::Failed, true)
@@ -4576,6 +4819,11 @@ impl WindowsWorkloadProcessManager {
         } else {
             commit_memory_stop(&self.state, reservation, request, next_observation)?
         };
+        if let Some(keeper) = group.as_ref().and_then(|group| group._keeper.as_ref()) {
+            // The durable stop transaction has cleared job_name and committed
+            // its release outbox before this idempotent signal.
+            keeper.release()?;
+        }
         let retired_group = finalize_stop_record(
             &self.state,
             reservation,
@@ -4701,6 +4949,15 @@ fn commit_durable_submit(
         [next as i64],
     )
     .map_err(|_| BrokerFault::Uncertain)?;
+    let preparing = tx
+        .execute(
+            "DELETE FROM workload_keeper_releases WHERE job_name=?1 AND state='preparing'",
+            [job_name],
+        )
+        .map_err(|_| BrokerFault::Uncertain)?;
+    if preparing != 1 {
+        return Err(BrokerFault::Uncertain);
+    }
     let key = reservation_key(reservation)?;
     insert_replay(&tx, &key, "submit", reservation.request_hash, &response)?;
     tx.commit().map_err(map_journal_sqlite_error)?;
@@ -4867,8 +5124,18 @@ fn commit_durable_stop(
         .checked_add(1)
         .filter(|v| *v <= i64::MAX as u64)
         .ok_or(BrokerFault::Unavailable)?;
+    let job_name: Option<String> = tx
+        .query_row(
+            "SELECT job_name FROM workload_records WHERE workload_id=?1",
+            [&request.workload_id],
+            |row| row.get(0),
+        )
+        .map_err(map_journal_sqlite_error)?;
     ensure_journal_capacity(&tx, false)?;
     let response = mutation_response(next_store, next_revision, false);
+    if let Some(job_name) = job_name.as_deref() {
+        enqueue_keeper_release(&tx, job_name)?;
+    }
     tx.execute("UPDATE workload_records SET workload_revision=?1,desired_phase='stopped',observation=?2,failure=NULL,job_name=NULL WHERE workload_id=?3", params![next_revision as i64, observation.as_str(), request.workload_id]).map_err(|_| BrokerFault::Uncertain)?;
     tx.execute(
         "UPDATE workload_meta SET store_revision=?1 WHERE singleton=1",
@@ -4884,6 +5151,7 @@ fn commit_durable_stop(
     )
     .map_err(|_| BrokerFault::Uncertain)?;
     tx.commit().map_err(|_| BrokerFault::Uncertain)?;
+    drain_keeper_release_outbox(connection)?;
     Ok(StopCommit { response })
 }
 
@@ -5113,11 +5381,12 @@ fn open_workload_database(path: &Path) -> Result<Connection, BrokerFault> {
             .map_err(map_journal_sqlite_error)?;
         transaction
             .execute_batch(&format!(
-                "{}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,0); PRAGMA user_version={};",
+                "{}; {}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,0); PRAGMA user_version={};",
                 WORKLOAD_META_SCHEMA,
                 WORKLOAD_RECORDS_SCHEMA,
                 WORKLOAD_RECEIPTS_SCHEMA,
                 WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                WORKLOAD_KEEPER_RELEASES_SCHEMA,
                 WORKLOAD_SQLITE_SCHEMA_VERSION
             ))
             .map_err(map_journal_sqlite_error)?;
@@ -5280,7 +5549,39 @@ fn migrate_workload_database(connection: &mut Connection) -> Result<(), BrokerFa
             transaction
                 .execute_batch(&format!(
                     "ALTER TABLE workload_records ADD COLUMN job_name TEXT CHECK(job_name IS NULL OR (length(job_name)>0 AND length(job_name)<=255)); PRAGMA user_version={};",
-                    WORKLOAD_SQLITE_SCHEMA_VERSION
+                    WORKLOAD_SQLITE_SCHEMA_VERSION_V4
+                ))
+                .map_err(map_journal_sqlite_error)?;
+            transaction.commit().map_err(map_journal_sqlite_error)?;
+            migrate_workload_database(connection)
+        }
+        WORKLOAD_SQLITE_SCHEMA_VERSION_V4 => {
+            validate_workload_database_schema(
+                connection,
+                WORKLOAD_SQLITE_SCHEMA_VERSION_V4,
+                &[
+                    ("workload_meta", WORKLOAD_META_SCHEMA),
+                    ("workload_records", WORKLOAD_RECORDS_SCHEMA),
+                    ("workload_receipts", WORKLOAD_RECEIPTS_SCHEMA),
+                    (
+                        "window_object_ace_ownership",
+                        WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                    ),
+                ],
+            )?;
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_journal_sqlite_error)?;
+            let locked_version: i64 = transaction
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(map_journal_sqlite_error)?;
+            if locked_version != WORKLOAD_SQLITE_SCHEMA_VERSION_V4 {
+                return Err(BrokerFault::Unavailable);
+            }
+            transaction
+                .execute_batch(&format!(
+                    "{}; PRAGMA user_version={};",
+                    WORKLOAD_KEEPER_RELEASES_SCHEMA, WORKLOAD_SQLITE_SCHEMA_VERSION
                 ))
                 .map_err(map_journal_sqlite_error)?;
             transaction.commit().map_err(map_journal_sqlite_error)?;
@@ -5299,6 +5600,7 @@ fn validate_workload_database(connection: &Connection) -> Result<(), BrokerFault
             ("workload_meta", WORKLOAD_META_SCHEMA),
             ("workload_records", WORKLOAD_RECORDS_SCHEMA),
             ("workload_receipts", WORKLOAD_RECEIPTS_SCHEMA),
+            ("workload_keeper_releases", WORKLOAD_KEEPER_RELEASES_SCHEMA),
             (
                 "window_object_ace_ownership",
                 WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
@@ -5371,6 +5673,11 @@ fn validate_workload_database_schema(
     connection
         .prepare("SELECT owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision FROM workload_receipts LIMIT 0")
         .map_err(|_| BrokerFault::Unavailable)?;
+    if expected_version >= WORKLOAD_SQLITE_SCHEMA_VERSION {
+        connection
+            .prepare("SELECT job_name FROM workload_keeper_releases LIMIT 0")
+            .map_err(|_| BrokerFault::Unavailable)?;
+    }
     Ok(())
 }
 
@@ -5708,16 +6015,99 @@ impl PersistedObservation {
 
 struct OwnedHandle(HANDLE);
 
+struct JobKeeper {
+    _process: OwnedHandle,
+    release_event: OwnedHandle,
+}
+
+impl JobKeeper {
+    fn release(&self) -> Result<(), BrokerFault> {
+        if unsafe { SetEvent(self.release_event.0) } == 0 {
+            return Err(last_error());
+        }
+        Ok(())
+    }
+}
+
+struct PreparingJobIntent {
+    journal: Arc<Mutex<Connection>>,
+    job_name: String,
+}
+
+impl Drop for PreparingJobIntent {
+    fn drop(&mut self) {
+        let Ok(mut connection) = self.journal.lock() else {
+            return;
+        };
+        let Ok(transaction) = connection.transaction_with_behavior(TransactionBehavior::Immediate)
+        else {
+            return;
+        };
+        let _ = transaction.execute(
+            "UPDATE workload_keeper_releases SET state='release_pending' WHERE job_name=?1 AND state='preparing'",
+            [&self.job_name],
+        );
+        if transaction.commit().is_ok() {
+            let _ = drain_keeper_release_outbox(&mut connection);
+        }
+    }
+}
+
+struct PendingJobKeeper {
+    job: HANDLE,
+    keeper: Option<JobKeeper>,
+}
+
+impl PendingJobKeeper {
+    fn new(job: HANDLE, keeper: Option<JobKeeper>) -> Self {
+        Self { job, keeper }
+    }
+
+    fn take(&mut self) -> Option<JobKeeper> {
+        let keeper = self.keeper.take();
+        self.job = null_mut();
+        keeper
+    }
+}
+
+impl Drop for PendingJobKeeper {
+    fn drop(&mut self) {
+        if self.job.is_null() || self.keeper.is_none() {
+            return;
+        }
+        let active = job_active_processes(self.job).unwrap_or(1);
+        if active != 0 {
+            let _ = unsafe { TerminateJobObject(self.job, 1) };
+            let _ = wait_for_job_empty_until(
+                self.job,
+                std::time::Instant::now() + std::time::Duration::from_secs(10),
+            );
+        }
+        if matches!(job_active_processes(self.job), Ok(0)) {
+            if let Some(keeper) = self.keeper.as_ref() {
+                let _ = keeper.release();
+            }
+        }
+    }
+}
+
 struct ProcessGroup {
     process: OwnedHandle,
     job: OwnedHandle,
     job_name: String,
+    _keeper: Option<JobKeeper>,
+    _preparing_intent: Option<PreparingJobIntent>,
     _window_objects: Option<Arc<PrivateWindowObjects>>,
 }
 
 impl Drop for ProcessGroup {
     fn drop(&mut self) {
         best_effort_terminate_dropped_job(self.job.0, self.process.0);
+        if self._preparing_intent.is_none() && matches!(job_active_processes(self.job.0), Ok(0)) {
+            if let Some(keeper) = self._keeper.as_ref() {
+                let _ = keeper.release();
+            }
+        }
     }
 }
 
@@ -5726,6 +6116,8 @@ struct StagedChild {
     thread: Option<OwnedHandle>,
     job: Option<OwnedHandle>,
     job_name: String,
+    keeper: Option<JobKeeper>,
+    preparing_intent: Option<PreparingJobIntent>,
     window_objects: Option<Arc<PrivateWindowObjects>>,
 }
 
@@ -5733,6 +6125,11 @@ impl Drop for StagedChild {
     fn drop(&mut self) {
         if let (Some(job), Some(process)) = (self.job.as_ref(), self.process.as_ref()) {
             best_effort_terminate_dropped_job(job.0, process.0);
+            if matches!(job_active_processes(job.0), Ok(0)) {
+                if let Some(keeper) = self.keeper.as_ref() {
+                    let _ = keeper.release();
+                }
+            }
         }
     }
 }
@@ -5743,6 +6140,8 @@ impl StagedChild {
             process: self.process.take().unwrap(),
             job: self.job.take().unwrap(),
             job_name: self.job_name.clone(),
+            _keeper: self.keeper.take(),
+            _preparing_intent: self.preparing_intent.take(),
             _window_objects: self.window_objects.take(),
         });
         (group, self.thread.take())
@@ -6169,8 +6568,9 @@ fn apply_job_memory_and_process_limits(
     policy.validate()?;
 
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-    limits.BasicLimitInformation.LimitFlags =
-        JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_JOB_MEMORY
+        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     limits.BasicLimitInformation.ActiveProcessLimit = policy.active_process_limit;
     limits.JobMemoryLimit =
         usize::try_from(policy.job_memory_limit_bytes).map_err(|_| BrokerFault::Unavailable)?;
@@ -6213,7 +6613,9 @@ fn query_job_resource_limits(job: HANDLE) -> Result<WindowsJobResourceLimits, Br
     {
         return Err(last_error());
     }
-    let expected_limit_flags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    let expected_limit_flags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        | JOB_OBJECT_LIMIT_JOB_MEMORY
+        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     let allowed_limit_flags = expected_limit_flags | JOB_OBJECT_LIMIT_CPU_RATE_CONTROL;
     if effective.BasicLimitInformation.LimitFlags & expected_limit_flags != expected_limit_flags
         || effective.BasicLimitInformation.LimitFlags & !allowed_limit_flags != 0
@@ -6250,6 +6652,276 @@ fn query_job_resource_limits(job: HANDLE) -> Result<WindowsJobResourceLimits, Br
     })
 }
 
+fn keeper_release_event_name(job_name: &str) -> String {
+    let digest = Sha256::digest(job_name.as_bytes());
+    let suffix = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("Local\\OzmaOS-Workload-Keeper-Release-{suffix}")
+}
+
+fn create_keeper_release_event(
+    root: &TrustedLaunchRoot,
+    job_name: &str,
+) -> Result<(String, OwnedHandle), BrokerFault> {
+    let workload_token = root.workload_token.as_ref().ok_or(BrokerFault::Denied)?;
+    let service_sid = current_user_sid_string()?;
+    let keeper_sid = workload_token.keeper_sid.to_string();
+    let event_modify_and_wait = EVENT_MODIFY_STATE | JOB_OBJECT_SYNCHRONIZE_ACCESS;
+    let sddl = format!(
+        "O:{service_sid}G:{service_sid}D:P(A;;0x001f0003;;;SY)(A;;0x{event_modify_and_wait:08x};;;{service_sid})(A;;0x{JOB_OBJECT_SYNCHRONIZE_ACCESS:08x};;;{keeper_sid})"
+    );
+    let wide_sddl = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let mut descriptor = null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        )
+    } == 0
+        || descriptor.is_null()
+    {
+        return Err(last_error());
+    }
+    let descriptor = LocalSecurityDescriptor(descriptor);
+    let event_name = keeper_release_event_name(job_name);
+    let wide_name = event_name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let mut attributes: SECURITY_ATTRIBUTES = unsafe { zeroed() };
+    attributes.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
+    attributes.bInheritHandle = 0;
+    attributes.lpSecurityDescriptor = descriptor.0;
+    unsafe { SetLastError(0) };
+    let event = unsafe { CreateEventW(&attributes, 1, 0, wide_name.as_ptr()) };
+    if event.is_null() {
+        return Err(last_error());
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { CloseHandle(event) };
+        return Err(BrokerFault::Denied);
+    }
+    let event = OwnedHandle(event);
+    let absolute = absolute_security_descriptor(descriptor.0, "job keeper release event")?;
+    let mapping = GENERIC_MAPPING {
+        GenericRead: 0x0010_0000,
+        GenericWrite: EVENT_MODIFY_STATE,
+        GenericExecute: 0x0010_0000,
+        GenericAll: 0x001f_0003,
+    };
+    let keeper_access = duplicate_token_for_access_check(root.job_keeper_token()?.token.0)?;
+    check_access_granted(
+        absolute.descriptor(),
+        keeper_access.0,
+        &mapping,
+        JOB_OBJECT_SYNCHRONIZE_ACCESS,
+        "job keeper release event wait access",
+    )?;
+    check_access_denied(
+        absolute.descriptor(),
+        keeper_access.0,
+        &mapping,
+        EVENT_MODIFY_STATE,
+        "job keeper release event modify access",
+    )?;
+    Ok((event_name, event))
+}
+
+fn signal_named_keeper_release(job_name: &str) -> Result<(), BrokerFault> {
+    let event_name = keeper_release_event_name(job_name);
+    let wide = event_name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr()) };
+    if event.is_null() {
+        let error = unsafe { GetLastError() };
+        if error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND {
+            // Older records may predate keepers; absence of the event means
+            // there is no helper process retaining this object.
+            return Ok(());
+        }
+        return Err(map_win32_error(error));
+    }
+    let event = OwnedHandle(event);
+    if unsafe { SetEvent(event.0) } == 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+fn duplicate_inheritable_handle(
+    source: HANDLE,
+    desired_access: u32,
+) -> Result<OwnedHandle, BrokerFault> {
+    let mut duplicate = null_mut();
+    if unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            source,
+            GetCurrentProcess(),
+            &mut duplicate,
+            desired_access,
+            1,
+            0,
+        )
+    } == 0
+        || duplicate.is_null()
+    {
+        return Err(last_error());
+    }
+    Ok(OwnedHandle(duplicate))
+}
+
+fn job_keeper_process_creation_flags() -> u32 {
+    // The child must run immediately: a service crash after process creation
+    // must not leave an inherited job handle in a permanently suspended helper.
+    EXTENDED_STARTUPINFO_PRESENT
+}
+
+struct ProcThreadAttributeList(*mut core::ffi::c_void);
+
+impl Drop for ProcThreadAttributeList {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { DeleteProcThreadAttributeList(self.0) };
+        }
+    }
+}
+
+fn start_restricted_job_keeper(
+    root: &TrustedLaunchRoot,
+    job_name: &str,
+    job: HANDLE,
+) -> Result<JobKeeper, BrokerFault> {
+    let keeper_token = root.job_keeper_token()?;
+    let (_release_name, release_event) = create_keeper_release_event(root, job_name)?;
+    let ready_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if ready_event.is_null() {
+        return Err(last_error());
+    }
+    let ready_event = OwnedHandle(ready_event);
+    let job_inheritable = duplicate_inheritable_handle(job, JOB_OBJECT_SYNCHRONIZE_ACCESS)?;
+    let release_inheritable =
+        duplicate_inheritable_handle(release_event.0, JOB_OBJECT_SYNCHRONIZE_ACCESS)?;
+    let ready_inheritable = duplicate_inheritable_handle(ready_event.0, EVENT_MODIFY_STATE)?;
+    let handles = [
+        job_inheritable.0,
+        release_inheritable.0,
+        ready_inheritable.0,
+    ];
+
+    let mut attribute_bytes = 0usize;
+    unsafe { SetLastError(0) };
+    let initialized =
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attribute_bytes) };
+    if initialized != 0 || attribute_bytes == 0 {
+        return Err(BrokerFault::Unavailable);
+    }
+    let mut storage = vec![0usize; attribute_bytes.div_ceil(size_of::<usize>())];
+    let list_ptr = storage.as_mut_ptr().cast::<core::ffi::c_void>();
+    if unsafe { InitializeProcThreadAttributeList(list_ptr, 1, 0, &mut attribute_bytes) } == 0 {
+        return Err(last_error());
+    }
+    let attributes = ProcThreadAttributeList(list_ptr);
+    if unsafe {
+        UpdateProcThreadAttribute(
+            attributes.0,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_ptr().cast(),
+            std::mem::size_of_val(&handles),
+            null_mut(),
+            null(),
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+
+    let executable = std::env::current_exe().map_err(|_| BrokerFault::Unavailable)?;
+    let args = [
+        OsString::from("--job-keeper"),
+        OsString::from((job_inheritable.0 as usize).to_string()),
+        OsString::from((release_inheritable.0 as usize).to_string()),
+        OsString::from((ready_inheritable.0 as usize).to_string()),
+    ];
+    let mut command = make_command_line(&executable, &args);
+    let mut startup: STARTUPINFOEXW = unsafe { zeroed() };
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.lpAttributeList = attributes.0;
+    let mut information: PROCESS_INFORMATION = unsafe { zeroed() };
+    if unsafe {
+        CreateProcessAsUserW(
+            keeper_token.token.0,
+            executable
+                .as_os_str()
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<_>>()
+                .as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            job_keeper_process_creation_flags(),
+            null(),
+            null(),
+            &startup.StartupInfo as *const STARTUPINFOW,
+            &mut information,
+        )
+    } == 0
+    {
+        return Err(last_error());
+    }
+    let process = OwnedHandle(information.hProcess);
+    let _thread = OwnedHandle(information.hThread);
+    let mut helper_token = null_mut();
+    if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut helper_token) } == 0
+        || helper_token.is_null()
+    {
+        unsafe {
+            TerminateProcess(process.0, 1);
+            WaitForSingleObject(process.0, 10_000);
+        }
+        return Err(last_error());
+    }
+    let helper_token = OwnedHandle(helper_token);
+    let expected_keeper_sid = &root
+        .workload_token
+        .as_ref()
+        .ok_or(BrokerFault::Denied)?
+        .keeper_sid;
+    let has_expected_sid = match has_expected_keeper_sid(helper_token.0, expected_keeper_sid) {
+        Ok(has_sid) => has_sid,
+        Err(error) => {
+            unsafe {
+                TerminateProcess(process.0, 1);
+                WaitForSingleObject(process.0, 10_000);
+            }
+            return Err(error);
+        }
+    };
+    if unsafe { IsTokenRestricted(helper_token.0) } == 0 || !has_expected_sid {
+        unsafe {
+            TerminateProcess(process.0, 1);
+            WaitForSingleObject(process.0, 10_000);
+        }
+        return Err(BrokerFault::Denied);
+    }
+    if unsafe { WaitForSingleObject(ready_event.0, 10_000) } != WAIT_OBJECT_0
+        || unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT
+    {
+        unsafe {
+            TerminateProcess(process.0, 1);
+            WaitForSingleObject(process.0, 10_000);
+        }
+        return Err(BrokerFault::Unavailable);
+    }
+    Ok(JobKeeper {
+        _process: process,
+        release_event,
+    })
+}
+
 fn create_contained_suspended(
     launch: &NativeProcessLaunch,
     root: &TrustedLaunchRoot,
@@ -6280,6 +6952,15 @@ fn create_contained_suspended(
     job_attributes.nLength = size_of::<SECURITY_ATTRIBUTES>() as u32;
     job_attributes.bInheritHandle = 0;
     let job_name = new_workload_job_name()?;
+    let preparing_intent = if let Some(journal) = workload_journal {
+        insert_keeper_preparing_intent(journal, &job_name)?;
+        Some(PreparingJobIntent {
+            journal: journal.clone(),
+            job_name: job_name.clone(),
+        })
+    } else {
+        None
+    };
     let job_name_wide = job_name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let job_security = workload_job_security_descriptor(root)?;
     job_attributes.lpSecurityDescriptor = job_security.0;
@@ -6309,6 +6990,23 @@ fn create_contained_suspended(
             "job:restricted-token-open:denied:name={job_name}:not-applicable-test-root=true"
         ));
     }
+    observe("job:keeper:start");
+    let keeper = if root.workload_token.is_some() {
+        match start_restricted_job_keeper(root, &job_name, job.0) {
+            Ok(keeper) => {
+                observe("job:keeper:ready");
+                Some(keeper)
+            }
+            Err(error) => {
+                observe(&format!("job:keeper:error:{error:?}"));
+                return Err(error);
+            }
+        }
+    } else {
+        observe("job:keeper:not-applicable-test-root=true");
+        None
+    };
+    let mut pending_keeper = PendingJobKeeper::new(job.0, keeper);
     observe("job:resource-limits:start");
     #[cfg(test)]
     let wine_fixture =
@@ -6681,6 +7379,8 @@ fn create_contained_suspended(
         thread: Some(thread),
         job: Some(job),
         job_name,
+        keeper: pending_keeper.take(),
+        preparing_intent,
         window_objects: private_window_objects,
     })
 }
@@ -8694,10 +9394,10 @@ fn workload_job_security_descriptor(
         JOB_OBJECT_ALL_ACCESS_MASK,
         "restricted workload Job Object access",
     )?;
-    // The workload token retains its service owner SID, so OWNER RIGHTS can
-    // grant SYNCHRONIZE. This only observes job completion; the management
-    // access check above must still deny all Job Object control rights.
-    check_access_granted(
+    // The workload token must not receive synchronize through its retained
+    // service owner SID; only the distinct keeper restricting SID receives
+    // this access.
+    check_access_denied(
         absolute.descriptor(),
         workload_access_token.0,
         &mapping,
@@ -9464,6 +10164,13 @@ mod tests {
     }
 
     #[test]
+    fn keeper_starts_runnable_to_close_service_crash_handoff_cut() {
+        let flags = job_keeper_process_creation_flags();
+        assert_ne!(flags & EXTENDED_STARTUPINFO_PRESENT, 0);
+        assert_eq!(flags & CREATE_SUSPENDED, 0);
+    }
+
+    #[test]
     fn restricted_workload_token_removes_unapproved_privileges_and_has_service_restriction() {
         if std::env::var_os("OZMAOS_SKIP_WINE_TOKEN_RESTRICTION_TESTS").is_some() {
             eprintln!("skipping native restricted-token verification under Wine");
@@ -10069,6 +10776,26 @@ mod tests {
         let expected = WindowsJobResourceLimits::default();
         apply_and_verify_job_resource_limits(job.0, expected).unwrap();
         assert_eq!(query_job_resource_limits(job.0).unwrap(), expected);
+        let mut effective: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
+        assert_ne!(
+            unsafe {
+                QueryInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    (&mut effective as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    null_mut(),
+                )
+            },
+            0,
+            "QueryInformationJobObject extended limits: {:?}",
+            last_error()
+        );
+        assert_ne!(
+            effective.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            0,
+            "closing the last keeper handle must terminate any remaining job members"
+        );
     }
 
     fn digest_path(path: &std::path::Path) -> String {
@@ -10480,6 +11207,72 @@ mod tests {
             manager.get(&session, "missing-after-shutdown"),
             Err(BrokerFault::Unavailable)
         );
+    }
+
+    #[test]
+    fn shutdown_persists_job_release_and_signals_keeper_after_drain() {
+        let database = TestDatabase::new();
+        let launch = long_running_launch();
+        let digest = digest_path(&launch.image);
+        let mut manager = WindowsWorkloadProcessManager::open_sqlite(
+            &database.path,
+            test_registry([(digest.clone(), launch)]),
+        )
+        .unwrap();
+        let session = test_session("owner-shutdown-keeper", "app-shutdown-keeper", "session");
+        let request = WorkloadSubmitRequest {
+            workload_id: "shutdown-keeper-workload".to_owned(),
+            expected_store_revision: 0,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: digest,
+        };
+        manager
+            .submit(&session, "shutdown-keeper-submit", &request)
+            .unwrap();
+        let job_name = manager
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .get("shutdown-keeper-workload")
+            .unwrap()
+            .process_group
+            .as_ref()
+            .unwrap()
+            .job_name
+            .clone();
+        let event_name = keeper_release_event_name(&job_name);
+        let wide_event_name = event_name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let event = unsafe { CreateEventW(null(), 1, 0, wide_event_name.as_ptr()) };
+        assert!(!event.is_null(), "CreateEventW: {:?}", last_error());
+        let event = OwnedHandle(event);
+        assert_ne!(unsafe { GetLastError() }, ERROR_ALREADY_EXISTS);
+
+        manager
+            .shutdown(std::time::Instant::now() + std::time::Duration::from_secs(30))
+            .expect("shutdown drains and releases workload job");
+
+        assert_eq!(
+            unsafe { WaitForSingleObject(event.0, 0) },
+            WAIT_OBJECT_0,
+            "shutdown must signal the keeper only after the job has drained"
+        );
+        let connection = manager.journal.as_ref().unwrap().lock().unwrap();
+        let (observation, persisted_job_name): (String, Option<String>) = connection
+            .query_row(
+                "SELECT observation,job_name FROM workload_records WHERE workload_id=?1",
+                ["shutdown-keeper-workload"],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(observation, "lost");
+        assert_eq!(persisted_job_name, None);
+        let pending_releases: i64 = connection
+            .query_row("SELECT count(*) FROM workload_keeper_releases", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending_releases, 0);
     }
 
     #[test]
@@ -11919,7 +12712,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_fails_closed_for_legacy_active_record_without_job_identity() {
+    fn v4_migration_adds_keeper_release_outbox() {
         let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(&format!(
@@ -11928,6 +12721,71 @@ mod tests {
                 WORKLOAD_RECORDS_SCHEMA,
                 WORKLOAD_RECEIPTS_SCHEMA,
                 WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                WORKLOAD_SQLITE_SCHEMA_VERSION_V4,
+            ))
+            .unwrap();
+
+        migrate_workload_database(&mut connection).unwrap();
+
+        let version: i64 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, WORKLOAD_SQLITE_SCHEMA_VERSION);
+        let schema: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='workload_keeper_releases'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            normalize_sql(&schema),
+            normalize_sql(WORKLOAD_KEEPER_RELEASES_SCHEMA)
+        );
+    }
+
+    #[test]
+    fn keeper_release_outbox_transitions_preparing_to_pending_before_signal() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(WORKLOAD_KEEPER_RELEASES_SCHEMA)
+            .unwrap();
+        let name = new_workload_job_name().unwrap();
+        connection
+            .execute(
+                "INSERT INTO workload_keeper_releases(job_name,state) VALUES(?1,'preparing')",
+                [&name],
+            )
+            .unwrap();
+
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        enqueue_keeper_release(&transaction, &name).unwrap();
+        transaction.commit().unwrap();
+        drain_keeper_release_outbox(&mut connection).unwrap();
+
+        let remaining: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM workload_keeper_releases WHERE job_name=?1",
+                [&name],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn startup_fails_closed_for_legacy_active_record_without_job_identity() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!(
+                "{}; {}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,1); PRAGMA user_version={};",
+                WORKLOAD_META_SCHEMA,
+                WORKLOAD_RECORDS_SCHEMA,
+                WORKLOAD_RECEIPTS_SCHEMA,
+                WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                WORKLOAD_KEEPER_RELEASES_SCHEMA,
                 WORKLOAD_SQLITE_SCHEMA_VERSION,
             ))
             .unwrap();
@@ -11948,11 +12806,12 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(&format!(
-                "{}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,1); PRAGMA user_version={};",
+                "{}; {}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,1); PRAGMA user_version={};",
                 WORKLOAD_META_SCHEMA,
                 WORKLOAD_RECORDS_SCHEMA,
                 WORKLOAD_RECEIPTS_SCHEMA,
                 WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                WORKLOAD_KEEPER_RELEASES_SCHEMA,
                 WORKLOAD_SQLITE_SCHEMA_VERSION,
             ))
             .unwrap();
@@ -11984,11 +12843,12 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(&format!(
-                "{}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,1); PRAGMA user_version={};",
+                "{}; {}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,1); PRAGMA user_version={};",
                 WORKLOAD_META_SCHEMA,
                 WORKLOAD_RECORDS_SCHEMA,
                 WORKLOAD_RECEIPTS_SCHEMA,
                 WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                WORKLOAD_KEEPER_RELEASES_SCHEMA,
                 WORKLOAD_SQLITE_SCHEMA_VERSION,
             ))
             .unwrap();
@@ -12028,11 +12888,12 @@ mod tests {
         let mut connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(&format!(
-                "{}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,2); PRAGMA user_version={};",
+                "{}; {}; {}; {}; {}; INSERT INTO workload_meta(singleton,store_revision) VALUES(1,2); PRAGMA user_version={};",
                 WORKLOAD_META_SCHEMA,
                 WORKLOAD_RECORDS_SCHEMA,
                 WORKLOAD_RECEIPTS_SCHEMA,
                 WINDOW_OBJECT_ACE_OWNERSHIP_SCHEMA,
+                WORKLOAD_KEEPER_RELEASES_SCHEMA,
                 WORKLOAD_SQLITE_SCHEMA_VERSION,
             ))
             .unwrap();
