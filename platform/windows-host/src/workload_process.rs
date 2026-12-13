@@ -3263,7 +3263,6 @@ fn prune_absent_window_station_ace_rows(
 
 const WORKLOAD_JOB_NAME_PREFIX: &str = "OzmaOS-Workload-";
 const SE_KERNEL_OBJECT_TYPE: u32 = 6;
-const SYSTEM_SID_BYTES: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
 
 fn validate_workload_job_name(name: &str) -> Result<(), BrokerFault> {
     let Some(suffix) = name.strip_prefix(WORKLOAD_JOB_NAME_PREFIX) else {
@@ -3397,7 +3396,7 @@ fn verify_recovered_job_security(job: HANDLE, root: &TrustedLaunchRoot) -> Resul
         return Err(BrokerFault::Unavailable);
     }
     let descriptor = LocalSecurityDescriptor(descriptor);
-    if copied_sid(owner)? != SYSTEM_SID_BYTES {
+    if copied_sid(owner)? != current_process_user_sid()? {
         return Err(BrokerFault::Denied);
     }
     let absolute = absolute_security_descriptor(descriptor.0, "recovered workload Job Object")?;
@@ -8322,11 +8321,25 @@ fn current_user_sid_string() -> Result<String, BrokerFault> {
     value
 }
 
+fn current_process_user_sid() -> Result<Vec<u8>, BrokerFault> {
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return Err(last_error());
+    }
+    let token = OwnedHandle(token);
+    token_user_sid(token.0)
+}
+
 fn workload_job_security_descriptor(
     root: &TrustedLaunchRoot,
 ) -> Result<LocalSecurityDescriptor, BrokerFault> {
     let service_sid = current_user_sid_string()?;
-    let sddl = format!("O:SYG:SYD:P(A;;GA;;;SY)(A;;GA;;;{service_sid})");
+    // A LocalService process cannot assign SYSTEM as the object owner. Make
+    // the running service account the owner and retain SYSTEM plus that same
+    // account as the only principals granted access.
+    let sddl = format!("O:{service_sid}G:{service_sid}D:P(A;;GA;;;SY)(A;;GA;;;{service_sid})");
     let wide = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let mut descriptor = null_mut();
     if unsafe {

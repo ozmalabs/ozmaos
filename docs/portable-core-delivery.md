@@ -59,6 +59,14 @@ and 39 report-validator tests pass locally. Wine skips restricted-token runtime
 checks; native execution and the current-schema SCM report are still pending.
 This remains development evidence and does not close 2C.
 
+The first native rerun, hosted run `49068930028`, failed before workload
+launch: the service runs as `NT AUTHORITY\\LocalService` and Windows rejected
+SYSTEM as the Job Object owner with Win32 1307. The descriptor now assigns
+ownership to the running service account while retaining the SYSTEM/service
+allow list; startup validates that owner. Windows GNU compilation and the Wine
+host suite (128 passed, 5 ignored) pass after the correction. Native rerun is
+pending.
+
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact
 transport tests separate. Dashboard fixture evidence cannot qualify production

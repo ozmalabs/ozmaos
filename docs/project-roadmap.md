@@ -751,6 +751,15 @@ job DACL behavior. The expanded report validator passes 39 local tests. Native
 SCM execution and report validation for this change
 are pending. Keep 2C `in_progress`.
 
+Hosted run `49068930028` exposed a native-only launch failure before the SCM
+crash case: `CreateJobObjectW` returned Win32 1307 because the new descriptor
+requested SYSTEM ownership while the service runs as `NT AUTHORITY\\LocalService`.
+The descriptor now uses the running service account as owner, keeps the DACL
+limited to SYSTEM and that account, and recovery verifies the current service
+account as owner. Windows GNU test compilation passes after this correction;
+the Wine-supported host suite passes 128 tests with 5 ignored. Native Windows
+rerun is pending. Keep 2C `in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 
