@@ -230,6 +230,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "workload_recovery_lost_stop",
         "restart_and_durable_replay",
         "crash_recovery",
+        "ace_journal_crash_recovery",
         "stop",
         "remove",
         "cleanup",
@@ -652,6 +653,22 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             return Err("service still exists after remove command".into());
         }
         evidence.cases.insert("remove".into(), json!("passed"));
+
+        set_stage(&mut evidence, "ace_journal_crash_pending_persisted");
+        let pending_recovery = run_ace_journal_crash_recovery_scenario("pending_persisted")?;
+        evidence.cases.insert(
+            "ace_journal_crash_pending_persisted".into(),
+            pending_recovery,
+        );
+        set_stage(&mut evidence, "ace_journal_crash_dacl_written");
+        let dacl_recovery = run_ace_journal_crash_recovery_scenario("dacl_written")?;
+        evidence
+            .cases
+            .insert("ace_journal_crash_dacl_written".into(), dacl_recovery);
+        evidence.cases.insert(
+            "ace_journal_crash_recovery".into(),
+            json!({"status":"passed"}),
+        );
         Ok(())
     })();
 
@@ -693,6 +710,20 @@ fn create_fixture(
     evidence: &mut Evidence,
     fixture_slot: &mut Option<Fixture>,
     diagnostic_private_window_objects: bool,
+) -> Result<(), String> {
+    create_fixture_with_ace_crash(
+        evidence,
+        fixture_slot,
+        diagnostic_private_window_objects,
+        None,
+    )
+}
+
+fn create_fixture_with_ace_crash(
+    evidence: &mut Evidence,
+    fixture_slot: &mut Option<Fixture>,
+    diagnostic_private_window_objects: bool,
+    diagnostic_crash_after_ace_phase: Option<&str>,
 ) -> Result<(), String> {
     let program_files = std::env::var_os("ProgramFiles").ok_or("ProgramFiles is missing")?;
     let nonce = format!(
@@ -791,7 +822,7 @@ fn create_fixture(
 
     let service_name_string = service_name.to_string_lossy().into_owned();
     let pipe_name = format!(r"\\.\pipe\ozma-{service_name_string}");
-    let config = json!({
+    let mut config = json!({
         "format_version": 1,
         "service": {
             "name": service_name_string,
@@ -831,6 +862,12 @@ fn create_fixture(
             "resources":{"cpu_rate_basis_points":10000,"job_memory_limit_bytes":67108864,"active_process_limit":1}
         }]
     });
+    if let Some(phase) = diagnostic_crash_after_ace_phase {
+        config["diagnostic_crash_after_ace_phase"] = json!(phase);
+        config["service"]["recovery"]["actions"] = json!([
+            {"action":"none","delay_millis":0}
+        ]);
+    }
     let config_bytes = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
     fs::write(&config_path, &config_bytes).map_err(|error| format!("write config: {error}"))?;
     evidence.config_sha256 = Some(hex(&Sha256::digest(&config_bytes)));
@@ -845,6 +882,173 @@ fn create_fixture(
     let fixture_service_name = fixture.service_name.clone();
     run_acl_script(&fixture_root, &fixture_service_name, false)?;
     Ok(())
+}
+
+fn run_ace_journal_crash_recovery_scenario(phase: &str) -> Result<Value, String> {
+    let expected_reconciliation = match phase {
+        "pending_persisted" => {
+            "process:create:window-station:ace-journal=reconciled-pending-absent"
+        }
+        "dacl_written" => "process:create:window-station:ace-journal=reconciled-pending-installed",
+        _ => return Err(format!("unsupported ACE journal crash phase: {phase}")),
+    };
+    let mut fixture_slot = None;
+    let mut fixture_metadata = Evidence::default();
+    let result = (|| -> Result<Value, String> {
+        create_fixture_with_ace_crash(
+            &mut fixture_metadata,
+            &mut fixture_slot,
+            false,
+            Some(phase),
+        )?;
+        let fixture = fixture_slot.as_mut().expect("fixture was just created");
+        fixture.installed_or_attempted = true;
+        run_service_cli(fixture, "install")?;
+        apply_service_acl(fixture)?;
+        fixture_metadata.config_sha256 = Some(sha256_file(&fixture.config_path)?);
+        run_service_cli(fixture, "start")?;
+        let pid_before = wait_running(&fixture.service_name, None, Duration::from_secs(45))?;
+
+        let workload_id = format!("ace-journal-{}", phase.replace('_', "-"));
+        let submit_payload = json!({
+            "workload_id":workload_id,
+            "expected_store_revision":0,
+            "backend":"native_process",
+            "artifact_digest":fixture.artifact_sha256
+        });
+        let crash_error = match pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            submit_payload.clone(),
+        ) {
+            Ok(receipt) => {
+                return Err(format!(
+                    "ACE journal crash hook `{phase}` returned a Submit receipt instead of crashing: {receipt}"
+                ));
+            }
+            Err(error) => error,
+        };
+        let crash_trace = read_trace_tail(fixture.root.join("state/workload.submit-trace"));
+        let pending_stage = "process:create:window-station:ace-journal=pending";
+        if !crash_trace.contains(pending_stage) {
+            return Err(format!(
+                "ACE journal crash hook `{phase}` did not retain `{pending_stage}`: {crash_trace:?}"
+            ));
+        }
+        let readback_stage = "process:create:window-station:ace-readback=passed";
+        let mut crash_trace_markers = vec![pending_stage];
+        if phase == "dacl_written" && crash_trace.contains(readback_stage) {
+            crash_trace_markers.push(readback_stage);
+        } else if phase == "dacl_written" {
+            return Err(format!(
+                "dacl_written hook did not occur after station ACE readback: {crash_trace:?}"
+            ));
+        } else if crash_trace.contains(readback_stage) {
+            return Err(format!(
+                "pending_persisted hook occurred after DACL readback: {crash_trace:?}"
+            ));
+        }
+
+        wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+        let crash_config_sha256 = fixture_metadata.config_sha256.clone();
+        let mut recovery_config: Value = serde_json::from_slice(
+            &fs::read(&fixture.config_path)
+                .map_err(|error| format!("read ACE crash config after restart: {error}"))?,
+        )
+        .map_err(|error| format!("parse ACE crash config after restart: {error}"))?;
+        recovery_config
+            .as_object_mut()
+            .expect("service config must be a JSON object")
+            .remove("diagnostic_crash_after_ace_phase");
+        let recovery_config_bytes =
+            serde_json::to_vec_pretty(&recovery_config).map_err(|error| error.to_string())?;
+        fs::write(&fixture.config_path, recovery_config_bytes)
+            .map_err(|error| format!("clear ACE crash fault before restart: {error}"))?;
+        fixture_metadata.config_sha256 = Some(sha256_file(&fixture.config_path)?);
+        run_service_cli(fixture, "start")?;
+        let pid_after = wait_running(
+            &fixture.service_name,
+            Some(pid_before),
+            Duration::from_secs(45),
+        )?;
+        let submit = pipe_request_with_workload_trace(
+            fixture,
+            "ace_journal_submit_after_restart",
+            "workload_submit",
+            submit_payload,
+        )?;
+        if submit["workload_revision"] != 1 {
+            return Err(format!(
+                "Submit after ACE journal recovery returned an unexpected receipt: {submit}"
+            ));
+        }
+        let running = wait_workload_phase(
+            &fixture.pipe_name,
+            &workload_id,
+            "running",
+            "running",
+            Duration::from_secs(30),
+        )?;
+        let submit_trace = read_trace_tail(fixture.root.join("state/workload.submit-trace"));
+        for marker in [pending_stage, expected_reconciliation] {
+            if !submit_trace.contains(marker) {
+                return Err(format!(
+                    "ACE journal `{phase}` recovery trace is missing `{marker}`: {submit_trace:?}"
+                ));
+            }
+        }
+
+        let stop = pipe_request(
+            &fixture.pipe_name,
+            "workload_stop",
+            json!({"workload_id":workload_id,"expected_workload_revision":1}),
+        )?;
+        if stop["workload_revision"] != 2 {
+            return Err(format!("WorkloadStop after ACE recovery failed: {stop}"));
+        }
+        run_service_cli(fixture, "stop")?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+        run_service_cli(fixture, "remove")?;
+        fixture.installed_or_attempted = false;
+        if service_exists(&fixture.service_name) {
+            return Err("ACE journal scenario service still exists after removal".into());
+        }
+        Ok(json!({
+            "status":"passed",
+            "phase":phase,
+            "service_name":fixture.service_name.to_string_lossy(),
+            "fixture_root":fixture.root.to_string_lossy(),
+            "service_binary_sha256":fixture_metadata.service_binary_sha256,
+            "launch_artifact_sha256":fixture_metadata.launch_artifact_sha256,
+            "catalog_sha256":fixture_metadata.catalog_sha256,
+            "pid_before":pid_before,
+            "pid_after":pid_after,
+            "restart_observed":pid_before != pid_after,
+            "crash_request_error":crash_error,
+            "crash_config_sha256":crash_config_sha256,
+            "recovery_config_sha256":fixture_metadata.config_sha256,
+            "submit_after_restart":submit,
+            "get_after_restart":running,
+            "reconciliation_marker":expected_reconciliation,
+            "crash_trace_markers":crash_trace_markers,
+            "recovery_trace_markers":[expected_reconciliation]
+        }))
+    })();
+
+    let cleanup = match fixture_slot.as_mut() {
+        Some(fixture) => fixture.cleanup(),
+        None => Ok(()),
+    };
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup_error)) => Err(format!(
+            "ACE journal `{phase}` scenario passed but fixture cleanup failed: {cleanup_error}"
+        )),
+        (Err(error), Err(cleanup_error)) => Err(format!(
+            "ACE journal `{phase}` scenario failed: {error}; fixture cleanup failed: {cleanup_error}"
+        )),
+    }
 }
 
 fn build_workload_fixture(control_dir: &Path, launch_root: &Path) -> Result<PathBuf, String> {

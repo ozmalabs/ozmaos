@@ -35,6 +35,10 @@ mod config_impl {
         /// services reject this diagnostic-only setting.
         #[serde(default)]
         pub diagnostic_private_window_objects: bool,
+        /// Terminates the debug service at a window object ACE journal fault
+        /// cut. This is only for the hosted SCM recovery fixture.
+        #[serde(default)]
+        pub diagnostic_crash_after_ace_phase: Option<String>,
     }
 
     #[derive(Clone, Debug, Deserialize)]
@@ -189,6 +193,16 @@ mod config_impl {
                 return Err(
                     "diagnostic private window objects are unavailable in release services".into(),
                 );
+            }
+            if let Some(phase) = &self.diagnostic_crash_after_ace_phase {
+                if !cfg!(debug_assertions) {
+                    return Err(
+                        "diagnostic ACE crash cuts are unavailable in release services".into(),
+                    );
+                }
+                if !matches!(phase.as_str(), "pending_persisted" | "dacl_written") {
+                    return Err("diagnostic_crash_after_ace_phase must be pending_persisted or dacl_written".into());
+                }
             }
             if self.service.name.is_empty()
                 || self.service.display_name.is_empty()

@@ -21,6 +21,7 @@ REQUIRED_CASES = {
     "workload_recovery_lost_stop",
     "restart_and_durable_replay",
     "crash_recovery",
+    "ace_journal_crash_recovery",
     "stop",
     "remove",
     "cleanup",
@@ -422,6 +423,55 @@ def validate(report: Any) -> None:
         or overlap_stop.get("surviving_workload_observation") != "running"
     ):
         raise ValueError("workload_overlap_lifecycle must prove one workload stopped while the other remained running")
+    ace_recovery = cases["ace_journal_crash_recovery"]
+    if not isinstance(ace_recovery, dict) or ace_recovery.get("status") != "passed":
+        raise ValueError("ace_journal_crash_recovery must report passed")
+    for phase, reconciliation in (
+        ("pending_persisted", "reconciled-pending-absent"),
+        ("dacl_written", "reconciled-pending-installed"),
+    ):
+        case = cases.get(f"ace_journal_crash_{phase}")
+        running_get = case.get("get_after_restart") if isinstance(case, dict) else None
+        running_observation = (
+            running_get.get("observed") if isinstance(running_get, dict) else None
+        )
+        crash_markers = case.get("crash_trace_markers") if isinstance(case, dict) else None
+        recovery_markers = case.get("recovery_trace_markers") if isinstance(case, dict) else None
+        required_crash_markers = [
+            "process:create:window-station:ace-journal=pending"
+        ]
+        if phase == "dacl_written":
+            required_crash_markers.append(
+                "process:create:window-station:ace-readback=passed"
+            )
+        if (
+            not isinstance(case, dict)
+            or case.get("status") != "passed"
+            or case.get("phase") != phase
+            or type(case.get("pid_before")) is not int
+            or type(case.get("pid_after")) is not int
+            or case["pid_before"] == case["pid_after"]
+            or case.get("restart_observed") is not True
+            or not isinstance(case.get("crash_request_error"), str)
+            or not case["crash_request_error"]
+            or not isinstance(case.get("crash_config_sha256"), str)
+            or not SHA256_RE.fullmatch(case["crash_config_sha256"])
+            or not isinstance(case.get("recovery_config_sha256"), str)
+            or not SHA256_RE.fullmatch(case["recovery_config_sha256"])
+            or not isinstance(case.get("submit_after_restart"), dict)
+            or case["submit_after_restart"].get("workload_revision") != 1
+            or not isinstance(running_observation, dict)
+            or running_observation.get("phase") != "running"
+            or case.get("reconciliation_marker")
+            != f"process:create:window-station:ace-journal={reconciliation}"
+            or crash_markers != required_crash_markers
+            or not isinstance(recovery_markers, list)
+            or recovery_markers.count(
+                f"process:create:window-station:ace-journal={reconciliation}"
+            )
+            != 1
+        ):
+            raise ValueError(f"ACE journal crash case {phase} lacks restart and reconciliation evidence")
     window_objects = cases.get("window_object_lifecycle")
     if window_objects is not None:
         normal_stop = window_objects.get("normal_stop") if isinstance(window_objects, dict) else None

@@ -124,6 +124,12 @@ mod windows_main {
                 self.config.service.name.clone(),
             );
             #[cfg(debug_assertions)]
+            let registry = if let Some(phase) = &self.config.diagnostic_crash_after_ace_phase {
+                registry.with_ace_journal_crash_probe(phase)
+            } else {
+                registry
+            };
+            #[cfg(debug_assertions)]
             let registry = if self.config.diagnostic_private_window_objects {
                 registry.with_private_window_objects_probe()
             } else {

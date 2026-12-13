@@ -265,6 +265,14 @@ struct CandidateBoundaryProbeContext {
     pipe_dacl_sddl: String,
     service_name: String,
     private_window_objects: bool,
+    ace_journal_crash_point: Option<AceJournalCrashPoint>,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AceJournalCrashPoint {
+    PendingPersisted,
+    DaclWritten,
 }
 
 /// A host-configured, immutable namespace from which workload images may be
@@ -3033,7 +3041,22 @@ impl NativeProcessLaunchRegistry {
             pipe_dacl_sddl,
             service_name,
             private_window_objects: false,
+            ace_journal_crash_point: None,
         });
+        self
+    }
+
+    /// Enable one debug-only service crash at a durable window-object ACE
+    /// mutation boundary for native restart-recovery testing.
+    #[cfg(debug_assertions)]
+    pub fn with_ace_journal_crash_probe(mut self, phase: &str) -> Self {
+        if let Some(context) = &mut self.candidate_boundary_probe {
+            context.ace_journal_crash_point = match phase {
+                "pending_persisted" => Some(AceJournalCrashPoint::PendingPersisted),
+                "dacl_written" => Some(AceJournalCrashPoint::DaclWritten),
+                _ => None,
+            };
+        }
         self
     }
 
@@ -3138,6 +3161,14 @@ impl WindowsWorkloadProcessManager {
                 context.pipe_dacl_sddl.clone(),
                 context.service_name.clone(),
             );
+            let registry = if let Some(phase) = context.ace_journal_crash_point {
+                registry.with_ace_journal_crash_probe(match phase {
+                    AceJournalCrashPoint::PendingPersisted => "pending_persisted",
+                    AceJournalCrashPoint::DaclWritten => "dacl_written",
+                })
+            } else {
+                registry
+            };
             if context.private_window_objects {
                 registry.with_private_window_objects_probe()
             } else {
@@ -5447,6 +5478,8 @@ fn create_contained_suspended(
                 workload_journal,
                 &user_sid,
                 &token.restricting_sid,
+                #[cfg(debug_assertions)]
+                boundary_probe.and_then(|probe| probe.ace_journal_crash_point),
                 observe,
             ) {
                 observe(&format!(
@@ -5991,6 +6024,7 @@ fn grant_workload_sid_to_inherited_window_objects(
     journal: Option<&Arc<Mutex<Connection>>>,
     user_sid: &[u8],
     restricting_sid: &WorkloadRestrictingSid,
+    #[cfg(debug_assertions)] crash_point: Option<AceJournalCrashPoint>,
     observe: &mut impl FnMut(&str),
 ) -> Result<(), BrokerFault> {
     let inherited_station = unsafe { GetProcessWindowStation() };
@@ -6008,6 +6042,8 @@ fn grant_workload_sid_to_inherited_window_objects(
         user_sid,
         restricting_sid,
         journal,
+        #[cfg(debug_assertions)]
+        crash_point,
         observe,
     )?;
 
@@ -6026,6 +6062,8 @@ fn grant_workload_sid_to_inherited_window_objects(
         user_sid,
         restricting_sid,
         journal,
+        #[cfg(debug_assertions)]
+        crash_point,
         observe,
     )?;
     Ok(())
@@ -6111,6 +6149,7 @@ fn grant_workload_sid_to_user_object(
     user_sid: &[u8],
     restricting_sid: &WorkloadRestrictingSid,
     journal: Option<&Arc<Mutex<Connection>>>,
+    #[cfg(debug_assertions)] crash_point: Option<AceJournalCrashPoint>,
     observe: &mut impl FnMut(&str),
 ) -> Result<(), BrokerFault> {
     let (descriptor, _dacl, metadata) = get_user_object_security_descriptor(object, label)?;
@@ -6150,6 +6189,8 @@ fn grant_workload_sid_to_user_object(
             sid,
             generic_all_mapping,
             journal,
+            #[cfg(debug_assertions)]
+            crash_point,
             observe,
         )?;
     }
@@ -6520,6 +6561,21 @@ fn persist_pending_ace(
     transaction.commit().map_err(map_journal_sqlite_error)
 }
 
+#[cfg(debug_assertions)]
+fn inject_ace_journal_crash(
+    configured: Option<AceJournalCrashPoint>,
+    requested: AceJournalCrashPoint,
+    object_kind: &str,
+    observe: &mut impl FnMut(&str),
+) {
+    if object_kind == "window_station" && configured == Some(requested) {
+        observe("process:create:window-station:ace-journal:crash-injected");
+        // This setting is accepted only by debug service configurations and
+        // exists solely to exercise native SCM crash recovery at durable cuts.
+        std::process::abort();
+    }
+}
+
 #[cfg(test)]
 fn set_ace_installed(
     journal: &Arc<Mutex<Connection>>,
@@ -6550,6 +6606,7 @@ fn grant_exact_journaled_allow_ace(
     trustee_sid: &[u8],
     access_mask: u32,
     journal: Option<&Arc<Mutex<Connection>>>,
+    #[cfg(debug_assertions)] crash_point: Option<AceJournalCrashPoint>,
     observe: &mut impl FnMut(&str),
 ) -> Result<(), BrokerFault> {
     if unsafe { IsValidSid(trustee_sid.as_ptr().cast_mut().cast()) } == 0 {
@@ -6566,8 +6623,25 @@ fn grant_exact_journaled_allow_ace(
         ));
         return Err(BrokerFault::Denied);
     }
+    let pending_before_reconcile = if let Some(journal) = journal {
+        journaled_ace_state(journal, object_kind, &name, trustee_sid, access_mask)?
+            .is_some_and(|(state, _, _, _)| state == "pending")
+    } else {
+        false
+    };
     if let Some(journal) = journal {
         verify_dacl_is_baseline_plus_installed_aces(journal, object_kind, &name, dacl, metadata)?;
+        if pending_before_reconcile {
+            match journaled_ace_state(journal, object_kind, &name, trustee_sid, access_mask)? {
+                None => observe(&format!(
+                    "process:create:{label}:ace-journal=reconciled-pending-absent"
+                )),
+                Some((state, _, _, _)) if state == "installed" => observe(&format!(
+                    "process:create:{label}:ace-journal=reconciled-pending-installed"
+                )),
+                _ => return Err(BrokerFault::Unavailable),
+            }
+        }
     }
     if dacl_has_exact_allow(dacl, trustee_sid, access_mask, 0)? {
         // Equivalent pre-existing ACEs remain outside journal ownership.
@@ -6604,14 +6678,24 @@ fn grant_exact_journaled_allow_ace(
             // the DACL. Leave it for explicit recovery rather than guessing.
             return Err(BrokerFault::Denied);
         }
-        None => persist_pending_ace(
-            journal,
-            object_kind,
-            &name,
-            trustee_sid,
-            access_mask,
-            metadata,
-        )?,
+        None => {
+            persist_pending_ace(
+                journal,
+                object_kind,
+                &name,
+                trustee_sid,
+                access_mask,
+                metadata,
+            )?;
+            observe(&format!("process:create:{label}:ace-journal=pending"));
+            #[cfg(debug_assertions)]
+            inject_ace_journal_crash(
+                crash_point,
+                AceJournalCrashPoint::PendingPersisted,
+                object_kind,
+                observe,
+            );
+        }
     }
 
     let mut new_dacl_storage = build_dacl_with_distinct_allow_ace(dacl, trustee_sid, access_mask)?;
@@ -6645,6 +6729,14 @@ fn grant_exact_journaled_allow_ace(
         observe(&format!("process:create:{label}:ace-readback=invalid"));
         return Err(BrokerFault::Denied);
     }
+    observe(&format!("process:create:{label}:ace-readback=passed"));
+    #[cfg(debug_assertions)]
+    inject_ace_journal_crash(
+        crash_point,
+        AceJournalCrashPoint::DaclWritten,
+        object_kind,
+        observe,
+    );
     verify_dacl_is_baseline_plus_installed_aces(journal, object_kind, &name, readback, metadata)?;
     observe(&format!("process:create:{label}:ace-journal=installed"));
     Ok(())

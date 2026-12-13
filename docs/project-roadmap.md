@@ -718,6 +718,20 @@ Win32 5 before child creation, and its partial report did not pass the full
 SCM report validator. Native crash recovery of pending ACE rows, named-job
 drain, and owned-ACE cleanup remain open; 2C remains open.
 
+The current local increment adds debug-only SCM fault cuts at the two durable
+ACE journal boundaries: after writing a `pending` row and after the DACL write
+has been read back but before the row is promoted to `installed`. Two isolated
+native SCM scenarios stop at those cuts, clear the diagnostic setting, restart
+the service, and require the next Submit to reconcile the pending row as absent
+or installed before continuing through Get and Stop. The SCM report validator
+now requires both restart outcomes and their reconciliation markers. Windows
+GNU debug compilation, the Windows GNU release service check, 30 report
+validator tests, the focused Wine pending-row recovery tests, and
+`scripts/preflight.sh` and `scripts/check.sh` pass locally. Native execution of
+these new fault cuts is pending; this only covers reconciliation on the next grant and does not add
+startup-wide reconciliation, named-job draining, or ACE removal. Keep 2C
+`in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 

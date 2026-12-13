@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
 SPEC = importlib.util.spec_from_file_location(
@@ -44,6 +45,35 @@ CASES["window_object_lifecycle"] = {
         "trace": "stop:private-window-objects:release=passed:station=OzmaStation-1-2-3:desktop=OzmaDesktop-1-2-3:station_absent=true:desktop_absent=true",
     },
 }
+for phase, reconciliation in (
+    ("pending_persisted", "reconciled-pending-absent"),
+    ("dacl_written", "reconciled-pending-installed"),
+):
+    CASES[f"ace_journal_crash_{phase}"] = {
+        "status": "passed",
+        "phase": phase,
+        "pid_before": 10,
+        "pid_after": 11,
+        "restart_observed": True,
+        "crash_request_error": "pipe closed after service crash",
+        "crash_config_sha256": HASH,
+        "recovery_config_sha256": "c" * 64,
+        "submit_after_restart": {"workload_revision": 1},
+        "get_after_restart": {"observed": {"phase": "running"}},
+        "reconciliation_marker": f"process:create:window-station:ace-journal={reconciliation}",
+        "crash_trace_markers": (
+            [
+                "process:create:window-station:ace-journal=pending",
+                "process:create:window-station:ace-readback=passed",
+            ]
+            if phase == "dacl_written"
+            else ["process:create:window-station:ace-journal=pending"]
+        ),
+        "recovery_trace_markers": [
+            f"process:create:window-station:ace-journal={reconciliation}"
+        ],
+    }
+CASES["ace_journal_crash_recovery"] = {"status": "passed"}
 
 
 def report() -> dict:
@@ -63,7 +93,7 @@ def report() -> dict:
         "catalog_sha256": HASH,
         "config_sha256": HASH,
         "command": "cargo test -p ozmaos-windows-host --test windows_service_scm_lifecycle -- --nocapture",
-        "cases": dict(CASES),
+        "cases": deepcopy(CASES),
         "deferred": ["full provider suite remains open"],
         "cleanup": "passed",
         "failure": None,
@@ -171,6 +201,20 @@ class WindowsServiceReportTests(unittest.TestCase):
     def test_accepts_complete_unqualified_report(self) -> None:
         VALIDATOR.validate(report())
 
+    def test_rejects_missing_ace_journal_reconciliation_marker(self) -> None:
+        value = report()
+        value["cases"]["ace_journal_crash_dacl_written"]["recovery_trace_markers"].remove(
+            "process:create:window-station:ace-journal=reconciled-pending-installed"
+        )
+        with self.assertRaisesRegex(ValueError, "ACE journal crash case dacl_written"):
+            VALIDATOR.validate(value)
+
+    def test_rejects_ace_journal_crash_without_service_restart(self) -> None:
+        value = report()
+        value["cases"]["ace_journal_crash_pending_persisted"]["pid_after"] = 10
+        with self.assertRaisesRegex(ValueError, "ACE journal crash case pending_persisted"):
+            VALIDATOR.validate(value)
+
     def test_accepts_submit_nested_candidate_trace_prefix(self) -> None:
         value = report()
         probe = candidate_probe()
@@ -211,6 +255,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             "restart_and_durable_replay",
             "workload_overlap_lifecycle",
             "crash_recovery",
+            "ace_journal_crash_recovery",
             "stop",
             "remove",
             "cleanup",
