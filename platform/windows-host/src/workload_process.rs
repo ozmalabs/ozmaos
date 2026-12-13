@@ -60,11 +60,11 @@ use windows_sys::Win32::Security::{
     CreateRestrictedToken, DuplicateToken, DuplicateTokenEx, GetAce, GetAclInformation,
     GetLengthSid, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
     GetSecurityDescriptorOwner, GetTokenInformation, InitializeAcl, IsTokenRestricted, IsValidAcl,
-    IsValidSecurityDescriptor, IsValidSid, LookupAccountNameW, MakeAbsoluteSD, MapGenericMask,
-    SecurityImpersonation, SetSecurityDescriptorDacl, SetUserObjectSecurity, SidTypeUser,
-    SidTypeWellKnownGroup, TokenElevation, TokenGroups, TokenPrimary, TokenPrivileges,
-    TokenRestrictedSids, TokenSessionId, TokenType, TokenUser, ACCESS_ALLOWED_ACE,
-    ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
+    IsValidSecurityDescriptor, IsValidSid, LookupAccountNameW, LookupPrivilegeValueW,
+    MakeAbsoluteSD, MapGenericMask, SecurityImpersonation, SetSecurityDescriptorDacl,
+    SetUserObjectSecurity, SidTypeUser, SidTypeWellKnownGroup, TokenElevation, TokenGroups,
+    TokenPrimary, TokenPrivileges, TokenRestrictedSids, TokenSessionId, TokenType, TokenUser,
+    ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
     DACL_SECURITY_INFORMATION, DISABLE_MAX_PRIVILEGE, GENERIC_MAPPING, GROUP_SECURITY_INFORMATION,
     INHERIT_ONLY_ACE, LUID_AND_ATTRIBUTES, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
     PROTECTED_DACL_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
@@ -1041,6 +1041,7 @@ pub fn provision_trusted_launch_root(
         return Err(BrokerFault::Denied);
     }
 
+    let restore_privilege = TokenPrivilegeRestoreGuard::enable("SeRestorePrivilege")?;
     let status = unsafe {
         SetSecurityInfo(
             root_handle.0,
@@ -1054,6 +1055,7 @@ pub fn provision_trusted_launch_root(
             null_mut(),
         )
     };
+    drop(restore_privilege);
     if status != 0 {
         return Err(launch_root_provision_win32_error(
             "apply owner and protected DACL",
@@ -1074,6 +1076,118 @@ fn launch_root_provision_error(stage: &str, error: BrokerFault) -> BrokerFault {
 fn launch_root_provision_win32_error(stage: &str, error: u32) -> BrokerFault {
     eprintln!("trusted launch-root provisioning failed at {stage}: Win32 {error}");
     map_win32_error(error)
+}
+
+/// Temporarily enables a privilege and restores its prior state on drop.
+/// Setting the owner to SYSTEM requires SeRestorePrivilege when the installer
+/// token does not itself contain SYSTEM.
+struct TokenPrivilegeRestoreGuard {
+    token: OwnedHandle,
+    previous_state: TOKEN_PRIVILEGES,
+}
+
+impl TokenPrivilegeRestoreGuard {
+    fn enable(name: &str) -> Result<Self, BrokerFault> {
+        let mut token = null_mut();
+        if unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES,
+                &mut token,
+            )
+        } == 0
+            || token.is_null()
+        {
+            let error = unsafe { GetLastError() };
+            return Err(launch_root_provision_win32_error(
+                "open installer token for owner update",
+                error,
+            ));
+        }
+        let token = OwnedHandle(token);
+        let wide_name = name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let mut luid = windows_sys::Win32::Foundation::LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        if unsafe { LookupPrivilegeValueW(null(), wide_name.as_ptr(), &mut luid) } == 0 {
+            let error = unsafe { GetLastError() };
+            return Err(launch_root_provision_win32_error(
+                "resolve installer owner privilege",
+                error,
+            ));
+        }
+        let requested = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: windows_sys::Win32::Security::SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let mut previous_state: TOKEN_PRIVILEGES = unsafe { zeroed() };
+        let mut previous_state_bytes = 0u32;
+        unsafe { SetLastError(0) };
+        if unsafe {
+            AdjustTokenPrivileges(
+                token.0,
+                0,
+                &requested,
+                size_of::<TOKEN_PRIVILEGES>() as u32,
+                &mut previous_state,
+                &mut previous_state_bytes,
+            )
+        } == 0
+            || unsafe { GetLastError() } != 0
+        {
+            let error = unsafe { GetLastError() };
+            return Err(launch_root_provision_win32_error(
+                "enable installer owner privilege",
+                error,
+            ));
+        }
+        let expected_previous_bytes = std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges)
+            + (previous_state.PrivilegeCount as usize) * size_of::<LUID_AND_ATTRIBUTES>();
+        let guard = Self {
+            token,
+            previous_state,
+        };
+        if previous_state.PrivilegeCount > 1
+            || (previous_state_bytes as usize) < expected_previous_bytes
+        {
+            drop(guard);
+            return Err(launch_root_provision_error(
+                "validate installer privilege previous state",
+                BrokerFault::Denied,
+            ));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for TokenPrivilegeRestoreGuard {
+    fn drop(&mut self) {
+        if self.previous_state.PrivilegeCount == 0 {
+            return;
+        }
+        unsafe { SetLastError(0) };
+        if unsafe {
+            AdjustTokenPrivileges(
+                self.token.0,
+                0,
+                &self.previous_state,
+                0,
+                null_mut(),
+                null_mut(),
+            )
+        } == 0
+            || unsafe { GetLastError() } != 0
+        {
+            let error = unsafe { GetLastError() };
+            eprintln!(
+                "trusted launch-root provisioning failed to restore installer privilege state: Win32 {error}"
+            );
+        }
+    }
 }
 
 fn validate_service_account_binding(

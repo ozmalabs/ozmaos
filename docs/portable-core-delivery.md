@@ -1011,8 +1011,13 @@ successful exact `NT SERVICE\<configured-name>` lookup classified as
 `SidTypeWellKnownGroup (5)`; the implementation had incorrectly required
 `SidTypeUser (1)`. The local correction accepts the group type only for the
 exact configured virtual service account and keeps managed service accounts
-restricted to `SidTypeUser`. A focused account-kind regression was added; native
-SCM confirmation of the corrected lookup is pending.
+restricted to `SidTypeUser`. A focused account-kind regression was added. Native run `49143057634` on
+`0f7f20d` then passed host-boundary and service-configuration tests but failed
+`SetSecurityInfo` with Win32 1307 while assigning SYSTEM ownership; report SHA-256
+`90293fcc26b4889fad4a51b1ea91485054940d150fe51477c302517e58fb3ed8`. The
+current local correction temporarily enables `SeRestorePrivilege` for that
+handle-based owner/DACL update and restores its prior token state. Native SCM
+confirmation is pending.
 Wine does not verify Windows ownership or SCM semantics. Keep 2C
 `in_progress` and qualification `none` pending the native rerun and broader
 provider matrix.
