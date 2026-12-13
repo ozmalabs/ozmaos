@@ -677,20 +677,25 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 format!("workload was not resumed after its durable job commit: {submit_trace:?}")
             })?
             .to_owned();
-        let submit_launch_order = submit_trace
-            .lines()
-            .filter(|line| {
-                *line == persisted_job_marker.as_str()
-                    || *line == workload_job_access_marker.as_str()
-                    || *line == workload_resume_marker.as_str()
-            })
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        if submit_launch_order.len() != 3
-            || submit_launch_order[0] != workload_job_access_marker
-            || submit_launch_order[1] != persisted_job_marker
-            || submit_launch_order[2] != workload_resume_marker
-        {
+        let submit_lines = submit_trace.lines().collect::<Vec<_>>();
+        let access_index = submit_lines
+            .iter()
+            .position(|line| *line == workload_job_access_marker.as_str())
+            .ok_or("workload job access denial marker disappeared from Submit trace")?;
+        let persisted_index = submit_lines
+            .iter()
+            .position(|line| *line == persisted_job_marker.as_str())
+            .ok_or("persisted job identity marker disappeared from Submit trace")?;
+        let resume_index = submit_lines
+            .iter()
+            .rposition(|line| *line == workload_resume_marker.as_str())
+            .ok_or("workload resume marker disappeared from Submit trace")?;
+        let submit_launch_order = vec![
+            workload_job_access_marker.clone(),
+            persisted_job_marker.clone(),
+            workload_resume_marker.clone(),
+        ];
+        if !(access_index < persisted_index && persisted_index < resume_index) {
             return Err(format!(
                 "job identity, workload-token denial, and resume markers are out of order: {submit_launch_order:?}"
             ));

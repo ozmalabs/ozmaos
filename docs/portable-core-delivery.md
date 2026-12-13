@@ -74,6 +74,13 @@ closed without a restricted token. Wine passes 128 tests with 5 ignored, and
 native host plus baseline SCM reruns remain pending. That run's separate
 non-gating private WindowStation diagnostic also failed as previously recorded.
 
+Hosted run `49069938666` passed native host and service configuration tests and
+reached hard-crash recovery, but the harness counted resume markers from earlier
+workloads when verifying the crash Submit order. The harness now correlates
+trace positions for the crash workload's exact job identity, token denial, and
+final resume. Windows GNU harness compilation and the report-validator suite
+pass; native SCM rerun remains pending.
+
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact
 transport tests separate. Dashboard fixture evidence cannot qualify production

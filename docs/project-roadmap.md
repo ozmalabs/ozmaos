@@ -769,6 +769,15 @@ builds still require the restricted token. The Wine host suite again passes
 run's explicitly non-gating private WindowStation diagnostic continues to hit
 its already documented CreateWindowStationW denial.
 
+Hosted run `49069938666` passed native host-boundary and service-configuration
+tests and exercised the baseline SCM crash-recovery path through Lost/replay.
+Its harness ordering check failed because the long Submit trace contains resume
+markers for earlier workloads; it collected every matching resume instead of
+correlating the crash Submit's job identity, denial, and final resume. The
+harness now checks the trace positions for the exact crash-job markers and
+serializes only those three values. Cross-compilation and 39 report-validator
+tests pass; native SCM rerun is pending. Keep 2C `in_progress`.
+
 After 2C closes, resume the complete roadmap in priority order. Do not
 declare the project complete from this bounded scope checkpoint.
 
