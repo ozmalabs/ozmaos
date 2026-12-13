@@ -2514,6 +2514,134 @@ mod sqlite_private_settings_tests {
         );
     }
 
+    const OZMAFS_CRASH_CHILD_OPERATION: &str = "OZMAOS_TEST_OZMAFS_CRASH_CHILD_OPERATION";
+    const OZMAFS_CRASH_CHILD_DATABASE: &str = "OZMAOS_TEST_OZMAFS_CRASH_CHILD_DATABASE";
+
+    fn run_ozmafs_crash_child(database: &Path, operation: &str) {
+        let executable = std::env::current_exe().expect("resolve Windows host test binary");
+        let output = std::process::Command::new(executable)
+            .args([
+                "--exact",
+                "sqlite_private_settings_tests::ozmafs_crash_child",
+                "--nocapture",
+            ])
+            .env(OZMAFS_CRASH_CHILD_OPERATION, operation)
+            .env(OZMAFS_CRASH_CHILD_DATABASE, database)
+            .output()
+            .expect("launch isolated SQLite crash child");
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "child did not terminate at its test-only mid-transaction failpoint; stdout={}; stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn ozmafs_crash_child() {
+        let Some(operation) = std::env::var_os(OZMAFS_CRASH_CHILD_OPERATION) else {
+            return;
+        };
+        let database = PathBuf::from(
+            std::env::var_os(OZMAFS_CRASH_CHILD_DATABASE)
+                .expect("parent supplies child database path"),
+        );
+        let mut provider = SqliteFileEntryReadProvider::open(database).unwrap();
+        match operation.to_str().expect("operation is Unicode") {
+            "seed_file_entry" => {
+                std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_AT", "seed_file_entry_after_entry");
+                let _ = provider.seed_file_entry("alice", "/crash/partial", "partial", b"new");
+            }
+            "item_put" => {
+                std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_AT", "item_put_after_head");
+                let _ = provider.put("alice", "partial", "put-partial", 0, b"new");
+            }
+            unknown => panic!("unknown crash child operation: {unknown}"),
+        }
+        panic!("configured crash failpoint was not reached");
+    }
+
+    #[test]
+    fn interrupted_seed_file_entry_rolls_back_all_rows_after_reopen() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("interrupted-seed.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let baseline = provider
+            .seed_file_entry("alice", "/base/kept", "kept", b"old")
+            .unwrap();
+        drop(provider);
+
+        run_ozmafs_crash_child(&database, "seed_file_entry");
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert_eq!(reopened.lookup("alice", "/base/kept").unwrap(), baseline);
+        assert_eq!(
+            reopened.lookup("alice", "/crash/partial"),
+            Err(PipeBrokerFault::NotFound)
+        );
+        assert_eq!(
+            reopened.get("alice", "partial", None),
+            Err(PipeBrokerFault::NotFound)
+        );
+        let page = reopened.feed("alice", None, 8).unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].path, "/base/kept");
+        let connection = reopened.connection.lock().unwrap();
+        for (table, expected) in [
+            ("revisions", 1),
+            ("heads", 1),
+            ("file_entries", 1),
+            ("file_entry_changes", 1),
+            ("receipts", 0),
+        ] {
+            let count: u64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, expected, "unexpected recovered row count in {table}");
+        }
+        let partial_revisions: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM revisions WHERE owner='alice' AND item='partial'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(partial_revisions, 0, "crashed revision must not survive");
+    }
+
+    #[test]
+    fn interrupted_item_put_rolls_back_revision_head_and_receipt_after_reopen() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("interrupted-put.sqlite");
+        drop(SqliteFileEntryReadProvider::open(&database).unwrap());
+
+        run_ozmafs_crash_child(&database, "item_put");
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert_eq!(
+            reopened.get("alice", "partial", None),
+            Err(PipeBrokerFault::NotFound)
+        );
+        let connection = reopened.connection.lock().unwrap();
+        for (table, expected) in [
+            ("revisions", 0),
+            ("heads", 0),
+            ("file_entries", 0),
+            ("file_entry_changes", 0),
+            ("receipts", 0),
+        ] {
+            let count: u64 = connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, expected, "unexpected recovered row count in {table}");
+        }
+    }
+
     #[test]
     fn ozmafs_open_rejects_schema_missing_owner_constraints_before_mutation() {
         let directory = TestDirectory::new();
@@ -5689,6 +5817,8 @@ impl SqliteFileEntryReadProvider {
             )
             .map_err(|_| PipeBrokerFault::Conflict)?;
         let entry_id = transaction.last_insert_rowid() as u64;
+        #[cfg(test)]
+        terminate_ozmafs_test_write_at("seed_file_entry_after_entry");
         let sequence: u64 = transaction
             .query_row(
                 "SELECT COALESCE(MAX(sequence),0)+1 FROM file_entry_changes WHERE owner=?1",
@@ -6095,6 +6225,8 @@ impl ItemStoreProvider for SqliteFileEntryReadProvider {
             "INSERT INTO heads(owner,item,revision) VALUES(?1,?2,?3) ON CONFLICT(owner,item) DO UPDATE SET revision=excluded.revision",
             params![owner, item, next],
         ).map_err(|_| PipeBrokerFault::Unavailable)?;
+        #[cfg(test)]
+        terminate_ozmafs_test_write_at("item_put_after_head");
         transaction.execute(
             "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision,outcome) VALUES(?1,?2,?3,?4,?5,x'',?6,?7,?7,'committed')",
             params![owner, request_id, item, expected_revision, digest, bytes.len() as u64, next],
@@ -6110,6 +6242,16 @@ impl ItemStoreProvider for SqliteFileEntryReadProvider {
             revision: Some(next),
             outcome: ItemPutOutcome::Committed,
         })
+    }
+}
+
+#[cfg(test)]
+fn terminate_ozmafs_test_write_at(point: &str) {
+    const FAILPOINT_ENV: &str = "OZMAOS_TEST_OZMAFS_CRASH_AT";
+    if std::env::var_os(FAILPOINT_ENV).is_some_and(|configured| configured == point) {
+        // This deliberately skips Rust destructors so SQLite must recover the
+        // open transaction from the process crash, rather than a Rust rollback.
+        std::process::exit(86);
     }
 }
 

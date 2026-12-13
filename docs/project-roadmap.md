@@ -741,10 +741,12 @@ the journal, drains every recorded job to zero processes, reconciles running
 records to Lost, and only then prunes stale WindowStation ACE rows or admits the
 pipe listener. Duplicate or malformed identities, inaccessible objects, and
 legacy active records without an identity fail closed. The SCM fixture is now
-configured to launch a direct descendant in the same job, and its report
-validator requires both process handles to signal before service restart,
-durable identity before resume, job drain before ACE reconciliation, and
-idempotent Lost/replay behavior.
+configured to launch a direct descendant in the same job. Its acceptance
+sequence requires both processes to remain live after abrupt service
+termination, startup to observe at least two active processes and terminate the
+named job before ACE reconciliation or listener admission, and both handles to
+signal afterward. It also checks durable identity before resume and idempotent
+Lost/replay behavior.
 Windows GNU harness compilation and the Wine-supported workload suite pass;
 Wine skips the restricted-token runtime probes and does not establish native
 job DACL behavior. The expanded report validator passes 39 local tests. Native
@@ -808,6 +810,24 @@ the harness retries transport failures for the exact initial SettingsPut and
 OzmaFsPut requests while reporting attempt counts. Generic pipe I/O retains
 strict deadlines; only the short ConnectNamedPipe poll accepts a completion
 that wins cancellation. Native SCM rerun remains pending.
+
+Run `49076158723` passed its then-current SCM lifecycle and report validator,
+but its startup trace recorded `active_processes_before=0:terminated=false`.
+`KILL_ON_JOB_CLOSE` had already terminated the workload when the service
+process was killed, so the run did not prove startup drain of live processes.
+The local change removes that flag while retaining Job Object resource limits,
+adds best-effort termination on normal Rust drop paths, and changes the SCM
+acceptance sequence to require two live processes before startup drains their
+named job to zero ahead of ACE reconciliation and listener admission. Graceful
+shutdown retains explicit workload draining. Exhausted SCM recovery can leave
+workloads running within their constrained jobs until restart succeeds. Native
+SCM validation of the revised sequence remains required; keep 2C `in_progress`.
+
+The 2C.6 SQLite OzmaFS interrupted-write audit adds process-termination cuts
+during item and file-entry writes and checks that reopen recovers atomic state.
+The focused `sqlite_private_settings_tests::interrupted_` selectors pass 2/2 under Wine,
+Windows GNU test compilation passes, and the provider formatting and whitespace checks pass. This covers process termination,
+not physical power loss or the full provider matrix.
 
 The Windows 2C.4 development increment adds an authenticated bridge route for
 log operations 20–22 (append, tail, export), with an injectable provider and an

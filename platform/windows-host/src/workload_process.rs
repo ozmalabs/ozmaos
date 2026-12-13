@@ -100,7 +100,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_CPU_RATE_CONTROL,
-    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_JOB_MEMORY,
 };
 #[cfg(test)]
 use windows_sys::Win32::System::Memory::{
@@ -4328,15 +4328,9 @@ impl WindowsWorkloadProcessManager {
             self.submit_trace("stop:private-window-objects:release=deferred:process-group-unwrap");
             return;
         };
-        let ProcessGroup {
-            process,
-            job,
-            job_name: _,
-            _window_objects,
-        } = group;
-        drop(process);
-        drop(job);
-        let Some(window_objects) = _window_objects else {
+        let window_objects = group._window_objects.clone();
+        drop(group);
+        let Some(window_objects) = window_objects else {
             return;
         };
         let Ok(window_objects) = Arc::try_unwrap(window_objects) else {
@@ -5440,12 +5434,26 @@ struct ProcessGroup {
     _window_objects: Option<Arc<PrivateWindowObjects>>,
 }
 
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        best_effort_terminate_dropped_job(self.job.0, self.process.0);
+    }
+}
+
 struct StagedChild {
     process: Option<OwnedHandle>,
     thread: Option<OwnedHandle>,
     job: Option<OwnedHandle>,
     job_name: String,
     window_objects: Option<Arc<PrivateWindowObjects>>,
+}
+
+impl Drop for StagedChild {
+    fn drop(&mut self) {
+        if let (Some(job), Some(process)) = (self.job.as_ref(), self.process.as_ref()) {
+            best_effort_terminate_dropped_job(job.0, process.0);
+        }
+    }
 }
 
 impl StagedChild {
@@ -5466,6 +5474,26 @@ impl Drop for OwnedHandle {
             unsafe { CloseHandle(self.0) };
         }
     }
+}
+
+fn best_effort_terminate_dropped_job(job: HANDLE, process: HANDLE) {
+    let active = job_active_processes(job)
+        .map(|count| count != 0)
+        .unwrap_or(true);
+    if !active {
+        return;
+    }
+
+    if unsafe { TerminateJobObject(job, 1) } == 0 && !process.is_null() {
+        let _ = unsafe { TerminateProcess(process, 1) };
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    if !process.is_null() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let timeout = u32::try_from(remaining.as_millis()).unwrap_or(u32::MAX);
+        let _ = unsafe { WaitForSingleObject(process, timeout) };
+    }
+    let _ = wait_for_job_empty_until(job, deadline);
 }
 
 // Windows HANDLE values are process-global kernel object handles and are safe
@@ -5860,9 +5888,8 @@ fn apply_job_memory_and_process_limits(
     policy.validate()?;
 
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-        | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
     limits.BasicLimitInformation.ActiveProcessLimit = policy.active_process_limit;
     limits.JobMemoryLimit =
         usize::try_from(policy.job_memory_limit_bytes).map_err(|_| BrokerFault::Unavailable)?;
@@ -5905,9 +5932,7 @@ fn query_job_resource_limits(job: HANDLE) -> Result<WindowsJobResourceLimits, Br
     {
         return Err(last_error());
     }
-    let expected_limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-        | JOB_OBJECT_LIMIT_JOB_MEMORY;
+    let expected_limit_flags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS | JOB_OBJECT_LIMIT_JOB_MEMORY;
     let allowed_limit_flags = expected_limit_flags | JOB_OBJECT_LIMIT_CPU_RATE_CONTROL;
     if effective.BasicLimitInformation.LimitFlags & expected_limit_flags != expected_limit_flags
         || effective.BasicLimitInformation.LimitFlags & !allowed_limit_flags != 0

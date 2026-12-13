@@ -54,8 +54,10 @@ CASES["crash_recovery"] = {
     "live_workload_id": "lifecycle-hard-crash",
     "root_pid": 100,
     "descendant_pid": 101,
-    "root_exited_before_restart": True,
-    "descendant_exited_before_restart": True,
+    "root_alive_after_service_termination": True,
+    "descendant_alive_after_service_termination": True,
+    "root_exited_after_recovery": True,
+    "descendant_exited_after_recovery": True,
     "named_job_identity_sha256": hashlib.sha256(JOB_NAME.encode()).hexdigest(),
     "persisted_job_identity_marker": f"submit:job-identity:persisted:name={JOB_NAME}:hex_safe=true",
     "workload_job_access_denied_marker": f"submit:process:job:restricted-token-open:denied:name={JOB_NAME}:win32=5",
@@ -335,7 +337,21 @@ class WindowsServiceReportTests(unittest.TestCase):
 
     def test_crash_recovery_requires_a_live_root_and_descendant(self) -> None:
         value = report()
-        value["cases"]["crash_recovery"]["descendant_exited_before_restart"] = False
+        value["cases"]["crash_recovery"]["descendant_alive_after_service_termination"] = False
+        with self.assertRaisesRegex(ValueError, "crash_recovery must prove"):
+            VALIDATOR.validate(value)
+
+    def test_crash_recovery_requires_both_processes_to_exit_after_startup_drain(self) -> None:
+        for field in ("root_exited_after_recovery", "descendant_exited_after_recovery"):
+            with self.subTest(field=field):
+                value = report()
+                value["cases"]["crash_recovery"][field] = False
+                with self.assertRaisesRegex(ValueError, "crash_recovery must prove"):
+                    VALIDATOR.validate(value)
+
+    def test_crash_recovery_requires_root_to_survive_service_termination(self) -> None:
+        value = report()
+        value["cases"]["crash_recovery"]["root_alive_after_service_termination"] = False
         with self.assertRaisesRegex(ValueError, "crash_recovery must prove"):
             VALIDATOR.validate(value)
 

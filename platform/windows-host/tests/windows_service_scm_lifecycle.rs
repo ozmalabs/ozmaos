@@ -734,12 +734,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let (terminated_pid, _service_process) =
             terminate_isolated_service(&fixture.service_name, &fixture.service_exe)?;
         wait_stopped(&fixture.service_name, Duration::from_secs(15))?;
-        wait_for_process_exit(root_process.0, Duration::from_secs(15), "workload root")?;
-        wait_for_process_exit(
-            child_process.0,
-            Duration::from_secs(15),
-            "workload descendant",
-        )?;
+        require_process_alive_after_service_termination(root_process.0, "workload root")?;
+        require_process_alive_after_service_termination(child_process.0, "workload descendant")?;
         run_service_cli(fixture, "start")?;
         let recovered_pid = wait_running(
             &fixture.service_name,
@@ -788,6 +784,27 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "startup did not confirm the crashed job empty: {recovered_job_line}"
             ));
         }
+        let active_before = trace_u32_after_marker(recovered_job_line, "active_processes_before=")
+            .ok_or_else(|| {
+                format!("startup omitted pre-drain Job Object count: {recovered_job_line}")
+            })?;
+        let terminated_during_startup =
+            trace_value_after_marker(recovered_job_line, "terminated=") == Some("true");
+        let active_after = trace_u32_after_marker(recovered_job_line, "active_processes_after=")
+            .ok_or_else(|| {
+                format!("startup omitted post-drain Job Object count: {recovered_job_line}")
+            })?;
+        if active_before < 2 || !terminated_during_startup || active_after != 0 {
+            return Err(format!(
+                "startup must drain both still-live hard-crash processes before ACE pruning: {recovered_job_line}"
+            ));
+        }
+        wait_for_process_exit(root_process.0, Duration::from_secs(15), "workload root")?;
+        wait_for_process_exit(
+            child_process.0,
+            Duration::from_secs(15),
+            "workload descendant",
+        )?;
         let job_drain_offset = startup_trace
             .find(recovered_job_line)
             .ok_or("recovered job marker offset missing")?;
@@ -857,8 +874,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "live_workload_id":"lifecycle-hard-crash",
                 "root_pid":root_pid,
                 "descendant_pid":child_pid,
-                "root_exited_before_restart":true,
-                "descendant_exited_before_restart":true,
+                "root_alive_after_service_termination":true,
+                "descendant_alive_after_service_termination":true,
+                "root_exited_after_recovery":true,
+                "descendant_exited_after_recovery":true,
                 "named_job_identity_sha256":hex(&Sha256::digest(crash_job_name.as_bytes())),
                 "persisted_job_identity_marker":persisted_job_marker,
                 "workload_job_access_denied_marker":workload_job_access_marker,
@@ -1761,6 +1780,42 @@ fn wait_for_process_exit(process: HANDLE, timeout: Duration, label: &str) -> Res
             "wait for {label} exit returned unexpected result {result}"
         )),
     }
+}
+
+fn require_process_alive_after_service_termination(
+    process: HANDLE,
+    label: &str,
+) -> Result<(), String> {
+    match unsafe { WaitForSingleObject(process, 0) } {
+        WAIT_TIMEOUT => {}
+        WAIT_OBJECT_0 => {
+            return Err(format!(
+                "{label} exited when the service process terminated"
+            ))
+        }
+        WAIT_FAILED => {
+            return Err(last_error(&format!(
+                "check {label} after service termination"
+            )))
+        }
+        result => {
+            return Err(format!(
+                "check {label} returned unexpected wait result {result}"
+            ))
+        }
+    }
+    let mut exit_code = 0;
+    if unsafe { GetExitCodeProcess(process, &mut exit_code) } == 0 {
+        return Err(last_error(&format!(
+            "read {label} exit state after service termination"
+        )));
+    }
+    if exit_code != 259 {
+        return Err(format!(
+            "{label} exit code changed to {exit_code} before startup recovery"
+        ));
+    }
+    Ok(())
 }
 
 fn trace_value_after_marker<'a>(trace: &'a str, marker: &str) -> Option<&'a str> {

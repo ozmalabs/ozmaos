@@ -51,13 +51,35 @@ Object identity before resuming a workload and drains recorded jobs before
 startup ACE reconciliation or listener admission. The restricted workload
 token must fail an actual named-job open. The SCM fixture is configured to
 launch a direct child, hold both process handles across abrupt service
-termination, and require both exits before explicitly restarting the service.
-Its report validator correlates the durable job identity, token denial, zero
-job count, startup ordering, and exact Submit replay without relaunch. Windows
-GNU compilation, the fixture C cross-build, the Wine-supported workload suite,
-and 39 report-validator tests pass locally. Wine skips restricted-token runtime
-checks; native execution and the current-schema SCM report are still pending.
-This remains development evidence and does not close 2C.
+termination, require both to remain alive after that termination, then verify
+startup drains the named job to zero before ACE reconciliation or listener
+admission. It then waits for both process handles to signal. The report
+validator correlates the durable job identity, token denial, at least two
+pre-drain processes, `terminated=true`, zero post-drain processes, startup
+ordering, and exact Submit replay without relaunch. Windows GNU compilation,
+the fixture C cross-build, the Wine-supported workload suite, and report
+validator tests pass locally. Wine skips restricted-token runtime checks and
+does not establish native Job Object behavior.
+
+Hosted run `49076158723` passed its then-current lifecycle and report validator,
+but the retained trace showed `active_processes_before=0:terminated=false`.
+`KILL_ON_JOB_CLOSE` had already terminated the workload when the service
+process was killed, so that run did not prove startup drained live processes.
+The local change removes that flag while retaining job resource limits and
+adds best-effort job termination on normal Rust drop paths; abrupt service
+termination leaves the named job for mandatory startup reconciliation. Graceful
+shutdown still drains workloads explicitly. If SCM recovery is exhausted,
+workloads may continue running inside their constrained jobs until the service
+can restart and drain them. A native SCM rerun with the revised live-process
+sequence is required; 2C remains `in_progress`.
+
+The 2C.6 interrupted-transaction audit adds process-termination cuts during
+SQLite OzmaFS item and file-entry writes and verifies reopen recovers an atomic
+state. The focused `sqlite_private_settings_tests::interrupted_` selectors pass
+2/2 under Wine, Windows GNU test compilation passes, and the SCM report
+validator suite passes 41 tests. This is process-crash evidence only; it does
+not establish physical power-loss durability or close the remaining 2C.6
+provider matrix.
 
 The first native rerun, hosted run `49068930028`, failed before workload
 launch: the service runs as `NT AUTHORITY\\LocalService` and Windows rejected

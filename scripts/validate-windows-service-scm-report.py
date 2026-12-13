@@ -452,8 +452,10 @@ def validate(report: Any) -> None:
         or type(hard_crash.get("descendant_pid")) is not int
         or hard_crash["descendant_pid"] <= 0
         or hard_crash["root_pid"] == hard_crash["descendant_pid"]
-        or hard_crash.get("root_exited_before_restart") is not True
-        or hard_crash.get("descendant_exited_before_restart") is not True
+        or hard_crash.get("root_alive_after_service_termination") is not True
+        or hard_crash.get("descendant_alive_after_service_termination") is not True
+        or hard_crash.get("root_exited_after_recovery") is not True
+        or hard_crash.get("descendant_exited_after_recovery") is not True
         or not isinstance(hard_crash.get("named_job_identity_sha256"), str)
         or not SHA256_RE.fullmatch(hard_crash["named_job_identity_sha256"])
         or not isinstance(hard_crash.get("persisted_job_identity_marker"), str)
@@ -475,7 +477,7 @@ def validate(report: Any) -> None:
         or not isinstance(startup_trace, list)
         or any(not isinstance(line, str) for line in startup_trace)
     ):
-        raise ValueError("crash_recovery must prove a live root and descendant drained before restart and ACE pruning")
+        raise ValueError("crash_recovery must prove the root and descendant survived service termination and were drained before ACE pruning")
     job_lines = [
         line for line in startup_trace
         if line.startswith("startup:workload-job:recovered:name=")
