@@ -1388,6 +1388,7 @@ fn has_expected_keeper_sid(
         groups
             .words
             .as_ptr()
+            .cast::<u8>()
             .add(header_bytes)
             .cast::<SID_AND_ATTRIBUTES>()
     };

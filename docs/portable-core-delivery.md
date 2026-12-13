@@ -170,6 +170,15 @@ only after the workload is empty and durable state no longer references it.
 Native Windows evidence must verify both service-crash preservation and
 keeper-crash cleanup; Wine cannot establish either Job Object behavior.
 
+Hosted run `49092802478` on `5e4c402` reached native Windows host-boundary
+tests, which failed four retained-job and keeper-token cases before service
+configuration or SCM lifecycle. The trace showed a nonnull but invalid
+restricted SID while parsing `TokenRestrictedSids`: `has_expected_keeper_sid`
+advanced an 8-byte header offset in `u64` units, reading 64 bytes into a
+48-byte buffer. The parser now casts to a byte pointer before applying that
+offset. The report validator failed because the baseline SCM report was not
+produced. Native rerun is required; 2C remains `in_progress`.
+
 The helper starts runnable as soon as Windows creates it, after receiving only
 the explicit job-wait, release-wait, and readiness-event handles. Its private
 command mode validates all three handle values and performs only the wait,
