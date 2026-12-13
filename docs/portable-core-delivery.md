@@ -197,10 +197,14 @@ Hosted run `49094958831` on `acdfc83` passed the native Windows host-boundary
 and service-configuration suites, including retained-job recovery. SCM
 WorkloadSubmit created the keeper and validated its restricted token, but the
 readiness event timed out after 10 seconds (`WAIT_TIMEOUT=258`). The report
-does not say whether the helper exited or stayed alive. The next diagnostic
-records the helper process wait state and exit code before termination; no
-token, privilege, or ACL change is justified yet. SCM lifecycle and the
-remaining recovery matrix are still open, so 2C remains `in_progress`.
+did not say whether the helper exited or stayed alive. Run `49095525024` on
+`0531fb9` passed the same host-boundary and service-configuration suites and
+recorded the helper exit code `0xc0000022` (`STATUS_ACCESS_DENIED`). An earlier
+console experiment kept a restricted console-subsystem child alive after the
+service allocated and hid a console. The keeper is created before the existing
+workload console experiment, so the current increment gives it that same
+console inheritance while preserving token and ACL policy. Native SCM must
+confirm whether the keeper now reaches readiness; 2C remains `in_progress`.
 
 The helper starts runnable as soon as Windows creates it, after receiving only
 the explicit job-wait, release-wait, and readiness-event handles. Its private
