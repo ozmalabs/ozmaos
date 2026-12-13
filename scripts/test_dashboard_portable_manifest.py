@@ -97,6 +97,21 @@ class DashboardPortableManifestTests(unittest.TestCase):
             after = MODULE.package_digest(self.manifest, deployment, root)
             self.assertNotEqual(before, after)
 
+    def test_package_digest_normalizes_source_line_endings(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "dashboard.c"
+            deployment = copy.deepcopy(self.deployment)
+            deployment["source_files"] = ["dashboard.c"]
+            source.write_bytes(b"first\nsecond\n")
+            lf_digest = MODULE.package_digest(self.manifest, deployment, root)
+            source.write_bytes(b"first\r\nsecond\r\n")
+            crlf_digest = MODULE.package_digest(self.manifest, deployment, root)
+            source.write_bytes(b"first\rsecond\r")
+            cr_digest = MODULE.package_digest(self.manifest, deployment, root)
+            self.assertEqual(lf_digest, crlf_digest)
+            self.assertEqual(lf_digest, cr_digest)
+
 
 if __name__ == "__main__":
     unittest.main()

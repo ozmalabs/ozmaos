@@ -5,7 +5,7 @@
   "source_files": [
     "apps/core-dashboard-cli/dashboard.c"
   ],
-  "package_digest_canonicalization": "domain tag ozma-core-dashboard-source-v1 NUL; UTF-8 JSON with sorted keys and compact separators for the public manifest with package_digest omitted; then sorted source-file path, NUL, raw file bytes, NUL",
+  "package_digest_canonicalization": "domain tag ozma-core-dashboard-source-v1 NUL; UTF-8 JSON with sorted keys and compact separators for the public manifest with package_digest omitted; then sorted source-file path, NUL, UTF-8 source text with CRLF and CR normalized to LF, NUL",
   "source_digest_excludes": [
     "SDK C ABI headers and Rust library source",
     "Cargo dependency and workspace manifests",

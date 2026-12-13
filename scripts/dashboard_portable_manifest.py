@@ -111,7 +111,11 @@ def package_digest(manifest: dict[str, Any], deployment: dict[str, Any], root: P
             raise ValueError(f"declared source input is missing: {relative}")
         hasher.update(relative.encode("utf-8"))
         hasher.update(b"\0")
-        hasher.update(path.read_bytes())
+        # Git may materialize text sources with CRLF on Windows. The local
+        # source digest describes UTF-8 source text, so canonicalize line
+        # endings before hashing to keep the manifest portable across hosts.
+        source = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        hasher.update(source)
         hasher.update(b"\0")
     return "sha256:" + hasher.hexdigest()
 
