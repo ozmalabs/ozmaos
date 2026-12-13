@@ -1408,6 +1408,14 @@ observations. This confirms the restricted-workload boundary for that runner;
 it does not protect the open interval against trusted directory writers or
 establish physical power-loss durability. The overall workflow's Core/QEMU
 job is still in progress, so this is not a full workflow result.
+The follow-on regression on `b8b0d95` passed in hosted run `49149375465`: its
+native Windows host-boundary suite accepted a BUILTIN Users full-control ACE
+as an unsafe parent grant and rejected the provider path. Native service
+configuration, SCM lifecycle, and report validation also passed on Windows
+Server 2025 Datacenter build 26100. The retained SCM report SHA-256 is
+`a8313fe3a7f66967d71fb2dea43cad363ad58bd515d8e88efcfffcd476727ca2`;
+qualification remains `none`, and the workflow's Core/QEMU job is still
+running.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,
