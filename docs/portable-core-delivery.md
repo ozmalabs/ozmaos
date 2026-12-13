@@ -158,8 +158,19 @@ with the original receipt bytes accounted. Windows GNU test compilation and
 `interrupted_ozmafs_receipt_migration_reopens_and_backfills_receipt_bytes`
 pass under Wine. The strengthened snapshot route test also obtains a valid
 cursor through a second signed owner session before checking cross-owner
-denial. Hosted native confirmation for these latest test changes is pending;
-this evidence does not establish physical power-loss durability.
+denial. Hosted run `49118447562` on commit `107d7a0` passed the native
+`windows-latest` host-boundary suite, including both migration tests and the
+signed-route test, plus service configuration, SCM lifecycle and report
+validation. Its SCM report SHA-256 is
+`fae6755bfc5272460a172f45994836872a5f1ffe8de223f39a8f0cc9810a297f`; it
+records Windows Server 2025 Datacenter build 26100 and `qualification=none`.
+Service binary SHA-256 is
+`6de63d2084fb4072c1260772609e4f953c9caaf13c4ae59d9b724ba3b828bda8`, and
+keeper binary SHA-256 is
+`64d336b1ef6761b23c09d43990832ba5d7d8e53a46ca9bfff11241d25753b129`. The
+report defers the full provider suite, workload concurrency/retention limits,
+other Windows editions, physical power-loss durability and SQLite path
+replacement qualification.
 Opening the intermediate no-`outcome` schema repairs zero `payload_bytes`
 left by an earlier interrupted split migration, in the same transaction that
 adds the outcome column. A separate fixture verifies repair when that older
