@@ -3671,7 +3671,7 @@ fn recover_named_workload_jobs(
     for (workload_id, name, handle, before) in opened_jobs {
         let (terminated, after) = drain_recovered_job(handle.0, &name, before)?;
         recovered.push(format!(
-            "startup:workload-job:recovered:name={name}:workload={workload_id}:object=present:active_processes_before={before}:terminated={terminated}:active_processes_after={after}"
+            "startup:workload-job:recovered:name={name}:object=present:workload={workload_id}:active_processes_before={before}:terminated={terminated}:active_processes_after={after}"
         ));
     }
     let mut preparing_drained_names = Vec::with_capacity(preparing_jobs.len());

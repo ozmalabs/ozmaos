@@ -213,12 +213,14 @@ private keeper SID. Run `49096781896` on `9a6fa7b` still exited
 `0xc0000022`, showing Users plus console inheritance was insufficient. The
 run `49097235970` on `a704fc8` then exited `0xc0000142`
 (`STATUS_DLL_INIT_FAILED`) with BUILTIN Users, NT AUTHORITY\\RESTRICTED, the
-private keeper SID, and console inheritance. The helper remains a
-console-subsystem build, so the next controlled experiment is a GUI-subsystem
-keeper sidecar with the same token and handles. The sidecar will be installed
-beside the service executable and its digest retained in the SCM evidence.
-Native SCM must confirm readiness, exact SID membership, and control-right
-denials; 2C remains `in_progress`.
+private keeper SID, and console inheritance. Run `49098034110` on `c791f9c`
+used a GUI-subsystem keeper sidecar with the same token and handles. It reached
+readiness and the complete native SCM sequence passed: Submit/Get/Stop,
+restart/replay, hard-crash job recovery, shutdown drain, service removal, and
+ACE-journal crash reconciliation. The report validator rejected only the
+hard-crash marker field order (`workload` preceded `object=present`); that trace
+is corrected for the next run. The GUI sidecar digest is recorded in the SCM
+report. 2C remains `in_progress` until the corrected report validates.
 
 The GUI-subsystem keeper sidecar starts runnable as soon as Windows creates it,
 after receiving only the explicit job-wait, release-wait, and readiness-event
