@@ -2813,6 +2813,111 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn windows_item_store_matches_shared_storage_vector_across_reopen() {
+        let vector: Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/storage-provider-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        assert_eq!(vector["process_reopen_before_replay"], true);
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let item = vector["scope"]["item"].as_str().unwrap();
+        let decode = |value: &Value| {
+            let hex = value.as_str().unwrap();
+            assert_eq!(hex.len() % 2, 0);
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let directory = TestDirectory::new();
+        let database = directory.path().join("storage-vector.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert!(matches!(
+            provider.get(owner, item, None),
+            Err(PipeBrokerFault::NotFound)
+        ));
+
+        let put = &vector["put"];
+        let payload = decode(&put["payload_hex"]);
+        let committed = provider
+            .put(
+                owner,
+                item,
+                put["request_id"].as_str().unwrap(),
+                put["expected_revision"].as_u64().unwrap(),
+                &payload,
+            )
+            .unwrap();
+        assert_eq!(put["outcome"], "committed");
+        assert_eq!(committed.outcome, ItemPutOutcome::Committed);
+        assert_eq!(committed.revision, Some(put["revision"].as_u64().unwrap()));
+        let stored = provider.get(owner, item, None).unwrap();
+        assert_eq!(stored.revision, put["revision"].as_u64().unwrap());
+        assert_eq!(stored.digest, put["sha256"].as_str().unwrap());
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&stored.bytes)),
+            stored.digest
+        );
+        assert_eq!(stored.bytes, payload);
+        drop(provider);
+
+        let replay = &vector["replay"];
+        let stale = &vector["stale_put"];
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert_eq!(reopened.get(owner, item, None).unwrap().bytes, payload);
+        let replayed = reopened
+            .put(
+                owner,
+                item,
+                replay["request_id"].as_str().unwrap(),
+                replay["expected_revision"].as_u64().unwrap(),
+                &decode(&replay["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(replay["outcome"], "committed");
+        assert_eq!(replayed, committed);
+        assert_eq!(
+            replayed.revision,
+            Some(replay["revision"].as_u64().unwrap())
+        );
+        assert_eq!(
+            reopened.get(owner, item, None).unwrap().digest,
+            replay["sha256"].as_str().unwrap()
+        );
+
+        let stale_receipt = reopened
+            .put(
+                owner,
+                item,
+                stale["request_id"].as_str().unwrap(),
+                stale["expected_revision"].as_u64().unwrap(),
+                &decode(&stale["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(stale["outcome"], "conflict");
+        assert_eq!(stale_receipt.revision, None);
+        assert_eq!(
+            stale_receipt.outcome,
+            ItemPutOutcome::Conflict {
+                current_revision: stale["current_revision"].as_u64().unwrap()
+            }
+        );
+        drop(reopened);
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let unchanged = reopened.get(owner, item, None).unwrap();
+        assert_eq!(
+            unchanged.revision,
+            stale["current_revision"].as_u64().unwrap()
+        );
+        assert_eq!(unchanged.digest, put["sha256"].as_str().unwrap());
+        assert_eq!(unchanged.bytes, payload);
+    }
+
+    #[test]
     fn file_entry_feed_matches_shared_vector_after_reopen() {
         let vector: Value = serde_json::from_str(include_str!(
             "../../../docs/test-vectors/file-entry-feed-v1.json"

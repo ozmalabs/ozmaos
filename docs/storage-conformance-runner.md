@@ -81,6 +81,21 @@ runner and report validator are separate from this local provider runner.
 Neither provider tests nor SCM process-restart evidence qualify physical
 power-loss durability or close the WAL/SHM sidecar path race.
 
+The Windows `SqliteFileEntryReadProvider` also consumes
+`storage-provider-v1.json` in
+`windows_item_store_matches_shared_storage_vector_across_reopen`. The focused
+selector checks commit, digest and bytes, exact replay after provider reopen,
+stale-CAS conflict, and unchanged head contents after a second reopen. Its
+terminal conflict receipt is provider-specific; the shared vector compares the
+common state outcome. Run under Wine with:
+
+```sh
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p ozmaos-windows-host --target x86_64-pc-windows-gnu --lib windows_item_store_matches_shared_storage_vector_across_reopen -- --nocapture
+```
+
+This is local development evidence, not native Windows SCM or power-loss
+evidence; the full provider matrix and WAL/SHM path race remain open.
+
 The shared `file-entry-feed-v1.json` vector is consumed by Core
 `LocalItemStore`/`SqliteItemStore` through this runner and by the Windows
 `SqliteFileEntryReadProvider` test

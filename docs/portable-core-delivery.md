@@ -86,6 +86,16 @@ failure is null and qualification remains `none`. This confirms the SCM
 transport lifecycle case; the overall workflow and remaining 2C matrix remain
 open.
 
+The Windows SQLite `SqliteFileEntryReadProvider` now consumes the shared
+`storage-provider-v1.json` vector for item operations. It checks initial
+absence, committed revision/digest/bytes, exact receipt replay after reopen,
+stale-CAS conflict, and unchanged head state after a second reopen. Windows GNU
+compilation and the focused Wine selector pass locally. The provider returns a
+terminal conflict receipt; the vector compares common state outcomes while
+preserving provider-specific response shapes. Native host-boundary confirmation
+is pending; this does not close the broader provider matrix, WAL/SHM sidecar
+race, or physical durability.
+
 Hosted run `49063536842` on `0cc904a` passed the baseline native SCM lifecycle
 and its report validator on Windows Server 2025 Datacenter build 26100. It
 covers Settings/OzmaFS writes and replay, workload Submit/Get/Stop, concurrent
