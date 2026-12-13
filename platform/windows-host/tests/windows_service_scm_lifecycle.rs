@@ -783,16 +783,14 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 .as_str()
                 .ok_or("service config omitted stores.logs_database")?,
         );
-        let cap_service_pid_before = first_pid;
+        let cap_service_pid_before = restart_pid;
         run_service_cli(fixture, "stop")?;
         let seeded_log_receipts = seed_legacy_log_receipt_cap(
             &logs_database,
             "windows-scm-integration-owner",
             "windows-scm-integration-instance",
         )?;
-        if seeded_log_receipts.0 != 3
-            || seeded_log_receipts.1 != LEGACY_LOG_RECEIPT_CAP as u64
-        {
+        if seeded_log_receipts.0 != 3 || seeded_log_receipts.1 != LEGACY_LOG_RECEIPT_CAP as u64 {
             return Err(format!(
                 "unexpected legacy log receipt seed counts: before={}, after={}",
                 seeded_log_receipts.0, seeded_log_receipts.1
@@ -805,22 +803,17 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             Duration::from_secs(45),
         )?;
 
-        let cap_legacy_append = json!({"stream":"stdout","payload":[99]});
-        let legacy_cap_error = pipe_request(
-            &fixture.pipe_name,
-            "ozma_log_append",
-            cap_legacy_append,
-        )
-        .expect_err("legacy operation 20 must reject a new request at its receipt cap");
+        let cap_legacy_append = json!({"stream":"stdout","payload":[100]});
+        let legacy_cap_error =
+            pipe_request(&fixture.pipe_name, "ozma_log_append", cap_legacy_append)
+                .expect_err("legacy operation 20 must reject a new request at its receipt cap");
         if !legacy_cap_error.contains("resource_exhausted") {
             return Err(format!(
                 "legacy operation 20 returned the wrong cap error: {legacy_cap_error}"
             ));
         }
         let cap_counts_after_legacy_rejection = query_log_receipt_counts(&logs_database)?;
-        if cap_counts_after_legacy_rejection
-            != (LEGACY_LOG_RECEIPT_CAP as u64, 1)
-        {
+        if cap_counts_after_legacy_rejection != (LEGACY_LOG_RECEIPT_CAP as u64, 1) {
             return Err(format!(
                 "legacy rejection changed or lost cap receipts: {cap_counts_after_legacy_rejection:?}"
             ));
@@ -843,26 +836,22 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "ozma_log_append_sequenced",
             cap_sequenced_append.clone(),
         )?;
-        if cap_sequenced_receipt["sequence"] != 5
-            || cap_sequenced_receipt["replayed"] != false
-        {
+        if cap_sequenced_receipt["sequence"] != 5 || cap_sequenced_receipt["replayed"] != false {
             return Err(format!(
                 "sequenced operation 44 failed at the legacy receipt cap: {cap_sequenced_receipt}"
             ));
         }
         let cap_counts_after_sequenced_append = query_log_receipt_counts(&logs_database)?;
-        if cap_counts_after_sequenced_append
-            != (LEGACY_LOG_RECEIPT_CAP as u64, 1)
-        {
+        if cap_counts_after_sequenced_append != (LEGACY_LOG_RECEIPT_CAP as u64, 1) {
             return Err(format!(
                 "sequenced append changed the bounded receipt counts: {cap_counts_after_sequenced_append:?}"
             ));
         }
         let cap_status_after_legacy_rejection = query_status(&fixture.service_name)
             .map_err(|error| format!("query SCM status after log-cap operations: {error}"))?;
-        let cap_service_running_after_operations =
-            cap_status_after_legacy_rejection.current_state == ServiceState::Running
-                && cap_status_after_legacy_rejection.process_id == Some(cap_service_pid);
+        let cap_service_running_after_operations = cap_status_after_legacy_rejection.current_state
+            == ServiceState::Running
+            && cap_status_after_legacy_rejection.process_id == Some(cap_service_pid);
         if !cap_service_running_after_operations {
             return Err(format!(
                 "service did not stay Running while testing the log cap: {cap_status_after_legacy_rejection:?}"
@@ -910,9 +899,11 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "log-cap state did not survive restart: head={cap_head_after_restart}; tail={cap_tail_after_restart}; counts={cap_counts_after_restart:?}"
             ));
         }
-        first_pid = cap_replay_service_pid;
         let legacy_receipt_cap = json!({
             "status":"passed",
+            "legacy_append_operation":20,
+            "head_operation":45,
+            "sequenced_append_operation":44,
             "legacy_receipts_before_seed":seeded_log_receipts.0,
             "legacy_receipts_at_cap":seeded_log_receipts.1,
             "legacy_append_error":"resource_exhausted",
@@ -921,6 +912,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "sequenced_append":cap_sequenced_receipt,
             "sequenced_receipts_after_append":cap_counts_after_sequenced_append.1,
             "service_running_after_operations":cap_service_running_after_operations,
+            "rate_window_expired_by_fixture_reset_while_stopped":true,
             "sequenced_restart_replay":cap_sequenced_replay,
             "head_after_restart":cap_head_after_restart,
             "tail_after_restart":{
@@ -2745,6 +2737,118 @@ fn query_ozmafs_effects(
 
 fn is_peer_authorization_transport_denial(error: &str) -> bool {
     error.contains("request write failed:") || error.contains("response header read failed:")
+}
+
+fn seed_legacy_log_receipt_cap(
+    database_path: &Path,
+    owner: &str,
+    app_instance: &str,
+) -> Result<(u64, u64), String> {
+    const HISTORY_STREAM: &str = "legacy-cap-history";
+    const DEFAULT_RETENTION: i64 = 256;
+
+    let mut connection = Connection::open(database_path)
+        .map_err(|error| format!("open logs database to seed legacy cap: {error}"))?;
+    let before: u64 = connection
+        .query_row("SELECT count(*) FROM log_receipts", [], |row| row.get(0))
+        .map_err(|error| format!("count legacy log receipts before cap seed: {error}"))?;
+    if before == 0 || before >= LEGACY_LOG_RECEIPT_CAP as u64 {
+        return Err(format!(
+            "unexpected legacy receipt count before cap seed: {before}"
+        ));
+    }
+    let fill_count = LEGACY_LOG_RECEIPT_CAP as u64 - before;
+    let first_retained = fill_count.saturating_sub(DEFAULT_RETENTION as u64 - 1);
+    let last_sequence = i64::try_from(fill_count)
+        .map_err(|_| "legacy cap seed count does not fit SQLite INTEGER")?;
+    let first_retained_sql = i64::try_from(first_retained)
+        .map_err(|_| "first retained log sequence does not fit SQLite INTEGER")?;
+    let transaction = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin legacy log cap seed transaction: {error}"))?;
+    transaction
+        .execute(
+            "INSERT INTO log_streams(owner,app_instance,stream,next_sequence,first_available_sequence) VALUES(?1,?2,?3,?4,?5)",
+            rusqlite::params![owner, app_instance, HISTORY_STREAM, last_sequence + 1, first_retained_sql],
+        )
+        .map_err(|error| format!("insert history stream for legacy log cap: {error}"))?;
+    for sequence in 1..=fill_count {
+        let request_id = format!("legacy-cap-{sequence:04}");
+        let payload = [(sequence % 251) as u8];
+        let digest = hex(&Sha256::digest(payload));
+        let fingerprint = legacy_log_append_fingerprint(
+            owner,
+            app_instance,
+            HISTORY_STREAM,
+            &request_id,
+            &payload,
+        );
+        transaction
+            .execute(
+                "INSERT INTO log_receipts(owner,app_instance,stream,request_id,fingerprint,sequence,digest) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![owner, app_instance, HISTORY_STREAM, request_id, fingerprint.as_slice(), sequence, digest],
+            )
+            .map_err(|error| format!("insert legacy log cap receipt {sequence}: {error}"))?;
+        if sequence >= first_retained {
+            transaction
+                .execute(
+                    "INSERT INTO log_records(owner,app_instance,stream,sequence,digest,payload) VALUES(?1,?2,?3,?4,?5,?6)",
+                    rusqlite::params![owner, app_instance, HISTORY_STREAM, sequence, digest, payload.as_slice()],
+                )
+                .map_err(|error| format!("insert retained legacy log record {sequence}: {error}"))?;
+        }
+    }
+    transaction
+        .execute(
+            "DELETE FROM log_rate_events WHERE owner=?1 AND app_instance=?2",
+            rusqlite::params![owner, app_instance],
+        )
+        .map_err(|error| format!("expire log rate window for cap transition: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("commit legacy log cap seed: {error}"))?;
+    drop(connection);
+
+    let after = query_log_receipt_counts(database_path)?.0;
+    if after != LEGACY_LOG_RECEIPT_CAP as u64 {
+        return Err(format!(
+            "legacy receipt cap seed produced {after} rows, expected {LEGACY_LOG_RECEIPT_CAP}"
+        ));
+    }
+    Ok((before, after))
+}
+
+fn query_log_receipt_counts(database_path: &Path) -> Result<(u64, u64), String> {
+    let connection =
+        Connection::open_with_flags(database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("open logs database to read receipt counts: {error}"))?;
+    let legacy: u64 = connection
+        .query_row("SELECT count(*) FROM log_receipts", [], |row| row.get(0))
+        .map_err(|error| format!("count legacy log receipts: {error}"))?;
+    let sequenced: u64 = connection
+        .query_row("SELECT count(*) FROM log_sequenced_receipts", [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| format!("count sequenced log receipts: {error}"))?;
+    Ok((legacy, sequenced))
+}
+
+fn legacy_log_append_fingerprint(
+    owner: &str,
+    app_instance: &str,
+    stream: &str,
+    request_id: &str,
+    payload: &[u8],
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"ozmaos-windows-log-append-v1\0");
+    for part in [owner, app_instance, stream, request_id] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    digest.update((payload.len() as u64).to_be_bytes());
+    digest.update(payload);
+    digest.finalize().into()
 }
 
 fn pipe_request_with_workload_trace(

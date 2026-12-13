@@ -72,6 +72,41 @@ CASES["pipe_windows_logs"] = {
     },
     "sequenced_head_after_restart": {"latest_sequence": 4},
     "stale_sequence_error": "conflict",
+    "legacy_receipt_cap_transition": {
+        "status": "passed",
+        "legacy_append_operation": 20,
+        "head_operation": 45,
+        "sequenced_append_operation": 44,
+        "legacy_receipts_before_seed": 3,
+        "legacy_receipts_at_cap": 4096,
+        "legacy_append_error": "resource_exhausted",
+        "legacy_receipts_after_rejection": 4096,
+        "head_before_sequenced_append": {"latest_sequence": 4},
+        "sequenced_append": {
+            "sequence": 5,
+            "digest": hashlib.sha256(bytes([88])).hexdigest(),
+            "replayed": False,
+        },
+        "sequenced_receipts_after_append": 1,
+        "service_running_after_operations": True,
+        "rate_window_expired_by_fixture_reset_while_stopped": True,
+        "sequenced_restart_replay": {
+            "sequence": 5,
+            "digest": hashlib.sha256(bytes([88])).hexdigest(),
+            "replayed": True,
+        },
+        "head_after_restart": {"latest_sequence": 5},
+        "tail_after_restart": {
+            "latest_sequence": 5,
+            "dropped_records": 4,
+            "dropped_bytes": 16,
+        },
+        "legacy_receipts_after_restart": 4096,
+        "sequenced_receipts_after_restart": 1,
+        "service_pid_before": 10,
+        "service_pid_at_cap": 11,
+        "service_pid_after_replay_restart": 12,
+    },
 }
 CASES["workload_overlap_lifecycle"] = {
     "status": "passed",
@@ -727,6 +762,29 @@ class WindowsServiceReportTests(unittest.TestCase):
                 value = report()
                 value["cases"]["pipe_windows_logs"][field] = invalid
                 with self.assertRaisesRegex(ValueError, "native record/byte/rate quotas"):
+                    VALIDATOR.validate(value)
+
+    def test_log_case_requires_legacy_receipt_cap_transition(self) -> None:
+        mutations = (
+            ("legacy_append_operation", 19),
+            ("head_operation", 44),
+            ("sequenced_append_operation", 45),
+            ("legacy_receipts_at_cap", 4095),
+            ("legacy_append_error", "conflict"),
+            ("service_running_after_operations", False),
+            ("rate_window_expired_by_fixture_reset_while_stopped", False),
+            ("sequenced_receipts_after_restart", 0),
+            ("service_pid_after_replay_restart", 11),
+        )
+        for field, invalid in mutations:
+            with self.subTest(field=field):
+                value = report()
+                value["cases"]["pipe_windows_logs"]["legacy_receipt_cap_transition"][
+                    field
+                ] = invalid
+                with self.assertRaisesRegex(
+                    ValueError, "legacy_receipt_cap_transition must prove"
+                ):
                     VALIDATOR.validate(value)
 
     def test_log_case_rejects_export_content_not_bound_by_digest(self) -> None:

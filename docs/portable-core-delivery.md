@@ -543,6 +543,19 @@ stale conflict, three typed quota failures, retained drop counts and matching
 NDJSON digest. This is native development evidence for the recorded runner,
 not qualification; 2C remains `in_progress`.
 
+The SCM log fixture now composes the legacy receipt-cap migration with the
+installed service. After the normal append and restart-replay checks, it stops
+the service, seeds the legacy SQLite receipt table to 4,096 with constraint-
+valid historical rows, and clears only this app's rolling rate-event rows as
+deterministic fixture preparation for an expired one-minute window. It then
+requires a new operation-20 append to return `ResourceExhausted` without
+growing the legacy receipt table, reads the stream head with operation 45,
+appends at that head with operation 44, restarts, and verifies exact v2 replay
+while the legacy table remains capped. Local Rust formatting, Windows GNU SCM
+harness compilation and report-validator tests pass. Hosted native SCM
+confirmation is pending; the rate-event deletion is test setup, not a
+user-facing reset policy. Keep 2C `in_progress`.
+
 Hosted run `49102965887` on `bfeea9e` repeated the full native standard-user
 Windows host suite, service configuration, composed SCM lifecycle and report
 validation on Windows Server 2025 Datacenter build 26100. The retained SCM

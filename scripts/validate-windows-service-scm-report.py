@@ -564,6 +564,54 @@ def validate(report: Any) -> None:
         != logs_case.get("export_sha256")
     ):
         raise ValueError("pipe_windows_logs must prove native record/byte/rate quotas, drop reporting, export, and SQLite receipt recovery")
+    cap_case = logs_case.get("legacy_receipt_cap_transition")
+    cap_service_pids = (
+        [
+            cap_case.get(field)
+            for field in (
+                "service_pid_before",
+                "service_pid_at_cap",
+                "service_pid_after_replay_restart",
+            )
+        ]
+        if isinstance(cap_case, dict)
+        else []
+    )
+    cap_append = cap_case.get("sequenced_append") if isinstance(cap_case, dict) else None
+    cap_replay = cap_case.get("sequenced_restart_replay") if isinstance(cap_case, dict) else None
+    if (
+        not isinstance(cap_case, dict)
+        or cap_case.get("status") != "passed"
+        or cap_case.get("legacy_append_operation") != 20
+        or cap_case.get("head_operation") != 45
+        or cap_case.get("sequenced_append_operation") != 44
+        or cap_case.get("legacy_receipts_before_seed") != 3
+        or cap_case.get("legacy_receipts_at_cap") != 4096
+        or cap_case.get("legacy_append_error") != "resource_exhausted"
+        or cap_case.get("legacy_receipts_after_rejection") != 4096
+        or cap_case.get("head_before_sequenced_append") != {"latest_sequence": 4}
+        or not isinstance(cap_append, dict)
+        or cap_append.get("sequence") != 5
+        or cap_append.get("replayed") is not False
+        or cap_append.get("digest") != hashlib.sha256(bytes([88])).hexdigest()
+        or cap_case.get("sequenced_receipts_after_append") != 1
+        or cap_case.get("service_running_after_operations") is not True
+        or cap_case.get("rate_window_expired_by_fixture_reset_while_stopped") is not True
+        or not isinstance(cap_replay, dict)
+        or cap_replay.get("sequence") != 5
+        or cap_replay.get("replayed") is not True
+        or cap_replay.get("digest") != cap_append.get("digest")
+        or cap_case.get("head_after_restart") != {"latest_sequence": 5}
+        or cap_case.get("tail_after_restart")
+        != {"latest_sequence": 5, "dropped_records": 4, "dropped_bytes": 16}
+        or cap_case.get("legacy_receipts_after_restart") != 4096
+        or cap_case.get("sequenced_receipts_after_restart") != 1
+        or any(type(pid) is not int for pid in cap_service_pids)
+        or len(set(cap_service_pids)) != 3
+    ):
+        raise ValueError(
+            "legacy_receipt_cap_transition must prove operation 20 remains exhausted at 4096 while sequenced append and replay work across service restart"
+        )
     try:
         exported_records = [
             json.loads(line) for line in logs_case["export_ndjson"].splitlines()
