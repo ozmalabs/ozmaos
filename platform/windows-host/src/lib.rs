@@ -47,12 +47,13 @@ use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1124,16 +1125,183 @@ const SETTINGS_SQLITE_RECEIPTS_TABLE: &str =
 /// SQLite settings backend selected by trusted Windows service configuration.
 /// The database path is never accepted from an application request. This
 /// implementation uses immediate writer transactions and SQLite FULL sync;
-/// it preflights path/ACL policy, but cannot bind SQLite's path reopen to the
-/// checked objects or qualify its storage durability.
+/// its lifetime path lease pins the database leaf and every ancestor against
+/// replacement while SQLite uses the configured name. WAL/SHM sidecars still
+/// use separate before/after path and ACL checks because SQLite creates and
+/// removes them dynamically. FULL sync does not qualify storage durability.
 pub struct SqlitePrivateSettingsBackend {
     connection: Connection,
+    _path_lease: SqliteDatabasePathLease,
 }
 
-/// Preflight a host-selected path before SQLite reopens it by name. The
-/// SQLite Windows VFS accepts paths, not an already-validated directory/file
-/// handle, so this check narrows unsafe configurations but cannot eliminate a
-/// replacement race between validation and SQLite's open call.
+/// Keeps every configured database path component and the leaf open without
+/// delete sharing for the lifetime of the SQLite connection. SQLite's Win32
+/// VFS opens the same named file with read/write sharing, so it can coexist
+/// with these handles while rename, deletion, and replacement remain denied.
+/// The components are opened from the volume root toward the leaf, then each
+/// pinned handle is compared with the object resolved by its path and the
+/// security policy is checked again while replacement is blocked.
+#[derive(Debug)]
+pub(crate) struct SqliteDatabasePathLease {
+    _handles: Vec<File>,
+}
+
+pub(crate) fn pin_sqlite_database_path(
+    path: &Path,
+    allow_missing_leaf: bool,
+) -> Result<(SqliteDatabasePathLease, bool), PrivateSettingsBackendError> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    validate_settings_database_path(path, allow_missing_leaf)?;
+    let mut components = path
+        .ancestors()
+        .filter(|candidate| !candidate.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>();
+    components.reverse();
+    let Some(leaf) = components.pop() else {
+        return Err(PrivateSettingsBackendError::Denied);
+    };
+    let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    let mut pinned_paths: Vec<(PathBuf, File, bool)> = Vec::with_capacity(components.len() + 1);
+    for directory in components {
+        let handle = OpenOptions::new()
+            .read(true)
+            .share_mode(sharing)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&directory)
+            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        let pinned = handle
+            .metadata()
+            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        let current = OpenOptions::new()
+            .read(true)
+            .share_mode(sharing)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&directory)
+            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        if !pinned.is_dir()
+            || pinned.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            || !same_windows_file_object(&handle, &current)
+        {
+            return Err(PrivateSettingsBackendError::Denied);
+        }
+        pinned_paths.push((directory, handle, true));
+    }
+
+    let (leaf_handle, existed) = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(sharing)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&leaf)
+    {
+        Ok(handle) => (handle, true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound && allow_missing_leaf => {
+            let created = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .share_mode(sharing)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&leaf);
+            match created {
+                Ok(handle) => (handle, false),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    let handle = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .share_mode(sharing)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                        .open(&leaf)
+                        .map_err(|_| PrivateSettingsBackendError::Denied)?;
+                    (handle, true)
+                }
+                Err(_) => return Err(PrivateSettingsBackendError::Denied),
+            }
+        }
+        Err(_) => return Err(PrivateSettingsBackendError::Denied),
+    };
+    let pinned_leaf = leaf_handle
+        .metadata()
+        .map_err(|_| PrivateSettingsBackendError::Denied)?;
+    let current_leaf = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(sharing)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&leaf)
+        .map_err(|_| PrivateSettingsBackendError::Denied)?;
+    if !pinned_leaf.is_file()
+        || pinned_leaf.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        || !same_windows_file_object(&leaf_handle, &current_leaf)
+    {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    pinned_paths.push((leaf, leaf_handle, false));
+
+    // Check the original complete path after pinning every component. The
+    // open handles prevent a subsequent rename/replacement while SQLite opens.
+    validate_settings_database_path(path, false)?;
+    for (object_path, handle, is_directory) in &pinned_paths {
+        let mut options = OpenOptions::new();
+        options.read(true).share_mode(sharing);
+        options.custom_flags(
+            FILE_FLAG_OPEN_REPARSE_POINT
+                | if *is_directory {
+                    FILE_FLAG_BACKUP_SEMANTICS
+                } else {
+                    0
+                },
+        );
+        if !*is_directory {
+            options.write(true);
+        }
+        let current = options
+            .open(object_path)
+            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        if !same_windows_file_object(handle, &current) {
+            return Err(PrivateSettingsBackendError::Denied);
+        }
+    }
+
+    Ok((
+        SqliteDatabasePathLease {
+            _handles: pinned_paths
+                .into_iter()
+                .map(|(_, handle, _)| handle)
+                .collect(),
+        },
+        existed,
+    ))
+}
+
+fn same_windows_file_object(left: &File, right: &File) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let mut left_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    let mut right_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    if unsafe { GetFileInformationByHandle(left.as_raw_handle() as HANDLE, &mut left_info) } == 0
+        || unsafe { GetFileInformationByHandle(right.as_raw_handle() as HANDLE, &mut right_info) }
+            == 0
+    {
+        return false;
+    }
+    left_info.dwVolumeSerialNumber == right_info.dwVolumeSerialNumber
+        && left_info.nFileIndexHigh == right_info.nFileIndexHigh
+        && left_info.nFileIndexLow == right_info.nFileIndexLow
+}
+
+/// Preflight a host-selected path by name. This alone does not bind a later
+/// SQLite open to the checked objects; callers must acquire and retain a
+/// `SqliteDatabasePathLease` before opening the database.
 fn validate_settings_database_path(
     path: &Path,
     allow_missing_leaf: bool,
@@ -1333,19 +1501,17 @@ impl SqlitePrivateSettingsBackend {
     /// instead of being reset.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PrivateSettingsBackendError> {
         let path = path.as_ref();
-        validate_settings_database_path(path, true)?;
-        let existed = match fs::symlink_metadata(path) {
-            Ok(metadata)
-                if metadata.is_file()
-                    && metadata.len() > 0
-                    && metadata.len() <= SETTINGS_SQLITE_MAX_BYTES =>
-            {
-                true
-            }
-            Ok(_) => return Err(PrivateSettingsBackendError::CorruptState),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(_) => return Err(PrivateSettingsBackendError::BackendUnavailable),
-        };
+        let (path_lease, existed) = pin_sqlite_database_path(path, true)?;
+        let metadata =
+            fs::metadata(path).map_err(|_| PrivateSettingsBackendError::BackendUnavailable)?;
+        if (existed
+            && (!metadata.is_file()
+                || metadata.len() == 0
+                || metadata.len() > SETTINGS_SQLITE_MAX_BYTES))
+            || (!existed && metadata.len() != 0)
+        {
+            return Err(PrivateSettingsBackendError::CorruptState);
+        }
         check_settings_sidecar(path, "-wal", !existed)?;
         check_settings_sidecar(path, "-shm", !existed)?;
         let connection = Connection::open(path).map_err(map_sqlite_error)?;
@@ -1417,7 +1583,10 @@ impl SqlitePrivateSettingsBackend {
         validate_settings_database_path(path, false)?;
         check_settings_sidecar(path, "-wal", false)?;
         check_settings_sidecar(path, "-shm", false)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            _path_lease: path_lease,
+        })
     }
 
     fn validate_scope(scope: &PrivateSettingsScope) -> Result<(), PrivateSettingsBackendError> {
@@ -1456,6 +1625,9 @@ fn check_settings_sidecar(
     suffix: &str,
     allow_missing: bool,
 ) -> Result<(), PrivateSettingsBackendError> {
+    // These checks reject unsafe sidecar objects observed at each boundary.
+    // SQLite creates and removes WAL/SHM dynamically, so the database path
+    // lease intentionally pins the main database and ancestors, not sidecars.
     let mut sidecar = path.as_os_str().to_os_string();
     sidecar.push(suffix);
     let sidecar_path = Path::new(&sidecar);
@@ -2616,6 +2788,19 @@ mod sqlite_private_settings_tests {
             reopened.snapshot("alice", Some(&globally_bound), 1),
             Err(PipeBrokerFault::InvalidRequest)
         );
+    }
+
+    #[test]
+    fn durable_file_entry_provider_pins_database_path_until_drop() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("pinned-file-entries.sqlite");
+        let moved = directory.path().with_extension("moved");
+        let provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert!(database.is_file());
+        assert!(fs::rename(directory.path(), &moved).is_err());
+        drop(provider);
+        fs::rename(directory.path(), &moved).unwrap();
+        fs::rename(&moved, directory.path()).unwrap();
     }
 
     const OZMAFS_CRASH_CHILD_OPERATION: &str = "OZMAOS_TEST_OZMAFS_CRASH_CHILD_OPERATION";
@@ -5163,6 +5348,55 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn sqlite_settings_backend_pins_database_path_until_drop() {
+        let database = TestDatabase::new();
+        let directory = database.path().parent().unwrap().to_path_buf();
+        let moved = directory.with_extension("moved");
+        let backend = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+        assert!(database.path().is_file());
+        assert!(fs::rename(&directory, &moved).is_err());
+        drop(backend);
+        fs::rename(&directory, &moved).unwrap();
+        fs::rename(&moved, &directory).unwrap();
+    }
+
+    #[test]
+    fn sqlite_path_lease_pins_ancestor_and_leaf_and_allows_wal_open() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("pinned.sqlite");
+        let renamed_database = directory.path().join("replaced.sqlite");
+        let renamed_directory = directory.path().with_extension("moved");
+        let (lease, existed) = pin_sqlite_database_path(&database, true).unwrap();
+        assert!(!existed);
+
+        // The lease pins every path component as well as the newly created
+        // leaf. Both replacement attempts must fail before SQLite opens.
+        assert!(fs::rename(&database, &renamed_database).is_err());
+        assert!(fs::rename(directory.path(), &renamed_directory).is_err());
+        assert!(database.is_file());
+        assert!(!renamed_database.exists());
+        assert!(!renamed_directory.exists());
+
+        // SQLite's normal Win32 name-based open remains compatible with the
+        // read/write sharing held by the lease, including WAL sidecars.
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE pinned(value INTEGER); \
+                 INSERT INTO pinned(value) VALUES(1);",
+            )
+            .unwrap();
+        assert!(PathBuf::from(format!("{}-wal", database.display())).exists());
+        assert!(fs::rename(&database, &renamed_database).is_err());
+        assert!(fs::rename(directory.path(), &renamed_directory).is_err());
+
+        drop(connection);
+        drop(lease);
+        fs::rename(&database, &renamed_database).unwrap();
+        assert!(renamed_database.is_file());
+    }
+
+    #[test]
     fn sqlite_put_uses_compare_and_swap() {
         let database = TestDatabase::new();
         let authorized = session("app-instance-sqlite", true);
@@ -5825,15 +6059,16 @@ const WINDOWS_OZMAFS_MAX_RECEIPTS: u64 = 4096;
 const WINDOWS_OZMAFS_MAX_FILE_ENTRIES: u64 = 16_384;
 const WINDOWS_OZMAFS_MAX_FILE_ENTRY_CHANGES: u64 = 65_536;
 
-/// SQLite file-entry provider for Windows Core routes. `open` binds the file
-/// to a host-selected private path using the same preflight/sidecar policy as
-/// the settings database. It stores only metadata and item revision bytes;
-/// callers still must select and inject it explicitly.
+/// SQLite file-entry provider for Windows Core routes. `open` holds a lifetime
+/// path lease on the host-selected private database and applies the same
+/// preflight/sidecar policy as the settings database. It stores only metadata
+/// and item revision bytes; callers still must select and inject it explicitly.
 #[derive(Clone)]
 pub struct SqliteFileEntryReadProvider {
     connection: Arc<Mutex<Connection>>,
     query_count: Arc<AtomicU64>,
     database_path: Option<Arc<std::path::PathBuf>>,
+    _path_lease: Option<Arc<SqliteDatabasePathLease>>,
 }
 
 /// Historical name retained for the in-memory Windows development fixture.
@@ -5851,7 +6086,7 @@ impl SqliteFileEntryReadProvider {
                 DEVELOPMENT_FILE_ENTRY_SQLITE_MAX_VALUE_BYTES,
             )
             .map_err(|_| PipeBrokerFault::Unavailable)?;
-        Self::initialize(connection, true, None)
+        Self::initialize(connection, true, None, None)
     }
 
     /// Open a durable Windows-host-selected database. Paths come from trusted
@@ -5859,19 +6094,16 @@ impl SqliteFileEntryReadProvider {
     /// conventions reject relative, reparse-point, and wrongly ACLed paths.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PipeBrokerFault> {
         let path = path.as_ref();
-        validate_settings_database_path(path, true).map_err(|_| PipeBrokerFault::Denied)?;
-        let existed = match fs::symlink_metadata(path) {
-            Ok(metadata)
-                if metadata.is_file()
-                    && metadata.len() > 0
-                    && metadata.len() <= SETTINGS_SQLITE_MAX_BYTES =>
-            {
-                true
-            }
-            Ok(_) => return Err(PipeBrokerFault::InvalidRequest),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(_) => return Err(PipeBrokerFault::Unavailable),
-        };
+        let (path_lease, existed) =
+            pin_sqlite_database_path(path, true).map_err(|_| PipeBrokerFault::Denied)?;
+        let metadata = fs::metadata(path).map_err(|_| PipeBrokerFault::Unavailable)?;
+        if existed
+            && (!metadata.is_file()
+                || metadata.len() == 0
+                || metadata.len() > SETTINGS_SQLITE_MAX_BYTES)
+        {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
         check_settings_sidecar(path, "-wal", !existed).map_err(|_| PipeBrokerFault::Denied)?;
         check_settings_sidecar(path, "-shm", !existed).map_err(|_| PipeBrokerFault::Denied)?;
         let connection = Connection::open(path).map_err(|_| PipeBrokerFault::Unavailable)?;
@@ -5887,13 +6119,19 @@ impl SqliteFileEntryReadProvider {
         if existed {
             validate_windows_ozmafs_schema(&connection)?;
         }
-        Self::initialize(connection, false, Some(path.to_owned()))
+        Self::initialize(
+            connection,
+            false,
+            Some(path.to_owned()),
+            Some(Arc::new(path_lease)),
+        )
     }
 
     fn initialize(
         connection: Connection,
         read_only: bool,
         database_path: Option<std::path::PathBuf>,
+        path_lease: Option<Arc<SqliteDatabasePathLease>>,
     ) -> Result<Self, PipeBrokerFault> {
         connection
             .execute_batch(
@@ -6018,6 +6256,7 @@ impl SqliteFileEntryReadProvider {
             connection: Arc::new(Mutex::new(connection)),
             query_count: Arc::new(AtomicU64::new(0)),
             database_path: database_path.map(Arc::new),
+            _path_lease: path_lease,
         })
     }
 

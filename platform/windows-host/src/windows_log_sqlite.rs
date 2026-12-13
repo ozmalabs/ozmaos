@@ -48,6 +48,7 @@ const LOG_DB_SCHEMA: &[(&str, &str)] = &[
 pub struct SqliteWindowsLogBackend {
     connection: Connection,
     limits: WindowsLogLimits,
+    _path_lease: crate::SqliteDatabasePathLease,
 }
 
 impl SqliteWindowsLogBackend {
@@ -64,17 +65,13 @@ impl SqliteWindowsLogBackend {
     ) -> Result<Self, PipeBrokerFault> {
         validate_host_limits(limits)?;
         let path = path.as_ref();
-        crate::validate_settings_database_path(path, true).map_err(|_| PipeBrokerFault::Denied)?;
-        let existed = match fs::symlink_metadata(path) {
-            Ok(metadata)
-                if metadata.is_file() && metadata.len() > 0 && metadata.len() <= DB_MAX_BYTES =>
-            {
-                true
-            }
-            Ok(_) => return Err(PipeBrokerFault::Unavailable),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(_) => return Err(PipeBrokerFault::Denied),
-        };
+        let (path_lease, existed) =
+            crate::pin_sqlite_database_path(path, true).map_err(|_| PipeBrokerFault::Denied)?;
+        let metadata = fs::metadata(path).map_err(|_| PipeBrokerFault::Unavailable)?;
+        if existed && (!metadata.is_file() || metadata.len() == 0 || metadata.len() > DB_MAX_BYTES)
+        {
+            return Err(PipeBrokerFault::Unavailable);
+        }
         crate::check_settings_sidecar(path, "-wal", !existed)
             .map_err(|_| PipeBrokerFault::Denied)?;
         crate::check_settings_sidecar(path, "-shm", !existed)
@@ -134,7 +131,11 @@ impl SqliteWindowsLogBackend {
         crate::validate_settings_database_path(path, false).map_err(|_| PipeBrokerFault::Denied)?;
         crate::check_settings_sidecar(path, "-wal", false).map_err(|_| PipeBrokerFault::Denied)?;
         crate::check_settings_sidecar(path, "-shm", false).map_err(|_| PipeBrokerFault::Denied)?;
-        Ok(Self { connection, limits })
+        Ok(Self {
+            connection,
+            limits,
+            _path_lease: path_lease,
+        })
     }
 }
 
@@ -997,5 +998,18 @@ mod tests {
                 .dropped_bytes,
             2
         );
+    }
+
+    #[test]
+    fn sqlite_log_provider_pins_database_path_until_drop() {
+        let database = TestDatabase::new();
+        let directory = database.path().parent().unwrap().to_path_buf();
+        let moved = directory.with_extension("moved");
+        let backend = SqliteWindowsLogBackend::open(database.path()).unwrap();
+        assert!(database.path().is_file());
+        assert!(fs::rename(&directory, &moved).is_err());
+        drop(backend);
+        fs::rename(&directory, &moved).unwrap();
+        fs::rename(&moved, &directory).unwrap();
     }
 }

@@ -9,8 +9,8 @@ use super::window_station::{
 };
 use super::WindowsWorkloadLifecycleProviderFactory;
 use super::{
-    check_settings_sidecar, map_private_settings_error, map_sqlite_error,
-    validate_settings_database_path,
+    check_settings_sidecar, map_private_settings_error, map_sqlite_error, pin_sqlite_database_path,
+    validate_settings_database_path, SqliteDatabasePathLease,
 };
 
 use ozmaos_broker_contracts::BrokerFault;
@@ -3433,6 +3433,7 @@ pub struct WindowsWorkloadProcessManager {
     journal: Option<Arc<Mutex<Connection>>>,
     journal_path: Option<PathBuf>,
     _open_lock: Option<Arc<std::fs::File>>,
+    _database_path_lease: Option<Arc<SqliteDatabasePathLease>>,
     current_ace_ownership: Arc<Mutex<CurrentManagerAceOwnership>>,
     #[cfg(test)]
     test_hooks: Arc<TestHooks>,
@@ -4290,6 +4291,7 @@ impl WindowsWorkloadProcessManager {
             journal: None,
             journal_path: None,
             _open_lock: None,
+            _database_path_lease: None,
             current_ace_ownership: Arc::new(Mutex::new(CurrentManagerAceOwnership::default())),
             #[cfg(test)]
             test_hooks: Arc::new(TestHooks::default()),
@@ -4311,18 +4313,22 @@ impl WindowsWorkloadProcessManager {
     }
 
     /// Open a service-owned workload journal. The path is explicit trusted
-    /// configuration and is never accepted from a workload request. SQLite
-    /// reopens paths rather than a prevalidated handle, so path replacement
-    /// races remain possible; FULL sync is not a power-loss qualification.
+    /// configuration and is never accepted from a workload request. A
+    /// lifetime lease pins the database leaf and all ancestors against
+    /// replacement while SQLite reopens the configured path. WAL/SHM sidecars
+    /// receive separate before/after policy checks; FULL sync is not a
+    /// power-loss qualification.
     pub fn open_sqlite(
         path: impl AsRef<Path>,
         registry: NativeProcessLaunchRegistry,
     ) -> Result<Self, BrokerFault> {
         let path = path.as_ref();
+        let (database_path_lease, database_existed) =
+            pin_sqlite_database_path(path, true).map_err(map_private_settings_error)?;
         // A no-sharing service lock prevents a second manager from confusing
         // still-live handles with a previous process's Lost workloads.
         let open_lock = acquire_workload_open_lock(path)?;
-        let mut connection = open_workload_database(path)?;
+        let mut connection = open_workload_database(path, &database_path_lease, database_existed)?;
         // Validate every durable workload and receipt before recovery has any
         // process-tree side effects. A corrupt journal must not be partially
         // rewritten to Lost merely because a later row fails validation.
@@ -4353,6 +4359,7 @@ impl WindowsWorkloadProcessManager {
             journal: Some(Arc::new(Mutex::new(connection))),
             journal_path: Some(path.to_path_buf()),
             _open_lock: Some(Arc::new(open_lock)),
+            _database_path_lease: Some(Arc::new(database_path_lease)),
             current_ace_ownership: Arc::new(Mutex::new(CurrentManagerAceOwnership::default())),
             #[cfg(test)]
             test_hooks: Arc::new(TestHooks::default()),
@@ -5399,20 +5406,19 @@ impl WindowsWorkloadLifecycleProviderFactory for WindowsWorkloadProcessManager {
     }
 }
 
-fn open_workload_database(path: &Path) -> Result<Connection, BrokerFault> {
-    validate_settings_database_path(path, true).map_err(map_private_settings_error)?;
-    let existed = match std::fs::symlink_metadata(path) {
-        Ok(metadata)
-            if metadata.is_file()
-                && metadata.len() > 0
-                && metadata.len() <= WORKLOAD_SQLITE_MAX_BYTES =>
-        {
-            true
-        }
-        Ok(_) => return Err(BrokerFault::Unavailable),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => return Err(BrokerFault::Unavailable),
-    };
+fn open_workload_database(
+    path: &Path,
+    _database_path_lease: &SqliteDatabasePathLease,
+    existed: bool,
+) -> Result<Connection, BrokerFault> {
+    let metadata = std::fs::metadata(path).map_err(|_| BrokerFault::Unavailable)?;
+    if existed
+        && (!metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > WORKLOAD_SQLITE_MAX_BYTES)
+    {
+        return Err(BrokerFault::Unavailable);
+    }
     check_settings_sidecar(path, "-wal", !existed).map_err(map_private_settings_error)?;
     check_settings_sidecar(path, "-shm", !existed).map_err(map_private_settings_error)?;
 
@@ -11821,6 +11827,22 @@ mod tests {
             NativeProcessLaunchRegistry::default(),
         )
         .is_ok());
+    }
+
+    #[test]
+    fn sqlite_workload_manager_pins_database_path_until_drop() {
+        let database = TestDatabase::new();
+        let moved = database.directory.with_extension("moved");
+        let manager = WindowsWorkloadProcessManager::open_sqlite(
+            &database.path,
+            NativeProcessLaunchRegistry::default(),
+        )
+        .unwrap();
+        assert!(database.path.is_file());
+        assert!(std::fs::rename(&database.directory, &moved).is_err());
+        drop(manager);
+        std::fs::rename(&database.directory, &moved).unwrap();
+        std::fs::rename(&moved, &database.directory).unwrap();
     }
 
     #[test]

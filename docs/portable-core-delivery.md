@@ -119,6 +119,20 @@ resource-limit case; this is native development evidence for the cursor
 authorization transition only. SQLite path-replacement race, full owner/paging
 matrix, physical power-loss durability and 2C.6 closure remain open.
 
+The current 2C.6 local path-replacement increment adds a lifetime Windows
+handle lease for each configured SQLite database used by Settings, OzmaFS,
+Workloads, and Logs. It opens path components from the volume root toward the
+database without delete sharing, compares pinned and reopened handles by
+volume and file ID, repeats ACL/reparse validation while pinned, and creates a
+missing database leaf atomically. Provider tests require ancestor rename to
+fail until each provider closes; a helper test checks database rename denial,
+SQLite WAL creation, and rename after releasing the lease. Windows GNU test
+compilation and all five focused tests pass under Wine. WAL/SHM sidecars remain
+separately path-checked because SQLite creates and removes them dynamically.
+Wine does not establish native Windows sharing semantics; require a hosted
+native rerun before closing the path-replacement gap. Physical power-loss
+durability and the rest of the 2C.6 matrix remain open.
+
 Hosted run `49078162140` passed native host-boundary and service-configuration
 tests, but did not reach crash recovery: the workload root stayed active and
 the harness found no direct fixture child. The report's process snapshot
@@ -449,10 +463,21 @@ at the readback assertion because it omitted the `submit:process:` trace prefix;
 the report trace contained the exact verified one-process policy. Report
 SHA-256 `de2df97042f87d1bb91fb434c1c4d89b3b5bc1363cdb5d9ddecd3b89f4669cfc`.
 The fixture and validator now require the full prefixed marker and capture it
-immediately after Submit. This run did not reach the quota/Get assertions, so a
-native rerun remains required to verify the corrected composed route and
-cleanup. Job memory limit is commit charge, not RSS or physical resident
-memory. Production launcher authority remains open, so 2C.5 is still in
+immediately after Submit. Hosted run `49106934019` on `3f493b0` passed the
+native host-boundary suite, composed SCM lifecycle and report validator on
+Windows Server 2025 Datacenter build 26100. Its report SHA-256 is
+`7779a169c4159b808365cec32f843c3f239d83b20a1905e77b5d0baef95452f4`; service
+binary SHA-256 is
+`449c482d02a27d5b4be129f844a480f9620d130677ee1a47a732a93729afdf81`; keeper
+binary SHA-256 is
+`c45a016cb6f829a04a541e47b214ccf259ebcc00f41f3c8ef6f02cdb1da2b302`. The
+report proves the signed one-process mapping, exact native Job Object readback,
+`ERROR_NOT_ENOUGH_QUOTA` on child creation, `Lost/ProcessExited`, root exit,
+Stop commit, no descendant, and restoration of the fixture limit to two. This
+is native development evidence for the recorded runner, not production
+qualification. The overall Rust Core workflow remains in progress. Job memory
+limit is commit charge, not RSS or physical resident memory. Production
+launcher authority and the remaining 2C.5 matrix remain open; keep 2C in
 progress.
 
 The current 2C.5 launch-authority increment adds a configured `TrustedLaunchRoot`
