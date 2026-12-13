@@ -6313,7 +6313,7 @@ fn verify_dacl_is_baseline_plus_installed_aces(
     object_name: &str,
     dacl: *mut ACL,
     metadata: &WindowObjectMetadata,
-) -> Result<(), BrokerFault> {
+) -> Result<Vec<PendingAceReconciliation>, BrokerFault> {
     // The launch mutex serializes this service's object edits, and this
     // immediate transaction serializes journal state while the live DACL is
     // classified and pending rows are repaired.
@@ -6345,7 +6345,7 @@ fn verify_dacl_is_baseline_plus_installed_aces(
         }
         drop(statement);
         transaction.commit().map_err(map_journal_sqlite_error)?;
-        return Ok(());
+        return Ok(Vec::new());
     }
     drop(statement);
     let mut expected_baseline: Option<[u8; 32]> = None;
@@ -6389,6 +6389,7 @@ fn verify_dacl_is_baseline_plus_installed_aces(
     let mut removed_indices = BTreeSet::new();
     let mut pending_installed = Vec::new();
     let mut pending_absent = Vec::new();
+    let mut reconciliations = Vec::new();
     for (flags, mask, sid, state) in owned_aces {
         let mut found = None;
         for index in 0..info.AceCount {
@@ -6410,8 +6411,12 @@ fn verify_dacl_is_baseline_plus_installed_aces(
             ("pending", Some(index)) => {
                 removed_indices.insert(index);
                 pending_installed.push((mask, sid.to_vec()));
+                reconciliations.push(PendingAceReconciliation::Installed);
             }
-            ("pending", None) => pending_absent.push((mask, sid.to_vec())),
+            ("pending", None) => {
+                pending_absent.push((mask, sid.to_vec()));
+                reconciliations.push(PendingAceReconciliation::Absent);
+            }
             _ => return Err(BrokerFault::Denied),
         }
     }
@@ -6444,7 +6449,13 @@ fn verify_dacl_is_baseline_plus_installed_aces(
         }
     }
     transaction.commit().map_err(map_journal_sqlite_error)?;
-    Ok(())
+    Ok(reconciliations)
+}
+
+#[derive(Clone, Copy)]
+enum PendingAceReconciliation {
+    Absent,
+    Installed,
 }
 
 fn ace_matches_exact(
@@ -6623,24 +6634,19 @@ fn grant_exact_journaled_allow_ace(
         ));
         return Err(BrokerFault::Denied);
     }
-    let pending_before_reconcile = if let Some(journal) = journal {
-        journaled_ace_state(journal, object_kind, &name, trustee_sid, access_mask)?
-            .is_some_and(|(state, _, _, _)| state == "pending")
-    } else {
-        false
-    };
     if let Some(journal) = journal {
-        verify_dacl_is_baseline_plus_installed_aces(journal, object_kind, &name, dacl, metadata)?;
-        if pending_before_reconcile {
-            match journaled_ace_state(journal, object_kind, &name, trustee_sid, access_mask)? {
-                None => observe(&format!(
-                    "process:create:{label}:ace-journal=reconciled-pending-absent"
-                )),
-                Some((state, _, _, _)) if state == "installed" => observe(&format!(
-                    "process:create:{label}:ace-journal=reconciled-pending-installed"
-                )),
-                _ => return Err(BrokerFault::Unavailable),
-            }
+        for reconciliation in verify_dacl_is_baseline_plus_installed_aces(
+            journal,
+            object_kind,
+            &name,
+            dacl,
+            metadata,
+        )? {
+            let outcome = match reconciliation {
+                PendingAceReconciliation::Absent => "reconciled-pending-absent",
+                PendingAceReconciliation::Installed => "reconciled-pending-installed",
+            };
+            observe(&format!("process:create:{label}:ace-journal={outcome}"));
         }
     }
     if dacl_has_exact_allow(dacl, trustee_sid, access_mask, 0)? {
