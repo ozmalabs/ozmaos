@@ -469,6 +469,24 @@ impl VerifiedCatalogSessionAuthority for SignedCatalogSessionAuthority {
         if !self.log_backend_available {
             context.session_log_limits = None;
         }
+        let mut allowed_operations = entry
+            .allowed_operations
+            .iter()
+            .filter(|operation| {
+                self.log_backend_available || !matches!(operation, 20..=22 | 44..=45)
+            })
+            .copied()
+            .collect::<BTreeSet<_>>();
+        // Existing signed catalogs grant append as operation 20. When the
+        // durable provider is enabled, that grant also authorizes the new
+        // sequence-checked append and head routes. Add them to the session's
+        // pipe-level operation set as well as the Core bridge grant set.
+        if self.log_backend_available
+            && entry.allowed_operations.contains(&20)
+            && log_append_capability
+        {
+            allowed_operations.extend([44, 45]);
+        }
         let session = AuthorizedWindowsSession {
             context,
             granted_capabilities: entry
@@ -483,14 +501,7 @@ impl VerifiedCatalogSessionAuthority for SignedCatalogSessionAuthority {
                 })
                 .cloned()
                 .collect(),
-            allowed_operations: entry
-                .allowed_operations
-                .iter()
-                .filter(|operation| {
-                    self.log_backend_available || !matches!(operation, 20..=22 | 44..=45)
-                })
-                .copied()
-                .collect(),
+            allowed_operations,
             allowed_workload_artifact_digests: entry
                 .allowed_workload_artifact_digests
                 .iter()
@@ -4851,6 +4862,8 @@ mod sqlite_private_settings_tests {
         assert!(!authorized_without_backend.allowed_operations.contains(&20));
         assert!(!authorized_without_backend.allowed_operations.contains(&21));
         assert!(!authorized_without_backend.allowed_operations.contains(&22));
+        assert!(!authorized_without_backend.allowed_operations.contains(&44));
+        assert!(!authorized_without_backend.allowed_operations.contains(&45));
         assert_eq!(authorized_without_backend.context.session_log_limits, None);
 
         let enabled_authority = authority.with_log_backend_available(true);
@@ -4864,6 +4877,8 @@ mod sqlite_private_settings_tests {
         assert!(authorized.allowed_operations.contains(&20));
         assert!(authorized.allowed_operations.contains(&21));
         assert!(authorized.allowed_operations.contains(&22));
+        assert!(authorized.allowed_operations.contains(&44));
+        assert!(authorized.allowed_operations.contains(&45));
 
         let mut mismatched_session = workload_lifecycle_session();
         mismatched_session.context.session_log_limits =
