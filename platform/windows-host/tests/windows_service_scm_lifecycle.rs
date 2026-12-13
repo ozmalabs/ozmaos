@@ -363,28 +363,58 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         );
 
         set_stage(&mut evidence, "pipe_windows_logs_append_quota_and_read");
-        let log_append = json!({"stream":"stdout","payload":[111,107]});
+        let log_append = json!({"stream":"stdout","payload":[111,107,49]});
         let log_receipt = pipe_request(&fixture.pipe_name, "ozma_log_append", log_append.clone())?;
         if log_receipt["sequence"] != 1 || log_receipt["replayed"] != false {
             return Err(format!("unexpected initial log receipt: {log_receipt}"));
         }
-        let excess_log_append = json!({"stream":"stdout","payload":[98,97,100]});
-        let quota_error = pipe_request(&fixture.pipe_name, "ozma_log_append", excess_log_append)
-            .expect_err("the signed per-minute record limit must be enforced");
-        if !quota_error.contains("resource_exhausted") {
+        let second_log_append = json!({"stream":"stdout","payload":[111,107,50]});
+        let second_log_receipt =
+            pipe_request(&fixture.pipe_name, "ozma_log_append", second_log_append)?;
+        if second_log_receipt["sequence"] != 2 {
             return Err(format!(
-                "log quota returned an unexpected error: {quota_error}"
+                "unexpected second log receipt: {second_log_receipt}"
             ));
+        }
+        let oversized_log_append = json!({"stream":"stdout","payload":[1,2,3,4,5,6,7,8,9]});
+        let record_size_error =
+            pipe_request(&fixture.pipe_name, "ozma_log_append", oversized_log_append)
+                .expect_err("the signed per-record limit must be enforced");
+        let byte_limited_append = json!({"stream":"stdout","payload":[1,2,3,4,5]});
+        let byte_rate_error =
+            pipe_request(&fixture.pipe_name, "ozma_log_append", byte_limited_append)
+                .expect_err("the signed per-minute byte limit must be enforced");
+        let third_log_append = json!({"stream":"stdout","payload":[111,107,51]});
+        let third_log_receipt =
+            pipe_request(&fixture.pipe_name, "ozma_log_append", third_log_append)?;
+        if third_log_receipt["sequence"] != 3 {
+            return Err(format!("unexpected third log receipt: {third_log_receipt}"));
+        }
+        let rate_limited_append = json!({"stream":"stdout","payload":[99]});
+        let record_rate_error =
+            pipe_request(&fixture.pipe_name, "ozma_log_append", rate_limited_append)
+                .expect_err("the signed per-minute record limit must be enforced");
+        for (kind, error) in [
+            ("record size", &record_size_error),
+            ("byte rate", &byte_rate_error),
+            ("record rate", &record_rate_error),
+        ] {
+            if !error.contains("resource_exhausted") {
+                return Err(format!(
+                    "{kind} log quota returned an unexpected error: {error}"
+                ));
+            }
         }
         let log_tail = pipe_request(
             &fixture.pipe_name,
             "ozma_log_tail",
             json!({"stream":"stdout","after_sequence":0,"limit":16}),
         )?;
-        if log_tail["entries"].as_array().map(Vec::len) != Some(1)
-            || log_tail["entries"][0]["payload"] != json!([111, 107])
-            || log_tail["dropped_records"] != 1
-            || log_tail["dropped_bytes"] != 3
+        if log_tail["entries"].as_array().map(Vec::len) != Some(3)
+            || log_tail["entries"][0]["payload"] != json!([111, 107, 49])
+            || log_tail["entries"][2]["payload"] != json!([111, 107, 51])
+            || log_tail["dropped_records"] != 3
+            || log_tail["dropped_bytes"] != 15
         {
             return Err(format!(
                 "log tail or quota drop counters are wrong: {log_tail}"
@@ -398,8 +428,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let exported_ndjson = log_export["ndjson"]
             .as_str()
             .ok_or("log export did not return NDJSON text")?;
-        if log_export["records"] != 1
+        if log_export["records"] != 3
             || log_export["sha256"] != hex(&Sha256::digest(exported_ndjson.as_bytes()))
+            || exported_ndjson.lines().count() != 3
         {
             return Err(format!(
                 "log export digest or record count is wrong: {log_export}"
@@ -412,10 +443,15 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "provider":"sqlite",
                 "durability":"service-restart",
                 "append":log_receipt,
-                "quota_error":quota_error,
+                "quota_errors": {
+                    "record_size":record_size_error,
+                    "byte_rate":byte_rate_error,
+                    "record_rate":record_rate_error
+                },
                 "dropped_records":log_tail["dropped_records"],
                 "dropped_bytes":log_tail["dropped_bytes"],
                 "export_sha256":log_export["sha256"],
+                "records_after_restart":0,
                 "restart_replay":"pending"
             }),
         );
@@ -634,7 +670,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         }
         set_stage(&mut evidence, "restart_logs_receipt_and_tail");
         let log_replay = pipe_request(&fixture.pipe_name, "ozma_log_append", log_append.clone())?;
-        if log_replay["replayed"] != true || log_replay["sequence"] != 1 {
+        if log_replay["replayed"] != true
+            || log_replay["sequence"] != 1
+            || log_replay["digest"] != log_receipt["digest"]
+        {
             return Err(format!(
                 "log append receipt did not replay after restart: {log_replay}"
             ));
@@ -644,9 +683,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "ozma_log_tail",
             json!({"stream":"stdout","after_sequence":0,"limit":16}),
         )?;
-        if restarted_log_tail["latest_sequence"] != 1
-            || restarted_log_tail["dropped_records"] != 1
-            || restarted_log_tail["dropped_bytes"] != 3
+        if restarted_log_tail["latest_sequence"] != 3
+            || restarted_log_tail["dropped_records"] != 3
+            || restarted_log_tail["dropped_bytes"] != 15
         {
             return Err(format!(
                 "log records or quota counters did not survive restart: {restarted_log_tail}"
@@ -659,10 +698,16 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "provider":"sqlite",
                 "durability":"service-restart",
                 "append":log_receipt,
-                "quota_error":"resource_exhausted",
+                "quota_errors": {
+                    "record_size":"resource_exhausted",
+                    "byte_rate":"resource_exhausted",
+                    "record_rate":"resource_exhausted"
+                },
                 "dropped_records":restarted_log_tail["dropped_records"],
                 "dropped_bytes":restarted_log_tail["dropped_bytes"],
                 "export_sha256":log_export["sha256"],
+                "export_ndjson":exported_ndjson,
+                "records_after_restart":restarted_log_tail["latest_sequence"],
                 "restart_replay":log_replay
             }),
         );
@@ -1240,8 +1285,8 @@ fn create_fixture_with_ace_crash(
         artifact_sha256: None,
         session_log_limits: Some(SessionLogLimits {
             max_record_bytes: 8,
-            max_records_per_minute: 1,
-            max_total_bytes_per_minute: 16,
+            max_records_per_minute: 3,
+            max_total_bytes_per_minute: 10,
         }),
         settings: Some(SessionSettingsScope {
             app_id: "org.ozma.scm-test".into(),

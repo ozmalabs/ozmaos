@@ -434,16 +434,47 @@ def validate(report: Any) -> None:
         or not isinstance(logs_case.get("append"), dict)
         or logs_case["append"].get("sequence") != 1
         or logs_case["append"].get("replayed") is not False
-        or logs_case.get("quota_error") != "resource_exhausted"
-        or logs_case.get("dropped_records") != 1
-        or logs_case.get("dropped_bytes") != 3
+        or logs_case["append"].get("digest")
+        != hashlib.sha256(bytes([111, 107, 49])).hexdigest()
+        or logs_case.get("quota_errors")
+        != {
+            "record_size": "resource_exhausted",
+            "byte_rate": "resource_exhausted",
+            "record_rate": "resource_exhausted",
+        }
+        or logs_case.get("dropped_records") != 3
+        or logs_case.get("dropped_bytes") != 15
         or not isinstance(logs_case.get("export_sha256"), str)
         or not SHA256_RE.fullmatch(logs_case["export_sha256"])
+        or logs_case.get("records_after_restart") != 3
         or not isinstance(logs_case.get("restart_replay"), dict)
         or logs_case["restart_replay"].get("sequence") != 1
         or logs_case["restart_replay"].get("replayed") is not True
+        or logs_case["restart_replay"].get("digest")
+        != logs_case["append"].get("digest")
+        or not isinstance(logs_case.get("export_ndjson"), str)
+        or hashlib.sha256(logs_case["export_ndjson"].encode("utf-8")).hexdigest()
+        != logs_case.get("export_sha256")
     ):
-        raise ValueError("pipe_windows_logs must prove native quota, drop reporting, export, and SQLite receipt recovery")
+        raise ValueError("pipe_windows_logs must prove native record/byte/rate quotas, drop reporting, export, and SQLite receipt recovery")
+    try:
+        exported_records = [
+            json.loads(line) for line in logs_case["export_ndjson"].splitlines()
+        ]
+    except (json.JSONDecodeError, TypeError) as error:
+        raise ValueError("pipe_windows_logs export must contain valid NDJSON records") from error
+    if (
+        len(exported_records) != 3
+        or [record.get("sequence") for record in exported_records] != [1, 2, 3]
+        or [record.get("payload") for record in exported_records]
+        != [[111, 107, 49], [111, 107, 50], [111, 107, 51]]
+        or any(
+            record.get("digest")
+            != hashlib.sha256(bytes(record["payload"])).hexdigest()
+            for record in exported_records
+        )
+    ):
+        raise ValueError("pipe_windows_logs export content does not match appended records")
     service_drain = cases["service_stop_workload_drain"]
     if (
         not isinstance(service_drain, dict)

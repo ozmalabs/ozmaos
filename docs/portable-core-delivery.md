@@ -311,8 +311,11 @@ commits append receipts, rate events, records, retention state and dropped
 counters transactionally, and it reopens the same receipts and counters after
 a process restart. Its focused reopen, replay, isolation, quota and retention
 tests pass under Wine, and Windows GNU test-target compilation passes. The
-native SCM fixture now drives append, quota rejection, drop reporting, tail,
-export digest and restart replay through the authorized pipe. Native execution
+native SCM fixture now drives record-size, byte-rate and record-rate rejection,
+drop reporting, tail, export digest and restart replay through the authorized
+pipe. The provider currently retains at most 4,096 append receipts globally;
+the receipt expiry/reset policy and sustained-operation behavior at that cap
+remain open. Native execution
 of that increment, the SQLite path-replacement race and physical power-loss
 durability remain pending; do not mark 2C.4 or 2C passed yet.
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import hashlib
+import json
 import unittest
 from copy import deepcopy
 from pathlib import Path
@@ -18,6 +19,17 @@ VALIDATOR = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VALIDATOR)
 
 HASH = "a" * 64
+LOG_RECORDS = [
+    {
+        "sequence": sequence,
+        "digest": hashlib.sha256(bytes(payload)).hexdigest(),
+        "payload": payload,
+    }
+    for sequence, payload in enumerate(([111, 107, 49], [111, 107, 50], [111, 107, 51]), 1)
+]
+LOG_NDJSON = "".join(
+    json.dumps(record, separators=(",", ":")) + "\n" for record in LOG_RECORDS
+)
 CASES = {
     name: "passed"
     for name in VALIDATOR.REQUIRED_CASES
@@ -27,12 +39,26 @@ CASES["pipe_windows_logs"] = {
     "status": "passed",
     "provider": "sqlite",
     "durability": "service-restart",
-    "append": {"sequence": 1, "replayed": False},
-    "quota_error": "resource_exhausted",
-    "dropped_records": 1,
-    "dropped_bytes": 3,
-    "export_sha256": HASH,
-    "restart_replay": {"sequence": 1, "replayed": True},
+    "append": {
+        "sequence": 1,
+        "digest": hashlib.sha256(bytes([111, 107, 49])).hexdigest(),
+        "replayed": False,
+    },
+    "quota_errors": {
+        "record_size": "resource_exhausted",
+        "byte_rate": "resource_exhausted",
+        "record_rate": "resource_exhausted",
+    },
+    "dropped_records": 3,
+    "dropped_bytes": 15,
+    "export_sha256": hashlib.sha256(LOG_NDJSON.encode("utf-8")).hexdigest(),
+    "export_ndjson": LOG_NDJSON,
+    "records_after_restart": 3,
+    "restart_replay": {
+        "sequence": 1,
+        "digest": hashlib.sha256(bytes([111, 107, 49])).hexdigest(),
+        "replayed": True,
+    },
 }
 CASES["workload_overlap_lifecycle"] = {
     "status": "passed",
@@ -555,12 +581,24 @@ class WindowsServiceReportTests(unittest.TestCase):
             VALIDATOR.validate(value)
 
     def test_log_case_requires_drop_counts_and_export_digest(self) -> None:
-        for field, invalid in (("dropped_bytes", 0), ("export_sha256", "not-a-digest")):
+        for field, invalid in (
+            ("dropped_bytes", 0),
+            ("export_sha256", "not-a-digest"),
+            ("quota_errors", {"record_size": "denied"}),
+        ):
             with self.subTest(field=field):
                 value = report()
                 value["cases"]["pipe_windows_logs"][field] = invalid
-                with self.assertRaisesRegex(ValueError, "native quota, drop reporting, export"):
+                with self.assertRaisesRegex(ValueError, "native record/byte/rate quotas"):
                     VALIDATOR.validate(value)
+
+    def test_log_case_rejects_export_content_not_bound_by_digest(self) -> None:
+        value = report()
+        value["cases"]["pipe_windows_logs"]["export_ndjson"] = LOG_NDJSON.replace(
+            "[111,107,49]", "[9]", 1
+        )
+        with self.assertRaisesRegex(ValueError, "native record/byte/rate quotas"):
+            VALIDATOR.validate(value)
 
     def test_candidate_probe_accepts_scm_connect_denial_with_blocked_service_rights(self) -> None:
         value = report()
