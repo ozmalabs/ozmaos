@@ -3373,16 +3373,18 @@ impl WindowsWorkloadProcessManager {
                 .ok_or_else(|| "ACE cleanup journal is unavailable".to_owned())?;
             let mut removed_total = 0usize;
             for (key, handle, parent_station_handle, tuples) in &entries {
+                let mut cleanup_stage = "begin";
                 let result = cleanup_current_manager_ace_object(
                     journal,
                     key,
                     handle,
                     parent_station_handle.as_ref(),
                     tuples,
+                    &mut |stage| cleanup_stage = stage,
                 )
                 .map_err(|error| {
                     self.shutdown_trace(&format!(
-                        "shutdown:ace-cleanup:failed:kind={}:parent={}:object={}:error={error:?}",
+                        "shutdown:ace-cleanup:failed:kind={}:parent={}:object={}:stage={cleanup_stage}:error={error:?}",
                         key.object_kind.as_journal_name(),
                         key.parent_station_name,
                         key.object_name
@@ -6939,7 +6941,9 @@ fn cleanup_current_manager_ace_object(
     handle: &UserObjectHandle,
     parent_station_handle: Option<&Arc<UserObjectHandle>>,
     tracked_tuples: &BTreeSet<CurrentAceTuple>,
+    observe: &mut impl FnMut(&'static str),
 ) -> Result<CurrentAceCleanupOutcome, BrokerFault> {
+    observe("validate-object-identity");
     let is_desktop = key.object_kind == CurrentAceObjectKind::Desktop;
     if handle.1 != is_desktop || tracked_tuples.is_empty() {
         return Err(BrokerFault::Denied);
@@ -6962,8 +6966,10 @@ fn cleanup_current_manager_ace_object(
         _ => return Err(BrokerFault::Denied),
     }
 
+    observe("read-current-security-descriptor");
     let (_descriptor, dacl, metadata) =
         get_user_object_security_descriptor(handle.0, key.object_kind.as_journal_name())?;
+    observe("load-baseline-metadata");
     let baseline = load_object_baseline_metadata(
         journal,
         key.object_kind.as_journal_name(),
@@ -6974,6 +6980,7 @@ fn cleanup_current_manager_ace_object(
     if baseline.owner_sid != metadata.owner_sid || baseline.group_sid != metadata.group_sid {
         return Err(BrokerFault::Denied);
     }
+    observe("check-legacy-desktop-rows");
     for tuple in tracked_tuples {
         if has_legacy_unresolved_desktop_ace(
             journal,
@@ -6984,11 +6991,13 @@ fn cleanup_current_manager_ace_object(
             return Err(BrokerFault::Denied);
         }
     }
+    observe("check-untracked-pending-rows");
     ensure_no_untracked_pending_ace_rows(journal, key, tracked_tuples)?;
     // This validates every resolved installed row on the exact object before
     // any row or DACL is changed. Pending tuples created by this manager are
     // reconciled here; pending rows from older manager lifetimes were rejected
     // by the scoped check above.
+    observe("verify-baseline-plus-installed-aces");
     verify_dacl_is_baseline_plus_installed_aces(
         journal,
         key.object_kind.as_journal_name(),
@@ -7000,6 +7009,7 @@ fn cleanup_current_manager_ace_object(
 
     // Re-read after pending-row reconciliation so ACE indices refer to the
     // exact ACL that will be copied for this mutation.
+    observe("reread-current-security-descriptor");
     let (_descriptor, current_dacl, current_metadata) =
         get_user_object_security_descriptor(handle.0, key.object_kind.as_journal_name())?;
     if current_metadata.owner_sid != baseline.owner_sid
@@ -7007,6 +7017,7 @@ fn cleanup_current_manager_ace_object(
     {
         return Err(BrokerFault::Denied);
     }
+    observe("mark-tracked-rows-cleanup-pending");
     let (cleanup_rows, removed_indices) = mark_tracked_ace_rows_cleanup_pending(
         journal,
         key,
@@ -7021,8 +7032,10 @@ fn cleanup_current_manager_ace_object(
         return Ok(CurrentAceCleanupOutcome { removed_aces: 0 });
     }
 
+    observe("build-cleanup-dacl");
     let mut new_dacl_storage = build_dacl_without_ace_indices(current_dacl, &removed_indices)?;
     let new_dacl = new_dacl_storage.as_mut_ptr().cast::<ACL>();
+    observe("prepare-cleanup-security-descriptor");
     let (descriptor, _, _) =
         get_user_object_security_descriptor(handle.0, key.object_kind.as_journal_name())?;
     let absolute = absolute_security_descriptor(descriptor.0, key.object_kind.as_journal_name())?;
@@ -7034,9 +7047,17 @@ fn cleanup_current_manager_ace_object(
     // pre-write check, process-wide launch lock, and mandatory readback catch
     // ordinary drift; concurrent external DACL writers remain outside the
     // serialization boundary.
+    observe("write-cleanup-dacl");
     if unsafe { SetUserObjectSecurity(handle.0, &requested, absolute.descriptor()) } == 0 {
-        return Err(map_win32_error(unsafe { GetLastError() }));
+        let error = unsafe { GetLastError() };
+        observe(if error == 5 {
+            "write-cleanup-dacl-win32-5"
+        } else {
+            "write-cleanup-dacl-other-error"
+        });
+        return Err(map_win32_error(error));
     }
+    observe("readback-cleanup-security-descriptor");
     let (_readback_descriptor, readback_dacl, readback_metadata) =
         get_user_object_security_descriptor(handle.0, key.object_kind.as_journal_name())?;
     if readback_metadata.owner_sid != baseline.owner_sid
@@ -7044,6 +7065,7 @@ fn cleanup_current_manager_ace_object(
     {
         return Err(BrokerFault::Denied);
     }
+    observe("verify-cleanup-dacl-baseline");
     verify_dacl_after_current_manager_cleanup(
         journal,
         key,
@@ -7053,6 +7075,7 @@ fn cleanup_current_manager_ace_object(
         &readback_metadata,
         &baseline,
     )?;
+    observe("delete-cleanup-pending-rows");
     delete_current_cleanup_pending_rows(journal, key, &cleanup_rows)?;
     Ok(CurrentAceCleanupOutcome {
         removed_aces: cleanup_rows.len(),
