@@ -83,6 +83,14 @@ mod windows_main {
         }
 
         fn initialize(&mut self) -> Result<(), String> {
+            #[cfg(debug_assertions)]
+            self.startup_stage(&format!(
+                "ace-journal-crash-hook:{}",
+                self.config
+                    .diagnostic_crash_after_ace_phase
+                    .as_deref()
+                    .unwrap_or("disabled")
+            ));
             self.startup_stage("catalog:start");
             let key_bytes = decode_hex_32(&self.config.catalog.public_key_hex)?;
             let key = VerifyingKey::from_bytes(&key_bytes)
