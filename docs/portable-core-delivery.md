@@ -1015,9 +1015,16 @@ restricted to `SidTypeUser`. A focused account-kind regression was added. Native
 `0f7f20d` then passed host-boundary and service-configuration tests but failed
 `SetSecurityInfo` with Win32 1307 while assigning SYSTEM ownership; report SHA-256
 `90293fcc26b4889fad4a51b1ea91485054940d150fe51477c302517e58fb3ed8`. The
-current local correction temporarily enables `SeRestorePrivilege` for that
-handle-based owner/DACL update and restores its prior token state. Native SCM
-confirmation is pending.
+local correction temporarily enables `SeRestorePrivilege` for that
+handle-based owner/DACL update and restores its prior token state. Native run
+`49143824302` on `db87a85` then passed owner assignment but failed readback
+verification: the protected DACL was valid and 124 bytes, but whole-ACL byte
+comparison rejected the returned representation. Report SHA-256
+`700e764ae1a23a960a6d89fd7b90d18e774054fc76c54ea624f1b7f17f8be282`. The
+current local verifier compares the exact ACE multiset independent of order;
+ACE bytes, access masks, SIDs and flags remain exact. A focused regression
+checks that only allow-ACE reordering is accepted. Native SCM confirmation is
+pending.
 Wine does not verify Windows ownership or SCM semantics. Keep 2C
 `in_progress` and qualification `none` pending the native rerun and broader
 provider matrix.

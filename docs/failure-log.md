@@ -161,6 +161,8 @@ list at gate closure.
 
 | 2026-12-14 | `0f7f20d` / `49143057634` | Native Windows host-boundary/service configuration passed, but service install failed applying the launch-root owner/DACL with Win32 1307; cleanup removed the service | The installer attempted to set owner SYSTEM without first enabling `SeRestorePrivilege`, which is required when assigning an owner outside the caller token. The Windows Server 2025 Datacenter report SHA-256 is `90293fcc26b4889fad4a51b1ea91485054940d150fe51477c302517e58fb3ed8`. | Temporarily enable `SeRestorePrivilege` around the handle-based owner/DACL update and restore the exact prior token privilege state on every return path | Require a native rerun to prove the privilege exists and owner/DACL readback succeeds; fail closed when it is absent and retain the service cleanup path |
 
+| 2026-12-14 | `db87a85` / `49143824302` | SCM install passed owner/DACL application but failed exact security-descriptor readback; cleanup removed the service | The native report showed owner assignment now succeeds. Readback returned a valid protected DACL with 124 bytes, but the verifier compared the whole ACL byte sequence and rejected a differing representation. Report SHA-256 `700e764ae1a23a960a6d89fd7b90d18e774054fc76c54ea624f1b7f17f8be282`. | Compare the exact ACE multiset independent of ACE order; retain ACE bytes, masks, SIDs, flags and count exactly, and continue requiring owner SID plus protected-DACL readback | Accept only permutations of the intended allow ACEs; rerun native SCM and inspect ACE-level failure diagnostics if content still differs |
+
 ## Patterns to watch
 
 - **Evidence tied to moving source hashes** is the most common late failure.

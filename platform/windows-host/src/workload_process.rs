@@ -1403,15 +1403,24 @@ fn verify_provisioned_launch_root_acl(
             BrokerFault::Denied,
         ));
     }
-    let actual_acl = acl_bytes(dacl)
+    let actual_acl = sorted_acl_ace_bytes(dacl)
         .map_err(|error| launch_root_provision_error("read back DACL bytes", error))?;
-    let expected_acl = acl_bytes(expected_dacl)
+    let expected_acl = sorted_acl_ace_bytes(expected_dacl)
         .map_err(|error| launch_root_provision_error("read expected DACL bytes", error))?;
+    // The desired policy contains only allow ACEs, whose relative order does
+    // not change access. Compare the exact ACE multiset while allowing Windows
+    // to canonicalize the order in its on-disk ACL representation.
     if actual_acl != expected_acl {
         eprintln!(
-            "trusted launch-root provisioning DACL readback mismatch: actual_bytes={} expected_bytes={}",
-            actual_acl.len(),
-            expected_acl.len()
+            "trusted launch-root provisioning DACL ACE readback mismatch: actual={:?} expected={:?}",
+            actual_acl
+                .iter()
+                .map(|ace| ace.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+                .collect::<Vec<_>>(),
+            expected_acl
+                .iter()
+                .map(|ace| ace.iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+                .collect::<Vec<_>>()
         );
         return Err(BrokerFault::Denied);
     }
@@ -1428,7 +1437,7 @@ fn verify_provisioned_launch_root_acl(
     Ok(())
 }
 
-fn acl_bytes(acl: *mut ACL) -> Result<Vec<u8>, BrokerFault> {
+fn sorted_acl_ace_bytes(acl: *mut ACL) -> Result<Vec<Vec<u8>>, BrokerFault> {
     if acl.is_null() || unsafe { IsValidAcl(acl) } == 0 {
         return Err(BrokerFault::Denied);
     }
@@ -1443,12 +1452,25 @@ fn acl_bytes(acl: *mut ACL) -> Result<Vec<u8>, BrokerFault> {
     } == 0
         || info.AclBytesInUse < size_of::<ACL>() as u32
         || info.AclBytesInUse > unsafe { u32::from((*acl).AclSize) }
+        || info.AceCount > 16
     {
         return Err(BrokerFault::Denied);
     }
-    Ok(unsafe {
-        std::slice::from_raw_parts(acl.cast::<u8>(), info.AclBytesInUse as usize).to_vec()
-    })
+    let mut entries = Vec::with_capacity(info.AceCount as usize);
+    for index in 0..info.AceCount {
+        let mut ace = null_mut();
+        if unsafe { GetAce(acl, index, &mut ace) } == 0 || ace.is_null() {
+            return Err(BrokerFault::Denied);
+        }
+        let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+        let size = usize::from(header.AceSize);
+        if size < size_of::<ACE_HEADER>() {
+            return Err(BrokerFault::Denied);
+        }
+        entries.push(unsafe { std::slice::from_raw_parts(ace.cast::<u8>(), size).to_vec() });
+    }
+    entries.sort_unstable();
+    Ok(entries)
 }
 
 fn reject_privileged_inherited_token() -> Result<OwnedHandle, BrokerFault> {
@@ -11058,6 +11080,100 @@ mod tests {
             r"CONTOSO\ozma-gmsa$",
             SidTypeWellKnownGroup
         ));
+    }
+
+    #[test]
+    fn launch_root_acl_verification_ignores_only_allow_ace_order() {
+        let system_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let admin_sid = [1u8, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+        let mut first_storage = empty_test_acl();
+        let first = first_storage.as_mut_ptr().cast::<ACL>();
+        assert_ne!(
+            unsafe {
+                AddAccessAllowedAceEx(
+                    first,
+                    ACL_REVISION,
+                    0,
+                    0x001f01ff,
+                    system_sid.as_ptr().cast_mut().cast(),
+                )
+            },
+            0
+        );
+        assert_ne!(
+            unsafe {
+                AddAccessAllowedAceEx(
+                    first,
+                    ACL_REVISION,
+                    0,
+                    0x001f01ff,
+                    admin_sid.as_ptr().cast_mut().cast(),
+                )
+            },
+            0
+        );
+
+        let mut reversed_storage = empty_test_acl();
+        let reversed = reversed_storage.as_mut_ptr().cast::<ACL>();
+        assert_ne!(
+            unsafe {
+                AddAccessAllowedAceEx(
+                    reversed,
+                    ACL_REVISION,
+                    0,
+                    0x001f01ff,
+                    admin_sid.as_ptr().cast_mut().cast(),
+                )
+            },
+            0
+        );
+        assert_ne!(
+            unsafe {
+                AddAccessAllowedAceEx(
+                    reversed,
+                    ACL_REVISION,
+                    0,
+                    0x001f01ff,
+                    system_sid.as_ptr().cast_mut().cast(),
+                )
+            },
+            0
+        );
+        assert_eq!(
+            sorted_acl_ace_bytes(first).unwrap(),
+            sorted_acl_ace_bytes(reversed).unwrap()
+        );
+
+        let mut changed_storage = empty_test_acl();
+        let changed = changed_storage.as_mut_ptr().cast::<ACL>();
+        assert_ne!(
+            unsafe {
+                AddAccessAllowedAceEx(
+                    changed,
+                    ACL_REVISION,
+                    0,
+                    0x001f01ff,
+                    system_sid.as_ptr().cast_mut().cast(),
+                )
+            },
+            0
+        );
+        assert_ne!(
+            unsafe {
+                AddAccessAllowedAceEx(
+                    changed,
+                    ACL_REVISION,
+                    0,
+                    0x001200a0,
+                    admin_sid.as_ptr().cast_mut().cast(),
+                )
+            },
+            0
+        );
+        assert_ne!(
+            sorted_acl_ace_bytes(first).unwrap(),
+            sorted_acl_ace_bytes(changed).unwrap()
+        );
     }
 
     #[test]
