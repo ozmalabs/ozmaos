@@ -556,9 +556,18 @@ retry launches once, and reopen preserves the receipt and revisions. During a
 blocked Stop, Gets observe `Stopping`, an exact concurrent retry replays, and
 the committed receipt survives reopen. Windows GNU test-target compilation
 passes. Wine cannot execute these process-launch cases because its Job Object
-resource-limit API is unavailable; native hosted Windows confirmation is
-pending. Test-only reservation-wait signals make each exact retry reach the
-in-flight reservation before the effect gate is released. These provider tests
+resource-limit API is unavailable. Test-only reservation-wait signals make
+each exact retry reach the in-flight reservation before the effect gate is
+released. Hosted run `49121649039` on `69947da` passed the native Windows
+host-boundary suite, service configuration, SCM lifecycle and report
+validation on Windows Server 2025 Datacenter build 26100. The retained SCM
+report SHA-256 is
+`a94e8e3d3a94b38ffa941305ae90cd5db016d53deaa94dcac335c1b54aafc07c`; service
+binary SHA-256 is
+`ebe6b2b641bfce01443d9195e165344bb9c61f73dd53bfc9f2fd5237157cd160`, and
+keeper binary SHA-256 is
+`5043783465cc9ecae863e84a022645be2bc86952e0d11ee12efcb4acb5063741`. This is
+native development evidence with `qualification=none`. These provider tests
 do not prove concurrent request dispatch by the single-instance Named Pipe
 listener.
 
@@ -567,9 +576,10 @@ fills the SQLite receipt table to 4,096, reopens the manager, verifies an exact
 Submit retry still returns its original receipt, and verifies a new Submit is
 rejected with `ResourceExhausted` without changing the store revision, workload
 records or receipt count. Windows GNU host-test compilation passes and the
-focused test passes under Wine. Native host-suite confirmation is pending; this
-covers receipt retention behavior, not workload concurrency limits or the full
-2C.5 gate.
+focused test passes under Wine. Hosted run `49119984681` on `3fad958` passed
+the native Windows host-boundary suite, including this receipt-cap selector.
+This covers receipt retention behavior, not workload concurrency limits or
+the full 2C.5 gate.
 
 The Submit receipt ceiling now reserves up to one additional durable Stop
 receipt per workload record. This keeps the total receipt table bounded at
