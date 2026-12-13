@@ -70,12 +70,14 @@ The shared `private-settings-provider-v1.json` vector now exercises the Core
 file-backed provider through `CoreSettingsHandler` and the Windows SQLite
 backend through its authorized settings dispatch seam. It covers put/get,
 exact replay after reopen, same-ID changed-body conflict, stale CAS, app and
-namespace isolation, and changed-instance replay denial. The SCM harness also
-checks same-ID changed-body conflict after service restart and unchanged stored
-value, with strict report validation. Core and Windows provider selectors,
-storage conformance, validator mutation tests, Windows GNU compilation, Clippy,
-and preflight pass locally. Native SCM confirmation for this settings increment
-is pending; qualification remains `none`.
+namespace isolation, and changed-instance replay denial. Same-ID changed-body
+conflict is provider-level because the SCM frame contract derives the request ID
+from operation and payload. The SCM harness checks exact same-ID replay after
+service restart, then a payload-derived distinct-ID stale-CAS conflict and
+unchanged stored value, with strict report validation. Core and Windows provider
+selectors, storage conformance, validator mutation tests, Windows GNU
+compilation, Clippy, and preflight pass locally. Native SCM confirmation for
+this settings increment is pending; qualification remains `none`.
 
 Hosted run `49063536842` on `0cc904a` passed the baseline native SCM lifecycle
 and its report validator on Windows Server 2025 Datacenter build 26100. It

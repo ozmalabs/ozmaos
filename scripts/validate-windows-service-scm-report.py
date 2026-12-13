@@ -771,19 +771,23 @@ def validate_settings_replay_conflict(value: Any) -> None:
     if not isinstance(value, dict):
         raise ValueError("restart_and_durable_replay must include settings replay evidence")
     request_id = value.get("settings_replay_request_id")
-    conflict = value.get("settings_changed_body_error")
+    stale_cas_request_id = value.get("settings_stale_cas_request_id")
+    conflict = value.get("settings_stale_cas_error")
     if (
         not isinstance(request_id, str)
         or not SHA256_RE.fullmatch(request_id)
+        or not isinstance(stale_cas_request_id, str)
+        or not SHA256_RE.fullmatch(stale_cas_request_id)
+        or stale_cas_request_id == request_id
         or value.get("settings_replay_revision") != 1
-        or value.get("settings_changed_body_conflict") is not True
+        or value.get("settings_stale_cas_conflict") is not True
         or not isinstance(conflict, str)
         or not re.search(r'\{"Err":"conflict"\}', conflict)
-        or value.get("settings_value_after_changed_body") != "blue"
-        or value.get("settings_revision_after_changed_body") != 1
+        or value.get("settings_value_after_stale_cas") != "blue"
+        or value.get("settings_revision_after_stale_cas") != 1
     ):
         raise ValueError(
-            "settings restart case must prove exact replay, same-ID changed-body conflict, and unchanged committed value"
+            "settings restart case must prove exact replay, distinct-ID stale-CAS conflict, and unchanged committed value"
         )
 
 

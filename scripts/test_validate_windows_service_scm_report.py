@@ -519,10 +519,11 @@ CASES["restart_and_durable_replay"] = {
     "pid_after": 11,
     "settings_replay_request_id": "e" * 64,
     "settings_replay_revision": 1,
-    "settings_changed_body_conflict": True,
-    "settings_changed_body_error": 'pipe operation settings_put failed: {"Err":"conflict"}',
-    "settings_value_after_changed_body": "blue",
-    "settings_revision_after_changed_body": 1,
+    "settings_stale_cas_request_id": "f" * 64,
+    "settings_stale_cas_conflict": True,
+    "settings_stale_cas_error": 'pipe operation settings_put failed: {"Err":"conflict"}',
+    "settings_value_after_stale_cas": "blue",
+    "settings_revision_after_stale_cas": 1,
 }
 
 
@@ -906,14 +907,16 @@ class WindowsServiceReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing required lifecycle cases"):
             VALIDATOR.validate(value)
 
-    def test_settings_restart_requires_same_id_changed_body_conflict_and_no_effect(self) -> None:
+    def test_settings_restart_requires_distinct_id_stale_cas_conflict_and_no_effect(self) -> None:
         mutations = (
             ("settings_replay_request_id", "not-a-sha256"),
             ("settings_replay_revision", 2),
-            ("settings_changed_body_conflict", False),
-            ("settings_changed_body_error", 'pipe operation settings_put failed: {"Err":"denied"}'),
-            ("settings_value_after_changed_body", "red"),
-            ("settings_revision_after_changed_body", 2),
+            ("settings_stale_cas_request_id", "not-a-sha256"),
+            ("settings_stale_cas_request_id", "e" * 64),
+            ("settings_stale_cas_conflict", False),
+            ("settings_stale_cas_error", 'pipe operation settings_put failed: {"Err":"denied"}'),
+            ("settings_value_after_stale_cas", "red"),
+            ("settings_revision_after_stale_cas", 2),
         )
         for field, invalid in mutations:
             with self.subTest(field=field):

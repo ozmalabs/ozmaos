@@ -1156,32 +1156,32 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if setting["value"] != "blue" || setting["revision"] != 1 {
             return Err(format!("settings did not survive restart: {setting}"));
         }
-        set_stage(&mut evidence, "restart_settings_changed_body_conflict");
-        let changed_settings_body = json!({
+        set_stage(&mut evidence, "restart_settings_stale_cas_conflict");
+        let stale_cas_settings_body = json!({
             "key":"lifecycle/theme",
             "value":"red",
             "expected_revision":0
         });
-        let settings_changed_body_error = pipe_request_with_request_id(
-            &fixture.pipe_name,
-            "settings_put",
-            &settings_request_id,
-            changed_settings_body,
-        )
-        .unwrap_err();
-        if !settings_changed_body_error.contains(r#"{"Err":"conflict"}"#) {
+        let settings_stale_cas_request_id =
+            request_id_for("settings_put", &stale_cas_settings_body)?;
+        if settings_stale_cas_request_id == settings_request_id {
+            return Err("stale-CAS SettingsPut unexpectedly reused the replay request ID".into());
+        }
+        let settings_stale_cas_error =
+            pipe_request(&fixture.pipe_name, "settings_put", stale_cas_settings_body).unwrap_err();
+        if !settings_stale_cas_error.contains(r#"{"Err":"conflict"}"#) {
             return Err(format!(
-                "same-ID changed SettingsPut body did not conflict after restart: {settings_changed_body_error}"
+                "stale-CAS SettingsPut did not return a typed conflict after restart: {settings_stale_cas_error}"
             ));
         }
-        let setting_after_changed_body = pipe_request(
+        let setting_after_stale_cas = pipe_request(
             &fixture.pipe_name,
             "settings_get",
             json!({"key":"lifecycle/theme"}),
         )?;
-        if setting_after_changed_body != setting {
+        if setting_after_stale_cas != setting {
             return Err(format!(
-                "same-ID changed SettingsPut body altered the committed setting: before={setting}; after={setting_after_changed_body}"
+                "stale-CAS SettingsPut altered the committed setting: before={setting}; after={setting_after_stale_cas}"
             ));
         }
         set_stage(&mut evidence, "restart_ozmafs_read");
@@ -2016,10 +2016,11 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "pid_after":restart_pid,
                 "settings_replay_request_id":settings_request_id,
                 "settings_replay_revision":replay["revision"],
-                "settings_changed_body_conflict":true,
-                "settings_changed_body_error":settings_changed_body_error,
-                "settings_value_after_changed_body":setting_after_changed_body["value"],
-                "settings_revision_after_changed_body":setting_after_changed_body["revision"]
+                "settings_stale_cas_request_id":settings_stale_cas_request_id,
+                "settings_stale_cas_conflict":true,
+                "settings_stale_cas_error":settings_stale_cas_error,
+                "settings_value_after_stale_cas":setting_after_stale_cas["value"],
+                "settings_revision_after_stale_cas":setting_after_stale_cas["revision"]
             }),
         );
 
