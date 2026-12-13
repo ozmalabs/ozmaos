@@ -908,15 +908,23 @@ pub fn provision_trusted_launch_root(
             )
         })
     {
-        return Err(BrokerFault::Denied);
+        return Err(launch_root_provision_error(
+            "path validation",
+            BrokerFault::Denied,
+        ));
     }
-    let workload_sid = WorkloadRestrictingSid::for_service_name(service_name)?;
-    validate_service_account_binding(service_name, service_account_name)?;
+    let workload_sid = WorkloadRestrictingSid::for_service_name(service_name)
+        .map_err(|error| launch_root_provision_error("workload SID derivation", error))?;
+    validate_service_account_binding(service_name, service_account_name)
+        .map_err(|error| launch_root_provision_error("service account binding", error))?;
     if service_account_name.is_empty()
         || service_account_name.len() > 1024
         || service_account_name.contains('\0')
     {
-        return Err(BrokerFault::Denied);
+        return Err(launch_root_provision_error(
+            "service account validation",
+            BrokerFault::Denied,
+        ));
     }
 
     let wide_path = path
@@ -936,27 +944,42 @@ pub fn provision_trusted_launch_root(
         )
     };
     if raw_handle.is_null() || raw_handle == -1isize as HANDLE {
-        return Err(win32_failure("CreateFileW(provision trusted launch root)"));
+        let error = unsafe { GetLastError() };
+        return Err(launch_root_provision_win32_error(
+            "open launch-root handle",
+            error,
+        ));
     }
     let root_handle = OwnedHandle(raw_handle);
     let mut information: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
     if unsafe { GetFileInformationByHandle(root_handle.0, &mut information) } == 0 {
-        return Err(win32_failure(
-            "GetFileInformationByHandle(provision trusted launch root)",
+        let error = unsafe { GetLastError() };
+        return Err(launch_root_provision_win32_error(
+            "query launch-root handle",
+            error,
         ));
     }
     if information.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
         || information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
     {
-        return Err(BrokerFault::Denied);
+        return Err(launch_root_provision_error(
+            "launch-root directory/reparse validation",
+            BrokerFault::Denied,
+        ));
     }
-    let final_path = final_path_for_handle(root_handle.0)?;
+    let final_path = final_path_for_handle(root_handle.0)
+        .map_err(|error| launch_root_provision_error("resolve final path", error))?;
     if !same_windows_path(path, &final_path) || !is_local_drive_path(&final_path) {
-        return Err(BrokerFault::Denied);
+        return Err(launch_root_provision_error(
+            "local final-path validation",
+            BrokerFault::Denied,
+        ));
     }
 
-    let service_sid = lookup_service_account_sid(service_account_name)?;
-    let service_sid_text = sid_to_string(service_sid.as_ptr().cast_mut().cast())?;
+    let service_sid = lookup_service_account_sid(service_account_name)
+        .map_err(|error| launch_root_provision_error("service account SID lookup", error))?;
+    let service_sid_text = sid_to_string(service_sid.as_ptr().cast_mut().cast())
+        .map_err(|error| launch_root_provision_error("service SID formatting", error))?;
     let workload_sid_text = workload_sid.to_string();
     let sddl = trusted_launch_root_sddl(&service_sid_text, &workload_sid_text);
     let wide_sddl = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
@@ -974,13 +997,18 @@ pub fn provision_trusted_launch_root(
         if !descriptor.is_null() {
             unsafe { LocalFree(descriptor) };
         }
-        return Err(win32_failure(
-            "ConvertStringSecurityDescriptorToSecurityDescriptorW(launch root)",
+        let error = unsafe { GetLastError() };
+        return Err(launch_root_provision_win32_error(
+            "build launch-root security descriptor",
+            error,
         ));
     }
     let descriptor = LocalSecurityDescriptor(descriptor);
     if unsafe { IsValidSecurityDescriptor(descriptor.0) } == 0 {
-        return Err(BrokerFault::Denied);
+        return Err(launch_root_provision_error(
+            "validate expected owner and DACL",
+            BrokerFault::Denied,
+        ));
     }
     let mut owner = null_mut();
     let mut owner_defaulted = 0;
@@ -998,7 +1026,10 @@ pub fn provision_trusted_launch_root(
         || unsafe { IsValidAcl(dacl) } == 0
         || copied_sid(owner)? != SYSTEM_SID
     {
-        return Err(BrokerFault::Denied);
+        return Err(launch_root_provision_error(
+            "validate protected DACL policy",
+            BrokerFault::Denied,
+        ));
     }
     let mut expected_control = 0u16;
     let mut revision = 0u32;
@@ -1023,10 +1054,25 @@ pub fn provision_trusted_launch_root(
         )
     };
     if status != 0 {
-        return Err(map_win32_error(status));
+        return Err(launch_root_provision_win32_error(
+            "apply owner and protected DACL",
+            status,
+        ));
     }
 
-    verify_provisioned_launch_root_acl(root_handle.0, owner, dacl)
+    verify_provisioned_launch_root_acl(root_handle.0, owner, dacl).map_err(|error| {
+        launch_root_provision_error("verify owner and protected DACL readback", error)
+    })
+}
+
+fn launch_root_provision_error(stage: &str, error: BrokerFault) -> BrokerFault {
+    eprintln!("trusted launch-root provisioning failed at {stage}: {error:?}");
+    error
+}
+
+fn launch_root_provision_win32_error(stage: &str, error: u32) -> BrokerFault {
+    eprintln!("trusted launch-root provisioning failed at {stage}: Win32 {error}");
+    map_win32_error(error)
 }
 
 fn validate_service_account_binding(
@@ -1169,7 +1215,10 @@ fn verify_provisioned_launch_root_acl(
         )
     };
     if status != 0 || descriptor.is_null() {
-        return Err(BrokerFault::Denied);
+        return Err(launch_root_provision_win32_error(
+            "read back launch-root security descriptor",
+            status,
+        ));
     }
     let descriptor = LocalSecurityDescriptor(descriptor);
     if unsafe { IsValidSecurityDescriptor(descriptor.0) } == 0
@@ -1177,9 +1226,28 @@ fn verify_provisioned_launch_root_acl(
         || group.is_null()
         || dacl.is_null()
         || unsafe { IsValidAcl(dacl) } == 0
-        || copied_sid(owner)? != copied_sid(expected_owner)?
-        || acl_bytes(dacl)? != acl_bytes(expected_dacl)?
     {
+        return Err(launch_root_provision_error(
+            "validate returned security descriptor",
+            BrokerFault::Denied,
+        ));
+    }
+    if copied_sid(owner)? != copied_sid(expected_owner)? {
+        return Err(launch_root_provision_error(
+            "compare returned owner SID",
+            BrokerFault::Denied,
+        ));
+    }
+    let actual_acl = acl_bytes(dacl)
+        .map_err(|error| launch_root_provision_error("read back DACL bytes", error))?;
+    let expected_acl = acl_bytes(expected_dacl)
+        .map_err(|error| launch_root_provision_error("read expected DACL bytes", error))?;
+    if actual_acl != expected_acl {
+        eprintln!(
+            "trusted launch-root provisioning DACL readback mismatch: actual_bytes={} expected_bytes={}",
+            actual_acl.len(),
+            expected_acl.len()
+        );
         return Err(BrokerFault::Denied);
     }
     let mut control = 0u16;
@@ -1187,7 +1255,10 @@ fn verify_provisioned_launch_root_acl(
     if unsafe { GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) } == 0
         || control & SE_DACL_PROTECTED == 0
     {
-        return Err(BrokerFault::Denied);
+        return Err(launch_root_provision_error(
+            "verify protected DACL readback",
+            BrokerFault::Denied,
+        ));
     }
     Ok(())
 }

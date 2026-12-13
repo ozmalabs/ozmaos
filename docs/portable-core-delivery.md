@@ -999,9 +999,16 @@ fails, install attempts to remove the newly registered service. Linux
 `scripts/check.sh`, `scripts/preflight.sh`, Windows GNU harness compilation,
 all 54 report-validator tests, and three focused provisioner tests under Wine
 pass locally. Native Windows service-account lookup, SYSTEM ownership changes,
-SCM lifecycle, and ACL report validation on the hosted runner remain pending;
-Wine does not verify those Windows semantics. Keep 2C `in_progress` and
-qualification `none` until native confirmation and the broader provider matrix.
+SCM lifecycle, and ACL report validation remain unconfirmed: hosted run
+`49140906576` on `d5399c5` passed the Windows host-boundary and service
+configuration suites but failed install with `Denied` during root provisioning; the report SHA-256 is
+`47e9094e89ca828b8874b4f81ace67df6979b460b0a30f253b2234f56939660e`. It
+records cleanup and service removal. The first failure
+report did not identify the provisioner substage. The local follow-up adds
+stage-specific failure logging and raw Win32 status for the next native run.
+Wine does not verify Windows ownership or SCM semantics. Keep 2C
+`in_progress` and qualification `none` pending the native rerun and broader
+provider matrix.
 
 Hosted run `48997380258` on `94ed91e` (Windows Server 2025 build 26100;
 SCM artifact SHA-256 `eac0ce20edcc973cddc7193ba951160d149b09a456422624d2928666249e12d7`)
