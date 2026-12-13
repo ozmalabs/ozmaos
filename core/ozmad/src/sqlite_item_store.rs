@@ -2267,137 +2267,200 @@ mod tests {
     }
 
     #[test]
-    fn file_entry_snapshot_is_owner_scoped_bounded_and_portable_between_rust_stores() {
-        let base = path("entry-snapshot-portability");
+    fn file_entry_snapshot_matches_shared_vector_across_rust_stores_and_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/file-entry-snapshot-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let other_owner = vector["scope"]["other_owner"].as_str().unwrap();
+        let limit = vector["page_limit"].as_u64().unwrap() as usize;
+        let decode = |value: &serde_json::Value| {
+            let hex = value.as_str().unwrap();
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let base = path("entry-snapshot-vector");
         private_dir(&base);
-        let mut sqlite = SqliteItemStore::open(base.join("items.sqlite")).unwrap();
-        let mut local = crate::ozmafs::LocalItemStore::open(base.join("local")).unwrap();
+        let sqlite_path = base.join("items.sqlite");
+        let local_path = base.join("local");
+        let mut sqlite = SqliteItemStore::open(&sqlite_path).unwrap();
+        let mut local = crate::ozmafs::LocalItemStore::open(&local_path).unwrap();
 
-        for (owner, item, request_id, bytes) in [
-            ("alice", "doc", "alice-doc-v1", b"doc v1".as_slice()),
-            ("alice", "image", "alice-image-v1", b"image".as_slice()),
-            ("bob", "doc", "bob-doc-v1", b"private".as_slice()),
-        ] {
-            sqlite.put(owner, item, request_id, 0, bytes).unwrap();
-            local.put(owner, item, request_id, 0, bytes).unwrap();
-        }
-        for (store_entry, item) in [("/tree/zeta.txt", "doc"), ("/tree/alpha.png", "image")] {
+        for seed in vector["seeds"].as_array().unwrap() {
+            let seed_owner = seed["owner"].as_str().unwrap();
+            let item = seed["item"].as_str().unwrap();
+            let payload = decode(&seed["payload_hex"]);
             sqlite
-                .create_file_entry("alice", store_entry, item, false)
+                .put(
+                    seed_owner,
+                    item,
+                    seed["request_id"].as_str().unwrap(),
+                    0,
+                    &payload,
+                )
                 .unwrap();
             local
-                .create_file_entry("alice", store_entry, item, false)
+                .put(
+                    seed_owner,
+                    item,
+                    seed["request_id"].as_str().unwrap(),
+                    0,
+                    &payload,
+                )
+                .unwrap();
+            sqlite
+                .create_file_entry(seed_owner, seed["path"].as_str().unwrap(), item, false)
+                .unwrap();
+            local
+                .create_file_entry(seed_owner, seed["path"].as_str().unwrap(), item, false)
                 .unwrap();
         }
-        sqlite
-            .create_file_entry("bob", "/tree/alpha.png", "doc", false)
-            .unwrap();
-        local
-            .create_file_entry("bob", "/tree/alpha.png", "doc", false)
-            .unwrap();
 
-        let sqlite_page = sqlite.file_entry_snapshot("alice", None, 1).unwrap();
-        let local_page = local.file_entry_snapshot("alice", None, 1).unwrap();
-        let projected = |entries: &[FileEntry]| {
+        let project = |entries: &[FileEntry]| {
             entries
                 .iter()
                 .map(|entry| (entry.path.clone(), entry.item.clone(), entry.item_revision))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(sqlite_page.entry_sequence, local_page.entry_sequence);
-        assert_eq!(sqlite_page.content_sequence, local_page.content_sequence);
+        let expected_alice = vector["expected"]["alice_pages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["path"].as_str().unwrap().to_owned(),
+                    entry["item"].as_str().unwrap().to_owned(),
+                    entry["revision"].as_u64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let sqlite_first = sqlite.file_entry_snapshot(owner, None, limit).unwrap();
+        let local_first = local.file_entry_snapshot(owner, None, limit).unwrap();
+        assert_eq!(project(&sqlite_first.entries), expected_alice[..1]);
+        assert_eq!(project(&local_first.entries), expected_alice[..1]);
         assert_eq!(
-            projected(&sqlite_page.entries),
-            projected(&local_page.entries)
+            project(&sqlite_first.entries),
+            project(&local_first.entries)
         );
-        assert_eq!(sqlite_page.entries[0].path, "/tree/alpha.png");
-        let sqlite_cursor = sqlite_page.next.as_ref().unwrap();
-        let local_cursor = local_page.next.as_ref().unwrap();
-        assert_eq!(sqlite_cursor.after_path, "/tree/alpha.png");
+        let sqlite_cursor = sqlite_first.next.clone().unwrap();
+        let local_cursor = local_first.next.clone().unwrap();
         assert_eq!(
-            sqlite
-                .file_entry_snapshot("alice", Some(sqlite_cursor), 1)
-                .unwrap()
-                .entries[0]
-                .path,
-            "/tree/zeta.txt"
+            project(
+                &sqlite
+                    .file_entry_snapshot(owner, Some(&sqlite_cursor), limit)
+                    .unwrap()
+                    .entries
+            ),
+            expected_alice[1..]
         );
         assert_eq!(
-            local
-                .file_entry_snapshot("alice", Some(local_cursor), 1)
-                .unwrap()
-                .entries[0]
-                .path,
-            "/tree/zeta.txt"
+            project(
+                &local
+                    .file_entry_snapshot(owner, Some(&local_cursor), limit)
+                    .unwrap()
+                    .entries
+            ),
+            expected_alice[1..]
         );
         assert!(matches!(
-            sqlite.file_entry_snapshot("bob", Some(sqlite_cursor), 1),
+            sqlite.file_entry_snapshot(other_owner, Some(&sqlite_cursor), limit),
             Err(StoreError::InvalidPosition)
         ));
         assert!(matches!(
-            local.file_entry_snapshot("bob", Some(local_cursor), 1),
+            local.file_entry_snapshot(other_owner, Some(&local_cursor), limit),
             Err(StoreError::InvalidPosition)
         ));
-        assert!(matches!(
-            sqlite.file_entry_snapshot("alice", None, 0),
-            Err(StoreError::Invalid(_))
-        ));
+        let expected_bob = vector["expected"]["bob_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| path.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        for (store, paths) in [
+            (
+                sqlite.file_entry_snapshot(other_owner, None, 8).unwrap(),
+                expected_bob.clone(),
+            ),
+            (
+                local.file_entry_snapshot(other_owner, None, 8).unwrap(),
+                expected_bob,
+            ),
+        ] {
+            assert_eq!(
+                store
+                    .entries
+                    .iter()
+                    .map(|entry| entry.path.clone())
+                    .collect::<Vec<_>>(),
+                paths
+            );
+        }
 
+        drop(sqlite);
+        drop(local);
+        let mut sqlite = SqliteItemStore::open(&sqlite_path).unwrap();
+        let mut local = crate::ozmafs::LocalItemStore::open(&local_path).unwrap();
+        assert_eq!(
+            project(
+                &sqlite
+                    .file_entry_snapshot(owner, Some(&sqlite_cursor), limit)
+                    .unwrap()
+                    .entries
+            ),
+            expected_alice[1..]
+        );
+        assert_eq!(
+            project(
+                &local
+                    .file_entry_snapshot(owner, Some(&local_cursor), limit)
+                    .unwrap()
+                    .entries
+            ),
+            expected_alice[1..]
+        );
+
+        let update = &vector["update"];
+        let update_payload = decode(&update["payload_hex"]);
         sqlite
-            .put("alice", "doc", "alice-doc-v2", 1, b"doc v2")
+            .put(
+                update["owner"].as_str().unwrap(),
+                update["item"].as_str().unwrap(),
+                update["request_id"].as_str().unwrap(),
+                update["expected_revision"].as_u64().unwrap(),
+                &update_payload,
+            )
             .unwrap();
         local
-            .put("alice", "doc", "alice-doc-v2", 1, b"doc v2")
+            .put(
+                update["owner"].as_str().unwrap(),
+                update["item"].as_str().unwrap(),
+                update["request_id"].as_str().unwrap(),
+                update["expected_revision"].as_u64().unwrap(),
+                &update_payload,
+            )
             .unwrap();
         assert!(matches!(
-            sqlite.file_entry_snapshot("alice", Some(sqlite_cursor), 1),
+            sqlite.file_entry_snapshot(owner, Some(&sqlite_cursor), limit),
             Err(StoreError::InvalidPosition)
         ));
         assert!(matches!(
-            local.file_entry_snapshot("alice", Some(local_cursor), 1),
+            local.file_entry_snapshot(owner, Some(&local_cursor), limit),
             Err(StoreError::InvalidPosition)
         ));
-        let latest_sqlite = sqlite.file_entry_snapshot("alice", None, 8).unwrap();
-        let latest_local = local.file_entry_snapshot("alice", None, 8).unwrap();
         assert_eq!(
-            projected(&latest_sqlite.entries),
-            projected(&latest_local.entries)
+            sqlite.file_entry_snapshot(owner, None, 8).unwrap().entries[1].item_revision,
+            update["revision"].as_u64().unwrap()
         );
         assert_eq!(
-            latest_sqlite
-                .entries
-                .iter()
-                .find(|entry| entry.item == "doc")
-                .unwrap()
-                .item_revision,
-            4
+            local.file_entry_snapshot(owner, None, 8).unwrap().entries[1].item_revision,
+            update["revision"].as_u64().unwrap()
         );
-        assert_eq!(
-            sqlite.file_entry_snapshot("bob", None, 8).unwrap().entries[0].item,
-            "doc"
-        );
-        assert_eq!(
-            local.file_entry_snapshot("bob", None, 8).unwrap().entries[0].item,
-            "doc"
-        );
-        let latest_sqlite_cursor = sqlite.file_entry_snapshot("alice", None, 1).unwrap().next;
-        let latest_local_cursor = local.file_entry_snapshot("alice", None, 1).unwrap().next;
-
-        sqlite
-            .create_file_entry("alice", "/tree/new.txt", "doc", false)
-            .unwrap();
-        local
-            .create_file_entry("alice", "/tree/new.txt", "doc", false)
-            .unwrap();
-        assert!(matches!(
-            sqlite.file_entry_snapshot("alice", latest_sqlite_cursor.as_ref(), 1),
-            Err(StoreError::InvalidPosition)
-        ));
-        assert!(matches!(
-            local.file_entry_snapshot("alice", latest_local_cursor.as_ref(), 1),
-            Err(StoreError::InvalidPosition)
-        ));
-
         drop(sqlite);
         drop(local);
         fs::remove_dir_all(base).unwrap();

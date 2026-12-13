@@ -1,0 +1,46 @@
+{
+  "vector_version": 1,
+  "scope": {
+    "owner": "alice",
+    "other_owner": "bob"
+  },
+  "page_limit": 1,
+  "seeds": [
+    {
+      "owner": "alice",
+      "path": "/tree/zeta.txt",
+      "item": "doc",
+      "request_id": "seed-doc",
+      "payload_hex": "646f63207631"
+    },
+    {
+      "owner": "alice",
+      "path": "/tree/alpha.png",
+      "item": "image",
+      "request_id": "seed-image",
+      "payload_hex": "696d616765"
+    },
+    {
+      "owner": "bob",
+      "path": "/tree/private.txt",
+      "item": "secret",
+      "request_id": "seed-secret",
+      "payload_hex": "70726976617465"
+    }
+  ],
+  "expected": {
+    "alice_pages": [
+      { "path": "/tree/alpha.png", "item": "image", "revision": 2 },
+      { "path": "/tree/zeta.txt", "item": "doc", "revision": 1 }
+    ],
+    "bob_paths": ["/tree/private.txt"]
+  },
+  "update": {
+    "owner": "alice",
+    "item": "doc",
+    "request_id": "update-doc",
+    "expected_revision": 1,
+    "payload_hex": "646f63207632",
+    "revision": 4
+  }
+}

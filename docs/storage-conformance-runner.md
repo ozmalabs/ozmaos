@@ -51,3 +51,15 @@ the shared vector compares the common observable head and bytes.
 The FS3 index checks use a local in-memory projection over `LocalItemStore`;
 they do not establish broker authorization, independent leakage resistance,
 persistent index behavior, or cross-provider equivalence.
+
+The shared `file-entry-snapshot-v1.json` vector is also consumed by focused
+tests for Core `LocalItemStore`, Core `SqliteItemStore`, and the Windows host's
+`SqliteFileEntryReadProvider`. Those selectors are not run by this storage
+runner. Invoke the Windows provider selector under Wine with:
+
+```sh
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p ozmaos-windows-host --target x86_64-pc-windows-gnu --lib file_entry_snapshot_matches_shared_vector_after_reopen -- --nocapture
+```
+
+Wine results are simulated development evidence, not native Windows or SCM
+evidence.

@@ -33,6 +33,16 @@ results for its recorded environment. Test Windows 11 separately if it differs.
 | 2C.6 OzmaFS | Reopen durable owner-scoped items and file entries. Check paging, stale cursors, authorization changes and interruption during writes. |
 | 2C.7 Service | Install, start, restart, recover and remove the composed service. Verify authority and storage survive the declared restart model and run the full provider suite. |
 
+The current file-entry snapshot conformance increment adds the shared
+`file-entry-snapshot-v1.json` vector. Core `LocalItemStore`, Core
+`SqliteItemStore`, and Windows `SqliteFileEntryReadProvider` consume it to
+check owner isolation, canonical bounded paging, cursor scope rejection,
+cursor continuity across provider reopen, and invalidation after an item
+revision changes. The focused Windows GNU selector passes under Wine. This is
+provider-level development evidence only: it does not exercise the authorized
+SCM route, native Windows semantics, sidecar path races, interruption during
+file-entry writes, or the full 2C matrix; qualification remains `none`.
+
 Hosted run `49063536842` on `0cc904a` passed the baseline native SCM lifecycle
 and its report validator on Windows Server 2025 Datacenter build 26100. It
 covers Settings/OzmaFS writes and replay, workload Submit/Get/Stop, concurrent
@@ -1390,8 +1400,11 @@ regression commits settings and OzmaFS items through the bridge, drops the
 composition, reopens all stores, replays the exact request IDs, and reads both
 values. Focused provider and bridge cases pass under Wine. These are local
 development checks: the full native Windows provider matrix, the broader
-interruption matrix for file-entry writes, and the SQLite path-reopen race
-remain open. The SCM fixture now provisions a state directory writable by the
+interruption matrix for file-entry writes, and the SQLite WAL/SHM sidecar
+identity race against trusted directory writers remain open. The main database
+and its ancestors are pinned against rename while SQLite is open; sidecars are
+checked by path before and after initialization but are not held by identity.
+The SCM fixture now provisions a state directory writable by the
 service identity, then runs a
 real restricted workload that tries to create a WAL-like sidecar and rename an
 existing state sentinel. The report validator requires both operations to
@@ -1476,7 +1489,8 @@ PIDs 1992 and 2488 and item revisions 3 and 4. SCM report SHA-256 is
 is null and qualification is `none`. Earlier run `49151834405` on `9a94af3`
 also passed the orphaned-row reopen test in its host-boundary suite; its SCM
 artifact predates this service-route case. The full provider matrix,
-trusted-directory replacement race, and power-loss durability remain open.
+WAL/SHM sidecar identity race against trusted directory writers, and power-loss
+durability remain open.
 
 A follow-up local 2C.6 provider test fills the 4,096-receipt cap while retaining
 one real committed receipt. It requires an exact retry to replay at capacity,
@@ -1565,7 +1579,7 @@ but recovery setup reopened the service with only `CHANGE_CONFIG`. The handle
 now requests both rights. Windows cross-compilation and `scripts/preflight.sh`
 pass; hosted validation of this fix is pending. The test explicitly leaves the
 full provider suite, concurrency
-limits, power-loss durability, and the SQLite path-reopen race open. 2C.7 and
+limits, power-loss durability, and the WAL/SHM sidecar identity race open. 2C.7 and
 2C stay `in_progress` until the native workflow result is reviewed.
 
 Hosted run `48969791018` confirms the recovery-action access fix: service
