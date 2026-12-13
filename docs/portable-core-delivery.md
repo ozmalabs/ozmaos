@@ -149,8 +149,8 @@ drains authorized requests before workload shutdown. Workload Get/Submit/Stop
 dispatch through cloned per-session lifecycle factories; other Core operations
 retain serialized bridge dispatch. The service uses eight workers and a
 30-second exchange timeout. The signed Named Pipe test blocks Submit inside
-the Core provider and requires a second client's Get to finish within three
-seconds. Additional tests hold the sole worker at its cap and check that a
+the Core provider and requires separate Get and Stop clients to finish before
+the gate is released. Additional tests hold the sole worker at its cap and check that a
 queued Get completes after release, then request shutdown during a blocked
 Submit and verify the listener waits for the worker to drain. A fourth signed
 bridge test uses identical concurrent Submit requests, holds the first receipt,

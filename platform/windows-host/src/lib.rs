@@ -5342,7 +5342,14 @@ mod sqlite_private_settings_tests {
             _request_id: &str,
             _request: &WorkloadStopRequest,
         ) -> Result<WorkloadMutationResponse, PipeBrokerFault> {
-            Err(PipeBrokerFault::Unavailable)
+            Ok(WorkloadMutationResponse {
+                disposition:
+                    ozmaos_core_runtime_services::WorkloadMutationDisposition::DesiredCommitted,
+                execution: ozmaos_core_runtime_services::WorkloadMutationExecution::Pending,
+                store_revision: 2,
+                workload_revision: 2,
+                replayed: false,
+            })
         }
     }
 
@@ -5582,17 +5589,33 @@ mod sqlite_private_settings_tests {
                 named_pipe_exchange(&get_pipe_name, 3, json!({"workload_id":"concurrent-get"}));
             let _ = get_tx.send(response);
         });
-        let get_result = get_rx.recv_timeout(Duration::from_secs(3));
+
+        let stop_pipe_name = pipe_name.clone();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let stop = thread::spawn(move || {
+            let response = named_pipe_exchange(
+                &stop_pipe_name,
+                4,
+                json!({
+                    "workload_id":"concurrent-stop",
+                    "expected_workload_revision":1
+                }),
+            );
+            let _ = stop_tx.send(response);
+        });
+        let get_result_before_release = get_rx.recv_timeout(Duration::from_secs(3)).ok();
+        let stop_result_before_release = stop_rx.recv_timeout(Duration::from_secs(3)).ok();
 
         // Always release Submit before joining, including the serialized-path
         // failure case, so the listener can drain its workers cleanly.
         gate.release();
         let submit_response = submit.join().unwrap();
         let get_thread_result = get.join();
+        let stop_thread_result = stop.join();
         shutting_down.store(true, std::sync::atomic::Ordering::Release);
         let accepted = server.join().unwrap();
 
-        assert_eq!(accepted, 2);
+        assert_eq!(accepted, 3);
         assert_eq!(
             submit_response["result"]["Ok"]["disposition"],
             "desired_committed"
@@ -5601,12 +5624,24 @@ mod sqlite_private_settings_tests {
             get_thread_result.is_ok(),
             "concurrent Get client panicked before receiving its response"
         );
-        let get_response = get_result
+        assert!(
+            stop_thread_result.is_ok(),
+            "concurrent Stop client panicked before receiving its response"
+        );
+        let get_response = get_result_before_release
             .expect("authorized Get must complete while Submit is blocked in its provider");
         assert_eq!(
             get_response["result"]["Ok"]["desired"]["id"],
             "concurrent-get"
         );
+        let stop_response = stop_result_before_release
+            .expect("authorized Stop must complete while Submit is blocked in its provider");
+        assert_eq!(
+            stop_response["result"]["Ok"]["disposition"],
+            "desired_committed"
+        );
+        assert_eq!(stop_response["result"]["Ok"]["execution"], "pending");
+        assert_eq!(stop_response["result"]["Ok"]["workload_revision"], 2);
     }
 
     #[test]
