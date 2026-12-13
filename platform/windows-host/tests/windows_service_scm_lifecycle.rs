@@ -11,6 +11,7 @@ use ozmaos_windows_host::{
     remove_service, stop_service, RestrictedWorkloadLaunchToken, SignedCatalogEntry,
     SignedCatalogPayload,
 };
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::ffi::{OsStr, OsString};
@@ -255,6 +256,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "service_account_acl_setup",
         "start_and_running",
         "pipe_settings_and_ozmafs_put",
+        "stale_peer_authorization",
         "workload_submit_running",
         "workload_overlap_lifecycle",
         "workload_recovery_lost_stop",
@@ -308,7 +310,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
             format!("{error}; service startup trace: {trace:?}; SCM status: {status}")
         })?;
-        let first_pid = wait_running(&fixture.service_name, None, Duration::from_secs(45))?;
+        let mut first_pid = wait_running(&fixture.service_name, None, Duration::from_secs(45))?;
         evidence.cases.insert(
             "start_and_running".into(),
             json!({"status":"passed","pid":first_pid}),
@@ -362,6 +364,16 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "ozma_fs_put_attempts":ozmafs_put_attempts
             }),
         );
+
+        set_stage(&mut evidence, "stale_peer_authorization");
+        let stale_peer_case = exercise_stale_peer_service_denial(fixture, first_pid)?;
+        first_pid = stale_peer_case["service_pid_after_catalog_restore"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or("stale-peer service report omitted the restored service PID")?;
+        evidence
+            .cases
+            .insert("stale_peer_authorization".into(), stale_peer_case);
 
         set_stage(&mut evidence, "pipe_windows_logs_append_quota_and_read");
         let log_append = json!({"stream":"stdout","payload":[111,107,49]});
@@ -2246,6 +2258,282 @@ fn pipe_request(pipe_name: &str, operation_name: &str, payload: Value) -> Result
         Some(error) => Err(format!("pipe operation {operation_name} failed: {error}")),
         None => Err("pipe response has no result".into()),
     }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct ScmSignedCatalogEnvelope {
+    format: u32,
+    payload: SignedCatalogPayload,
+    signature_hex: String,
+}
+
+fn exercise_stale_peer_service_denial(
+    fixture: &Fixture,
+    service_pid: u32,
+) -> Result<Value, String> {
+    let config: Value = serde_json::from_slice(
+        &fs::read(&fixture.config_path).map_err(|error| format!("read fixture config: {error}"))?,
+    )
+    .map_err(|error| format!("parse fixture config: {error}"))?;
+    let path_from_config = |section: &str, key: &str| -> Result<PathBuf, String> {
+        config[section][key]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("fixture config omitted {section}.{key}"))
+    };
+    let catalog_path = path_from_config("catalog", "path")?;
+    let settings_database = path_from_config("stores", "settings_database")?;
+    let ozmafs_database = path_from_config("stores", "ozmafs_database")?;
+    let original_catalog = fs::read(&catalog_path)
+        .map_err(|error| format!("read original signed catalog: {error}"))?;
+    let mut envelope: ScmSignedCatalogEnvelope = serde_json::from_slice(&original_catalog)
+        .map_err(|error| format!("parse original signed catalog: {error}"))?;
+    if envelope.format != 1 || envelope.payload.entries.len() != 1 {
+        return Err("unexpected SCM fixture signed catalog shape".into());
+    }
+    let current = current_peer()?;
+    let entry = &envelope.payload.entries[0];
+    if entry.process_id != current.pid
+        || entry.process_created_filetime != current.created
+        || !entry.executable_path.eq_ignore_ascii_case(&current.image)
+        || entry.token_user_sid_hex != hex(&current.sid)
+    {
+        return Err("original SCM fixture catalog does not bind the current test process".into());
+    }
+
+    let settings_payload = json!({
+        "key":"lifecycle/stale-peer-settings",
+        "value":"must-not-commit",
+        "expected_revision":0
+    });
+    let ozmafs_payload = json!({
+        "item":"lifecycle/stale-peer-ozmafs",
+        "bytes":[115,116,97,108,101],
+        "expected_revision":0
+    });
+    let settings_request_id = request_id_for("settings_put", &settings_payload)?;
+    let ozmafs_request_id = request_id_for("ozma_fs_put", &ozmafs_payload)?;
+    let settings_scope = ("org.ozma.scm-test", "org.ozma.scm-test.private");
+    let owner = "windows-scm-integration-owner";
+
+    let settings_before =
+        Connection::open_with_flags(&settings_database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("open Settings database for stale-peer baseline: {error}"))?;
+    let settings_baseline = query_settings_effects(
+        &settings_before,
+        settings_scope.0,
+        settings_scope.1,
+        "lifecycle/stale-peer-settings",
+        &settings_request_id,
+    )?;
+    drop(settings_before);
+    let ozmafs_before =
+        Connection::open_with_flags(&ozmafs_database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("open OzmaFS database for stale-peer baseline: {error}"))?;
+    let ozmafs_baseline = query_ozmafs_effects(
+        &ozmafs_before,
+        owner,
+        "lifecycle/stale-peer-ozmafs",
+        &ozmafs_request_id,
+    )?;
+    drop(ozmafs_before);
+    if settings_baseline != (None, false) || ozmafs_baseline != (None, false) {
+        return Err(format!(
+            "stale-peer fixture keys were not empty before denial: settings={settings_baseline:?}; ozmafs={ozmafs_baseline:?}"
+        ));
+    }
+
+    run_service_cli(fixture, "stop")?;
+    let original_created = envelope.payload.entries[0].process_created_filetime;
+    let stale_created = original_created
+        .checked_add(1)
+        .ok_or("SCM fixture process creation timestamp overflowed")?;
+    envelope.payload.revision = "native-scm-stale-peer-denial".into();
+    envelope.payload.entries[0].process_created_filetime = stale_created;
+    let signing_key = SigningKey::from_bytes(&[0x4a; 32]);
+    let canonical = serde_json::to_vec(&envelope.payload)
+        .map_err(|error| format!("serialize stale-peer catalog payload: {error}"))?;
+    envelope.signature_hex = hex(&signing_key.sign(&canonical).to_bytes());
+    let stale_catalog = serde_json::to_vec(&envelope)
+        .map_err(|error| format!("serialize stale-peer catalog envelope: {error}"))?;
+    fs::write(&catalog_path, &stale_catalog)
+        .map_err(|error| format!("write stale-peer signed catalog: {error}"))?;
+    let stale_catalog_sha256 = hex(&Sha256::digest(&stale_catalog));
+
+    run_service_cli(fixture, "start")?;
+    let stale_catalog_service_pid = wait_running(
+        &fixture.service_name,
+        Some(service_pid),
+        Duration::from_secs(45),
+    )?;
+    let settings_denial =
+        pipe_request(&fixture.pipe_name, "settings_put", settings_payload.clone())
+            .expect_err("the installed service must reject a stale signed peer before SettingsPut");
+    if !is_peer_authorization_transport_denial(&settings_denial) {
+        return Err(format!(
+            "stale signed peer SettingsPut did not fail at the pipe authorization boundary: {settings_denial}"
+        ));
+    }
+    let ozmafs_denial = pipe_request(&fixture.pipe_name, "ozma_fs_put", ozmafs_payload.clone())
+        .expect_err("the installed service must reject a stale signed peer before OzmaFsPut");
+    if !is_peer_authorization_transport_denial(&ozmafs_denial) {
+        return Err(format!(
+            "stale signed peer OzmaFsPut did not fail at the pipe authorization boundary: {ozmafs_denial}"
+        ));
+    }
+    let status_after_denial = query_status(&fixture.service_name)
+        .map_err(|error| format!("query SCM status after stale-peer denials: {error}"))?;
+    let service_running_after_denial = status_after_denial.current_state == ServiceState::Running
+        && status_after_denial.process_id == Some(stale_catalog_service_pid);
+    if !service_running_after_denial {
+        return Err(format!(
+            "service did not remain Running as PID {stale_catalog_service_pid} after stale-peer denials: {status_after_denial:?}"
+        ));
+    }
+
+    let settings_after_denial =
+        Connection::open_with_flags(&settings_database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("open Settings database after stale-peer denial: {error}"))?;
+    let settings_denied_effects = query_settings_effects(
+        &settings_after_denial,
+        settings_scope.0,
+        settings_scope.1,
+        "lifecycle/stale-peer-settings",
+        &settings_request_id,
+    )?;
+    drop(settings_after_denial);
+    let ozmafs_after_denial =
+        Connection::open_with_flags(&ozmafs_database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("open OzmaFS database after stale-peer denial: {error}"))?;
+    let ozmafs_denied_effects = query_ozmafs_effects(
+        &ozmafs_after_denial,
+        owner,
+        "lifecycle/stale-peer-ozmafs",
+        &ozmafs_request_id,
+    )?;
+    drop(ozmafs_after_denial);
+    if settings_denied_effects != (None, false) || ozmafs_denied_effects != (None, false) {
+        return Err(format!(
+            "stale signed peer caused provider effects: settings={settings_denied_effects:?}; ozmafs={ozmafs_denied_effects:?}"
+        ));
+    }
+
+    run_service_cli(fixture, "stop")?;
+    fs::write(&catalog_path, &original_catalog)
+        .map_err(|error| format!("restore original signed catalog: {error}"))?;
+    run_service_cli(fixture, "start")?;
+    let restored_catalog_service_pid = wait_running(
+        &fixture.service_name,
+        Some(stale_catalog_service_pid),
+        Duration::from_secs(45),
+    )?;
+    let settings_commit = pipe_request(&fixture.pipe_name, "settings_put", settings_payload)?;
+    let ozmafs_commit = pipe_request(&fixture.pipe_name, "ozma_fs_put", ozmafs_payload)?;
+    if settings_commit["revision"] != 1 || ozmafs_commit["revision"] != 1 {
+        return Err(format!(
+            "valid peer retries did not create first revisions after denial: settings={settings_commit}; ozmafs={ozmafs_commit}"
+        ));
+    }
+    let settings_after_retry =
+        Connection::open_with_flags(&settings_database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("open Settings database after authorized retry: {error}"))?;
+    let settings_retry_effects = query_settings_effects(
+        &settings_after_retry,
+        settings_scope.0,
+        settings_scope.1,
+        "lifecycle/stale-peer-settings",
+        &settings_request_id,
+    )?;
+    drop(settings_after_retry);
+    let ozmafs_after_retry =
+        Connection::open_with_flags(&ozmafs_database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| format!("open OzmaFS database after authorized retry: {error}"))?;
+    let ozmafs_retry_effects = query_ozmafs_effects(
+        &ozmafs_after_retry,
+        owner,
+        "lifecycle/stale-peer-ozmafs",
+        &ozmafs_request_id,
+    )?;
+    if settings_retry_effects != (Some(1), true) || ozmafs_retry_effects != (Some(1), true) {
+        return Err(format!(
+            "authorized retries did not create exactly one receipt and revision: settings={settings_retry_effects:?}; ozmafs={ozmafs_retry_effects:?}"
+        ));
+    }
+    Ok(json!({
+        "status":"passed",
+        "signature_verified_by_service_start":true,
+        "stale_catalog_sha256":stale_catalog_sha256,
+        "actual_process_id":current.pid,
+        "bound_process_id":envelope.payload.entries[0].process_id,
+        "bound_process_created_filetime":stale_created,
+        "actual_process_created_filetime":current.created,
+        "service_pid_before":service_pid,
+        "service_pid_with_stale_catalog":stale_catalog_service_pid,
+        "service_running_after_denial":service_running_after_denial,
+        "service_pid_after_catalog_restore":restored_catalog_service_pid,
+        "settings_denial":"pipe-authorization-rejected",
+        "ozmafs_denial":"pipe-authorization-rejected",
+        "settings_effects_after_denial":{"revision":settings_denied_effects.0,"receipt_present":settings_denied_effects.1},
+        "ozmafs_effects_after_denial":{"revision":ozmafs_denied_effects.0,"receipt_present":ozmafs_denied_effects.1},
+        "settings_effects_after_authorized_retry":{"revision":settings_retry_effects.0,"receipt_present":settings_retry_effects.1},
+        "ozmafs_effects_after_authorized_retry":{"revision":ozmafs_retry_effects.0,"receipt_present":ozmafs_retry_effects.1},
+        "settings_authorized_retry_revision":settings_commit["revision"],
+        "ozmafs_authorized_retry_revision":ozmafs_commit["revision"]
+    }))
+}
+
+fn query_settings_effects(
+    connection: &Connection,
+    app_id: &str,
+    namespace: &str,
+    key: &str,
+    request_id: &str,
+) -> Result<(Option<u64>, bool), String> {
+    let revision = connection
+        .query_row(
+            "SELECT revision FROM private_settings WHERE app_id=?1 AND namespace=?2 AND key=?3",
+            rusqlite::params![app_id, namespace, key],
+            |row| row.get::<_, u64>(0),
+        )
+        .optional()
+        .map_err(|error| format!("query Settings revision: {error}"))?;
+    let receipt_present = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM private_settings_receipts WHERE app_id=?1 AND namespace=?2 AND request_id=?3)",
+            rusqlite::params![app_id, namespace, request_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|error| format!("query Settings receipt: {error}"))?;
+    Ok((revision, receipt_present))
+}
+
+fn query_ozmafs_effects(
+    connection: &Connection,
+    owner: &str,
+    item: &str,
+    request_id: &str,
+) -> Result<(Option<u64>, bool), String> {
+    let revision = connection
+        .query_row(
+            "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
+            rusqlite::params![owner, item],
+            |row| row.get::<_, u64>(0),
+        )
+        .optional()
+        .map_err(|error| format!("query OzmaFS head revision: {error}"))?;
+    let receipt_present = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM receipts WHERE owner=?1 AND request_id=?2)",
+            rusqlite::params![owner, request_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|error| format!("query OzmaFS receipt: {error}"))?;
+    Ok((revision, receipt_present))
+}
+
+fn is_peer_authorization_transport_denial(error: &str) -> bool {
+    error.contains("request write failed:") || error.contains("response header read failed:")
 }
 
 fn pipe_request_with_workload_trace(

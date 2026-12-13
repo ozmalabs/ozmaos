@@ -46,6 +46,17 @@ failure for that hosted environment; 2C remains `in_progress` pending its full
 provider matrix, hard-crash named-job recovery, legacy migration coverage,
 other Windows editions, and remaining authority and durability claims.
 
+The SCM harness now includes a composed 2C.1 stale-peer case. It signs a
+catalog entry with the current process ID but a creation time one tick newer,
+restarts the installed service to load that catalog, and sends Settings and
+OzmaFS writes through its pipe. The harness requires both pipe requests to be
+rejected while the service remains Running, confirms no revisions or receipts
+were written, restores the valid signed catalog, and retries the same request
+IDs to require each first commit at revision 1. Report validation checks these
+conditions. Rust formatting, Windows GNU SCM harness compilation and all 50
+SCM report-validator tests pass locally. Native SCM execution is pending; keep
+2C `in_progress`.
+
 The current local hard-crash recovery increment persists a random named Job
 Object identity before resuming a workload and drains recorded jobs before
 startup ACE reconciliation or listener admission. The restricted workload

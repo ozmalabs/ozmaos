@@ -17,6 +17,7 @@ REQUIRED_CASES = {
     "service_account_acl_setup",
     "start_and_running",
     "pipe_settings_and_ozmafs_put",
+    "stale_peer_authorization",
     "pipe_windows_logs",
     "workload_submit_running",
     "workload_resource_limits",
@@ -427,6 +428,47 @@ def validate(report: Any) -> None:
         or overlap_stop.get("surviving_workload_observation") != "running"
     ):
         raise ValueError("workload_overlap_lifecycle must prove one workload stopped while the other remained running")
+    stale_peer = cases["stale_peer_authorization"]
+    stale_settings_denied = stale_peer.get("settings_effects_after_denial") if isinstance(stale_peer, dict) else None
+    stale_ozmafs_denied = stale_peer.get("ozmafs_effects_after_denial") if isinstance(stale_peer, dict) else None
+    stale_settings_retry = stale_peer.get("settings_effects_after_authorized_retry") if isinstance(stale_peer, dict) else None
+    stale_ozmafs_retry = stale_peer.get("ozmafs_effects_after_authorized_retry") if isinstance(stale_peer, dict) else None
+    stale_service_pids = (
+        [stale_peer.get(field) for field in (
+            "service_pid_before",
+            "service_pid_with_stale_catalog",
+            "service_pid_after_catalog_restore",
+        )]
+        if isinstance(stale_peer, dict)
+        else []
+    )
+    if (
+        not isinstance(stale_peer, dict)
+        or stale_peer.get("signature_verified_by_service_start") is not True
+        or not isinstance(stale_peer.get("stale_catalog_sha256"), str)
+        or not SHA256_RE.fullmatch(stale_peer["stale_catalog_sha256"])
+        or stale_peer["stale_catalog_sha256"] == report.get("catalog_sha256")
+        or type(stale_peer.get("actual_process_created_filetime")) is not int
+        or type(stale_peer.get("bound_process_created_filetime")) is not int
+        or type(stale_peer.get("actual_process_id")) is not int
+        or stale_peer.get("bound_process_id") != stale_peer.get("actual_process_id")
+        or stale_peer["bound_process_created_filetime"]
+        != stale_peer["actual_process_created_filetime"] + 1
+        or any(type(pid) is not int for pid in stale_service_pids)
+        or len(set(stale_service_pids)) != 3
+        or stale_peer.get("service_running_after_denial") is not True
+        or stale_peer.get("settings_denial") != "pipe-authorization-rejected"
+        or stale_peer.get("ozmafs_denial") != "pipe-authorization-rejected"
+        or stale_settings_denied != {"revision": None, "receipt_present": False}
+        or stale_ozmafs_denied != {"revision": None, "receipt_present": False}
+        or stale_settings_retry != {"revision": 1, "receipt_present": True}
+        or stale_ozmafs_retry != {"revision": 1, "receipt_present": True}
+        or stale_peer.get("settings_authorized_retry_revision") != 1
+        or stale_peer.get("ozmafs_authorized_retry_revision") != 1
+    ):
+        raise ValueError(
+            "stale_peer_authorization must prove a newly signed stale binding was loaded by the service, denied before both provider effects, then committed for the first time after restoring the valid binding"
+        )
     resource_limits = cases["workload_resource_limits"]
     if (
         not isinstance(resource_limits, dict)

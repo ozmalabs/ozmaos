@@ -83,6 +83,27 @@ CASES["workload_overlap_lifecycle"] = {
         "surviving_workload_observation": "running",
     },
 }
+CASES["stale_peer_authorization"] = {
+    "status": "passed",
+    "signature_verified_by_service_start": True,
+    "stale_catalog_sha256": "c" * 64,
+    "actual_process_created_filetime": 100,
+    "actual_process_id": 500,
+    "bound_process_id": 500,
+    "bound_process_created_filetime": 101,
+    "service_pid_before": 10,
+    "service_pid_with_stale_catalog": 11,
+    "service_running_after_denial": True,
+    "service_pid_after_catalog_restore": 12,
+    "settings_denial": "pipe-authorization-rejected",
+    "ozmafs_denial": "pipe-authorization-rejected",
+    "settings_effects_after_denial": {"revision": None, "receipt_present": False},
+    "ozmafs_effects_after_denial": {"revision": None, "receipt_present": False},
+    "settings_effects_after_authorized_retry": {"revision": 1, "receipt_present": True},
+    "ozmafs_effects_after_authorized_retry": {"revision": 1, "receipt_present": True},
+    "settings_authorized_retry_revision": 1,
+    "ozmafs_authorized_retry_revision": 1,
+}
 CASES["workload_resource_limits"] = {
     "status": "passed",
     "authorized_artifact_sha256": HASH,
@@ -410,6 +431,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             "install",
             "start_and_running",
             "pipe_settings_and_ozmafs_put",
+            "stale_peer_authorization",
             "restart_and_durable_replay",
             "workload_overlap_lifecycle",
             "crash_recovery",
@@ -432,6 +454,29 @@ class WindowsServiceReportTests(unittest.TestCase):
             "service_sid": "S-1-5-80-1",
         }
         VALIDATOR.validate(value)
+
+    def test_stale_peer_service_denial_requires_empty_provider_effects(self) -> None:
+        value = report()
+        value["cases"]["stale_peer_authorization"]["settings_effects_after_denial"] = {
+            "revision": 1,
+            "receipt_present": True,
+        }
+        with self.assertRaisesRegex(ValueError, "stale_peer_authorization must prove"):
+            VALIDATOR.validate(value)
+
+    def test_stale_peer_service_denial_requires_validly_signed_stale_binding(self) -> None:
+        value = report()
+        stale_case = value["cases"]["stale_peer_authorization"]
+        stale_case["signature_verified_by_service_start"] = False
+        stale_case["bound_process_created_filetime"] = 100
+        with self.assertRaisesRegex(ValueError, "stale_peer_authorization must prove"):
+            VALIDATOR.validate(value)
+
+    def test_stale_peer_service_denial_requires_service_to_remain_running(self) -> None:
+        value = report()
+        value["cases"]["stale_peer_authorization"]["service_running_after_denial"] = False
+        with self.assertRaisesRegex(ValueError, "stale_peer_authorization must prove"):
+            VALIDATOR.validate(value)
 
     def test_crash_recovery_requires_a_live_root_and_descendant(self) -> None:
         value = report()
