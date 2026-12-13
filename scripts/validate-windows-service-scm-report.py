@@ -451,7 +451,7 @@ def validate(report: Any) -> None:
             "job_memory_limit_bytes=67108864:active_process_limit=1:verified=true"
         )
         or resource_limits.get("process_limit_exit_marker") != "get:process-exit:code=0xe2000718"
-        or resource_limits.get("observed") != "stopped"
+        or resource_limits.get("observed") != "lost"
         or resource_limits.get("failure") != "process_exited"
         or resource_limits.get("error") != "ERROR_NOT_ENOUGH_QUOTA"
         or resource_limits.get("root_exited") is not True

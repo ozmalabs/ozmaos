@@ -5271,7 +5271,7 @@ fn observe_parts(
             let group = group.ok_or(BrokerFault::Uncertain)?;
             if job_active_processes(group.job.0)? == 0 {
                 Ok((
-                    WorkloadObservedPhase::Stopped,
+                    WorkloadObservedPhase::Lost,
                     Some(WorkloadFailureCode::ProcessExited),
                 ))
             } else {
@@ -13265,7 +13265,7 @@ mod tests {
     }
 
     #[test]
-    fn natural_process_tree_exit_is_observed() {
+    fn unexpected_natural_process_tree_exit_is_observed_as_lost() {
         // Wine currently fails to signal Job Object handles after the final
         // process exits. Native Windows CI runs this assertion without this
         // environment variable; Wine runs use it to skip only this assertion.
@@ -13293,7 +13293,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let observed = manager.get(&session, "exits").unwrap().observed;
-            if observed.phase == WorkloadObservedPhase::Stopped {
+            if observed.phase == WorkloadObservedPhase::Lost {
                 assert_eq!(observed.failure, Some(WorkloadFailureCode::ProcessExited));
                 break;
             }

@@ -392,4 +392,34 @@ mod tests {
             Err(BrokerFault::Unavailable)
         );
     }
+
+    #[test]
+    fn process_exit_is_valid_as_lost_and_rejected_as_stopped() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut valid = response("alpha");
+        valid.observed.phase = WorkloadObservedPhase::Lost;
+        valid.observed.applied_revision = None;
+        valid.observed.failure = Some(WorkloadFailureCode::ProcessExited);
+        let req = request(serde_json::json!({"workload_id":"alpha"}));
+        let mut handler = CoreWorkloadGetHandler::new(Provider {
+            calls: calls.clone(),
+            result: Ok(valid),
+        });
+        let value = handler.handle(&context(&req, true), &req).unwrap();
+        assert_eq!(value["observed"]["phase"], "lost");
+        assert_eq!(value["observed"]["failure"], "process_exited");
+
+        let mut invalid = response("alpha");
+        invalid.observed.phase = WorkloadObservedPhase::Stopped;
+        invalid.observed.applied_revision = None;
+        invalid.observed.failure = Some(WorkloadFailureCode::ProcessExited);
+        let mut handler = CoreWorkloadGetHandler::new(Provider {
+            calls,
+            result: Ok(invalid),
+        });
+        assert_eq!(
+            handler.handle(&context(&req, true), &req),
+            Err(BrokerFault::Unavailable)
+        );
+    }
 }

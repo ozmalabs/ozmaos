@@ -420,20 +420,21 @@ harness under a temporary standard account on Windows Server 2025 Datacenter
 build 26100, including those native enforcement tests. This is provider-level
 native development evidence. The current local revision adds the composed
 authorized route case: it temporarily changes only the signed fixture mapping
-to an active-process limit of one, checks Job Object policy readback on Submit,
-checks Job Object policy readback on Submit, tests the active-process cap, and
-restores the normal limit of two before shutdown coverage. Hosted run
-`49104444505` failed in this new case: the fixture waited for `Lost`, while the
-live manager reports natural process exit as `Stopped` with failure
-`process_exited`. The last successful Get still reported Running and later Gets
-returned `Unavailable`; the report did not retain SCM status or workload
-traces, so the cause of that later error and whether the cap denied the child
-remain unresolved. The fixture now expects `Stopped`/`process_exited` and adds
-those diagnostics on failure. A native rerun is required before claiming this
-composed case. The report validator suite passes 46/46; Windows GNU lifecycle
-and host test targets compile, and the service binary checks. Job memory limit
-is commit charge, not RSS or physical resident memory. Production launcher
-authority remains open, so 2C.5 is still in progress.
+to an active-process limit of one, checks the Job Object readback immediately
+after Submit, tests the cap, and restores the normal limit of two before
+shutdown coverage. Hosted run `49104444505` failed waiting for `Lost`; a
+diagnostic rerun (`49105530666`, report SHA-256
+`85fc6807807958f060c9b4d1086f548476f7eeaad655d57b10122dbe7e4e1cb3`) captured
+provider Get traces showing `Stopped`/`ProcessExited`, process exit
+`0xe2000718` (`ERROR_NOT_ENOUGH_QUOTA`), and `get:ready`. The shared Core
+WorkloadGet validator rejects failures paired with `Stopped`, so the route
+returned `Unavailable`. This confirms the cap denied child creation. The
+provider now reports an unexpected exit from an active job as `Lost` with
+`ProcessExited`, and the runtime-services contract test covers valid Lost and
+rejected Stopped-with-failure responses. A native rerun remains required to
+verify the corrected composed route and cleanup. Job memory limit is commit
+charge, not RSS or physical resident memory. Production launcher authority
+remains open, so 2C.5 is still in progress.
 
 The current 2C.5 launch-authority increment adds a configured `TrustedLaunchRoot`
 and fails closed when a registry has no root. It accepts only an unprivileged

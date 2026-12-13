@@ -85,7 +85,7 @@ CASES["workload_resource_limits"] = {
         "job_memory_limit_bytes=67108864:active_process_limit=1:verified=true"
     ),
     "process_limit_exit_marker": "get:process-exit:code=0xe2000718",
-    "observed": "stopped",
+    "observed": "lost",
     "failure": "process_exited",
     "error": "ERROR_NOT_ENOUGH_QUOTA",
     "root_exited": True,
@@ -327,7 +327,7 @@ class WindowsServiceReportTests(unittest.TestCase):
     def test_rejects_resource_limit_case_without_enforced_cap_or_cleanup(self) -> None:
         for field, bad_value in (
             ("process_limit_exit_marker", "get:process-exit:code=0x00000000"),
-            ("observed", "lost"),
+            ("observed", "stopped"),
             ("failure", None),
             ("root_exited", False),
             ("descendant_created", True),
