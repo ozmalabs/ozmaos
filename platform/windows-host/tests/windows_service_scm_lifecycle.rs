@@ -2338,7 +2338,10 @@ fn exercise_stale_peer_service_denial(
         &ozmafs_request_id,
     )?;
     drop(ozmafs_before);
-    if settings_baseline != (None, false) || ozmafs_baseline != (None, false) {
+    if settings_baseline != (None, false)
+        || ozmafs_baseline.item_revision.is_some()
+        || ozmafs_baseline.receipt_present
+    {
         return Err(format!(
             "stale-peer fixture keys were not empty before denial: settings={settings_baseline:?}; ozmafs={ozmafs_baseline:?}"
         ));
@@ -2413,7 +2416,12 @@ fn exercise_stale_peer_service_denial(
         &ozmafs_request_id,
     )?;
     drop(ozmafs_after_denial);
-    if settings_denied_effects != (None, false) || ozmafs_denied_effects != (None, false) {
+    if settings_denied_effects != (None, false)
+        || ozmafs_denied_effects.item_revision.is_some()
+        || ozmafs_denied_effects.receipt_present
+        || ozmafs_denied_effects.global_revision_count != ozmafs_baseline.global_revision_count
+        || ozmafs_denied_effects.global_revision_max != ozmafs_baseline.global_revision_max
+    {
         return Err(format!(
             "stale signed peer caused provider effects: settings={settings_denied_effects:?}; ozmafs={ozmafs_denied_effects:?}"
         ));
@@ -2455,7 +2463,21 @@ fn exercise_stale_peer_service_denial(
         "lifecycle/stale-peer-ozmafs",
         &ozmafs_request_id,
     )?;
-    if settings_retry_effects != (Some(1), true) || ozmafs_retry_effects != (Some(1), true) {
+    let ozmafs_global_revision_after_retry = ozmafs_retry_effects.global_revision_max;
+    let ozmafs_authorized_retry_revision = ozmafs_commit["revision"]
+        .as_u64()
+        .ok_or("authorized OzmaFS retry omitted its global revision ID")?;
+    let expected_ozmafs_global_revision = ozmafs_baseline
+        .global_revision_max
+        .checked_add(1)
+        .ok_or("OzmaFS global revision overflowed")?;
+    if settings_retry_effects != (Some(1), true)
+        || ozmafs_retry_effects.item_revision != Some(ozmafs_authorized_retry_revision)
+        || !ozmafs_retry_effects.receipt_present
+        || ozmafs_retry_effects.global_revision_count != ozmafs_baseline.global_revision_count + 1
+        || ozmafs_global_revision_after_retry != expected_ozmafs_global_revision
+        || ozmafs_authorized_retry_revision != expected_ozmafs_global_revision
+    {
         return Err(format!(
             "authorized retries did not create exactly one receipt and revision: settings={settings_retry_effects:?}; ozmafs={ozmafs_retry_effects:?}"
         ));
@@ -2475,11 +2497,15 @@ fn exercise_stale_peer_service_denial(
         "settings_denial":"pipe-authorization-rejected",
         "ozmafs_denial":"pipe-authorization-rejected",
         "settings_effects_after_denial":{"revision":settings_denied_effects.0,"receipt_present":settings_denied_effects.1},
-        "ozmafs_effects_after_denial":{"revision":ozmafs_denied_effects.0,"receipt_present":ozmafs_denied_effects.1},
+        "ozmafs_effects_after_denial":{"revision":ozmafs_denied_effects.item_revision,"receipt_present":ozmafs_denied_effects.receipt_present},
         "settings_effects_after_authorized_retry":{"revision":settings_retry_effects.0,"receipt_present":settings_retry_effects.1},
-        "ozmafs_effects_after_authorized_retry":{"revision":ozmafs_retry_effects.0,"receipt_present":ozmafs_retry_effects.1},
+        "ozmafs_effects_after_authorized_retry":{"revision":ozmafs_retry_effects.item_revision,"receipt_present":ozmafs_retry_effects.receipt_present},
+        "ozmafs_global_revisions_before_denial":{"count":ozmafs_baseline.global_revision_count,"max":ozmafs_baseline.global_revision_max},
+        "ozmafs_global_revisions_after_denial":{"count":ozmafs_denied_effects.global_revision_count,"max":ozmafs_denied_effects.global_revision_max},
+        "ozmafs_global_revisions_after_authorized_retry":{"count":ozmafs_retry_effects.global_revision_count,"max":ozmafs_global_revision_after_retry},
         "settings_authorized_retry_revision":settings_commit["revision"],
-        "ozmafs_authorized_retry_revision":ozmafs_commit["revision"]
+        "ozmafs_expected_item_revision":0,
+        "ozmafs_authorized_retry_global_revision":ozmafs_authorized_retry_revision
     }))
 }
 
@@ -2508,13 +2534,21 @@ fn query_settings_effects(
     Ok((revision, receipt_present))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct OzmafsEffectSnapshot {
+    item_revision: Option<u64>,
+    receipt_present: bool,
+    global_revision_count: u64,
+    global_revision_max: u64,
+}
+
 fn query_ozmafs_effects(
     connection: &Connection,
     owner: &str,
     item: &str,
     request_id: &str,
-) -> Result<(Option<u64>, bool), String> {
-    let revision = connection
+) -> Result<OzmafsEffectSnapshot, String> {
+    let item_revision = connection
         .query_row(
             "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
             rusqlite::params![owner, item],
@@ -2529,7 +2563,19 @@ fn query_ozmafs_effects(
             |row| row.get::<_, bool>(0),
         )
         .map_err(|error| format!("query OzmaFS receipt: {error}"))?;
-    Ok((revision, receipt_present))
+    let (global_revision_count, global_revision_max) = connection
+        .query_row(
+            "SELECT count(*), coalesce(max(revision),0) FROM revisions",
+            [],
+            |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+        )
+        .map_err(|error| format!("query OzmaFS global revision count and maximum: {error}"))?;
+    Ok(OzmafsEffectSnapshot {
+        item_revision,
+        receipt_present,
+        global_revision_count,
+        global_revision_max,
+    })
 }
 
 fn is_peer_authorization_transport_denial(error: &str) -> bool {

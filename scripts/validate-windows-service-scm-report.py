@@ -433,6 +433,9 @@ def validate(report: Any) -> None:
     stale_ozmafs_denied = stale_peer.get("ozmafs_effects_after_denial") if isinstance(stale_peer, dict) else None
     stale_settings_retry = stale_peer.get("settings_effects_after_authorized_retry") if isinstance(stale_peer, dict) else None
     stale_ozmafs_retry = stale_peer.get("ozmafs_effects_after_authorized_retry") if isinstance(stale_peer, dict) else None
+    ozmafs_global_before = stale_peer.get("ozmafs_global_revisions_before_denial") if isinstance(stale_peer, dict) else None
+    ozmafs_global_after_denial = stale_peer.get("ozmafs_global_revisions_after_denial") if isinstance(stale_peer, dict) else None
+    ozmafs_global_after_retry = stale_peer.get("ozmafs_global_revisions_after_authorized_retry") if isinstance(stale_peer, dict) else None
     stale_service_pids = (
         [stale_peer.get(field) for field in (
             "service_pid_before",
@@ -462,9 +465,21 @@ def validate(report: Any) -> None:
         or stale_settings_denied != {"revision": None, "receipt_present": False}
         or stale_ozmafs_denied != {"revision": None, "receipt_present": False}
         or stale_settings_retry != {"revision": 1, "receipt_present": True}
-        or stale_ozmafs_retry != {"revision": 1, "receipt_present": True}
+        or not isinstance(ozmafs_global_before, dict)
+        or any(type(ozmafs_global_before.get(field)) is not int for field in ("count", "max"))
+        or not isinstance(ozmafs_global_after_denial, dict)
+        or ozmafs_global_after_denial != ozmafs_global_before
+        or not isinstance(ozmafs_global_after_retry, dict)
+        or type(ozmafs_global_after_retry.get("count")) is not int
+        or type(ozmafs_global_after_retry.get("max")) is not int
+        or ozmafs_global_after_retry["count"] != ozmafs_global_before["count"] + 1
+        or ozmafs_global_after_retry["max"] != ozmafs_global_before["max"] + 1
+        or stale_ozmafs_retry
+        != {"revision": ozmafs_global_after_retry.get("max"), "receipt_present": True}
         or stale_peer.get("settings_authorized_retry_revision") != 1
-        or stale_peer.get("ozmafs_authorized_retry_revision") != 1
+        or stale_peer.get("ozmafs_expected_item_revision") != 0
+        or stale_peer.get("ozmafs_authorized_retry_global_revision")
+        != ozmafs_global_after_retry.get("max")
     ):
         raise ValueError(
             "stale_peer_authorization must prove a newly signed stale binding was loaded by the service, denied before both provider effects, then committed for the first time after restoring the valid binding"

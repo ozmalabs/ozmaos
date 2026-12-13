@@ -100,9 +100,13 @@ CASES["stale_peer_authorization"] = {
     "settings_effects_after_denial": {"revision": None, "receipt_present": False},
     "ozmafs_effects_after_denial": {"revision": None, "receipt_present": False},
     "settings_effects_after_authorized_retry": {"revision": 1, "receipt_present": True},
-    "ozmafs_effects_after_authorized_retry": {"revision": 1, "receipt_present": True},
+    "ozmafs_effects_after_authorized_retry": {"revision": 2, "receipt_present": True},
+    "ozmafs_global_revisions_before_denial": {"count": 1, "max": 1},
+    "ozmafs_global_revisions_after_denial": {"count": 1, "max": 1},
+    "ozmafs_global_revisions_after_authorized_retry": {"count": 2, "max": 2},
     "settings_authorized_retry_revision": 1,
-    "ozmafs_authorized_retry_revision": 1,
+    "ozmafs_expected_item_revision": 0,
+    "ozmafs_authorized_retry_global_revision": 2,
 }
 CASES["workload_resource_limits"] = {
     "status": "passed",
@@ -475,6 +479,18 @@ class WindowsServiceReportTests(unittest.TestCase):
     def test_stale_peer_service_denial_requires_service_to_remain_running(self) -> None:
         value = report()
         value["cases"]["stale_peer_authorization"]["service_running_after_denial"] = False
+        with self.assertRaisesRegex(ValueError, "stale_peer_authorization must prove"):
+            VALIDATOR.validate(value)
+
+    def test_stale_peer_denial_requires_global_ozmafs_revisions_unchanged(self) -> None:
+        value = report()
+        value["cases"]["stale_peer_authorization"]["ozmafs_global_revisions_after_denial"]["count"] += 1
+        with self.assertRaisesRegex(ValueError, "stale_peer_authorization must prove"):
+            VALIDATOR.validate(value)
+
+    def test_stale_peer_authorized_retry_requires_one_global_ozmafs_revision(self) -> None:
+        value = report()
+        value["cases"]["stale_peer_authorization"]["ozmafs_global_revisions_after_authorized_retry"]["count"] += 1
         with self.assertRaisesRegex(ValueError, "stale_peer_authorization must prove"):
             VALIDATOR.validate(value)
 

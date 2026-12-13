@@ -3395,6 +3395,103 @@ mod sqlite_private_settings_tests {
         );
     }
 
+    #[test]
+    fn windows_ozmafs_revision_quota_is_terminal_and_receipt_replayable_after_reopen() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("revision-cap.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        {
+            let mut connection = provider.connection.lock().unwrap();
+            connection.execute_batch("PRAGMA query_only=OFF;").unwrap();
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            for revision in 1..=WINDOWS_OZMAFS_MAX_REVISIONS {
+                let item = format!("revision-item-{:04}", (revision - 1) / 4);
+                let payload = revision.to_be_bytes();
+                let digest = format!("{:x}", Sha256::digest(payload));
+                transaction
+                    .execute(
+                        "INSERT INTO revisions(revision,owner,item,digest,payload) VALUES(?1,'alice',?2,?3,?4)",
+                        params![revision, item, digest, payload.as_slice()],
+                    )
+                    .unwrap();
+                transaction
+                    .execute(
+                        "INSERT INTO heads(owner,item,revision) VALUES('alice',?1,?2) \
+                         ON CONFLICT(owner,item) DO UPDATE SET revision=excluded.revision",
+                        params![item, revision],
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+            connection.execute_batch("PRAGMA query_only=ON;").unwrap();
+        }
+
+        let item = "revision-item-0000";
+        let mut put = || provider.put("alice", item, "revision-cap-request", 4, b"over-limit");
+        let first = put().unwrap();
+        assert_eq!(first.outcome, ItemPutOutcome::QuotaExceeded);
+        assert_eq!(first.revision, None);
+        assert_eq!(put().unwrap(), first);
+        assert_eq!(provider.get("alice", item, None).unwrap().revision, 4);
+        {
+            let connection = provider.connection.lock().unwrap();
+            assert_eq!(
+                connection
+                    .query_row("SELECT count(*) FROM revisions", [], |row| row
+                        .get::<_, u64>(0))
+                    .unwrap(),
+                WINDOWS_OZMAFS_MAX_REVISIONS
+            );
+            assert_eq!(
+                connection
+                    .query_row(
+                        "SELECT revision FROM heads WHERE owner='alice' AND item=?1",
+                        [item],
+                        |row| row.get::<_, u64>(0),
+                    )
+                    .unwrap(),
+                4
+            );
+        }
+        drop(provider);
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .put("alice", item, "revision-cap-request", 4, b"over-limit")
+                .unwrap(),
+            first
+        );
+        assert_eq!(reopened.get("alice", item, None).unwrap().revision, 4);
+        let connection = reopened.connection.lock().unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM revisions", [], |row| row
+                    .get::<_, u64>(0))
+                .unwrap(),
+            WINDOWS_OZMAFS_MAX_REVISIONS
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT revision FROM heads WHERE owner='alice' AND item=?1",
+                    [item],
+                    |row| row.get::<_, u64>(0),
+                )
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT count(*) FROM receipts", [], |row| row
+                    .get::<_, u64>(0))
+                .unwrap(),
+            1
+        );
+    }
+
     fn spawn_signed_core_file_entry_server(
         pipe_name: String,
         authority: SignedCatalogSessionAuthority,
