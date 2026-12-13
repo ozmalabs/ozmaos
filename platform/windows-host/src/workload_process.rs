@@ -1787,6 +1787,14 @@ fn check_access_granted(
 ) -> Result<(), BrokerFault> {
     let outcome = access_check_outcome(descriptor, token, mapping, desired);
     if !outcome.api_succeeded || !outcome.allowed {
+        #[cfg(test)]
+        eprintln!(
+            "launch AccessCheck grant denied object={_context} desired={desired:#010x} api={} win32={} granted={:#010x} allowed={}",
+            outcome.api_succeeded,
+            outcome.error,
+            outcome.granted,
+            outcome.allowed
+        );
         return Err(BrokerFault::Denied);
     }
     Ok(())
@@ -3843,30 +3851,35 @@ fn persist_keeper_release_after_drain(
 fn verify_recovered_job_security(job: HANDLE, root: &TrustedLaunchRoot) -> Result<(), BrokerFault> {
     let token = root.workload_token.as_ref();
     let mut owner = null_mut();
+    let mut group = null_mut();
     let mut dacl = null_mut();
     let mut descriptor = null_mut();
     let status = unsafe {
         GetSecurityInfo(
             job,
             SE_KERNEL_OBJECT_TYPE,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
-            null_mut(),
+            &mut group,
             &mut dacl,
             null_mut(),
             &mut descriptor,
         )
     };
-    if status != 0 || descriptor.is_null() || owner.is_null() || dacl.is_null() {
+    if status != 0 || descriptor.is_null() || owner.is_null() || group.is_null() || dacl.is_null() {
         #[cfg(test)]
-        eprintln!("workload recovery stage=get_security_info status={status} descriptor_null={} owner_null={} dacl_null={}", descriptor.is_null(), owner.is_null(), dacl.is_null());
+        eprintln!("workload recovery stage=get_security_info status={status} descriptor_null={} owner_null={} group_null={} dacl_null={}", descriptor.is_null(), owner.is_null(), group.is_null(), dacl.is_null());
         if !descriptor.is_null() {
             unsafe { LocalFree(descriptor) };
         }
         return Err(BrokerFault::Unavailable);
     }
     let descriptor = LocalSecurityDescriptor(descriptor);
-    let owner_sid = copied_sid(owner)?;
+    let owner_sid = copied_sid(owner).map_err(|error| {
+        #[cfg(test)]
+        eprintln!("workload recovery stage=owner_sid_copy fault={error:?}");
+        error
+    })?;
     let process_sid = current_process_user_sid().map_err(|error| {
         #[cfg(test)]
         eprintln!("workload recovery stage=process_sid fault={error:?}");
@@ -3906,8 +3919,11 @@ fn verify_recovered_job_security(job: HANDLE, root: &TrustedLaunchRoot) -> Resul
         // Legacy/inherited-token roots do not have a separate workload token.
         // Prove that the current service identity owns the object and can
         // perform exactly the recovery operations instead of skipping checks.
-        let service = open_current_impersonation_token()?;
-        let service = duplicate_token_for_access_check(service.0)?;
+        let service = open_current_impersonation_token().map_err(|error| {
+            #[cfg(test)]
+            eprintln!("workload recovery stage=inherited_service_token fault={error:?}");
+            error
+        })?;
         check_access_granted(
             absolute.descriptor(),
             service.0,
@@ -6665,9 +6681,13 @@ fn keeper_release_event_name(job_name: &str) -> String {
 fn create_keeper_release_event(
     root: &TrustedLaunchRoot,
     job_name: &str,
+    observe: &mut impl FnMut(&str),
 ) -> Result<(String, OwnedHandle), BrokerFault> {
     let workload_token = root.workload_token.as_ref().ok_or(BrokerFault::Denied)?;
-    let service_sid = current_user_sid_string()?;
+    let service_sid = current_user_sid_string().map_err(|error| {
+        observe(&format!("keeper:release-event:service-sid:error:{error:?}"));
+        error
+    })?;
     let keeper_sid = workload_token.keeper_sid.to_string();
     let event_modify_and_wait = EVENT_MODIFY_STATE | JOB_OBJECT_SYNCHRONIZE_ACCESS;
     let sddl = format!(
@@ -6685,7 +6705,9 @@ fn create_keeper_release_event(
     } == 0
         || descriptor.is_null()
     {
-        return Err(last_error());
+        let error = unsafe { GetLastError() };
+        observe(&format!("keeper:release-event:sddl:error:win32={error}"));
+        return Err(map_win32_error(error));
     }
     let descriptor = LocalSecurityDescriptor(descriptor);
     let event_name = keeper_release_event_name(job_name);
@@ -6697,35 +6719,70 @@ fn create_keeper_release_event(
     unsafe { SetLastError(0) };
     let event = unsafe { CreateEventW(&attributes, 1, 0, wide_name.as_ptr()) };
     if event.is_null() {
-        return Err(last_error());
+        let error = unsafe { GetLastError() };
+        observe(&format!("keeper:release-event:create:error:win32={error}"));
+        return Err(map_win32_error(error));
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         unsafe { CloseHandle(event) };
+        observe("keeper:release-event:create:error=name-collision");
         return Err(BrokerFault::Denied);
     }
     let event = OwnedHandle(event);
-    let absolute = absolute_security_descriptor(descriptor.0, "job keeper release event")?;
+    let absolute = absolute_security_descriptor(descriptor.0, "job keeper release event").map_err(
+        |error| {
+            observe(&format!("keeper:release-event:descriptor:error:{error:?}"));
+            error
+        },
+    )?;
     let mapping = GENERIC_MAPPING {
         GenericRead: 0x0010_0000,
         GenericWrite: EVENT_MODIFY_STATE,
         GenericExecute: 0x0010_0000,
         GenericAll: 0x001f_0003,
     };
-    let keeper_access = duplicate_token_for_access_check(root.job_keeper_token()?.token.0)?;
+    let keeper_access = duplicate_token_for_access_check(
+        root.job_keeper_token()
+            .map_err(|error| {
+                observe(&format!(
+                    "keeper:release-event:keeper-token:error:{error:?}"
+                ));
+                error
+            })?
+            .token
+            .0,
+    )
+    .map_err(|error| {
+        observe(&format!(
+            "keeper:release-event:duplicate-token:error:{error:?}"
+        ));
+        error
+    })?;
     check_access_granted(
         absolute.descriptor(),
         keeper_access.0,
         &mapping,
         JOB_OBJECT_SYNCHRONIZE_ACCESS,
         "job keeper release event wait access",
-    )?;
+    )
+    .map_err(|error| {
+        observe(&format!("keeper:release-event:wait-access:error:{error:?}"));
+        error
+    })?;
     check_access_denied(
         absolute.descriptor(),
         keeper_access.0,
         &mapping,
         EVENT_MODIFY_STATE,
         "job keeper release event modify access",
-    )?;
+    )
+    .map_err(|error| {
+        observe(&format!(
+            "keeper:release-event:modify-access:error:{error:?}"
+        ));
+        error
+    })?;
+    observe("keeper:release-event:ready");
     Ok((event_name, event))
 }
 
@@ -6792,18 +6849,45 @@ fn start_restricted_job_keeper(
     root: &TrustedLaunchRoot,
     job_name: &str,
     job: HANDLE,
+    observe: &mut impl FnMut(&str),
 ) -> Result<JobKeeper, BrokerFault> {
-    let keeper_token = root.job_keeper_token()?;
-    let (_release_name, release_event) = create_keeper_release_event(root, job_name)?;
+    observe("keeper:token:start");
+    let keeper_token = root.job_keeper_token().map_err(|error| {
+        observe(&format!("keeper:token:error:{error:?}"));
+        error
+    })?;
+    observe("keeper:token:ready");
+    let (_release_name, release_event) = create_keeper_release_event(root, job_name, observe)
+        .map_err(|error| {
+            observe(&format!("keeper:release-event:error:{error:?}"));
+            error
+        })?;
     let ready_event = unsafe { CreateEventW(null(), 1, 0, null()) };
     if ready_event.is_null() {
-        return Err(last_error());
+        let error = unsafe { GetLastError() };
+        observe(&format!("keeper:ready-event:error:win32={error}"));
+        return Err(map_win32_error(error));
     }
     let ready_event = OwnedHandle(ready_event);
-    let job_inheritable = duplicate_inheritable_handle(job, JOB_OBJECT_SYNCHRONIZE_ACCESS)?;
+    observe("keeper:handle-duplication:start");
+    let job_inheritable = duplicate_inheritable_handle(job, JOB_OBJECT_SYNCHRONIZE_ACCESS)
+        .map_err(|error| {
+            observe(&format!("keeper:job-handle-duplicate:error:{error:?}"));
+            error
+        })?;
     let release_inheritable =
-        duplicate_inheritable_handle(release_event.0, JOB_OBJECT_SYNCHRONIZE_ACCESS)?;
-    let ready_inheritable = duplicate_inheritable_handle(ready_event.0, EVENT_MODIFY_STATE)?;
+        duplicate_inheritable_handle(release_event.0, JOB_OBJECT_SYNCHRONIZE_ACCESS).map_err(
+            |error| {
+                observe(&format!("keeper:release-handle-duplicate:error:{error:?}"));
+                error
+            },
+        )?;
+    let ready_inheritable = duplicate_inheritable_handle(ready_event.0, EVENT_MODIFY_STATE)
+        .map_err(|error| {
+            observe(&format!("keeper:ready-handle-duplicate:error:{error:?}"));
+            error
+        })?;
+    observe("keeper:handle-duplication:ready:job=sync,release=sync,ready=modify");
     let handles = [
         job_inheritable.0,
         release_inheritable.0,
@@ -6815,12 +6899,19 @@ fn start_restricted_job_keeper(
     let initialized =
         unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attribute_bytes) };
     if initialized != 0 || attribute_bytes == 0 {
+        observe(&format!(
+            "keeper:attributes:size:error:success={}:bytes={attribute_bytes}:win32={}",
+            initialized != 0,
+            unsafe { GetLastError() }
+        ));
         return Err(BrokerFault::Unavailable);
     }
     let mut storage = vec![0usize; attribute_bytes.div_ceil(size_of::<usize>())];
     let list_ptr = storage.as_mut_ptr().cast::<core::ffi::c_void>();
     if unsafe { InitializeProcThreadAttributeList(list_ptr, 1, 0, &mut attribute_bytes) } == 0 {
-        return Err(last_error());
+        let error = unsafe { GetLastError() };
+        observe(&format!("keeper:attributes:init:error:win32={error}"));
+        return Err(map_win32_error(error));
     }
     let attributes = ProcThreadAttributeList(list_ptr);
     if unsafe {
@@ -6835,10 +6926,21 @@ fn start_restricted_job_keeper(
         )
     } == 0
     {
-        return Err(last_error());
+        let error = unsafe { GetLastError() };
+        observe(&format!(
+            "keeper:attributes:handle-list:error:win32={error}"
+        ));
+        return Err(map_win32_error(error));
     }
+    observe("keeper:attributes:handle-list:ready:count=3");
 
-    let executable = std::env::current_exe().map_err(|_| BrokerFault::Unavailable)?;
+    let executable = std::env::current_exe().map_err(|error| {
+        observe(&format!(
+            "keeper:executable:error:os={:?}",
+            error.raw_os_error()
+        ));
+        BrokerFault::Unavailable
+    })?;
     let args = [
         OsString::from("--job-keeper"),
         OsString::from((job_inheritable.0 as usize).to_string()),
@@ -6850,6 +6952,7 @@ fn start_restricted_job_keeper(
     startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
     startup.lpAttributeList = attributes.0;
     let mut information: PROCESS_INFORMATION = unsafe { zeroed() };
+    observe("keeper:create-process:start");
     if unsafe {
         CreateProcessAsUserW(
             keeper_token.token.0,
@@ -6871,29 +6974,40 @@ fn start_restricted_job_keeper(
         )
     } == 0
     {
-        return Err(last_error());
+        let error = unsafe { GetLastError() };
+        observe(&format!("keeper:create-process:error:win32={error}"));
+        return Err(map_win32_error(error));
     }
+    observe("keeper:create-process:ready");
     let process = OwnedHandle(information.hProcess);
     let _thread = OwnedHandle(information.hThread);
+    observe("keeper:token-readback:start");
     let mut helper_token = null_mut();
     if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut helper_token) } == 0
         || helper_token.is_null()
     {
+        let error = unsafe { GetLastError() };
+        observe(&format!("keeper:token-readback:error:win32={error}"));
         unsafe {
             TerminateProcess(process.0, 1);
             WaitForSingleObject(process.0, 10_000);
         }
-        return Err(last_error());
+        return Err(map_win32_error(error));
     }
+    observe("keeper:token-readback:ready");
     let helper_token = OwnedHandle(helper_token);
     let expected_keeper_sid = &root
         .workload_token
         .as_ref()
-        .ok_or(BrokerFault::Denied)?
+        .ok_or_else(|| {
+            observe("keeper:expected-sid:error=workload-token-missing");
+            BrokerFault::Denied
+        })?
         .keeper_sid;
     let has_expected_sid = match has_expected_keeper_sid(helper_token.0, expected_keeper_sid) {
         Ok(has_sid) => has_sid,
         Err(error) => {
+            observe(&format!("keeper:restricted-sids:error:{error:?}"));
             unsafe {
                 TerminateProcess(process.0, 1);
                 WaitForSingleObject(process.0, 10_000);
@@ -6901,22 +7015,43 @@ fn start_restricted_job_keeper(
             return Err(error);
         }
     };
-    if unsafe { IsTokenRestricted(helper_token.0) } == 0 || !has_expected_sid {
+    let helper_is_restricted = unsafe { IsTokenRestricted(helper_token.0) } != 0;
+    if !helper_is_restricted || !has_expected_sid {
+        observe(&format!(
+            "keeper:token-policy:error:restricted={helper_is_restricted}:expected-sid={has_expected_sid}"
+        ));
         unsafe {
             TerminateProcess(process.0, 1);
             WaitForSingleObject(process.0, 10_000);
         }
         return Err(BrokerFault::Denied);
     }
-    if unsafe { WaitForSingleObject(ready_event.0, 10_000) } != WAIT_OBJECT_0
-        || unsafe { WaitForSingleObject(process.0, 0) } != WAIT_TIMEOUT
-    {
+    let ready_wait = unsafe { WaitForSingleObject(ready_event.0, 10_000) };
+    if ready_wait != WAIT_OBJECT_0 {
+        let error = unsafe { GetLastError() };
+        observe(&format!(
+            "keeper:readiness:error:wait={ready_wait}:win32={error}"
+        ));
         unsafe {
             TerminateProcess(process.0, 1);
             WaitForSingleObject(process.0, 10_000);
         }
         return Err(BrokerFault::Unavailable);
     }
+    observe("keeper:readiness:ready");
+    let process_wait = unsafe { WaitForSingleObject(process.0, 0) };
+    if process_wait != WAIT_TIMEOUT {
+        let error = unsafe { GetLastError() };
+        observe(&format!(
+            "keeper:process-state:error:wait={process_wait}:win32={error}"
+        ));
+        unsafe {
+            TerminateProcess(process.0, 1);
+            WaitForSingleObject(process.0, 10_000);
+        }
+        return Err(BrokerFault::Unavailable);
+    }
+    observe("keeper:process-state:running");
     Ok(JobKeeper {
         _process: process,
         release_event,
@@ -6993,7 +7128,7 @@ fn create_contained_suspended(
     }
     observe("job:keeper:start");
     let keeper = if root.workload_token.is_some() {
-        match start_restricted_job_keeper(root, &job_name, job.0) {
+        match start_restricted_job_keeper(root, &job_name, job.0, observe) {
             Ok(keeper) => {
                 observe("job:keeper:ready");
                 Some(keeper)
@@ -10169,6 +10304,47 @@ mod tests {
         let flags = job_keeper_process_creation_flags();
         assert_ne!(flags & EXTENDED_STARTUPINFO_PRESENT, 0);
         assert_eq!(flags & CREATE_SUSPENDED, 0);
+    }
+
+    #[test]
+    fn inherited_recovery_impersonation_token_is_used_directly_for_access_check() {
+        let token = open_current_impersonation_token().unwrap();
+        let sid = current_user_sid_string().unwrap();
+        let sddl = format!("D:P(A;;0x{JOB_OBJECT_RECOVERY_ACCESS:08x};;;{sid})");
+        let wide = sddl.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let mut descriptor = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let descriptor = LocalSecurityDescriptor(descriptor);
+        let absolute =
+            absolute_security_descriptor(descriptor.0, "inherited recovery token regression")
+                .unwrap();
+        let _owner_group =
+            supply_missing_descriptor_owner_group_from_token(absolute.descriptor(), token.0)
+                .unwrap();
+        let mapping = GENERIC_MAPPING {
+            GenericRead: 0x0002_0004,
+            GenericWrite: 0x0002_000b,
+            GenericExecute: 0x0012_0000,
+            GenericAll: JOB_OBJECT_ALL_ACCESS_MASK,
+        };
+        check_access_granted(
+            absolute.descriptor(),
+            token.0,
+            &mapping,
+            JOB_OBJECT_RECOVERY_ACCESS,
+            "inherited recovery token regression",
+        )
+        .unwrap();
     }
 
     #[test]

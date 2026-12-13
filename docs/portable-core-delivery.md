@@ -179,6 +179,20 @@ advanced an 8-byte header offset in `u64` units, reading 64 bytes into a
 offset. The report validator failed because the baseline SCM report was not
 produced. Native rerun is required; 2C remains `in_progress`.
 
+Hosted run `49093486016` on `8505b73` passed the keeper restricted-SID parser
+cases, then failed the two retained-job reopen/replay tests with `Denied` in
+`verify_recovered_job_security`. A Wine reproduction confirmed the inherited
+service impersonation token was redundantly duplicated for `AccessCheck`, even
+though its handle lacked `TOKEN_DUPLICATE`; recovery now uses that token
+directly. Wine also showed `AccessCheck` needs owner, group, and DACL in the
+reopened Job Object descriptor; recovery now requests all three. The focused
+inherited-token AccessCheck regression and both retained-job reopen/replay
+tests pass under Wine. SCM WorkloadSubmit reached `job:keeper:start` but returned
+`Unavailable`; that run did not record the helper substage or Win32 error, so
+the cause remains open. The current increment adds bounded helper startup
+stages and inherited-handle/readiness evidence without changing privilege or
+access policy. 2C remains `in_progress`.
+
 The helper starts runnable as soon as Windows creates it, after receiving only
 the explicit job-wait, release-wait, and readiness-event handles. Its private
 command mode validates all three handle values and performs only the wait,
