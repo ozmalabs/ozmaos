@@ -400,10 +400,13 @@ The provider configures and queries these limits before creating the child,
 and fails closed on invalid policy, API failure, or readback mismatch. Native
 tests cover exact readback, active-process denial, memory pressure and CPU
 budget; only bounds and invalid-policy denial run under Wine because Wine lacks
-the CPU Job Object API. Windows GNU compilation and test-binary compilation
-pass locally; native enforcement results are pending hosted Windows CI. Job
-memory limit is commit charge, not RSS or physical resident memory. Production
-launcher authority remains open, so 2C.5 is still in progress.
+the CPU Job Object API. Hosted run `49101426276` passed the full host test
+harness under a temporary standard account on Windows Server 2025 Datacenter
+build 26100, including those native enforcement tests. This is provider-level
+native development evidence; the SCM workload fixture still needs to record
+the effective limit checks in its composed authorized route. Job memory limit
+is commit charge, not RSS or physical resident memory. Production launcher
+authority remains open, so 2C.5 is still in progress.
 
 The current 2C.5 launch-authority increment adds a configured `TrustedLaunchRoot`
 and fails closed when a registry has no root. It accepts only an unprivileged
