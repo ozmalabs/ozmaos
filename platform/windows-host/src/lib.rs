@@ -296,6 +296,7 @@ struct SignedCatalogEnvelope {
 pub struct SignedCatalogSessionAuthority {
     payload: SignedCatalogPayload,
     verifying_key: VerifyingKey,
+    log_backend_available: bool,
 }
 
 impl SignedCatalogSessionAuthority {
@@ -354,7 +355,15 @@ impl SignedCatalogSessionAuthority {
         Ok(Self {
             payload: envelope.payload,
             verifying_key,
+            log_backend_available: false,
         })
+    }
+
+    /// Enable log grants only after the service has selected and installed a
+    /// host-owned log backend. Strict service composition leaves this disabled.
+    pub fn with_log_backend_available(mut self, available: bool) -> Self {
+        self.log_backend_available = available;
+        self
     }
 
     pub fn verifying_key(&self) -> &VerifyingKey {
@@ -378,10 +387,55 @@ impl VerifiedCatalogSessionAuthority for SignedCatalogSessionAuthority {
         if matching_entries.next().is_some() {
             return Err(AuthorityDenied);
         }
+        let log_append_capability = entry
+            .granted_capabilities
+            .iter()
+            .any(|capability| capability == windows_logs::LOG_APPEND_CAPABILITY);
+        let log_read_capability = entry
+            .granted_capabilities
+            .iter()
+            .any(|capability| capability == windows_logs::LOG_READ_CAPABILITY);
+        let log_append_operation = entry.allowed_operations.contains(&20);
+        let log_read_operation = entry
+            .allowed_operations
+            .iter()
+            .any(|operation| matches!(operation, 21 | 22));
+        let has_log_grants = log_append_capability
+            || log_read_capability
+            || log_append_operation
+            || log_read_operation;
+        if log_append_capability != log_append_operation
+            || log_read_capability != log_read_operation
+            || (has_log_grants
+                && self.log_backend_available
+                && entry.context.session_log_limits.is_none())
+        {
+            return Err(AuthorityDenied);
+        }
+        let mut context = entry.context.clone();
+        if !self.log_backend_available {
+            context.session_log_limits = None;
+        }
         let session = AuthorizedWindowsSession {
-            context: entry.context.clone(),
-            granted_capabilities: entry.granted_capabilities.iter().cloned().collect(),
-            allowed_operations: entry.allowed_operations.iter().copied().collect(),
+            context,
+            granted_capabilities: entry
+                .granted_capabilities
+                .iter()
+                .filter(|capability| {
+                    self.log_backend_available
+                        || !matches!(
+                            capability.as_str(),
+                            windows_logs::LOG_APPEND_CAPABILITY | windows_logs::LOG_READ_CAPABILITY
+                        )
+                })
+                .cloned()
+                .collect(),
+            allowed_operations: entry
+                .allowed_operations
+                .iter()
+                .filter(|operation| self.log_backend_available || !matches!(operation, 20..=22))
+                .copied()
+                .collect(),
             allowed_workload_artifact_digests: entry
                 .allowed_workload_artifact_digests
                 .iter()
@@ -4395,6 +4449,77 @@ mod sqlite_private_settings_tests {
 
         assert_eq!(
             authority.authorize(&authenticated_current_peer()),
+            Err(AuthorityDenied)
+        );
+    }
+
+    #[test]
+    fn signed_catalog_without_log_backend_filters_optional_log_grants() {
+        let mut session = workload_lifecycle_session();
+        session.context.session_log_limits = Some(ozmaos_session_contracts::SessionLogLimits {
+            max_record_bytes: 8 * 1024,
+            max_records_per_minute: 100,
+            max_total_bytes_per_minute: 1024 * 1024,
+        });
+        session
+            .granted_capabilities
+            .insert(windows_logs::LOG_APPEND_CAPABILITY.to_owned());
+        session
+            .granted_capabilities
+            .insert(windows_logs::LOG_READ_CAPABILITY.to_owned());
+        session
+            .granted_capabilities
+            .insert(PRIVATE_SETTINGS_CAPABILITY.to_owned());
+        session.allowed_operations.extend([20, 21, 22]);
+        let entry = current_process_catalog_entry(session);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let peer = authenticated_current_peer();
+
+        let authorized_without_backend = authority.authorize(&peer).unwrap();
+        assert!(authorized_without_backend
+            .granted_capabilities
+            .contains(PRIVATE_SETTINGS_CAPABILITY));
+        assert!(!authorized_without_backend
+            .granted_capabilities
+            .contains(windows_logs::LOG_APPEND_CAPABILITY));
+        assert!(!authorized_without_backend
+            .granted_capabilities
+            .contains(windows_logs::LOG_READ_CAPABILITY));
+        assert!(!authorized_without_backend.allowed_operations.contains(&20));
+        assert!(!authorized_without_backend.allowed_operations.contains(&21));
+        assert!(!authorized_without_backend.allowed_operations.contains(&22));
+        assert_eq!(authorized_without_backend.context.session_log_limits, None);
+
+        let enabled_authority = authority.with_log_backend_available(true);
+        let authorized = enabled_authority.authorize(&peer).unwrap();
+        assert!(authorized
+            .granted_capabilities
+            .contains(windows_logs::LOG_APPEND_CAPABILITY));
+        assert!(authorized
+            .granted_capabilities
+            .contains(windows_logs::LOG_READ_CAPABILITY));
+        assert!(authorized.allowed_operations.contains(&20));
+        assert!(authorized.allowed_operations.contains(&21));
+        assert!(authorized.allowed_operations.contains(&22));
+
+        let mut mismatched_session = workload_lifecycle_session();
+        mismatched_session.context.session_log_limits =
+            Some(ozmaos_session_contracts::SessionLogLimits {
+                max_record_bytes: 8 * 1024,
+                max_records_per_minute: 100,
+                max_total_bytes_per_minute: 1024 * 1024,
+            });
+        mismatched_session
+            .granted_capabilities
+            .insert(windows_logs::LOG_APPEND_CAPABILITY.to_owned());
+        mismatched_session.allowed_operations.extend([21, 22]);
+        let mismatched_entry = current_process_catalog_entry(mismatched_session);
+        let (mismatched_authority, _catalog_directory) =
+            signed_test_catalog_authority(mismatched_entry);
+        assert_eq!(
+            mismatched_authority
+                .with_log_backend_available(true)
+                .authorize(&peer),
             Err(AuthorityDenied)
         );
     }

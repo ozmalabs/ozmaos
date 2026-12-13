@@ -337,6 +337,14 @@ struct CandidateLaunchProbeContext<'a> {
     desktop: HANDLE,
 }
 
+#[cfg(debug_assertions)]
+fn candidate_launch_probe_command_line(image: &PathBuf) -> Vec<u16> {
+    // The SCM fixture's default mode spawns a descendant. Keep the diagnostic
+    // probe to one process so it cannot leave that descendant in the workload
+    // Job Object after the probe root is terminated.
+    make_command_line(image, &[OsString::from("--child")])
+}
+
 /// Debug-only console ownership for the native SCM launch experiment. Service
 /// processes normally have no console; this keeps a newly allocated console
 /// attached through both the candidate control and production child creation.
@@ -6232,13 +6240,15 @@ fn create_contained_suspended(
             return Err(BrokerFault::Denied);
         }
         #[cfg(debug_assertions)]
+        let candidate_probe_command = candidate_launch_probe_command_line(&launch.image);
+        #[cfg(debug_assertions)]
         let candidate_launch_probe = boundary_probe.and_then(|_| {
             workload_environment
                 .as_ref()
                 .map(|environment| CandidateLaunchProbeContext {
                     job: job.0,
                     image: &image,
-                    command_line: &command,
+                    command_line: &candidate_probe_command,
                     directory: &directory,
                     startup: &startup,
                     environment,
@@ -12259,6 +12269,17 @@ mod tests {
         assert_eq!(
             String::from_utf16(&line[..line.len() - 1]).unwrap(),
             r#""C:\Program Files\worker.exe" "arg with spaces" "quote\\\"inside""#
+        );
+    }
+
+    #[test]
+    fn candidate_launch_probe_uses_fixture_child_mode() {
+        let line = candidate_launch_probe_command_line(&PathBuf::from(
+            r"C:\Program Files\workload-fixture.exe",
+        ));
+        assert_eq!(
+            String::from_utf16(&line[..line.len() - 1]).unwrap(),
+            r#""C:\Program Files\workload-fixture.exe" "--child""#
         );
     }
 

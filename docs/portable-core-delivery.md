@@ -101,6 +101,18 @@ to inherit the service's console. The local follow-up retains the explicit
 focused source regression passes. This is a stronger hypothesis than the
 environment change, but native SCM validation remains required.
 
+Hosted run `49081908501` on commit `3f93097` passed native host-boundary and
+service-configuration tests, install/start, Settings/OzmaFS, workload lifecycle
+and restart/replay. Hard-crash recovery stopped before service termination:
+the workload root exited `0xE2000718` because its descendant `CreateProcessW`
+returned Win32 1816 (`ERROR_NOT_ENOUGH_QUOTA`). The process snapshot found a
+fixture process left by the candidate-token diagnostic, not a direct child of
+the workload root. That diagnostic ran the fixture's normal descendant-spawn
+mode, terminated only its root, and left its child occupying one of the job's
+two active-process slots. The local fix makes the diagnostic use `--child`
+mode while preserving the production limit of two; its focused command
+regression passes. Native rerun remains required.
+
 The first native rerun, hosted run `49068930028`, failed before workload
 launch: the service runs as `NT AUTHORITY\\LocalService` and Windows rejected
 SYSTEM as the Job Object owner with Win32 1307. The descriptor now assigns

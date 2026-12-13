@@ -850,6 +850,17 @@ argument and copied Unicode environment while omitting that flag. Its focused
 source regression passes; native SCM must confirm the console inheritance
 hypothesis. Keep 2C `in_progress`.
 
+Hosted run `49081908501` then passed the other native workload lifecycle and
+restart/replay cases but failed the hard-crash setup. The candidate-token
+diagnostic used the fixture's normal mode and left its descendant alive after
+terminating its root. That process occupied one of the Job Object's two active
+process slots; the crash-test root then failed to create its own child with
+Win32 1816 (`ERROR_NOT_ENOUGH_QUOTA`). The candidate diagnostic now uses
+explicit `--child` mode, leaving the production process limit unchanged. A
+focused command regression passes; rerun native SCM and verify both an empty
+probe job and a live direct child before startup-drain assertions. Keep 2C
+`in_progress`.
+
 The Windows 2C.4 development increment adds an authenticated bridge route for
 log operations 20–22 (append, tail, export), with an injectable provider and an
 explicit `Unavailable` result when no provider is installed. Its bounded
@@ -864,9 +875,15 @@ receipts at 4,096, retention at 256 records per stream, and retained payloads
 at 16 MiB. Eight focused log tests pass under Wine; Windows GNU
 `cargo check --tests` passes. This is volatile development scaffolding; native
 Windows execution, durable storage, service configuration, and effective quota
-evidence remain open. `AppSessionContext` does not carry negotiated
-`max_log_bytes` or `max_records_per_minute`, so defaults are host policy
-(1 MiB and 100 records per minute), not manifest-specific enforcement.
+evidence remain open. Negotiated `SessionLogLimits` flow through
+`AppSessionContext` into append enforcement and are intersected with host
+ceilings. The strict service does not install a log backend, so signed-catalog
+authorization strips optional log capabilities, operations, and limits while
+preserving unrelated grants. Mismatched capability/operation pairs fail
+closed. The bridge still returns typed `Unavailable` when an injected valid
+log request is dispatched without a backend. The authority's backend
+availability switch is a future wiring seam only; native service log routing
+remains open.
 The focused log tests pass 8/8 under Wine. A full Wine Windows-host run had
 118 passed, 18 failed, and 5 ignored; failed workload probes include
 restricted-token and Job Object operations that Wine does not implement. This
