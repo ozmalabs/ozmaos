@@ -1925,9 +1925,13 @@ fn wait_workload_descendant(parent_pid: u32, timeout: Duration) -> Result<(u32, 
     loop {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            let snapshot_error = format!(
+                "CreateToolhelp32Snapshot failed: {}",
+                last_error("snapshot workload descendant processes")
+            );
             thread::sleep(Duration::from_millis(100));
             if Instant::now() >= deadline {
-                return Err(last_error("snapshot workload descendant processes"));
+                return Err(format!("{snapshot_error}; parent PID {parent_pid}"));
             }
             continue;
         }
@@ -1935,7 +1939,8 @@ fn wait_workload_descendant(parent_pid: u32, timeout: Duration) -> Result<(u32, 
         let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         let mut found = None;
-        if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+        let mut matches = Vec::new();
+        let snapshot_status = if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
             loop {
                 let name_end = entry
                     .szExeFile
@@ -1943,26 +1948,47 @@ fn wait_workload_descendant(parent_pid: u32, timeout: Duration) -> Result<(u32, 
                     .position(|unit| *unit == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..name_end]);
-                if entry.th32ParentProcessID == parent_pid
-                    && name.eq_ignore_ascii_case("workload-fixture.exe")
-                {
-                    let process = unsafe {
-                        OpenProcess(
-                            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                            0,
-                            entry.th32ProcessID,
-                        )
-                    };
-                    if !process.is_null() {
-                        found = Some((entry.th32ProcessID, Handle(process)));
-                        break;
+                if name.eq_ignore_ascii_case("workload-fixture.exe") {
+                    let direct_child = entry.th32ParentProcessID == parent_pid;
+                    if !direct_child {
+                        matches.push(format!(
+                            "candidate pid={} parent={} expected_parent={parent_pid} name={name} direct_child=false",
+                            entry.th32ProcessID, entry.th32ParentProcessID
+                        ));
+                    } else {
+                        // Waiting is the only operation needed after discovery.
+                        // PROCESS_QUERY_LIMITED_INFORMATION can be denied by the
+                        // restricted workload token's process DACL even when the
+                        // caller is allowed to wait on the process object.
+                        let process = unsafe { OpenProcess(SYNCHRONIZE, 0, entry.th32ProcessID) };
+                        if !process.is_null() {
+                            matches.push(format!(
+                                "pid={} parent={} name={name} OpenProcess(SYNCHRONIZE)=ok",
+                                entry.th32ProcessID, entry.th32ParentProcessID
+                            ));
+                            found = Some((entry.th32ProcessID, Handle(process)));
+                            break;
+                        } else {
+                            matches.push(format!(
+                                "pid={} parent={} name={name} OpenProcess(SYNCHRONIZE) failed: {}",
+                                entry.th32ProcessID,
+                                entry.th32ParentProcessID,
+                                last_error("open workload descendant for wait")
+                            ));
+                        }
                     }
                 }
                 if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
                     break;
                 }
             }
-        }
+            "process snapshot enumerated successfully".to_owned()
+        } else {
+            format!(
+                "Process32FirstW failed: {}",
+                last_error("enumerate workload descendant processes")
+            )
+        };
         if let Some(found) = found {
             return Ok(found);
         }
@@ -1971,7 +1997,7 @@ fn wait_workload_descendant(parent_pid: u32, timeout: Duration) -> Result<(u32, 
                 .map(|code| format!("0x{code:08x}"))
                 .unwrap_or_else(|| "unavailable".to_owned());
             return Err(format!(
-                "workload PID {parent_pid} did not create a live fixture descendant within {timeout:?}; root exit code={exit_code}"
+                "workload PID {parent_pid} did not expose a waitable live fixture descendant within {timeout:?}; root exit code={exit_code}; last_snapshot={snapshot_status}; matching_children={matches:?}"
             ));
         }
         thread::sleep(Duration::from_millis(100));

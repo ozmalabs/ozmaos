@@ -94,15 +94,21 @@ code if creation fails. Native rerun is pending.
 The Windows Core bridge now has an injectable development log provider for
 operations 20–22, with owner/app-scoped append, tail and digest-bound NDJSON
 export, exact append replay, bounded retention, per-minute record/byte quotas,
-and dropped-count reporting. Without an explicitly configured backend, these
-authorized routes return `Unavailable`; missing operation or capability grants
-are denied before provider effects. The in-memory backend is volatile and is
-not installed by the normal service composition. Its defaults are host policy
-(100 records/minute, 1 MiB/minute, 8 KiB/record), because
-`AppSessionContext` does not include negotiated manifest log limits. Windows
-GNU test compilation passes; the focused Wine log suite passes 5/5 and the full
-Wine host suite passes 133 tests with 5 ignored. Native Windows execution and
-durable provider evidence remain pending.
+and dropped-count reporting. Export returns NDJSON as a compact UTF-8 JSON
+string; the digest remains over the exact NDJSON bytes. Without an explicitly
+configured backend, these authorized routes return `Unavailable`; missing
+operation or capability grants are denied before provider effects. The
+in-memory backend is volatile and is not installed by the normal service
+composition. It caps app scopes and streams at 256 each, receipts at 4,096,
+retention at 256 records per stream, and retained payloads at 16 MiB. Its
+defaults are host policy (100 records/minute, 1 MiB/minute, 8 KiB/record),
+because `AppSessionContext` does not include negotiated manifest log limits.
+Windows GNU test compilation passes; the focused Wine log suite passes 8/8.
+The current full Wine Windows-host run had 118 passed, 18 failed, and 5
+ignored; failures cluster in restricted-token and Job Object workload tests,
+including Wine's unimplemented `NtQueryInformationToken` class 11. The focused
+log tests pass, but Wine does not establish those native workload semantics.
+Native Windows execution and durable provider evidence remain pending.
 
 Publish 2C.1–4 as a bounded portable-app result when proven. Keep 2C.5–7
 and existing gate requirements visible until full closure. Keep compact

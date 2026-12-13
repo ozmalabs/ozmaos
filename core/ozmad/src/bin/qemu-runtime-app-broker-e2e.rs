@@ -557,12 +557,10 @@ fn run_after_status() -> io::Result<()> {
     )?;
     let exported_bytes = log_export
         .get("ndjson")
-        .and_then(Value::as_array)
-        .ok_or_else(|| invalid("local log export omitted NDJSON bytes"))?
-        .iter()
-        .map(|byte| byte.as_u64().and_then(|value| u8::try_from(value).ok()))
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| invalid("local log export contained an invalid byte"))?;
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid("local log export omitted NDJSON text"))?
+        .as_bytes()
+        .to_vec();
     let exported_digest = hex(&Sha256::digest(&exported_bytes));
     if log_export.get("records").and_then(Value::as_u64) != Some(1)
         || log_export.get("sha256").and_then(Value::as_str) != Some(exported_digest.as_str())

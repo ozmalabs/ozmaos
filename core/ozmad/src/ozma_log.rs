@@ -84,7 +84,28 @@ pub struct LogExport {
     pub has_more: bool,
     pub records: usize,
     pub sha256: String,
+    #[serde(with = "ndjson_text")]
     pub ndjson: Vec<u8>,
+}
+
+mod ndjson_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let text = std::str::from_utf8(bytes).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(text)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        Ok(text.into_bytes())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

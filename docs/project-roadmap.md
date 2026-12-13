@@ -797,14 +797,21 @@ in-memory backend scopes by authenticated owner and app instance, hashes the
 caller-selected stream under that scope, supports exact append replay, enforces
 an 8 KiB record cap plus host-configured per-minute byte and record limits,
 retains bounded tails, exports digest-bound NDJSON, and reports dropped record
-and byte counts in tail/export responses. Five focused tests pass under Wine;
-Windows GNU `cargo check --tests` passes. This is volatile development
-scaffolding; native Windows execution, durable storage, service configuration,
-and effective quota evidence remain open. `AppSessionContext` does not carry
-negotiated `max_log_bytes` or `max_records_per_minute`, so defaults are host
-policy (1 MiB and 100 records per minute), not manifest-specific enforcement.
-The focused Wine log tests pass 5/5, and the full Wine Windows-host suite passes
-133 tests with 5 ignored.
+and byte counts in tail/export responses. NDJSON is encoded as a UTF-8 JSON
+string so one maximum-sized record remains readable inside the pipe's 64 KiB
+response envelope. The provider caps app scopes and streams at 256 each,
+receipts at 4,096, retention at 256 records per stream, and retained payloads
+at 16 MiB. Eight focused log tests pass under Wine; Windows GNU
+`cargo check --tests` passes. This is volatile development scaffolding; native
+Windows execution, durable storage, service configuration, and effective quota
+evidence remain open. `AppSessionContext` does not carry negotiated
+`max_log_bytes` or `max_records_per_minute`, so defaults are host policy
+(1 MiB and 100 records per minute), not manifest-specific enforcement.
+The focused log tests pass 8/8 under Wine. A full Wine Windows-host run had
+118 passed, 18 failed, and 5 ignored; failed workload probes include
+restricted-token and Job Object operations that Wine does not implement. This
+does not establish native Windows workload behavior; the hosted native rerun
+remains authoritative.
 Keep 2C `in_progress`.
 
 After 2C closes, resume the complete roadmap in priority order. Do not

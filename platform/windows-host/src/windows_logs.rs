@@ -17,7 +17,14 @@ pub const LOG_READ_CAPABILITY: &str = "org.ozma.log.read";
 const MAX_LOG_STREAM_BYTES: usize = 128;
 const MAX_LOG_RECORD_BYTES: usize = 8 * 1024;
 const MAX_LOG_PAGE: usize = 16;
-const MAX_LOG_RESPONSE_BYTES: usize = 32 * 1024;
+const MAX_LOG_RESPONSE_BYTES: usize = super::MAX_BROKER_FRAME_BYTES - 512;
+const MAX_LOG_APP_SCOPES: usize = 256;
+const MAX_LOG_STREAMS: usize = 256;
+const MAX_LOG_RECEIPTS: usize = 4096;
+const MAX_LOG_RETENTION_PER_STREAM: usize = 256;
+const MAX_LOG_BYTES_PER_MINUTE: usize = 1024 * 1024;
+const MAX_LOG_RECORDS_PER_MINUTE: usize = 100;
+const MAX_LOG_STORED_BYTES: usize = 16 * 1024 * 1024;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +72,7 @@ pub struct WindowsLogPage {
     pub entries: Vec<WindowsLogRecord>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowsLogExport {
     pub stream: String,
     pub first_available_sequence: u64,
@@ -77,7 +84,29 @@ pub struct WindowsLogExport {
     pub dropped_bytes: u64,
     pub records: usize,
     pub sha256: String,
+    #[serde(with = "ndjson_text")]
     pub ndjson: Vec<u8>,
+}
+
+mod ndjson_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let text = std::str::from_utf8(bytes).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(text)
+    }
+
+    #[allow(dead_code)] // The response is serialized by production code; round-trip tests use this too.
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        Ok(text.into_bytes())
+    }
 }
 
 /// Host-owned log backend. Implementations must scope all methods by owner,
@@ -190,6 +219,7 @@ pub struct MemoryWindowsLogBackend {
     receipts: BTreeMap<(StreamKey, String), StoredReceipt>,
     rate: BTreeMap<AppKey, VecDeque<RateEntry>>,
     dropped: BTreeMap<AppKey, DropCounts>,
+    stored_bytes: usize,
 }
 
 impl Default for MemoryWindowsLogBackend {
@@ -203,9 +233,11 @@ impl MemoryWindowsLogBackend {
         if limits.max_record_bytes == 0
             || limits.max_record_bytes > MAX_LOG_RECORD_BYTES
             || limits.max_bytes_per_minute == 0
+            || limits.max_bytes_per_minute > MAX_LOG_BYTES_PER_MINUTE
             || limits.max_records_per_minute == 0
+            || limits.max_records_per_minute > MAX_LOG_RECORDS_PER_MINUTE
             || limits.retention_per_stream == 0
-            || limits.retention_per_stream > 4096
+            || limits.retention_per_stream > MAX_LOG_RETENTION_PER_STREAM
         {
             return Err(PipeBrokerFault::InvalidRequest);
         }
@@ -215,7 +247,20 @@ impl MemoryWindowsLogBackend {
             receipts: BTreeMap::new(),
             rate: BTreeMap::new(),
             dropped: BTreeMap::new(),
+            stored_bytes: 0,
         })
+    }
+
+    fn ensure_app_scope(&mut self, app: &AppKey) -> Result<(), PipeBrokerFault> {
+        if self.rate.contains_key(app) {
+            return Ok(());
+        }
+        if self.rate.len() >= MAX_LOG_APP_SCOPES {
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        self.rate.insert(app.clone(), VecDeque::new());
+        self.dropped.insert(app.clone(), DropCounts::default());
+        Ok(())
     }
 
     fn mark_dropped(&mut self, app: &AppKey, bytes: usize) {
@@ -250,6 +295,7 @@ impl WindowsLogBackend for MemoryWindowsLogBackend {
         let app = AppKey(owner.to_owned(), app_instance.to_owned());
         let stream_key = StreamKey(owner.to_owned(), app_instance.to_owned(), stream.to_owned());
         let request_key = (stream_key.clone(), request_id.to_owned());
+        self.ensure_app_scope(&app)?;
         let digest: [u8; 32] = Sha256::digest(payload).into();
         let fingerprint = append_fingerprint(&stream_key, request_id, payload);
         if let Some(stored) = self.receipts.get(&request_key) {
@@ -264,13 +310,13 @@ impl WindowsLogBackend for MemoryWindowsLogBackend {
             self.mark_dropped(&app, payload.len());
             return Err(PipeBrokerFault::ResourceExhausted);
         }
-        if self.receipts.len() >= 4096 {
+        if self.receipts.len() >= MAX_LOG_RECEIPTS {
             self.mark_dropped(&app, payload.len());
             return Err(PipeBrokerFault::ResourceExhausted);
         }
         let now = Instant::now();
         self.prune_rate(&app, now);
-        let events = self.rate.entry(app.clone()).or_default();
+        let events = self.rate.get(&app).expect("scope registered above");
         let used_bytes: usize = events.iter().map(|entry| entry.bytes).sum();
         if events.len() >= self.limits.max_records_per_minute
             || used_bytes.saturating_add(payload.len()) > self.limits.max_bytes_per_minute
@@ -278,7 +324,32 @@ impl WindowsLogBackend for MemoryWindowsLogBackend {
             self.mark_dropped(&app, payload.len());
             return Err(PipeBrokerFault::ResourceExhausted);
         }
-        if !self.streams.contains_key(&stream_key) && self.streams.len() >= 256 {
+        if !self.streams.contains_key(&stream_key) && self.streams.len() >= MAX_LOG_STREAMS {
+            self.mark_dropped(&app, payload.len());
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        let evicted_bytes = self
+            .streams
+            .get(&stream_key)
+            .map(|state| {
+                let evict_count = state
+                    .records
+                    .len()
+                    .saturating_add(1)
+                    .saturating_sub(self.limits.retention_per_stream);
+                state
+                    .records
+                    .iter()
+                    .take(evict_count)
+                    .map(|record| record.payload.len())
+                    .sum::<usize>()
+            })
+            .unwrap_or(0);
+        let projected_stored_bytes = self
+            .stored_bytes
+            .saturating_sub(evicted_bytes)
+            .saturating_add(payload.len());
+        if projected_stored_bytes > MAX_LOG_STORED_BYTES {
             self.mark_dropped(&app, payload.len());
             return Err(PipeBrokerFault::ResourceExhausted);
         }
@@ -308,12 +379,13 @@ impl WindowsLogBackend for MemoryWindowsLogBackend {
             .map(|entry| entry.sequence)
             .unwrap_or(state.next_sequence);
         self.rate
-            .entry(app.clone())
-            .or_default()
+            .get_mut(&app)
+            .expect("scope registered above")
             .push_back(RateEntry {
                 at: now,
                 bytes: payload.len(),
             });
+        self.stored_bytes = projected_stored_bytes;
         let receipt = WindowsLogReceipt {
             sequence,
             digest: hex(&digest),
@@ -697,7 +769,7 @@ mod tests {
             json!({"stream":"stdout","after_sequence":0,"limit":4}),
         );
         let export = dispatch_windows_log(&session, &context, &export, &mut provider).unwrap();
-        let ndjson: Vec<u8> = serde_json::from_value(export["ndjson"].clone()).unwrap();
+        let ndjson = export["ndjson"].as_str().unwrap().as_bytes().to_vec();
         assert_eq!(export["records"], 1);
         assert_eq!(export["stream"], "stdout");
         let exported_record: Value = serde_json::from_slice(&ndjson[..ndjson.len() - 1]).unwrap();
@@ -794,6 +866,113 @@ mod tests {
         assert_eq!(page.first_available_sequence, 2);
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].sequence, 2);
+    }
+
+    #[test]
+    fn maximum_record_fits_tail_and_export_inside_full_pipe_envelope() {
+        let session = session(
+            &[APPEND_GRANT, TAIL_GRANT, EXPORT_GRANT],
+            &[LOG_APPEND_CAPABILITY, LOG_READ_CAPABILITY],
+        );
+        let mut provider = MemoryWindowsLogBackend::default();
+        let payload = vec![u8::MAX; MAX_LOG_RECORD_BYTES];
+        let (context, append) = request(
+            &session,
+            APPEND_GRANT,
+            &id(30),
+            json!({"stream":"max","payload":payload}),
+        );
+        dispatch_windows_log(&session, &context, &append, &mut provider).unwrap();
+
+        for (operation, request_id) in [(TAIL_GRANT, id(31)), (EXPORT_GRANT, id(32))] {
+            let (context, read) = request(
+                &session,
+                operation,
+                &request_id,
+                json!({"stream":"max","after_sequence":0,"limit":MAX_LOG_PAGE}),
+            );
+            let result = dispatch_windows_log(&session, &context, &read, &mut provider).unwrap();
+            let frame = super::super::encode_response_frame(&request_id, Ok(result)).unwrap();
+            let response_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+            assert!(response_len <= super::super::MAX_BROKER_FRAME_BYTES);
+            assert!(frame.len() <= super::super::MAX_BROKER_FRAME_BYTES + 4);
+        }
+    }
+
+    #[test]
+    fn app_scope_and_global_storage_caps_reject_without_growing_state() {
+        let mut backend = MemoryWindowsLogBackend::default();
+        for index in 0..MAX_LOG_APP_SCOPES {
+            let owner = format!("owner-{index}");
+            backend
+                .append(
+                    &owner,
+                    "app",
+                    "stream",
+                    &format!("{index:064x}"),
+                    &[index as u8],
+                )
+                .unwrap();
+        }
+        assert_eq!(backend.rate.len(), MAX_LOG_APP_SCOPES);
+        assert_eq!(backend.dropped.len(), MAX_LOG_APP_SCOPES);
+        assert_eq!(backend.streams.len(), MAX_LOG_STREAMS);
+        assert_eq!(backend.receipts.len(), MAX_LOG_APP_SCOPES);
+        assert_eq!(
+            backend.append("owner-over-cap", "app", "stream", &id(40), &[1]),
+            Err(PipeBrokerFault::ResourceExhausted)
+        );
+        assert_eq!(backend.rate.len(), MAX_LOG_APP_SCOPES);
+        assert_eq!(backend.dropped.len(), MAX_LOG_APP_SCOPES);
+        assert_eq!(backend.streams.len(), MAX_LOG_STREAMS);
+        assert_eq!(backend.receipts.len(), MAX_LOG_APP_SCOPES);
+
+        assert!(matches!(
+            MemoryWindowsLogBackend::new(WindowsLogLimits {
+                retention_per_stream: MAX_LOG_RETENTION_PER_STREAM + 1,
+                ..WindowsLogLimits::default()
+            }),
+            Err(PipeBrokerFault::InvalidRequest)
+        ));
+
+        let mut bytes_capped = MemoryWindowsLogBackend::default();
+        let app = AppKey("owner".into(), "app".into());
+        bytes_capped.ensure_app_scope(&app).unwrap();
+        bytes_capped.stored_bytes = MAX_LOG_STORED_BYTES;
+        assert_eq!(
+            bytes_capped.append("owner", "app", "stream", &id(41), &[1]),
+            Err(PipeBrokerFault::ResourceExhausted)
+        );
+        assert_eq!(bytes_capped.stored_bytes, MAX_LOG_STORED_BYTES);
+        assert!(bytes_capped.streams.is_empty());
+        assert!(bytes_capped.receipts.is_empty());
+    }
+
+    #[test]
+    fn ndjson_text_representation_and_deserialization_preserve_exact_bytes() {
+        let bytes = br#"{"sequence":1,"digest":"00","payload":[255]}"#
+            .iter()
+            .copied()
+            .chain([b'\n'])
+            .collect::<Vec<_>>();
+        let encoded = serde_json::to_value(WindowsLogExport {
+            stream: "s".into(),
+            first_available_sequence: 1,
+            latest_sequence: 1,
+            next_sequence: 1,
+            has_gap: false,
+            has_more: false,
+            dropped_records: 0,
+            dropped_bytes: 0,
+            records: 1,
+            sha256: hex(&Sha256::digest(&bytes)),
+            ndjson: bytes.clone(),
+        })
+        .unwrap();
+        assert!(encoded["ndjson"].is_string());
+        let decoded: WindowsLogExport = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(decoded.ndjson, bytes);
+        assert_eq!(decoded.sha256, hex(&Sha256::digest(&decoded.ndjson)));
     }
 
     struct CountingBackend(Arc<AtomicUsize>);

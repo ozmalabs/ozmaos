@@ -47,7 +47,7 @@ const MAX_BROKER_VIEW_PAGE: usize = 128;
 const MAX_BROKER_WARM_BYTES: u64 = MAX_BROKER_ITEM_BYTES as u64;
 const MAX_BROKER_LOG_RECORD_BYTES: usize = 8 * 1024;
 const MAX_BROKER_LOG_PAGE: usize = 16;
-const MAX_BROKER_LOG_RESPONSE_BYTES: usize = 8 * 1024;
+const MAX_BROKER_LOG_RESPONSE_BYTES: usize = crate::broker::MAX_FRAME_BYTES - 512;
 const MAX_BROKER_SESSION_EDIT_BYTES: usize = 16 * 1024;
 const MAX_BROKER_SESSION_PAGE: usize = 128;
 
@@ -1452,7 +1452,7 @@ where
                     let encoded =
                         serde_json::to_vec(&export).map_err(|_| BrokerFault::Unavailable)?;
                     if export.ndjson.len() <= MAX_BROKER_LOG_RESPONSE_BYTES
-                        && encoded.len() <= crate::broker::MAX_FRAME_BYTES / 2
+                        && encoded.len() <= crate::broker::MAX_FRAME_BYTES - 512
                     {
                         return serde_json::to_value(export).map_err(|_| BrokerFault::Unavailable);
                     }
@@ -1604,7 +1604,7 @@ fn log_page_fits(page: &crate::ozma_log::LogPage) -> bool {
         return false;
     }
     serde_json::to_vec(page)
-        .map(|bytes| bytes.len() <= crate::broker::MAX_FRAME_BYTES / 2)
+        .map(|bytes| bytes.len() <= crate::broker::MAX_FRAME_BYTES - 512)
         .unwrap_or(false)
 }
 
@@ -4496,20 +4496,19 @@ mod tests {
         let export = rpc(&mut sessions, &mut handler, &export);
         assert_eq!(export["result"]["Ok"]["records"], 1);
         let exported_bytes = export["result"]["Ok"]["ndjson"]
-            .as_array()
+            .as_str()
             .unwrap()
-            .iter()
-            .map(|byte| byte.as_u64().unwrap() as u8)
-            .collect::<Vec<_>>();
+            .as_bytes()
+            .to_vec();
         let exported_digest = hex_digest(&Sha256::digest(&exported_bytes));
         assert_eq!(
             export["result"]["Ok"]["sha256"], exported_digest,
             "export digest covers the exact returned NDJSON bytes"
         );
-        assert_eq!(
-            export["result"]["Ok"]["ndjson"].as_array().unwrap().last(),
-            Some(&json!(10))
-        );
+        assert!(export["result"]["Ok"]["ndjson"]
+            .as_str()
+            .unwrap()
+            .ends_with('\n'));
 
         drop(handler);
         let mut denied_handler = BrokerServices::<AppSessionContext, _, _>::new(
