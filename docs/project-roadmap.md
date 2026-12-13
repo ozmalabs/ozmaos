@@ -1778,7 +1778,11 @@ and report-validation jobs on Windows Server 2025 Datacenter build 26100. The
 SCM report SHA-256 is
 `cec323ad3e11690dc24309c5faef41aa532368b6dab1530c5250e285135d3a74`; failure is
 null and qualification is `none`. The workflow's Core job remains in progress.
-The full 2C provider matrix and other deferred qualifications remain open.
+The same SCM case passed again in native run `49168084258` on `044f24b`; its
+downloaded report validates locally with SHA-256
+`b420cfac41a336141b2f2c02a42d942a77901e220410744522c2c3d1c9f4bfaf`, failure
+null, qualification `none`. That workflow's Core job remains in progress. The
+full 2C provider matrix and other deferred qualifications remain open.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
 

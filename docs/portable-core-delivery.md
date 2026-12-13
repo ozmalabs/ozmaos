@@ -60,6 +60,12 @@ null and qualification is `none`. The full workflow's Core job remains in
 progress. This validates the authorized cursor invalidation on that runner; it
 does not close the full provider matrix or durability gates.
 
+The same SCM case passed again in native Windows run `49168084258` on commit
+`044f24b`. Its downloaded report validates locally, with SHA-256
+`b420cfac41a336141b2f2c02a42d942a77901e220410744522c2c3d1c9f4bfaf`; failure
+is null and qualification remains `none`. The run's Core job is still in
+progress.
+
 Hosted run `49063536842` on `0cc904a` passed the baseline native SCM lifecycle
 and its report validator on Windows Server 2025 Datacenter build 26100. It
 covers Settings/OzmaFS writes and replay, workload Submit/Get/Stop, concurrent
