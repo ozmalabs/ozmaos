@@ -4,7 +4,8 @@ $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $Out = Join-Path $Root 'target\core-dashboard-cli\windows-msvc'
 $Dashboard = Join-Path $Out 'ozma-dashboard.exe'
 $AuthenticatedBroker = Join-Path $Out 'authenticated-dashboard-pipe.exe'
-$Manifest = Join-Path $PSScriptRoot 'app-manifest.json'
+$Manifest = Join-Path $env:TEMP "ozmaos-dashboard-runtime-manifest-$([guid]::NewGuid().ToString('N')).json"
+$CompatibilityReport = Join-Path $env:TEMP "ozmaos-dashboard-compatibility-$([guid]::NewGuid().ToString('N')).json"
 $InvalidManifest = Join-Path $env:TEMP "ozmaos-dashboard-invalid-manifest-$([guid]::NewGuid().ToString('N')).json"
 $SettingsFile = Join-Path $env:TEMP "ozmaos-dashboard-settings-$([guid]::NewGuid().ToString('N')).json"
 $Pipe = "\\.\pipe\ozmaos-dashboard-$([guid]::NewGuid().ToString('N'))"
@@ -19,6 +20,16 @@ $PreserveDiagnostics = $false
 
 Set-Location $Root
 & (Join-Path $PSScriptRoot 'build-windows-native.ps1')
+if (-not $env:OZMA_SDK_ROOT) {
+  throw 'OZMA_SDK_ROOT must point to the exact pinned ozma-sdk checkout for manifest validation'
+}
+& python scripts/dashboard_portable_manifest.py `
+  --sdk-root $env:OZMA_SDK_ROOT `
+  --runtime-output $Manifest `
+  --report-output $CompatibilityReport `
+  --target-artifact "x86_64-windows-msvc=$Dashboard"
+if ($LASTEXITCODE -ne 0) { throw 'Pinned public Dashboard manifest validation failed' }
+$Compatibility = Get-Content -Raw -LiteralPath $CompatibilityReport | ConvertFrom-Json
 
 function Get-Sha256Hex([string]$Path) {
   return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
@@ -216,6 +227,13 @@ try {
       optional_unavailable = @('org.ozma.log.read')
       missing_required_denied_before_launch = $true
       manifest_sha256 = Get-Sha256Hex $Manifest
+      portable_manifest_sha256 = $Compatibility.manifest_sha256
+      deployment_envelope_sha256 = $Compatibility.deployment_envelope_sha256
+      package_digest = $Compatibility.package_digest
+      package_digest_scheme = $Compatibility.package_digest_scheme
+      package_digest_source_files = $Compatibility.package_digest_source_files
+      sdk_abi_input_sha256 = $Compatibility.sdk_abi_input_sha256
+      target_artifact_hashes = $Compatibility.target_artifact_hashes
       max_log_bytes = 1024
       max_setting_value_bytes = 4096
     }
@@ -365,4 +383,6 @@ finally {
   }
   Remove-Item -Force -ErrorAction SilentlyContinue $InvalidManifest
   Remove-Item -Force -ErrorAction SilentlyContinue $SettingsFile
+  Remove-Item -Force -ErrorAction SilentlyContinue $Manifest
+  Remove-Item -Force -ErrorAction SilentlyContinue $CompatibilityReport
 }

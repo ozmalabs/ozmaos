@@ -39,6 +39,11 @@ CASES["service_stop_workload_drain"] = {
     "process_signaled": True,
     "job_empty": True,
     "bridge_dropped_after_drain": True,
+    "owned_station_aces_removed": 2,
+    "owned_desktop_aces_removed": 2,
+    "dacl_readback_verified": True,
+    "baseline_acl_preserved": True,
+    "cleanup_before_bridge_drop": True,
 }
 CASES["window_object_lifecycle"] = {
     "status": "passed",
@@ -209,6 +214,12 @@ class WindowsServiceReportTests(unittest.TestCase):
     def test_rejects_service_stop_without_confirmed_job_drain(self) -> None:
         value = report()
         value["cases"]["service_stop_workload_drain"]["job_empty"] = False
+        with self.assertRaisesRegex(ValueError, "service_stop_workload_drain"):
+            VALIDATOR.validate(value)
+
+    def test_rejects_service_stop_without_owned_ace_readback_cleanup(self) -> None:
+        value = report()
+        value["cases"]["service_stop_workload_drain"]["baseline_acl_preserved"] = False
         with self.assertRaisesRegex(ValueError, "service_stop_workload_drain"):
             VALIDATOR.validate(value)
 

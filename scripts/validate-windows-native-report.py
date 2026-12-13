@@ -177,6 +177,18 @@ def validate(path: Path) -> None:
             "workload observation digest does not bind the launched app")
     require(re.fullmatch(r"[0-9a-f]{64}", capabilities.get("manifest_sha256", "")) is not None,
             "manifest_sha256 is missing or malformed")
+    for key in ("portable_manifest_sha256", "deployment_envelope_sha256", "sdk_abi_input_sha256"):
+        require(re.fullmatch(r"sha256:[0-9a-f]{64}", capabilities.get(key, "")) is not None,
+                f"{key} is missing or malformed")
+    require(capabilities.get("package_digest_scheme") == "ozma-core-dashboard-source-v1" and
+            re.fullmatch(r"sha256:[0-9a-f]{64}", capabilities.get("package_digest", "")) is not None and
+            capabilities.get("package_digest_source_files") == ["apps/core-dashboard-cli/dashboard.c"],
+            "scoped development source digest is missing or malformed")
+    target_hashes = capabilities.get("target_artifact_hashes", [])
+    require(isinstance(target_hashes, list) and len(target_hashes) == 1 and
+            target_hashes[0].get("platform_id") == "x86_64-windows-msvc" and
+            re.fullmatch(r"sha256:[0-9a-f]{64}", target_hashes[0].get("sha256", "")) is not None,
+            "exact Windows executable digest is missing")
     require(re.fullmatch(r"[0-9a-f]{64}", settings.get("state_sha256", "")) is not None,
             "settings state hash is missing or malformed")
 

@@ -433,8 +433,13 @@ def validate(report: Any) -> None:
         or service_drain.get("process_signaled") is not True
         or service_drain.get("job_empty") is not True
         or service_drain.get("bridge_dropped_after_drain") is not True
+        or service_drain.get("owned_station_aces_removed") != 2
+        or service_drain.get("owned_desktop_aces_removed") != 2
+        or service_drain.get("dacl_readback_verified") is not True
+        or service_drain.get("baseline_acl_preserved") is not True
+        or service_drain.get("cleanup_before_bridge_drop") is not True
     ):
-        raise ValueError("service_stop_workload_drain must prove a live job was empty before bridge drop")
+        raise ValueError("service_stop_workload_drain must prove owned station and desktop ACE cleanup after drain and before bridge drop")
     ace_recovery = cases["ace_journal_crash_recovery"]
     if not isinstance(ace_recovery, dict) or ace_recovery.get("status") != "passed":
         raise ValueError("ace_journal_crash_recovery must report passed")

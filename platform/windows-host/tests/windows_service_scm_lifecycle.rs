@@ -699,6 +699,22 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "service stop did not drain the active workload job: {shutdown_trace:?}"
             ));
         }
+        let station_cleanup = shutdown_trace.lines().any(|line| {
+            line.starts_with("shutdown:ace-cleanup:object:kind=window_station:")
+                && line.contains(":tracked=2:removed=2:readback=passed:baseline-preserved=true")
+        });
+        let desktop_cleanup = shutdown_trace.lines().any(|line| {
+            line.starts_with("shutdown:ace-cleanup:object:kind=desktop:")
+                && line.contains(":tracked=2:removed=2:readback=passed:baseline-preserved=true")
+        });
+        let cleanup_complete = shutdown_trace.contains(
+            "shutdown:ace-cleanup:complete:objects=2:aces=4:tracked-objects=2:tracked-aces=4:baseline-preserved=true",
+        );
+        if !station_cleanup || !desktop_cleanup || !cleanup_complete {
+            return Err(format!(
+                "service stop did not remove and verify only the current manager's station and desktop ACEs: {shutdown_trace:?}"
+            ));
+        }
         let runtime_trace = fs::read_to_string(fixture.root.join("state/workload.startup-trace"))
             .map_err(|error| format!("read service shutdown trace: {error}"))?;
         let runtime_shutdown_start = runtime_trace
@@ -722,7 +738,12 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "starting_active_processes":active_processes,
                 "process_signaled":true,
                 "job_empty":true,
-                "bridge_dropped_after_drain":true
+                "bridge_dropped_after_drain":true,
+                "owned_station_aces_removed":2,
+                "owned_desktop_aces_removed":2,
+                "dacl_readback_verified":true,
+                "baseline_acl_preserved":true,
+                "cleanup_before_bridge_drop":true
             }),
         );
         evidence.cases.insert("stop".into(), json!("passed"));

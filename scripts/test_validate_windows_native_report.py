@@ -38,6 +38,16 @@ def report() -> dict:
             "max_log_bytes": 1024,
             "max_setting_value_bytes": 4096,
             "manifest_sha256": HASH,
+            "portable_manifest_sha256": "sha256:" + HASH,
+            "deployment_envelope_sha256": "sha256:" + HASH,
+            "package_digest": "sha256:" + HASH,
+            "package_digest_scheme": "ozma-core-dashboard-source-v1",
+            "package_digest_source_files": ["apps/core-dashboard-cli/dashboard.c"],
+            "sdk_abi_input_sha256": "sha256:" + HASH,
+            "target_artifact_hashes": [{
+                "platform_id": "x86_64-windows-msvc",
+                "sha256": "sha256:" + HASH,
+            }],
         },
         "settings": {
             "result": "commit-reopen-and-exact-lost-reply-retry-passed",
@@ -174,6 +184,17 @@ class WindowsNativeReportTests(unittest.TestCase):
         value = report()
         value["process_storage_capability"]["arbitrary_paths_accepted"] = True
         with self.assertRaisesRegex(ValueError, "must remain unavailable"):
+            self.validate_report(value)
+
+    def test_rejects_missing_public_manifest_and_target_hashes(self) -> None:
+        value = report()
+        del value["capability_negotiation"]["portable_manifest_sha256"]
+        with self.assertRaisesRegex(ValueError, "portable_manifest_sha256"):
+            self.validate_report(value)
+
+        value = report()
+        value["capability_negotiation"]["target_artifact_hashes"] = []
+        with self.assertRaisesRegex(ValueError, "Windows executable digest"):
             self.validate_report(value)
 
     def test_requires_general_instance_continuity_to_remain_open(self) -> None:

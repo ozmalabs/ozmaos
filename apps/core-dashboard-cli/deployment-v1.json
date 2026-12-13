@@ -1,0 +1,50 @@
+{
+  "schema": "org.ozma.core-dashboard.deployment/1",
+  "app_id": "org.ozma.core-dashboard-cli",
+  "package_digest_scheme": "ozma-core-dashboard-source-v1",
+  "source_files": [
+    "apps/core-dashboard-cli/dashboard.c"
+  ],
+  "package_digest_canonicalization": "domain tag ozma-core-dashboard-source-v1 NUL; UTF-8 JSON with sorted keys and compact separators for the public manifest with package_digest omitted; then sorted source-file path, NUL, raw file bytes, NUL",
+  "source_digest_excludes": [
+    "SDK C ABI headers and Rust library source",
+    "Cargo dependency and workspace manifests",
+    "native build toolchain and executable artifacts",
+    "test fixtures and development documentation"
+  ],
+  "sdk_abi_input_files": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "sdk/c-abi/Cargo.toml",
+    "sdk/c-abi/include/ozmaos_sdk.h",
+    "sdk/c-abi/src/lib.rs",
+    "sdk/c-abi/src/named_pipe_protocol.rs",
+    "sdk/c-abi/src/windows_pipe_provider.rs",
+    "sdk/c-abi/src/unix_provider.rs"
+  ],
+  "target_artifact_hash_policy": {
+    "algorithm": "sha256",
+    "input": "exact executable bytes produced for each target",
+    "recorded_in": "per-build compatibility report; never substituted for the shared source package_digest",
+    "targets": [
+      "x86_64-linux-gnu",
+      "x86_64-windows-msvc"
+    ]
+  },
+  "ozmaos_runtime": {
+    "platform_id": "org.ozma.os.core",
+    "capability_mappings": {
+      "org.ozma.app.settings.private": "org.ozma.app.settings.private",
+      "org.ozma.app.logging.write": "org.ozma.log.append"
+    },
+    "additional_required_capabilities": [
+      "org.ozma.status.read"
+    ],
+    "additional_optional_capabilities": [
+      "org.ozma.log.read",
+      "org.ozma.workload.get"
+    ],
+    "max_log_bytes": 1024,
+    "qualification": "development-only; does not grant authority"
+  }
+}

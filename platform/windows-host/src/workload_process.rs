@@ -3096,8 +3096,111 @@ pub struct WindowsWorkloadProcessManager {
     journal: Option<Arc<Mutex<Connection>>>,
     journal_path: Option<PathBuf>,
     _open_lock: Option<Arc<std::fs::File>>,
+    current_ace_ownership: Arc<Mutex<CurrentManagerAceOwnership>>,
     #[cfg(test)]
     test_hooks: Arc<TestHooks>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum CurrentAceObjectKind {
+    WindowStation,
+    Desktop,
+}
+
+impl CurrentAceObjectKind {
+    fn from_journal_name(name: &str) -> Result<Self, BrokerFault> {
+        match name {
+            "window_station" => Ok(Self::WindowStation),
+            "desktop" => Ok(Self::Desktop),
+            _ => Err(BrokerFault::Denied),
+        }
+    }
+
+    fn as_journal_name(self) -> &'static str {
+        match self {
+            Self::WindowStation => "window_station",
+            Self::Desktop => "desktop",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct CurrentAceObjectKey {
+    object_kind: CurrentAceObjectKind,
+    parent_station_name: String,
+    object_name: String,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct CurrentAceTuple {
+    access_mask: u32,
+    trustee_sid: Vec<u8>,
+}
+
+struct TrackedCurrentAceObject {
+    // Keep the exact USER object alive so its name cannot be reused for a
+    // different object while this manager considers its newly journaled ACEs.
+    _handle: Arc<UserObjectHandle>,
+    // A desktop name is meaningful only within its parent station. Retain the
+    // station handle that was current when this desktop handle was opened.
+    _parent_station_handle: Option<Arc<UserObjectHandle>>,
+    newly_journaled_aces: BTreeSet<CurrentAceTuple>,
+}
+
+#[derive(Default)]
+struct CurrentManagerAceOwnership {
+    objects: BTreeMap<CurrentAceObjectKey, TrackedCurrentAceObject>,
+}
+
+impl CurrentManagerAceOwnership {
+    fn record_newly_journaled_ace(
+        &mut self,
+        key: CurrentAceObjectKey,
+        handle: Arc<UserObjectHandle>,
+        parent_station_handle: Option<Arc<UserObjectHandle>>,
+        tuple: CurrentAceTuple,
+    ) {
+        self.objects
+            .entry(key)
+            .or_insert_with(|| TrackedCurrentAceObject {
+                _handle: handle,
+                _parent_station_handle: parent_station_handle,
+                newly_journaled_aces: BTreeSet::new(),
+            })
+            .newly_journaled_aces
+            .insert(tuple);
+    }
+
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.objects.len(),
+            self.objects
+                .values()
+                .map(|object| object.newly_journaled_aces.len())
+                .sum(),
+        )
+    }
+
+    fn entries(
+        &self,
+    ) -> Vec<(
+        CurrentAceObjectKey,
+        Arc<UserObjectHandle>,
+        Option<Arc<UserObjectHandle>>,
+        BTreeSet<CurrentAceTuple>,
+    )> {
+        self.objects
+            .iter()
+            .map(|(key, object)| {
+                (
+                    key.clone(),
+                    object._handle.clone(),
+                    object._parent_station_handle.clone(),
+                    object.newly_journaled_aces.clone(),
+                )
+            })
+            .collect()
+    }
 }
 
 fn prune_absent_window_station_ace_rows(
@@ -3251,6 +3354,60 @@ impl WindowsWorkloadProcessManager {
             self.shutdown_trace("shutdown:job:empty:process_signaled=true:active_processes=0");
         }
         self.shutdown_trace(&format!("shutdown:drain:complete:groups={}", groups_len));
+        let ownership = self
+            .current_ace_ownership
+            .lock()
+            .map_err(|_| "current ACE ownership state is poisoned".to_owned())?;
+        let (tracked_object_count, tracked_ace_count) = ownership.counts();
+        let entries = ownership.entries();
+        drop(ownership);
+        if !entries.is_empty() {
+            // Submit holds this same process-wide guard while changing the
+            // current station/desktop DACLs. Shutdown has closed admission and
+            // drained all reserved submissions before taking it here.
+            let _window_station_guard = lock_process_window_station()
+                .map_err(|_| "window-station serialization lock is unavailable".to_owned())?;
+            let journal = self
+                .journal
+                .as_ref()
+                .ok_or_else(|| "ACE cleanup journal is unavailable".to_owned())?;
+            let mut removed_total = 0usize;
+            for (key, handle, parent_station_handle, tuples) in &entries {
+                let result = cleanup_current_manager_ace_object(
+                    journal,
+                    key,
+                    handle,
+                    parent_station_handle.as_ref(),
+                    tuples,
+                )
+                .map_err(|error| {
+                    self.shutdown_trace(&format!(
+                        "shutdown:ace-cleanup:failed:kind={}:parent={}:object={}:error={error:?}",
+                        key.object_kind.as_journal_name(),
+                        key.parent_station_name,
+                        key.object_name
+                    ));
+                    format!("owned window-object ACE cleanup failed: {error:?}")
+                })?;
+                removed_total += result.removed_aces;
+                self.shutdown_trace(&format!(
+                    "shutdown:ace-cleanup:object:kind={}:parent={}:object={}:tracked={}:removed={}:readback=passed:baseline-preserved=true",
+                    key.object_kind.as_journal_name(),
+                    key.parent_station_name,
+                    key.object_name,
+                    tuples.len(),
+                    result.removed_aces
+                ));
+            }
+            self.shutdown_trace(&format!(
+                "shutdown:ace-cleanup:complete:objects={}:aces={removed_total}:tracked-objects={tracked_object_count}:tracked-aces={tracked_ace_count}:baseline-preserved=true",
+                entries.len(),
+            ));
+        } else {
+            self.shutdown_trace(
+                "shutdown:ace-cleanup:complete:objects=0:aces=0:baseline-preserved=true",
+            );
+        }
         Ok(())
     }
 
@@ -3344,6 +3501,7 @@ impl WindowsWorkloadProcessManager {
             journal: None,
             journal_path: None,
             _open_lock: None,
+            current_ace_ownership: Arc::new(Mutex::new(CurrentManagerAceOwnership::default())),
             #[cfg(test)]
             test_hooks: Arc::new(TestHooks::default()),
         }
@@ -3394,6 +3552,7 @@ impl WindowsWorkloadProcessManager {
             journal: Some(Arc::new(Mutex::new(connection))),
             journal_path: Some(path.to_path_buf()),
             _open_lock: Some(Arc::new(open_lock)),
+            current_ace_ownership: Arc::new(Mutex::new(CurrentManagerAceOwnership::default())),
             #[cfg(test)]
             test_hooks: Arc::new(TestHooks::default()),
         })
@@ -3742,6 +3901,7 @@ impl WindowsWorkloadProcessManager {
             root,
             self.journal_path.as_deref(),
             self.journal.as_ref(),
+            &self.current_ace_ownership,
             #[cfg(debug_assertions)]
             self.registry.candidate_boundary_probe.as_ref(),
             &mut |stage| self.submit_trace(&format!("submit:process:{stage}")),
@@ -5502,6 +5662,7 @@ fn create_contained_suspended(
     root: &TrustedLaunchRoot,
     workload_journal_path: Option<&Path>,
     workload_journal: Option<&Arc<Mutex<Connection>>>,
+    current_ace_ownership: &Arc<Mutex<CurrentManagerAceOwnership>>,
     #[cfg(debug_assertions)] boundary_probe: Option<&CandidateBoundaryProbeContext>,
     observe: &mut impl FnMut(&str),
 ) -> Result<StagedChild, BrokerFault> {
@@ -5708,6 +5869,7 @@ fn create_contained_suspended(
         if private_window_objects.is_none() {
             if let Err(error) = grant_workload_sid_to_inherited_window_objects(
                 workload_journal,
+                current_ace_ownership,
                 &user_sid,
                 &token.restricting_sid,
                 #[cfg(debug_assertions)]
@@ -6254,6 +6416,7 @@ fn observe_window_object_process_access(
 
 fn grant_workload_sid_to_inherited_window_objects(
     journal: Option<&Arc<Mutex<Connection>>>,
+    current_ace_ownership: &Arc<Mutex<CurrentManagerAceOwnership>>,
     user_sid: &[u8],
     restricting_sid: &WorkloadRestrictingSid,
     #[cfg(debug_assertions)] crash_point: Option<AceJournalCrashPoint>,
@@ -6265,9 +6428,15 @@ fn grant_workload_sid_to_inherited_window_objects(
         return Err(BrokerFault::Denied);
     }
     let station_name = user_object_name(inherited_station, "window-station")?;
-    let station = open_user_object_for_security(inherited_station, false, "window-station")?;
+    let station = Arc::new(open_user_object_for_security(
+        inherited_station,
+        false,
+        "window-station",
+    )?);
     grant_workload_sid_to_user_object(
         station.0,
+        station.clone(),
+        None,
         "window-station",
         "window_station",
         &station_name,
@@ -6276,6 +6445,7 @@ fn grant_workload_sid_to_inherited_window_objects(
         user_sid,
         restricting_sid,
         journal,
+        current_ace_ownership,
         #[cfg(debug_assertions)]
         crash_point,
         observe,
@@ -6286,9 +6456,15 @@ fn grant_workload_sid_to_inherited_window_objects(
         observe("process:create:desktop:unavailable");
         return Err(BrokerFault::Denied);
     }
-    let desktop = open_user_object_for_security(inherited_desktop, true, "desktop")?;
+    let desktop = Arc::new(open_user_object_for_security(
+        inherited_desktop,
+        true,
+        "desktop",
+    )?);
     grant_workload_sid_to_user_object(
         desktop.0,
+        desktop.clone(),
+        Some(station.clone()),
         "desktop",
         "desktop",
         &user_object_name(inherited_desktop, "desktop")?,
@@ -6297,6 +6473,7 @@ fn grant_workload_sid_to_inherited_window_objects(
         user_sid,
         restricting_sid,
         journal,
+        current_ace_ownership,
         #[cfg(debug_assertions)]
         crash_point,
         observe,
@@ -6361,6 +6538,12 @@ fn user_object_name(inherited_object: HANDLE, label: &str) -> Result<Vec<u16>, B
 
 struct UserObjectHandle(HANDLE, bool);
 
+// These USER object handles are process-wide resources and the APIs used here
+// do not bind their ownership to the opening thread. They are only stored and
+// dropped through the manager's mutex-protected ownership registry.
+unsafe impl Send for UserObjectHandle {}
+unsafe impl Sync for UserObjectHandle {}
+
 impl Drop for UserObjectHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -6377,6 +6560,8 @@ impl Drop for UserObjectHandle {
 
 fn grant_workload_sid_to_user_object(
     object: HANDLE,
+    retained_handle: Arc<UserObjectHandle>,
+    parent_station_handle: Option<Arc<UserObjectHandle>>,
     label: &str,
     object_kind: &str,
     object_name: &[u16],
@@ -6385,6 +6570,7 @@ fn grant_workload_sid_to_user_object(
     user_sid: &[u8],
     restricting_sid: &WorkloadRestrictingSid,
     journal: Option<&Arc<Mutex<Connection>>>,
+    current_ace_ownership: &Arc<Mutex<CurrentManagerAceOwnership>>,
     #[cfg(debug_assertions)] crash_point: Option<AceJournalCrashPoint>,
     observe: &mut impl FnMut(&str),
 ) -> Result<(), BrokerFault> {
@@ -6422,6 +6608,12 @@ fn grant_workload_sid_to_user_object(
         return Err(BrokerFault::Denied);
     }
 
+    let object_kind_key = CurrentAceObjectKind::from_journal_name(object_kind)?;
+    let object_key = CurrentAceObjectKey {
+        object_kind: object_kind_key,
+        parent_station_name: parent_station_name_text.clone(),
+        object_name: object_name_text.clone(),
+    };
     for sid in [user_sid, restricting_sid.as_bytes()] {
         grant_exact_journaled_allow_ace(
             object,
@@ -6433,6 +6625,10 @@ fn grant_workload_sid_to_user_object(
             sid,
             generic_all_mapping,
             journal,
+            retained_handle.clone(),
+            parent_station_handle.clone(),
+            current_ace_ownership,
+            &object_key,
             #[cfg(debug_assertions)]
             crash_point,
             observe,
@@ -6733,6 +6929,375 @@ fn verify_dacl_is_baseline_plus_installed_aces(
     Ok(reconciliations)
 }
 
+struct CurrentAceCleanupOutcome {
+    removed_aces: usize,
+}
+
+fn cleanup_current_manager_ace_object(
+    journal: &Arc<Mutex<Connection>>,
+    key: &CurrentAceObjectKey,
+    handle: &UserObjectHandle,
+    parent_station_handle: Option<&Arc<UserObjectHandle>>,
+    tracked_tuples: &BTreeSet<CurrentAceTuple>,
+) -> Result<CurrentAceCleanupOutcome, BrokerFault> {
+    let is_desktop = key.object_kind == CurrentAceObjectKind::Desktop;
+    if handle.1 != is_desktop || tracked_tuples.is_empty() {
+        return Err(BrokerFault::Denied);
+    }
+    let actual_name = user_object_name(handle.0, key.object_kind.as_journal_name())?;
+    if String::from_utf16(&actual_name).map_err(|_| BrokerFault::Denied)? != key.object_name {
+        return Err(BrokerFault::Denied);
+    }
+    match (key.object_kind, parent_station_handle) {
+        (CurrentAceObjectKind::WindowStation, None)
+            if key.parent_station_name == key.object_name => {}
+        (CurrentAceObjectKind::Desktop, Some(parent)) if !parent.1 => {
+            let parent_name = user_object_name(parent.0, "desktop-parent-window-station")?;
+            if String::from_utf16(&parent_name).map_err(|_| BrokerFault::Denied)?
+                != key.parent_station_name
+            {
+                return Err(BrokerFault::Denied);
+            }
+        }
+        _ => return Err(BrokerFault::Denied),
+    }
+
+    let (_descriptor, dacl, metadata) =
+        get_user_object_security_descriptor(handle.0, key.object_kind.as_journal_name())?;
+    let baseline = load_object_baseline_metadata(
+        journal,
+        key.object_kind.as_journal_name(),
+        &key.parent_station_name,
+        &key.object_name,
+    )?
+    .unwrap_or_else(|| metadata.clone());
+    if baseline.owner_sid != metadata.owner_sid || baseline.group_sid != metadata.group_sid {
+        return Err(BrokerFault::Denied);
+    }
+    for tuple in tracked_tuples {
+        if has_legacy_unresolved_desktop_ace(
+            journal,
+            &key.object_name,
+            &tuple.trustee_sid,
+            tuple.access_mask,
+        )? {
+            return Err(BrokerFault::Denied);
+        }
+    }
+    ensure_no_untracked_pending_ace_rows(journal, key, tracked_tuples)?;
+    // This validates every resolved installed row on the exact object before
+    // any row or DACL is changed. Pending tuples created by this manager are
+    // reconciled here; pending rows from older manager lifetimes were rejected
+    // by the scoped check above.
+    verify_dacl_is_baseline_plus_installed_aces(
+        journal,
+        key.object_kind.as_journal_name(),
+        &key.parent_station_name,
+        &key.object_name,
+        dacl,
+        &baseline,
+    )?;
+
+    // Re-read after pending-row reconciliation so ACE indices refer to the
+    // exact ACL that will be copied for this mutation.
+    let (_descriptor, current_dacl, current_metadata) =
+        get_user_object_security_descriptor(handle.0, key.object_kind.as_journal_name())?;
+    if current_metadata.owner_sid != baseline.owner_sid
+        || current_metadata.group_sid != baseline.group_sid
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let (cleanup_rows, removed_indices) = mark_tracked_ace_rows_cleanup_pending(
+        journal,
+        key,
+        tracked_tuples,
+        &baseline,
+        current_dacl,
+    )?;
+    if cleanup_rows.is_empty() {
+        // The only tracked rows may have been pending-but-absent and removed
+        // by the verifier. Its baseline check above proves this DACL is already
+        // in the saved state.
+        return Ok(CurrentAceCleanupOutcome { removed_aces: 0 });
+    }
+
+    let mut new_dacl_storage = build_dacl_without_ace_indices(current_dacl, &removed_indices)?;
+    let new_dacl = new_dacl_storage.as_mut_ptr().cast::<ACL>();
+    let (descriptor, _, _) =
+        get_user_object_security_descriptor(handle.0, key.object_kind.as_journal_name())?;
+    let absolute = absolute_security_descriptor(descriptor.0, key.object_kind.as_journal_name())?;
+    if unsafe { SetSecurityDescriptorDacl(absolute.descriptor(), 1, new_dacl, 0) } == 0 {
+        return Err(BrokerFault::Unavailable);
+    }
+    let requested = DACL_SECURITY_INFORMATION;
+    // As with grant, Windows offers no conditional DACL write. The exact
+    // pre-write check, process-wide launch lock, and mandatory readback catch
+    // ordinary drift; concurrent external DACL writers remain outside the
+    // serialization boundary.
+    if unsafe { SetUserObjectSecurity(handle.0, &requested, absolute.descriptor()) } == 0 {
+        return Err(map_win32_error(unsafe { GetLastError() }));
+    }
+    let (_readback_descriptor, readback_dacl, readback_metadata) =
+        get_user_object_security_descriptor(handle.0, key.object_kind.as_journal_name())?;
+    if readback_metadata.owner_sid != baseline.owner_sid
+        || readback_metadata.group_sid != baseline.group_sid
+    {
+        return Err(BrokerFault::Denied);
+    }
+    verify_dacl_after_current_manager_cleanup(
+        journal,
+        key,
+        tracked_tuples,
+        &cleanup_rows,
+        readback_dacl,
+        &readback_metadata,
+        &baseline,
+    )?;
+    delete_current_cleanup_pending_rows(journal, key, &cleanup_rows)?;
+    Ok(CurrentAceCleanupOutcome {
+        removed_aces: cleanup_rows.len(),
+    })
+}
+
+fn ensure_no_untracked_pending_ace_rows(
+    journal: &Arc<Mutex<Connection>>,
+    key: &CurrentAceObjectKey,
+    tracked_tuples: &BTreeSet<CurrentAceTuple>,
+) -> Result<(), BrokerFault> {
+    let connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    let mut statement = connection
+        .prepare("SELECT access_mask,trustee_sid FROM window_object_ace_ownership WHERE object_kind=?1 AND parent_station_name=?2 AND object_name=?3 AND identity_state='resolved' AND ownership_state='pending'")
+        .map_err(map_journal_sqlite_error)?;
+    let rows = statement
+        .query_map(
+            params![
+                key.object_kind.as_journal_name(),
+                key.parent_station_name,
+                key.object_name
+            ],
+            |row| {
+                Ok(CurrentAceTuple {
+                    access_mask: row.get(0)?,
+                    trustee_sid: row.get(1)?,
+                })
+            },
+        )
+        .map_err(map_journal_sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_journal_sqlite_error)?;
+    if rows.iter().any(|row| !tracked_tuples.contains(row)) {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(())
+}
+
+fn unique_exact_ace_index(
+    dacl: *mut ACL,
+    tuple: &CurrentAceTuple,
+) -> Result<Option<u32>, BrokerFault> {
+    let mut info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    if dacl.is_null()
+        || unsafe { IsValidAcl(dacl) } == 0
+        || unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        } == 0
+        || info.AceCount > 4096
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let mut found = None;
+    for index in 0..info.AceCount {
+        let mut raw = null_mut();
+        if unsafe { GetAce(dacl, index, &mut raw) } == 0 || raw.is_null() {
+            return Err(BrokerFault::Denied);
+        }
+        if ace_matches_exact(raw, &tuple.trustee_sid, tuple.access_mask, 0)?
+            && found.replace(index).is_some()
+        {
+            return Err(BrokerFault::Denied);
+        }
+    }
+    Ok(found)
+}
+
+fn mark_tracked_ace_rows_cleanup_pending(
+    journal: &Arc<Mutex<Connection>>,
+    key: &CurrentAceObjectKey,
+    tracked_tuples: &BTreeSet<CurrentAceTuple>,
+    baseline: &WindowObjectMetadata,
+    dacl: *mut ACL,
+) -> Result<(Vec<CurrentAceTuple>, BTreeSet<u32>), BrokerFault> {
+    let mut connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_journal_sqlite_error)?;
+    let mut cleanup_rows = Vec::new();
+    let mut removed_indices = BTreeSet::new();
+    for tuple in tracked_tuples {
+        let row = transaction
+            .query_row(
+                "SELECT owner_sid,group_sid,baseline_dacl_sha256,ownership_state FROM window_object_ace_ownership WHERE object_kind=?1 AND parent_station_name=?2 AND object_name=?3 AND identity_state='resolved' AND ace_type=0 AND ace_flags=0 AND access_mask=?4 AND trustee_sid=?5",
+                params![key.object_kind.as_journal_name(),key.parent_station_name,key.object_name,tuple.access_mask as i64,tuple.trustee_sid],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?,row.get::<_, Vec<u8>>(1)?,row.get::<_, Vec<u8>>(2)?,row.get::<_, String>(3)?)),
+            )
+            .optional()
+            .map_err(map_journal_sqlite_error)?;
+        let Some((owner, group, baseline_hash, state)) = row else {
+            continue;
+        };
+        if owner != baseline.owner_sid
+            || group != baseline.group_sid
+            || baseline_hash.as_slice() != baseline.dacl_hash
+            || state != "installed"
+        {
+            return Err(BrokerFault::Denied);
+        }
+        let Some(index) = unique_exact_ace_index(dacl, tuple)? else {
+            return Err(BrokerFault::Denied);
+        };
+        if !removed_indices.insert(index) {
+            return Err(BrokerFault::Denied);
+        }
+        let changed = transaction
+            .execute(
+                "UPDATE window_object_ace_ownership SET ownership_state='cleanup_pending' WHERE object_kind=?1 AND parent_station_name=?2 AND object_name=?3 AND identity_state='resolved' AND ace_type=0 AND ace_flags=0 AND access_mask=?4 AND trustee_sid=?5 AND ownership_state='installed'",
+                params![key.object_kind.as_journal_name(),key.parent_station_name,key.object_name,tuple.access_mask as i64,tuple.trustee_sid],
+            )
+            .map_err(map_journal_sqlite_error)?;
+        if changed != 1 {
+            return Err(BrokerFault::Unavailable);
+        }
+        cleanup_rows.push(tuple.clone());
+    }
+    transaction.commit().map_err(map_journal_sqlite_error)?;
+    Ok((cleanup_rows, removed_indices))
+}
+
+fn verify_dacl_after_current_manager_cleanup(
+    journal: &Arc<Mutex<Connection>>,
+    key: &CurrentAceObjectKey,
+    tracked_tuples: &BTreeSet<CurrentAceTuple>,
+    cleanup_rows: &[CurrentAceTuple],
+    dacl: *mut ACL,
+    metadata: &WindowObjectMetadata,
+    baseline: &WindowObjectMetadata,
+) -> Result<(), BrokerFault> {
+    if metadata.owner_sid != baseline.owner_sid
+        || metadata.group_sid != baseline.group_sid
+        || tracked_tuples.is_empty()
+    {
+        return Err(BrokerFault::Denied);
+    }
+    let connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    let mut statement = connection
+        .prepare("SELECT ace_flags,access_mask,trustee_sid,owner_sid,group_sid,baseline_dacl_sha256,ownership_state FROM window_object_ace_ownership WHERE object_kind=?1 AND parent_station_name=?2 AND object_name=?3 AND identity_state='resolved' ORDER BY ace_flags,access_mask,trustee_sid")
+        .map_err(map_journal_sqlite_error)?;
+    let rows = statement
+        .query_map(
+            params![
+                key.object_kind.as_journal_name(),
+                key.parent_station_name,
+                key.object_name
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, u8>(0)?,
+                    row.get::<_, u32>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                    row.get::<_, String>(6)?,
+                ))
+            },
+        )
+        .map_err(map_journal_sqlite_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(map_journal_sqlite_error)?;
+    let mut expected_baseline: Option<[u8; 32]> = None;
+    let mut remaining_indices = BTreeSet::new();
+    let mut cleanup_pending_seen = BTreeSet::new();
+    for (flags, mask, sid, owner, group, baseline_hash, state) in &rows {
+        if *flags != 0
+            || !matches!(state.as_str(), "installed" | "cleanup_pending")
+            || *owner != baseline.owner_sid
+            || *group != baseline.group_sid
+            || baseline_hash.len() != 32
+        {
+            return Err(BrokerFault::Denied);
+        }
+        let baseline_hash: [u8; 32] = baseline_hash
+            .as_slice()
+            .try_into()
+            .map_err(|_| BrokerFault::Denied)?;
+        if expected_baseline.is_some_and(|expected| expected != baseline_hash) {
+            return Err(BrokerFault::Denied);
+        }
+        expected_baseline.get_or_insert(baseline_hash);
+        let tuple = CurrentAceTuple {
+            access_mask: *mask,
+            trustee_sid: sid.clone(),
+        };
+        let found = unique_exact_ace_index(dacl, &tuple)?;
+        match (state.as_str(), found) {
+            ("installed", Some(index)) => {
+                remaining_indices.insert(index);
+            }
+            ("installed", None) => return Err(BrokerFault::Denied),
+            ("cleanup_pending", None) if tracked_tuples.contains(&tuple) => {
+                cleanup_pending_seen.insert(tuple);
+            }
+            // A cleanup-pending tuple may only be absent after this manager's
+            // DACL mutation. An untracked pending-cleanup row is never claimed.
+            _ => return Err(BrokerFault::Denied),
+        }
+    }
+    let cleanup_set = cleanup_rows.iter().cloned().collect::<BTreeSet<_>>();
+    if cleanup_pending_seen != cleanup_set {
+        return Err(BrokerFault::Denied);
+    }
+    let normalized = build_dacl_without_ace_indices(dacl, &remaining_indices)?;
+    if sha256_acl(normalized.as_ptr().cast_mut().cast())?
+        != expected_baseline.unwrap_or(baseline.dacl_hash)
+        || (rows.is_empty() && sha256_acl(dacl)? != baseline.dacl_hash)
+    {
+        return Err(BrokerFault::Denied);
+    }
+    Ok(())
+}
+
+fn delete_current_cleanup_pending_rows(
+    journal: &Arc<Mutex<Connection>>,
+    key: &CurrentAceObjectKey,
+    cleanup_rows: &[CurrentAceTuple],
+) -> Result<(), BrokerFault> {
+    let mut connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_journal_sqlite_error)?;
+    for tuple in cleanup_rows {
+        let changed = transaction
+            .execute(
+                "DELETE FROM window_object_ace_ownership WHERE object_kind=?1 AND parent_station_name=?2 AND object_name=?3 AND identity_state='resolved' AND ace_type=0 AND ace_flags=0 AND access_mask=?4 AND trustee_sid=?5 AND ownership_state='cleanup_pending'",
+                params![key.object_kind.as_journal_name(),key.parent_station_name,key.object_name,tuple.access_mask as i64,tuple.trustee_sid],
+            )
+            .map_err(map_journal_sqlite_error)?;
+        if changed != 1 {
+            return Err(BrokerFault::Unavailable);
+        }
+    }
+    transaction.commit().map_err(map_journal_sqlite_error)
+}
+
 #[derive(Clone, Copy)]
 enum PendingAceReconciliation {
     Absent,
@@ -6901,6 +7466,10 @@ fn grant_exact_journaled_allow_ace(
     trustee_sid: &[u8],
     access_mask: u32,
     journal: Option<&Arc<Mutex<Connection>>>,
+    retained_handle: Arc<UserObjectHandle>,
+    parent_station_handle: Option<Arc<UserObjectHandle>>,
+    current_ace_ownership: &Arc<Mutex<CurrentManagerAceOwnership>>,
+    current_object_key: &CurrentAceObjectKey,
     #[cfg(debug_assertions)] crash_point: Option<AceJournalCrashPoint>,
     observe: &mut impl FnMut(&str),
 ) -> Result<(), BrokerFault> {
@@ -7013,6 +7582,18 @@ fn grant_exact_journaled_allow_ace(
                 access_mask,
                 metadata,
             )?;
+            let mut ownership = current_ace_ownership
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ownership.record_newly_journaled_ace(
+                current_object_key.clone(),
+                retained_handle,
+                parent_station_handle,
+                CurrentAceTuple {
+                    access_mask,
+                    trustee_sid: trustee_sid.to_vec(),
+                },
+            );
             observe(&format!(
                 "process:create:{label}:ace-journal=pending:object={name}"
             ));
@@ -8952,6 +9533,56 @@ mod tests {
     }
 
     #[test]
+    fn current_manager_ace_registry_retains_only_explicit_new_tuples() {
+        let mut ownership = CurrentManagerAceOwnership::default();
+        assert_eq!(ownership.counts(), (0, 0));
+
+        let key = CurrentAceObjectKey {
+            object_kind: CurrentAceObjectKind::Desktop,
+            parent_station_name: "Service-0x0-current$".to_owned(),
+            object_name: "Default".to_owned(),
+        };
+        let handle = Arc::new(UserObjectHandle(null_mut(), true));
+        let weak_handle = Arc::downgrade(&handle);
+        let parent_handle = Arc::new(UserObjectHandle(null_mut(), false));
+        let weak_parent_handle = Arc::downgrade(&parent_handle);
+        let tuple = CurrentAceTuple {
+            access_mask: DESKTOP_ALL_ACCESS,
+            trustee_sid: vec![1, 2, 3, 4],
+        };
+        ownership.record_newly_journaled_ace(
+            key.clone(),
+            handle.clone(),
+            Some(parent_handle.clone()),
+            tuple.clone(),
+        );
+        assert_eq!(
+            Arc::strong_count(&handle),
+            2,
+            "tracked ownership retains the handle"
+        );
+        ownership.record_newly_journaled_ace(
+            key.clone(),
+            handle.clone(),
+            Some(parent_handle.clone()),
+            tuple,
+        );
+
+        assert_eq!(ownership.counts(), (1, 1));
+        assert_eq!(
+            ownership
+                .entries()
+                .into_iter()
+                .map(|(key, _handle, _parent, tuples)| (key, tuples.len()))
+                .collect::<Vec<_>>(),
+            vec![(key, 1)],
+            "pre-existing or legacy rows are not claimed unless the caller records a successful new journal write"
+        );
+        assert_eq!(weak_handle.strong_count(), 2);
+        assert_eq!(weak_parent_handle.strong_count(), 2);
+    }
+
+    #[test]
     fn sqlite_reopen_preserves_replay_and_never_relaunches_lost_processes() {
         let database = TestDatabase::new();
         let launch = long_running_launch();
@@ -9894,6 +10525,125 @@ mod tests {
             &metadata,
         )
         .is_err());
+    }
+
+    #[test]
+    fn current_manager_cleanup_removes_only_tracked_ace_and_preserves_baseline() {
+        let tracked_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 44, 0, 0, 0];
+        let other_sid = [1u8, 1, 0, 0, 0, 0, 0, 5, 45, 0, 0, 0];
+        let mut baseline_storage = empty_test_acl();
+        let baseline_dacl = baseline_storage.as_mut_ptr().cast::<ACL>();
+        let metadata = test_window_object_metadata(baseline_dacl);
+        let mut with_tracked =
+            build_dacl_with_distinct_allow_ace(baseline_dacl, &tracked_sid, DESKTOP_ALL_ACCESS)
+                .unwrap();
+        let mut with_both = build_dacl_with_distinct_allow_ace(
+            with_tracked.as_mut_ptr().cast::<ACL>(),
+            &other_sid,
+            DESKTOP_ALL_ACCESS,
+        )
+        .unwrap();
+        let journal = test_ace_journal();
+        for sid in [&tracked_sid[..], &other_sid[..]] {
+            persist_pending_ace(
+                &journal,
+                "desktop",
+                "WinSta0",
+                "Default",
+                sid,
+                DESKTOP_ALL_ACCESS,
+                &metadata,
+            )
+            .unwrap();
+            set_ace_installed(
+                &journal,
+                "desktop",
+                "WinSta0",
+                "Default",
+                sid,
+                DESKTOP_ALL_ACCESS,
+            )
+            .unwrap();
+        }
+        let dacl = with_both.as_mut_ptr().cast::<ACL>();
+        verify_dacl_is_baseline_plus_installed_aces(
+            &journal, "desktop", "WinSta0", "Default", dacl, &metadata,
+        )
+        .unwrap();
+
+        let key = CurrentAceObjectKey {
+            object_kind: CurrentAceObjectKind::Desktop,
+            parent_station_name: "WinSta0".to_owned(),
+            object_name: "Default".to_owned(),
+        };
+        let tracked = BTreeSet::from([CurrentAceTuple {
+            access_mask: DESKTOP_ALL_ACCESS,
+            trustee_sid: tracked_sid.to_vec(),
+        }]);
+        let (cleanup_rows, indices) =
+            mark_tracked_ace_rows_cleanup_pending(&journal, &key, &tracked, &metadata, dacl)
+                .unwrap();
+        assert_eq!(cleanup_rows.len(), 1);
+        assert_eq!(indices.len(), 1);
+        assert_eq!(
+            journaled_ace_state(
+                &journal,
+                "desktop",
+                "WinSta0",
+                "Default",
+                &tracked_sid,
+                DESKTOP_ALL_ACCESS,
+            )
+            .unwrap()
+            .unwrap()
+            .0,
+            "cleanup_pending"
+        );
+
+        let mut cleaned_storage = build_dacl_without_ace_indices(dacl, &indices).unwrap();
+        let cleaned = cleaned_storage.as_mut_ptr().cast::<ACL>();
+        assert!(!dacl_has_exact_allow(cleaned, &tracked_sid, DESKTOP_ALL_ACCESS, 0).unwrap());
+        assert!(dacl_has_exact_allow(cleaned, &other_sid, DESKTOP_ALL_ACCESS, 0).unwrap());
+        verify_dacl_after_current_manager_cleanup(
+            &journal,
+            &key,
+            &tracked,
+            &cleanup_rows,
+            cleaned,
+            &metadata,
+            &metadata,
+        )
+        .unwrap();
+        delete_current_cleanup_pending_rows(&journal, &key, &cleanup_rows).unwrap();
+        verify_dacl_is_baseline_plus_installed_aces(
+            &journal, "desktop", "WinSta0", "Default", cleaned, &metadata,
+        )
+        .unwrap();
+        assert!(journaled_ace_state(
+            &journal,
+            "desktop",
+            "WinSta0",
+            "Default",
+            &tracked_sid,
+            DESKTOP_ALL_ACCESS,
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            journaled_ace_state(
+                &journal,
+                "desktop",
+                "WinSta0",
+                "Default",
+                &other_sid,
+                DESKTOP_ALL_ACCESS,
+            )
+            .unwrap()
+            .unwrap()
+            .0,
+            "installed",
+            "untracked installed ACE ownership remains untouched"
+        );
     }
 
     fn empty_test_acl() -> Vec<u64> {

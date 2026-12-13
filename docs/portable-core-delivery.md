@@ -40,12 +40,28 @@ authority, physical power loss or the complete service.
 
 ### Manifest migration
 
-The [internal parser](../core/ozmad/src/portable_app.rs) accepts a different
-shape from the SDK. At review time the public validator rejected the
-[Dashboard manifest](../apps/core-dashboard-cli/app-manifest.json). Use the
-[SDK migration matrix](https://github.com/ozmalabs/ozma-sdk/blob/86be6a6/docs/portable-app-roadmap.md)
-to move authoring to one public manifest. Keep platform deployment metadata in
-a reviewed, versioned envelope. Resolve the signed package index and digest
+The [internal parser](../core/ozmad/src/portable_app.rs) still accepts a
+different shape from the SDK. The Dashboard's
+[author manifest](../apps/core-dashboard-cli/app-manifest.json) now validates
+against the public schema at SDK revision `86be6a6230b714756cad06b2cd337ea3f339c535`.
+An explicit [versioned deployment envelope](../apps/core-dashboard-cli/deployment-v1.json)
+maps the portable settings/logging declarations to the existing OzmaOS grants
+and keeps status, log-read and workload-observation capabilities platform
+specific. A translator produces the legacy Core manifest used by the current
+development fixture; the Core parser itself has not migrated to the public
+schema.
+
+The SDK schema requires `package_digest` but does not define its hash input.
+The Dashboard therefore uses a domain-separated, deterministic development
+source-input digest over the public manifest with `package_digest` omitted and
+the enumerated `dashboard.c` bytes. The report separately hashes the deployment
+envelope, SDK C ABI/build inputs and each built target executable. This scoped
+value is a local proposal, not the SDK package-index or signing contract; it
+does not bind SDK dependencies, toolchains, or cross-target artifact identity.
+The existing native Windows log fixture still proves an aggregate byte quota,
+not SDK per-minute rate enforcement. Required/optional negotiation is covered
+by focused migration vectors, but identical behavior through two independent
+native providers remains open. Resolve the signed package index and digest
 semantics before claiming byte-identical authoring inputs across targets.
 
 In downstream CI, obtain the pinned SDK and run its validator against the

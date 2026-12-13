@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Validate and translate the Core Dashboard's public portable-app manifest.
+
+The pinned SDK defines the manifest schema, but does not define the package
+digest input. This module implements the separately versioned local source
+identity proposal in apps/core-dashboard-cli/deployment-v1.json. It is
+development metadata, not a signature or an authority grant.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import math
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SDK_REVISION = "86be6a6230b714756cad06b2cd337ea3f339c535"
+MANIFEST_PATH = ROOT / "apps/core-dashboard-cli/app-manifest.json"
+DEPLOYMENT_PATH = ROOT / "apps/core-dashboard-cli/deployment-v1.json"
+DOMAIN = b"ozma-core-dashboard-source-v1\0"
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite(value: str) -> None:
+    raise ValueError(f"non-finite JSON number is not permitted: {value}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("number exceeds the validator's finite floating-point range")
+    return value
+
+
+def load_json(path: Path) -> Any:
+    return json.loads(
+        path.read_text(encoding="utf-8"),
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_nonfinite,
+        parse_float=_finite_float,
+    )
+
+
+def canonical_json(value: Any) -> bytes:
+    """Canonical subset used by this envelope: UTF-8, sorted keys, compact JSON."""
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+
+def load_sdk_validator(sdk_root: Path):
+    sdk_root = sdk_root.resolve()
+    commit = subprocess.run(
+        ["git", "-C", str(sdk_root), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if commit != SDK_REVISION:
+        raise ValueError(f"SDK checkout must be pinned at {SDK_REVISION}, found {commit}")
+    validator_path = sdk_root / "tools/validate-portable-app.py"
+    spec = importlib.util.spec_from_file_location("ozma_sdk_validate_portable_app", validator_path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"cannot load pinned SDK validator: {validator_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def validate_document(document: Any, validator: Any) -> list[str]:
+    return validator.validate(document)
+
+
+def package_digest(manifest: dict[str, Any], deployment: dict[str, Any], root: Path = ROOT) -> str:
+    scheme = deployment.get("package_digest_scheme")
+    if scheme != "ozma-core-dashboard-source-v1":
+        raise ValueError("unsupported local package digest scheme")
+    source_files = deployment.get("source_files")
+    if not isinstance(source_files, list) or not source_files or any(
+        not isinstance(path, str) or not path or Path(path).is_absolute() or ".." in Path(path).parts
+        for path in source_files
+    ):
+        raise ValueError("deployment source_files must be a non-empty list of safe relative paths")
+    projection = dict(manifest)
+    projection.pop("package_digest", None)
+    hasher = hashlib.sha256()
+    hasher.update(DOMAIN)
+    hasher.update(canonical_json(projection))
+    hasher.update(b"\0")
+    for relative in sorted(source_files):
+        path = root / relative
+        if not path.is_file():
+            raise ValueError(f"declared source input is missing: {relative}")
+        hasher.update(relative.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(path.read_bytes())
+        hasher.update(b"\0")
+    return "sha256:" + hasher.hexdigest()
+
+
+def sdk_abi_input_digest(deployment: dict[str, Any], root: Path = ROOT) -> str:
+    files = deployment.get("sdk_abi_input_files")
+    if not isinstance(files, list) or not files:
+        raise ValueError("deployment envelope must enumerate SDK ABI build inputs")
+    hasher = hashlib.sha256()
+    hasher.update(b"ozma-core-dashboard-sdk-abi-inputs-v1\0")
+    for relative in sorted(files):
+        if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
+            raise ValueError("SDK ABI input paths must be safe relative paths")
+        path = root / relative
+        if not path.is_file():
+            raise ValueError(f"declared SDK ABI input is missing: {relative}")
+        hasher.update(relative.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(path.read_bytes())
+        hasher.update(b"\0")
+    return "sha256:" + hasher.hexdigest()
+
+
+def runtime_manifest(manifest: dict[str, Any], deployment: dict[str, Any]) -> dict[str, Any]:
+    if deployment.get("schema") != "org.ozma.core-dashboard.deployment/1":
+        raise ValueError("unsupported Dashboard deployment envelope schema")
+    if deployment.get("app_id") != manifest.get("app_id"):
+        raise ValueError("deployment envelope app_id does not match portable manifest")
+    runtime = deployment.get("ozmaos_runtime")
+    if not isinstance(runtime, dict):
+        raise ValueError("deployment envelope is missing ozmaos_runtime")
+    mappings = runtime.get("capability_mappings")
+    if not isinstance(mappings, dict):
+        raise ValueError("capability_mappings must be an object")
+    requested = {
+        entry["id"]: entry["requirement"] for entry in manifest.get("capabilities", [])
+    }
+    if requested.get("org.ozma.app.settings.private") != "required":
+        raise ValueError("Dashboard must declare private settings as a required portable capability")
+    required = set(runtime.get("additional_required_capabilities", []))
+    optional = set(runtime.get("additional_optional_capabilities", []))
+    for public_id, requirement in requested.items():
+        host_id = mappings.get(public_id)
+        if not isinstance(host_id, str):
+            raise ValueError(f"no explicit OzmaOS capability mapping for {public_id}")
+        (required if requirement == "required" else optional).add(host_id)
+    if required & optional:
+        raise ValueError("deployment maps one capability as both required and optional")
+    logging = manifest.get("logging")
+    log_limit = runtime.get("max_log_bytes")
+    if not isinstance(logging, dict) or not isinstance(log_limit, int) or log_limit < 1:
+        raise ValueError("logging limits or OzmaOS max_log_bytes are missing")
+    settings = manifest.get("settings")
+    return {
+        "manifest_version": 1,
+        "app_id": manifest["app_id"],
+        "required_capabilities": sorted(required),
+        "optional_capabilities": sorted(optional - required),
+        "settings": {
+            "namespace": settings["namespace"],
+            "max_value_bytes": settings["max_value_bytes"],
+        },
+        "max_log_bytes": log_limit,
+    }
+
+
+def compatibility_report(
+    manifest: dict[str, Any], deployment: dict[str, Any], runtime: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "report_version": 1,
+        "status": "validated-development-mapping",
+        "sdk_revision": SDK_REVISION,
+        "schema": manifest["schema"],
+        "sdk_contract": manifest["sdk_contract"],
+        "package_digest": manifest["package_digest"],
+        "package_digest_scheme": deployment["package_digest_scheme"],
+        "package_digest_source_files": sorted(deployment["source_files"]),
+        "manifest_sha256": "sha256:" + hashlib.sha256(canonical_json(manifest)).hexdigest(),
+        "deployment_envelope_sha256": "sha256:" + hashlib.sha256(canonical_json(deployment)).hexdigest(),
+        "sdk_abi_input_sha256": sdk_abi_input_digest(deployment),
+        "sdk_abi_input_files": sorted(deployment["sdk_abi_input_files"]),
+        "portable_capabilities": manifest["capabilities"],
+        "normalized_ozmaos_capabilities": {
+            "required": runtime["required_capabilities"],
+            "optional": runtime["optional_capabilities"],
+        },
+        "settings_limits": manifest["settings"],
+        "portable_logging_limits": manifest["logging"],
+        "ozmaos_runtime_limits": {"max_log_bytes": runtime["max_log_bytes"]},
+        "target_artifact_hash_policy": deployment["target_artifact_hash_policy"],
+        "target_artifact_hashes": [],
+        "native_windows_qualification": False,
+        "production_authority_claim": False,
+        "open_semantics": [
+            "the SDK profile does not define package_digest hash inputs",
+            "the source digest is an OzmaOS development proposal, not an SDK package-index contract",
+            "target executable hashes are build outputs and are not represented by the shared source digest",
+            "the existing Windows log fixture proves an aggregate byte quota, not SDK per-minute rate enforcement",
+        ],
+    }
+
+
+def validate_and_render(sdk_root: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    validator = load_sdk_validator(sdk_root)
+    manifest = load_json(MANIFEST_PATH)
+    deployment = load_json(DEPLOYMENT_PATH)
+    errors = validate_document(manifest, validator)
+    if errors:
+        raise ValueError("SDK manifest validation failed: " + "; ".join(errors))
+    expected_digest = package_digest(manifest, deployment)
+    if manifest.get("package_digest") != expected_digest:
+        raise ValueError(
+            f"package_digest mismatch: expected {expected_digest}, found {manifest.get('package_digest')}"
+        )
+    runtime = runtime_manifest(manifest, deployment)
+    report = compatibility_report(manifest, deployment, runtime)
+    return manifest, runtime, report
+
+
+def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sdk-root", type=Path, required=True)
+    parser.add_argument("--runtime-output", type=Path, required=True)
+    parser.add_argument("--report-output", type=Path, required=True)
+    parser.add_argument(
+        "--target-artifact",
+        action="append",
+        default=[],
+        metavar="PLATFORM=PATH",
+        help="include exact executable-byte SHA-256 for one target (repeatable)",
+    )
+    args = parser.parse_args()
+    try:
+        manifest, runtime, report = validate_and_render(args.sdk_root)
+        artifact_hashes = []
+        for value in args.target_artifact:
+            platform, separator, file_name = value.partition("=")
+            if not separator or not platform or not file_name:
+                raise ValueError("--target-artifact must be PLATFORM=PATH")
+            if platform not in load_json(DEPLOYMENT_PATH)["target_artifact_hash_policy"]["targets"]:
+                raise ValueError(f"undeclared target platform: {platform}")
+            artifact_path = Path(file_name)
+            artifact_hashes.append(
+                {
+                    "platform_id": platform,
+                    "sha256": "sha256:" + hashlib.sha256(artifact_path.read_bytes()).hexdigest(),
+                }
+            )
+        if len({row["platform_id"] for row in artifact_hashes}) != len(artifact_hashes):
+            raise ValueError("target executable digest was supplied more than once")
+        report["target_artifact_hashes"] = sorted(artifact_hashes, key=lambda row: row["platform_id"])
+        args.runtime_output.parent.mkdir(parents=True, exist_ok=True)
+        args.runtime_output.write_text(json.dumps(runtime, indent=2) + "\n", encoding="utf-8")
+        args.report_output.parent.mkdir(parents=True, exist_ok=True)
+        args.report_output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(f"SDK manifest validated: {manifest['app_id']} ({manifest['package_digest']})")
+        return 0
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"dashboard manifest validation failed: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
