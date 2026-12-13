@@ -4347,6 +4347,45 @@ mod sqlite_private_settings_tests {
                 .seed_file_entry("owner-sqlite-test", path, item, item.as_bytes())
                 .unwrap();
         }
+        provider
+            .seed_file_entry("owner-other", "/private/a", "private-a", b"private-a")
+            .unwrap();
+        provider
+            .seed_file_entry("owner-other", "/private/b", "private-b", b"private-b")
+            .unwrap();
+
+        let mut other_owner = session("app-instance-file-entry-snapshot-other-owner", false);
+        other_owner.context.owner = "owner-other".into();
+        other_owner.allowed_operations = BTreeSet::from([37]);
+        other_owner
+            .granted_capabilities
+            .insert(OZMAFS_READ_CAPABILITY.to_owned());
+        let entry = current_process_catalog_entry(other_owner);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let other_owner_pipe = format!(
+            r"\\.\pipe\ozmaos-file-entry-snapshot-other-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let bridge = CoreServicesRuntimeBridge::open_sqlite_with_file_entry_read_provider(
+            settings_database.path(),
+            HealthSnapshot {
+                supervisor_generation: 3,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+            provider.clone(),
+        )
+        .unwrap();
+        let server =
+            spawn_signed_core_file_entry_server(other_owner_pipe.clone(), authority, bridge, 1);
+        let other_owner_first =
+            named_pipe_exchange(&other_owner_pipe, 37, json!({"cursor":null,"limit":1}));
+        assert_eq!(
+            other_owner_first["result"]["Ok"]["entries"][0]["path"],
+            "/private/a"
+        );
+        let other_owner_cursor = other_owner_first["result"]["Ok"]["next"].clone();
+        server.join().unwrap();
 
         let mut authorized = session("app-instance-file-entry-snapshot-reopen", false);
         authorized.allowed_operations = BTreeSet::from([37]);
@@ -4406,8 +4445,6 @@ mod sqlite_private_settings_tests {
         assert_eq!(third["result"]["Ok"]["entries"][0]["path"], "/tree/c");
         assert!(third["result"]["Ok"]["next"].is_null());
 
-        let mut foreign = resume.clone();
-        foreign["owner"] = json!("owner-other");
         reopened
             .seed_file_entry("owner-sqlite-test", "/tree/d", "d", b"d")
             .unwrap();
@@ -4421,8 +4458,11 @@ mod sqlite_private_settings_tests {
             .unwrap();
         let stale_denied = named_pipe_exchange(&second_pipe, 37, json!({"cursor":stale,"limit":1}));
         assert_eq!(stale_denied["result"]["Err"], "invalid_request");
-        let foreign_denied =
-            named_pipe_exchange(&second_pipe, 37, json!({"cursor":foreign,"limit":1}));
+        let foreign_denied = named_pipe_exchange(
+            &second_pipe,
+            37,
+            json!({"cursor":other_owner_cursor,"limit":1}),
+        );
         assert_eq!(foreign_denied["result"]["Err"], "invalid_request");
         assert_eq!(server.join().unwrap(), ());
         let after = reopened

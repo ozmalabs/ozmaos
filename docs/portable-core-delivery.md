@@ -129,9 +129,10 @@ Native hosted confirmation is pending; this is provider-test evidence, not
 
 The follow-up extends snapshot paging through the signed Named Pipe/Core route.
 It obtains page one, closes and reopens the SQLite provider, resumes the cursor
-without skipping entries, then checks foreign-owner and stale-cursor denials
-after a subsequent commit while confirming the denials leave the change-row
-count unchanged. Windows GNU host-test compilation passes and the focused
+without skipping entries, obtains a separate valid cursor through another
+signed owner session, then checks that foreign cursor and a stale cursor are
+denied after a subsequent commit while confirming the denials leave the
+change-row count unchanged. Windows GNU host-test compilation passes and the focused
 `signed_named_pipe_file_entry_snapshot_resumes_after_sqlite_reopen` selector
 passes under Wine. This is simulated local development evidence; native hosted
 confirmation, the remaining 2C.6 matrix and power-loss durability remain open.
