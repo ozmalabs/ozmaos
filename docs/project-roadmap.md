@@ -1775,8 +1775,11 @@ instance denial. Same-ID changed-body conflict is checked at provider level;
 the SCM frame requires request IDs derived from operation and payload. The
 signed SCM lifecycle checks exact same-ID replay after restart, then a
 distinct-ID stale-CAS conflict and unchanged stored value; native validation
-is pending for this increment. These provider checks do not close the remaining 2C matrix,
-the WAL/SHM sidecar race, or physical durability.
+passed in run `49171365041` on `40f861d` on Windows Server 2025 Datacenter build
+26100. The report validates with SHA-256
+`445d5fbd6fcd451aee08acde3bdc59013b36021d9a3b0ca83d20948162331341`, failure
+null, and qualification `none`. These provider checks do not close the remaining
+2C matrix, the WAL/SHM sidecar race, or physical durability.
 
 The authorized SCM file-entry case now has a local follow-on for content
 revision invalidation. Through the signed pipe, it updates an item already

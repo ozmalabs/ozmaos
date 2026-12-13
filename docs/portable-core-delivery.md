@@ -76,8 +76,15 @@ from operation and payload. The SCM harness checks exact same-ID replay after
 service restart, then a payload-derived distinct-ID stale-CAS conflict and
 unchanged stored value, with strict report validation. Core and Windows provider
 selectors, storage conformance, validator mutation tests, Windows GNU
-compilation, Clippy, and preflight pass locally. Native SCM confirmation for
-this settings increment is pending; qualification remains `none`.
+compilation, Clippy, and preflight pass locally. Hosted run `49171365041` on
+`40f861d` passed native SCM lifecycle and report validation on Windows Server
+2025 Datacenter build 26100. The restarted service replayed the exact original
+request at revision 1, then returned a typed stale-CAS conflict for a distinct
+payload-derived request ID and retained value `blue` at revision 1. The report
+SHA-256 is `445d5fbd6fcd451aee08acde3bdc59013b36021d9a3b0ca83d20948162331341`;
+failure is null and qualification remains `none`. This confirms the SCM
+transport lifecycle case; the overall workflow and remaining 2C matrix remain
+open.
 
 Hosted run `49063536842` on `0cc904a` passed the baseline native SCM lifecycle
 and its report validator on Windows Server 2025 Datacenter build 26100. It
