@@ -4398,6 +4398,16 @@ impl WindowsWorkloadProcessManager {
                     self.reconcile_uncertain_submit(&key, request_hash, request)?;
                     continue;
                 }
+                #[cfg(test)]
+                if let Some(gate) = self
+                    .test_hooks
+                    .submit_reservation_wait_gate
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                {
+                    gate.signal_entered();
+                }
                 state = self.wait_for_reservation(state)?;
                 drop(state);
                 continue;
@@ -4472,6 +4482,16 @@ impl WindowsWorkloadProcessManager {
             if let Some(reservation) = state.reservations.get(&key) {
                 if reservation.request_hash != request_hash {
                     return Err(BrokerFault::InvalidRequest);
+                }
+                #[cfg(test)]
+                if let Some(gate) = self
+                    .test_hooks
+                    .stop_reservation_wait_gate
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                {
+                    gate.signal_entered();
                 }
                 state = self.wait_for_reservation(state)?;
                 drop(state);
@@ -5357,6 +5377,8 @@ struct TestHooks {
     image_gate: Mutex<Option<Arc<TestGate>>>,
     submit_commit_gate: Mutex<Option<Arc<TestGate>>>,
     stop_gate: Mutex<Option<Arc<TestGate>>>,
+    submit_reservation_wait_gate: Mutex<Option<Arc<TestGate>>>,
+    stop_reservation_wait_gate: Mutex<Option<Arc<TestGate>>>,
     launch_count: std::sync::atomic::AtomicUsize,
     image_verification_attempts: std::sync::atomic::AtomicUsize,
     fail_after_submit_commit: std::sync::atomic::AtomicBool,
@@ -5371,6 +5393,12 @@ struct TestGate {
 
 #[cfg(test)]
 impl TestGate {
+    fn signal_entered(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 += 1;
+        self.changed.notify_all();
+    }
+
     fn block(&self) {
         let mut state = self.state.lock().unwrap();
         state.0 += 1;
@@ -13813,9 +13841,19 @@ mod tests {
         let second_session = session.clone();
         let mut second_manager = manager.clone();
         let second_request = request.clone();
+        let retry_wait_gate = Arc::new(TestGate::default());
+        *manager
+            .test_hooks
+            .submit_reservation_wait_gate
+            .lock()
+            .unwrap() = Some(retry_wait_gate.clone());
         let second = std::thread::spawn(move || {
             second_manager.submit(&second_session, "durable-same-id", &second_request)
         });
+        if !retry_wait_gate.wait_entered(std::time::Duration::from_secs(10)) {
+            gate.release();
+            panic!("exact Submit retry did not reach the in-flight reservation");
+        }
         gate.release();
         let first_response = first.join().unwrap().unwrap();
         let second_response = second.join().unwrap().unwrap();
@@ -14296,9 +14334,19 @@ mod tests {
         let retry_session = session.clone();
         let mut retry_manager = manager.clone();
         let retry_request = stop_request.clone();
+        let retry_wait_gate = Arc::new(TestGate::default());
+        *manager
+            .test_hooks
+            .stop_reservation_wait_gate
+            .lock()
+            .unwrap() = Some(retry_wait_gate.clone());
         let retry = std::thread::spawn(move || {
             retry_manager.stop(&retry_session, "durable-stop-id", &retry_request)
         });
+        if !retry_wait_gate.wait_entered(std::time::Duration::from_secs(10)) {
+            gate.release();
+            panic!("exact Stop retry did not reach the in-flight reservation");
+        }
         gate.release();
         let first_response = first_stop.join().unwrap().unwrap();
         let retry_response = retry.join().unwrap().unwrap();

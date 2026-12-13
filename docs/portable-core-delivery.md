@@ -557,8 +557,10 @@ blocked Stop, Gets observe `Stopping`, an exact concurrent retry replays, and
 the committed receipt survives reopen. Windows GNU test-target compilation
 passes. Wine cannot execute these process-launch cases because its Job Object
 resource-limit API is unavailable; native hosted Windows confirmation is
-pending. These provider tests do not prove concurrent request dispatch by the
-single-instance Named Pipe listener.
+pending. Test-only reservation-wait signals make each exact retry reach the
+in-flight reservation before the effect gate is released. These provider tests
+do not prove concurrent request dispatch by the single-instance Named Pipe
+listener.
 
 The durable Windows workload journal now has a cap-boundary regression. It
 fills the SQLite receipt table to 4,096, reopens the manager, verifies an exact
