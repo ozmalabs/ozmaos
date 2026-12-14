@@ -3508,10 +3508,17 @@ stopped-service seed rows, signed owner scope, other quota headroom, SQLite
 integrity, exact state restoration and cleanup, and distinct service PIDs. The
 strict validator and mutation suite bind these transitions, including a sorted
 digest of every non-seed receipt across owners and equality of reported payload
-headroom with the revision and receipt byte totals. Hosted native
-run `49292322318` on `7185e5a` reached the post-reclaim commit and verified
-cleanup, but failed because the harness reused the pre-commit receipt-set digest
-in its expected snapshot. The service state matched on all other fields. The
-failure is recorded in `docs/failure-log.md`; the local fix now validates a
-changed post-commit digest and exact baseline restoration after cleanup. Hosted
-rerun remains pending; keep 2C `in_progress` and qualification `none`.
+headroom with the revision and receipt byte totals. Hosted run `49295774537` on
+`174ffd7` passed the full Rust Core workflow, including the native Windows SCM
+lifecycle and strict report validator on Windows Server 2025 Datacenter build
+26100. The SCM report SHA-256 is
+`b940711badcce1264a0aae654f29ddba9e0a01dc57bc3d0ce3288a904c0f6969`; it records
+34 cases, 55 stages, `failure=null`, `cleanup=passed`, and `qualification=none`.
+The case seeded 4,086 receipts to reach 4,096 global rows, replayed an existing
+receipt at capacity, denied a new request without storing a receipt (including
+after restart), reclaimed capacity, and committed that same ID as its first
+execution. Receipt-set digests and SQLite integrity were preserved through
+reclaim and cleanup. The earlier digest expectation failure in run
+`49292322318` is recorded in `docs/failure-log.md`. Keep bounded evidence
+`native-host-tested`, 2C `in_progress`, and qualification `none` while the full
+provider matrix and other declared deferrals remain open.

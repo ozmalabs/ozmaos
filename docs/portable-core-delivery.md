@@ -2008,3 +2008,19 @@ lifecycle and strict report validation on Windows Server 2025 Datacenter build
 replay. The report has 32 cases/53 stages, `failure=null`, `qualification=none`,
 and SHA-256 `8b77cfcad10907a4ee55ce72a9eafc57ad4cd005db56edd8ecd5c726e6b3d84e`.
 The wider provider matrix remains open.
+
+The signed SCM lifecycle now verifies the OzmaFS 4,096-row receipt cap. At the
+global cap, an existing exact Put receipt replays; an unseen request returns
+`ResourceExhausted` without writing a receipt, including after service restart.
+After the stopped-service fixture reclaims its 4,086 synthetic rows, the same
+request ID commits as a first execution. The harness hashes all non-seed
+receipts across owners, binds payload headroom to revision and receipt totals,
+checks SQLite integrity, and restores the baseline receipt digest after cleanup.
+The first hosted attempt `49292322318` exposed an incorrect expected digest after
+commit; see `docs/failure-log.md`. Hosted run `49295774537` on `174ffd7` passed
+the full Rust Core workflow and strict SCM report validation on Windows Server
+2025 Datacenter build 26100. The report SHA-256 is
+`b940711badcce1264a0aae654f29ddba9e0a01dc57bc3d0ce3288a904c0f6969`; it records
+34 cases, 55 stages, `failure=null`, `cleanup=passed`, and `qualification=none`.
+This adds bounded `native-host-tested` evidence; the full provider matrix and
+other declared deferrals remain open.

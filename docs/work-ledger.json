@@ -2889,7 +2889,7 @@
       "stage": 2,
       "owner": "windows-host",
       "status": "in_progress",
-      "evidence": "model-tested",
+      "evidence": "native-host-tested",
       "prerequisites": [],
       "evidence_paths": [
         "docs/ozmafs.md",
@@ -2899,7 +2899,7 @@
         "scripts/test_validate_windows_service_scm_report.py"
       ],
       "limitations": [
-        "The signed SCM harness fills the global 4,096-row OzmaFS receipt table while the service is stopped, then proves exact receipt replay, non-mutating ResourceExhausted for an unseen Put without receipt persistence, repeated denial after restart, and first execution of the same request ID after capacity reclamation. Sorted digests of all non-seed receipts, including foreign-owner receipts, remain stable across capacity seeding, denial, reclaim, and cleanup, and change after the new commit. Reported payload headroom is bound to revision plus receipt payload totals. It validates signed owner scope, independent quota headroom, integrity, and exact cleanup. The strict report validator and mutation tests cover the evidence shape and transitions. Hosted run 49292322318 on 7185e5a exercised the post-reclaim commit and completed exact cleanup, but failed because the harness compared the opaque post-commit receipt-set digest with the pre-commit value. The service snapshot matched all other fields. The failure is recorded in docs/failure-log.md; the harness and validator now check a changed digest after commit and baseline restoration after cleanup. Local verification passes; hosted rerun remains pending. Qualification remains none."
+        "The signed SCM harness fills the global 4,096-row OzmaFS receipt table while the service is stopped, then proves exact receipt replay, non-mutating ResourceExhausted for an unseen Put without receipt persistence, repeated denial after restart, and first execution of the same request ID after capacity reclamation. Sorted digests of all non-seed receipts, including foreign-owner receipts, remain stable across capacity seeding, denial, reclaim, and cleanup, and change after the new commit. Reported payload headroom is bound to revision plus receipt payload totals. It validates signed owner scope, independent quota headroom, integrity, and exact cleanup. The strict report validator and mutation tests cover the evidence shape and transitions. Hosted run 49292322318 on 7185e5a exercised the post-reclaim commit and completed exact cleanup, but failed because the harness compared the opaque post-commit receipt-set digest with the pre-commit value. The service snapshot matched all other fields. The failure is recorded in docs/failure-log.md; the harness and validator now check a changed digest after commit and baseline restoration after cleanup. Hosted run 49295774537 on 174ffd7 passed the full Rust Core workflow, native Windows SCM lifecycle, and strict report validation on Windows Server 2025 Datacenter build 26100. The report SHA-256 is b940711badcce1264a0aae654f29ddba9e0a01dc57bc3d0ce3288a904c0f6969; it records 34 cases, 55 stages, failure=null, cleanup=passed, and qualification=none. The case reaches 4,096 receipts, proves exact replay and non-persisted ResourceExhausted before and after restart, then commits the same request ID after reclamation and restores the baseline receipt digest during cleanup. Keep full 2C in_progress because the full provider matrix and other declared deferrals remain open; qualification remains none."
       ]
     }
   ]
