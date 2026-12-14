@@ -2748,6 +2748,32 @@ mod tests {
         assert_eq!(result["disposition"], "desired_committed");
         assert_eq!(result["capacity"], "released");
         drop(handler);
+        let snapshot_before_revoked_submit = workloads.snapshot();
+        let backend_counts_before_revoked_submit =
+            (backend.running_apply_calls, backend.stopped_apply_calls);
+        // Revocation is checked at dispatch authorization time. A later
+        // request from this peer must be rejected before the workload handler
+        // can mutate desired state or call the backend.
+        authority.revoke_pid(peer.pid).unwrap();
+        let mut revoked_submit = request(
+            Operation::WorkloadSubmit,
+            json!({
+                "workload_id":"dashboard-after-revoke",
+                "expected_store_revision":2,
+                "backend":"native_process",
+                "artifact_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            }),
+        );
+        revoked_submit.request_id = "runtime-submit-after-revoke".into();
+        assert_eq!(
+            authorizer.authorize(peer, &revoked_submit),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(workloads.snapshot(), snapshot_before_revoked_submit);
+        assert_eq!(
+            (backend.running_apply_calls, backend.stopped_apply_calls),
+            backend_counts_before_revoked_submit
+        );
         assert_eq!(
             workloads
                 .snapshot()

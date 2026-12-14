@@ -119,10 +119,14 @@ the Submit handler commits: the first response is reported unavailable, and an
 exact retry through the same authenticated handler returns the original
 reservation receipt with `replayed=true` and no second Running backend apply.
 It also verifies changed workload content under that request ID returns
-Conflict without another desired or backend record. This remains model-level
-dispatch evidence; actual Unix-socket/QEMU commit-then-timeout recovery is
-still open. Provider-unavailable observation and revoked-handle rejection
-before workload effects also remain open. The joined 3B settings/generation
+Conflict without another desired or backend record. A follow-on revocation
+check removes the peer binding before a new Submit authorization; the request
+is denied and the full desired snapshot and backend apply counters remain
+unchanged. This proves revocation before authorization, not revocation of a
+context already minted or atomicity across the authorization-to-handler race.
+This remains model-level dispatch evidence; actual Unix-socket/QEMU
+commit-then-timeout recovery is still open. Provider-unavailable observation
+and stale-context fencing remain open. The joined 3B settings/generation
 path is separate and does not prove workload dispatch. No native-host A4
 dispatch result or qualification is claimed; see the A4 row in
 [`work-ledger.json`](work-ledger.json).
