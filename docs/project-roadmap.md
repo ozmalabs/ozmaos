@@ -3719,10 +3719,11 @@ snapshot and SQLite integrity check prove rollback before commit and complete
 state after commit. The focused 11-case selector passes. These are host-side
 process-crash tests at completed syscall/transaction boundaries; they do not
 prove partial-write or physical power-loss durability. The Windows provider
-has separate native insert/replacement interruption tests. Signed SCM
-file-entry mutation routes, the full provider matrix, physical power-loss
-durability, and qualification remain open; keep 2C `in_progress` and
-qualification `none`.
+has separate native insert/replacement interruption tests. Signed SCM now
+covers one content-update interruption route; signed create and move
+interruption routes, the full provider matrix, physical power-loss durability,
+and qualification remain open. Keep 2C `in_progress` and qualification
+`none`.
 
 The installed Windows SCM harness now also covers one signed content update
 to an existing file entry. A feature-gated service cut terminates after the
@@ -3733,19 +3734,29 @@ and feed state. Locally, the Windows GNU service and lifecycle targets
 compile, the scoped failpoint config test passes under Wine, 79
 report-validator tests pass, and preflight passes. Hosted run `49390571042`
 executed the crash case, but its first strict validation rejected incorrect
-cross-case PID and paged-cursor comparisons. The validator now checks the
-three process IDs within this crash/recovery sequence and validates each feed
-and snapshot cursor page against its resumed page. The retained native report
-now passes the corrected validator locally; a fresh hosted run with the
-corrected validator is pending. This does not cover signed create or move
-routes, partial writes, physical power loss, or the full 2C provider matrix;
-keep 2C `in_progress` and qualification `none`.
+cross-case PID and paged-cursor comparisons. The validator was corrected to
+check the three process IDs within this crash/recovery sequence and validate
+each feed and snapshot cursor page against its resumed page.
 
-The subsequent hosted run `49394972317` stopped before SCM because a separate
-native host test tried to open a Named Pipe after bridge setup but before the
-server created the pipe instance. Its client and server shared a five-second
-startup deadline. The test now signals readiness immediately after successful
-pipe creation and waits for each pipe instance; its focused GNU/Wine run passed
-ten consecutive times. A native rerun is pending. The validator-corrected SCM
-report from `49390571042` passes locally, but 2C remains `in_progress` until a
-fresh hosted run validates it.
+Hosted run `49420081591` on `9a95c47` passed the native Windows SCM lifecycle
+and corrected report validator on Windows Server 2025 Datacenter build 26100.
+Its report SHA-256 is
+`5d598dc1ddb0bb8439a645e580bb7df4bdcd6567db4a811e35299a418db1d160` and
+artifact digest is
+`sha256:2a2d364019f214c4e8fa7d24e9a2c80cc1c586a77c80eca0ff4c7f5cd2045ebf`.
+The `file_entry_interrupted_write_recovery` case terminates after the signed
+item-head update and before receipt commit, confirms the head, receipt, entry,
+and feed state remain at the pre-write values after service restart, then
+retries the exact request and commits revision 10 once with clean SQLite
+integrity and zero foreign-key violations. The report also validates the
+feed and snapshot cursors against their resumed pages. This does not cover
+signed create or move routes, partial writes, physical power loss, or the full
+2C provider matrix; keep 2C `in_progress` and qualification `none`.
+
+The preceding hosted run `49394972317` stopped before SCM because a separate
+native host test tried to open a Named Pipe before the server created the pipe
+instance. Its client and server shared a five-second startup deadline. The test
+now signals readiness immediately after successful pipe creation and waits for
+each pipe instance; its focused GNU/Wine run passed ten consecutive times.
+The fresh native rerun in `49420081591` passed SCM and report validation. This
+adds native development evidence but does not close 2C or change qualification.
