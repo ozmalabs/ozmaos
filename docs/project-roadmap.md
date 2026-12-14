@@ -3595,6 +3595,32 @@ The shared storage runner passed 46 checks with one Windows-native-only group
 skipped. Report `/tmp/ozmaos-file-entry-row-capacity.json` SHA-256 is
 `8d8f80ee5a31d579fb0b4bdc1b39314e95004f3a1e5571cfcd653cbf4384d4f6`.
 Core focused selectors pass 2/2 and the Windows GNU selector passes under
-Wine 1/1. Native Windows confirmation for row capacity is pending. This is
-bounded development evidence only; retain 2C `in_progress` and qualification
-`none`.
+Wine 1/1. Hosted run 49329798798 on commit 51c6f76 passed the native Windows
+standard-user host-boundary suite, which runs the full host test binary
+including the row-capacity selector, along with service configuration, SCM
+lifecycle and report validation on Windows Server 2025 Datacenter build 26100.
+The overall workflow remains queued on the macOS SDK job; that does not change
+the completed Windows result. This is bounded development evidence only;
+retain 2C `in_progress` and qualification `none`. Signed SCM route coverage,
+signed SCM route coverage, physical power-loss durability, full provider
+equivalence, and qualification remain open.
+
+### Core file-entry process-interruption recovery (2026-12-15)
+
+Core LocalItemStore now runs child-process termination cuts for create,
+create-replacement, move, and move-over-existing replacement at all four
+catalog publication stages. Reopen checks compare item snapshots, payload
+reads, receipts, file-entry snapshots and feeds for two owners, and verify
+catalog temporary cleanup. The focused 16-case selector passes.
+
+Core SQLite runs child-process cuts for create, create-replacement, and
+move-over-existing replacement after entry mutation, feed insertion, and
+commit, plus after destination deletion where applicable. The persisted table
+snapshot and SQLite integrity check prove rollback before commit and complete
+state after commit. The focused 11-case selector passes. These are host-side
+process-crash tests at completed syscall/transaction boundaries; they do not
+prove partial-write or physical power-loss durability. The Windows provider
+has separate native insert/replacement interruption tests. Signed SCM
+file-entry mutation routes, the full provider matrix, physical power-loss
+durability, and qualification remain open; keep 2C `in_progress` and
+qualification `none`.

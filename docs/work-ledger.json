@@ -2973,7 +2973,7 @@
       "stage": 2,
       "owner": "storage-provider",
       "status": "in_progress",
-      "evidence": "model-tested",
+      "evidence": "native-host-tested",
       "prerequisites": [
         "ozmafs-file-entry-change-capacity-parity"
       ],
@@ -2990,7 +2990,25 @@
         "/tmp/ozmaos-file-entry-row-capacity.json"
       ],
       "limitations": [
-        "The shared vector uses per-owner/global row limits 3/5 and independent change-feed limits 8/8. It proves per-owner denial with global headroom, fills the final global row using a different owner with owner headroom, and then proves global denial without mutating provider state. The vector validator checks canonical logical paths and rejects semantic mutations. The shared storage runner passed 46 checks with one Windows-native-only group skipped; report /tmp/ozmaos-file-entry-row-capacity.json SHA-256 8d8f80ee5a31d579fb0b4bdc1b39314e95004f3a1e5571cfcd653cbf4384d4f6. Core focused selectors passed 2/2 and the Windows GNU selector passed under Wine 1/1. Native Windows execution remains pending, as do signed SCM route coverage, interrupted file-entry writes, physical power-loss durability, full provider equivalence, and qualification. Keep 2C in_progress and qualification none."
+        "The shared vector uses per-owner/global row limits 3/5 and independent change-feed limits 8/8. It proves per-owner denial with global headroom, fills the final global row using a different owner with owner headroom, and then proves global denial without mutating provider state. The vector validator checks canonical logical paths and rejects semantic mutations. The shared storage runner passed 46 checks with one Windows-native-only group skipped; report /tmp/ozmaos-file-entry-row-capacity.json SHA-256 8d8f80ee5a31d579fb0b4bdc1b39314e95004f3a1e5571cfcd653cbf4384d4f6. Core focused selectors passed 2/2 and the Windows GNU selector passed under Wine 1/1. Hosted run 49329798798 on commit 51c6f76 passed the native Windows standard-user host-boundary suite, which runs the full host test binary including the row-capacity selector, plus service configuration, SCM lifecycle, and report validation on Windows Server 2025 Datacenter build 26100. This is native development evidence for that runner, not qualification. Signed SCM route coverage, interrupted file-entry writes, physical power-loss durability, full provider equivalence, and qualification remain open. Keep 2C in_progress and qualification none."
+      ]
+    },
+    {
+      "id": "ozmafs-core-file-entry-interruption-recovery",
+      "stage": 2,
+      "owner": "storage-provider",
+      "status": "in_progress",
+      "evidence": "host-tested",
+      "prerequisites": [
+        "ozmafs-file-entry-row-capacity-parity"
+      ],
+      "evidence_paths": [
+        "docs/project-roadmap.md",
+        "core/ozmad/src/ozmafs.rs",
+        "core/ozmad/src/sqlite_item_store.rs"
+      ],
+      "limitations": [
+        "Core LocalItemStore now tests create, create-replacement, move, and move-replacement at all four catalog publication stages using abrupt child-process termination. Reopen compares item snapshots, payload reads, receipts, file-entry snapshots and feeds for two owners, and checks temporary cleanup. Core SQLite tests create, create-replacement, and move-replacement after entry mutation, feed insertion, and commit, plus after destination deletion where applicable; exact table snapshots and SQLite integrity checks prove rollback before commit or complete state after commit. Both focused process-crash selectors pass. This covers completed syscall/transaction boundaries, not partial writes or physical power loss. The Windows provider has separate native insert/replacement interruption tests; signed SCM mutation-route coverage, the full provider matrix, power-loss durability and qualification remain open. Keep 2C in_progress and qualification none."
       ]
     }
   ]

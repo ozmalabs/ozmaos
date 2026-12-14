@@ -53,6 +53,16 @@ enum PublishStage {
     CatalogDirectorySynced,
 }
 
+#[cfg(test)]
+fn terminate_file_entry_crash_test_at(stage: PublishStage) {
+    const STAGE_ENV: &str = "OZMAFS_FILE_ENTRY_CRASH_STAGE";
+    if std::env::var(STAGE_ENV).ok().as_deref() == Some(format!("{stage:?}").as_str()) {
+        // The child test asks the real public mutation route to terminate at
+        // this publication callback. Exit without running destructors.
+        unsafe { libc::_exit(73) }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
     Io(String),
@@ -1196,12 +1206,20 @@ impl LocalItemStore {
             .open(&temporary)?;
         file.write_all(&bytes)?;
         after_stage(PublishStage::CatalogTempWritten)?;
+        #[cfg(test)]
+        terminate_file_entry_crash_test_at(PublishStage::CatalogTempWritten);
         file.sync_all()?;
         after_stage(PublishStage::CatalogTempSynced)?;
+        #[cfg(test)]
+        terminate_file_entry_crash_test_at(PublishStage::CatalogTempSynced);
         fs::rename(&temporary, self.root.join("catalog-v1.json"))?;
         after_stage(PublishStage::CatalogRenamed)?;
+        #[cfg(test)]
+        terminate_file_entry_crash_test_at(PublishStage::CatalogRenamed);
         File::open(&self.root)?.sync_all()?;
         after_stage(PublishStage::CatalogDirectorySynced)?;
+        #[cfg(test)]
+        terminate_file_entry_crash_test_at(PublishStage::CatalogDirectorySynced);
         self.state = next;
         Ok(())
     }
@@ -3994,6 +4012,213 @@ mod tests {
             }
             drop(reopened);
             fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    const FILE_ENTRY_CRASH_ROOT: &str = "OZMAFS_FILE_ENTRY_CRASH_ROOT";
+    const FILE_ENTRY_CRASH_OPERATION: &str = "OZMAFS_FILE_ENTRY_CRASH_OPERATION";
+    const FILE_ENTRY_CRASH_STAGE: &str = "OZMAFS_FILE_ENTRY_CRASH_STAGE";
+    const FILE_ENTRY_CRASH_EXIT: i32 = 73;
+
+    fn seed_file_entry_crash_case(root: &Path, operation: &str) -> LocalItemStore {
+        let mut store = open_item_store_retry(root).unwrap();
+        store
+            .put("alice", "primary", "content-primary", 0, b"primary")
+            .unwrap();
+        store
+            .put("alice", "secondary", "content-secondary", 0, b"secondary")
+            .unwrap();
+        store
+            .put("alice", "tertiary", "content-tertiary", 0, b"tertiary")
+            .unwrap();
+        store
+            .put("bob", "foreign", "content-foreign", 0, b"foreign")
+            .unwrap();
+        match operation {
+            "create" => {
+                store
+                    .create_file_entry("alice", "/docs/original", "primary", false)
+                    .unwrap();
+                store
+                    .create_file_entry("bob", "/docs/foreign", "foreign", false)
+                    .unwrap();
+            }
+            "replace" => {
+                store
+                    .create_file_entry("alice", "/docs/target", "primary", false)
+                    .unwrap();
+                store
+                    .create_file_entry("bob", "/docs/foreign", "foreign", false)
+                    .unwrap();
+            }
+            "move" => {
+                store
+                    .create_file_entry("alice", "/docs/source", "primary", false)
+                    .unwrap();
+                store
+                    .create_file_entry("bob", "/docs/foreign", "foreign", false)
+                    .unwrap();
+            }
+            "move_replace" => {
+                store
+                    .create_file_entry("alice", "/docs/source", "primary", false)
+                    .unwrap();
+                store
+                    .create_file_entry("alice", "/docs/destination", "secondary", false)
+                    .unwrap();
+                store
+                    .create_file_entry("bob", "/docs/foreign", "foreign", false)
+                    .unwrap();
+            }
+            _ => panic!("unknown file-entry crash operation {operation}"),
+        }
+        store
+    }
+
+    fn apply_file_entry_crash_operation(store: &mut LocalItemStore, operation: &str) {
+        match operation {
+            "create" => {
+                store
+                    .create_file_entry("alice", "/docs/new", "secondary", false)
+                    .unwrap();
+            }
+            "replace" => {
+                store
+                    .create_file_entry("alice", "/docs/target", "tertiary", true)
+                    .unwrap();
+            }
+            "move" => {
+                store
+                    .move_file_entry("alice", "/docs/source", "/archive/source", false)
+                    .unwrap();
+            }
+            "move_replace" => {
+                store
+                    .move_file_entry("alice", "/docs/source", "/docs/destination", true)
+                    .unwrap();
+            }
+            _ => panic!("unknown file-entry crash operation {operation}"),
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FileEntryCrashObservables {
+        alice_items: SnapshotPage,
+        bob_items: SnapshotPage,
+        values: Vec<ItemValue>,
+        receipts: Vec<Option<PutReceipt>>,
+        alice_entries: FileEntrySnapshotPage,
+        alice_changes: FileEntryFeedPage,
+        bob_entries: FileEntrySnapshotPage,
+        bob_changes: FileEntryFeedPage,
+    }
+
+    fn file_entry_crash_observables(store: &LocalItemStore) -> FileEntryCrashObservables {
+        FileEntryCrashObservables {
+            alice_items: store.snapshot("alice", None, 128).unwrap(),
+            bob_items: store.snapshot("bob", None, 128).unwrap(),
+            values: ["primary", "secondary", "tertiary", "foreign"]
+                .into_iter()
+                .map(|item| {
+                    let owner = if item == "foreign" { "bob" } else { "alice" };
+                    store.get(owner, item, None).unwrap()
+                })
+                .collect(),
+            receipts: [
+                ("alice", "content-primary"),
+                ("alice", "content-secondary"),
+                ("alice", "content-tertiary"),
+                ("bob", "content-foreign"),
+            ]
+            .into_iter()
+            .map(|(owner, request)| store.lookup_receipt(owner, request))
+            .collect(),
+            alice_entries: store.file_entry_snapshot("alice", None, 128).unwrap(),
+            alice_changes: store.file_entry_feed("alice", None, 128).unwrap(),
+            bob_entries: store.file_entry_snapshot("bob", None, 128).unwrap(),
+            bob_changes: store.file_entry_feed("bob", None, 128).unwrap(),
+        }
+    }
+
+    #[test]
+    fn file_entry_crash_child_probe() {
+        let Some(root) = std::env::var_os(FILE_ENTRY_CRASH_ROOT) else {
+            return;
+        };
+        let operation = std::env::var(FILE_ENTRY_CRASH_OPERATION).unwrap();
+        let mut store = LocalItemStore::open(root).unwrap();
+        apply_file_entry_crash_operation(&mut store, &operation);
+        unsafe { libc::_exit(74) }
+    }
+
+    #[test]
+    fn file_entry_public_mutations_recover_across_process_termination_cuts() {
+        let stages = [
+            PublishStage::CatalogTempWritten,
+            PublishStage::CatalogTempSynced,
+            PublishStage::CatalogRenamed,
+            PublishStage::CatalogDirectorySynced,
+        ];
+        let operations = ["create", "replace", "move", "move_replace"];
+        for operation in operations {
+            let baseline_root = temp_store();
+            let baseline_store = seed_file_entry_crash_case(&baseline_root, operation);
+            let baseline = file_entry_crash_observables(&baseline_store);
+            drop(baseline_store);
+
+            let expected_root = temp_store();
+            let mut expected_store = seed_file_entry_crash_case(&expected_root, operation);
+            apply_file_entry_crash_operation(&mut expected_store, operation);
+            let expected = file_entry_crash_observables(&expected_store);
+            drop(expected_store);
+
+            for cut in stages {
+                let root = temp_store();
+                drop(seed_file_entry_crash_case(&root, operation));
+                let stage_name = format!("{cut:?}");
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("--exact")
+                    .arg("ozmafs::tests::file_entry_crash_child_probe")
+                    .env(FILE_ENTRY_CRASH_ROOT, &root)
+                    .env(FILE_ENTRY_CRASH_OPERATION, operation)
+                    .env(FILE_ENTRY_CRASH_STAGE, &stage_name)
+                    .status()
+                    .unwrap();
+                assert_eq!(
+                    child.code(),
+                    Some(FILE_ENTRY_CRASH_EXIT),
+                    "{operation} cut at {cut:?}"
+                );
+
+                let reopened = open_item_store_retry(&root).unwrap();
+                let committed = matches!(
+                    cut,
+                    PublishStage::CatalogRenamed | PublishStage::CatalogDirectorySynced
+                );
+                assert_eq!(
+                    file_entry_crash_observables(&reopened),
+                    if committed {
+                        expected.clone()
+                    } else {
+                        baseline.clone()
+                    },
+                    "reopened entries/feed after {operation} cut at {cut:?}"
+                );
+                assert!(
+                    fs::read_dir(&root).unwrap().all(|entry| {
+                        !entry
+                            .unwrap()
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".catalog-")
+                    }),
+                    "catalog temporary leaked after {operation} cut at {cut:?}"
+                );
+                drop(reopened);
+                fs::remove_dir_all(root).unwrap();
+            }
+            fs::remove_dir_all(baseline_root).unwrap();
+            fs::remove_dir_all(expected_root).unwrap();
         }
     }
 

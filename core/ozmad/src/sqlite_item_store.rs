@@ -43,6 +43,14 @@ const MAX_FILE_ENTRIES_TOTAL: u64 = 16_384;
 const MAX_FILE_ENTRY_CHANGES_PER_OWNER: u64 = 65_536;
 const MAX_FILE_ENTRY_CHANGES_TOTAL: u64 = 65_536;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileEntryTransactionStage {
+    DestinationDeleted,
+    EntryWritten,
+    ChangeWritten,
+    Committed,
+}
+
 /// Common byte operations that can be implemented by local and SQL providers.
 /// Authorization and owner derivation remain the responsibility of the broker.
 pub trait ItemStoreProvider {
@@ -1010,6 +1018,7 @@ impl SqliteItemStore {
                     params![owner, replaced],
                 )
                 .map_err(sql_error)?;
+            maybe_crash_file_entry_transaction(FileEntryTransactionStage::DestinationDeleted);
         }
         transaction
             .execute(
@@ -1017,6 +1026,7 @@ impl SqliteItemStore {
                 params![owner, path, item],
             )
             .map_err(sql_error)?;
+        maybe_crash_file_entry_transaction(FileEntryTransactionStage::EntryWritten);
         let entry_id = transaction.last_insert_rowid() as u64;
         let kind = if replaced_entry_id.is_some() {
             FileEntryChangeKind::Replaced
@@ -1038,7 +1048,9 @@ impl SqliteItemStore {
                 replaced_entry_id,
             },
         )?;
+        maybe_crash_file_entry_transaction(FileEntryTransactionStage::ChangeWritten);
         transaction.commit().map_err(sql_error)?;
+        maybe_crash_file_entry_transaction(FileEntryTransactionStage::Committed);
         Ok(FileEntry {
             entry_id,
             path: path.to_owned(),
@@ -1101,6 +1113,7 @@ impl SqliteItemStore {
                     params![owner, displaced],
                 )
                 .map_err(sql_error)?;
+            maybe_crash_file_entry_transaction(FileEntryTransactionStage::DestinationDeleted);
         }
         transaction
             .execute(
@@ -1108,6 +1121,7 @@ impl SqliteItemStore {
                 params![owner, entry_id, to],
             )
             .map_err(sql_error)?;
+        maybe_crash_file_entry_transaction(FileEntryTransactionStage::EntryWritten);
         append_file_entry_change(
             &transaction,
             owner,
@@ -1127,7 +1141,9 @@ impl SqliteItemStore {
                 replaced_entry_id: destination,
             },
         )?;
+        maybe_crash_file_entry_transaction(FileEntryTransactionStage::ChangeWritten);
         transaction.commit().map_err(sql_error)?;
+        maybe_crash_file_entry_transaction(FileEntryTransactionStage::Committed);
         Ok(FileEntry {
             entry_id,
             path: to.to_owned(),
@@ -1906,6 +1922,24 @@ fn sql_error(error: rusqlite::Error) -> StoreError {
 }
 
 #[cfg(test)]
+fn maybe_crash_file_entry_transaction(stage: FileEntryTransactionStage) {
+    let requested = match stage {
+        FileEntryTransactionStage::DestinationDeleted => "destination_deleted",
+        FileEntryTransactionStage::EntryWritten => "entry_written",
+        FileEntryTransactionStage::ChangeWritten => "change_written",
+        FileEntryTransactionStage::Committed => "committed",
+    };
+    if std::env::var("OZMA_SQLITE_FILE_ENTRY_CRASH_STAGE").as_deref() == Ok(requested) {
+        // Skip rusqlite/Rust destructors: the next process must recover the
+        // transaction from SQLite's WAL after an abrupt process termination.
+        unsafe { libc::_exit(73) }
+    }
+}
+
+#[cfg(not(test))]
+fn maybe_crash_file_entry_transaction(_stage: FileEntryTransactionStage) {}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ozmafs::ReceiptOutcome;
@@ -1929,8 +1963,39 @@ mod tests {
     }
 
     const SQLITE_CRASH_CHILD_DB: &str = "OZMA_SQLITE_CRASH_CHILD_DB";
+    const SQLITE_FILE_ENTRY_CRASH_DB: &str = "OZMA_SQLITE_FILE_ENTRY_CRASH_DB";
+    const SQLITE_FILE_ENTRY_CRASH_OPERATION: &str = "OZMA_SQLITE_FILE_ENTRY_CRASH_OPERATION";
+    const SQLITE_FILE_ENTRY_CRASH_STAGE: &str = "OZMA_SQLITE_FILE_ENTRY_CRASH_STAGE";
     const SQLITE_LOCK_CHILD_DB: &str = "OZMA_SQLITE_LOCK_CHILD_DB";
     const SQLITE_LOCK_CHILD_MODE: &str = "OZMA_SQLITE_LOCK_CHILD_MODE";
+
+    #[test]
+    fn sqlite_file_entry_crash_child() {
+        let Some(database) = std::env::var_os(SQLITE_FILE_ENTRY_CRASH_DB) else {
+            return;
+        };
+        let operation = std::env::var(SQLITE_FILE_ENTRY_CRASH_OPERATION).unwrap();
+        let mut store = SqliteItemStore::open(database).unwrap();
+        match operation.as_str() {
+            "create" => {
+                store
+                    .create_file_entry("alice", "/new", "source", false)
+                    .unwrap();
+            }
+            "create_replace" => {
+                store
+                    .create_file_entry("alice", "/dst", "source", true)
+                    .unwrap();
+            }
+            "move_replace" => {
+                store
+                    .move_file_entry("alice", "/src", "/dst", true)
+                    .unwrap();
+            }
+            _ => panic!("unknown SQLite file-entry crash operation"),
+        }
+        unsafe { libc::_exit(74) }
+    }
 
     #[test]
     fn sqlite_writer_lock_child_probe() {
@@ -2022,6 +2087,179 @@ mod tests {
 
         drop(reopened);
         fs::remove_dir_all(base).unwrap();
+    }
+
+    fn seed_file_entry_crash_database(database: &Path) {
+        let mut store = SqliteItemStore::open(database).unwrap();
+        store
+            .put("alice", "source", "source-put", 0, b"source-bytes")
+            .unwrap();
+        store
+            .put("alice", "displaced", "displaced-put", 0, b"displaced-bytes")
+            .unwrap();
+        store
+            .put("bob", "foreign", "foreign-put", 0, b"foreign-bytes")
+            .unwrap();
+        store
+            .create_file_entry("alice", "/src", "source", false)
+            .unwrap();
+        store
+            .create_file_entry("alice", "/dst", "displaced", false)
+            .unwrap();
+        store
+            .create_file_entry("bob", "/sentinel", "foreign", false)
+            .unwrap();
+    }
+
+    type ReceiptSnapshotRow = (
+        String,
+        String,
+        String,
+        u64,
+        String,
+        u64,
+        Option<u64>,
+        Option<u64>,
+        String,
+    );
+    type FileEntryChangeSnapshotRow = (
+        String,
+        u64,
+        String,
+        u64,
+        Option<String>,
+        String,
+        String,
+        u64,
+        Option<u64>,
+    );
+
+    fn sqlite_file_entry_state_dump(store: &SqliteItemStore) -> String {
+        let revisions: Vec<(String, String, u64, String, Vec<u8>)> = store
+            .connection
+            .prepare("SELECT owner,item,revision,digest,payload FROM revisions ORDER BY revision")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let heads: Vec<(String, String, u64)> = store
+            .connection
+            .prepare("SELECT owner,item,revision FROM heads ORDER BY owner,item")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let receipts: Vec<ReceiptSnapshotRow> = store
+            .connection
+            .prepare("SELECT owner,request_id,item,expected_revision,digest,payload_bytes,result_revision,current_revision,outcome FROM receipts ORDER BY owner,request_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let entries: Vec<(u64, String, String, String)> = store
+            .connection
+            .prepare("SELECT entry_id,owner,path,item FROM file_entries ORDER BY owner,path")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let changes: Vec<FileEntryChangeSnapshotRow> = store
+            .connection
+            .prepare("SELECT owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id FROM file_entry_changes ORDER BY owner,sequence")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let integrity: String = store
+            .connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .unwrap();
+        format!("{revisions:?}\n{heads:?}\n{receipts:?}\n{entries:?}\n{changes:?}\n{integrity}")
+    }
+
+    #[test]
+    fn sqlite_file_entry_process_crashes_recover_complete_transactions() {
+        let cases = [
+            ("create", "entry_written", false),
+            ("create", "change_written", false),
+            ("create", "committed", true),
+            ("create_replace", "destination_deleted", false),
+            ("create_replace", "entry_written", false),
+            ("create_replace", "change_written", false),
+            ("create_replace", "committed", true),
+            ("move_replace", "destination_deleted", false),
+            ("move_replace", "entry_written", false),
+            ("move_replace", "change_written", false),
+            ("move_replace", "committed", true),
+        ];
+
+        for (operation, stage, committed) in cases {
+            let base = path(&format!("file-entry-crash-{operation}-{stage}"));
+            private_dir(&base);
+            let database = base.join("items.sqlite");
+            seed_file_entry_crash_database(&database);
+            let baseline = {
+                let store = SqliteItemStore::open(&database).unwrap();
+                sqlite_file_entry_state_dump(&store)
+            };
+
+            let expected_database = base.join("expected.sqlite");
+            seed_file_entry_crash_database(&expected_database);
+            {
+                let mut expected = SqliteItemStore::open(&expected_database).unwrap();
+                match operation {
+                    "create" => expected
+                        .create_file_entry("alice", "/new", "source", false)
+                        .unwrap(),
+                    "create_replace" => expected
+                        .create_file_entry("alice", "/dst", "source", true)
+                        .unwrap(),
+                    "move_replace" => expected
+                        .move_file_entry("alice", "/src", "/dst", true)
+                        .unwrap(),
+                    _ => unreachable!(),
+                };
+            }
+            let expected = {
+                let store = SqliteItemStore::open(&expected_database).unwrap();
+                sqlite_file_entry_state_dump(&store)
+            };
+
+            let child = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("sqlite_item_store::tests::sqlite_file_entry_crash_child")
+                .env(SQLITE_FILE_ENTRY_CRASH_DB, &database)
+                .env(SQLITE_FILE_ENTRY_CRASH_OPERATION, operation)
+                .env(SQLITE_FILE_ENTRY_CRASH_STAGE, stage)
+                .status()
+                .unwrap();
+            assert_eq!(child.code(), Some(73), "{operation} at {stage}");
+
+            let reopened = SqliteItemStore::open(&database).unwrap();
+            let recovered = sqlite_file_entry_state_dump(&reopened);
+            assert_eq!(
+                recovered,
+                if committed { expected } else { baseline },
+                "{operation} at {stage}"
+            );
+            drop(reopened);
+            fs::remove_dir_all(base).unwrap();
+        }
     }
 
     #[test]
