@@ -38,6 +38,7 @@ REQUIRED_CASES = {
     "workload_stop_receipt_capacity",
     "ozmafs_revision_capacity",
     "ozmafs_item_capacity",
+    "ozmafs_receipt_capacity",
     "durable_receipts_after_hard_crash",
     "ace_journal_crash_recovery",
     "service_stop_workload_drain",
@@ -1672,6 +1673,310 @@ def validate_ozmafs_item_capacity(value: Any, dashboard_session: Any) -> None:
         raise ValueError("ozmafs_item_capacity must show non-mutating replay/denial, one durable terminal receipt, restart replay, and exact cleanup")
 
 
+def validate_ozmafs_receipt_capacity(value: Any, dashboard_session: Any) -> None:
+    """Require SCM evidence for the nonterminal full-receipt-table boundary."""
+    expected_keys = {
+        "status", "receipt_capacity", "seed_scope", "seed_operation", "seed_prefix",
+        "seed_receipts_added", "seed_rows_validated", "seed_receipts_removed",
+        "other_quota_headroom", "integrity_after_seed", "integrity_after_capacity_reclaim",
+        "integrity_after_cleanup", "service_pid_at_capacity", "service_pid_after_full_restart",
+        "service_pid_after_reclaim", "service_pid_after_cleanup", "baseline_state",
+        "capacity_state", "existing_request", "state_after_existing_replay", "unseen_request",
+        "state_after_denial", "state_after_full_restart_retry", "state_after_capacity_reclaim",
+        "state_after_reclaimed_commit", "cleanup", "state_after_cleanup",
+    }
+    if not isinstance(value, dict) or value.keys() != expected_keys or value.get("status") != "passed":
+        raise ValueError("ozmafs_receipt_capacity must include its exact passed evidence shape")
+    admin = dashboard_session.get("administrative_identity") if isinstance(dashboard_session, dict) else None
+    if not isinstance(admin, dict):
+        raise ValueError("ozmafs_receipt_capacity requires the signed administrative session scope")
+    expected_scope = {
+        "owner": admin.get("owner"),
+        "app_instance": admin.get("app_instance"),
+        "session": admin.get("session"),
+    }
+    prefix = value.get("seed_prefix")
+    baseline = value.get("baseline_state")
+    capacity = value.get("capacity_state")
+    cleanup = value.get("cleanup")
+    pids = [
+        value.get("service_pid_at_capacity"),
+        value.get("service_pid_after_full_restart"),
+        value.get("service_pid_after_reclaim"),
+        value.get("service_pid_after_cleanup"),
+    ]
+    if (
+        value.get("receipt_capacity") != 4096
+        or value.get("seed_scope") != expected_scope
+        or value.get("seed_operation") != "direct_sqlite_while_service_stopped"
+        or prefix != "scm-ozmafs-receipt-cap-2c6-seed-"
+        or value.get("seed_rows_validated") is not True
+        or type(value.get("seed_receipts_added")) is not int
+        or value.get("seed_receipts_added", 0) <= 0
+        or value.get("seed_receipts_removed") != value.get("seed_receipts_added")
+        or any(type(pid) is not int or pid <= 0 for pid in pids)
+        or len(set(pids)) != len(pids)
+        or value.get("integrity_after_seed") != "ok"
+        or value.get("integrity_after_capacity_reclaim") != "ok"
+        or value.get("integrity_after_cleanup") != "ok"
+        or not isinstance(baseline, dict)
+        or not isinstance(capacity, dict)
+        or not isinstance(cleanup, dict)
+        or cleanup.keys() != {
+            "seed_receipts_removed", "overflow_receipts_removed", "overflow_heads_removed",
+            "overflow_revisions_removed", "seed_scope_rows_only",
+        }
+        or cleanup.get("seed_receipts_removed") != 0
+        or cleanup.get("overflow_receipts_removed") != 1
+        or cleanup.get("overflow_heads_removed") != 1
+        or cleanup.get("overflow_revisions_removed") != 1
+        or cleanup.get("seed_scope_rows_only") is not True
+    ):
+        raise ValueError("ozmafs_receipt_capacity must bind signed scope, stopped-service seeding, clean integrity, and distinct service lifecycles")
+
+    count_fields = {
+        "item_count_total", "item_count_owner", "revision_count_total", "revision_count_owner",
+        "max_revision", "payload_bytes_total", "payload_bytes_owner", "receipt_count_total",
+        "receipt_count_owner", "receipt_payload_bytes_total", "receipt_payload_bytes_owner",
+        "seed_receipt_count_total", "seed_receipt_count_owner",
+    }
+    head_fields = {"item", "revision", "digest_sha256", "bytes_sha256", "bytes_length"}
+    state_fields = count_fields | {
+        "known_item_head", "overflow_item_head", "known_receipt_present", "overflow_receipt_present",
+        "non_seed_receipts_sha256",
+    }
+
+    def valid_head(candidate: Any, item: str) -> bool:
+        return (
+            isinstance(candidate, dict)
+            and candidate.keys() == head_fields
+            and candidate.get("item") == item
+            and type(candidate.get("revision")) is int
+            and candidate["revision"] > 0
+            and type(candidate.get("bytes_length")) is int
+            and candidate["bytes_length"] > 0
+            and isinstance(candidate.get("digest_sha256"), str)
+            and SHA256_RE.fullmatch(candidate["digest_sha256"])
+            and isinstance(candidate.get("bytes_sha256"), str)
+            and SHA256_RE.fullmatch(candidate["bytes_sha256"])
+            and candidate["digest_sha256"] == candidate["bytes_sha256"]
+        )
+
+    def valid_state(candidate: Any, *, overflow_present: bool) -> bool:
+        if not isinstance(candidate, dict) or candidate.keys() != state_fields:
+            return False
+        if any(type(candidate.get(field)) is not int or candidate[field] < 0 for field in count_fields):
+            return False
+        if (
+            any(candidate[owner] > candidate[total] for owner, total in (
+                ("item_count_owner", "item_count_total"),
+                ("revision_count_owner", "revision_count_total"),
+                ("receipt_count_owner", "receipt_count_total"),
+                ("payload_bytes_owner", "payload_bytes_total"),
+                ("receipt_payload_bytes_owner", "receipt_payload_bytes_total"),
+                ("seed_receipt_count_owner", "seed_receipt_count_total"),
+            ))
+            or candidate["item_count_total"] >= 2048
+            or candidate["item_count_owner"] >= 2048
+            or candidate["revision_count_total"] >= 8192
+            or candidate["revision_count_owner"] >= 8192
+            or candidate["receipt_count_total"] > 4096
+            or candidate["receipt_count_owner"] > 4096
+            or candidate["payload_bytes_total"] + candidate["receipt_payload_bytes_total"] >= 64 * 1024 * 1024
+            or candidate["payload_bytes_owner"] + candidate["receipt_payload_bytes_owner"] >= 64 * 1024 * 1024
+            or not isinstance(candidate.get("non_seed_receipts_sha256"), str)
+            or not SHA256_RE.fullmatch(candidate["non_seed_receipts_sha256"])
+        ):
+            return False
+        if (
+            not valid_head(candidate.get("known_item_head"), "scm-ozmafs-receipt-cap-2c6-replay")
+            or candidate.get("known_receipt_present") is not True
+            or candidate.get("overflow_receipt_present") is not overflow_present
+        ):
+            return False
+        if overflow_present:
+            return valid_head(candidate.get("overflow_item_head"), "scm-ozmafs-receipt-cap-2c6-overflow")
+        return candidate.get("overflow_item_head") is None
+
+    state_names = (
+        "baseline_state", "capacity_state", "state_after_existing_replay", "state_after_denial",
+        "state_after_full_restart_retry", "state_after_capacity_reclaim",
+        "state_after_reclaimed_commit", "state_after_cleanup",
+    )
+    states = {name: value.get(name) for name in state_names}
+    if not valid_state(baseline, overflow_present=False) or not valid_state(capacity, overflow_present=False):
+        raise ValueError("ozmafs_receipt_capacity baseline or full-capacity state has an invalid shape")
+    if (
+        baseline["receipt_count_total"] >= 4096
+        or baseline["receipt_count_owner"] > baseline["receipt_count_total"]
+        or baseline["seed_receipt_count_total"] != 0
+        or baseline["seed_receipt_count_owner"] != 0
+        or baseline["known_item_head"]["bytes_length"] != len(b"receipt-cap-original")
+        or baseline["known_item_head"]["bytes_sha256"] != hashlib.sha256(b"receipt-cap-original").hexdigest()
+        or baseline["known_item_head"]["digest_sha256"] != baseline["known_item_head"]["bytes_sha256"]
+    ):
+        raise ValueError("ozmafs_receipt_capacity baseline does not preserve a valid signed receipt below the cap")
+    added = 4096 - baseline["receipt_count_total"]
+    if (
+        value.get("seed_receipts_added") != added
+        or capacity["receipt_count_total"] != 4096
+        or capacity["receipt_count_owner"] != baseline["receipt_count_owner"] + added
+        or capacity["receipt_count_owner"] > 4096
+        or capacity["seed_receipt_count_total"] != added
+        or capacity["seed_receipt_count_owner"] != added
+    ):
+        raise ValueError("ozmafs_receipt_capacity must seed exactly the global receipt table cap with valid scoped rows")
+
+    headroom = value.get("other_quota_headroom")
+    headroom_fields = {
+        "item_count_total", "item_count_owner", "revision_count_total", "revision_count_owner",
+        "receipt_count_total", "receipt_count_owner", "stored_payload_bytes_total",
+        "stored_payload_bytes_owner", "database_bytes", "page_size", "overflow_payload_bytes",
+    }
+    if (
+        not isinstance(headroom, dict)
+        or headroom.keys() != headroom_fields
+        or any(type(headroom.get(field)) is not int or headroom[field] < 0 for field in headroom_fields)
+        or headroom.get("receipt_count_total") != 4096
+        or headroom.get("receipt_count_owner") != capacity["receipt_count_owner"]
+        or headroom.get("item_count_total", 2048) >= 2048
+        or headroom.get("item_count_owner", 2048) >= 2048
+        or headroom.get("revision_count_total", 8192) >= 8192
+        or headroom.get("revision_count_owner", 8192) >= 8192
+        or headroom.get("stored_payload_bytes_total", 64 * 1024 * 1024)
+        + headroom.get("overflow_payload_bytes", 0) >= 64 * 1024 * 1024
+        or headroom.get("stored_payload_bytes_owner", 64 * 1024 * 1024)
+        + headroom.get("overflow_payload_bytes", 0) >= 64 * 1024 * 1024
+        or headroom.get("database_bytes", 64 * 1024 * 1024)
+        + headroom.get("overflow_payload_bytes", 0)
+        + headroom.get("page_size", 0) * 4 > 64 * 1024 * 1024
+        or headroom.get("item_count_total") != capacity["item_count_total"]
+        or headroom.get("item_count_owner") != capacity["item_count_owner"]
+        or headroom.get("revision_count_total") != capacity["revision_count_total"]
+        or headroom.get("revision_count_owner") != capacity["revision_count_owner"]
+        or headroom.get("stored_payload_bytes_total") != capacity["payload_bytes_total"] + capacity["receipt_payload_bytes_total"]
+        or headroom.get("stored_payload_bytes_owner") != capacity["payload_bytes_owner"] + capacity["receipt_payload_bytes_owner"]
+    ):
+        raise ValueError("ozmafs_receipt_capacity must show revision, item, payload, and database quotas below capacity")
+
+    known_payload = {
+        "item": "scm-ozmafs-receipt-cap-2c6-replay",
+        "bytes": list(b"receipt-cap-original"),
+        "expected_revision": 0,
+    }
+    unseen_payload = {
+        "item": "scm-ozmafs-receipt-cap-2c6-overflow",
+        "bytes": list(b"receipt-cap-overflow"),
+        "expected_revision": 0,
+    }
+
+    def request_id(payload: dict[str, Any]) -> str:
+        return hashlib.sha256(
+            json.dumps(("ozma_fs_put", payload), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+
+    known = value.get("existing_request")
+    unseen = value.get("unseen_request")
+    known_id = request_id(known_payload)
+    unseen_id = request_id(unseen_payload)
+    known_response = {
+        "request_id": known_id,
+        "revision": baseline["known_item_head"]["revision"],
+        "outcome": "committed",
+    }
+    if (
+        not isinstance(known, dict)
+        or known.keys() != {"payload", "request_id", "initial_response", "response_at_capacity"}
+        or known.get("payload") != known_payload
+        or known.get("request_id") != known_id
+        or known.get("initial_response") != known_response
+        or known.get("response_at_capacity") != known_response
+        or not isinstance(unseen, dict)
+        or unseen.keys() != {
+            "payload", "request_id", "fault_at_capacity", "receipt_present_at_capacity",
+            "item_present_at_capacity", "fault_after_restart_while_full",
+            "receipt_present_after_restart", "post_reclaim_response",
+        }
+        or unseen.get("payload") != unseen_payload
+        or unseen.get("request_id") != unseen_id
+        or unseen.get("fault_at_capacity") != "resource_exhausted"
+        or unseen.get("receipt_present_at_capacity") is not False
+        or unseen.get("item_present_at_capacity") is not False
+        or unseen.get("fault_after_restart_while_full") != "resource_exhausted"
+        or unseen.get("receipt_present_after_restart") is not False
+    ):
+        raise ValueError("ozmafs_receipt_capacity must bind exact request IDs and distinguish a nonterminal denial from a receipt")
+
+    live_states = (
+        ("capacity_state", False),
+        ("state_after_existing_replay", False),
+        ("state_after_denial", False),
+        ("state_after_full_restart_retry", False),
+        ("state_after_capacity_reclaim", False),
+        ("state_after_reclaimed_commit", True),
+        ("state_after_cleanup", False),
+    )
+    for name, overflow_present in live_states:
+        if not valid_state(states[name], overflow_present=overflow_present):
+            raise ValueError(f"ozmafs_receipt_capacity snapshot {name} has an invalid shape")
+
+    unchanged_receipt_states = (
+        "capacity_state", "state_after_existing_replay", "state_after_denial",
+        "state_after_full_restart_retry", "state_after_capacity_reclaim", "state_after_cleanup",
+    )
+    if any(
+        states[name]["non_seed_receipts_sha256"] != baseline["non_seed_receipts_sha256"]
+        for name in unchanged_receipt_states
+    ) or states["state_after_reclaimed_commit"]["non_seed_receipts_sha256"] == baseline["non_seed_receipts_sha256"]:
+        raise ValueError("ozmafs_receipt_capacity must preserve the full non-seed receipt set through denial/reclaim/cleanup and change it only for the post-reclaim commit")
+
+    expected_capacity = dict(baseline)
+    expected_capacity.update({
+        "receipt_count_total": 4096,
+        "receipt_count_owner": baseline["receipt_count_owner"] + added,
+        "seed_receipt_count_total": added,
+        "seed_receipt_count_owner": added,
+    })
+    expected_commit = dict(baseline)
+    size = len(bytes(unseen_payload["bytes"]))
+    for field in ("item_count_total", "item_count_owner", "revision_count_total", "revision_count_owner", "receipt_count_total", "receipt_count_owner"):
+        expected_commit[field] += 1
+    expected_commit["max_revision"] += 1
+    expected_commit["payload_bytes_total"] += size
+    expected_commit["payload_bytes_owner"] += size
+    expected_commit["receipt_payload_bytes_total"] += size
+    expected_commit["receipt_payload_bytes_owner"] += size
+    expected_commit["overflow_item_head"] = states["state_after_reclaimed_commit"].get("overflow_item_head")
+    expected_commit["overflow_receipt_present"] = True
+    committed_response = {
+        "request_id": unseen_id,
+        "revision": expected_commit["max_revision"],
+        "outcome": "committed",
+    }
+    expected_commit["overflow_item_head"] = {
+        "item": unseen_payload["item"],
+        "revision": expected_commit["max_revision"],
+        "digest_sha256": hashlib.sha256(bytes(unseen_payload["bytes"])).hexdigest(),
+        "bytes_sha256": hashlib.sha256(bytes(unseen_payload["bytes"])).hexdigest(),
+        "bytes_length": size,
+    }
+    # The digest itself is opaque to the report validator. Its relation to
+    # baseline is checked above; the native harness computes it from every
+    # non-seed receipt row, including this newly committed request.
+    expected_commit["non_seed_receipts_sha256"] = states["state_after_reclaimed_commit"]["non_seed_receipts_sha256"]
+    if (
+        states["capacity_state"] != expected_capacity
+        or states["state_after_existing_replay"] != expected_capacity
+        or states["state_after_denial"] != expected_capacity
+        or states["state_after_full_restart_retry"] != expected_capacity
+        or states["state_after_capacity_reclaim"] != baseline
+        or states["state_after_reclaimed_commit"] != expected_commit
+        or states["state_after_cleanup"] != baseline
+        or unseen.get("post_reclaim_response") != committed_response
+    ):
+        raise ValueError("ozmafs_receipt_capacity must show exact replay at capacity, nonpersisted ResourceExhausted retries, later first commit, and baseline restoration")
+
+
 def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_root: str) -> None:
     if not isinstance(value, dict) or value.get("status") != "passed":
         raise ValueError("dashboard_service_restart_replay must report passed")
@@ -2208,6 +2513,10 @@ def validate(report: Any) -> None:
     )
     validate_ozmafs_item_capacity(
         cases["ozmafs_item_capacity"],
+        cases["dashboard_service_session"],
+    )
+    validate_ozmafs_receipt_capacity(
+        cases["ozmafs_receipt_capacity"],
         cases["dashboard_service_session"],
     )
     crash_receipts = cases["durable_receipts_after_hard_crash"]

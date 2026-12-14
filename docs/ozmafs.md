@@ -209,7 +209,12 @@ are passed to the provider for owner and anchor validation; the storage owner
 always comes from authenticated session context. The
 wire payload uses typed JSON with an 8 KiB byte cap to stay within the 64 KiB
 broker frame. Put uses the broker request ID as the durable CAS/idempotency
-key and returns committed or terminal conflict/quota receipts; get may read a
+key and returns committed or terminal conflict/quota receipts. If the global
+4,096-row receipt table is full, an unseen Put instead returns
+`ResourceExhausted` before mutation and writes no receipt; repeating that ID
+while full is denied again, while the same ID may execute after receipt
+capacity is reclaimed. Existing exact receipts continue to replay at capacity.
+Get may read a
 head or pinned revision. Lease requests bind opaque incarnation tokens to the
 authenticated app instance and owner. The signed-app QEMU smoke on a provisional kernel exercises snapshot/feed
 owner scope, cross-owner cursor denial, prefix index results and watermark,

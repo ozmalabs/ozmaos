@@ -871,6 +871,107 @@ CASES["ozmafs_item_capacity"] = {
     },
     "state_after_cleanup": deepcopy(_item_baseline_state),
 }
+
+_receipt_known_payload = {
+    "item": "scm-ozmafs-receipt-cap-2c6-replay",
+    "bytes": list(b"receipt-cap-original"), "expected_revision": 0,
+}
+_receipt_overflow_payload = {
+    "item": "scm-ozmafs-receipt-cap-2c6-overflow",
+    "bytes": list(b"receipt-cap-overflow"), "expected_revision": 0,
+}
+_receipt_known_id = hashlib.sha256(json.dumps(
+    ("ozma_fs_put", _receipt_known_payload), separators=(",", ":"),
+    ensure_ascii=False, sort_keys=True,
+).encode()).hexdigest()
+_receipt_overflow_id = hashlib.sha256(json.dumps(
+    ("ozma_fs_put", _receipt_overflow_payload), separators=(",", ":"),
+    ensure_ascii=False, sort_keys=True,
+).encode()).hexdigest()
+_receipt_seed_count = 4086
+_receipt_known_head = {
+    "item": _receipt_known_payload["item"], "revision": 6,
+    "digest_sha256": hashlib.sha256(bytes(_receipt_known_payload["bytes"])).hexdigest(),
+    "bytes_sha256": hashlib.sha256(bytes(_receipt_known_payload["bytes"])).hexdigest(),
+    "bytes_length": len(bytes(_receipt_known_payload["bytes"])),
+}
+
+def _receipt_state(*, seeded: bool, committed: bool = False) -> dict:
+    state = {
+        "item_count_total": 5, "item_count_owner": 3,
+        "revision_count_total": 6, "revision_count_owner": 4,
+        "max_revision": 6, "payload_bytes_total": 90, "payload_bytes_owner": 55,
+        "receipt_count_total": 10, "receipt_count_owner": 7,
+        "receipt_payload_bytes_total": 90, "receipt_payload_bytes_owner": 55,
+        "seed_receipt_count_total": 0, "seed_receipt_count_owner": 0,
+        "non_seed_receipts_sha256": "a" * 64,
+        "known_item_head": deepcopy(_receipt_known_head), "overflow_item_head": None,
+        "known_receipt_present": True, "overflow_receipt_present": False,
+    }
+    if seeded:
+        for field in ("receipt_count_total", "receipt_count_owner"):
+            state[field] += _receipt_seed_count
+        state["seed_receipt_count_total"] = _receipt_seed_count
+        state["seed_receipt_count_owner"] = _receipt_seed_count
+    if committed:
+        size = len(bytes(_receipt_overflow_payload["bytes"]))
+        for field in ("item_count_total", "item_count_owner", "revision_count_total", "revision_count_owner", "receipt_count_total", "receipt_count_owner"):
+            state[field] += 1
+        state["max_revision"] = 7
+        for field in ("payload_bytes_total", "payload_bytes_owner", "receipt_payload_bytes_total", "receipt_payload_bytes_owner"):
+            state[field] += size
+        digest = hashlib.sha256(bytes(_receipt_overflow_payload["bytes"])).hexdigest()
+        state["overflow_item_head"] = {
+            "item": _receipt_overflow_payload["item"], "revision": 7,
+            "digest_sha256": digest, "bytes_sha256": digest, "bytes_length": size,
+        }
+        state["overflow_receipt_present"] = True
+        state["non_seed_receipts_sha256"] = "b" * 64
+    return state
+
+_receipt_baseline = _receipt_state(seeded=False)
+_receipt_capacity_state = _receipt_state(seeded=True)
+_receipt_post_commit = _receipt_state(seeded=False, committed=True)
+_receipt_response = {"request_id": _receipt_overflow_id, "revision": 7, "outcome": "committed"}
+CASES["ozmafs_receipt_capacity"] = {
+    "status": "passed", "receipt_capacity": 4096,
+    "seed_scope": {"owner": "windows-scm-integration-owner", "app_instance": "windows-scm-integration-instance", "session": "windows-scm-integration-session"},
+    "seed_operation": "direct_sqlite_while_service_stopped",
+    "seed_prefix": "scm-ozmafs-receipt-cap-2c6-seed-",
+    "seed_receipts_added": _receipt_seed_count, "seed_rows_validated": True,
+    "seed_receipts_removed": _receipt_seed_count,
+    "other_quota_headroom": {
+        "item_count_total": 5, "item_count_owner": 3,
+        "revision_count_total": 6, "revision_count_owner": 4,
+        "receipt_count_total": 4096, "receipt_count_owner": 4093,
+        "stored_payload_bytes_total": 180, "stored_payload_bytes_owner": 110,
+        "database_bytes": 2 * 1024 * 1024, "page_size": 4096,
+        "overflow_payload_bytes": len(bytes(_receipt_overflow_payload["bytes"])),
+    },
+    "integrity_after_seed": "ok", "integrity_after_capacity_reclaim": "ok", "integrity_after_cleanup": "ok",
+    "service_pid_at_capacity": 40, "service_pid_after_full_restart": 41,
+    "service_pid_after_reclaim": 42, "service_pid_after_cleanup": 43,
+    "baseline_state": deepcopy(_receipt_baseline), "capacity_state": deepcopy(_receipt_capacity_state),
+    "existing_request": {
+        "payload": deepcopy(_receipt_known_payload), "request_id": _receipt_known_id,
+        "initial_response": {"request_id": _receipt_known_id, "revision": 6, "outcome": "committed"},
+        "response_at_capacity": {"request_id": _receipt_known_id, "revision": 6, "outcome": "committed"},
+    },
+    "state_after_existing_replay": deepcopy(_receipt_capacity_state),
+    "unseen_request": {
+        "payload": deepcopy(_receipt_overflow_payload), "request_id": _receipt_overflow_id,
+        "fault_at_capacity": "resource_exhausted", "receipt_present_at_capacity": False,
+        "item_present_at_capacity": False, "fault_after_restart_while_full": "resource_exhausted",
+        "receipt_present_after_restart": False, "post_reclaim_response": deepcopy(_receipt_response),
+    },
+    "state_after_denial": deepcopy(_receipt_capacity_state),
+    "state_after_full_restart_retry": deepcopy(_receipt_capacity_state),
+    "state_after_capacity_reclaim": deepcopy(_receipt_baseline),
+    "state_after_reclaimed_commit": deepcopy(_receipt_post_commit),
+    "cleanup": {"seed_receipts_removed": 0, "overflow_receipts_removed": 1, "overflow_heads_removed": 1, "overflow_revisions_removed": 1, "seed_scope_rows_only": True},
+    "state_after_cleanup": deepcopy(_receipt_baseline),
+}
+
 CASES["durable_receipts_after_hard_crash"] = {
     "status": "passed",
     "settings": {
@@ -1646,6 +1747,41 @@ class WindowsServiceReportTests(unittest.TestCase):
             with self.subTest(mutation=name):
                 value = report()
                 mutate(value["cases"] if name == "missing_case" else value["cases"]["ozmafs_item_capacity"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_ozmafs_receipt_capacity_requires_nonterminal_denial_and_reclaim(self) -> None:
+        VALIDATOR.validate(report())
+        mutations = (
+            ("missing_case", lambda c: c.pop("ozmafs_receipt_capacity")),
+            ("capacity", lambda c: c.__setitem__("receipt_capacity", 4095)),
+            ("scope", lambda c: c["seed_scope"].__setitem__("owner", "other-owner")),
+            ("seed_count", lambda c: c.__setitem__("seed_receipts_added", 1)),
+            ("forged_total_headroom", lambda c: c["other_quota_headroom"].__setitem__("stored_payload_bytes_total", c["other_quota_headroom"]["stored_payload_bytes_total"] + 1)),
+            ("forged_owner_headroom", lambda c: c["other_quota_headroom"].__setitem__("stored_payload_bytes_owner", c["other_quota_headroom"]["stored_payload_bytes_owner"] + 1)),
+            ("payload_state_over_cap", lambda c: c["capacity_state"].__setitem__("payload_bytes_total", 64 * 1024 * 1024)),
+            ("receipt_payload_state_over_cap", lambda c: c["capacity_state"].__setitem__("receipt_payload_bytes_total", 64 * 1024 * 1024)),
+            ("seed_unchecked", lambda c: c.__setitem__("seed_rows_validated", False)),
+            ("global_capacity", lambda c: c["capacity_state"].__setitem__("receipt_count_total", 4095)),
+            ("owner_capacity", lambda c: c["capacity_state"].__setitem__("receipt_count_owner", 4092)),
+            ("receipt_persisted", lambda c: c["state_after_denial"].__setitem__("overflow_receipt_present", True)),
+            ("item_created", lambda c: c["state_after_denial"].__setitem__("overflow_item_head", {"bad": True})),
+            ("wrong_fault", lambda c: c["unseen_request"].__setitem__("fault_at_capacity", "quota_exceeded")),
+            ("restart_retry_mutated", lambda c: c["state_after_full_restart_retry"].__setitem__("receipt_count_total", 4097)),
+            ("reclaim_not_baseline", lambda c: c["state_after_capacity_reclaim"].__setitem__("receipt_count_total", 4096)),
+            ("forged_receipt_set", lambda c: c["state_after_denial"].__setitem__("non_seed_receipts_sha256", "f" * 64)),
+            ("unbound_head_digest", lambda c: c["baseline_state"]["known_item_head"].__setitem__("digest_sha256", "f" * 64)),
+            ("no_post_reclaim_commit", lambda c: c["unseen_request"]["post_reclaim_response"].__setitem__("outcome", "resource_exhausted")),
+            ("cleanup_seed_rows", lambda c: c["cleanup"].__setitem__("seed_receipts_removed", 1)),
+            ("not_restored", lambda c: c["state_after_cleanup"].__setitem__("receipt_count_total", 4097)),
+            ("integrity", lambda c: c.__setitem__("integrity_after_capacity_reclaim", "corrupt")),
+            ("pid_reused", lambda c: c.__setitem__("service_pid_after_cleanup", c["service_pid_at_capacity"])),
+            ("extra_field", lambda c: c.__setitem__("extra", True)),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"] if name == "missing_case" else value["cases"]["ozmafs_receipt_capacity"])
                 with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 

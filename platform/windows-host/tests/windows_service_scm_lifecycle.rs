@@ -57,6 +57,10 @@ const SCM_OZMAFS_ITEM_CAPACITY: u64 = 2048;
 const SCM_OZMAFS_ITEM_CAP_SEED_PREFIX: &str = "scm-item-cap-2c6-seed-";
 const SCM_OZMAFS_ITEM_CAP_REPLAY_ITEM: &str = "scm-item-cap-2c6-replay";
 const SCM_OZMAFS_ITEM_CAP_OVERFLOW_ITEM: &str = "scm-item-cap-2c6-overflow";
+const SCM_OZMAFS_RECEIPT_CAPACITY: u64 = 4096;
+const SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX: &str = "scm-ozmafs-receipt-cap-2c6-seed-";
+const SCM_OZMAFS_RECEIPT_CAP_REPLAY_ITEM: &str = "scm-ozmafs-receipt-cap-2c6-replay";
+const SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM: &str = "scm-ozmafs-receipt-cap-2c6-overflow";
 const SCM_FILE_ENTRY_OWNER: &str = "windows-scm-integration-owner";
 const SCM_FILE_ENTRY_A_PATH: &str = "/scm/a";
 const SCM_FILE_ENTRY_B_PATH: &str = "/scm/b";
@@ -3187,6 +3191,12 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         evidence
             .cases
             .insert("ozmafs_item_capacity".into(), ozmafs_item_case);
+
+        set_stage(&mut evidence, "ozmafs_receipt_capacity");
+        let ozmafs_receipt_case = run_ozmafs_receipt_capacity_case(fixture, admin_scope)?;
+        evidence
+            .cases
+            .insert("ozmafs_receipt_capacity".into(), ozmafs_receipt_case);
 
         set_stage(&mut evidence, "workload_resource_limits");
         let initial_service_pid = query_status(&fixture.service_name)
@@ -6831,6 +6841,808 @@ fn remove_ozmafs_item_cap_seed(
         "receipt_rows_removed":receipt_rows_removed,
         "seed_scope_rows_only":true
     }))
+}
+
+fn run_ozmafs_receipt_capacity_case(
+    fixture: &Fixture,
+    signed_scope: &AppSessionContext,
+) -> Result<serde_json::Value, String> {
+    let database = fixture.root.join("state/ozmafs.sqlite");
+    let committed_payload = json!({
+        "item":SCM_OZMAFS_RECEIPT_CAP_REPLAY_ITEM,
+        "bytes":b"receipt-cap-original",
+        "expected_revision":0
+    });
+    let committed_request_id = request_id_for("ozma_fs_put", &committed_payload)?;
+    let committed_response =
+        pipe_request(&fixture.pipe_name, "ozma_fs_put", committed_payload.clone())?;
+    if committed_response["request_id"] != committed_request_id
+        || committed_response["outcome"] != "committed"
+        || committed_response["revision"].as_u64().is_none()
+    {
+        return Err(format!(
+            "OzmaFS receipt-cap replay seed did not commit through signed SCM route: {committed_response}"
+        ));
+    }
+    let baseline_state = read_ozmafs_receipt_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX,
+        SCM_OZMAFS_RECEIPT_CAP_REPLAY_ITEM,
+        SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM,
+        &committed_request_id,
+        "",
+    )?;
+    if baseline_state["receipt_count_total"]
+        .as_u64()
+        .unwrap_or(u64::MAX)
+        >= SCM_OZMAFS_RECEIPT_CAPACITY
+        || !baseline_state["overflow_item_head"].is_null()
+        || baseline_state["overflow_receipt_present"] != false
+        || baseline_state["seed_receipt_count_total"] != 0
+        || baseline_state["known_item_head"].is_null()
+    {
+        return Err(format!(
+            "OzmaFS receipt-cap fixture is not seedable: {baseline_state}"
+        ));
+    }
+
+    let status_before_seed = query_status(&fixture.service_name)
+        .map_err(|error| format!("query service before OzmaFS receipt-cap seed: {error}"))?;
+    let pid_before_seed = status_before_seed
+        .process_id
+        .ok_or("service status omitted PID before OzmaFS receipt-cap seed")?;
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    let (capacity_state, seed_receipts_added) = seed_ozmafs_receipts_to_capacity(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX,
+        SCM_OZMAFS_RECEIPT_CAP_REPLAY_ITEM,
+        SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM,
+        &committed_request_id,
+    )?;
+    if capacity_state["receipt_count_total"] != SCM_OZMAFS_RECEIPT_CAPACITY
+        || capacity_state["receipt_count_owner"]
+            .as_u64()
+            .unwrap_or(u64::MAX)
+            != baseline_state["receipt_count_owner"]
+                .as_u64()
+                .unwrap_or(u64::MAX)
+                + seed_receipts_added
+    {
+        return Err(format!(
+            "OzmaFS receipt seed did not reach the global table capacity: {capacity_state}"
+        ));
+    }
+    let other_quota_headroom = read_ozmafs_receipt_capacity_headroom(
+        &database,
+        &signed_scope.owner,
+        b"receipt-cap-overflow".len() as u64,
+    )?;
+    let integrity_after_seed =
+        check_ozmafs_database_integrity(&database, "after receipt-cap seed")?;
+
+    run_service_cli(fixture, "start")?;
+    let service_pid_at_capacity = wait_running(
+        &fixture.service_name,
+        Some(pid_before_seed),
+        Duration::from_secs(45),
+    )?;
+    let committed_replay =
+        pipe_request(&fixture.pipe_name, "ozma_fs_put", committed_payload.clone())?;
+    if committed_replay != committed_response {
+        return Err(format!(
+            "existing OzmaFS receipt did not replay at capacity: initial={committed_response}; replay={committed_replay}"
+        ));
+    }
+    let state_after_existing_replay = read_ozmafs_receipt_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX,
+        SCM_OZMAFS_RECEIPT_CAP_REPLAY_ITEM,
+        SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM,
+        &committed_request_id,
+        "",
+    )?;
+    if state_after_existing_replay != capacity_state {
+        return Err(format!(
+            "existing OzmaFS receipt replay changed full-capacity state: before={capacity_state}; after={state_after_existing_replay}"
+        ));
+    }
+
+    let overflow_payload = json!({
+        "item":SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM,
+        "bytes":b"receipt-cap-overflow",
+        "expected_revision":0
+    });
+    let overflow_request_id = request_id_for("ozma_fs_put", &overflow_payload)?;
+    if overflow_request_id == committed_request_id {
+        return Err("distinct OzmaFS receipt-cap requests generated the same request ID".into());
+    }
+    let overflow_error = pipe_request(&fixture.pipe_name, "ozma_fs_put", overflow_payload.clone())
+        .expect_err("unseen OzmaFS Put at receipt capacity must fail before mutation");
+    require_ozmafs_receipt_capacity_denial(&overflow_error, &overflow_request_id)?;
+    let state_after_denial = read_ozmafs_receipt_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX,
+        SCM_OZMAFS_RECEIPT_CAP_REPLAY_ITEM,
+        SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM,
+        &committed_request_id,
+        &overflow_request_id,
+    )?;
+    if state_after_denial != capacity_state {
+        return Err(format!(
+            "OzmaFS receipt-cap denial changed durable state: before={capacity_state}; after={state_after_denial}"
+        ));
+    }
+    let status_after_denial = query_status(&fixture.service_name)
+        .map_err(|error| format!("query service after OzmaFS receipt-cap denial: {error}"))?;
+    if status_after_denial.current_state != ServiceState::Running
+        || status_after_denial.process_id != Some(service_pid_at_capacity)
+    {
+        return Err(format!(
+            "service did not remain Running after OzmaFS receipt-cap denial: {status_after_denial:?}"
+        ));
+    }
+
+    run_service_cli(fixture, "restart")?;
+    let service_pid_after_full_restart = wait_running(
+        &fixture.service_name,
+        Some(service_pid_at_capacity),
+        Duration::from_secs(45),
+    )?;
+    let overflow_retry_while_full =
+        pipe_request(&fixture.pipe_name, "ozma_fs_put", overflow_payload.clone())
+            .expect_err("same unseen OzmaFS Put must remain denied while receipt table is full");
+    require_ozmafs_receipt_capacity_denial(&overflow_retry_while_full, &overflow_request_id)?;
+    let state_after_full_restart_retry = read_ozmafs_receipt_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX,
+        SCM_OZMAFS_RECEIPT_CAP_REPLAY_ITEM,
+        SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM,
+        &committed_request_id,
+        &overflow_request_id,
+    )?;
+    if state_after_full_restart_retry != capacity_state {
+        return Err(format!(
+            "repeated OzmaFS receipt-cap denial created a receipt or changed state: expected={capacity_state}; actual={state_after_full_restart_retry}"
+        ));
+    }
+
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    let seed_receipts_removed = remove_ozmafs_receipt_cap_seed(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX,
+        seed_receipts_added,
+    )?;
+    let state_after_capacity_reclaim = read_ozmafs_receipt_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX,
+        SCM_OZMAFS_RECEIPT_CAP_REPLAY_ITEM,
+        SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM,
+        &committed_request_id,
+        &overflow_request_id,
+    )?;
+    if seed_receipts_removed != seed_receipts_added
+        || state_after_capacity_reclaim != baseline_state
+    {
+        return Err(format!(
+            "OzmaFS receipt-cap seed cleanup did not restore the pre-seed state: baseline={baseline_state}; after={state_after_capacity_reclaim}; removed={seed_receipts_removed}"
+        ));
+    }
+    let integrity_after_reclaim =
+        check_ozmafs_database_integrity(&database, "after receipt-cap seed reclaim")?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_after_reclaim = wait_running(
+        &fixture.service_name,
+        Some(service_pid_after_full_restart),
+        Duration::from_secs(45),
+    )?;
+    let overflow_committed =
+        pipe_request(&fixture.pipe_name, "ozma_fs_put", overflow_payload.clone())?;
+    if overflow_committed["request_id"] != overflow_request_id
+        || overflow_committed["outcome"] != "committed"
+        || overflow_committed["revision"].as_u64().is_none()
+    {
+        return Err(format!(
+            "same request ID did not execute as a new OzmaFS Put after receipt capacity returned: {overflow_committed}"
+        ));
+    }
+    let state_after_reclaimed_commit = read_ozmafs_receipt_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX,
+        SCM_OZMAFS_RECEIPT_CAP_REPLAY_ITEM,
+        SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM,
+        &committed_request_id,
+        &overflow_request_id,
+    )?;
+    let expected_after_commit = ozmafs_receipt_capacity_state_after_commit(
+        &state_after_capacity_reclaim,
+        SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM,
+        &overflow_payload,
+        overflow_committed["revision"]
+            .as_u64()
+            .ok_or("post-reclaim OzmaFS Put omitted revision")?,
+    );
+    if state_after_reclaimed_commit != expected_after_commit {
+        return Err(format!(
+            "post-reclaim OzmaFS request did not commit exactly once: expected={expected_after_commit}; actual={state_after_reclaimed_commit}"
+        ));
+    }
+
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    let cleanup = remove_ozmafs_receipt_capacity_rows(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX,
+        SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM,
+        &overflow_request_id,
+        0,
+    )?;
+    let state_after_cleanup = read_ozmafs_receipt_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX,
+        SCM_OZMAFS_RECEIPT_CAP_REPLAY_ITEM,
+        SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM,
+        &committed_request_id,
+        &overflow_request_id,
+    )?;
+    if state_after_cleanup != baseline_state {
+        return Err(format!(
+            "OzmaFS receipt-cap cleanup failed to restore baseline: baseline={baseline_state}; after={state_after_cleanup}"
+        ));
+    }
+    let integrity_after_cleanup =
+        check_ozmafs_database_integrity(&database, "after receipt-cap cleanup")?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_after_cleanup = wait_running(
+        &fixture.service_name,
+        Some(service_pid_after_reclaim),
+        Duration::from_secs(45),
+    )?;
+    Ok(json!({
+        "status":"passed",
+        "receipt_capacity":SCM_OZMAFS_RECEIPT_CAPACITY,
+        "seed_scope":{"owner":signed_scope.owner,"app_instance":signed_scope.app_instance,"session":signed_scope.session},
+        "seed_operation":"direct_sqlite_while_service_stopped",
+        "seed_prefix":SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX,
+        "seed_receipts_added":seed_receipts_added,
+        "seed_rows_validated":capacity_state["seed_receipt_count_total"] == seed_receipts_added,
+        "seed_receipts_removed":seed_receipts_removed,
+        "other_quota_headroom":other_quota_headroom,
+        "integrity_after_seed":integrity_after_seed,
+        "integrity_after_capacity_reclaim":integrity_after_reclaim,
+        "integrity_after_cleanup":integrity_after_cleanup,
+        "service_pid_at_capacity":service_pid_at_capacity,
+        "service_pid_after_full_restart":service_pid_after_full_restart,
+        "service_pid_after_reclaim":service_pid_after_reclaim,
+        "service_pid_after_cleanup":service_pid_after_cleanup,
+        "baseline_state":baseline_state,
+        "capacity_state":capacity_state,
+        "existing_request":{"payload":committed_payload,"request_id":committed_request_id,"initial_response":committed_response,"response_at_capacity":committed_replay},
+        "state_after_existing_replay":state_after_existing_replay,
+        "unseen_request":{"payload":overflow_payload,"request_id":overflow_request_id,"fault_at_capacity":"resource_exhausted","receipt_present_at_capacity":false,"item_present_at_capacity":false,"fault_after_restart_while_full":"resource_exhausted","receipt_present_after_restart":false,"post_reclaim_response":overflow_committed},
+        "state_after_denial":state_after_denial,
+        "state_after_full_restart_retry":state_after_full_restart_retry,
+        "state_after_capacity_reclaim":state_after_capacity_reclaim,
+        "state_after_reclaimed_commit":state_after_reclaimed_commit,
+        "cleanup":cleanup,
+        "state_after_cleanup":state_after_cleanup
+    }))
+}
+
+fn require_ozmafs_receipt_capacity_denial(error: &str, request_id: &str) -> Result<(), String> {
+    if !error.contains(r#"{"Err":"resource_exhausted"}"#) {
+        return Err(format!(
+            "unseen OzmaFS Put {request_id} at receipt capacity returned the wrong fault: {error}"
+        ));
+    }
+    Ok(())
+}
+
+fn read_ozmafs_receipt_capacity_state(
+    database: &Path,
+    owner: &str,
+    seed_prefix: &str,
+    replay_item: &str,
+    overflow_item: &str,
+    replay_request_id: &str,
+    overflow_request_id: &str,
+) -> Result<serde_json::Value, String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open OzmaFS DB for receipt-cap snapshot: {error}"))?;
+    let count = |sql: &str, parameter: Option<&str>| -> Result<u64, String> {
+        match parameter {
+            Some(value) => connection
+                .query_row(sql, [value], |row| row.get(0))
+                .map_err(|error| format!("query OzmaFS receipt-cap state: {error}")),
+            None => connection
+                .query_row(sql, [], |row| row.get(0))
+                .map_err(|error| format!("query OzmaFS receipt-cap state: {error}")),
+        }
+    };
+    let item_count_total = count("SELECT count(*) FROM heads", None)?;
+    let item_count_owner = count("SELECT count(*) FROM heads WHERE owner=?1", Some(owner))?;
+    let revision_count_total = count("SELECT count(*) FROM revisions", None)?;
+    let revision_count_owner = count("SELECT count(*) FROM revisions WHERE owner=?1", Some(owner))?;
+    let max_revision = count("SELECT COALESCE(MAX(revision),0) FROM revisions", None)?;
+    let payload_bytes_total = count(
+        "SELECT COALESCE(SUM(length(payload)),0) FROM revisions",
+        None,
+    )?;
+    let payload_bytes_owner = count(
+        "SELECT COALESCE(SUM(length(payload)),0) FROM revisions WHERE owner=?1",
+        Some(owner),
+    )?;
+    let receipt_count_total = count("SELECT count(*) FROM receipts", None)?;
+    let receipt_count_owner = count("SELECT count(*) FROM receipts WHERE owner=?1", Some(owner))?;
+    let receipt_payload_bytes_total =
+        count("SELECT COALESCE(SUM(payload_bytes),0) FROM receipts", None)?;
+    let receipt_payload_bytes_owner = count(
+        "SELECT COALESCE(SUM(payload_bytes),0) FROM receipts WHERE owner=?1",
+        Some(owner),
+    )?;
+    let seed_receipt_count_total: u64 = connection
+        .query_row(
+            "SELECT count(*) FROM receipts WHERE request_id LIKE ?1",
+            [format!("{seed_prefix}%")],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count seeded global OzmaFS receipts: {error}"))?;
+    let seed_receipt_count_owner: u64 = connection
+        .query_row(
+            "SELECT count(*) FROM receipts WHERE owner=?1 AND request_id LIKE ?2",
+            params![owner, format!("{seed_prefix}%")],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count seeded owner OzmaFS receipts: {error}"))?;
+    let mut receipt_statement = connection
+        .prepare("SELECT owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision,outcome FROM receipts WHERE request_id NOT LIKE ?1 ORDER BY owner,request_id")
+        .map_err(|error| format!("prepare non-seed OzmaFS receipt digest: {error}"))?;
+    let receipt_rows = receipt_statement
+        .query_map([format!("{seed_prefix}%")], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, u64>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Vec<u8>>(5)?,
+                row.get::<_, u64>(6)?,
+                row.get::<_, Option<u64>>(7)?,
+                row.get::<_, u64>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })
+        .map_err(|error| format!("query non-seed OzmaFS receipts: {error}"))?;
+    let mut receipts = Vec::new();
+    for row in receipt_rows {
+        receipts.push(row.map_err(|error| format!("read non-seed OzmaFS receipt: {error}"))?);
+    }
+    let receipt_digest_input = serde_json::to_vec(&receipts)
+        .map_err(|error| format!("serialize non-seed OzmaFS receipt rows: {error}"))?;
+    let non_seed_receipts_sha256 = hex(&Sha256::digest(&receipt_digest_input));
+    let read_head = |item: &str| -> Result<Option<serde_json::Value>, String> {
+        let value: Option<(u64, String, Vec<u8>)> = connection
+            .query_row(
+                "SELECT r.revision,r.digest,r.payload FROM heads h JOIN revisions r ON r.revision=h.revision AND r.owner=h.owner AND r.item=h.item WHERE h.owner=?1 AND h.item=?2",
+                params![owner, item],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(|error| format!("read OzmaFS receipt-cap head {item}: {error}"))?;
+        Ok(value.map(|(revision, digest, bytes)| {
+            json!({
+                "item":item,
+                "revision":revision,
+                "digest_sha256":digest,
+                "bytes_sha256":hex(&Sha256::digest(&bytes)),
+                "bytes_length":bytes.len()
+            })
+        }))
+    };
+    let overflow_receipt_present: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM receipts WHERE owner=?1 AND request_id=?2)",
+            params![owner, overflow_request_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("check overflow OzmaFS receipt: {error}"))?;
+    let known_receipt_present: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM receipts WHERE owner=?1 AND request_id=?2)",
+            params![owner, replay_request_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("check known OzmaFS receipt: {error}"))?;
+    Ok(json!({
+        "item_count_total":item_count_total,
+        "item_count_owner":item_count_owner,
+        "revision_count_total":revision_count_total,
+        "revision_count_owner":revision_count_owner,
+        "max_revision":max_revision,
+        "payload_bytes_total":payload_bytes_total,
+        "payload_bytes_owner":payload_bytes_owner,
+        "receipt_count_total":receipt_count_total,
+        "receipt_count_owner":receipt_count_owner,
+        "receipt_payload_bytes_total":receipt_payload_bytes_total,
+        "receipt_payload_bytes_owner":receipt_payload_bytes_owner,
+        "seed_receipt_count_total":seed_receipt_count_total,
+        "seed_receipt_count_owner":seed_receipt_count_owner,
+        "non_seed_receipts_sha256":non_seed_receipts_sha256,
+        "known_item_head":read_head(replay_item)?,
+        "overflow_item_head":read_head(overflow_item)?,
+        "known_receipt_present":known_receipt_present,
+        "overflow_receipt_present":overflow_receipt_present
+    }))
+}
+
+fn seed_ozmafs_receipts_to_capacity(
+    database: &Path,
+    owner: &str,
+    seed_prefix: &str,
+    replay_item: &str,
+    overflow_item: &str,
+    replay_request_id: &str,
+) -> Result<(serde_json::Value, u64), String> {
+    let mut connection = Connection::open(database).map_err(|error| {
+        format!("open OzmaFS DB while SCM is stopped for receipt seed: {error}")
+    })?;
+    let integrity: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| format!("check OzmaFS DB before receipt seed: {error}"))?;
+    if integrity != "ok" {
+        return Err(format!(
+            "OzmaFS integrity failed before receipt seed: {integrity}"
+        ));
+    }
+    let baseline = read_ozmafs_receipt_capacity_state(
+        database,
+        owner,
+        seed_prefix,
+        replay_item,
+        overflow_item,
+        replay_request_id,
+        "",
+    )?;
+    if baseline["seed_receipt_count_total"] != 0
+        || baseline["known_receipt_present"] != true
+        || baseline["known_item_head"].is_null()
+        || !baseline["overflow_item_head"].is_null()
+        || baseline["receipt_count_total"].as_u64().unwrap_or(u64::MAX)
+            >= SCM_OZMAFS_RECEIPT_CAPACITY
+        || baseline["receipt_count_owner"].as_u64().unwrap_or(u64::MAX)
+            > baseline["receipt_count_total"].as_u64().unwrap_or(0)
+    {
+        return Err(format!(
+            "OzmaFS receipt-cap seed baseline is invalid: {baseline}"
+        ));
+    }
+    let receipts_added = SCM_OZMAFS_RECEIPT_CAPACITY
+        - baseline["receipt_count_total"]
+            .as_u64()
+            .ok_or("baseline omitted global receipt count")?;
+    let owner_before = baseline["receipt_count_owner"]
+        .as_u64()
+        .ok_or("baseline omitted owner receipt count")?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin stopped-service OzmaFS receipt seed: {error}"))?;
+    for index in 1..=receipts_added {
+        let request_id = format!("{seed_prefix}{index:04}");
+        let digest = hex(&Sha256::digest(b"seed"));
+        transaction
+            .execute(
+                "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision,outcome) VALUES(?1,?2,'fixture-receipt-cap-seed',0,?3,x'',0,NULL,0,'conflict')",
+                params![owner, request_id, digest],
+            )
+            .map_err(|error| format!("insert synthetic OzmaFS receipt {request_id}: {error}"))?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("commit stopped-service OzmaFS receipt seed: {error}"))?;
+    drop(connection);
+    let capacity = read_ozmafs_receipt_capacity_state(
+        database,
+        owner,
+        seed_prefix,
+        replay_item,
+        overflow_item,
+        replay_request_id,
+        "",
+    )?;
+    if capacity["receipt_count_total"] != SCM_OZMAFS_RECEIPT_CAPACITY
+        || capacity["receipt_count_owner"] != owner_before + receipts_added
+        || capacity["seed_receipt_count_total"] != receipts_added
+        || capacity["seed_receipt_count_owner"] != receipts_added
+        || capacity["known_receipt_present"] != true
+        || capacity["overflow_receipt_present"] != false
+    {
+        return Err(format!(
+            "OzmaFS receipt seed did not reach global capacity: baseline={baseline}; capacity={capacity}"
+        ));
+    }
+    validate_ozmafs_receipt_seed_rows(database, owner, seed_prefix, receipts_added)?;
+    Ok((capacity, receipts_added))
+}
+
+fn validate_ozmafs_receipt_seed_rows(
+    database: &Path,
+    owner: &str,
+    seed_prefix: &str,
+    expected_rows: u64,
+) -> Result<(), String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open OzmaFS DB to validate synthetic receipts: {error}"))?;
+    let mut statement = connection
+        .prepare("SELECT request_id,digest,payload_bytes,result_revision,current_revision,outcome FROM receipts WHERE owner=?1 AND request_id LIKE ?2 ORDER BY request_id")
+        .map_err(|error| format!("prepare synthetic receipt validation: {error}"))?;
+    let rows = statement
+        .query_map(params![owner, format!("{seed_prefix}%")], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u64>(2)?,
+                row.get::<_, Option<u64>>(3)?,
+                row.get::<_, u64>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })
+        .map_err(|error| format!("query synthetic receipt rows: {error}"))?;
+    let expected_digest = hex(&Sha256::digest(b"seed"));
+    let mut seen = 0_u64;
+    for row in rows {
+        let (request_id, digest, payload_bytes, result_revision, current_revision, outcome) =
+            row.map_err(|error| format!("read synthetic receipt row: {error}"))?;
+        let expected_id = format!("{seed_prefix}{:04}", seen + 1);
+        if request_id != expected_id
+            || digest != expected_digest
+            || payload_bytes != 0
+            || result_revision.is_some()
+            || current_revision != 0
+            || outcome != "conflict"
+        {
+            return Err(format!(
+                "synthetic OzmaFS receipt {request_id} is malformed"
+            ));
+        }
+        seen += 1;
+    }
+    if seen != expected_rows {
+        return Err(format!(
+            "synthetic OzmaFS receipt rows were not fully validated: seen={seen}, expected={expected_rows}"
+        ));
+    }
+    Ok(())
+}
+
+fn remove_ozmafs_receipt_cap_seed(
+    database: &Path,
+    owner: &str,
+    seed_prefix: &str,
+    expected_rows: u64,
+) -> Result<u64, String> {
+    let mut connection = Connection::open(database).map_err(|error| {
+        format!("open OzmaFS DB while SCM is stopped for receipt-cap reclaim: {error}")
+    })?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin stopped-service OzmaFS receipt reclaim: {error}"))?;
+    let removed = transaction
+        .execute(
+            "DELETE FROM receipts WHERE owner=?1 AND request_id LIKE ?2",
+            params![owner, format!("{seed_prefix}%")],
+        )
+        .map_err(|error| format!("delete synthetic OzmaFS receipt seeds: {error}"))?;
+    if removed as u64 != expected_rows {
+        return Err(format!(
+            "OzmaFS receipt-cap reclaim removed {removed} seed rows, expected {expected_rows}"
+        ));
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("commit stopped-service OzmaFS receipt reclaim: {error}"))?;
+    Ok(removed as u64)
+}
+
+fn remove_ozmafs_receipt_capacity_rows(
+    database: &Path,
+    owner: &str,
+    seed_prefix: &str,
+    overflow_item: &str,
+    overflow_request_id: &str,
+    seed_rows: u64,
+) -> Result<serde_json::Value, String> {
+    let mut connection = Connection::open(database).map_err(|error| {
+        format!("open OzmaFS DB while SCM is stopped for receipt-cap cleanup: {error}")
+    })?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin stopped-service OzmaFS receipt-cap cleanup: {error}"))?;
+    let seed_receipts_removed = transaction
+        .execute(
+            "DELETE FROM receipts WHERE owner=?1 AND request_id LIKE ?2",
+            params![owner, format!("{seed_prefix}%")],
+        )
+        .map_err(|error| format!("delete synthetic OzmaFS receipt rows: {error}"))?;
+    let overflow_receipts_removed = transaction
+        .execute(
+            "DELETE FROM receipts WHERE owner=?1 AND request_id=?2",
+            params![owner, overflow_request_id],
+        )
+        .map_err(|error| format!("delete post-reclaim OzmaFS receipt: {error}"))?;
+    let overflow_heads_removed = transaction
+        .execute(
+            "DELETE FROM heads WHERE owner=?1 AND item=?2",
+            params![owner, overflow_item],
+        )
+        .map_err(|error| format!("delete post-reclaim OzmaFS head: {error}"))?;
+    let overflow_revisions_removed = transaction
+        .execute(
+            "DELETE FROM revisions WHERE owner=?1 AND item=?2",
+            params![owner, overflow_item],
+        )
+        .map_err(|error| format!("delete post-reclaim OzmaFS revision: {error}"))?;
+    if seed_receipts_removed as u64 != seed_rows
+        || overflow_receipts_removed != 1
+        || overflow_heads_removed != 1
+        || overflow_revisions_removed != 1
+    {
+        return Err(format!("OzmaFS receipt-cap cleanup removed unexpected rows: seeds={seed_receipts_removed}/{seed_rows}, overflow_receipts={overflow_receipts_removed}, heads={overflow_heads_removed}, revisions={overflow_revisions_removed}"));
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("commit stopped-service OzmaFS receipt-cap cleanup: {error}"))?;
+    Ok(json!({
+        "seed_receipts_removed":seed_receipts_removed,
+        "overflow_receipts_removed":overflow_receipts_removed,
+        "overflow_heads_removed":overflow_heads_removed,
+        "overflow_revisions_removed":overflow_revisions_removed,
+        "seed_scope_rows_only":true
+    }))
+}
+
+fn read_ozmafs_receipt_capacity_headroom(
+    database: &Path,
+    owner: &str,
+    overflow_payload_bytes: u64,
+) -> Result<serde_json::Value, String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open OzmaFS DB for receipt-cap headroom: {error}"))?;
+    let query_u64 = |sql: &str, parameter: Option<&str>| -> Result<u64, String> {
+        match parameter {
+            Some(value) => connection
+                .query_row(sql, [value], |row| row.get(0))
+                .map_err(|error| format!("read OzmaFS receipt-cap headroom: {error}")),
+            None => connection
+                .query_row(sql, [], |row| row.get(0))
+                .map_err(|error| format!("read OzmaFS receipt-cap headroom: {error}")),
+        }
+    };
+    let item_count_total = query_u64("SELECT count(*) FROM heads", None)?;
+    let item_count_owner = query_u64("SELECT count(*) FROM heads WHERE owner=?1", Some(owner))?;
+    let revision_count_total = query_u64("SELECT count(*) FROM revisions", None)?;
+    let revision_count_owner =
+        query_u64("SELECT count(*) FROM revisions WHERE owner=?1", Some(owner))?;
+    let receipt_count_total = query_u64("SELECT count(*) FROM receipts", None)?;
+    let receipt_count_owner =
+        query_u64("SELECT count(*) FROM receipts WHERE owner=?1", Some(owner))?;
+    let stored_payload_bytes_total = query_u64(
+        "SELECT COALESCE((SELECT SUM(length(payload)) FROM revisions),0)+COALESCE((SELECT SUM(payload_bytes) FROM receipts),0)",
+        None,
+    )?;
+    let stored_payload_bytes_owner = query_u64(
+        "SELECT COALESCE((SELECT SUM(length(payload)) FROM revisions WHERE owner=?1),0)+COALESCE((SELECT SUM(payload_bytes) FROM receipts WHERE owner=?1),0)",
+        Some(owner),
+    )?;
+    let page_count = query_u64("PRAGMA page_count", None)?;
+    let page_size = query_u64("PRAGMA page_size", None)?;
+    let mut physical_database_bytes = 0u64;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = database.as_os_str().to_os_string();
+        name.push(suffix);
+        if let Ok(metadata) = fs::metadata(Path::new(&name)) {
+            physical_database_bytes = physical_database_bytes.saturating_add(metadata.len());
+        }
+    }
+    let database_bytes = page_count
+        .saturating_mul(page_size)
+        .max(physical_database_bytes);
+    if item_count_total >= SCM_OZMAFS_ITEM_CAPACITY
+        || item_count_owner >= SCM_OZMAFS_ITEM_CAPACITY
+        || revision_count_total >= SCM_OZMAFS_REVISION_CAPACITY
+        || revision_count_owner >= SCM_OZMAFS_REVISION_CAPACITY
+        || stored_payload_bytes_total.saturating_add(overflow_payload_bytes) >= 64 * 1024 * 1024
+        || stored_payload_bytes_owner.saturating_add(overflow_payload_bytes) >= 64 * 1024 * 1024
+        || database_bytes
+            .saturating_add(overflow_payload_bytes)
+            .saturating_add(page_size.saturating_mul(4))
+            > 64 * 1024 * 1024
+    {
+        return Err(format!(
+            "OzmaFS receipt-cap fixture crosses another quota: items={item_count_total}/{item_count_owner}, revisions={revision_count_total}/{revision_count_owner}, receipts={receipt_count_total}/{receipt_count_owner}, payload={stored_payload_bytes_total}/{stored_payload_bytes_owner}, database_bytes={database_bytes}, page_size={page_size}"
+        ));
+    }
+    Ok(json!({
+        "item_count_total":item_count_total,
+        "item_count_owner":item_count_owner,
+        "revision_count_total":revision_count_total,
+        "revision_count_owner":revision_count_owner,
+        "receipt_count_total":receipt_count_total,
+        "receipt_count_owner":receipt_count_owner,
+        "stored_payload_bytes_total":stored_payload_bytes_total,
+        "stored_payload_bytes_owner":stored_payload_bytes_owner,
+        "database_bytes":database_bytes,
+        "page_size":page_size,
+        "overflow_payload_bytes":overflow_payload_bytes
+    }))
+}
+
+fn ozmafs_receipt_capacity_state_after_commit(
+    baseline: &serde_json::Value,
+    item: &str,
+    payload: &serde_json::Value,
+    revision: u64,
+) -> serde_json::Value {
+    let bytes: Vec<u8> = payload["bytes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .map(|byte| byte as u8)
+        .collect();
+    let digest = hex(&Sha256::digest(&bytes));
+    let mut expected = baseline.clone();
+    for field in [
+        "item_count_total",
+        "item_count_owner",
+        "revision_count_total",
+        "revision_count_owner",
+        "max_revision",
+        "payload_bytes_total",
+        "payload_bytes_owner",
+        "receipt_count_total",
+        "receipt_count_owner",
+        "receipt_payload_bytes_total",
+        "receipt_payload_bytes_owner",
+    ] {
+        expected[field] = json!(baseline[field].as_u64().unwrap_or(0) + 1);
+    }
+    expected["max_revision"] = json!(revision);
+    expected["payload_bytes_total"] =
+        json!(baseline["payload_bytes_total"].as_u64().unwrap_or(0) + bytes.len() as u64);
+    expected["payload_bytes_owner"] =
+        json!(baseline["payload_bytes_owner"].as_u64().unwrap_or(0) + bytes.len() as u64);
+    expected["receipt_payload_bytes_total"] = json!(
+        baseline["receipt_payload_bytes_total"]
+            .as_u64()
+            .unwrap_or(0)
+            + bytes.len() as u64
+    );
+    expected["receipt_payload_bytes_owner"] = json!(
+        baseline["receipt_payload_bytes_owner"]
+            .as_u64()
+            .unwrap_or(0)
+            + bytes.len() as u64
+    );
+    expected["overflow_item_head"] = json!({
+        "item":item,
+        "revision":revision,
+        "digest_sha256":digest,
+        "bytes_sha256":digest,
+        "bytes_length":bytes.len()
+    });
+    expected["overflow_receipt_present"] = json!(true);
+    expected
 }
 
 #[derive(Debug, PartialEq, Eq)]

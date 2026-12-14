@@ -3490,6 +3490,23 @@ cleanup, keeps revision/receipt/store/database quotas below their limits, and
 removes only its prefixed rows and overflow receipt while the service is
 stopped. The strict validator and mutation suite cover the signed scope,
 request identities, state transitions, quota headroom, integrity, and exact
-cleanup. Python report tests (77), Windows GNU SCM harness compilation,
-formatting, and diff checks pass locally. Native hosted execution remains
-pending; keep 2C `in_progress` and qualification `none`.
+cleanup. Hosted run `49287367236` on `8d0c2f1` passed the full Core workflow,
+including native SCM lifecycle and strict report validation on Windows Server
+2025 Datacenter build 26100. The SCM report SHA-256 is
+`db8bbbba35e09fddb39b8ec048503a8ffeeb807ec12a0b4d969033730a516c83`; it records
+33 cases, 54 stages, `failure=null`, and `qualification=none`. The corrected
+fixture reached 2,048 global items / 2,046 signed-owner items, preserved the
+foreign-owner head digest, and restored the 8-item baseline after cleanup. Keep
+2C `in_progress` and qualification `none`.
+
+The signed SCM lifecycle also covers the global 4,096-row OzmaFS receipt cap.
+At capacity, an existing exact receipt replays. An unseen Put returns
+`ResourceExhausted` before mutation and stores no receipt; repeating it after
+service restart while full is denied again. Once fixture receipts are reclaimed,
+the same request ID commits as its first execution. The fixture validates
+stopped-service seed rows, signed owner scope, other quota headroom, SQLite
+integrity, exact state restoration and cleanup, and distinct service PIDs. The
+strict validator and mutation suite bind these transitions, including a sorted
+digest of every non-seed receipt across owners and equality of reported payload
+headroom with the revision and receipt byte totals. Hosted native
+execution remains pending; keep 2C `in_progress` and qualification `none`.
