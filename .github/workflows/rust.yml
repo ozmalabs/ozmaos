@@ -41,6 +41,25 @@ on:
       - '.github/workflows/rust.yml'
 
 jobs:
+  core-local-checks:
+    runs-on: ubuntu-latest
+    name: Core local conformance checks
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install musl host validation inputs
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+      - name: Install musl Rust target
+        run: rustup target add x86_64-unknown-linux-musl
+      - name: Run local checks, including optional SQLite host validation
+        env:
+          OZMA_CHECK_MUSL: '1'
+        run: scripts/check.sh
+
   sdk-native-tests:
     needs: dashboard-windows-cross-build
     strategy:
@@ -247,12 +266,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 linux-image-generic linux-headers-generic linux-headers-aws binutils mtools dosfstools sbsigntool ovmf systemd-ukify systemd-boot-efi python3-pefile build-essential autoconf automake libtool libgnutls28-dev zstd kmod
       - name: Install musl Rust target
         run: rustup target add x86_64-unknown-linux-musl
-      # check.sh exercises the opt-in rusqlite feature on the host; the
-      # separate static musl Core build below remains feature-off.
-      - name: Run local checks, including optional SQLite host validation
-        env:
-          OZMA_CHECK_MUSL: '1'
-        run: scripts/check.sh
+      - name: Build the development Core daemon
+        run: cargo build -p ozmad --release --target x86_64-unknown-linux-musl
       - name: Boot the development initramfs in QEMU
         env:
           OZMA_QEMU_BOOT_SECONDS: '20'
