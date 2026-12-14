@@ -18,15 +18,17 @@ mod service_control;
 mod window_station;
 mod windows_logs;
 mod workload_process;
+use ozmaos_core_runtime_services::status_broker::SimulatedStatusProvider;
 use ozmaos_core_runtime_services::{
-    CoreRuntimeServices, CoreWorkloadGetHandler, CoreWorkloadStopHandler,
+    CoreRuntimeServices, CoreStatusReadPolicy, CoreWorkloadGetHandler, CoreWorkloadStopHandler,
     CoreWorkloadSubmitHandler, FileEntry, FileEntryChange, FileEntryChangeKind,
     FileEntryFeedCursor, FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor,
     FileEntrySnapshotPage, HealthSnapshot, ItemPutOutcome, ItemPutReceipt, ItemStoreProvider,
-    StoredItem, WorkloadBackend, WorkloadCapability, WorkloadDesiredPhase, WorkloadGetDesired,
-    WorkloadGetObserved, WorkloadGetProvider, WorkloadGetRequest, WorkloadGetResponse,
-    WorkloadMutationResponse, WorkloadObservedPhase, WorkloadRequirements, WorkloadStopProvider,
-    WorkloadStopRequest, WorkloadSubmitProvider, WorkloadSubmitRequest, MAX_FILE_ENTRY_PAGE,
+    StatusSnapshot, StoredItem, WorkloadBackend, WorkloadCapability, WorkloadDesiredPhase,
+    WorkloadGetDesired, WorkloadGetObserved, WorkloadGetProvider, WorkloadGetRequest,
+    WorkloadGetResponse, WorkloadMutationResponse, WorkloadObservedPhase, WorkloadRequirements,
+    WorkloadStopProvider, WorkloadStopRequest, WorkloadSubmitProvider, WorkloadSubmitRequest,
+    MAX_FILE_ENTRY_PAGE,
 };
 use ozmaos_core_settings_broker::{
     CoreSettingsHandler, SettingValue, SettingsBinding, SettingsProvider, SettingsPut,
@@ -57,7 +59,7 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub use windows_logs::{
     MemoryWindowsLogBackend, SqliteWindowsLogBackend, UnavailableWindowsLogBackend,
     WindowsLogBackend, WindowsLogLimits,
@@ -10530,6 +10532,30 @@ pub struct CoreServicesRuntimeBridge<B, F = UnavailableFileEntryReadProvider> {
     workload_get_factory: Option<Box<dyn WindowsWorkloadGetProviderFactory>>,
     workload_lifecycle_factory: Option<Box<dyn WindowsWorkloadLifecycleProviderFactory>>,
     _state_root_locks: Vec<SqliteStateRootLock>,
+    simulated_status: Option<SimulatedStatusRoute>,
+}
+
+#[derive(Clone)]
+struct SimulatedStatusRoute {
+    snapshot: StatusSnapshot,
+    max_age_ms: u64,
+}
+
+struct SimulatedWindowsStatusPolicy {
+    profile: String,
+}
+
+impl CoreStatusReadPolicy for SimulatedWindowsStatusPolicy {
+    fn selected_profile(&self, _session: &AppSessionContext) -> Result<String, PipeBrokerFault> {
+        Ok(self.profile.clone())
+    }
+
+    fn now_ms(&self, _session: &AppSessionContext) -> Result<u64, PipeBrokerFault> {
+        let elapsed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        u64::try_from(elapsed.as_millis()).map_err(|_| PipeBrokerFault::Unavailable)
+    }
 }
 
 /// Prevents another cooperating Core composition from opening SQLite stores
@@ -10615,6 +10641,7 @@ impl<B> CoreServicesRuntimeBridge<B, UnavailableFileEntryReadProvider> {
             workload_get_factory: None,
             workload_lifecycle_factory: None,
             _state_root_locks: Vec::new(),
+            simulated_status: None,
         }
     }
 }
@@ -10643,6 +10670,7 @@ impl<B, F> CoreServicesRuntimeBridge<B, F> {
             workload_get_factory: None,
             workload_lifecycle_factory: None,
             _state_root_locks: Vec::new(),
+            simulated_status: None,
         }
     }
 
@@ -10663,6 +10691,27 @@ impl<B, F> CoreServicesRuntimeBridge<B, F> {
     pub fn with_windows_log_backend<T: WindowsLogBackend + 'static>(mut self, backend: T) -> Self {
         self.windows_logs = Some(Box::new(backend));
         self
+    }
+
+    /// Install an explicitly synthetic StatusRead snapshot for development
+    /// fixtures. The default bridge leaves StatusRead unavailable.
+    pub fn with_simulated_status_source(
+        mut self,
+        snapshot: StatusSnapshot,
+        max_age_ms: u64,
+    ) -> Result<Self, PipeBrokerFault> {
+        if snapshot.generation == 0
+            || snapshot.sequence == 0
+            || snapshot.captured_at_ms == 0
+            || max_age_ms == 0
+        {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
+        self.simulated_status = Some(SimulatedStatusRoute {
+            snapshot,
+            max_age_ms,
+        });
+        Ok(self)
     }
 
     /// Install the optional host-owned process lifecycle provider factory.
@@ -10699,6 +10748,7 @@ impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, UnavailableFileEntr
             workload_get_factory: None,
             workload_lifecycle_factory: None,
             _state_root_locks: Vec::new(),
+            simulated_status: None,
         })
     }
 
@@ -10746,6 +10796,7 @@ impl<F: FileEntryReadProvider> CoreServicesRuntimeBridge<SqlitePrivateSettingsBa
             workload_get_factory: None,
             workload_lifecycle_factory: None,
             _state_root_locks: Vec::new(),
+            simulated_status: None,
         })
     }
 }
@@ -10893,6 +10944,15 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + ItemStoreProvider + C
         )
         .with_file_entry_read_provider(self.file_entries.clone())
         .with_item_store_provider(self.file_entries.clone());
+        if let Some(route) = &self.simulated_status {
+            services = services.with_status_route(
+                SimulatedWindowsStatusPolicy {
+                    profile: route.snapshot.profile.clone(),
+                },
+                SimulatedStatusProvider::new(route.snapshot.clone()),
+                route.max_age_ms,
+            )?;
+        }
         if request.1.operation == Operation::WorkloadGet {
             if let Some(factory) = self.workload_lifecycle_factory.as_ref() {
                 request.0.authorize_request(&request.1)?;

@@ -106,7 +106,12 @@ CASES["dashboard_service_session"] = {
     },
     "log_limits": _runtime_manifest["log_limits"],
     "catalog_entry_bound_to_child": True,
-    "calls": {"settings_put": "passed", "settings_get": "passed", "log_append": "passed"},
+    "status_snapshot": {
+        "source":"simulated_development", "profile":"org.ozma.indicators/1",
+        "generation":7, "sequence":11, "captured_at_ms":1760000000000,
+        "flags_v1":5, "flags":{"online":True,"muted":False,"charging":True},
+    },
+    "calls": {"status_read":"passed", "settings_put": "passed", "settings_get": "passed", "log_append": "passed"},
     "child_exit_code": 0,
     "catalog_entry_binding": {
         "process_id": _dashboard_pid,
@@ -142,6 +147,7 @@ CASES["dashboard_service_restart_replay"] = {
     "old_identity":{"pid":_dashboard_pid,"process_created_filetime":2000,"executable_path":r"C:\Program Files\OzmaScmFixture-123\bin\ozma-dashboard.exe","token_user_sid":"S-1-5-21-10-20-30-1001"},
     "new_identity":{"pid":21,"process_created_filetime":3000,"executable_path":r"C:\Program Files\OzmaScmFixture-123\bin\ozma-dashboard.exe","token_user_sid":"S-1-5-21-10-20-30-1001"},
     "dashboard_executable_sha256":HASH,"child_exit_code":0,
+    "status_snapshot":CASES["dashboard_service_session"]["status_snapshot"].copy(),
 }
 CASES["dashboard_service_restart_replay"]["catalog_entry_binding"] = {
     "process_id":21,"process_created_filetime":3000,
@@ -780,6 +786,10 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("settings_namespace", lambda c: c["settings"].__setitem__("namespace", "org.ozma.other")),
             ("settings_limit", lambda c: c["settings"].__setitem__("max_value_bytes", 1)),
             ("log_limits", lambda c: c["log_limits"].__setitem__("max_total_bytes_per_minute", 1)),
+            ("status_source", lambda c: c["status_snapshot"].__setitem__("source", "production")),
+            ("status_generation", lambda c: c["status_snapshot"].__setitem__("generation", 8)),
+            ("status_timestamp", lambda c: c["status_snapshot"].__setitem__("captured_at_ms", 0)),
+            ("status_flags", lambda c: c["status_snapshot"]["flags"].__setitem__("charging", False)),
             ("catalog_child_binding", lambda c: c.__setitem__("catalog_entry_bound_to_child", False)),
             ("installed_catalog_digest", lambda c: c.__setitem__("installed_catalog_sha256", "f" * 64)),
             ("catalog_entry_process", lambda c: c["catalog_entry_binding"].__setitem__("process_id", 999)),
@@ -806,6 +816,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("log_digest", lambda c: c.__setitem__("log_digest", "f" * 64)),
             ("same_pid", lambda c: c["new_identity"].__setitem__("pid", c["old_identity"]["pid"])),
             ("package", lambda c: c.__setitem__("package_digest", "sha256:" + "f" * 64)),
+            ("status_snapshot", lambda c: c["status_snapshot"].__setitem__("sequence", 12)),
         )
         for name, mutate in mutations:
             with self.subTest(mutation=name):

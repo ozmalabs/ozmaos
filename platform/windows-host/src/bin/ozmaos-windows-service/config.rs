@@ -18,6 +18,7 @@ mod config_impl {
     const MAX_JOB_MEMORY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
     const MAX_JOB_PROCESSES: u32 = 1024;
     const MAX_TIMEOUT_MILLIS: u64 = 5 * 60 * 1000;
+    const MAX_STATUS_SOURCE_AGE_MILLIS: u64 = 5 * 60 * 1000;
 
     #[derive(Clone, Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -29,6 +30,10 @@ mod config_impl {
         pub trusted_launch_root: PathBuf,
         pub stores: StorePaths,
         pub health: HealthSpec,
+        /// Optional, explicitly selected StatusRead source. Omission keeps
+        /// StatusRead unavailable in the Core bridge.
+        #[serde(default)]
+        pub status_source: Option<StatusSourceSpec>,
         pub timeouts: TimeoutSpec,
         pub launches: Vec<LaunchSpec>,
         /// Enables the native private station/desktop experiment. Release
@@ -121,6 +126,19 @@ mod config_impl {
         pub supervisor_generation: u64,
         pub desired_workloads: u32,
         pub workload_backend: String,
+    }
+
+    #[derive(Clone, Debug, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    pub enum StatusSourceSpec {
+        SimulatedDevelopment {
+            profile: String,
+            generation: u64,
+            sequence: u64,
+            captured_at_ms: u64,
+            flags_v1: u8,
+            max_age_ms: u64,
+        },
     }
 
     #[derive(Clone, Copy, Debug, Deserialize)]
@@ -285,6 +303,26 @@ mod config_impl {
                 || self.health.workload_backend.len() > 128
             {
                 return Err("health workload_backend must be explicit and bounded".into());
+            }
+            if let Some(StatusSourceSpec::SimulatedDevelopment {
+                profile,
+                generation,
+                sequence,
+                captured_at_ms,
+                flags_v1,
+                max_age_ms,
+            }) = &self.status_source
+            {
+                if profile != "org.ozma.indicators/1"
+                    || *generation == 0
+                    || *sequence == 0
+                    || *captured_at_ms == 0
+                    || *flags_v1 > 7
+                    || *max_age_ms == 0
+                    || *max_age_ms > MAX_STATUS_SOURCE_AGE_MILLIS
+                {
+                    return Err("simulated StatusRead source fields are invalid".into());
+                }
             }
             if self.timeouts.startup_millis == 0
                 || self.timeouts.shutdown_millis == 0
@@ -468,6 +506,35 @@ mod config_impl {
                 stores.logs_database.as_deref(),
                 Some(Path::new(r"C:\state\logs.sqlite"))
             );
+        }
+
+        fn config(status_source: &str) -> String {
+            format!(
+                r#"{{
+                "format_version":1,
+                "service":{{"name":"ozma","display_name":"Ozma","binary_path":"C:\\service.exe","account":{{"kind":"virtual_service"}},"start_type":"on_demand","recovery":{{"reset_period_seconds":60,"restart_on_non_crash_failures":true,"actions":[{{"action":"restart","delay_millis":1000}}]}}}},
+                "pipe":{{"name":"\\\\.\\pipe\\ozma","dacl_sddl":"D:P"}},
+                "catalog":{{"path":"C:\\catalog.json","public_key_hex":"{}"}},
+                "trusted_launch_root":"C:\\launch",
+                "stores":{{"settings_database":"C:\\settings.sqlite","ozmafs_database":"C:\\fs.sqlite","workload_database":"C:\\workload.sqlite"}},
+                "health":{{"supervisor_generation":1,"desired_workloads":0,"workload_backend":"native_process"}},
+                {status_source}
+                "timeouts":{{"startup_millis":1000,"shutdown_millis":1000}},"launches":[]
+            }}"#,
+                "a".repeat(64)
+            )
+        }
+
+        #[test]
+        fn status_source_is_unavailable_by_default_and_explicit_when_selected() {
+            let default_config: ServiceConfig =
+                serde_json::from_str(&config("")).expect("omitted status source remains parseable");
+            assert!(default_config.status_source.is_none());
+
+            let configured: ServiceConfig = serde_json::from_str(&config(
+                "\"status_source\":{\"kind\":\"simulated_development\",\"profile\":\"org.ozma.indicators/1\",\"generation\":7,\"sequence\":11,\"captured_at_ms\":1760000000000,\"flags_v1\":5,\"max_age_ms\":300000},",
+            )).expect("explicit development source parses");
+            assert!(configured.status_source.is_some());
         }
     }
 }

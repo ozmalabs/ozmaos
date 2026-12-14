@@ -235,6 +235,7 @@ struct Fixture {
     artifact_sha256: String,
     installed_or_attempted: bool,
     dashboard_service_session: Option<DashboardServiceSession>,
+    status_captured_at_ms: Option<u64>,
 }
 
 struct DashboardServiceSession {
@@ -569,7 +570,16 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "max_records_per_minute":dashboard.log_limits.max_records_per_minute,
                     "max_total_bytes_per_minute":dashboard.log_limits.max_total_bytes_per_minute
                 },
-                "calls":{"settings_put":"passed","settings_get":"passed","log_append":"passed"},
+                "status_snapshot":{
+                    "source":"simulated_development",
+                    "profile":"org.ozma.indicators/1",
+                    "generation":7,
+                    "sequence":11,
+                    "captured_at_ms":fixture.status_captured_at_ms.ok_or("fixture omitted StatusRead capture timestamp")?,
+                    "flags_v1":5,
+                    "flags":{"online":true,"muted":false,"charging":true}
+                },
+                "calls":{"status_read":"passed","settings_put":"passed","settings_get":"passed","log_append":"passed"},
                 "catalog_entry_binding":{
                     "process_id":dashboard.catalog_entry.process_id,
                     "process_created_filetime":dashboard.catalog_entry.process_created_filetime,
@@ -606,6 +616,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 &fixture.pipe_name,
                 &fixture.root.join("control/dashboard-runtime-manifest.json"),
                 true,
+                fixture
+                    .status_captured_at_ms
+                    .ok_or("fixture omitted StatusRead capture timestamp")?,
             )?;
             let replay_child = DashboardChildGuard {
                 process: Handle(second.0),
@@ -700,6 +713,15 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "session":dashboard.catalog_entry.context.session,"owner":dashboard.catalog_entry.context.owner,
                 "settings_request_id":settings_request_id,"settings_replayed":true,"settings_value":"manifest-session","settings_revision":setting_revision,"settings_receipts":settings_receipts,
                 "log_request_id":log_request_id,"log_replayed":true,"log_sequence":log_sequence,"log_digest":log_digest,"log_receipts":log_receipts,"log_rows":log_rows,
+                "status_snapshot":{
+                    "source":"simulated_development",
+                    "profile":"org.ozma.indicators/1",
+                    "generation":7,
+                    "sequence":11,
+                    "captured_at_ms":fixture.status_captured_at_ms.ok_or("fixture omitted StatusRead capture timestamp")?,
+                    "flags_v1":5,
+                    "flags":{"online":true,"muted":false,"charging":true}
+                },
                 "old_identity":{"pid":dashboard.identity.pid,"process_created_filetime":dashboard.identity.created,"executable_path":dashboard.identity.image,"token_user_sid":sid_to_sddl(&dashboard.identity.sid)?},
                 "new_identity":{"pid":second.2.pid,"process_created_filetime":second.2.created,"executable_path":second.2.image,"token_user_sid":sid_to_sddl(&second.2.sid)?},
                 "catalog_entry_binding":{
@@ -3042,6 +3064,7 @@ fn create_fixture_with_ace_crash(
         artifact_sha256: String::new(),
         installed_or_attempted: false,
         dashboard_service_session: None,
+        status_captured_at_ms: None,
     });
     for directory in [&bin_dir, &control_dir, &state_dir, &launch_root] {
         fs::create_dir_all(directory)
@@ -3121,6 +3144,13 @@ fn create_fixture_with_ace_crash(
 
     let service_name_string = service_name.to_string_lossy().into_owned();
     let pipe_name = format!(r"\\.\pipe\ozma-{service_name_string}");
+    let status_captured_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| format!("read fixture clock for StatusRead snapshot: {error}"))?
+        .as_millis() as u64;
+    if include_dashboard_service_session {
+        fixture_slot.as_mut().unwrap().status_captured_at_ms = Some(status_captured_at_ms);
+    }
     let mut config = json!({
         "format_version": 1,
         "service": {
@@ -3162,6 +3192,17 @@ fn create_fixture_with_ace_crash(
             "resources":{"cpu_rate_basis_points":10000,"job_memory_limit_bytes":67108864,"active_process_limit":2}
         }]
     });
+    if include_dashboard_service_session {
+        config["status_source"] = json!({
+            "kind":"simulated_development",
+            "profile":"org.ozma.indicators/1",
+            "generation":7,
+            "sequence":11,
+            "captured_at_ms":status_captured_at_ms,
+            "flags_v1":5,
+            "max_age_ms":300000
+        });
+    }
     if let Some(phase) = diagnostic_crash_after_ace_phase {
         config["diagnostic_crash_after_ace_phase"] = json!(phase);
         config["service"]["recovery"]["actions"] = json!([
@@ -3188,6 +3229,7 @@ fn create_fixture_with_ace_crash(
             &original_catalog,
             &control_dir,
             &bin_dir,
+            status_captured_at_ms,
         )?;
         fixture_slot.as_mut().unwrap().dashboard_service_session = Some(dashboard);
     }
@@ -3203,6 +3245,7 @@ fn create_dashboard_service_session(
     original_catalog: &[u8],
     control_dir: &Path,
     bin_dir: &Path,
+    status_captured_at_ms: u64,
 ) -> Result<DashboardServiceSession, String> {
     let manifest_path = std::env::var_os("OZMA_DASHBOARD_PORTABLE_MANIFEST")
         .map(PathBuf::from)
@@ -3300,8 +3343,13 @@ fn create_dashboard_service_session(
     fs::copy(source_dll, executable.with_file_name("ozmaos_sdk_abi.dll"))
         .map_err(|error| format!("stage Dashboard C ABI DLL in fixture: {error}"))?;
     let executable_sha256 = sha256_file(&executable)?;
-    let (process, child_thread, identity) =
-        spawn_suspended_dashboard(&executable, pipe_name, &staged_runtime_path, false)?;
+    let (process, child_thread, identity) = spawn_suspended_dashboard(
+        &executable,
+        pipe_name,
+        &staged_runtime_path,
+        false,
+        status_captured_at_ms,
+    )?;
     let context = AppSessionContext {
         app_instance: format!("dashboard-scm-{}", identity.pid),
         session: format!("dashboard-scm-session-{}", identity.pid),
@@ -3456,6 +3504,7 @@ fn spawn_suspended_dashboard(
     pipe_name: &str,
     runtime_manifest_path: &Path,
     expect_replay: bool,
+    status_captured_at_ms: u64,
 ) -> Result<(HANDLE, HANDLE, ClientIdentity), String> {
     let executable_w: Vec<u16> = executable
         .as_os_str()
@@ -3463,10 +3512,11 @@ fn spawn_suspended_dashboard(
         .chain(Some(0))
         .collect();
     let command = format!(
-        "\"{}\" --scm-service-smoke \"{}\" \"{}\"{}",
+        "\"{}\" --scm-service-smoke \"{}\" \"{}\" {}{}",
         executable.display(),
         pipe_name,
         runtime_manifest_path.display(),
+        status_captured_at_ms,
         if expect_replay {
             " --expect-replay"
         } else {

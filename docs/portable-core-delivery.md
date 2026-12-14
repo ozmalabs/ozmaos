@@ -1786,6 +1786,21 @@ capacity and host access. Advance on evidence.
    WASI workloads and distributed installation before larger desktop shell
    and hardware investments. Select those investments using measured demand.
 
+## Local StatusRead increment (2026-12-14)
+
+The Windows Core bridge now supports an explicitly configured
+`simulated_development` StatusRead snapshot for the manifest-bound Dashboard
+SCM smoke. The fixture checks the selected profile, generation, sequence,
+capture timestamp and flags on initial start and after service restart. The
+ordinary bridge leaves StatusRead unavailable when no source is configured;
+the route retains the shared capability authorization and host-clock freshness
+checks. Report validation requires the source to remain labeled simulated and
+does not treat this as a real status authority. Local GNU Dashboard/service
+builds, SCM harness compilation, report-validator tests, preflight, and
+manifest validation pass. Native Windows SCM validation is pending. Keep 2C
+`in_progress` and qualification `none`; this does not close the broader
+provider matrix, deferred 2C cases, or physical power-loss durability.
+
 For the first distributed demonstration use two physical machines and one
 application. Separate presentation from compute, place storage explicitly,
 disconnect one machine and demonstrate bounded local operation, reconnect,

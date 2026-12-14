@@ -3314,3 +3314,16 @@ project is ready for a release claim only when the selected build family has a
 maintained signed update/recovery path, a complete capability manifest, and
 passing conformance for every capability it advertises. Other build families
 remain independently incomplete until they meet the same bar.
+
+### Windows StatusRead development increment (2026-12-14)
+
+The manifest-bound Dashboard SCM fixture now exercises StatusRead before
+SettingsPut/LogAppend and again after service restart. Windows Core composition
+installs the provider only when strict service configuration explicitly selects
+`simulated_development`; omission leaves the route unavailable. The shared
+StatusRead route continues to enforce `org.ozma.status.read`, the selected
+profile, snapshot profile, and host-clock freshness. The fixture and strict
+report validator bind the returned profile, generation, sequence, timestamp,
+and flags, and label the source simulated. This is local development evidence;
+native Windows SCM validation is pending. Keep 2C `in_progress` and
+qualification `none` until the native run and wider acceptance matrix pass.

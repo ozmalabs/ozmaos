@@ -14,9 +14,10 @@ mod config;
 mod windows_main {
     use super::config::{
         LaunchSpec, RecoveryAction, ServiceAccount, ServiceConfig, ServiceStartType,
+        StatusSourceSpec,
     };
     use ed25519_dalek::VerifyingKey;
-    use ozmaos_core_runtime_services::HealthSnapshot;
+    use ozmaos_core_runtime_services::{HealthSnapshot, StatusSnapshot};
     use ozmaos_windows_host as service_control;
     use ozmaos_windows_host::{
         serve_core_runtime_listener_concurrent_until_with_exchange_timeout_and_observer,
@@ -158,6 +159,28 @@ mod windows_main {
                 registry,
             )
             .map_err(|error| format!("Core runtime composition failed: {error:?}"))?;
+            let bridge = match &self.config.status_source {
+                Some(StatusSourceSpec::SimulatedDevelopment {
+                    profile,
+                    generation,
+                    sequence,
+                    captured_at_ms,
+                    flags_v1,
+                    max_age_ms,
+                }) => bridge
+                    .with_simulated_status_source(
+                        StatusSnapshot {
+                            profile: profile.clone(),
+                            generation: *generation,
+                            sequence: *sequence,
+                            captured_at_ms: *captured_at_ms,
+                            flags_v1: vec![*flags_v1],
+                        },
+                        *max_age_ms,
+                    )
+                    .map_err(|error| format!("configured StatusRead source rejected: {error:?}"))?,
+                None => bridge,
+            };
             let (bridge, authority) =
                 if let Some(logs_database) = self.config.stores.logs_database.as_ref() {
                     self.startup_stage("logs-provider:start");

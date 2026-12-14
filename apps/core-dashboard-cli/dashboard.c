@@ -270,10 +270,63 @@ static int run_dashboard(ozma_client_t *client) {
 }
 
 #if defined(_WIN32)
+static int verify_scm_status_snapshot(ozma_client_t *client, unsigned long long expected_timestamp) {
+    ozma_buffer_t *response = NULL;
+    static const char generation_marker[] = "\"generation\":7";
+    static const char sequence_marker[] = "\"sequence\":11";
+    static const char profile_marker[] = "\"profile\":\"org.ozma.indicators/1\"";
+    static const char online_marker[] = "\"online\":true";
+    static const char muted_marker[] = "\"muted\":false";
+    static const char charging_marker[] = "\"charging\":true";
+    if (ozma_client_exchange_json(client, OZMA_OPERATION_STATUS_READ,
+            status_request, sizeof(status_request) - 1, &response) != OZMA_STATUS_OK || !response) {
+        fprintf(stderr, "SCM Dashboard StatusRead failed or was unavailable\n");
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    const uint8_t *body = ozma_buffer_data(response);
+    const size_t length = ozma_buffer_len(response);
+    if (!body || length == 0 || length >= DASHBOARD_RESPONSE_MAX ||
+        !bytes_contain(body, length, profile_marker, sizeof(profile_marker) - 1) ||
+        !bytes_contain(body, length, generation_marker, sizeof(generation_marker) - 1) ||
+        !bytes_contain(body, length, sequence_marker, sizeof(sequence_marker) - 1) ||
+        !bytes_contain(body, length, online_marker, sizeof(online_marker) - 1) ||
+        !bytes_contain(body, length, muted_marker, sizeof(muted_marker) - 1) ||
+        !bytes_contain(body, length, charging_marker, sizeof(charging_marker) - 1)) {
+        fprintf(stderr, "SCM Dashboard StatusRead returned an unexpected snapshot\n");
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    char json[DASHBOARD_RESPONSE_MAX];
+    memcpy(json, body, length);
+    json[length] = '\0';
+    const char *timestamp = strstr(json, "\"captured_at_ms\":");
+    if (!timestamp) {
+        fprintf(stderr, "SCM Dashboard StatusRead omitted captured_at_ms\n");
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    timestamp += sizeof("\"captured_at_ms\":") - 1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long captured_at_ms = strtoull(timestamp, &end, 10);
+    if (errno || end == timestamp || captured_at_ms == 0 || (*end != ',' && *end != '}') ||
+        captured_at_ms != expected_timestamp) {
+        fprintf(stderr, "SCM Dashboard StatusRead returned an invalid capture timestamp\n");
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    printf("status-read: profile=org.ozma.indicators/1 generation=7 sequence=11 captured_at_ms=%llu flags_v1=5\n",
+           captured_at_ms);
+    ozma_buffer_destroy(response);
+    return 0;
+}
+
 static int run_windows_scm_service_smoke(const uint8_t *pipe_name,
                                         size_t pipe_name_len,
                                         const char *runtime_manifest_path,
-                                        int expect_replay) {
+                                        int expect_replay,
+                                        unsigned long long expected_status_timestamp) {
     static const uint8_t settings_put[] =
         "{\"key\":\"dashboard.scm-service\",\"value\":\"manifest-session\",\"expected_revision\":0}";
     static const uint8_t settings_get[] =
@@ -310,6 +363,11 @@ static int run_windows_scm_service_smoke(const uint8_t *pipe_name,
     }
 
     ozma_buffer_t *response = NULL;
+    if (verify_scm_status_snapshot(client, expected_status_timestamp) != 0) {
+        ozma_client_destroy(client);
+        ozma_windows_pipe_provider_destroy(transport);
+        return 1;
+    }
     status = ozma_client_exchange_json(
         client, OZMA_OPERATION_SETTINGS_PUT,
         settings_put, sizeof(settings_put) - 1, &response);
@@ -470,11 +528,15 @@ int main(int argc, char **argv) {
     ozma_unix_provider_destroy(transport);
     return failed ? 1 : 0;
 #elif defined(_WIN32)
-    if ((argc == 4 || argc == 5) && strcmp(argv[1], "--scm-service-smoke") == 0) {
+    if ((argc == 5 || argc == 6) && strcmp(argv[1], "--scm-service-smoke") == 0) {
         const uint8_t *service_pipe = (const uint8_t *)argv[2];
-        const int expect_replay = argc == 5 && strcmp(argv[4], "--expect-replay") == 0;
-        if (argc == 5 && !expect_replay) return 2;
-        return run_windows_scm_service_smoke(service_pipe, strlen(argv[2]), argv[3], expect_replay);
+        errno = 0;
+        char *timestamp_end = NULL;
+        unsigned long long expected_timestamp = strtoull(argv[4], &timestamp_end, 10);
+        if (errno || timestamp_end == argv[4] || *timestamp_end != '\0' || expected_timestamp == 0) return 2;
+        const int expect_replay = argc == 6 && strcmp(argv[5], "--expect-replay") == 0;
+        if (argc == 6 && !expect_replay) return 2;
+        return run_windows_scm_service_smoke(service_pipe, strlen(argv[2]), argv[3], expect_replay, expected_timestamp);
     }
     if (argc == 3 && strcmp(argv[1], "--session-revocation-probe") == 0) {
         const uint8_t *probe_pipe = (const uint8_t *)argv[2];

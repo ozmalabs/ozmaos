@@ -965,6 +965,19 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         raise ValueError("Dashboard app/session binding must be derived from its child process identity")
     if value["owner"] != f"dashboard-scm-owner-{dashboard_identity['pid']}":
         raise ValueError("Dashboard log owner binding must be stable across its service restart")
+    status_snapshot = value.get("status_snapshot")
+    expected_status = {
+        "source": "simulated_development",
+        "profile": "org.ozma.indicators/1",
+        "generation": 7,
+        "sequence": 11,
+        "flags_v1": 5,
+        "flags": {"online": True, "muted": False, "charging": True},
+    }
+    if not isinstance(status_snapshot, dict) or any(
+        status_snapshot.get(key) != expected for key, expected in expected_status.items()
+    ) or type(status_snapshot.get("captured_at_ms")) is not int or status_snapshot["captured_at_ms"] <= 0:
+        raise ValueError("Dashboard service session must prove the configured simulated StatusRead snapshot")
     expected_admin_capabilities = [
         "org.ozma.app.settings.private", "org.ozma.fs.read", "org.ozma.fs.write",
         "org.ozma.workload.submit", "org.ozma.workload.get", "org.ozma.workload.stop",
@@ -993,8 +1006,8 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
     if admin_identity["app_instance"] == value.get("app_instance") or admin_identity["session"] == value.get("session"):
         raise ValueError("Dashboard and administrative test sessions must have distinct app/session bindings")
     calls = value.get("calls")
-    if calls != {"settings_put": "passed", "settings_get": "passed", "log_append": "passed"}:
-        raise ValueError("dashboard_service_session must prove SettingsPut/Get and optional LogAppend")
+    if calls != {"status_read": "passed", "settings_put": "passed", "settings_get": "passed", "log_append": "passed"}:
+        raise ValueError("dashboard_service_session must prove StatusRead, SettingsPut/Get and optional LogAppend")
     if value.get("child_exit_code") != 0:
         raise ValueError("manifest-bound Dashboard service smoke must exit successfully")
 
@@ -1013,6 +1026,8 @@ def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_
             raise ValueError(f"Dashboard replay must retain {field}")
     if value.get("owner") != initial.get("owner"):
         raise ValueError("Dashboard replay must retain the original log owner")
+    if value.get("status_snapshot") != initial.get("status_snapshot"):
+        raise ValueError("Dashboard replay must retain the configured StatusRead snapshot")
     request = {"key": "dashboard.scm-service", "value": "manifest-session", "expected_revision": 0}
     request_id = hashlib.sha256(json.dumps(("settings_put", request), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     if value.get("settings_request_id") != request_id:
