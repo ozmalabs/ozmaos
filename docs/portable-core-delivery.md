@@ -318,10 +318,19 @@ until the database contains exactly 8,192, preserving the original
 terminal `QuotaExceeded` receipt with no new revision, first for an exact retry
 after restart and then for a distinct request followed by its own restart and
 replay. Revision heads and payload totals stay fixed while receipts advance;
-cleanup removes only the synthetic item and two quota receipts, then checks the
-original snapshot is restored. The Windows GNU harness compiles, 76 report
-validator tests pass, and `scripts/preflight.sh` passes locally. Native hosted
-execution is pending; qualification remains `none` and 2C.6 remains open.
+cleanup removes only the synthetic revisions, head and two quota receipts, then
+checks the original snapshot is restored. The Windows GNU harness compiles, 76
+report-validator tests pass, and `scripts/preflight.sh` passes locally. Hosted
+run `49270927368` on `9d8525f` passed native Windows host-boundary tests, SCM
+lifecycle and strict report validation on Windows Server 2025 Datacenter build
+26100. The report contains 32 cases and 53 stages, `failure=null`, and
+`qualification=none`; its SHA-256 is
+`8b77cfcad10907a4ee55ce72a9eafc57ad4cd005db56edd8ecd5c726e6b3d84e`. The
+database reached exactly 8,192 global revisions, returned and replayed two
+distinct terminal quota receipts across service restarts, retained revision
+and payload state, and restored the original state after removing 8,184
+synthetic revisions, one head and two receipts. This is hosted development
+evidence for the recorded runner; 2C.6 and qualification remain open.
 Opening the intermediate no-`outcome` schema repairs zero `payload_bytes`
 left by an earlier interrupted split migration, in the same transaction that
 adds the outcome column. A separate fixture verifies repair when that older

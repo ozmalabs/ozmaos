@@ -246,5 +246,10 @@ Rust cache. Runtime-app-broker and admitted-workload smoke builds now use this
 shared target, so unchanged Rust dependencies can be reused on warm CI runs;
 each scenario still keeps its own evidence directory, writable guest state and
 boot sequence. This avoids recompiling the admitted-workload guest on every
-run without substituting snapshots for the recovery boots. Hosted timing for
-this cache-wiring change has not yet been recorded.
+run without substituting snapshots for the recovery boots. Hosted step timings
+for admitted-workload QEMU were 127 seconds in run `49259337073` before this
+script used the shared target and 67 seconds in run `49270927368` afterward, a
+60-second (47%) reduction. This is one comparison, not a stable budget. Run
+`49270927368` completed the full QEMU job and workflow successfully; its
+admitted-workload report records QEMU 10.2.1, `result=passed`, and
+`qualification=none`.
