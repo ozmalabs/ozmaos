@@ -315,8 +315,8 @@ static int run_windows_scm_service_smoke(const uint8_t *pipe_name,
         settings_put, sizeof(settings_put) - 1, &response);
     if (status != OZMA_STATUS_OK || response == NULL ||
         !bytes_contain(ozma_buffer_data(response), ozma_buffer_len(response),
-                       "\"request_id\":\"4c4b90fe6a6c72279b3f681cca6e116a6f4e08c8722005812a42b5d1cd970d4c\"",
-                       sizeof("\"request_id\":\"4c4b90fe6a6c72279b3f681cca6e116a6f4e08c8722005812a42b5d1cd970d4c\"") - 1) ||
+                       "\"request_id\":\"e14fabf962f5b4693adb43bd353deb35fca76001432442e17c5a29f32c5b5712\"",
+                       sizeof("\"request_id\":\"e14fabf962f5b4693adb43bd353deb35fca76001432442e17c5a29f32c5b5712\"") - 1) ||
         !bytes_contain(ozma_buffer_data(response), ozma_buffer_len(response),
                        "\"revision\":1", sizeof("\"revision\":1") - 1)) {
         fprintf(stderr, "SCM dashboard settings put failed with status %d\n", (int)status);

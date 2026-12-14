@@ -1014,7 +1014,7 @@ def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_
     if value.get("owner") != initial.get("owner"):
         raise ValueError("Dashboard replay must retain the original log owner")
     request = {"key": "dashboard.scm-service", "value": "manifest-session", "expected_revision": 0}
-    request_id = hashlib.sha256(json.dumps(("settings_put", request), separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    request_id = hashlib.sha256(json.dumps(("settings_put", request), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     if value.get("settings_request_id") != request_id:
         raise ValueError("Dashboard replay must retain the original SettingsPut request ID")
     if value.get("settings_value") != "manifest-session" or value.get("settings_revision") != 1 or value.get("settings_receipts") != 1:
@@ -1022,7 +1022,7 @@ def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_
     if value.get("settings_replayed") is not True:
         raise ValueError("Dashboard replay must prove SettingsPut receipt replay")
     log_request = {"stream": "dashboard-scm", "payload": [109, 97, 110, 105, 102, 101, 115, 116, 45, 115, 101, 115, 115, 105, 111, 110]}
-    log_request_id = hashlib.sha256(json.dumps(("ozma_log_append", log_request), separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    log_request_id = hashlib.sha256(json.dumps(("ozma_log_append", log_request), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     log_digest = hashlib.sha256(b"manifest-session").hexdigest()
     if value.get("log_request_id") != log_request_id or value.get("log_digest") != log_digest or value.get("log_sequence") != 1:
         raise ValueError("Dashboard replay must retain the original LogAppend request ID, sequence, and digest")

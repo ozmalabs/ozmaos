@@ -126,8 +126,8 @@ CASES["dashboard_service_session"] = {
         "log_limits": _runtime_manifest["log_limits"],
     },
 }
-_dashboard_settings_request_id = hashlib.sha256(json.dumps(("settings_put", {"key":"dashboard.scm-service","value":"manifest-session","expected_revision":0}), separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
-_dashboard_log_request_id = hashlib.sha256(json.dumps(("ozma_log_append", {"stream":"dashboard-scm","payload":[109,97,110,105,102,101,115,116,45,115,101,115,115,105,111,110]}), separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+_dashboard_settings_request_id = hashlib.sha256(json.dumps(("settings_put", {"key":"dashboard.scm-service","value":"manifest-session","expected_revision":0}), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+_dashboard_log_request_id = hashlib.sha256(json.dumps(("ozma_log_append", {"stream":"dashboard-scm","payload":[109,97,110,105,102,101,115,116,45,115,101,115,115,105,111,110]}), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 CASES["dashboard_service_restart_replay"] = {
     "status":"passed", "installed_catalog_sha256":HASH,
     "app_id":_portable_manifest["app_id"], "package_digest":_portable_manifest["package_digest"],
