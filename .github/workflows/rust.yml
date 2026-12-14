@@ -231,17 +231,18 @@ jobs:
 
   core:
     runs-on: ubuntu-latest
-    # The QEMU smoke runners compile into their own temporary target directory
-    # by default. Reuse Cargo's fingerprinted artifacts across this job's
-    # sequential scenarios while keeping each guest image and report isolated.
+    # Cache QEMU's separate Cargo target across runs and share it across this
+    # job's sequential scenarios. Guest images and reports remain isolated.
+    env:
+      OZMA_QEMU_CARGO_TARGET_DIR: ${{ github.workspace }}/target/ozmaos-qemu-cargo-target
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - name: Configure shared QEMU Cargo target
-        run: echo "OZMA_QEMU_CARGO_TARGET_DIR=$RUNNER_TEMP/ozmaos-qemu-cargo-target" >> "$GITHUB_ENV"
+        with:
+          cache-directories: target/ozmaos-qemu-cargo-target
       - name: Install QEMU development build inputs
         run: sudo apt-get update && sudo apt-get install --yes musl-tools busybox-static cpio qemu-system-x86 linux-image-generic linux-headers-generic linux-headers-aws binutils mtools dosfstools sbsigntool ovmf systemd-ukify systemd-boot-efi python3-pefile build-essential autoconf automake libtool libgnutls28-dev zstd kmod
       - name: Install musl Rust target
