@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,19 @@ import (
 	"time"
 
 	quic "github.com/quic-go/quic-go"
+)
+
+const (
+	bootstrapMagic         = "OZMB"
+	bootstrapVersion       = 1
+	bootstrapHeaderSize    = 8
+	bootstrapMaxPayload    = 513
+	bootstrapOffer         = 0x01
+	bootstrapSelect        = 0x02
+	bootstrapConfirm       = 0x03
+	bootstrapReady         = 0x04
+	bootstrapNoCommon      = 0x05
+	statusMappingProfileID = "b78f7dc40b6d5ee98f3bf57a29e9760c2cac2bd55e0d8b4c7353aad8d0f108b4"
 )
 
 type request struct {
@@ -107,6 +122,26 @@ func main() {
 			log.Fatalf("invalid OZMA_STATUS_MAX_REQUESTS: %q", configured)
 		}
 	}
+	mappingMode := os.Getenv("OZMA_STATUS_MAPPING_MODE")
+	if mappingMode != "" && mappingMode != "ready" && mappingMode != "no-common-profile" {
+		log.Fatalf("invalid OZMA_STATUS_MAPPING_MODE: %q", mappingMode)
+	}
+	if mappingMode != "" && requests != 1 {
+		log.Fatal("mapping bootstrap supports exactly one StatusRead request per connection")
+	}
+	if mappingMode != "" {
+		connection, acceptErr := listener.Accept(ctx)
+		if acceptErr != nil {
+			log.Fatal(acceptErr)
+		}
+		const connectionIndex = 1
+		fmt.Printf("status_peer_handshake=passed request_index=1 peer_connection=%d\n", connectionIndex)
+		if err := serveMappedConnection(ctx, connection, connectionIndex, mappingMode, flagsV1); err != nil {
+			_ = connection.CloseWithError(1, "mapping/status transaction failed")
+			log.Fatal(err)
+		}
+		return
+	}
 	for i := 0; i < requests; i++ {
 		connection, acceptErr := listener.Accept(ctx)
 		if acceptErr != nil {
@@ -150,4 +185,301 @@ func main() {
 		fmt.Printf("status_peer_request_validated=passed request_index=%d\n", i+1)
 		fmt.Printf("status_peer_response_sent=passed request_index=%d\n", i+1)
 	}
+}
+
+type bootstrapRecord struct {
+	kind    byte
+	payload []byte
+}
+
+func decodeBootstrapRecord(wire []byte) (bootstrapRecord, error) {
+	if len(wire) < bootstrapHeaderSize {
+		return bootstrapRecord{}, fmt.Errorf("mapping record header is truncated")
+	}
+	if string(wire[:4]) != bootstrapMagic || wire[4] != bootstrapVersion {
+		return bootstrapRecord{}, fmt.Errorf("mapping record has invalid magic or version")
+	}
+	payloadLength := int(wire[6])<<8 | int(wire[7])
+	if payloadLength > bootstrapMaxPayload || len(wire) != bootstrapHeaderSize+payloadLength {
+		return bootstrapRecord{}, fmt.Errorf("mapping record length mismatch or bound exceeded")
+	}
+	return bootstrapRecord{kind: wire[5], payload: append([]byte(nil), wire[8:]...)}, nil
+}
+
+func encodeBootstrapRecord(kind byte, payload []byte) ([]byte, error) {
+	if len(payload) > bootstrapMaxPayload || len(payload) > 0xffff {
+		return nil, fmt.Errorf("mapping record payload exceeds bound")
+	}
+	wire := make([]byte, bootstrapHeaderSize+len(payload))
+	copy(wire[:4], bootstrapMagic)
+	wire[4] = bootstrapVersion
+	wire[5] = kind
+	wire[6] = byte(len(payload) >> 8)
+	wire[7] = byte(len(payload))
+	copy(wire[bootstrapHeaderSize:], payload)
+	return wire, nil
+}
+
+func parseOffer(record bootstrapRecord) ([][]byte, error) {
+	if record.kind != bootstrapOffer || len(record.payload) < 1 {
+		return nil, fmt.Errorf("expected non-empty OFFER record")
+	}
+	count := int(record.payload[0])
+	if count < 1 || count > 16 || len(record.payload) != 1+count*32 {
+		return nil, fmt.Errorf("OFFER profile count or length is invalid")
+	}
+	profiles := make([][]byte, count)
+	seen := make(map[string]struct{}, count)
+	for i := 0; i < count; i++ {
+		key := append([]byte(nil), record.payload[1+i*32:1+(i+1)*32]...)
+		if _, duplicate := seen[string(key)]; duplicate {
+			return nil, fmt.Errorf("OFFER contains a duplicate profile key")
+		}
+		seen[string(key)] = struct{}{}
+		profiles[i] = key
+	}
+	return profiles, nil
+}
+
+func selectedProfileIndex(profiles [][]byte, expectedHex string) (byte, bool, error) {
+	if expectedHex == "" {
+		expectedHex = statusMappingProfileID
+	}
+	expected, err := hex.DecodeString(expectedHex)
+	if err != nil || len(expected) != 32 {
+		return 0, false, fmt.Errorf("mapping descriptor SHA-256 must be 32-byte hex")
+	}
+	for index, profile := range profiles {
+		if len(profile) != 32 {
+			return 0, false, fmt.Errorf("OFFER profile key must be 32 bytes")
+		}
+		if bytes.Equal(profile, expected) {
+			return byte(index), true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+// exchangeControlRecord consumes one client control record from a
+// bidirectional stream, writes the peer's response on that same stream, and
+// FINs the peer direction. The caller repeats this on the same QUIC
+// connection for each protocol turn.
+func exchangeControlRecord(ctx context.Context, connection quic.Connection, peerConnection int, expectedKind byte, expectedPayload []byte, responseKind byte, responsePayload []byte) error {
+	stream, err := connection.AcceptStream(ctx)
+	if err != nil {
+		return err
+	}
+	wire, err := io.ReadAll(stream)
+	if err != nil {
+		_ = stream.Close()
+		return fmt.Errorf("read mapping stream %d: %w", stream.StreamID(), err)
+	}
+	record, err := decodeBootstrapRecord(wire)
+	if err != nil || record.kind != expectedKind {
+		_ = stream.Close()
+		if err != nil {
+			return fmt.Errorf("decode mapping stream %d: %w", stream.StreamID(), err)
+		}
+		return fmt.Errorf("mapping stream %d kind=%#x expected=%#x", stream.StreamID(), record.kind, expectedKind)
+	}
+	if !bytes.Equal(record.payload, expectedPayload) {
+		_ = stream.Close()
+		return fmt.Errorf("mapping stream %d payload %x differs from expected %x", stream.StreamID(), record.payload, expectedPayload)
+	}
+	if expectedKind == bootstrapOffer {
+		fmt.Printf("status_peer_mapping_offer_received=passed peer_connection=%d stream_id=%d bytes=%d\n", peerConnection, stream.StreamID(), len(wire))
+	} else if expectedKind == bootstrapConfirm {
+		fmt.Printf("status_peer_mapping_confirm_received=passed peer_connection=%d stream_id=%d selected_index=%d\n", peerConnection, stream.StreamID(), expectedPayload[0])
+	}
+	response, err := encodeBootstrapRecord(responseKind, responsePayload)
+	if err != nil {
+		_ = stream.Close()
+		return err
+	}
+	if _, err := stream.Write(response); err != nil {
+		_ = stream.Close()
+		return fmt.Errorf("write mapping response on stream %d: %w", stream.StreamID(), err)
+	}
+	streamID := stream.StreamID()
+	if err := stream.Close(); err != nil {
+		return fmt.Errorf("finish mapping response stream %d: %w", streamID, err)
+	}
+	if responseKind == bootstrapSelect {
+		fmt.Printf("status_peer_mapping_select_sent=passed peer_connection=%d stream_id=%d selected_index=%d\n", peerConnection, streamID, responsePayload[0])
+	} else if responseKind == bootstrapReady {
+		fmt.Printf("status_peer_mapping_ready_sent=passed peer_connection=%d stream_id=%d selected_index=%d\n", peerConnection, streamID, responsePayload[0])
+	}
+	return nil
+}
+
+func sendNoCommonProfile(ctx context.Context, connection quic.Connection, peerConnection int) error {
+	stream, err := connection.AcceptStream(ctx)
+	if err != nil {
+		return err
+	}
+	wire, err := io.ReadAll(stream)
+	if err != nil {
+		_ = stream.Close()
+		return fmt.Errorf("read OFFER before NO_COMMON_PROFILE: %w", err)
+	}
+	record, err := decodeBootstrapRecord(wire)
+	if err != nil {
+		_ = stream.Close()
+		return err
+	}
+	profiles, err := parseOffer(record)
+	if err != nil {
+		_ = stream.Close()
+		return err
+	}
+	response, err := encodeBootstrapRecord(bootstrapNoCommon, nil)
+	if err != nil {
+		_ = stream.Close()
+		return err
+	}
+	if _, err := stream.Write(response); err != nil {
+		_ = stream.Close()
+		return fmt.Errorf("write NO_COMMON_PROFILE: %w", err)
+	}
+	streamID := stream.StreamID()
+	if err := stream.Close(); err != nil {
+		return err
+	}
+	fmt.Printf("status_peer_mapping_offer_received=passed peer_connection=%d stream_id=%d profile_count=%d\n", peerConnection, streamID, len(profiles))
+	fmt.Printf("status_peer_mapping_no_common_profile_sent=passed peer_connection=%d stream_id=%d\n", peerConnection, streamID)
+	return awaitNoStatusStream(ctx, connection, peerConnection, "no_common_profile")
+}
+
+func awaitNoStatusStream(ctx context.Context, connection quic.Connection, peerConnection int, reason string) error {
+	streamCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	stream, err := connection.AcceptStream(streamCtx)
+	if err == nil {
+		streamID := stream.StreamID()
+		_ = stream.Close()
+		return fmt.Errorf("unexpected stream %d after mapping denial on peer connection %d", streamID, peerConnection)
+	}
+	if streamCtx.Err() == context.DeadlineExceeded {
+		fmt.Printf("status_peer_no_status_request=passed peer_connection=%d reason=%s timeout=true\n", peerConnection, reason)
+		return nil
+	}
+	var appErr *quic.ApplicationError
+	if errors.As(err, &appErr) && appErr.ErrorCode == quic.ApplicationErrorCode(quic.NoError) {
+		fmt.Printf("status_peer_no_status_request=passed peer_connection=%d reason=%s connection_closed=true\n", peerConnection, reason)
+		return nil
+	}
+	return fmt.Errorf("observe no status request after %s: %w", reason, err)
+}
+
+func serveMappedConnection(ctx context.Context, connection quic.Connection, peerConnection int, mode string, flagsV1 []int) error {
+	if mode == "no-common-profile" {
+		return sendNoCommonProfile(ctx, connection, peerConnection)
+	}
+	stream, err := connection.AcceptStream(ctx)
+	if err != nil {
+		return err
+	}
+	offerWire, err := io.ReadAll(stream)
+	if err != nil {
+		_ = stream.Close()
+		return fmt.Errorf("read mapping OFFER: %w", err)
+	}
+	offer, err := decodeBootstrapRecord(offerWire)
+	if err != nil {
+		_ = stream.Close()
+		return err
+	}
+	profiles, err := parseOffer(offer)
+	if err != nil {
+		_ = stream.Close()
+		return err
+	}
+	selected, found, err := selectedProfileIndex(profiles, os.Getenv("OZMA_STATUS_MAPPING_PROFILE_SHA256"))
+	if err != nil {
+		_ = stream.Close()
+		return err
+	}
+	if !found {
+		_ = stream.Close()
+		return fmt.Errorf("ready mapping mode cannot select the offered status descriptor")
+	}
+	selectRecord, err := encodeBootstrapRecord(bootstrapSelect, []byte{selected})
+	if err != nil {
+		_ = stream.Close()
+		return err
+	}
+	if _, err := stream.Write(selectRecord); err != nil {
+		_ = stream.Close()
+		return fmt.Errorf("write SELECT: %w", err)
+	}
+	offerStreamID := stream.StreamID()
+	if err := stream.Close(); err != nil {
+		return err
+	}
+	fmt.Printf("status_peer_mapping_offer_received=passed peer_connection=%d stream_id=%d profile_count=%d\n", peerConnection, offerStreamID, len(profiles))
+	fmt.Printf("status_peer_mapping_select_sent=passed peer_connection=%d stream_id=%d selected_index=%d\n", peerConnection, offerStreamID, selected)
+
+	if err := exchangeControlRecord(ctx, connection, peerConnection, bootstrapConfirm, []byte{selected}, bootstrapReady, []byte{selected}); err != nil {
+		return err
+	}
+
+	statusStream, err := connection.AcceptStream(ctx)
+	if err != nil {
+		return fmt.Errorf("accept StatusRead stream on mapped connection: %w", err)
+	}
+	return serveStatusStream(ctx, connection, peerConnection, statusStream, flagsV1, 1)
+}
+
+func serveStatusStream(ctx context.Context, connection quic.Connection, peerConnection int, stream quic.Stream, flagsV1 []int, requestIndex int) error {
+	payload, readErr := io.ReadAll(stream)
+	if readErr != nil {
+		_ = stream.Close()
+		return fmt.Errorf("read StatusRead stream %d: %w", stream.StreamID(), readErr)
+	}
+	var req request
+	if err := json.Unmarshal(payload, &req); err != nil || req.ProtocolVersion != 1 || req.Operation != "status_read" || req.Payload.Profile != "org.ozma.indicators/1" || req.RequestID == "" {
+		_ = stream.Close()
+		return fmt.Errorf("invalid StatusRead request: %s", payload)
+	}
+	peerTime := time.Now()
+	capturedAt := peerTime.Add(-5 * time.Second)
+	fmt.Printf("status_peer_clock_ms=%d\n", peerTime.UnixMilli())
+	fmt.Printf("status_peer_captured_at_ms=%d offset_ms=5000\n", capturedAt.UnixMilli())
+	response := map[string]any{
+		"protocol_version": 1,
+		"request_id":       req.RequestID,
+		"result": map[string]any{
+			"profile":        req.Payload.Profile,
+			"generation":     7,
+			"sequence":       19,
+			"captured_at_ms": capturedAt.UnixMilli(),
+			"flags_v1":       flagsV1,
+		},
+	}
+	if err := json.NewEncoder(stream).Encode(response); err != nil {
+		_ = stream.Close()
+		return fmt.Errorf("write StatusRead response: %w", err)
+	}
+	streamID := stream.StreamID()
+	if err := stream.Close(); err != nil {
+		return fmt.Errorf("finish StatusRead response: %w", err)
+	}
+	fmt.Printf("status_peer_status_request_received=passed peer_connection=%d stream_id=%d order=after_ready\n", peerConnection, streamID)
+	fmt.Printf("status_peer_handshake=passed request_index=%d peer_connection=%d\n", requestIndex, peerConnection)
+	fmt.Printf("status_peer_request_validated=passed request_index=%d\n", requestIndex)
+	fmt.Printf("status_peer_response_sent=passed request_index=%d\n", requestIndex)
+	// Keep the connection alive until the client has consumed the response and
+	// closed its side. Closing immediately can race the stream FIN and make the
+	// client observe CONNECTION_CLOSE instead of the already-written response.
+	closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	select {
+	case <-connection.Context().Done():
+	case <-closeCtx.Done():
+		if ctx.Err() != nil {
+			return fmt.Errorf("wait for StatusRead peer close: %w", ctx.Err())
+		}
+		_ = connection.CloseWithError(0, "done")
+	}
+	return nil
 }

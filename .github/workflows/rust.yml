@@ -57,6 +57,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: scripts/quic-independent-peer/go.mod
+      - name: Test the QUIC StatusRead peer protocol
+        working-directory: scripts/quic-independent-peer
+        run: go test -count=1 go-status-server.go go-status-server_test.go
       - uses: Swatinem/rust-cache@v2
       - name: Install musl host validation inputs
         run: sudo apt-get update && sudo apt-get install --yes musl-tools
