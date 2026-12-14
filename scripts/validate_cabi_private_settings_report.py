@@ -6,7 +6,24 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 from pathlib import Path
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts.dashboard_portable_manifest import dashboard_session_manifest, load_json
+
+
+def expected_dashboard_signed_manifest() -> dict[str, object]:
+    """Use the canonical portable-to-runtime conversion for the signed app."""
+    manifest = load_json(PROJECT_ROOT / "apps/core-dashboard-cli/app-manifest.json")
+    deployment = load_json(PROJECT_ROOT / "apps/core-dashboard-cli/deployment-v1.json")
+    try:
+        return dashboard_session_manifest(manifest, deployment)
+    except (KeyError, TypeError) as error:
+        raise ValueError(f"pinned Dashboard app/deployment sources are invalid: {error}") from error
 
 
 def sha256(path: Path) -> str:
@@ -154,21 +171,8 @@ def validate(report_path: Path) -> None:
     dashboard_envelope_path = root / dashboard_artifacts["envelope"]["path"]
     dashboard_envelope = json.loads(dashboard_envelope_path.read_text())
     dashboard_manifest = json.loads(bytes(dashboard_envelope["manifest_bytes"]).decode("utf-8"))
-    expected_capabilities = [
-        "org.ozma.status.read",
-        "org.ozma.app.settings.private",
-    ]
-    expected_manifest = {
-        "manifest_version": 1,
-        "app_id": "org.ozma.core-dashboard-cli",
-        "required_capabilities": expected_capabilities,
-        "optional_capabilities": [],
-        "settings": {
-            "namespace": "org.ozma.core-dashboard-cli.private",
-            "max_value_bytes": 4096,
-        },
-        "max_log_bytes": 1024,
-    }
+    expected_manifest = expected_dashboard_signed_manifest()
+    expected_capabilities = expected_manifest["required_capabilities"]
     if dashboard_manifest != expected_manifest:
         raise ValueError("dashboard CLI signed manifest grants unexpected capabilities or scope")
     dashboard_manifest_path = root / dashboard_artifacts["manifest"]["path"]

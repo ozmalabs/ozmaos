@@ -1820,6 +1820,25 @@ SCM harness compilation, release configuration test, 71 SCM report-validator
 tests, preflight, and diff checks pass. Native SCM execution is pending; keep
 2C `in_progress` and qualification `none`.
 
+Native run `49216653804` reached the new cut but failed its harness assertion:
+the test expected the post-release completion marker, which the intentional
+crash prevents. The harness now requires the Job Object's zero-member trace
+before the pending-release marker, then rejects the post-release marker at the
+cut. The native rerun is pending; no passing SCM result is claimed for this
+increment yet.
+
+The latest signed-app QEMU report audit found the Dashboard smoke's optional
+`org.ozma.log.append` grant carried a 65,536-byte/minute total while the public
+portable manifest and deployment intersect to 1,024 bytes/minute. The strict
+report validator rejected the retained run `49209164726` artifact for this
+scope mismatch. The smoke now derives Dashboard capability and effective log
+limits from the checked-in app/deployment sources, and the validator requires
+the same effective limits. Focused validator mutations reject both the prior
+overbroad limit and missing/unexpected optional grants; 15 tests pass locally.
+Hosted regeneration and report validation are pending, so the prior 2B result
+remains scoped to run `48875592364`; no evidence is claimed from the rejected
+artifact.
+
 For the first distributed demonstration use two physical machines and one
 application. Separate presentation from compute, place storage explicitly,
 disconnect one machine and demonstrate bounded local operation, reconnect,

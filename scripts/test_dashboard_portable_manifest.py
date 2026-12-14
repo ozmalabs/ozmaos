@@ -73,6 +73,29 @@ class DashboardPortableManifestTests(unittest.TestCase):
             },
         )
 
+    def test_dashboard_session_manifest_limits_optional_grants_and_log_budget(self) -> None:
+        session = MODULE.dashboard_session_manifest(self.manifest, self.deployment)
+        self.assertEqual(
+            session["required_capabilities"],
+            ["org.ozma.app.settings.private", "org.ozma.status.read"],
+        )
+        self.assertEqual(session["optional_capabilities"], ["org.ozma.log.append"])
+        self.assertNotIn("org.ozma.log.read", session["optional_capabilities"])
+        self.assertNotIn("org.ozma.workload.get", session["optional_capabilities"])
+        self.assertEqual(
+            session["settings"],
+            {"namespace": self.manifest["settings"]["namespace"], "max_value_bytes": 4096},
+        )
+        self.assertEqual(session["max_log_bytes"], 1024)
+        self.assertEqual(
+            session["log_limits"],
+            {
+                "max_record_bytes": 1024,
+                "max_records_per_minute": 100,
+                "max_total_bytes_per_minute": 1024,
+            },
+        )
+
     def test_runtime_manifest_bytes_are_canonical_and_platform_independent(self) -> None:
         runtime = MODULE.runtime_manifest(self.manifest, self.deployment)
         rendered = MODULE.runtime_manifest_bytes(runtime)

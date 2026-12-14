@@ -522,6 +522,8 @@ CASES["keeper_release_outbox_crash"] = {
     "service_pid_after": 11,
     "service_terminated_after_cut": True,
     "starting_active_processes": 1,
+    "pre_release_job_empty_marker": "shutdown:job:drained:active_processes=0",
+    "pre_release_marker_precedes_pending": True,
     "job_empty_before_release_commit": True,
     "record_after_cut": {"desired": "running", "observation": "lost", "job_name": None},
     "release_pending_before_restart": 1,
@@ -1000,6 +1002,8 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("outbox remains", lambda case: case.__setitem__("release_pending_after_restart", 1)),
             ("replay incorrect", lambda case: case["exact_submit_replay"].__setitem__("replayed", False)),
             ("cut before drain", lambda case: case.__setitem__("job_empty_before_release_commit", False)),
+            ("missing pre-release Job Object observation", lambda case: case.__setitem__("pre_release_job_empty_marker", "")),
+            ("pending marker precedes drain", lambda case: case.__setitem__("pre_release_marker_precedes_pending", False)),
         )
         for name, mutate in mutations:
             with self.subTest(mutation=name):

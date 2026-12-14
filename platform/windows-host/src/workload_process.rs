@@ -4752,6 +4752,7 @@ impl WindowsWorkloadProcessManager {
                 ));
                 return Err("workload job remained nonempty after termination".into());
             }
+            self.shutdown_trace("shutdown:job:drained:active_processes=0");
             self.release_drained_group_keeper(&group).map_err(|error| {
                 self.shutdown_trace(&format!(
                     "shutdown:failed:keeper-release:{error:?}:job={}",

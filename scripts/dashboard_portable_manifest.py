@@ -224,6 +224,28 @@ def runtime_manifest(manifest: dict[str, Any], deployment: dict[str, Any]) -> di
     }
 
 
+def dashboard_session_manifest(
+    manifest: dict[str, Any], deployment: dict[str, Any]
+) -> dict[str, Any]:
+    """Build a Dashboard session envelope without deployment-only optional grants.
+
+    Required additions and effective settings/log limits come from the normal
+    runtime conversion. Optional session grants are limited to capabilities
+    declared optional by the public app manifest; deployment-only optional
+    capabilities remain available to other deployment profiles.
+    """
+    result = runtime_manifest(manifest, deployment)
+    mappings = deployment["ozmaos_runtime"]["capability_mappings"]
+    result["optional_capabilities"] = sorted(
+        {
+            mappings[capability["id"]]
+            for capability in manifest["capabilities"]
+            if capability["requirement"] == "optional"
+        }
+    )
+    return result
+
+
 def compatibility_report(
     manifest: dict[str, Any], deployment: dict[str, Any], runtime: dict[str, Any]
 ) -> dict[str, Any]:

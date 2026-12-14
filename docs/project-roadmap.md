@@ -3344,3 +3344,19 @@ for the subsequent normal shutdown. Local GNU SCM harness compilation, the
 release configuration test, 71 report-validator tests, preflight, and diff
 checks pass. Native Windows SCM validation is pending. Keep qualification
 `none` and 2C `in_progress` until the hosted run and wider matrix pass.
+
+Native run `49216653804` reached the keeper release cut but failed because the
+harness required a post-release completion trace that the intentional crash
+prevents. The revised harness now requires the Job Object's zero-member trace
+before the durable pending-release marker and confirms the post-release marker
+is absent at the cut. Hosted native rerun is pending; this recovery increment
+has no passing SCM result yet.
+
+The signed-app QEMU Dashboard smoke's optional `org.ozma.log.append` grant was
+overbroad: it requested 65,536 bytes per minute while the public app manifest
+and deployment resolve to 1,024. The strict validator rejected run `49209164726`
+for this scope mismatch. The fixture now derives capabilities and effective
+logging limits from the checked-in app and deployment sources; focused tests
+reject the former limit and missing/unexpected optional grants. Local validation
+passes 15/15, but hosted regeneration remains pending. Preserve the prior 2B
+guest-tested result only at run `48875592364`; do not count the rejected report.

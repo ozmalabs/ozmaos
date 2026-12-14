@@ -1279,6 +1279,8 @@ def validate(report: Any) -> None:
         or any(type(keeper_cut.get(field)) is not int or keeper_cut[field] <= 0 for field in ("service_pid_before", "service_pid_after", "starting_active_processes"))
         or keeper_cut["service_pid_before"] == keeper_cut["service_pid_after"]
         or keeper_cut.get("service_terminated_after_cut") is not True
+        or keeper_cut.get("pre_release_job_empty_marker") != "shutdown:job:drained:active_processes=0"
+        or keeper_cut.get("pre_release_marker_precedes_pending") is not True
         or keeper_cut.get("job_empty_before_release_commit") is not True
         or keeper_cut.get("record_after_cut") != {"desired":"running", "observation":"lost", "job_name":None}
         or type(keeper_cut.get("release_pending_before_restart")) is not int

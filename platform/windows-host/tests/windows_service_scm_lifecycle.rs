@@ -2913,8 +2913,17 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             .strip_prefix("shutdown:job:start:active_processes=")
             .and_then(|value| value.parse::<u32>().ok())
             .ok_or_else(|| format!("invalid job drain start marker: {drain_start}"))?;
+        let pre_release_job_empty_marker = "shutdown:job:drained:active_processes=0";
+        let pending_release_marker = "shutdown:keeper-release:pending:name=";
+        let pre_release_job_empty_offset = shutdown_trace
+            .find(pre_release_job_empty_marker)
+            .ok_or("shutdown omitted the pre-release empty Job Object observation")?;
+        let pending_release_offset = shutdown_trace
+            .find(pending_release_marker)
+            .ok_or("shutdown omitted the durable pending keeper-release marker")?;
         if active_processes == 0
-            || !shutdown_trace
+            || pre_release_job_empty_offset >= pending_release_offset
+            || shutdown_trace
                 .contains("shutdown:job:empty:process_signaled=true:active_processes=0")
             || shutdown_trace.contains("shutdown:drain:complete:groups=1")
         {
@@ -3057,6 +3066,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "service_pid_after":service_pid_after_keeper_cut,
                 "service_terminated_after_cut":true,
                 "starting_active_processes":active_processes,
+                "pre_release_job_empty_marker":pre_release_job_empty_marker,
+                "pre_release_marker_precedes_pending":pre_release_job_empty_offset < pending_release_offset,
                 "job_empty_before_release_commit":true,
                 "record_after_cut":{"desired":drained_desired,"observation":drained_observation,"job_name":drained_job_name},
                 "release_pending_before_restart":release_pending_before_restart,

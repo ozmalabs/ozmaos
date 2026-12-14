@@ -4,10 +4,32 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.validate_cabi_private_settings_report import validate
+from scripts.validate_cabi_private_settings_report import (
+    expected_dashboard_signed_manifest,
+    validate,
+)
 
 
 class CAbiPrivateSettingsReportTests(unittest.TestCase):
+    @staticmethod
+    def rewrite_dashboard_signed_manifest(report_path: Path, mutate) -> None:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        artifacts = report["dashboard_cli"]["artifacts"]
+        root = report_path.parent
+        manifest_path = root / artifacts["manifest"]["path"]
+        envelope_path = root / artifacts["envelope"]["path"]
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        mutate(manifest)
+        manifest_bytes = json.dumps(manifest, separators=(",", ":")).encode()
+        manifest_path.write_bytes(manifest_bytes)
+        envelope = json.loads(envelope_path.read_text(encoding="utf-8"))
+        envelope["manifest_bytes"] = list(manifest_bytes)
+        envelope_path.write_text(json.dumps(envelope, separators=(",", ":")), encoding="utf-8")
+        artifacts["manifest"]["sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        artifacts["envelope"]["sha256"] = hashlib.sha256(envelope_path.read_bytes()).hexdigest()
+        report["dashboard_cli"]["signed_manifest_binding"]["envelope_sha256"] = artifacts["envelope"]["sha256"]
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+
     def make_bundle(self, root: Path) -> Path:
         artifact_names = {
             "settings_client_source": "inputs/unix_settings_roundtrip_client.c",
@@ -56,19 +78,7 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
             "app_id": "org.ozmaos.qemu-cabi-settings",
             "required_capabilities": ["org.ozma.app.settings.private"],
         }
-        dashboard_manifest = {
-            "manifest_version": 1,
-            "app_id": "org.ozma.core-dashboard-cli",
-            "required_capabilities": [
-                "org.ozma.status.read", "org.ozma.app.settings.private",
-            ],
-            "optional_capabilities": [],
-            "settings": {
-                "namespace": "org.ozma.core-dashboard-cli.private",
-                "max_value_bytes": 4096,
-            },
-            "max_log_bytes": 1024,
-        }
+        dashboard_manifest = expected_dashboard_signed_manifest()
         dashboard_manifest_path = root / "dashboard-cli/metadata/dashboard-cli-manifest.json"
         dashboard_manifest_path.write_text(json.dumps(dashboard_manifest, separators=(",", ":")))
         dashboard_app_path = root / dashboard_artifacts["app"]["path"]
@@ -230,6 +240,52 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
             report["dashboard_cli"]["operations"]["ozma_fs_get"] = 24
             report_path.write_text(json.dumps(report), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "existing operations and bounds"):
+                validate(report_path)
+
+    def test_dashboard_cli_optional_capability_matches_pinned_sources(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            expected = expected_dashboard_signed_manifest()
+            self.assertEqual(expected["log_limits"]["max_total_bytes_per_minute"], 1024)
+            self.assertEqual(expected["optional_capabilities"], ["org.ozma.log.append"])
+            self.assertNotIn("org.ozma.log.read", expected["optional_capabilities"])
+            self.assertNotIn("org.ozma.workload.get", expected["optional_capabilities"])
+            validate(report_path)
+
+    def test_dashboard_cli_unexpected_optional_capability_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            self.rewrite_dashboard_signed_manifest(
+                report_path,
+                lambda manifest: manifest.__setitem__("optional_capabilities", ["org.ozma.log.read"]),
+            )
+            with self.assertRaisesRegex(ValueError, "unexpected capabilities or scope"):
+                validate(report_path)
+
+    def test_dashboard_cli_cannot_omit_pinned_optional_capability(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            self.rewrite_dashboard_signed_manifest(
+                report_path,
+                lambda manifest: manifest.__setitem__("optional_capabilities", []),
+            )
+            with self.assertRaisesRegex(ValueError, "unexpected capabilities or scope"):
+                validate(report_path)
+
+    def test_dashboard_cli_overbroad_log_limit_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            self.rewrite_dashboard_signed_manifest(
+                report_path,
+                lambda manifest: manifest["log_limits"].__setitem__(
+                    "max_total_bytes_per_minute", 65536
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "unexpected capabilities or scope"):
                 validate(report_path)
 
     def test_dashboard_catalog_accepts_hex_executable_digest(self):

@@ -338,12 +338,15 @@ PEER_MANIFEST="$WORK/peer-app-manifest.json"
 STATUS_C_MANIFEST="$WORK/cabi-status-manifest.json"
 C_ABI_SETTINGS_MANIFEST="$WORK/cabi-settings-manifest.json"
 DASHBOARD_MANIFEST="$WORK/dashboard-cli-manifest.json"
-python3 - "$MANIFEST" "$PEER_MANIFEST" "$STATUS_C_MANIFEST" "$C_ABI_SETTINGS_MANIFEST" "$DASHBOARD_MANIFEST" "$NEGATIVE_CASE" <<'PY'
+python3 - "$MANIFEST" "$PEER_MANIFEST" "$STATUS_C_MANIFEST" "$C_ABI_SETTINGS_MANIFEST" "$DASHBOARD_MANIFEST" "$NEGATIVE_CASE" "$ROOT" <<'PY'
 import json
 import pathlib
 import sys
 
 negative_case = sys.argv[6]
+root = pathlib.Path(sys.argv[7])
+sys.path.insert(0, str(root))
+from scripts.dashboard_portable_manifest import dashboard_session_manifest, load_json
 capabilities = [
     "org.ozma.app.settings.private",
     "org.ozma.fs.read",
@@ -408,25 +411,9 @@ settings_c = {
     "max_log_bytes": 1024,
 }
 pathlib.Path(sys.argv[4]).write_text(json.dumps(settings_c, sort_keys=True) + "\n", encoding="utf-8")
-dashboard = {
-    "manifest_version": 1,
-    "app_id": "org.ozma.core-dashboard-cli",
-    "required_capabilities": [
-        "org.ozma.status.read",
-        "org.ozma.app.settings.private",
-    ],
-    "optional_capabilities": ["org.ozma.log.append"],
-    "settings": {
-        "namespace": "org.ozma.core-dashboard-cli.private",
-        "max_value_bytes": 4096,
-    },
-    "max_log_bytes": 1024,
-    "log_limits": {
-        "max_record_bytes": 1024,
-        "max_records_per_minute": 100,
-        "max_total_bytes_per_minute": 65536,
-    },
-}
+portable_manifest = load_json(root / "apps/core-dashboard-cli/app-manifest.json")
+deployment = load_json(root / "apps/core-dashboard-cli/deployment-v1.json")
+dashboard = dashboard_session_manifest(portable_manifest, deployment)
 pathlib.Path(sys.argv[5]).write_text(json.dumps(dashboard, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
