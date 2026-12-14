@@ -5189,6 +5189,7 @@ mod sqlite_private_settings_tests {
         );
         let name_for_server = pipe_name.clone();
         let database_for_server = database.path().to_owned();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let server = thread::spawn(move || {
             let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
             let mut descriptor = null_mut();
@@ -5216,6 +5217,9 @@ mod sqlite_private_settings_tests {
             let mut bridge =
                 CoreServicesRuntimeBridge::open_sqlite(&database_for_server, health.clone())
                     .unwrap();
+            ready_tx
+                .send(())
+                .expect("test client should wait for SQLite bridge initialization");
             serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
             serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
             drop(bridge);
@@ -5225,6 +5229,9 @@ mod sqlite_private_settings_tests {
             serve_pipe_request(&name_for_server, &authority, &mut security, &mut reopened);
         });
 
+        ready_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("server must finish SQLite bridge setup before client connects");
         let put = named_pipe_exchange(
             &pipe_name,
             6,
@@ -7882,6 +7889,119 @@ mod sqlite_private_settings_tests {
             .unwrap()["value"],
             vector["expected"]["primary_value"]
         );
+    }
+
+    #[test]
+    fn sqlite_settings_receipt_capacity_preserves_replay_and_rejects_new_put_after_reopen() {
+        let database = TestDatabase::new();
+        let authorized = session("app-instance-settings-receipt-cap", true);
+        let scope = authorized.context.settings.as_ref().unwrap();
+        let first_request = format!("{:064x}", 1);
+        let first_payload = json!({
+            "key":"theme",
+            "value":"dark",
+            "expected_revision":0
+        });
+        let committed = {
+            let mut backend = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+            let committed = dispatch_private_settings(
+                &authorized,
+                &first_request,
+                6,
+                &first_payload,
+                &mut backend,
+            )
+            .unwrap();
+            assert_eq!(committed, json!({"request_id":first_request,"revision":1}));
+
+            {
+                let transaction = backend
+                    .connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .unwrap();
+                for index in 0..(SETTINGS_SQLITE_MAX_RECEIPTS as usize - 1) {
+                    let request_id = format!("f{:063x}", index);
+                    transaction
+                        .execute(
+                            "INSERT INTO private_settings_receipts( \
+                               app_id,namespace,request_id,app_instance,key,value_json,expected_revision,revision \
+                             ) VALUES(?1,?2,?3,?4,'fixture','null',0,1)",
+                            params![
+                                scope.app_id,
+                                scope.namespace,
+                                request_id,
+                                authorized.context.app_instance
+                            ],
+                        )
+                        .unwrap();
+                }
+                transaction.commit().unwrap();
+            }
+
+            let receipt_count: i64 = backend
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM private_settings_receipts",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(receipt_count, SETTINGS_SQLITE_MAX_RECEIPTS);
+            committed
+        };
+
+        let read_state = |backend: &SqlitePrivateSettingsBackend| {
+            let setting = backend
+                .connection
+                .query_row(
+                    "SELECT revision,value_json FROM private_settings \
+                     WHERE app_id=?1 AND namespace=?2 AND key='theme'",
+                    params![scope.app_id, scope.namespace],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+                )
+                .unwrap();
+            let receipt_count: i64 = backend
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM private_settings_receipts",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (setting, receipt_count)
+        };
+
+        let mut reopened = SqlitePrivateSettingsBackend::open(database.path()).unwrap();
+        let full_state = read_state(&reopened);
+        assert_eq!(full_state.0, (1, "\"dark\"".to_owned()));
+        assert_eq!(full_state.1, SETTINGS_SQLITE_MAX_RECEIPTS);
+        assert_eq!(
+            dispatch_private_settings(
+                &authorized,
+                &first_request,
+                6,
+                &first_payload,
+                &mut reopened,
+            )
+            .unwrap(),
+            committed,
+            "an exact retry must resolve before receipt-cap rejection"
+        );
+        assert_eq!(
+            dispatch_private_settings(
+                &authorized,
+                &format!("{:064x}", 2),
+                6,
+                &json!({
+                    "key":"theme",
+                    "value":"light",
+                    "expected_revision":1
+                }),
+                &mut reopened,
+            ),
+            Err(PipeBrokerFault::ResourceExhausted)
+        );
+        assert_eq!(read_state(&reopened), full_state);
     }
 
     #[test]

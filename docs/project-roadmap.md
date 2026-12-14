@@ -1878,10 +1878,24 @@ The next 2C.6 increment adds a deterministic failure cut after the WAL handle
 is acquired but before SHM acquisition. The regression checks that failed
 acquisition preserves the WAL bytes and both sidecar identities, then reopens
 the database and verifies integrity and the committed value. Windows GNU test
-compilation and the focused Wine selector pass; native Windows validation is
-pending. This injects the failure return path and does not simulate an OS
-sharing denial. It does not establish physical power-loss durability; keep
-qualification `none`.
+compilation and the focused Wine selector pass. In hosted run `49189049390`,
+the new selector passed in the native standard-user host suite, but the suite
+failed overall (199 passed, one failed): an existing authorized Named Pipe
+test could not connect because its pipe was absent. Service configuration and
+SCM steps were skipped. Inspection found the existing pipe test started its
+client before the server finished opening SQLite; the test now signals
+readiness after bridge setup and the client waits on that barrier. Formatting,
+Windows GNU test compilation, and its focused Wine selector pass. A full native
+suite rerun is still required. This injects the failure return path and does
+not simulate an OS sharing denial. It does not establish physical power-loss
+durability; keep qualification `none`.
+
+The next 2C provider increment adds a Windows private-settings SQLite receipt
+capacity regression. It fills the 4,096 receipt cap, checks exact replay still
+works at capacity, requires a new put to return `ResourceExhausted`, and
+verifies setting state and receipt count after reopen. Windows GNU compilation
+and the focused Wine selector pass; native Windows validation is pending.
+Qualification remains `none`.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
 
