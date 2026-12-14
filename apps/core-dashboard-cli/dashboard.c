@@ -2,6 +2,7 @@
 #include "ozmaos_sdk.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -386,11 +387,21 @@ static int run_windows_file_entry_smoke(ozma_client_t *client, const char *owner
         ozma_buffer_destroy(response);
         response = NULL;
         status = ozma_ozmafs_entry_snapshot(client, NULL, 1, &response);
-        if (status != OZMA_STATUS_OK || !has_json_text(response, "\"entry_sequence\":2") ||
-            !has_json_text(response, "\"content_sequence\":2") ||
-            !has_json_text(response, "\"after_path\":\"/dashboard/a\"") ||
-            !verify_entry_page(response, "/dashboard/a", "dashboard-file-a", 1, 0, owner)) {
-            fprintf(stderr, "SCM first file-entry snapshot page failed with status %d\n", (int)status);
+        const int snapshot_entry_sequence_ok = has_json_text(response, "\"entry_sequence\":2");
+        const int snapshot_content_sequence_ok = has_json_text(response, "\"content_sequence\":2");
+        const int snapshot_after_path_ok = has_json_text(response, "\"after_path\":\"/dashboard/a\"");
+        const int snapshot_entry_ok = verify_entry_page(
+            response, "/dashboard/a", "dashboard-file-a", 1, 0, owner);
+        if (status != OZMA_STATUS_OK || !snapshot_entry_sequence_ok ||
+            !snapshot_content_sequence_ok || !snapshot_after_path_ok || !snapshot_entry_ok) {
+            const uint8_t *snapshot_body = response ? ozma_buffer_data(response) : NULL;
+            const size_t snapshot_body_len = response ? ozma_buffer_len(response) : 0;
+            fprintf(stderr,
+                "SCM first file-entry snapshot page failed: status=%d entry_sequence_ok=%d content_sequence_ok=%d after_path_ok=%d entry_ok=%d body_len=%zu body=%.*s\n",
+                (int)status, snapshot_entry_sequence_ok, snapshot_content_sequence_ok,
+                snapshot_after_path_ok, snapshot_entry_ok, snapshot_body_len,
+                snapshot_body_len > (size_t)INT_MAX ? INT_MAX : (int)snapshot_body_len,
+                snapshot_body ? (const char *)snapshot_body : "(null)");
             ozma_buffer_destroy(response);
             return 1;
         }
