@@ -37,6 +37,7 @@ OUT="$(cd "$OUT" && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ozmaos-admitted-workload-e2e.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 BUILD_TARGET_DIR="${OZMA_QEMU_CARGO_TARGET_DIR:-$WORK/cargo-target}"
+BUILD_STARTED=$SECONDS
 RUSTFLAGS='-C target-feature=+crt-static' cargo build \
   --target-dir "$BUILD_TARGET_DIR" \
   --manifest-path "$ROOT/Cargo.toml" -p ozmad --release \
@@ -44,8 +45,12 @@ RUSTFLAGS='-C target-feature=+crt-static' cargo build \
   --bin qemu-runtime-admitted-workload-e2e
 APP="$BUILD_TARGET_DIR/$TARGET/release/qemu-runtime-admitted-workload-e2e"
 APP_SHA256="$(sha256sum "$APP" | cut -d ' ' -f 1)"
+BUILD_SECONDS=$((SECONDS - BUILD_STARTED))
+INITRAMFS_STARTED=$SECONDS
 "$ROOT/scripts/build-qemu-dev-initramfs.sh" "$KERNEL" "$OZMAD" "$BUSYBOX" "$OUT/base"
+INITRAMFS_SECONDS=$((SECONDS - INITRAMFS_STARTED))
 
+SIGNING_STARTED=$SECONDS
 MANIFEST="$WORK/app-manifest.json"
 KEY="$WORK/app-signing.key"
 ENVELOPE="$WORK/app-envelope.json"
@@ -73,9 +78,16 @@ PUBLIC_KEY="$(sed -n 's/^public_key_hex=//p' <<<"$PUBLIC_LINE")"
 [[ "$PUBLIC_KEY" =~ ^[[:xdigit:]]{64}$ ]] || { echo 'signer CLI did not report a 32-byte public key' >&2; exit 1; }
 SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$MANIFEST" "$APP" "$KEY" "$ENVELOPE")"
 grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$SIGN_OUTPUT"
+SIGNING_SECONDS=$((SECONDS - SIGNING_STARTED))
+
+POSITIVE_SETUP_SECONDS=0
+POSITIVE_QEMU_SECONDS=0
+NEGATIVE_SETUP_SECONDS=0
+NEGATIVE_QEMU_SECONDS=0
 
 run_guest() {
   local mode="$1"
+  local setup_started=$SECONDS
   local rootfs="$WORK/rootfs-$mode"
   local log="$OUT/qemu-admitted-workload-$mode.log"
   local expected_marker
@@ -234,6 +246,7 @@ echo 'ozmaos-admitted-workload-e2e: starting ozmad mode=$mode'
     if [ -r /tmp/ozma-admitted-workload-result ]; then
       if /bin/busybox grep -Fxq '$([[ "$mode" == positive ]] && echo storage-exclusive-conflict-stop-reclaim-passed || echo capability-denied)' /tmp/ozma-admitted-workload-result; then
         echo '$expected_marker'
+        /bin/busybox poweroff -f
         exit 0
       fi
       echo 'ozma-admitted-workload-e2e: app-result-failed'
@@ -256,6 +269,8 @@ INIT
       --reproducible --owner=0:0 > "$OUT/initramfs-admitted-workload-$mode.cpio"
   )
   gzip --no-name --best --stdout "$OUT/initramfs-admitted-workload-$mode.cpio" > "$OUT/initramfs-admitted-workload-$mode.cpio.gz"
+  local setup_seconds=$((SECONDS - setup_started))
+  local qemu_started=$SECONDS
 
   set +e
   timeout "${BOOT_SECONDS}s" "$QEMU" \
@@ -265,8 +280,9 @@ INIT
     > "$log" 2>&1
   local qemu_status=$?
   set -e
-  if [[ "$qemu_status" -ne 124 ]]; then
-    echo "QEMU ($mode) exited with status $qemu_status (expected observation timeout)." >&2
+  local qemu_seconds=$((SECONDS - qemu_started))
+  if [[ "$qemu_status" -ne 0 ]]; then
+    echo "QEMU ($mode) exited with status $qemu_status (expected guest shutdown after scenario completion)." >&2
     cat "$log" >&2
     return 1
   fi
@@ -275,12 +291,25 @@ INIT
     cat "$log" >&2
     return 1
   }
+  case "$mode" in
+    positive)
+      POSITIVE_SETUP_SECONDS=$setup_seconds
+      POSITIVE_QEMU_SECONDS=$qemu_seconds
+      ;;
+    negative)
+      NEGATIVE_SETUP_SECONDS=$setup_seconds
+      NEGATIVE_QEMU_SECONDS=$qemu_seconds
+      ;;
+  esac
 }
 
 run_guest positive
 run_guest negative
 
-python3 - "$OUT" "$KERNEL" "$OZMAD" "$BUSYBOX" "$APP" "$QEMU" "$BOOT_SECONDS" "$0" <<'PY'
+python3 - "$OUT" "$KERNEL" "$OZMAD" "$BUSYBOX" "$APP" "$QEMU" "$BOOT_SECONDS" "$0" \
+  "$BUILD_SECONDS" "$INITRAMFS_SECONDS" "$SIGNING_SECONDS" \
+  "$POSITIVE_SETUP_SECONDS" "$POSITIVE_QEMU_SECONDS" \
+  "$NEGATIVE_SETUP_SECONDS" "$NEGATIVE_QEMU_SECONDS" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -288,6 +317,11 @@ import subprocess
 import sys
 
 out, kernel, ozmad, busybox, app, qemu, seconds, runner = sys.argv[1:9]
+phase_seconds = dict(zip((
+    "cargo_build", "base_initramfs_build", "signing_and_catalog_setup",
+    "positive_initramfs_setup", "positive_qemu", "negative_initramfs_setup",
+    "negative_qemu",
+), map(int, sys.argv[9:16])))
 out, kernel, ozmad, busybox, app, qemu, runner = map(pathlib.Path, (out, kernel, ozmad, busybox, app, qemu, runner))
 
 def digest(path):
@@ -321,6 +355,7 @@ report = {
     },
     "qemu": {"path": str(qemu), "sha256": digest(qemu), "version": qemu_version},
     "observation_timeout_seconds_per_boot": int(seconds),
+    "phase_seconds": phase_seconds,
     "app_id": "org.ozmaos.qemu-admitted-workload-e2e",
     "artifact_digest_bound_to_signed_app": True,
     "positive_storage_exclusive_lifecycle": reports["positive"],

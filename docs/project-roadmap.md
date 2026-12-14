@@ -3421,6 +3421,19 @@ fresh boots when policy or initramfs changes; measure signed-app scenario setup
 phases before deciding whether a prepared immutable artifact or parallel
 scenario matrix is worthwhile.
 
+The admitted-workload smoke previously kept each guest running until its
+30-second observation timeout even after its success marker. It now requests
+guest poweroff after the marker, requires QEMU to exit successfully, and
+records build, signing, per-guest setup, and QEMU durations in its report. Two
+local QEMU 10.2.1 TCG runs passed both independent positive and negative boots;
+the warm-cache run recorded 10 seconds for the positive QEMU phase and 13
+seconds for the negative phase, against the existing 30-second per-boot
+deadline. Its local report is
+`/tmp/ozmaos-admitted-workload-rtt-local-warm/runtime-admitted-workload-e2e-report.json`
+(SHA-256 `9d5401c4cfbff44a6d729a26c12fc0fc2ad33565eaf6d8ee6e0e00f48cb43442`).
+This demonstrates local guest shutdown and reports phase timing; it is not a
+hosted before/after RTT comparison. Hosted workflow validation is pending.
+
 The Windows SQLite preflight race fixture now replaces the database leaf;
 Windows rejects renaming a parent directory while an open descendant exists.
 Hosted run `49239329221` on commit `d652f232e12906e2468d88223a79c8f12d1c0d5a`
