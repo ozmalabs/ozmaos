@@ -85,6 +85,11 @@ def validate_file_entry_change_capacity(value: dict[str, object]) -> None:
         raise ValueError("invalid global capacity fill identifiers")
     if item_owners.get(fill_item) != fill_owner or fill_path in paths_by_owner.get(fill_owner, []):
         raise ValueError("global fill must add a unique path for its owner's existing item")
+    if (
+        global_denial["owner"] == fill_owner
+        and global_denial["path"] == fill_path
+    ):
+        raise ValueError("global denial path must differ from the accepted global fill path")
     if owner_counts.get(fill_owner, 0) >= owner_limit or len(accepted) >= global_limit:
         raise ValueError("global fill must fit with owner and global headroom")
     final_owner_counts = dict(owner_counts)

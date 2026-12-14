@@ -61,6 +61,7 @@ class SelectorCountTests(unittest.TestCase):
             lambda v: v.__setitem__("global_change_capacity", 4),
             lambda v: v["owner_capacity_denial"].__setitem__("outcome", "committed"),
             lambda v: v["global_capacity_denial"].__setitem__("owner", "change-owner-a"),
+            lambda v: v["global_capacity_denial"].__setitem__("path", v["global_fill_entry"]["path"]),
             lambda v: v["final_state"].__setitem__("owner_b_sequences", [1]),
             lambda v: v.__setitem__("denial_state_unchanged_through_reopen", False),
         ):
