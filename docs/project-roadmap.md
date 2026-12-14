@@ -3644,3 +3644,12 @@ now passes the corrected validator locally; a fresh hosted run with the
 corrected validator is pending. This does not cover signed create or move
 routes, partial writes, physical power loss, or the full 2C provider matrix;
 keep 2C `in_progress` and qualification `none`.
+
+The subsequent hosted run `49394972317` stopped before SCM because a separate
+native host test tried to open a Named Pipe after bridge setup but before the
+server created the pipe instance. Its client and server shared a five-second
+startup deadline. The test now signals readiness immediately after successful
+pipe creation and waits for each pipe instance; its focused GNU/Wine run passed
+ten consecutive times. A native rerun is pending. The validator-corrected SCM
+report from `49390571042` passes locally, but 2C remains `in_progress` until a
+fresh hosted run validates it.

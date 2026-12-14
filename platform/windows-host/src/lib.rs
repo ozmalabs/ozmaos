@@ -6254,6 +6254,32 @@ mod sqlite_private_settings_tests {
             .unwrap();
     }
 
+    fn serve_pipe_request_with_ready<A: VerifiedCatalogSessionAuthority>(
+        name: &str,
+        authority: &A,
+        security: &mut ServicePipeSecurity<'_>,
+        bridge: &mut impl CanonicalRuntimeBridge,
+        ready: &mpsc::Sender<()>,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let connection = create_and_accept_authorized_pipe_with_deadlines_and_ready(
+            name,
+            security,
+            authority,
+            deadline,
+            deadline,
+            || {
+                ready
+                    .send(())
+                    .expect("test client should wait for a created Named Pipe instance");
+            },
+        )
+        .unwrap();
+        connection
+            .serve_one_request_with_bridge(Instant::now() + Duration::from_secs(5), bridge)
+            .unwrap();
+    }
+
     #[test]
     fn unavailable_authority_rejects_framed_file_entry_before_provider_dispatch() {
         let authority = UnavailableCatalogSessionAuthority;
@@ -6324,7 +6350,7 @@ mod sqlite_private_settings_tests {
         );
         let name_for_server = pipe_name.clone();
         let database_for_server = database.path().to_owned();
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (pipe_ready_tx, pipe_ready_rx) = mpsc::channel();
         let server = thread::spawn(move || {
             let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
             let mut descriptor = null_mut();
@@ -6352,21 +6378,36 @@ mod sqlite_private_settings_tests {
             let mut bridge =
                 CoreServicesRuntimeBridge::open_sqlite(&database_for_server, health.clone())
                     .unwrap();
-            ready_tx
-                .send(())
-                .expect("test client should wait for SQLite bridge initialization");
-            serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
-            serve_pipe_request(&name_for_server, &authority, &mut security, &mut bridge);
+            serve_pipe_request_with_ready(
+                &name_for_server,
+                &authority,
+                &mut security,
+                &mut bridge,
+                &pipe_ready_tx,
+            );
+            serve_pipe_request_with_ready(
+                &name_for_server,
+                &authority,
+                &mut security,
+                &mut bridge,
+                &pipe_ready_tx,
+            );
             drop(bridge);
 
             let mut reopened =
                 CoreServicesRuntimeBridge::open_sqlite(&database_for_server, health).unwrap();
-            serve_pipe_request(&name_for_server, &authority, &mut security, &mut reopened);
+            serve_pipe_request_with_ready(
+                &name_for_server,
+                &authority,
+                &mut security,
+                &mut reopened,
+                &pipe_ready_tx,
+            );
         });
 
-        ready_rx
+        pipe_ready_rx
             .recv_timeout(Duration::from_secs(15))
-            .expect("server must finish SQLite bridge setup before client connects");
+            .expect("server must create the first Named Pipe instance before client connects");
         let put = named_pipe_exchange(
             &pipe_name,
             6,
@@ -6379,8 +6420,14 @@ mod sqlite_private_settings_tests {
                 "revision":1
             })
         );
+        pipe_ready_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("server must create the second Named Pipe instance before client connects");
         let get = named_pipe_exchange(&pipe_name, 5, json!({"key":"theme"}));
         assert_eq!(get["result"]["Ok"], json!({"revision":1,"value":"dark"}));
+        pipe_ready_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("server must recreate the Named Pipe after provider reopen");
         let health = named_pipe_exchange(&pipe_name, 1, Value::Null);
         assert_eq!(health["result"]["Ok"]["status"], "ok");
         assert_eq!(health["result"]["Ok"]["supervisor_generation"], 4);
@@ -13376,6 +13423,27 @@ fn create_and_accept_authorized_pipe_with_deadlines<A: VerifiedCatalogSessionAut
     connect_deadline: Instant,
     connection_setup_deadline: Instant,
 ) -> Result<AuthorizedPipeConnection, HostBoundaryError> {
+    create_and_accept_authorized_pipe_with_deadlines_and_ready(
+        pipe_name,
+        security,
+        authority,
+        connect_deadline,
+        connection_setup_deadline,
+        || {},
+    )
+}
+
+fn create_and_accept_authorized_pipe_with_deadlines_and_ready<
+    A: VerifiedCatalogSessionAuthority,
+    R: FnMut(),
+>(
+    pipe_name: &str,
+    security: &mut ServicePipeSecurity<'_>,
+    authority: &A,
+    connect_deadline: Instant,
+    connection_setup_deadline: Instant,
+    mut pipe_created: R,
+) -> Result<AuthorizedPipeConnection, HostBoundaryError> {
     let wide_name = local_pipe_name(pipe_name)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -13383,6 +13451,7 @@ fn create_and_accept_authorized_pipe_with_deadlines<A: VerifiedCatalogSessionAut
         bInheritHandle: 0,
     };
     let pipe = create_named_pipe_instance(&wide_name, &attributes, true, 1)?;
+    pipe_created();
 
     connect_pipe_until(pipe.0, connect_deadline)?;
     let prefetched_length_high_byte = read_initial_frame_byte(pipe.0, connection_setup_deadline)?;
