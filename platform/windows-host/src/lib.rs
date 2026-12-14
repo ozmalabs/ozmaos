@@ -6100,10 +6100,37 @@ mod sqlite_private_settings_tests {
             ozmafs.path(),
             workload.path(),
             health,
-            registry,
+            registry.clone(),
         )
         .expect("open the three stores at distinct host-selected database paths");
+        assert!(matches!(
+            CoreServicesRuntimeBridge::open_sqlite_with_native_workloads_and_ozmafs(
+                settings.path(),
+                ozmafs.path(),
+                workload.path(),
+                HealthSnapshot {
+                    supervisor_generation: 1,
+                    desired_workloads: 0,
+                    workload_backend: "native_process_development".into(),
+                },
+                registry.clone(),
+            ),
+            Err(CoreServicesOpenError::StateRootLocked)
+        ));
         drop(bridge);
+        let reopened = CoreServicesRuntimeBridge::open_sqlite_with_native_workloads_and_ozmafs(
+            settings.path(),
+            ozmafs.path(),
+            workload.path(),
+            HealthSnapshot {
+                supervisor_generation: 1,
+                desired_workloads: 0,
+                workload_backend: "native_process_development".into(),
+            },
+            registry,
+        )
+        .expect("state-root lock is released when the composition drops");
+        drop(reopened);
     }
 
     #[test]
@@ -10502,11 +10529,74 @@ pub struct CoreServicesRuntimeBridge<B, F = UnavailableFileEntryReadProvider> {
     windows_logs: Option<Box<dyn WindowsLogBackend>>,
     workload_get_factory: Option<Box<dyn WindowsWorkloadGetProviderFactory>>,
     workload_lifecycle_factory: Option<Box<dyn WindowsWorkloadLifecycleProviderFactory>>,
+    _state_root_locks: Vec<SqliteStateRootLock>,
+}
+
+/// Prevents another cooperating Core composition from opening SQLite stores
+/// in the same state directories while this composition is alive. The handle
+/// is opened with no sharing, so Windows also prevents replacement of the
+/// lock file while held. This coordinates cooperating service processes; it
+/// cannot stop an administrator or same-identity process that ignores it.
+struct SqliteStateRootLock {
+    _handle: File,
+}
+
+impl SqliteStateRootLock {
+    fn acquire_for_database_paths(paths: &[&Path]) -> Result<Vec<Self>, CoreServicesOpenError> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+
+        let mut roots = paths
+            .iter()
+            .map(|path| {
+                path.parent()
+                    .map(Path::to_path_buf)
+                    .ok_or(CoreServicesOpenError::StateRootLocked)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        roots.sort_by_key(|path| path.to_string_lossy().to_ascii_lowercase());
+        roots.dedup_by(|left, right| workload_process::same_windows_path(left, right));
+
+        let mut locks = Vec::with_capacity(roots.len());
+        for root in roots {
+            let lock_path = root.join(".ozmaos-state.lock");
+            validate_settings_database_path(&lock_path, true)
+                .map_err(|_| CoreServicesOpenError::StateRootLocked)?;
+            let handle = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&lock_path)
+                .map_err(|_| CoreServicesOpenError::StateRootLocked)?;
+            let metadata = handle
+                .metadata()
+                .map_err(|_| CoreServicesOpenError::StateRootLocked)?;
+            if !metadata.is_file()
+                || metadata.file_attributes()
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0
+            {
+                return Err(CoreServicesOpenError::StateRootLocked);
+            }
+            validate_windows_object_security(
+                &lock_path,
+                &process_user_sid(unsafe { GetCurrentProcess() })
+                    .map_err(|_| CoreServicesOpenError::StateRootLocked)?,
+                false,
+            )
+            .map_err(|_| CoreServicesOpenError::StateRootLocked)?;
+            locks.push(Self { _handle: handle });
+        }
+        Ok(locks)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoreServicesOpenError {
     MissingTrustedLaunchRoot,
+    StateRootLocked,
     SharedSettingsAndWorkloadDatabase,
     SharedSettingsAndOzmaFsDatabase,
     SharedWorkloadAndOzmaFsDatabase,
@@ -10524,6 +10614,7 @@ impl<B> CoreServicesRuntimeBridge<B, UnavailableFileEntryReadProvider> {
             windows_logs: None,
             workload_get_factory: None,
             workload_lifecycle_factory: None,
+            _state_root_locks: Vec::new(),
         }
     }
 }
@@ -10551,6 +10642,7 @@ impl<B, F> CoreServicesRuntimeBridge<B, F> {
             windows_logs: None,
             workload_get_factory: None,
             workload_lifecycle_factory: None,
+            _state_root_locks: Vec::new(),
         }
     }
 
@@ -10606,6 +10698,7 @@ impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, UnavailableFileEntr
             windows_logs: None,
             workload_get_factory: None,
             workload_lifecycle_factory: None,
+            _state_root_locks: Vec::new(),
         })
     }
 
@@ -10652,6 +10745,7 @@ impl<F: FileEntryReadProvider> CoreServicesRuntimeBridge<SqlitePrivateSettingsBa
             windows_logs: None,
             workload_get_factory: None,
             workload_lifecycle_factory: None,
+            _state_root_locks: Vec::new(),
         })
     }
 }
@@ -10706,16 +10800,21 @@ impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, SqliteFileEntryRead
         if workload_process::same_windows_path(ozmafs_path, workload_path) {
             return Err(CoreServicesOpenError::SharedWorkloadAndOzmaFsDatabase);
         }
+        let state_root_locks = SqliteStateRootLock::acquire_for_database_paths(&[
+            settings_path,
+            ozmafs_path,
+            workload_path,
+        ])?;
         let settings = SqlitePrivateSettingsBackend::open(settings_path)
             .map_err(CoreServicesOpenError::Settings)?;
         let file_entries = SqliteFileEntryReadProvider::open(ozmafs_path)
             .map_err(CoreServicesOpenError::OzmaFs)?;
         let manager = WindowsWorkloadProcessManager::open_sqlite(workload_path, registry)
             .map_err(CoreServicesOpenError::WorkloadJournal)?;
-        Ok(
-            Self::with_file_entry_read_provider(settings, health, file_entries)
-                .with_workload_lifecycle_provider_factory(manager),
-        )
+        let mut bridge = Self::with_file_entry_read_provider(settings, health, file_entries)
+            .with_workload_lifecycle_provider_factory(manager);
+        bridge._state_root_locks = state_root_locks;
+        Ok(bridge)
     }
 }
 

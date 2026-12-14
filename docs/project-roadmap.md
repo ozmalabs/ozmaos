@@ -1874,6 +1874,19 @@ cases in the [portable Core delivery plan](portable-core-delivery.md); do not
 infer that one Windows Server result closes the full matrix. Keep qualification
 `none`.
 
+The local follow-up adds a persistent `.ozmaos-state.lock` in each distinct
+database parent used by the three-store Core composition. It opens the lock
+with no sharing before any SQLite store is initialized and holds the handles
+for the bridge lifetime. A second composed provider fails closed with
+`StateRootLocked`; the focused Windows composition test then drops the first
+bridge and verifies a new open succeeds. GNU Windows test compilation and the
+focused Wine test pass. This serializes cooperating Core compositions and
+prevents replacement of the lock file while held. It does not stop an
+administrator or another process with the service identity from directly
+changing database or sidecar files while ignoring the lock. Direct maintenance
+must run with the service stopped. The pre-acquisition trusted-writer race is
+not qualified, the native rerun is pending, and qualification remains `none`.
+
 The next 2C.6 increment adds a deterministic failure cut after the WAL handle
 is acquired but before SHM acquisition. The regression checks that failed
 acquisition preserves the WAL bytes and both sidecar identities, then reopens

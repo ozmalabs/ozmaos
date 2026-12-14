@@ -1616,6 +1616,27 @@ failure null and `qualification=none`. The Dashboard report SHA-256 is
 development-only report validates. This records the bounded native 2C slice;
 the broader provider matrix and other declared deferrals remain open.
 
+Hosted run `49205086143` on `9ac965c` passed the native Windows host-boundary
+suite, complete SCM lifecycle, strict SCM report validation and later Windows
+smoke steps on Windows Server 2025 Datacenter build 26100. The refreshed signed
+Dashboard catalog peer replayed the exact SettingsPut and LogAppend requests;
+the report verifies one original settings receipt and one log receipt/row under
+the preserved app/session/owner/grants and a new process identity. Its SHA-256
+is `74c108f7a9457f11f5f3d0a119e2c1fcafb9f3912ea0affc1608311b9416a7fc`; the
+report validates with `failure=null` and `qualification=none`. The Core/QEMU
+job remains in progress, and 2C remains open.
+
+The Core composition now opens a persistent `.ozmaos-state.lock` in each
+distinct database parent with no sharing before initializing the three
+SQLite stores and retains the handles for the bridge lifetime. A second
+composed open fails closed, and the focused test confirms reopening succeeds
+after the first bridge drops. GNU Windows compilation and the focused Wine
+test pass. This coordinates Core compositions; direct maintenance must run
+while the service is stopped. A privileged or same-service-identity process
+that ignores the lock can still change sidecars, so the pre-acquisition
+trusted-writer race remains outside this guarantee. Native hosted confirmation
+is pending; qualification remains `none`.
+
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,
 explicit pipe DACL, and Core listener. Service control has bounded start/stop,
