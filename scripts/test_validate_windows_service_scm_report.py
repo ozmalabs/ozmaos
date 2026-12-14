@@ -145,6 +145,7 @@ CASES["dashboard_service_session"] = {
         "app_id": _portable_manifest["app_id"],
         "app_instance": _dashboard_app_instance,
         "session": _dashboard_session,
+        "owner": _dashboard_owner,
         "granted_capabilities": sorted(set(_runtime_manifest["required_capabilities"]) | {"org.ozma.log.append"}),
         "allowed_operations": [5, 6, 20, 30, 35, 36, 37],
         "settings": {

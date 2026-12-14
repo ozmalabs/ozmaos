@@ -1060,6 +1060,7 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         "app_id": manifest["app_id"],
         "app_instance": dashboard_app_instance,
         "session": dashboard_session,
+        "owner": value["owner"],
         "granted_capabilities": expected["granted_capabilities"],
         "allowed_operations": expected["allowed_operations"],
         "settings": expected["settings"],
