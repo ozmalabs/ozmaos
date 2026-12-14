@@ -1770,6 +1770,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("restart_retry_mutated", lambda c: c["state_after_full_restart_retry"].__setitem__("receipt_count_total", 4097)),
             ("reclaim_not_baseline", lambda c: c["state_after_capacity_reclaim"].__setitem__("receipt_count_total", 4096)),
             ("forged_receipt_set", lambda c: c["state_after_denial"].__setitem__("non_seed_receipts_sha256", "f" * 64)),
+            ("unchanged_digest_after_commit", lambda c: c["state_after_reclaimed_commit"].__setitem__("non_seed_receipts_sha256", c["baseline_state"]["non_seed_receipts_sha256"])),
             ("unbound_head_digest", lambda c: c["baseline_state"]["known_item_head"].__setitem__("digest_sha256", "f" * 64)),
             ("no_post_reclaim_commit", lambda c: c["unseen_request"]["post_reclaim_response"].__setitem__("outcome", "resource_exhausted")),
             ("cleanup_seed_rows", lambda c: c["cleanup"].__setitem__("seed_receipts_removed", 1)),

@@ -1960,17 +1960,18 @@ def validate_ozmafs_receipt_capacity(value: Any, dashboard_session: Any) -> None
         "bytes_sha256": hashlib.sha256(bytes(unseen_payload["bytes"])).hexdigest(),
         "bytes_length": size,
     }
-    # The digest itself is opaque to the report validator. Its relation to
-    # baseline is checked above; the native harness computes it from every
-    # non-seed receipt row, including this newly committed request.
-    expected_commit["non_seed_receipts_sha256"] = states["state_after_reclaimed_commit"]["non_seed_receipts_sha256"]
+    # The digest is opaque here; valid_state checks its format, the transition
+    # check above requires it to change, and cleanup must restore baseline.
+    expected_commit.pop("non_seed_receipts_sha256")
+    actual_commit_without_receipt_digest = dict(states["state_after_reclaimed_commit"])
+    actual_commit_without_receipt_digest.pop("non_seed_receipts_sha256")
     if (
         states["capacity_state"] != expected_capacity
         or states["state_after_existing_replay"] != expected_capacity
         or states["state_after_denial"] != expected_capacity
         or states["state_after_full_restart_retry"] != expected_capacity
         or states["state_after_capacity_reclaim"] != baseline
-        or states["state_after_reclaimed_commit"] != expected_commit
+        or actual_commit_without_receipt_digest != expected_commit
         or states["state_after_cleanup"] != baseline
         or unseen.get("post_reclaim_response") != committed_response
     ):

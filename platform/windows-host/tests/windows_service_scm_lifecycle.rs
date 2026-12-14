@@ -7071,9 +7071,31 @@ fn run_ozmafs_receipt_capacity_case(
             .as_u64()
             .ok_or("post-reclaim OzmaFS Put omitted revision")?,
     );
-    if state_after_reclaimed_commit != expected_after_commit {
+    let committed_receipt_digest = state_after_reclaimed_commit["non_seed_receipts_sha256"]
+        .as_str()
+        .ok_or("post-reclaim receipt snapshot omitted its digest")?;
+    let baseline_receipt_digest = baseline_state["non_seed_receipts_sha256"]
+        .as_str()
+        .ok_or("baseline receipt snapshot omitted its digest")?;
+    if committed_receipt_digest.len() != 64
+        || !committed_receipt_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || committed_receipt_digest == baseline_receipt_digest
+    {
         return Err(format!(
-            "post-reclaim OzmaFS request did not commit exactly once: expected={expected_after_commit}; actual={state_after_reclaimed_commit}"
+            "post-reclaim commit did not produce a new valid non-seed receipt digest: before={baseline_receipt_digest}, after={committed_receipt_digest}"
+        ));
+    }
+    let mut actual_without_receipt_digest = state_after_reclaimed_commit.clone();
+    let expected_without_receipt_digest = expected_after_commit.clone();
+    actual_without_receipt_digest
+        .as_object_mut()
+        .ok_or("post-reclaim state snapshot was not an object")?
+        .remove("non_seed_receipts_sha256");
+    if actual_without_receipt_digest != expected_without_receipt_digest {
+        return Err(format!(
+            "post-reclaim OzmaFS request did not commit exactly once: expected={expected_without_receipt_digest}; actual={actual_without_receipt_digest}"
         ));
     }
 
@@ -7642,6 +7664,13 @@ fn ozmafs_receipt_capacity_state_after_commit(
         "bytes_length":bytes.len()
     });
     expected["overflow_receipt_present"] = json!(true);
+    // This digest is computed from all persisted non-seed receipts after the
+    // write. The caller separately requires it to be valid and changed from
+    // baseline; it cannot be derived from the baseline snapshot.
+    expected
+        .as_object_mut()
+        .expect("receipt-cap state is an object")
+        .remove("non_seed_receipts_sha256");
     expected
 }
 

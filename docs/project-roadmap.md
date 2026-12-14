@@ -3509,4 +3509,9 @@ integrity, exact state restoration and cleanup, and distinct service PIDs. The
 strict validator and mutation suite bind these transitions, including a sorted
 digest of every non-seed receipt across owners and equality of reported payload
 headroom with the revision and receipt byte totals. Hosted native
-execution remains pending; keep 2C `in_progress` and qualification `none`.
+run `49292322318` on `7185e5a` reached the post-reclaim commit and verified
+cleanup, but failed because the harness reused the pre-commit receipt-set digest
+in its expected snapshot. The service state matched on all other fields. The
+failure is recorded in `docs/failure-log.md`; the local fix now validates a
+changed post-commit digest and exact baseline restoration after cleanup. Hosted
+rerun remains pending; keep 2C `in_progress` and qualification `none`.
