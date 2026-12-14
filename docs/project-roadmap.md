@@ -3380,3 +3380,33 @@ logging limits from the checked-in app and deployment sources; focused tests
 reject the former limit and missing/unexpected optional grants. Local validation
 passes 15/15, but hosted regeneration remains pending. Preserve the prior 2B
 guest-tested result only at run `48875592364`; do not count the rejected report.
+
+### RTT measurement and Windows native follow-up (2026-12-14)
+
+The local conformance suite now runs in a separate CI job alongside the QEMU
+job (`de0214e`). In the serial baseline, the first QEMU smoke started 9m08s
+after the Core job began. In run `49238860629`, it started 3m26s after job
+start, 5m42s earlier; the independent local-check job also passed in 7m52s.
+This shortens time to first QEMU feedback; the full QEMU chain remains
+sequential, so this does not yet prove a shorter all-checks completion time.
+
+Marker-triggered guest shutdown (`ccf447d`) cut the signed-app session, eight
+denial cases, and mapping-READY case from 14m44s in baseline run `49229650931`
+to 7m22s in run `49236943337`—a 7m22s reduction across the ten sequential
+steps. All ten scenario steps passed. The positive session took 175s versus
+186s; the eight denials took 238s total versus 621s; mapping-READY took 29s
+versus 77s. The overall run remains in progress and its report bundle still
+needs inspection. Cargo cache restore savings are not established. Full QEMU VM
+snapshots remain unused because these scenarios require isolated policy and
+initramfs state.
+
+The Windows SQLite preflight race fixture now replaces the database leaf;
+Windows rejects renaming a parent directory while an open descendant exists.
+Hosted run `49239329221` on commit `d652f232e12906e2468d88223a79c8f12d1c0d5a`
+passed native host-boundary tests, service configuration, SCM lifecycle and
+strict report validation on Windows Server 2025 Datacenter build 26100. The
+SCM report SHA-256 is
+`081e917c720f3066fc320040488182b5b5d8ff50314d1d007165189e32933c8f`; it records
+28 cases and 45 stages, with `failure=null` and `qualification=none`. The
+report defers the broader provider/concurrency matrix, other Windows editions,
+power-loss and trusted-directory sidecar cases. Keep 2C `in_progress`.
