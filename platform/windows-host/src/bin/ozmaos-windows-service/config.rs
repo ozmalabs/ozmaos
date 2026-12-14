@@ -211,6 +211,16 @@ mod config_impl {
             if self.format_version != 1 {
                 return Err("unsupported configuration format_version".into());
             }
+            if !cfg!(debug_assertions)
+                && matches!(
+                    &self.status_source,
+                    Some(StatusSourceSpec::SimulatedDevelopment { .. })
+                )
+            {
+                return Err(
+                    "simulated StatusRead source is unavailable in release services".into(),
+                );
+            }
             if self.diagnostic_private_window_objects && !cfg!(debug_assertions) {
                 return Err(
                     "diagnostic private window objects are unavailable in release services".into(),
@@ -535,6 +545,19 @@ mod config_impl {
                 "\"status_source\":{\"kind\":\"simulated_development\",\"profile\":\"org.ozma.indicators/1\",\"generation\":7,\"sequence\":11,\"captured_at_ms\":1760000000000,\"flags_v1\":5,\"max_age_ms\":300000},",
             )).expect("explicit development source parses");
             assert!(configured.status_source.is_some());
+        }
+
+        #[cfg(not(debug_assertions))]
+        #[test]
+        fn release_config_rejects_simulated_status_source() {
+            let configured: ServiceConfig = serde_json::from_str(&config(
+                "\"status_source\":{\"kind\":\"simulated_development\",\"profile\":\"org.ozma.indicators/1\",\"generation\":7,\"sequence\":11,\"captured_at_ms\":1760000000000,\"flags_v1\":5,\"max_age_ms\":300000},",
+            ))
+            .expect("explicit development source parses before policy validation");
+            assert_eq!(
+                configured.validate().unwrap_err(),
+                "simulated StatusRead source is unavailable in release services"
+            );
         }
     }
 }

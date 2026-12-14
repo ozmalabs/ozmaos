@@ -400,7 +400,9 @@ fn scm_fixture_leaves_trusted_launch_root_acl_to_service_install() {
 #[test]
 fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     if std::env::var_os("OZMA_RUN_WINDOWS_SCM_INTEGRATION").as_deref() != Some(OsStr::new("1")) {
-        eprintln!("SCM integration skipped; set OZMA_RUN_WINDOWS_SCM_INTEGRATION=1 on an elevated Windows runner");
+        eprintln!(
+            "SCM integration skipped; set OZMA_RUN_WINDOWS_SCM_INTEGRATION=1 on an elevated Windows runner"
+        );
         return;
     }
 
@@ -671,7 +673,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 || settings_receipts != 1
                 || stored_settings_request_id != settings_request_id
             {
-                return Err(format!("Dashboard SettingsPut replay did not preserve one original row/receipt: rows={settings_rows}, value={setting_value}, revision={setting_revision}, receipts={settings_receipts}, request_id={stored_settings_request_id}"));
+                return Err(format!(
+                    "Dashboard SettingsPut replay did not preserve one original row/receipt: rows={settings_rows}, value={setting_value}, revision={setting_revision}, receipts={settings_receipts}, request_id={stored_settings_request_id}"
+                ));
             }
             let service_config: Value = serde_json::from_slice(
                 &fs::read(&fixture.config_path).map_err(|error| error.to_string())?,
@@ -695,7 +699,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 params![dashboard.catalog_entry.context.owner, dashboard.catalog_entry.context.app_instance, scoped_log_stream], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
                 .map_err(|e| format!("query Dashboard log replay: {e}"))?;
             if log_receipts != 1 || log_rows != 1 {
-                return Err(format!("Dashboard LogAppend replay did not preserve one receipt/row: receipts={log_receipts}, rows={log_rows}"));
+                return Err(format!(
+                    "Dashboard LogAppend replay did not preserve one receipt/row: receipts={log_receipts}, rows={log_rows}"
+                ));
             }
             let log_request = json!({"stream":"dashboard-scm","payload":[109,97,110,105,102,101,115,116,45,115,101,115,115,105,111,110]});
             let expected_log_request_id = request_id_for("ozma_log_append", &log_request)?;
@@ -2751,8 +2757,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         }
         let limited_submit_trace = fs::read_to_string(&submit_trace_path)
             .map_err(|error| format!("read process-limit Submit trace: {error}"))?;
-        let configured_readback_marker =
-            "submit:process:job:resource-limits:readback:cpu_rate_basis_points=10000:job_memory_limit_bytes=67108864:active_process_limit=1:verified=true";
+        let configured_readback_marker = "submit:process:job:resource-limits:readback:cpu_rate_basis_points=10000:job_memory_limit_bytes=67108864:active_process_limit=1:verified=true";
         if !limited_submit_trace
             .lines()
             .any(|line| line == configured_readback_marker)
@@ -2847,15 +2852,16 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         );
 
         set_stage(&mut evidence, "shutdown_drain_active_workload");
+        let drain_submit_payload = json!({
+            "workload_id":"lifecycle-shutdown-drain",
+            "expected_store_revision":8,
+            "backend":"native_process",
+            "artifact_digest":fixture.artifact_sha256
+        });
         let drain_submit = pipe_request(
             &fixture.pipe_name,
             "workload_submit",
-            json!({
-                "workload_id":"lifecycle-shutdown-drain",
-                "expected_store_revision":8,
-                "backend":"native_process",
-                "artifact_digest":fixture.artifact_sha256
-            }),
+            drain_submit_payload.clone(),
         )?;
         if drain_submit["store_revision"] != 9 || drain_submit["workload_revision"] != 1 {
             return Err(format!(
@@ -2876,8 +2882,21 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         }
 
         set_stage(&mut evidence, "stop_with_active_workload");
+        let keeper_release_marker_path = fixture.root.join("state/workload.keeper-release-crash");
+        fs::write(
+            &keeper_release_marker_path,
+            b"crash-after-keeper-release-pending\n",
+        )
+        .map_err(|error| format!("arm keeper release outbox crash cut: {error}"))?;
+        let service_pid_before_keeper_cut = query_status(&fixture.service_name)
+            .map_err(|error| format!("query service PID before keeper release cut: {error}"))?
+            .process_id
+            .ok_or("service status omitted PID before keeper release cut")?;
         run_service_cli(fixture, "stop")?;
         wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+        if keeper_release_marker_path.exists() {
+            return Err("keeper release outbox crash marker was not consumed".into());
+        }
         let shutdown_trace = fs::read_to_string(fixture.root.join("state/workload.shutdown-trace"))
             .map_err(|error| format!("read workload shutdown trace: {error}"))?;
         let shutdown_start = shutdown_trace
@@ -2897,10 +2916,194 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if active_processes == 0
             || !shutdown_trace
                 .contains("shutdown:job:empty:process_signaled=true:active_processes=0")
-            || !shutdown_trace.contains("shutdown:drain:complete:groups=1")
+            || shutdown_trace.contains("shutdown:drain:complete:groups=1")
         {
             return Err(format!(
-                "service stop did not drain the active workload job: {shutdown_trace:?}"
+                "keeper release fault cut did not occur after draining and before shutdown completed: {shutdown_trace:?}"
+            ));
+        }
+        let workload_database = fixture.root.join("state/workload.sqlite");
+        let (drained_job_name, drained_observation, drained_desired, pending_state): (
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+        ) = {
+            let connection =
+                Connection::open_with_flags(&workload_database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|error| format!("open workload journal after keeper cut: {error}"))?;
+            let (job_name, observation, desired): (Option<String>, String, String) = connection
+                .query_row(
+                    "SELECT job_name,observation,desired_phase FROM workload_records WHERE workload_id='lifecycle-shutdown-drain'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|error| format!("read drained workload record: {error}"))?;
+            let name = shutdown_trace
+                .lines()
+                .find_map(|line| line.strip_prefix("shutdown:keeper-release:pending:name="))
+                .map(str::to_owned)
+                .ok_or("shutdown trace omitted durable keeper release identity")?;
+            let pending = connection
+                .query_row(
+                    "SELECT state FROM workload_keeper_releases WHERE job_name=?1",
+                    [&name],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| format!("query pending keeper release row: {error}"))?;
+            if pending.as_deref() != Some("release_pending") {
+                return Err(format!(
+                    "keeper release was not durably pending: {pending:?}"
+                ));
+            }
+            (job_name, observation, desired, pending)
+        };
+        if drained_job_name.is_some()
+            || drained_observation != "lost"
+            || drained_desired != "running"
+            || pending_state.as_deref() != Some("release_pending")
+        {
+            return Err(format!(
+                "keeper release cut did not preserve the expected durable state: job={drained_job_name:?}, observation={drained_observation}, desired={drained_desired}, pending={pending_state:?}"
+            ));
+        }
+        let release_job_name = shutdown_trace
+            .lines()
+            .find_map(|line| line.strip_prefix("shutdown:keeper-release:pending:name="))
+            .ok_or("shutdown trace omitted pending keeper job name")?
+            .to_owned();
+        let release_pending_before_restart = 1u64;
+        set_stage(&mut evidence, "restart_after_keeper_release_cut");
+        run_service_cli(fixture, "start")?;
+        let service_pid_after_keeper_cut = wait_running(
+            &fixture.service_name,
+            Some(service_pid_before_keeper_cut),
+            Duration::from_secs(45),
+        )?;
+        let startup_trace_full =
+            fs::read_to_string(fixture.root.join("state/workload.startup-trace"))
+                .map_err(|error| format!("read keeper release recovery startup trace: {error}"))?;
+        let startup_begin = startup_trace_full
+            .rfind("runtime-start:begin")
+            .ok_or("keeper release recovery omitted runtime-start marker")?;
+        let startup_trace = &startup_trace_full[startup_begin..];
+        let keeper_release_marker = format!(
+            "workload-keeper-release:signaled:name_sha256={}:outbox=deleted",
+            hex(&Sha256::digest(release_job_name.as_bytes()))
+        );
+        let release_marker_offset =
+            startup_trace.find(&keeper_release_marker).ok_or_else(|| {
+                format!("startup did not signal/delete pending keeper release: {startup_trace:?}")
+            })?;
+        let startup_ready_offset = startup_trace
+            .find("runtime-start:ready")
+            .ok_or("service startup did not reach ready after keeper release")?;
+        if release_marker_offset >= startup_ready_offset {
+            return Err("listener readiness preceded keeper release reconciliation".into());
+        }
+        let release_pending_after_restart: u64 =
+            Connection::open_with_flags(&workload_database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .and_then(|connection| {
+                    connection.query_row(
+                        "SELECT count(*) FROM workload_keeper_releases",
+                        [],
+                        |row| row.get(0),
+                    )
+                })
+                .map_err(|error| format!("count keeper release rows after restart: {error}"))?;
+        if release_pending_after_restart != 0 {
+            return Err(format!(
+                "keeper release outbox was not cleared during restart: {release_pending_after_restart}"
+            ));
+        }
+        let drained_lost = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-shutdown-drain"}),
+        )?;
+        let submit_trace_path = fixture.root.join("state/workload.submit-trace");
+        let create_count_before_replay = fs::read_to_string(&submit_trace_path)
+            .map_err(|error| format!("read workload launch trace before replay: {error}"))?
+            .lines()
+            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .count();
+        let drained_replay = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            drain_submit_payload.clone(),
+        )?;
+        let create_count_after_replay = fs::read_to_string(&submit_trace_path)
+            .map_err(|error| format!("read workload launch trace after replay: {error}"))?
+            .lines()
+            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .count();
+        if drained_lost["observed"]["phase"] != "lost"
+            || drained_replay["replayed"] != true
+            || drained_replay["workload_revision"] != drain_submit["workload_revision"]
+            || create_count_after_replay != create_count_before_replay
+        {
+            return Err(format!(
+                "keeper release recovery changed workload state or replay: get={drained_lost}; replay={drained_replay}"
+            ));
+        }
+        evidence.cases.insert(
+            "keeper_release_outbox_crash".into(),
+            json!({
+                "status":"passed",
+                "workload_id":"lifecycle-shutdown-drain",
+                "job_name_sha256":hex(&Sha256::digest(release_job_name.as_bytes())),
+                "service_pid_before":service_pid_before_keeper_cut,
+                "service_pid_after":service_pid_after_keeper_cut,
+                "service_terminated_after_cut":true,
+                "starting_active_processes":active_processes,
+                "job_empty_before_release_commit":true,
+                "record_after_cut":{"desired":drained_desired,"observation":drained_observation,"job_name":drained_job_name},
+                "release_pending_before_restart":release_pending_before_restart,
+                "release_pending_after_restart":release_pending_after_restart,
+                "release_signal_marker":keeper_release_marker,
+                "release_before_listener_ready":true,
+                "lost_get_after_restart":drained_lost,
+                "exact_submit_replay":drained_replay,
+                "exact_replay_did_not_relaunch":create_count_after_replay == create_count_before_replay
+            }),
+        );
+
+        let cleanup_submit_payload = json!({
+            "workload_id":"lifecycle-shutdown-cleanup",
+            "expected_store_revision":9,
+            "backend":"native_process",
+            "artifact_digest":fixture.artifact_sha256
+        });
+        let cleanup_submit = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            cleanup_submit_payload,
+        )?;
+        if cleanup_submit["store_revision"] != 10 {
+            return Err(format!(
+                "unexpected cleanup Submit receipt: {cleanup_submit}"
+            ));
+        }
+        wait_workload_phase(
+            &fixture.pipe_name,
+            "lifecycle-shutdown-cleanup",
+            "running",
+            "running",
+            Duration::from_secs(30),
+        )?;
+        set_stage(&mut evidence, "normal_stop_after_keeper_release_recovery");
+        run_service_cli(fixture, "stop")?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+        let shutdown_trace = fs::read_to_string(fixture.root.join("state/workload.shutdown-trace"))
+            .map_err(|error| format!("read final workload shutdown trace: {error}"))?;
+        let shutdown_start = shutdown_trace
+            .rfind("shutdown:begin")
+            .ok_or_else(|| format!("missing final shutdown begin marker: {shutdown_trace:?}"))?;
+        let shutdown_trace = &shutdown_trace[shutdown_start..];
+        if !shutdown_trace.contains("shutdown:drain:complete:groups=1") {
+            return Err(format!(
+                "final service stop did not drain cleanup workload: {shutdown_trace:?}"
             ));
         }
         let station_cleanup = shutdown_trace.lines().any(|line| {
@@ -2916,14 +3119,18 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         );
         if !station_cleanup || !desktop_cleanup || !cleanup_complete {
             return Err(format!(
-                "service stop did not remove and verify only the current manager's station and desktop ACEs: {shutdown_trace:?}"
+                "final service stop omitted verified ACE cleanup: {shutdown_trace:?}"
             ));
         }
-        let runtime_trace = fs::read_to_string(fixture.root.join("state/workload.startup-trace"))
-            .map_err(|error| format!("read service shutdown trace: {error}"))?;
-        let runtime_shutdown_start = runtime_trace
-            .rfind("shutdown:workloads:start")
-            .ok_or_else(|| format!("missing runtime shutdown start marker: {runtime_trace:?}"))?;
+        let runtime_trace =
+            fs::read_to_string(fixture.root.join("state/workload.startup-trace"))
+                .map_err(|error| format!("read final service shutdown trace: {error}"))?;
+        let runtime_shutdown_start =
+            runtime_trace
+                .rfind("shutdown:workloads:start")
+                .ok_or_else(|| {
+                    format!("missing final runtime shutdown start marker: {runtime_trace:?}")
+                })?;
         let runtime_shutdown_trace = &runtime_trace[runtime_shutdown_start..];
         if !runtime_shutdown_trace.contains("shutdown:workloads:drained")
             || !runtime_shutdown_trace.contains("shutdown:bridge-dropped")
@@ -3301,7 +3508,7 @@ fn create_dashboard_service_session(
             other => {
                 return Err(format!(
                     "no SCM operation mapping for manifest capability {other}"
-                ))
+                ));
             }
         }
     }
@@ -4163,7 +4370,7 @@ fn terminate_isolated_service(
     match unsafe { WaitForSingleObject(process.0, 15_000) } {
         WAIT_OBJECT_0 => {}
         WAIT_TIMEOUT => {
-            return Err("terminated service process did not exit within 15 seconds".into())
+            return Err("terminated service process did not exit within 15 seconds".into());
         }
         WAIT_FAILED => return Err(last_error("wait for terminated service process")),
         result => return Err(format!("unexpected service process wait result: {result}")),
@@ -4200,17 +4407,17 @@ fn require_process_alive_after_service_termination(
         WAIT_OBJECT_0 => {
             return Err(format!(
                 "{label} exited when the service process terminated"
-            ))
+            ));
         }
         WAIT_FAILED => {
             return Err(last_error(&format!(
                 "check {label} after service termination"
-            )))
+            )));
         }
         result => {
             return Err(format!(
                 "check {label} returned unexpected wait result {result}"
-            ))
+            ));
         }
     }
     // A SYNCHRONIZE-only handle is intentional for workload descendants:

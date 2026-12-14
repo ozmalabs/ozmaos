@@ -3332,3 +3332,15 @@ report SHA-256 is
 digest is `sha256:1af7507214494ed1ccc217f2dbe360dff2b1136e685873378ac8e7c97c9a5384`.
 It validates with `failure=null` and `qualification=none`. Keep 2C
 `in_progress`; the wider acceptance matrix remains open.
+
+The simulated StatusRead source is rejected by release service configuration,
+with a release-mode service-configuration regression in the Windows CI job. The
+next focused 2C.5/2C.7 increment injects a debug-only service crash after the
+durable workload shutdown transaction stores a keeper `release_pending` row and
+before the release event is signaled. The SCM harness checks durable state at
+the cut, restart reconciliation before listener readiness, Lost Get, and exact
+Submit replay without relaunch; the existing ACE cleanup assertions are retained
+for the subsequent normal shutdown. Local GNU SCM harness compilation, the
+release configuration test, 71 report-validator tests, preflight, and diff
+checks pass. Native Windows SCM validation is pending. Keep qualification
+`none` and 2C `in_progress` until the hosted run and wider matrix pass.

@@ -115,6 +115,9 @@ jobs:
       - name: Run native Windows service configuration tests
         if: matrix.os == 'windows-latest'
         run: cargo test -p ozmaos-windows-host --bin ozmaos-windows-service
+      - name: Reject simulated StatusRead source in release service configuration
+        if: matrix.os == 'windows-latest'
+        run: cargo test --release -p ozmaos-windows-host --bin ozmaos-windows-service release_config_rejects_simulated_status_source
       - name: Run native Windows SCM service lifecycle
         if: matrix.os == 'windows-latest'
         timeout-minutes: 20

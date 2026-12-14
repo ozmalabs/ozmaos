@@ -1808,6 +1808,18 @@ Independent strict validation passes with `failure=null` and
 `qualification=none`. Keep 2C `in_progress`; this does not close the broader
 provider matrix, deferred 2C cases, or physical power-loss durability.
 
+The simulated StatusRead source is now rejected by release service
+configuration; Windows CI runs a release-mode regression for this rule. A
+focused 2C.5/2C.7 recovery increment adds a debug-only crash cut after the
+service shutdown transaction durably records a `release_pending` keeper row and
+before signaling the keeper. The SCM harness checks the stopped service's
+durable workload/outbox state, restart release before listener readiness, Lost
+Get, and exact Submit replay without a new launch. The existing exact ACE
+cleanup assertions remain in place on the final normal stop. Local Windows GNU
+SCM harness compilation, release configuration test, 71 SCM report-validator
+tests, preflight, and diff checks pass. Native SCM execution is pending; keep
+2C `in_progress` and qualification `none`.
+
 For the first distributed demonstration use two physical machines and one
 application. Separate presentation from compute, place storage explicitly,
 disconnect one machine and demonstrate bounded local operation, reconnect,

@@ -27,6 +27,7 @@ REQUIRED_CASES = {
     "workload_submit_running",
     "sqlite_sidecar_path_acl",
     "workload_resource_limits",
+    "keeper_release_outbox_crash",
     "workload_overlap_lifecycle",
     "workload_recovery_lost_stop",
     "restart_and_durable_replay",
@@ -1265,6 +1266,37 @@ def validate(report: Any) -> None:
         raise ValueError(
             "workload_resource_limits must prove exact native Job Object readback, process-limit denial, cleanup, and restored fixture policy"
         )
+    keeper_cut = cases["keeper_release_outbox_crash"]
+    lost_get = keeper_cut.get("lost_get_after_restart") if isinstance(keeper_cut, dict) else None
+    lost_observed = lost_get.get("observed") if isinstance(lost_get, dict) else None
+    replay = keeper_cut.get("exact_submit_replay") if isinstance(keeper_cut, dict) else None
+    if (
+        not isinstance(keeper_cut, dict)
+        or keeper_cut.get("status") != "passed"
+        or keeper_cut.get("workload_id") != "lifecycle-shutdown-drain"
+        or not isinstance(keeper_cut.get("job_name_sha256"), str)
+        or not SHA256_RE.fullmatch(keeper_cut["job_name_sha256"])
+        or any(type(keeper_cut.get(field)) is not int or keeper_cut[field] <= 0 for field in ("service_pid_before", "service_pid_after", "starting_active_processes"))
+        or keeper_cut["service_pid_before"] == keeper_cut["service_pid_after"]
+        or keeper_cut.get("service_terminated_after_cut") is not True
+        or keeper_cut.get("job_empty_before_release_commit") is not True
+        or keeper_cut.get("record_after_cut") != {"desired":"running", "observation":"lost", "job_name":None}
+        or type(keeper_cut.get("release_pending_before_restart")) is not int
+        or keeper_cut["release_pending_before_restart"] != 1
+        or type(keeper_cut.get("release_pending_after_restart")) is not int
+        or keeper_cut["release_pending_after_restart"] != 0
+        or keeper_cut.get("release_signal_marker")
+        != f"workload-keeper-release:signaled:name_sha256={keeper_cut.get('job_name_sha256')}:outbox=deleted"
+        or keeper_cut.get("release_before_listener_ready") is not True
+        or not isinstance(lost_observed, dict)
+        or lost_observed.get("phase") != "lost"
+        or not isinstance(replay, dict)
+        or replay.get("replayed") is not True
+        or type(replay.get("workload_revision")) is not int
+        or replay.get("workload_revision") != 1
+        or keeper_cut.get("exact_replay_did_not_relaunch") is not True
+    ):
+        raise ValueError("keeper_release_outbox_crash must prove a drained durable release_pending row, service crash, outbox recovery before readiness, Lost Get, and non-launching exact replay")
     logs_case = cases["pipe_windows_logs"]
     if (
         not isinstance(logs_case, dict)

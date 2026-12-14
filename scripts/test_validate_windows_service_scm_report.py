@@ -514,6 +514,24 @@ CASES["service_stop_workload_drain"] = {
     "baseline_acl_preserved": True,
     "cleanup_before_bridge_drop": True,
 }
+CASES["keeper_release_outbox_crash"] = {
+    "status": "passed",
+    "workload_id": "lifecycle-shutdown-drain",
+    "job_name_sha256": HASH,
+    "service_pid_before": 10,
+    "service_pid_after": 11,
+    "service_terminated_after_cut": True,
+    "starting_active_processes": 1,
+    "job_empty_before_release_commit": True,
+    "record_after_cut": {"desired": "running", "observation": "lost", "job_name": None},
+    "release_pending_before_restart": 1,
+    "release_pending_after_restart": 0,
+    "release_signal_marker": f"workload-keeper-release:signaled:name_sha256={HASH}:outbox=deleted",
+    "release_before_listener_ready": True,
+    "lost_get_after_restart": {"observed": {"phase": "lost"}},
+    "exact_submit_replay": {"replayed": True, "workload_revision": 1},
+    "exact_replay_did_not_relaunch": True,
+}
 JOB_NAME = r"Global\Ozma-Workload-0123456789abcdef"
 CASES["crash_recovery"] = {
     "status": "passed",
@@ -972,6 +990,23 @@ class WindowsServiceReportTests(unittest.TestCase):
         value["cases"]["service_stop_workload_drain"]["job_empty"] = False
         with self.assertRaisesRegex(ValueError, "service_stop_workload_drain"):
             VALIDATOR.validate(value)
+
+    def test_rejects_invalid_keeper_release_outbox_crash_evidence(self) -> None:
+        mutations = (
+            ("pending row absent", lambda case: case.__setitem__("release_pending_before_restart", 0)),
+            ("release marker missing", lambda case: case.__setitem__("release_signal_marker", "")),
+            ("release marker identity mismatch", lambda case: case.__setitem__("release_signal_marker", "workload-keeper-release:signaled:name_sha256=" + "f" * 64 + ":outbox=deleted")),
+            ("release marker after ready", lambda case: case.__setitem__("release_before_listener_ready", False)),
+            ("outbox remains", lambda case: case.__setitem__("release_pending_after_restart", 1)),
+            ("replay incorrect", lambda case: case["exact_submit_replay"].__setitem__("replayed", False)),
+            ("cut before drain", lambda case: case.__setitem__("job_empty_before_release_commit", False)),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"]["keeper_release_outbox_crash"])
+                with self.assertRaisesRegex(ValueError, "keeper_release_outbox_crash must prove"):
+                    VALIDATOR.validate(value)
 
     def test_rejects_service_stop_without_owned_ace_readback_cleanup(self) -> None:
         value = report()

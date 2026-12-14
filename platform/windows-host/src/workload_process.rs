@@ -119,7 +119,6 @@ use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::CreateProcessAsUserW;
 #[cfg(debug_assertions)]
 use windows_sys::Win32::System::Threading::CreateProcessWithTokenW;
-#[cfg(any(debug_assertions, test))]
 use windows_sys::Win32::System::Threading::GetExitCodeProcess;
 use windows_sys::Win32::System::Threading::CREATE_UNICODE_ENVIRONMENT;
 use windows_sys::Win32::System::Threading::{
@@ -363,7 +362,7 @@ struct CandidateLaunchProbeContext<'a> {
     desktop: HANDLE,
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn candidate_launch_probe_command_line(image: &PathBuf) -> Vec<u16> {
     // The SCM fixture's default mode spawns a descendant. Keep the diagnostic
     // probe to one process so it cannot leave that descendant in the workload
@@ -4469,6 +4468,7 @@ fn drain_keeper_release_outbox(connection: &mut Connection) -> Result<(), Broker
     }
     for name in names {
         validate_workload_job_name(&name)?;
+        maybe_crash_after_keeper_release_pending(connection, &name)?;
         signal_named_keeper_release(&name)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -4480,6 +4480,24 @@ fn drain_keeper_release_outbox(connection: &mut Connection) -> Result<(), Broker
             )
             .map_err(map_journal_sqlite_error)?;
         transaction.commit().map_err(map_journal_sqlite_error)?;
+        #[cfg(debug_assertions)]
+        {
+            let database_path: String = connection
+                .query_row("PRAGMA database_list", [], |row| row.get(2))
+                .map_err(map_journal_sqlite_error)?;
+            if !database_path.is_empty() {
+                let name_sha256 = Sha256::digest(name.as_bytes())
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>();
+                append_ace_journal_startup_trace(
+                    Path::new(&database_path),
+                    &format!(
+                        "workload-keeper-release:signaled:name_sha256={name_sha256}:outbox=deleted"
+                    ),
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -5827,6 +5845,52 @@ fn commit_memory_stop(
     state.store_revision = store;
     let _ = observation;
     Ok(StopCommit { response })
+}
+
+#[cfg(debug_assertions)]
+fn maybe_crash_after_keeper_release_pending(
+    connection: &Connection,
+    job_name: &str,
+) -> Result<(), BrokerFault> {
+    let database_path: String = connection
+        .query_row("PRAGMA database_list", [], |row| row.get(2))
+        .map_err(map_journal_sqlite_error)?;
+    if database_path.is_empty() {
+        return Ok(());
+    }
+    let database_path = PathBuf::from(database_path);
+    let marker_path = database_path.with_extension("keeper-release-crash");
+    let marker = match std::fs::read(&marker_path) {
+        Ok(marker) => marker,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(BrokerFault::Unavailable),
+    };
+    if marker != b"crash-after-keeper-release-pending\n" {
+        return Err(BrokerFault::Unavailable);
+    }
+    {
+        use std::io::Write;
+        let trace_path = database_path.with_extension("shutdown-trace");
+        let mut trace = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(trace_path)
+            .map_err(|_| BrokerFault::Unavailable)?;
+        writeln!(trace, "shutdown:keeper-release:pending:name={job_name}")
+            .and_then(|()| trace.sync_all())
+            .map_err(|_| BrokerFault::Unavailable)?;
+    }
+    std::fs::remove_file(&marker_path).map_err(|_| BrokerFault::Unavailable)?;
+    eprintln!("diagnostic crash cut=keeper-release-pending");
+    std::process::abort();
+}
+
+#[cfg(not(debug_assertions))]
+fn maybe_crash_after_keeper_release_pending(
+    _connection: &Connection,
+    _job_name: &str,
+) -> Result<(), BrokerFault> {
+    Ok(())
 }
 
 fn commit_durable_stop(
