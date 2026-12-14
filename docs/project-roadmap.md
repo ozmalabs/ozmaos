@@ -1908,6 +1908,14 @@ digest is `sha256:08bdfd4e3902967477c75fd3fa5b80993a20cc16afacbaa87d5265fcd5531f
 The report validates with `failure=null` and `qualification=none`. The broader
 2C matrix and physical power-loss durability remain open.
 
+The next 2C.7 increment extends the receipt-cap case through the installed
+signed SCM pipe. While the service is stopped, it preserves the original
+SettingsPut receipt and seeds the database to 4,096 rows; after restart, it
+requires exact replay, typed `ResourceExhausted` for a new request, unchanged
+setting and receipt state, and a live service PID. Windows GNU compilation, 69
+report-validator tests, formatting, and `scripts/preflight.sh` pass. Native SCM
+validation is pending; keep qualification `none`.
+
 ### 0B and 2C execution checkpoint (2026-12-12)
 
 The status broker now has static, simulated-development, and unavailable

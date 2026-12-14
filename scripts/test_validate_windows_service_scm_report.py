@@ -583,6 +583,29 @@ CASES["restart_and_durable_replay"] = {
     "settings_stale_cas_error": 'pipe operation settings_put failed: {"Err":"conflict"}',
     "settings_value_after_stale_cas": "blue",
     "settings_revision_after_stale_cas": 1,
+    "settings_receipt_cap": {
+        "status": "passed",
+        "app_id": "org.ozma.scm-test",
+        "namespace": "org.ozma.scm-test.private",
+        "receipt_count_before": 2,
+        "receipt_count_added": 4094,
+        "receipt_count_at_capacity": 4096,
+        "receipt_count_after_rejected_put": 4096,
+        "original_request_id": "e" * 64,
+        "original_replay_request_id": "e" * 64,
+        "original_replay_revision": 1,
+        "original_replay_exact": True,
+        "overflow_request_id": "d" * 64,
+        "overflow_error": 'pipe operation settings_put failed: {"Err":"resource_exhausted"}',
+        "setting_revision_after_rejected_put": 1,
+        "setting_value_after_rejected_put": "blue",
+        "original_receipt_present": True,
+        "overflow_receipt_present": False,
+        "pid_before_seed": 10,
+        "pid_after_restart": 11,
+        "pid_after_requests": 11,
+        "service_running_after_requests": True,
+    },
 }
 
 
@@ -1057,6 +1080,10 @@ class WindowsServiceReportTests(unittest.TestCase):
             with self.subTest(case=case_name):
                 value = report()
                 value["cases"][case_name][field] = "b" * 64
+                if case_name == "restart_and_durable_replay":
+                    cap = value["cases"][case_name]["settings_receipt_cap"]
+                    cap["original_request_id"] = "b" * 64
+                    cap["original_replay_request_id"] = "b" * 64
                 with self.assertRaisesRegex(
                     ValueError, "durable_receipts_after_hard_crash must prove"
                 ):
@@ -1079,6 +1106,45 @@ class WindowsServiceReportTests(unittest.TestCase):
                 value["cases"]["restart_and_durable_replay"][field] = invalid
                 with self.assertRaisesRegex(ValueError, "settings restart case must prove"):
                     VALIDATOR.validate(value)
+
+    def test_settings_receipt_cap_requires_replay_typed_denial_and_unchanged_state(self) -> None:
+        mutations = (
+            ("receipt_count_before", 0),
+            ("receipt_count_at_capacity", 4095),
+            ("receipt_count_after_rejected_put", 4095),
+            ("receipt_count_added", 4093),
+            ("original_replay_exact", False),
+            ("original_replay_request_id", "c" * 64),
+            ("overflow_request_id", "e" * 64),
+            ("overflow_error", 'pipe operation settings_put failed: {"Err":"conflict"}'),
+            ("setting_revision_after_rejected_put", 2),
+            ("setting_value_after_rejected_put", "red"),
+            ("original_receipt_present", False),
+            ("overflow_receipt_present", True),
+            ("pid_after_restart", 10),
+            ("pid_after_requests", 12),
+            ("service_running_after_requests", False),
+        )
+        for field, invalid in mutations:
+            with self.subTest(field=field):
+                value = report()
+                value["cases"]["restart_and_durable_replay"]["settings_receipt_cap"][
+                    field
+                ] = invalid
+                with self.assertRaisesRegex(ValueError, "settings receipt-cap case must prove"):
+                    VALIDATOR.validate(value)
+
+    def test_settings_receipt_cap_rejects_missing_or_extra_evidence(self) -> None:
+        for field in ("overflow_error", "original_replay_exact"):
+            with self.subTest(missing=field):
+                value = report()
+                del value["cases"]["restart_and_durable_replay"]["settings_receipt_cap"][field]
+                with self.assertRaisesRegex(ValueError, "settings receipt-cap case must include"):
+                    VALIDATOR.validate(value)
+        value = report()
+        value["cases"]["restart_and_durable_replay"]["settings_receipt_cap"]["extra"] = True
+        with self.assertRaisesRegex(ValueError, "settings receipt-cap case must include"):
+            VALIDATOR.validate(value)
 
     def test_rejects_malformed_case_status(self) -> None:
         value = report()

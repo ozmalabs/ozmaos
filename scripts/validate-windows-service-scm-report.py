@@ -795,7 +795,77 @@ def validate_settings_replay_conflict(value: Any) -> None:
         or value.get("settings_revision_after_stale_cas") != 1
     ):
         raise ValueError(
-            "settings restart case must prove exact replay, distinct-ID stale-CAS conflict, and unchanged committed value"
+            "settings restart case must prove exact replay, stale-CAS conflict, unchanged value, and receipt-cap behavior"
+        )
+    cap = value.get("settings_receipt_cap")
+    required = {
+        "status",
+        "app_id",
+        "namespace",
+        "receipt_count_before",
+        "receipt_count_added",
+        "receipt_count_at_capacity",
+        "receipt_count_after_rejected_put",
+        "original_request_id",
+        "original_replay_request_id",
+        "original_replay_revision",
+        "original_replay_exact",
+        "overflow_request_id",
+        "overflow_error",
+        "setting_revision_after_rejected_put",
+        "setting_value_after_rejected_put",
+        "original_receipt_present",
+        "overflow_receipt_present",
+        "pid_before_seed",
+        "pid_after_restart",
+        "pid_after_requests",
+        "service_running_after_requests",
+    }
+    if not isinstance(cap, dict) or cap.keys() != required:
+        raise ValueError("settings receipt-cap case must include the complete evidence schema")
+    overflow_request_id = cap.get("overflow_request_id")
+    overflow_error = cap.get("overflow_error")
+    count_before = cap.get("receipt_count_before")
+    count_added = cap.get("receipt_count_added")
+    capacity = 4096
+    if (
+        cap.get("status") != "passed"
+        or cap.get("app_id") != "org.ozma.scm-test"
+        or cap.get("namespace") != "org.ozma.scm-test.private"
+        or type(count_before) is not int
+        or not 1 <= count_before < capacity
+        or type(count_added) is not int
+        or count_added != capacity - count_before
+        or type(cap.get("receipt_count_at_capacity")) is not int
+        or cap.get("receipt_count_at_capacity") != capacity
+        or type(cap.get("receipt_count_after_rejected_put")) is not int
+        or cap.get("receipt_count_after_rejected_put") != capacity
+        or cap.get("original_request_id") != request_id
+        or cap.get("original_replay_request_id") != request_id
+        or type(cap.get("original_replay_revision")) is not int
+        or cap.get("original_replay_revision") != 1
+        or cap.get("original_replay_exact") is not True
+        or not isinstance(overflow_request_id, str)
+        or not SHA256_RE.fullmatch(overflow_request_id)
+        or overflow_request_id == request_id
+        or not isinstance(overflow_error, str)
+        or not re.search(r'\{"Err":"resource_exhausted"\}', overflow_error)
+        or type(cap.get("setting_revision_after_rejected_put")) is not int
+        or cap.get("setting_revision_after_rejected_put") != 1
+        or cap.get("setting_value_after_rejected_put") != "blue"
+        or cap.get("original_receipt_present") is not True
+        or cap.get("overflow_receipt_present") is not False
+        or type(cap.get("pid_before_seed")) is not int
+        or cap["pid_before_seed"] <= 0
+        or type(cap.get("pid_after_restart")) is not int
+        or cap["pid_after_restart"] <= 0
+        or cap["pid_after_restart"] == cap["pid_before_seed"]
+        or type(cap.get("pid_after_requests")) is not int
+        or cap["pid_after_requests"] != cap["pid_after_restart"]
+        or cap.get("service_running_after_requests") is not True
+    ):
+        raise ValueError(
+            "settings receipt-cap case must prove exact replay, typed cap denial, unchanged value, and service restart"
         )
 
 

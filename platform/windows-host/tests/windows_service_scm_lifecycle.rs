@@ -50,6 +50,7 @@ const SERVICE_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-service");
 const JOB_KEEPER_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-job-keeper");
 const WORKLOAD_FIXTURE_SOURCE: &str = include_str!("fixtures/windows_workload_fixture.c");
 const LEGACY_LOG_RECEIPT_CAP: i64 = 4096;
+const SETTINGS_RECEIPT_CAPACITY: u64 = 4096;
 const SCM_FILE_ENTRY_OWNER: &str = "windows-scm-integration-owner";
 const SCM_FILE_ENTRY_A_PATH: &str = "/scm/a";
 const SCM_FILE_ENTRY_B_PATH: &str = "/scm/b";
@@ -1249,6 +1250,98 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "stale-CAS SettingsPut altered the committed setting: before={setting}; after={setting_after_stale_cas}"
             ));
         }
+
+        set_stage(&mut evidence, "settings_receipt_capacity_stop_and_seed");
+        run_service_cli(fixture, "stop")?;
+        let settings_database = fixture.root.join("state/settings.sqlite");
+        let settings_capacity = seed_settings_receipts_to_capacity(
+            &settings_database,
+            "org.ozma.scm-test",
+            "org.ozma.scm-test.private",
+            "windows-scm-integration-instance",
+            &settings_request_id,
+            restart_pid,
+        )?;
+        if settings_capacity.receipt_count_before >= SETTINGS_RECEIPT_CAPACITY {
+            return Err(format!(
+                "settings receipt table was already at capacity before seeding: {:?}",
+                settings_capacity
+            ));
+        }
+
+        set_stage(&mut evidence, "settings_receipt_capacity_restart");
+        run_service_cli(fixture, "start")?;
+        let settings_capacity_pid_after = wait_running(
+            &fixture.service_name,
+            Some(restart_pid),
+            Duration::from_secs(45),
+        )?;
+        restart_pid = settings_capacity_pid_after;
+        set_stage(&mut evidence, "settings_receipt_capacity_exact_replay");
+        let settings_replay_at_capacity =
+            pipe_request(&fixture.pipe_name, "settings_put", settings_put.clone())?;
+        if settings_replay_at_capacity != replay {
+            return Err(format!(
+                "exact SettingsPut retry changed at receipt capacity: original={replay}; replay={settings_replay_at_capacity}"
+            ));
+        }
+
+        set_stage(&mut evidence, "settings_receipt_capacity_new_put_denial");
+        let settings_overflow_payload = json!({
+            "key":"lifecycle/capacity-overflow",
+            "value":"must-not-commit",
+            "expected_revision":0
+        });
+        let settings_overflow_request_id =
+            request_id_for("settings_put", &settings_overflow_payload)?;
+        if settings_overflow_request_id == settings_request_id {
+            return Err(
+                "receipt-cap SettingsPut unexpectedly reused the original request ID".into(),
+            );
+        }
+        let settings_overflow_error = pipe_request(
+            &fixture.pipe_name,
+            "settings_put",
+            settings_overflow_payload,
+        )
+        .expect_err("new SettingsPut must fail at the installed provider receipt cap");
+        if !settings_overflow_error.contains(r#"{"Err":"resource_exhausted"}"#) {
+            return Err(format!(
+                "receipt-cap SettingsPut returned the wrong typed error: {settings_overflow_error}"
+            ));
+        }
+        let settings_after_capacity = read_settings_receipt_capacity_state(
+            &settings_database,
+            "org.ozma.scm-test",
+            "org.ozma.scm-test.private",
+            "lifecycle/theme",
+            &settings_request_id,
+            &settings_overflow_request_id,
+        )?;
+        if settings_after_capacity.setting_revision != 1
+            || settings_after_capacity.setting_value != "\"blue\""
+            || settings_after_capacity.receipt_count != SETTINGS_RECEIPT_CAPACITY
+            || !settings_after_capacity.original_receipt_present
+            || settings_after_capacity.overflow_receipt_present
+        {
+            return Err(format!(
+                "settings receipt cap changed durable state: {settings_after_capacity:?}"
+            ));
+        }
+        let settings_capacity_status = query_status(&fixture.service_name).map_err(|error| {
+            format!("query service after Settings receipt-cap requests: {error}")
+        })?;
+        if settings_capacity_status.current_state != ServiceState::Running
+            || settings_capacity_status.process_id != Some(settings_capacity_pid_after)
+        {
+            return Err(format!(
+                "Settings receipt-cap requests did not complete on the restarted service PID {settings_capacity_pid_after}: {settings_capacity_status:?}"
+            ));
+        }
+        let settings_value_after_capacity: Value =
+            serde_json::from_str(&settings_after_capacity.setting_value)
+                .map_err(|error| format!("decode Settings value after cap denial: {error}"))?;
+
         set_stage(&mut evidence, "restart_ozmafs_read");
         let item = pipe_request(
             &fixture.pipe_name,
@@ -2100,7 +2193,30 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "settings_stale_cas_conflict":true,
                 "settings_stale_cas_error":settings_stale_cas_error,
                 "settings_value_after_stale_cas":setting_after_stale_cas["value"],
-                "settings_revision_after_stale_cas":setting_after_stale_cas["revision"]
+                "settings_revision_after_stale_cas":setting_after_stale_cas["revision"],
+                "settings_receipt_cap": {
+                    "status":"passed",
+                    "app_id":"org.ozma.scm-test",
+                    "namespace":"org.ozma.scm-test.private",
+                    "receipt_count_before":settings_capacity.receipt_count_before,
+                    "receipt_count_added":settings_capacity.receipt_count_added,
+                    "receipt_count_at_capacity":settings_capacity.receipt_count_at_capacity,
+                    "receipt_count_after_rejected_put":settings_after_capacity.receipt_count,
+                    "original_request_id":settings_request_id,
+                    "original_replay_request_id":settings_replay_at_capacity["request_id"],
+                    "original_replay_revision":settings_replay_at_capacity["revision"],
+                    "original_replay_exact":true,
+                    "overflow_request_id":settings_overflow_request_id,
+                    "overflow_error":settings_overflow_error,
+                    "setting_revision_after_rejected_put":settings_after_capacity.setting_revision,
+                    "setting_value_after_rejected_put":settings_value_after_capacity,
+                    "original_receipt_present":settings_after_capacity.original_receipt_present,
+                    "overflow_receipt_present":settings_after_capacity.overflow_receipt_present,
+                    "pid_before_seed":settings_capacity.pid_before_seed,
+                    "pid_after_restart":settings_capacity_pid_after,
+                    "pid_after_requests":settings_capacity_status.process_id,
+                    "service_running_after_requests":settings_capacity_status.current_state == ServiceState::Running
+                }
             }),
         );
 
@@ -4355,6 +4471,166 @@ fn query_settings_effects(
         )
         .map_err(|error| format!("query Settings receipt: {error}"))?;
     Ok((revision, receipt_present))
+}
+
+#[derive(Debug)]
+struct SettingsReceiptCapacityState {
+    setting_revision: u64,
+    setting_value: String,
+    receipt_count: u64,
+    original_receipt_present: bool,
+    overflow_receipt_present: bool,
+}
+
+#[derive(Debug)]
+struct SettingsReceiptCapacitySeed {
+    receipt_count_before: u64,
+    receipt_count_added: u64,
+    receipt_count_at_capacity: u64,
+    pid_before_seed: u32,
+}
+
+fn seed_settings_receipts_to_capacity(
+    database: &Path,
+    app_id: &str,
+    namespace: &str,
+    app_instance: &str,
+    original_request_id: &str,
+    pid_before_seed: u32,
+) -> Result<SettingsReceiptCapacitySeed, String> {
+    let mut connection = Connection::open(database)
+        .map_err(|error| format!("open Settings database to seed receipt cap: {error}"))?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin Settings receipt-cap seed transaction: {error}"))?;
+    let receipt_count_before: u64 = transaction
+        .query_row(
+            "SELECT count(*) FROM private_settings_receipts",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count Settings receipts before cap seed: {error}"))?;
+    if receipt_count_before >= SETTINGS_RECEIPT_CAPACITY {
+        return Err(format!(
+            "Settings receipt table already at/over cap before seed: {receipt_count_before}"
+        ));
+    }
+
+    let original_receipt: Option<(String, String, String, i64, i64)> = transaction
+        .query_row(
+            "SELECT app_instance,key,value_json,expected_revision,revision \
+             FROM private_settings_receipts \
+             WHERE app_id=?1 AND namespace=?2 AND request_id=?3",
+            params![app_id, namespace, original_request_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|error| format!("read original Settings receipt before cap seed: {error}"))?;
+    if original_receipt.as_ref()
+        != Some(&(
+            app_instance.to_owned(),
+            "lifecycle/theme".to_owned(),
+            "\"blue\"".to_owned(),
+            0,
+            1,
+        ))
+    {
+        return Err(format!(
+            "original Settings receipt was not intact before cap seed: {original_receipt:?}"
+        ));
+    }
+
+    let mut receipt_count_added = 0_u64;
+    for index in 0..(SETTINGS_RECEIPT_CAPACITY * 4) {
+        if receipt_count_before + receipt_count_added >= SETTINGS_RECEIPT_CAPACITY {
+            break;
+        }
+        let seed_material = format!("ozmaos-scm-settings-receipt-cap-v1:{index}");
+        let request_id = hex(&Sha256::digest(seed_material.as_bytes()));
+        let inserted = transaction
+            .execute(
+                "INSERT OR IGNORE INTO private_settings_receipts( \
+                   app_id,namespace,request_id,app_instance,key,value_json,expected_revision,revision \
+                 ) VALUES(?1,?2,?3,?4,'scm-cap-fixture','null',0,1)",
+                params![app_id, namespace, request_id, app_instance],
+            )
+            .map_err(|error| format!("seed Settings receipt at capacity: {error}"))?;
+        receipt_count_added += inserted as u64;
+    }
+    let receipt_count_at_capacity: u64 = transaction
+        .query_row(
+            "SELECT count(*) FROM private_settings_receipts",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count Settings receipts after cap seed: {error}"))?;
+    if receipt_count_at_capacity != SETTINGS_RECEIPT_CAPACITY {
+        return Err(format!(
+            "Settings receipt-cap seed reached {receipt_count_at_capacity}, expected {SETTINGS_RECEIPT_CAPACITY}"
+        ));
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("commit Settings receipt-cap seed: {error}"))?;
+    drop(connection);
+    Ok(SettingsReceiptCapacitySeed {
+        receipt_count_before,
+        receipt_count_added,
+        receipt_count_at_capacity,
+        pid_before_seed,
+    })
+}
+
+fn read_settings_receipt_capacity_state(
+    database: &Path,
+    app_id: &str,
+    namespace: &str,
+    setting_key: &str,
+    original_request_id: &str,
+    overflow_request_id: &str,
+) -> Result<SettingsReceiptCapacityState, String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open Settings database for cap readback: {error}"))?;
+    let (setting_revision, setting_value): (u64, String) = connection
+        .query_row(
+            "SELECT revision,value_json FROM private_settings \
+             WHERE app_id=?1 AND namespace=?2 AND key=?3",
+            params![app_id, namespace, setting_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| format!("read Settings value after cap denial: {error}"))?;
+    let receipt_count: u64 = connection
+        .query_row(
+            "SELECT count(*) FROM private_settings_receipts",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count Settings receipts after cap denial: {error}"))?;
+    let receipt_present = |request_id: &str| -> Result<bool, String> {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM private_settings_receipts \
+                 WHERE app_id=?1 AND namespace=?2 AND request_id=?3)",
+                params![app_id, namespace, request_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("read Settings receipt presence after cap denial: {error}"))
+    };
+    Ok(SettingsReceiptCapacityState {
+        setting_revision,
+        setting_value,
+        receipt_count,
+        original_receipt_present: receipt_present(original_request_id)?,
+        overflow_receipt_present: receipt_present(overflow_request_id)?,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
