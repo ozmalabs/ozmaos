@@ -1822,47 +1822,50 @@ rollback needs identity-bound deletion while the SQLite handle is still held.
 SQLite checkpoint/close behavior with the retained handles needs broader native
 validation. Keep the WAL/SHM sidecar race open and qualification `none`.
 
-The next bounded 2C increment adds the v1-to-v2 Windows log database migration
-to the installed service test. The fixture creates a committed append receipt,
-stops the service, seeds the legacy schema while preserving that row, restarts
-the service, and requires the same signed-pipe append to replay with the
-original sequence and digest. The report validator checks the schema versions,
-receipt counts, replay, head, and changed service PID. The Windows GNU SCM test
-target compiles; 63 report-validator tests pass, and the existing provider
-migration selector passes under Wine. Native service-path validation is
-pending; qualification remains `none`.
+The installed-service Windows log schema migration and durable receipt replay
+after hard service termination passed in native Windows run `49183692862` on
+`c679683`. The Windows Server 2025 Datacenter build 26100 run passed native
+host-boundary tests, service configuration, the complete SCM lifecycle, and
+the strict report validator. The retained SCM report SHA-256 is
+`267d1f68e52c0406f1e307e879dbb203cf603b93cf67dbd9e36ab422c75cb70c`; it records
+`failure=null` and `qualification=none`. The service migrated a seeded v1 log
+database to v2 and replayed its original signed-pipe append receipt with its
+sequence, digest, and head intact. After hard service termination, Settings and
+OzmaFS returned the original request IDs and revisions and preserved their
+values; the log append returned an exact replay with the original sequence and
+digest while preserving head 5 and drop counters 4/16. Recovery changed the
+service PID and drained both live workload processes before window-object ACL
+cleanup. The report is retained as the
+`ozmaos-windows-service-scm-lifecycle` artifact on hosted run `49183692862`.
 
-Native run `49180318440` on `7c80cc3` did not execute the SCM lifecycle: the
-host suite timed out waiting three seconds for the pipe listener to return
-after its deliberately blocked worker was released. The same test had passed
-in run `49177692996`; the incomplete SCM report does not establish the migration
-case. The listener-drain test now retains its pre-release blocking assertion
-and allows ten seconds for post-release completion. The focused test passes
-under Wine in 3.07 seconds, the Windows GNU integration targets compile, 63
-report-validator tests pass, and `scripts/preflight.sh` passes. Native Windows
-suite and SCM lifecycle evidence remain required before accepting the
-migration slice; qualification remains `none`.
+Earlier attempts explain the current assertions: run `49180318440` timed out
+in the listener-drain host test before SCM; run `49181942145` reached SCM but
+exposed that Settings/OzmaFS receipts have no replay boolean and that the log
+snapshot follows the receipt-cap case. Those fixes are recorded in the failure
+log. This result advances the 2C service-recovery slice; the wider 2C matrix,
+trusted-writer WAL/SHM pre-acquisition identity race, other Windows editions,
+and physical power-loss durability remain open. Keep 2C `in_progress` and
+qualification `none`.
 
-The next local 2C recovery increment extends `crash_recovery` in the installed
-service harness. After terminating and restarting the service, it replays the
-original SettingsPut, OzmaFsPut, and log append request IDs, then checks the
-original revisions, value and bytes, log sequence and digest, head, and drop
-counters. The strict report validator requires this as
-`durable_receipts_after_hard_crash` and mutation tests reject missing or altered
-receipt evidence. This is process-termination recovery evidence only; the
-native SCM lifecycle run and full 2C matrix remain required, and qualification
-stays `none`.
+The next local 2C increment should close the SQLite WAL/SHM sidecar identity
+race before SQLite acquires those paths. Add a deterministic native Windows
+replacement race proving initialization either retains the exact file
+identities SQLite uses or fails closed without deleting recoverable data by
+path. Reopen the database and verify committed data and integrity after each
+outcome. Coordinate the race within path preflight and handle acquisition; do
+not claim protection against arbitrary mutation before service startup when
+there is no previously observed sidecar identity. Preserve sidecars on
+uncertain cleanup and keep qualification `none`.
 
-Native run `49181942145` on `f271198` passed host-boundary and service
-configuration tests. The installed-service v1-to-v2 log migration also passed,
-but the SCM lifecycle and validator stopped at the new hard-crash receipt case.
-The report showed that Settings and OzmaFS receipts carry request IDs and
-revisions without a replay boolean, and that the log checkpoint follows the
-receipt-cap scenario (head 5, dropped 4 records/16 bytes). The local correction
-compares exact request IDs/revisions, reads Settings and OzmaFS again after
-replay, and checks the observed log state. The failed report SHA-256 is
-`6196875f30b7a7ba78e1a3a22d2ca78b63b413418347812fceab88092430d47f`; native
-acceptance remains pending and qualification stays `none`.
+The first local sidecar identity-race regression now runs a concurrent renamer
+while SQLite opens the database, requires both held WAL/SHM objects to remain
+unreplaceable, compares the resolved sidecar file IDs with the lease handles,
+then checkpoints, closes, reopens, and checks database integrity and committed
+value. It passes under Wine in four focused runs. Native Windows validation is
+pending; Wine does not establish Windows sharing or SCM semantics. This test
+covers replacement after sidecar handles are acquired and before SQLite's
+name-based opens; replacement before the service acquires any identity remains
+outside this guarantee.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
 

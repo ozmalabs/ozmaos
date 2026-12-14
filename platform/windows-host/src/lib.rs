@@ -2553,7 +2553,7 @@ mod sqlite_private_settings_tests {
     use ozmaos_session_contracts::{ManifestSettingsLimits, SessionSettingsScope};
     use serde_json::json;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc::{self, SyncSender};
     use std::thread;
 
@@ -7979,6 +7979,117 @@ mod sqlite_private_settings_tests {
         assert_eq!(
             reopened
                 .query_row("SELECT value FROM sidecar_guard", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "preserved"
+        );
+        drop(reopened);
+        drop(reopened_lease);
+    }
+
+    #[test]
+    fn sqlite_sidecar_identity_survives_concurrent_replacement_and_reopen() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("sidecar-identity-race.sqlite");
+        let (lease, existed) = pin_sqlite_database_path(&database, true).unwrap();
+        assert!(!existed);
+        assert_eq!(lease._sidecar_handles.len(), 2);
+
+        let sidecars = ["-wal", "-shm"].map(|suffix| {
+            let mut path = database.as_os_str().to_os_string();
+            path.push(suffix);
+            PathBuf::from(path)
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let worker_sidecars = sidecars.clone();
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let replacer = thread::spawn(move || {
+            let moved = worker_sidecars
+                .iter()
+                .map(|sidecar| {
+                    let mut moved = sidecar.as_os_str().to_os_string();
+                    moved.push(".racing-replacement");
+                    PathBuf::from(moved)
+                })
+                .collect::<Vec<_>>();
+            let mut attempts = 0_usize;
+            let mut replacements = 0_usize;
+            while !worker_stop.load(Ordering::Acquire) {
+                attempts += 1;
+                for (sidecar, moved_path) in worker_sidecars.iter().zip(&moved) {
+                    if fs::rename(sidecar, moved_path).is_ok() {
+                        replacements += 1;
+                        let restored = fs::rename(moved_path, sidecar);
+                        if restored.is_err() {
+                            return (attempts, replacements, false);
+                        }
+                    }
+                }
+                if attempts == 1 {
+                    let _ = started_tx.send(());
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            (attempts, replacements, true)
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("sidecar replacement racer did not start");
+
+        let connection_result: rusqlite::Result<Connection> = (|| {
+            let connection = Connection::open(&database)?;
+            connection.execute_batch(
+                "PRAGMA journal_mode=WAL; CREATE TABLE sidecar_identity(value TEXT); \
+                 INSERT INTO sidecar_identity(value) VALUES('preserved');",
+            )?;
+            rusqlite::Result::Ok(connection)
+        })();
+        stop.store(true, Ordering::Release);
+        let (attempts, replacements, restored) = replacer.join().unwrap();
+        let connection = connection_result.unwrap();
+        assert!(attempts > 0, "replacement racer made no attempts");
+        assert_eq!(replacements, 0, "a sidecar was replaced during SQLite open");
+        assert!(
+            restored,
+            "sidecar replacement racer could not restore its fixture"
+        );
+
+        for (sidecar, pinned_handle) in sidecars.iter().zip(&lease._sidecar_handles) {
+            let path_handle = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(
+                    windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                        | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+                )
+                .open(sidecar)
+                .unwrap();
+            assert!(
+                same_windows_file_object(pinned_handle, &path_handle),
+                "SQLite sidecar path resolved to a different file object: {}",
+                sidecar.display()
+            );
+        }
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(connection);
+        drop(lease);
+
+        let (reopened_lease, reopened_existed) =
+            pin_sqlite_database_path(&database, false).unwrap();
+        assert!(reopened_existed);
+        let reopened = Connection::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            reopened
+                .query_row("SELECT value FROM sidecar_identity", [], |row| row
                     .get::<_, String>(0))
                 .unwrap(),
             "preserved"
