@@ -3670,6 +3670,23 @@ retain 2C `in_progress` and qualification `none`. Signed SCM route coverage,
 signed SCM route coverage, physical power-loss durability, full provider
 equivalence, and qualification remain open.
 
+### OzmaFS request-ID changed-body provider parity (2026-12-15)
+
+The new `storage-request-id-conflict-v1.json` vector first commits an item,
+reopens the provider, and retries the same owner/request ID with a different
+payload. Core LocalItemStore, Core SQLite, the Python SQLite reference, and
+Windows SQLite all reject the retry while preserving the original head and
+commit receipt. Provider error shapes differ, so the vector compares the
+portable `request_id_conflict` outcome and unchanged state. The shared storage
+runner passed 48 checks with one native-Windows-only group skipped; report
+`/tmp/ozmaos-storage-request-id-conflict-20261215.json` SHA-256 is
+`6955efeb5ebdcf6f87d48967035823a33999a321b1981b32435654c5279968a5`. The
+Windows GNU selector also passed under Wine. Native Windows CI confirmation is
+pending. This provider test does not exercise same-ID changed content through
+the signed pipe, whose request ID is derived from operation and payload. Keep
+2C `in_progress`, qualification `none`, and the broader provider and durability
+gaps open.
+
 ### Core file-entry process-interruption recovery (2026-12-15)
 
 Core LocalItemStore now runs child-process termination cuts for create,

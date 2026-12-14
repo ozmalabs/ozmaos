@@ -3228,6 +3228,82 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn windows_storage_provider_rejects_changed_request_id_body_after_reopen() {
+        let vector: Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/storage-request-id-conflict-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        assert_eq!(vector["process_reopen_before_conflict"], true);
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let item = vector["scope"]["item"].as_str().unwrap();
+        let committed = &vector["commit"];
+        let conflict = &vector["changed_replay"];
+        let decode = |value: &Value| {
+            value
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let directory = TestDirectory::new();
+        let database = directory.path().join("request-id-conflict.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let receipt = provider
+            .put(
+                owner,
+                item,
+                committed["request_id"].as_str().unwrap(),
+                committed["expected_revision"].as_u64().unwrap(),
+                &decode(&committed["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(receipt.outcome, ItemPutOutcome::Committed);
+        assert_eq!(
+            receipt.revision,
+            Some(committed["revision"].as_u64().unwrap())
+        );
+        drop(provider);
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert_eq!(
+            reopened.put(
+                owner,
+                item,
+                conflict["request_id"].as_str().unwrap(),
+                conflict["expected_revision"].as_u64().unwrap(),
+                &decode(&conflict["payload_hex"]),
+            ),
+            Err(PipeBrokerFault::Conflict)
+        );
+        assert_eq!(conflict["outcome"], "request_id_conflict");
+        let stored = reopened.get(owner, item, None).unwrap();
+        assert_eq!(
+            stored.revision,
+            vector["expected_state"]["revision"].as_u64().unwrap()
+        );
+        assert_eq!(
+            stored.digest,
+            vector["expected_state"]["sha256"].as_str().unwrap()
+        );
+        assert_eq!(
+            stored.bytes,
+            decode(&vector["expected_state"]["payload_hex"])
+        );
+        drop(reopened);
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let unchanged = reopened.get(owner, item, None).unwrap();
+        assert_eq!(unchanged.revision, committed["revision"]);
+        assert_eq!(unchanged.digest, committed["sha256"]);
+        assert_eq!(unchanged.bytes, decode(&committed["payload_hex"]));
+    }
+
+    #[test]
     fn file_entry_feed_matches_shared_vector_after_reopen() {
         let vector: Value = serde_json::from_str(include_str!(
             "../../../docs/test-vectors/file-entry-feed-v1.json"

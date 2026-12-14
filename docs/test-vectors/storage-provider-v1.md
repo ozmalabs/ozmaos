@@ -18,6 +18,16 @@ This is one local process-level conformance case. Rust process-reopen and SQLite
 reopen behavior have separate tests; neither the shared vector nor those tests
 qualify power-loss durability, distributed fencing, broker authorization,
 lease behavior, or interoperability beyond the fields this vector covers.
+
+[`storage-request-id-conflict-v1.json`](storage-request-id-conflict-v1.json)
+defines the complementary changed-body case. After the original commit and a
+provider reopen, a request with the same owner/request ID but a changed payload
+must return the provider's request-ID conflict and leave the original head and
+receipt intact. Core LocalItemStore, Core SQLite, Python SQLite reference, and
+Windows SQLite consume the same vector. It is provider-level replay evidence;
+the Windows signed SCM transport derives request IDs from the operation and
+payload, so this vector does not claim same-ID changed-body behavior through
+that transport.
 Run the focused Python consumer with:
 
 ```sh

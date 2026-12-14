@@ -113,6 +113,31 @@ def main() -> int:
             "python",
         ),
         (
+            "SQLite reference rejects a changed request-ID body after reopen",
+            [
+                sys.executable,
+                "-m",
+                "unittest",
+                "providers.test_sqlite_reference.SqliteReferenceTests.test_shared_request_id_conflict_vector_survives_reopen",
+                "-v",
+            ],
+            "python",
+        ),
+        (
+            "Core LocalItemStore and SQLite reject a changed request-ID body after reopen",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "ozmad",
+                "--features",
+                "sqlite-provider",
+                "--lib",
+                "changed_request_id_body_conflicts_after_reopen_across_rust_providers",
+            ],
+            "cargo",
+        ),
+        (
             "Rust LocalItemStore consumes shared storage vector",
             [
                 "cargo",
@@ -482,6 +507,9 @@ def main() -> int:
         },
         "inputs": {
             vector_path: hashlib.sha256((ROOT / vector_path).read_bytes()).hexdigest(),
+            "docs/test-vectors/storage-request-id-conflict-v1.json": hashlib.sha256(
+                (ROOT / "docs/test-vectors/storage-request-id-conflict-v1.json").read_bytes()
+            ).hexdigest(),
             "docs/test-vectors/sequenced-log-provider-v1.json": hashlib.sha256(
                 (ROOT / "docs/test-vectors/sequenced-log-provider-v1.json").read_bytes()
             ).hexdigest(),
@@ -571,6 +599,7 @@ def main() -> int:
             "Rust tests exercise LocalItemStore and injected publication-cut boundaries; they do not prove power-loss durability.",
             "This runner does not test provider discovery, distributed fencing, hardware device loss, broker authorization, or production topology behavior.",
             "The Python SQLite reference and Rust providers retain different conflict-receipt behavior; the shared vector compares common committed/replay/conflict state, while the Rust SQLite selector additionally verifies its durable conflict receipt.",
+            "The request-ID changed-body vector verifies a provider-level conflict after reopen across the Python reference, Rust providers, and Windows SQLite; it does not exercise that behavior through the signed Windows pipe transport, whose request ID is derived from operation and payload.",
             "When available, /dev/shm provides a separate local mount on the same host only; its tests do not prove an independent physical failure domain or power-loss durability.",
             "Checkpoint target journals are private but unauthenticated; remote origin authorization, Git/LFS/submodule recovery, and production backup-watermark policy remain unqualified.",
             "HTTP-origin tests use an unauthenticated loopback fake; HTTPS system trust/hostname validation is configured but public CA, DNS, certificate rotation, proxy, and peer-identity pinning behavior are not exercised.",

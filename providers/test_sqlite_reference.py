@@ -105,6 +105,54 @@ class SqliteReferenceTests(unittest.TestCase):
             self.assertEqual(store.head(owner, item), stale["current_revision"])
             self.assertEqual(store.get(owner, item), (put["revision"], payload, put["sha256"]))
 
+    def test_shared_request_id_conflict_vector_survives_reopen(self):
+        vector_path = (
+            Path(__file__).resolve().parents[1]
+            / "docs/test-vectors/storage-request-id-conflict-v1.json"
+        )
+        vector = json.loads(vector_path.read_text(encoding="utf-8"))
+        self.assertEqual(vector["vector_version"], 1)
+        self.assertIs(vector["process_reopen_before_conflict"], True)
+        owner = vector["scope"]["owner"]
+        item = vector["scope"]["item"]
+        committed = vector["commit"]
+        changed = vector["changed_replay"]
+        expected = vector["expected_state"]
+        with SqliteItemStore(self.path) as store:
+            first = store.put(
+                owner,
+                item,
+                committed["request_id"],
+                committed["expected_revision"],
+                bytes.fromhex(committed["payload_hex"]),
+            )
+            self.assertEqual(first.revision, committed["revision"])
+            self.assertEqual(first.digest, committed["sha256"])
+
+        with SqliteItemStore(self.path) as reopened:
+            with self.assertRaises(RequestIdConflict):
+                reopened.put(
+                    owner,
+                    item,
+                    changed["request_id"],
+                    changed["expected_revision"],
+                    bytes.fromhex(changed["payload_hex"]),
+                )
+            self.assertEqual(reopened.head(owner, item), expected["revision"])
+            self.assertEqual(
+                reopened.get(owner, item),
+                (expected["revision"], bytes.fromhex(expected["payload_hex"]), expected["sha256"]),
+            )
+            original = reopened.put(
+                owner,
+                item,
+                committed["request_id"],
+                committed["expected_revision"],
+                bytes.fromhex(committed["payload_hex"]),
+            )
+            self.assertTrue(original.replayed)
+            self.assertEqual(original.revision, expected["revision"])
+
 
 if __name__ == "__main__":
     unittest.main()

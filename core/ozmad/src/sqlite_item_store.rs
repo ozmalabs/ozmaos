@@ -2435,6 +2435,115 @@ mod tests {
     }
 
     #[test]
+    fn changed_request_id_body_conflicts_after_reopen_across_rust_providers() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/storage-request-id-conflict-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        assert_eq!(vector["process_reopen_before_conflict"], true);
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let item = vector["scope"]["item"].as_str().unwrap();
+        let committed = &vector["commit"];
+        let changed = &vector["changed_replay"];
+        let payload = |value: &serde_json::Value| {
+            value
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let base = path("request-id-changed-body");
+        private_dir(&base);
+
+        let local_path = base.join("local");
+        let mut local = crate::ozmafs::LocalItemStore::open(&local_path).unwrap();
+        let local_commit = local
+            .provider_put(
+                owner,
+                item,
+                committed["request_id"].as_str().unwrap(),
+                committed["expected_revision"].as_u64().unwrap(),
+                &payload(&committed["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(
+            local_commit.revision,
+            Some(committed["revision"].as_u64().unwrap())
+        );
+        drop(local);
+        let mut local = crate::ozmafs::LocalItemStore::open(&local_path).unwrap();
+        assert_eq!(
+            local.provider_put(
+                owner,
+                item,
+                changed["request_id"].as_str().unwrap(),
+                changed["expected_revision"].as_u64().unwrap(),
+                &payload(&changed["payload_hex"]),
+            ),
+            Err(StoreError::RequestIdConflict)
+        );
+        assert_eq!(
+            local.provider_lookup_receipt(owner, committed["request_id"].as_str().unwrap()),
+            Some(local_commit.clone())
+        );
+        let local_value = local.provider_get(owner, item, None).unwrap();
+        assert_eq!(
+            local_value.revision,
+            vector["expected_state"]["revision"].as_u64().unwrap()
+        );
+        assert_eq!(
+            local_value.bytes,
+            payload(&vector["expected_state"]["payload_hex"])
+        );
+        drop(local);
+
+        let database = base.join("items.sqlite");
+        let mut sqlite = SqliteItemStore::open(&database).unwrap();
+        let sqlite_commit = sqlite
+            .provider_put(
+                owner,
+                item,
+                committed["request_id"].as_str().unwrap(),
+                committed["expected_revision"].as_u64().unwrap(),
+                &payload(&committed["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(sqlite_commit.revision, local_commit.revision);
+        drop(sqlite);
+        let mut sqlite = SqliteItemStore::open(&database).unwrap();
+        assert_eq!(
+            sqlite.provider_put(
+                owner,
+                item,
+                changed["request_id"].as_str().unwrap(),
+                changed["expected_revision"].as_u64().unwrap(),
+                &payload(&changed["payload_hex"]),
+            ),
+            Err(StoreError::RequestIdConflict)
+        );
+        assert_eq!(
+            sqlite.provider_lookup_receipt(owner, committed["request_id"].as_str().unwrap()),
+            Some(sqlite_commit)
+        );
+        let sqlite_value = sqlite.provider_get(owner, item, None).unwrap();
+        assert_eq!(
+            sqlite_value.revision,
+            vector["expected_state"]["revision"].as_u64().unwrap()
+        );
+        assert_eq!(
+            sqlite_value.bytes,
+            payload(&vector["expected_state"]["payload_hex"])
+        );
+        drop(sqlite);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn sqlite_receipt_capacity_matches_shared_vector_and_retries_after_reclaim() {
         let vector: serde_json::Value = serde_json::from_str(include_str!(
             "../../../docs/test-vectors/ozmafs-receipt-capacity-v1.json"

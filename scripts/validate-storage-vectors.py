@@ -13,6 +13,7 @@ CAPACITY_VECTOR = ROOT / "docs/test-vectors/ozmafs-receipt-capacity-v1.json"
 BYTE_CAPACITY_VECTOR = ROOT / "docs/test-vectors/ozmafs-byte-capacity-v1.json"
 FILE_ENTRY_CHANGE_CAPACITY_VECTOR = ROOT / "docs/test-vectors/file-entry-change-capacity-v1.json"
 FILE_ENTRY_CAPACITY_VECTOR = ROOT / "docs/test-vectors/file-entry-capacity-v1.json"
+REQUEST_ID_CONFLICT_VECTOR = ROOT / "docs/test-vectors/storage-request-id-conflict-v1.json"
 
 
 def validate_file_entry_change_capacity(value: dict[str, object]) -> None:
@@ -458,3 +459,43 @@ print(f"{CAPACITY_VECTOR.relative_to(ROOT)}: exact replay, denial, reopen, recla
 print(f"{BYTE_CAPACITY_VECTOR.relative_to(ROOT)}: exact logical capacity, terminal receipt, and reopen replay valid")
 print(f"{FILE_ENTRY_CHANGE_CAPACITY_VECTOR.relative_to(ROOT)}: per-owner/global feed capacity and non-mutating denials valid")
 print(f"{FILE_ENTRY_CAPACITY_VECTOR.relative_to(ROOT)}: per-owner/global entry capacity and non-mutating denials valid")
+
+request_conflict = json.loads(REQUEST_ID_CONFLICT_VECTOR.read_text(encoding="utf-8"))
+if set(request_conflict) != {
+    "vector_version", "process_reopen_before_conflict", "scope", "commit", "changed_replay", "expected_state"
+} or request_conflict["vector_version"] != 1:
+    raise SystemExit(f"{REQUEST_ID_CONFLICT_VECTOR.relative_to(ROOT)}: unexpected fields or version")
+if request_conflict["process_reopen_before_conflict"] is not True:
+    raise SystemExit("request-ID conflict vector must reopen before the changed retry")
+if set(request_conflict["scope"]) != {"owner", "item"} or any(
+    not isinstance(request_conflict["scope"][field], str) or not request_conflict["scope"][field]
+    for field in ("owner", "item")
+):
+    raise SystemExit("request-ID conflict vector has invalid scope")
+for field, required in (("commit", {"request_id", "expected_revision", "payload_hex", "sha256", "revision"}),
+                        ("changed_replay", {"request_id", "expected_revision", "payload_hex", "sha256", "outcome"})):
+    operation = request_conflict[field]
+    if set(operation) != required:
+        raise SystemExit(f"request-ID conflict vector {field} has unexpected fields")
+    if hashlib.sha256(bytes.fromhex(operation["payload_hex"])).hexdigest() != operation["sha256"]:
+        raise SystemExit(f"request-ID conflict vector {field} digest mismatch")
+commit = request_conflict["commit"]
+changed = request_conflict["changed_replay"]
+expected = request_conflict["expected_state"]
+if (
+    not commit["request_id"]
+    or commit["expected_revision"] != 0
+    or commit["revision"] <= 0
+    or changed["request_id"] != commit["request_id"]
+    or changed["expected_revision"] != commit["expected_revision"]
+    or changed["payload_hex"] == commit["payload_hex"]
+    or changed["outcome"] != "request_id_conflict"
+    or expected != {
+        "revision": commit["revision"],
+        "payload_hex": commit["payload_hex"],
+        "sha256": commit["sha256"],
+        "original_receipt": "committed",
+    }
+):
+    raise SystemExit("request-ID changed-body conflict vector is semantically inconsistent")
+print(f"{REQUEST_ID_CONFLICT_VECTOR.relative_to(ROOT)}: changed body conflicts after reopen without replacing the commit")

@@ -3069,6 +3069,30 @@
       ]
     },
     {
+      "id": "ozmafs-request-id-conflict-provider-parity",
+      "stage": 2,
+      "owner": "storage-provider",
+      "status": "in_progress",
+      "evidence": "host-tested",
+      "prerequisites": [
+        "ref-2c-windows-native-provider"
+      ],
+      "evidence_paths": [
+        "docs/test-vectors/storage-request-id-conflict-v1.json",
+        "docs/test-vectors/storage-provider-v1.md",
+        "scripts/validate-storage-vectors.py",
+        "scripts/run-storage-conformance.py",
+        "providers/test_sqlite_reference.py",
+        "core/ozmad/src/sqlite_item_store.rs",
+        "platform/windows-host/src/lib.rs",
+        "/tmp/ozmaos-storage-request-id-conflict-20261215.json"
+      ],
+      "limitations": [
+        "A shared vector commits an item, reopens the provider, retries the same owner/request ID with a changed payload, and requires request_id_conflict with unchanged head and original receipt. Core LocalItemStore, Core SQLite, Python SQLite reference, and Windows SQLite consume the vector. The storage runner passed 48 checks with one native-Windows-only group skipped; report SHA-256 6955efeb5ebdcf6f87d48967035823a33999a321b1981b32435654c5279968a5. Focused Windows GNU execution passed under Wine. Native Windows confirmation is pending.",
+        "This is provider-level development evidence. It does not exercise same-ID changed content through the signed SCM pipe, which derives request IDs from operation and payload. It does not qualify power-loss durability, full provider equivalence, or the 2C gate; qualification remains none."
+      ]
+    },
+    {
       "id": "ozmafs-core-file-entry-interruption-recovery",
       "stage": 2,
       "owner": "storage-provider",
