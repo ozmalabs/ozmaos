@@ -13,7 +13,10 @@
 mod generation;
 
 use ed25519_dalek::SigningKey;
-use generation::{GenerationIntent, PqcGenerationIntent, MAX_ARTIFACT_BYTES};
+use generation::{
+    GenerationEnvelope, GenerationIntent, GenerationTrustKey, PqcGenerationIntent,
+    MAX_ARTIFACT_BYTES,
+};
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
 
@@ -44,7 +47,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let key = decode_hex::<32>(&args.next().ok_or("missing pinned public key")?)?;
             if args.next().is_some() { return Err("too many arguments".into()); }
             let intent = GenerationIntent::read_from_path(descriptor)?;
-            let report = intent.verify_with_pinned_key(&key)?;
+            let envelope: GenerationEnvelope = intent.into();
+            let report = GenerationTrustKey::Ed25519(key).verify(&envelope)?;
             println!("verified bytes={} statement_digest={}", report.bytes, report.digest);
         }
         Some("sign-ml-dsa") => {
@@ -77,7 +81,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let public_key = decode_hex_vec(&args.next().ok_or("missing pinned ML-DSA public key")?)?;
             if args.next().is_some() { return Err("too many arguments".into()); }
             let intent = PqcGenerationIntent::read_from_path(descriptor)?;
-            let report = intent.verify_with_pinned_key(&public_key)?;
+            let envelope: GenerationEnvelope = intent.into();
+            let report = GenerationTrustKey::MlDsa65(public_key).verify(&envelope)?;
             println!("verified algorithm=ml-dsa-65-v1 bytes={} statement_digest={}", report.bytes, report.digest);
         }
         _ => return Err("usage: sign ARTIFACT ID TEST_SECRET_HEX OUT.json | verify DESCRIPTOR PINNED_PUBLIC_KEY_HEX | sign-ml-dsa ARTIFACT ID TEST_SEED_HEX OUT.json | verify-ml-dsa DESCRIPTOR PINNED_PUBLIC_KEY_HEX".into()),

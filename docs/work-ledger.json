@@ -80,14 +80,16 @@
         "/tmp/ozmaos-staged-slot-update-integration.json",
         "core/ozmad/src/bin/sign-core-generation.rs",
         "core/ozmad/Cargo.toml",
-        "docs/pqc-alignment.md"
+        "docs/pqc-alignment.md",
+        "core/ozmad/src/main.rs"
       ],
       "limitations": [
         "A development QEMU bootcount run confirms the selector uses an immutable signed artifact under EFI/Ozma/slots and a separate systemd-boot counted entry under EFI/Linux; active and trial aliases are digest-checked. A local host-side stager copies a candidate into a private development slot directory, verifies the copied bytes against the caller-pinned signed intent, publishes read-only without replacement, and returns an intent bound to the published path; four focused tests pass. This does not mount or write an EFI System Partition or update boot metadata. The post-fallback recovery guest records and reopens a synthetic signed rejection receipt against the still-pending B trial using embedded test key material; this is not trusted health appraisal. Production authority and anti-rollback are not provided; recovery selection remains manual",
         "No anti-rollback, power-loss, or production signer qualification",
         "A new 3A model selector joins the immutable slot stager to UpdateTransaction across pre-rename and post-rename-sync cuts. Reopen either permits retry when no trial committed or exposes the verified published trial after an uncertain commit; the result remains host-side metadata evidence and does not write EFI boot metadata or qualify power-loss recovery. The image-recovery runner selects the case. Runner report: /tmp/ozmaos-staged-slot-update-integration.json (SHA-256 e9d83a2e13aeec0c33831e8493908748da49974a4c6df9503809d3db8ac8f81b).",
         "Slot staging now handles interruption-stale temporary names: it uses exclusive create, skips bounded collisions and preserves stale bytes. The focused stale-name regression and all five slot-stager tests pass. This remains host-side artifact staging; it does not write ESP slots or qualify boot metadata, signer authority, or power-loss recovery.",
-        "ML-DSA-65 v2 generation envelopes are accepted and reverified by the host-side A/B metadata journal with an explicit algorithm-tagged generation trust key. Focused tests exercise initialize, trial, reopen, and commit. Boot intent loading and slot staging remain Ed25519-only; trial outcome attestations remain Ed25519; no runtime PQC-required policy or production qualification is established."
+        "ML-DSA-65 v2 generation envelopes are accepted and reverified by the host-side A/B metadata journal with an explicit algorithm-tagged generation trust key. Focused tests exercise initialize, trial, reopen, and commit. Normal boot selection and slot staging remain Ed25519-only; trial outcome attestations remain Ed25519; no runtime PQC-required policy or production qualification is established.",
+        "The optional startup generation-intent hook accepts an ML-DSA-65 v2 descriptor when OZMA_CORE_GENERATION_ALGORITHM=ml-dsa-65-v1 is selected; missing selector retains the Ed25519 v1 compatibility path. This hook verifies only the supplied descriptor and does not change normal boot selection. Slot staging and trial-outcome attestations remain Ed25519."
       ]
     },
     {

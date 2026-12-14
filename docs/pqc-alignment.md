@@ -13,6 +13,12 @@ suite byte, public-key-derived signer key ID, generation ID, and SHA-256
 artifact digest. Public keys are 1,952 bytes and signatures are 3,309 bytes.
 The Ed25519 v1 descriptor remains supported.
 
+The optional Ozmad startup generation-intent hook accepts ML-DSA v2 when
+`OZMA_CORE_GENERATION_ALGORITHM=ml-dsa-65-v1` is set, using
+`OZMA_CORE_GENERATION_PUBLIC_KEY` for the pinned public key. If the selector is
+absent, startup preserves the existing Ed25519 v1 behavior. The hook verifies
+an explicitly supplied intent; it does not control normal boot selection.
+
 The update journal can persist and reverify either generation format when
 opened with an explicit `GenerationTrustKey`. New `UpdateTrust` APIs separate
 the generation artifact signer from the trial-outcome signer. Existing APIs
@@ -26,8 +32,8 @@ suites. Local handshake tests accept a hybrid peer and reject classical-only
 and TLS 1.2-only peers. Existing constructors retain their prior TLS defaults;
 the PQC profile is not selected by runtime policy yet.
 
-This does not yet make the complete boot or update path PQC-required. Boot
-intent loading and slot staging still use the legacy Ed25519 type, and trial
+This does not yet make the complete boot or update path PQC-required. Normal
+boot selection and slot staging still use the legacy Ed25519 type, and trial
 outcome attestations remain Ed25519. Portable-app publisher signatures,
 enrollment, revocation, membership, node identity, status evidence, and several
 other trust boundaries also remain Ed25519. No production trust provisioning,
@@ -52,8 +58,9 @@ authentication controls when enabling the opt-in hybrid profile.
 
 ## Remaining increments
 
-1. Wire algorithm-tagged trust configuration into the boot intent loader and
-   slot stager; add explicit legacy policy and retained vectors.
+1. Wire algorithm-tagged trust into normal boot selection and the slot stager;
+   add explicit legacy policy and retained vectors. The optional startup intent
+   hook alone does not change boot selection.
 2. Add ML-DSA-65 trial-outcome attestations so both candidate and outcome
    authorization can use the selected trust profile.
 3. Migrate portable-app and release/catalog publisher envelopes, preserving
