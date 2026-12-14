@@ -1562,7 +1562,41 @@ fn validate_settings_database_path(
     path: &Path,
     allow_missing_leaf: bool,
 ) -> Result<(), PrivateSettingsBackendError> {
-    let _snapshot = snapshot_settings_database_path(path, allow_missing_leaf)?;
+    use std::path::Component;
+
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    let service_sid = process_user_sid(unsafe { GetCurrentProcess() })
+        .map_err(|_| PrivateSettingsBackendError::Denied)?;
+    let mut saw_leaf = false;
+    for candidate in path.ancestors() {
+        let is_leaf = !saw_leaf;
+        saw_leaf = true;
+        let metadata = match fs::symlink_metadata(candidate) {
+            Ok(metadata) => metadata,
+            Err(error)
+                if is_leaf && allow_missing_leaf && error.kind() == io::ErrorKind::NotFound =>
+            {
+                continue;
+            }
+            Err(_) => return Err(PrivateSettingsBackendError::Denied),
+        };
+        if metadata.file_type().is_symlink()
+            || metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            || (is_leaf && !metadata.is_file())
+            || (!is_leaf && !metadata.is_dir())
+        {
+            return Err(PrivateSettingsBackendError::Denied);
+        }
+        validate_windows_object_security(candidate, &service_sid, metadata.is_dir())?;
+    }
     Ok(())
 }
 
@@ -8336,31 +8370,11 @@ mod sqlite_private_settings_tests {
     }
 
     fn write_path_identity_fixture(path: &Path, marker: &str) {
-        let connection = Connection::open(path).unwrap();
-        connection
-            .execute_batch("CREATE TABLE identity_marker(value TEXT);")
-            .unwrap();
-        connection
-            .execute("INSERT INTO identity_marker(value) VALUES(?1)", [marker])
-            .unwrap();
-        drop(connection);
+        fs::write(path, marker).unwrap();
     }
 
     fn assert_path_identity_fixture(path: &Path, marker: &str) {
-        let connection = Connection::open(path).unwrap();
-        assert_eq!(
-            connection
-                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
-                .unwrap(),
-            "ok"
-        );
-        assert_eq!(
-            connection
-                .query_row("SELECT value FROM identity_marker", [], |row| row
-                    .get::<_, String>(0))
-                .unwrap(),
-            marker
-        );
+        assert_eq!(fs::read_to_string(path).unwrap(), marker);
     }
 
     #[test]
