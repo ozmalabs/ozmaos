@@ -8378,11 +8378,11 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
-    fn sqlite_preflight_rejects_trusted_state_directory_replacement() {
+    fn sqlite_preflight_rejects_trusted_database_leaf_replacement() {
         let fixture = TestDirectory::new();
         let state = fixture.path().join("state");
         let replacement = fixture.path().join("replacement");
-        let original_moved = fixture.path().join("state-original");
+        let original_moved = fixture.path().join("settings-original.sqlite");
         fs::create_dir(&state).unwrap();
         fs::create_dir(&replacement).unwrap();
         secure_test_directory(&state);
@@ -8394,23 +8394,24 @@ mod sqlite_private_settings_tests {
         write_path_identity_fixture(&replacement_database, "replacement-state");
 
         let result = pin_sqlite_database_path_with_hook(&database, false, || {
-            // The preflight handles deliberately share FILE_SHARE_DELETE, so
-            // a trusted writer can move the checked subtree before the
-            // no-delete-sharing lease is acquired.
-            fs::rename(&state, &original_moved)
-                .expect("preflight handles must allow the deterministic rename");
-            fs::rename(&replacement, &state)
-                .expect("trusted replacement directory must become current");
+            // The preflight leaf handle shares FILE_SHARE_DELETE, so a
+            // trusted writer can replace the checked database leaf before
+            // the no-delete-sharing lease is acquired. Windows disallows a
+            // parent-directory rename while a descendant is open, even when
+            // the descendant handle allows delete sharing.
+            fs::rename(&database, &original_moved)
+                .expect("preflight handle must allow deterministic leaf rename");
+            fs::rename(&replacement_database, &database)
+                .expect("trusted replacement database must become current");
         });
         assert!(matches!(result, Err(PrivateSettingsBackendError::Denied)));
-        assert_path_identity_fixture(&original_moved.join("settings.sqlite"), "original-state");
-        assert_path_identity_fixture(&state.join("settings.sqlite"), "replacement-state");
+        assert_path_identity_fixture(&original_moved, "original-state");
+        assert_path_identity_fixture(&database, "replacement-state");
 
         // Restore the original database path, then prove the successful lease
         // path still blocks renames until its no-delete-sharing handles drop.
-        let replacement_moved = fixture.path().join("replacement-current");
-        fs::rename(&state, &replacement_moved).unwrap();
-        fs::rename(&original_moved, &state).unwrap();
+        fs::rename(&database, &replacement_database).unwrap();
+        fs::rename(&original_moved, &database).unwrap();
         let (lease, existed) = pin_sqlite_database_path(&database, false).unwrap();
         assert!(existed);
         let denied_rename = fixture.path().join("state-held");
@@ -8419,11 +8420,8 @@ mod sqlite_private_settings_tests {
         drop(lease);
         fs::rename(&state, &denied_rename).unwrap();
         fs::rename(&denied_rename, &state).unwrap();
-        assert_path_identity_fixture(&state.join("settings.sqlite"), "original-state");
-        assert_path_identity_fixture(
-            &replacement_moved.join("settings.sqlite"),
-            "replacement-state",
-        );
+        assert_path_identity_fixture(&database, "original-state");
+        assert_path_identity_fixture(&replacement_database, "replacement-state");
     }
 
     #[test]
