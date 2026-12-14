@@ -628,7 +628,7 @@ def validate_file_entry_service_restart(value: Any) -> None:
         )
 
 
-def validate_file_entry_interrupted_write_recovery(value: Any, restart_case: Any = None) -> None:
+def validate_file_entry_interrupted_write_recovery(value: Any) -> None:
     owner = "windows-scm-integration-owner"
     item = "scm-entry-a"
     path = "/scm/a"
@@ -656,8 +656,6 @@ def validate_file_entry_interrupted_write_recovery(value: Any, restart_case: Any
     pids = [value.get(k) for k in ("service_pid_before_cut", "service_pid_at_cut", "service_pid_after_recovery")]
     require(all(type(pid) is int and pid > 0 for pid in pids) and len(set(pids)) == 3,
             "must prove distinct service processes before cut, at cut, and after recovery")
-    require(isinstance(restart_case, dict) and value.get("service_pid_before_cut") == restart_case.get("service_pid_after"),
-            "must continue from the prior file-entry service restart")
     require(value.get("service_stopped_after_cut") is True and value.get("exact_replay_added_no_rows") is True,
             "must prove process stop and idempotent replay")
     before = value.get("state_before")
@@ -699,15 +697,66 @@ def validate_file_entry_interrupted_write_recovery(value: Any, restart_case: Any
     require(isinstance(lookup, dict) and lookup.get("path") == path and lookup.get("item") == item and lookup.get("item_revision") == revision,
             "lookup must expose the committed item revision")
     feed_before, feed_crash, feed_retry = (value.get(k) for k in ("feed_before", "feed_after_crash", "feed_after_retry"))
-    require(isinstance(feed_before, dict) and feed_crash == feed_before and feed_retry == feed_crash,
-            "feed must remain unchanged across crash and content-only retry")
+    feed_before_entries = feed_before.get("entries") if isinstance(feed_before, dict) else None
+    feed_before_next = feed_before.get("next") if isinstance(feed_before, dict) else None
+    feed_resumed_entries = feed_crash.get("entries") if isinstance(feed_crash, dict) else None
+    require(
+        isinstance(feed_before, dict)
+        and isinstance(feed_before_entries, list)
+        and len(feed_before_entries) == 1
+        and isinstance(feed_before_entries[0], dict)
+        and feed_before_entries[0].get("path") == path
+        and feed_before_entries[0].get("item") == item
+        and isinstance(feed_before_next, dict)
+        and feed_before_next.get("owner") == owner
+        and feed_before_next.get("watermark") == feed_before.get("watermark")
+        and type(feed_before_next.get("after_sequence")) is int
+        and isinstance(feed_crash, dict)
+        and feed_crash.get("watermark") == feed_before.get("watermark")
+        and isinstance(feed_resumed_entries, list)
+        and len(feed_resumed_entries) == 1
+        and isinstance(feed_resumed_entries[0], dict)
+        and feed_resumed_entries[0].get("sequence") == feed_before_next.get("after_sequence", 0) + 1
+        and feed_resumed_entries[0].get("path") == "/scm/b"
+        and feed_resumed_entries[0].get("item") == "scm-entry-b"
+        and feed_crash.get("next") is None
+        and feed_retry == feed_crash,
+        "feed cursor must resume unchanged across the crash and content-only retry",
+    )
     snap_before, snap_crash, snap_retry = (value.get(k) for k in ("snapshot_before", "snapshot_after_crash", "snapshot_after_retry"))
-    require(isinstance(snap_before, dict) and snap_crash == snap_before and isinstance(snap_retry, dict),
-            "snapshot must survive rollback and expose retry")
+    before_entries = snap_before.get("entries") if isinstance(snap_before, dict) else None
+    before_next = snap_before.get("next") if isinstance(snap_before, dict) else None
+    crash_entries = snap_crash.get("entries") if isinstance(snap_crash, dict) else None
+    retry_entries = snap_retry.get("entries") if isinstance(snap_retry, dict) else None
+    require(
+        isinstance(snap_before, dict)
+        and isinstance(before_entries, list)
+        and len(before_entries) == 1
+        and isinstance(before_entries[0], dict)
+        and before_entries[0].get("path") == path
+        and before_entries[0].get("item") == item
+        and isinstance(before_next, dict)
+        and before_next.get("owner") == owner
+        and before_next.get("after_path") == path
+        and before_next.get("entry_sequence") == snap_before.get("entry_sequence")
+        and before_next.get("content_sequence") == snap_before.get("content_sequence")
+        and isinstance(snap_crash, dict)
+        and snap_crash.get("entry_sequence") == snap_before.get("entry_sequence")
+        and snap_crash.get("content_sequence") == snap_before.get("content_sequence")
+        and isinstance(crash_entries, list)
+        and len(crash_entries) == 1
+        and isinstance(crash_entries[0], dict)
+        and crash_entries[0].get("path") == "/scm/b"
+        and crash_entries[0].get("item") == "scm-entry-b"
+        and snap_crash.get("next") is None
+        and isinstance(snap_retry, dict)
+        and snap_retry.get("entry_sequence") == snap_before.get("entry_sequence")
+        and snap_retry.get("content_sequence", 0) > snap_before.get("content_sequence", 0),
+        "snapshot cursor must resume across rollback and the refreshed snapshot must expose retry",
+    )
     require(snap_retry.get("entry_sequence") == snap_before.get("entry_sequence") and snap_retry.get("content_sequence", 0) > snap_before.get("content_sequence", 0),
             "snapshot sequences must reflect only a content revision")
-    entries = snap_retry.get("entries")
-    require(isinstance(entries, list) and len(entries) == 1 and entries[0].get("path") == path and entries[0].get("item") == item and entries[0].get("item_revision") == revision,
+    require(isinstance(retry_entries, list) and len(retry_entries) == 1 and retry_entries[0].get("path") == path and retry_entries[0].get("item") == item and retry_entries[0].get("item_revision") == revision,
             "snapshot must show the mapped entry at the committed revision")
 
 
@@ -2324,10 +2373,7 @@ def validate(report: Any) -> None:
     )
     validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
     validate_file_entry_service_restart(cases["file_entry_service_restart"])
-    validate_file_entry_interrupted_write_recovery(
-        cases["file_entry_interrupted_write_recovery"],
-        cases["file_entry_service_restart"],
-    )
+    validate_file_entry_interrupted_write_recovery(cases["file_entry_interrupted_write_recovery"])
     validate_file_entry_cursor_authorization(
         cases["file_entry_cursor_authorization"], cases["file_entry_service_restart"]
     )

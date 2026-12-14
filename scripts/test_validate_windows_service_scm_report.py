@@ -356,8 +356,28 @@ def _crash_state(*, revision_count: int, receipt_count: int, revision_digest: st
 _crash_baseline = _crash_state(revision_count=4, receipt_count=3, revision_digest="4" * 64, head_digest="5" * 64, receipt_digest="6" * 64, head_revision=3, head_payload="7" * 64, receipt=False)
 _crash_committed = _crash_state(revision_count=5, receipt_count=4, revision_digest="8" * 64, head_digest="9" * 64, receipt_digest="a" * 64, head_revision=4, head_payload=hashlib.sha256(bytes(_crash_payload["bytes"])).hexdigest(), receipt=True)
 _crash_lookup_before = {"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3}
-_crash_feed = {"watermark": 2, "entries": [{"sequence": 1, "kind": "created", "entry_id": 4, "old_path": None, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3, "replaced_entry_id": None}], "next": None}
-_crash_snapshot_before = {"entry_sequence": 2, "content_sequence": 4, "entries": [{"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3}], "next": None}
+_crash_feed = {
+    "watermark": 2,
+    "entries": [{"sequence": 1, "kind": "created", "entry_id": 4, "old_path": None, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3, "replaced_entry_id": None}],
+    "next": {"owner": FILE_ENTRY_OWNER, "watermark": 2, "after_sequence": 1},
+}
+_crash_feed_resumed = {
+    "watermark": 2,
+    "entries": [{"sequence": 2, "kind": "created", "entry_id": 5, "old_path": None, "path": "/scm/b", "item": "scm-entry-b", "item_revision": 4, "replaced_entry_id": None}],
+    "next": None,
+}
+_crash_snapshot_before = {
+    "entry_sequence": 2,
+    "content_sequence": 4,
+    "entries": [{"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3}],
+    "next": {"owner": FILE_ENTRY_OWNER, "entry_sequence": 2, "content_sequence": 4, "after_path": "/scm/a"},
+}
+_crash_snapshot_resumed = {
+    "entry_sequence": 2,
+    "content_sequence": 4,
+    "entries": [{"entry_id": 5, "path": "/scm/b", "item": "scm-entry-b", "item_revision": 4}],
+    "next": None,
+}
 CASES["file_entry_interrupted_write_recovery"] = {
     "status": "passed", "owner": FILE_ENTRY_OWNER, "item": "scm-entry-a", "path": "/scm/a",
     "cut_point": "item_put_after_head", "request_id": _crash_request_id, "put_payload": _crash_payload,
@@ -369,8 +389,8 @@ CASES["file_entry_interrupted_write_recovery"] = {
     "state_after_retry": _crash_committed, "state_after_exact_replay": deepcopy(_crash_committed),
     "lookup_before": _crash_lookup_before, "lookup_after_crash": deepcopy(_crash_lookup_before),
     "lookup_after_retry": {**_crash_lookup_before, "item_revision": 4},
-    "feed_before": _crash_feed, "feed_after_crash": deepcopy(_crash_feed), "feed_after_retry": deepcopy(_crash_feed),
-    "snapshot_before": _crash_snapshot_before, "snapshot_after_crash": deepcopy(_crash_snapshot_before),
+    "feed_before": _crash_feed, "feed_after_crash": _crash_feed_resumed, "feed_after_retry": deepcopy(_crash_feed_resumed),
+    "snapshot_before": _crash_snapshot_before, "snapshot_after_crash": _crash_snapshot_resumed,
     "snapshot_after_retry": {"entry_sequence": 2, "content_sequence": 5, "entries": [{"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 4}], "next": None},
     "put_retry": {"request_id": _crash_request_id, "outcome": "committed", "revision": 4},
     "put_exact_replay": {"request_id": _crash_request_id, "outcome": "committed", "revision": 4},

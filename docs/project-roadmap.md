@@ -3635,7 +3635,12 @@ verifies that SQLite reopens unchanged, signed lookup/feed/snapshot reads still
 work, and exact retry commits one revision and receipt while preserving entry
 and feed state. Locally, the Windows GNU service and lifecycle targets
 compile, the scoped failpoint config test passes under Wine, 79
-report-validator tests pass, and preflight passes. Native hosted execution and
-a freshly validated SCM report are still required. This does not cover signed
-create or move routes, partial writes, physical power loss, or the full 2C
-provider matrix; keep 2C `in_progress` and qualification `none`.
+report-validator tests pass, and preflight passes. Hosted run `49390571042`
+executed the crash case, but its first strict validation rejected incorrect
+cross-case PID and paged-cursor comparisons. The validator now checks the
+three process IDs within this crash/recovery sequence and validates each feed
+and snapshot cursor page against its resumed page. The retained native report
+now passes the corrected validator locally; a fresh hosted run with the
+corrected validator is pending. This does not cover signed create or move
+routes, partial writes, physical power loss, or the full 2C provider matrix;
+keep 2C `in_progress` and qualification `none`.
