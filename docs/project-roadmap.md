@@ -1946,6 +1946,18 @@ The report validates with `failure=null` and `qualification=none`. The hosted
 Core check is still in progress; keep full 2C and physical power-loss claims
 open.
 
+The local Core provider matrix now consumes a shared OzmaFS receipt-capacity
+vector alongside the Windows SQLite provider. It checks exact replay at 4,096
+receipts; an unseen Put returns `ResourceExhausted` without a receipt and leaves
+provider state unchanged through reopen; after one fixture receipt is reclaimed,
+the same request ID commits. A Core broker selector confirms unreceipted SQLite
+quota exhaustion remains typed `ResourceExhausted`. The 38-check local storage
+runner passed with one Windows-native selector skipped, and the Windows provider
+selector passed under Wine. Report `/tmp/ozmaos-receipt-capacity.json` SHA-256
+`0e422efe75087a23fd531af9ec548207809d915315038dd6ec0f1872594ad777`. This is
+local development evidence; it does not replace the Windows SCM route or close
+the full 2C provider matrix. Keep 2C `in_progress` and qualification `none`.
+
 ### 0B and 2C execution checkpoint (2026-12-12)
 
 The status broker now has static, simulated-development, and unavailable
