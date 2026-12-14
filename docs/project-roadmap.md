@@ -3335,22 +3335,35 @@ It validates with `failure=null` and `qualification=none`. Keep 2C
 
 The simulated StatusRead source is rejected by release service configuration,
 with a release-mode service-configuration regression in the Windows CI job. The
-next focused 2C.5/2C.7 increment injects a debug-only service crash after the
-durable workload shutdown transaction stores a keeper `release_pending` row and
-before the release event is signaled. The SCM harness checks durable state at
-the cut, restart reconciliation before listener readiness, Lost Get, and exact
-Submit replay without relaunch; the existing ACE cleanup assertions are retained
-for the subsequent normal shutdown. Local GNU SCM harness compilation, the
-release configuration test, 71 report-validator tests, preflight, and diff
-checks pass. Native Windows SCM validation is pending. Keep qualification
-`none` and 2C `in_progress` until the hosted run and wider matrix pass.
+pre-signal 2C.5/2C.7 crash cut stores `release_pending` before signaling the
+keeper; its SCM case checks durable state, restart reconciliation before
+readiness, Lost Get, exact Submit replay, and final exact ACE cleanup. It passed
+hosted run `49219551784`. The new local follow-up crashes after SetEvent
+succeeds but before deleting the row and requires a separate hosted rerun. Keep
+qualification `none` and 2C `in_progress` until the new slice and wider matrix
+pass.
 
-Native run `49216653804` reached the keeper release cut but failed because the
-harness required a post-release completion trace that the intentional crash
-prevents. The revised harness now requires the Job Object's zero-member trace
+Native run `49216653804` reached the first keeper release cut but failed because
+the harness required a post-release completion trace that the intentional
+crash prevents. The revised harness requires the Job Object's zero-member trace
 before the durable pending-release marker and confirms the post-release marker
-is absent at the cut. Hosted native rerun is pending; this recovery increment
-has no passing SCM result yet.
+is absent at the cut. Hosted run `49219551784` passed native Windows SCM
+validation on Windows Server 2025 Datacenter build 26100; report SHA-256
+`e65a90f3c29da72f8451cf57c8e78ccc2cf156bca81f9966dfb8f73c7e0d00d0`,
+`failure=null`, `qualification=none`. That pass covers only the pre-signal
+cut. A second local crash slice now aborts after SetEvent succeeds but before
+outbox deletion and checks missing-event recovery before readiness. It was not
+included in run `49219551784`; a separate hosted native rerun is required. The
+overall Core run `49219551784` failed forced-kernel 2B report validation
+because the report generator retained the old Dashboard required-capability
+order and the strict validator expected an older guest-log marker, although
+each runtime smoke passed. The producer now reads capabilities from the signed
+manifest and the validator expects the current sequenced log-operation marker.
+The retained report passes local validation after those corrections, but a
+hosted rerun is required. Keep 2C `in_progress` and qualification `none`. The
+updated GNU SCM harness compiles
+in debug and release; 72 report-validator tests, formatting, ledger JSON
+validation, and diff checks pass locally.
 
 The signed-app QEMU Dashboard smoke's optional `org.ozma.log.append` grant was
 overbroad: it requested 65,536 bytes per minute while the public app manifest

@@ -528,8 +528,32 @@ CASES["keeper_release_outbox_crash"] = {
     "record_after_cut": {"desired": "running", "observation": "lost", "job_name": None},
     "release_pending_before_restart": 1,
     "release_pending_after_restart": 0,
-    "release_signal_marker": f"workload-keeper-release:signaled:name_sha256={HASH}:outbox=deleted",
+    "release_signal_marker": f"workload-keeper-release:signaled:name_sha256={HASH}:event=present:outbox=deleted",
     "release_before_listener_ready": True,
+    "lost_get_after_restart": {"observed": {"phase": "lost"}},
+    "exact_submit_replay": {"replayed": True, "workload_revision": 1},
+    "exact_replay_did_not_relaunch": True,
+}
+CASES["keeper_release_outbox_signaled_crash"] = {
+    "status": "passed",
+    "workload_id": "lifecycle-shutdown-cleanup",
+    "job_name_sha256": HASH,
+    "service_pid_before": 11,
+    "service_pid_after": 12,
+    "service_terminated_after_cut": True,
+    "event_signaled_before_cut": True,
+    "signaled_cut_marker": f"shutdown:keeper-release:signaled:name_sha256={HASH}:event=present:keeper_exited=true",
+    "pending_marker_precedes_signaled_cut": True,
+    "keeper_exit_wait_timeout_ms": 10_000,
+    "keeper_exited_before_abort": True,
+    "record_after_cut": {
+        "desired": "running", "observation": "lost", "job_name": None,
+        "outbox_state": "release_pending",
+    },
+    "release_pending_before_restart": 1,
+    "release_pending_after_restart": 0,
+    "missing_event_recovery_marker": f"workload-keeper-release:reconciled:name_sha256={HASH}:event=missing:outbox=deleted",
+    "missing_event_before_listener_ready": True,
     "lost_get_after_restart": {"observed": {"phase": "lost"}},
     "exact_submit_replay": {"replayed": True, "workload_revision": 1},
     "exact_replay_did_not_relaunch": True,
@@ -1010,6 +1034,27 @@ class WindowsServiceReportTests(unittest.TestCase):
                 value = report()
                 mutate(value["cases"]["keeper_release_outbox_crash"])
                 with self.assertRaisesRegex(ValueError, "keeper_release_outbox_crash must prove"):
+                    VALIDATOR.validate(value)
+
+    def test_rejects_invalid_keeper_release_outbox_signaled_crash_evidence(self) -> None:
+        mutations = (
+            ("event not signaled before cut", lambda case: case.__setitem__("event_signaled_before_cut", False)),
+            ("bad signaled marker", lambda case: case.__setitem__("signaled_cut_marker", "")),
+            ("pending trace follows signal", lambda case: case.__setitem__("pending_marker_precedes_signaled_cut", False)),
+            ("keeper exit not observed", lambda case: case.__setitem__("keeper_exited_before_abort", False)),
+            ("unbounded or changed wait", lambda case: case.__setitem__("keeper_exit_wait_timeout_ms", 0)),
+            ("missing durable outbox row", lambda case: case.__setitem__("release_pending_before_restart", 0)),
+            ("event did not go missing", lambda case: case.__setitem__("missing_event_recovery_marker", case["missing_event_recovery_marker"].replace("event=missing", "event=present"))),
+            ("late missing-event recovery", lambda case: case.__setitem__("missing_event_before_listener_ready", False)),
+            ("outbox remains", lambda case: case.__setitem__("release_pending_after_restart", 1)),
+            ("incorrect replay", lambda case: case["exact_submit_replay"].__setitem__("replayed", False)),
+            ("replay relaunches", lambda case: case.__setitem__("exact_replay_did_not_relaunch", False)),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"]["keeper_release_outbox_signaled_crash"])
+                with self.assertRaisesRegex(ValueError, "keeper_release_outbox_signaled_crash must prove"):
                     VALIDATOR.validate(value)
 
     def test_rejects_service_stop_without_owned_ace_readback_cleanup(self) -> None:

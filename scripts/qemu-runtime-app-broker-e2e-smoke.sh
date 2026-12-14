@@ -927,6 +927,8 @@ dashboard_cli_artifacts = {
 }
 settings_envelope = json.loads((out / c_abi_artifacts["settings_envelope"]).read_text())
 settings_manifest = json.loads(bytes(settings_envelope["manifest_bytes"]).decode("utf-8"))
+dashboard_envelope = json.loads((out / dashboard_cli_artifacts["envelope"]).read_text())
+dashboard_manifest = json.loads(bytes(dashboard_envelope["manifest_bytes"]).decode("utf-8"))
 report = {
     "report_version": 1,
     "classification": "development-only",
@@ -989,12 +991,9 @@ report = {
         "max_response_bytes": 4096,
         "missing_setting_is_optional": True,
         "signed_manifest_binding": {
-            "app_id": "org.ozma.core-dashboard-cli",
+            "app_id": dashboard_manifest["app_id"],
             "envelope_sha256": digest(out / dashboard_cli_artifacts["envelope"]),
-            "required_capabilities": [
-                "org.ozma.status.read",
-                "org.ozma.app.settings.private",
-            ],
+            "required_capabilities": dashboard_manifest["required_capabilities"],
         },
         "artifacts": {name: {"path": path, "sha256": digest(out / path)}
                       for name, path in dashboard_cli_artifacts.items()},

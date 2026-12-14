@@ -1817,15 +1817,33 @@ durable workload/outbox state, restart release before listener readiness, Lost
 Get, and exact Submit replay without a new launch. The existing exact ACE
 cleanup assertions remain in place on the final normal stop. Local Windows GNU
 SCM harness compilation, release configuration test, 71 SCM report-validator
-tests, preflight, and diff checks pass. Native SCM execution is pending; keep
-2C `in_progress` and qualification `none`.
+tests, preflight, and diff checks pass. The pre-signal cut passed hosted run
+`49219551784`; the second post-SetEvent cut described below is a separate local
+increment and still needs hosted native validation. Keep 2C `in_progress` and
+qualification `none`.
 
-Native run `49216653804` reached the new cut but failed its harness assertion:
-the test expected the post-release completion marker, which the intentional
-crash prevents. The harness now requires the Job Object's zero-member trace
-before the pending-release marker, then rejects the post-release marker at the
-cut. The native rerun is pending; no passing SCM result is claimed for this
-increment yet.
+Native run `49216653804` reached the first cut but failed its harness
+assertion because the intentional crash prevents the post-release completion
+marker. The harness now requires the Job Object's zero-member trace before the
+pending-release marker and rejects the post-release marker at the cut. Hosted
+run `49219551784` passed the native Windows SCM lifecycle on Windows Server
+2025 Datacenter build 26100; SCM report SHA-256
+`e65a90f3c29da72f8451cf57c8e78ccc2cf156bca81f9966dfb8f73c7e0d00d0`,
+`failure=null`, `qualification=none`. This run covers the pre-signal pending
+cut only. A separate follow-up now adds a second debug-only cut after SetEvent
+succeeds and before outbox deletion, proving restart treats the consumed/missing
+keeper event as complete and deletes the durable row before listener readiness.
+That follow-up was not included in the passing run and requires its own hosted
+native rerun. The overall Core run `49219551784` failed its forced-kernel 2B
+report-validation steps: each runtime smoke itself passed, but the report
+generator serialized required capabilities in the old order and the strict
+validator expected an older Dashboard guest-log marker. The producer now takes
+capabilities from the retained signed manifest, and the validator expects the
+current sequenced log-operation marker. The retained report validates locally
+after applying those two corrections, but a hosted rerun is still pending. No
+broader 2C closure or qualification is claimed. The new SCM
+harness compiles for Windows GNU in debug and release; 72 report-validator
+tests, formatting, ledger JSON validation, and diff checks pass locally.
 
 The latest signed-app QEMU report audit found the Dashboard smoke's optional
 `org.ozma.log.append` grant carried a 65,536-byte/minute total while the public

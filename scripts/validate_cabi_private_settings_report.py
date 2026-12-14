@@ -307,7 +307,7 @@ def validate(report_path: Path) -> None:
     if negative is None and not mapping_ready:
         markers.extend((
             "ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied",
-            "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed",
+            "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; sequenced log operations 44/45 passed",
         ))
         if forced_status:
             peer_log_path = bundle_file(root, "2b-status-peer-qemu.log", "peer_log")

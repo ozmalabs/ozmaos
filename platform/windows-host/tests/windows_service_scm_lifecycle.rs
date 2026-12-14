@@ -2998,7 +2998,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             .ok_or("keeper release recovery omitted runtime-start marker")?;
         let startup_trace = &startup_trace_full[startup_begin..];
         let keeper_release_marker = format!(
-            "workload-keeper-release:signaled:name_sha256={}:outbox=deleted",
+            "workload-keeper-release:signaled:name_sha256={}:event=present:outbox=deleted",
             hex(&Sha256::digest(release_job_name.as_bytes()))
         );
         let release_marker_offset =
@@ -3089,7 +3089,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let cleanup_submit = pipe_request(
             &fixture.pipe_name,
             "workload_submit",
-            cleanup_submit_payload,
+            cleanup_submit_payload.clone(),
         )?;
         if cleanup_submit["store_revision"] != 10 {
             return Err(format!(
@@ -3099,6 +3099,208 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         wait_workload_phase(
             &fixture.pipe_name,
             "lifecycle-shutdown-cleanup",
+            "running",
+            "running",
+            Duration::from_secs(30),
+        )?;
+
+        set_stage(&mut evidence, "keeper_release_signaled_crash_cut");
+        let keeper_signaled_marker_path = fixture
+            .root
+            .join("state/workload.keeper-release-signaled-crash");
+        fs::write(
+            &keeper_signaled_marker_path,
+            b"crash-after-keeper-release-signaled\n",
+        )
+        .map_err(|error| format!("arm keeper release signaled crash cut: {error}"))?;
+        let service_pid_before_signaled_cut = query_status(&fixture.service_name)
+            .map_err(|error| format!("query service PID before signaled keeper cut: {error}"))?
+            .process_id
+            .ok_or("service status omitted PID before signaled keeper cut")?;
+        run_service_cli(fixture, "stop")?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+        if keeper_signaled_marker_path.exists() {
+            return Err("keeper release signaled crash marker was not consumed".into());
+        }
+        let signaled_shutdown_full =
+            fs::read_to_string(fixture.root.join("state/workload.shutdown-trace"))
+                .map_err(|error| format!("read signaled keeper shutdown trace: {error}"))?;
+        let signaled_shutdown_start =
+            signaled_shutdown_full
+                .rfind("shutdown:begin")
+                .ok_or_else(|| {
+                    format!("missing signaled-cut shutdown begin: {signaled_shutdown_full:?}")
+                })?;
+        let signaled_shutdown_trace = &signaled_shutdown_full[signaled_shutdown_start..];
+        let signaled_job_name = signaled_shutdown_trace
+            .lines()
+            .find_map(|line| line.strip_prefix("shutdown:keeper-release:pending:name="))
+            .ok_or("signaled cut omitted pending keeper job name")?
+            .to_owned();
+        let signaled_job_hash = hex(&Sha256::digest(signaled_job_name.as_bytes()));
+        let signaled_cut_marker = format!(
+            "shutdown:keeper-release:signaled:name_sha256={signaled_job_hash}:event=present:keeper_exited=true"
+        );
+        let pending_signaled_offset = signaled_shutdown_trace
+            .find("shutdown:keeper-release:pending:name=")
+            .ok_or("signaled cut omitted durable pending trace")?;
+        let signaled_marker_offset = signaled_shutdown_trace
+            .find(&signaled_cut_marker)
+            .ok_or("signaled cut omitted successful SetEvent trace")?;
+        if pending_signaled_offset >= signaled_marker_offset
+            || signaled_shutdown_trace.contains("shutdown:keeper-release:complete:")
+            || signaled_shutdown_trace.contains("shutdown:drain:complete:groups=1")
+        {
+            return Err(format!(
+                "signaled crash cut did not occur after SetEvent and before outbox deletion: {signaled_shutdown_trace:?}"
+            ));
+        }
+        let signaled_workload_database = fixture.root.join("state/workload.sqlite");
+        let signaled_record_after_cut: Value = {
+            let connection = Connection::open_with_flags(
+                &signaled_workload_database,
+                OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .map_err(|error| format!("open journal after signaled keeper cut: {error}"))?;
+            let (job_name, observation, desired): (Option<String>, String, String) = connection
+                .query_row(
+                    "SELECT job_name,observation,desired_phase FROM workload_records WHERE workload_id='lifecycle-shutdown-cleanup'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|error| format!("read signaled-cut workload record: {error}"))?;
+            let pending: Option<String> = connection
+                .query_row(
+                    "SELECT state FROM workload_keeper_releases WHERE job_name=?1",
+                    [&signaled_job_name],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| format!("read signaled-cut release row: {error}"))?;
+            if job_name.is_some()
+                || observation != "lost"
+                || desired != "running"
+                || pending.as_deref() != Some("release_pending")
+            {
+                return Err(format!(
+                    "signaled cut did not preserve Lost/release_pending state: job={job_name:?}, observation={observation}, desired={desired}, pending={pending:?}"
+                ));
+            }
+            json!({"desired":desired,"observation":observation,"job_name":job_name,"outbox_state":pending})
+        };
+        set_stage(&mut evidence, "restart_after_keeper_release_signaled_cut");
+        run_service_cli(fixture, "start")?;
+        let service_pid_after_signaled_cut = wait_running(
+            &fixture.service_name,
+            Some(service_pid_before_signaled_cut),
+            Duration::from_secs(45),
+        )?;
+        let signaled_startup_full =
+            fs::read_to_string(fixture.root.join("state/workload.startup-trace"))
+                .map_err(|error| format!("read signaled-cut recovery startup trace: {error}"))?;
+        let signaled_startup_begin = signaled_startup_full
+            .rfind("runtime-start:begin")
+            .ok_or("signaled-cut recovery omitted runtime-start marker")?;
+        let signaled_startup_trace = &signaled_startup_full[signaled_startup_begin..];
+        let missing_event_marker = format!(
+            "workload-keeper-release:reconciled:name_sha256={signaled_job_hash}:event=missing:outbox=deleted"
+        );
+        let missing_event_offset = signaled_startup_trace
+            .find(&missing_event_marker)
+            .ok_or_else(|| format!("restart did not safely reconcile a missing keeper event: {signaled_startup_trace:?}"))?;
+        let signaled_ready_offset = signaled_startup_trace
+            .find("runtime-start:ready")
+            .ok_or("signaled-cut recovery did not reach listener readiness")?;
+        if missing_event_offset >= signaled_ready_offset {
+            return Err("listener readiness preceded missing-event outbox reconciliation".into());
+        }
+        let signaled_outbox_after_restart: u64 = Connection::open_with_flags(
+            &signaled_workload_database,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .and_then(|connection| {
+            connection.query_row("SELECT count(*) FROM workload_keeper_releases", [], |row| {
+                row.get(0)
+            })
+        })
+        .map_err(|error| format!("count outbox after signaled-cut recovery: {error}"))?;
+        if signaled_outbox_after_restart != 0 {
+            return Err(format!(
+                "signaled-cut outbox remained after recovery: {signaled_outbox_after_restart}"
+            ));
+        }
+        let signaled_lost = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-shutdown-cleanup"}),
+        )?;
+        let signaled_launch_count_before_replay = fs::read_to_string(&submit_trace_path)
+            .map_err(|error| format!("read launch trace before signaled-cut replay: {error}"))?
+            .lines()
+            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .count();
+        let signaled_replay = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            cleanup_submit_payload.clone(),
+        )?;
+        let signaled_launch_count_after_replay = fs::read_to_string(&submit_trace_path)
+            .map_err(|error| format!("read launch trace after signaled-cut replay: {error}"))?
+            .lines()
+            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .count();
+        if signaled_lost["observed"]["phase"] != "lost"
+            || signaled_replay["replayed"] != true
+            || signaled_replay["workload_revision"] != cleanup_submit["workload_revision"]
+            || signaled_launch_count_after_replay != signaled_launch_count_before_replay
+        {
+            return Err(format!(
+                "signaled-cut recovery changed workload state or replay: get={signaled_lost}; replay={signaled_replay}"
+            ));
+        }
+        evidence.cases.insert(
+            "keeper_release_outbox_signaled_crash".into(),
+            json!({
+                "status":"passed",
+                "workload_id":"lifecycle-shutdown-cleanup",
+                "job_name_sha256":signaled_job_hash,
+                "service_pid_before":service_pid_before_signaled_cut,
+                "service_pid_after":service_pid_after_signaled_cut,
+                "service_terminated_after_cut":true,
+                "event_signaled_before_cut":true,
+                "signaled_cut_marker":signaled_cut_marker,
+                "pending_marker_precedes_signaled_cut":pending_signaled_offset < signaled_marker_offset,
+                "keeper_exit_wait_timeout_ms":10000,
+                "keeper_exited_before_abort":true,
+                "record_after_cut":signaled_record_after_cut,
+                "release_pending_before_restart":1,
+                "release_pending_after_restart":signaled_outbox_after_restart,
+                "missing_event_recovery_marker":missing_event_marker,
+                "missing_event_before_listener_ready":true,
+                "lost_get_after_restart":signaled_lost,
+                "exact_submit_replay":signaled_replay,
+                "exact_replay_did_not_relaunch":signaled_launch_count_after_replay == signaled_launch_count_before_replay
+            }),
+        );
+
+        let final_cleanup_submit = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            json!({
+                "workload_id":"lifecycle-shutdown-final-cleanup",
+                "expected_store_revision":10,
+                "backend":"native_process",
+                "artifact_digest":fixture.artifact_sha256
+            }),
+        )?;
+        if final_cleanup_submit["store_revision"] != 11 {
+            return Err(format!(
+                "unexpected final cleanup Submit receipt: {final_cleanup_submit}"
+            ));
+        }
+        wait_workload_phase(
+            &fixture.pipe_name,
+            "lifecycle-shutdown-final-cleanup",
             "running",
             "running",
             Duration::from_secs(30),

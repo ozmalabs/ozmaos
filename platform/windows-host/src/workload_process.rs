@@ -4337,7 +4337,7 @@ fn recover_named_workload_jobs(
         }
         transaction.commit().map_err(map_journal_sqlite_error)?;
     }
-    drain_keeper_release_outbox(connection)?;
+    drain_keeper_release_outbox(connection, None)?;
     recovered.push(format!(
         "startup:workload-jobs:drained:count={drained_count}"
     ));
@@ -4453,7 +4453,10 @@ fn insert_keeper_preparing_intent(
     transaction.commit().map_err(map_journal_sqlite_error)
 }
 
-fn drain_keeper_release_outbox(connection: &mut Connection) -> Result<(), BrokerFault> {
+fn drain_keeper_release_outbox(
+    connection: &mut Connection,
+    keeper_process: Option<HANDLE>,
+) -> Result<(), BrokerFault> {
     let mut statement = connection
         .prepare("SELECT job_name FROM workload_keeper_releases WHERE state='release_pending' ORDER BY job_name")
         .map_err(map_journal_sqlite_error)?;
@@ -4469,7 +4472,13 @@ fn drain_keeper_release_outbox(connection: &mut Connection) -> Result<(), Broker
     for name in names {
         validate_workload_job_name(&name)?;
         maybe_crash_after_keeper_release_pending(connection, &name)?;
-        signal_named_keeper_release(&name)?;
+        let event_present = signal_named_keeper_release(&name)?;
+        maybe_crash_after_keeper_release_signaled(
+            connection,
+            &name,
+            event_present,
+            keeper_process,
+        )?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_journal_sqlite_error)?;
@@ -4490,12 +4499,16 @@ fn drain_keeper_release_outbox(connection: &mut Connection) -> Result<(), Broker
                     .iter()
                     .map(|byte| format!("{byte:02x}"))
                     .collect::<String>();
-                append_ace_journal_startup_trace(
-                    Path::new(&database_path),
-                    &format!(
-                        "workload-keeper-release:signaled:name_sha256={name_sha256}:outbox=deleted"
-                    ),
-                );
+                let release_trace = if event_present {
+                    format!(
+                        "workload-keeper-release:signaled:name_sha256={name_sha256}:event=present:outbox=deleted"
+                    )
+                } else {
+                    format!(
+                        "workload-keeper-release:reconciled:name_sha256={name_sha256}:event=missing:outbox=deleted"
+                    )
+                };
+                append_ace_journal_startup_trace(Path::new(&database_path), &release_trace);
             }
         }
     }
@@ -4505,6 +4518,7 @@ fn drain_keeper_release_outbox(connection: &mut Connection) -> Result<(), Broker
 fn persist_keeper_release_after_drain(
     connection: &mut Connection,
     job_name: &str,
+    keeper_process: Option<HANDLE>,
 ) -> Result<(), BrokerFault> {
     validate_workload_job_name(job_name)?;
     let transaction = connection
@@ -4518,7 +4532,7 @@ fn persist_keeper_release_after_drain(
         .map_err(map_journal_sqlite_error)?;
     enqueue_keeper_release(&transaction, job_name)?;
     transaction.commit().map_err(map_journal_sqlite_error)?;
-    drain_keeper_release_outbox(connection)
+    drain_keeper_release_outbox(connection, keeper_process)
 }
 
 fn verify_recovered_job_security(job: HANDLE, root: &TrustedLaunchRoot) -> Result<(), BrokerFault> {
@@ -5305,7 +5319,11 @@ impl WindowsWorkloadProcessManager {
     fn release_drained_group_keeper(&self, group: &ProcessGroup) -> Result<(), BrokerFault> {
         if let Some(journal) = &self.journal {
             let mut connection = journal.lock().map_err(|_| BrokerFault::Unavailable)?;
-            persist_keeper_release_after_drain(&mut connection, &group.job_name)
+            persist_keeper_release_after_drain(
+                &mut connection,
+                &group.job_name,
+                group._keeper.as_ref().map(|keeper| keeper._process.0),
+            )
         } else if let Some(keeper) = group._keeper.as_ref() {
             keeper.release()
         } else {
@@ -5886,10 +5904,76 @@ fn maybe_crash_after_keeper_release_pending(
     std::process::abort();
 }
 
+#[cfg(debug_assertions)]
+fn maybe_crash_after_keeper_release_signaled(
+    connection: &Connection,
+    job_name: &str,
+    event_present: bool,
+    keeper_process: Option<HANDLE>,
+) -> Result<(), BrokerFault> {
+    let database_path: String = connection
+        .query_row("PRAGMA database_list", [], |row| row.get(2))
+        .map_err(map_journal_sqlite_error)?;
+    if database_path.is_empty() {
+        return Ok(());
+    }
+    let database_path = PathBuf::from(database_path);
+    let marker_path = database_path.with_extension("keeper-release-signaled-crash");
+    let marker = match std::fs::read(&marker_path) {
+        Ok(marker) => marker,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(BrokerFault::Unavailable),
+    };
+    if marker != b"crash-after-keeper-release-signaled\n" || !event_present {
+        return Err(BrokerFault::Unavailable);
+    }
+    let keeper_process = keeper_process.ok_or(BrokerFault::Unavailable)?;
+    match unsafe { WaitForSingleObject(keeper_process, 10_000) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => return Err(BrokerFault::Unavailable),
+        _ => return Err(last_error()),
+    }
+    let job_hash = Sha256::digest(job_name.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    {
+        use std::io::Write;
+        let trace_path = database_path.with_extension("shutdown-trace");
+        let mut trace = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(trace_path)
+            .map_err(|_| BrokerFault::Unavailable)?;
+        writeln!(trace, "shutdown:keeper-release:pending:name={job_name}")
+            .and_then(|()| {
+                writeln!(
+                    trace,
+                    "shutdown:keeper-release:signaled:name_sha256={job_hash}:event=present:keeper_exited=true"
+                )
+            })
+            .and_then(|()| trace.sync_all())
+            .map_err(|_| BrokerFault::Unavailable)?;
+    }
+    std::fs::remove_file(&marker_path).map_err(|_| BrokerFault::Unavailable)?;
+    eprintln!("diagnostic crash cut=keeper-release-signaled");
+    std::process::abort();
+}
+
 #[cfg(not(debug_assertions))]
 fn maybe_crash_after_keeper_release_pending(
     _connection: &Connection,
     _job_name: &str,
+) -> Result<(), BrokerFault> {
+    Ok(())
+}
+
+#[cfg(not(debug_assertions))]
+fn maybe_crash_after_keeper_release_signaled(
+    _connection: &Connection,
+    _job_name: &str,
+    _event_present: bool,
+    _keeper_process: Option<HANDLE>,
 ) -> Result<(), BrokerFault> {
     Ok(())
 }
@@ -5952,7 +6036,7 @@ fn commit_durable_stop(
     )
     .map_err(|_| BrokerFault::Uncertain)?;
     tx.commit().map_err(|_| BrokerFault::Uncertain)?;
-    drain_keeper_release_outbox(connection)?;
+    drain_keeper_release_outbox(connection, None)?;
     Ok(StopCommit { response })
 }
 
@@ -6857,7 +6941,7 @@ impl Drop for PreparingJobIntent {
             [&self.job_name],
         );
         if transaction.commit().is_ok() {
-            let _ = drain_keeper_release_outbox(&mut connection);
+            let _ = drain_keeper_release_outbox(&mut connection, None);
         }
     }
 }
@@ -7607,7 +7691,7 @@ fn create_keeper_release_event(
     Ok((event_name, event))
 }
 
-fn signal_named_keeper_release(job_name: &str) -> Result<(), BrokerFault> {
+fn signal_named_keeper_release(job_name: &str) -> Result<bool, BrokerFault> {
     let event_name = keeper_release_event_name(job_name);
     let wide = event_name.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr()) };
@@ -7616,7 +7700,7 @@ fn signal_named_keeper_release(job_name: &str) -> Result<(), BrokerFault> {
         if error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND {
             // Older records may predate keepers; absence of the event means
             // there is no helper process retaining this object.
-            return Ok(());
+            return Ok(false);
         }
         return Err(map_win32_error(error));
     }
@@ -7624,7 +7708,7 @@ fn signal_named_keeper_release(job_name: &str) -> Result<(), BrokerFault> {
     if unsafe { SetEvent(event.0) } == 0 {
         return Err(last_error());
     }
-    Ok(())
+    Ok(true)
 }
 
 fn duplicate_inheritable_handle(
@@ -14032,7 +14116,7 @@ mod tests {
             .unwrap();
         enqueue_keeper_release(&transaction, &name).unwrap();
         transaction.commit().unwrap();
-        drain_keeper_release_outbox(&mut connection).unwrap();
+        drain_keeper_release_outbox(&mut connection, None).unwrap();
 
         let remaining: i64 = connection
             .query_row(

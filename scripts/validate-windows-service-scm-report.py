@@ -28,6 +28,7 @@ REQUIRED_CASES = {
     "sqlite_sidecar_path_acl",
     "workload_resource_limits",
     "keeper_release_outbox_crash",
+    "keeper_release_outbox_signaled_crash",
     "workload_overlap_lifecycle",
     "workload_recovery_lost_stop",
     "restart_and_durable_replay",
@@ -1288,7 +1289,7 @@ def validate(report: Any) -> None:
         or type(keeper_cut.get("release_pending_after_restart")) is not int
         or keeper_cut["release_pending_after_restart"] != 0
         or keeper_cut.get("release_signal_marker")
-        != f"workload-keeper-release:signaled:name_sha256={keeper_cut.get('job_name_sha256')}:outbox=deleted"
+        != f"workload-keeper-release:signaled:name_sha256={keeper_cut.get('job_name_sha256')}:event=present:outbox=deleted"
         or keeper_cut.get("release_before_listener_ready") is not True
         or not isinstance(lost_observed, dict)
         or lost_observed.get("phase") != "lost"
@@ -1299,6 +1300,43 @@ def validate(report: Any) -> None:
         or keeper_cut.get("exact_replay_did_not_relaunch") is not True
     ):
         raise ValueError("keeper_release_outbox_crash must prove a drained durable release_pending row, service crash, outbox recovery before readiness, Lost Get, and non-launching exact replay")
+    signaled_cut = cases["keeper_release_outbox_signaled_crash"]
+    signaled_get = signaled_cut.get("lost_get_after_restart") if isinstance(signaled_cut, dict) else None
+    signaled_observed = signaled_get.get("observed") if isinstance(signaled_get, dict) else None
+    signaled_replay = signaled_cut.get("exact_submit_replay") if isinstance(signaled_cut, dict) else None
+    if (
+        not isinstance(signaled_cut, dict)
+        or signaled_cut.get("status") != "passed"
+        or signaled_cut.get("workload_id") != "lifecycle-shutdown-cleanup"
+        or not isinstance(signaled_cut.get("job_name_sha256"), str)
+        or not SHA256_RE.fullmatch(signaled_cut["job_name_sha256"])
+        or any(type(signaled_cut.get(field)) is not int or signaled_cut[field] <= 0 for field in ("service_pid_before", "service_pid_after"))
+        or signaled_cut["service_pid_before"] == signaled_cut["service_pid_after"]
+        or signaled_cut.get("service_terminated_after_cut") is not True
+        or signaled_cut.get("event_signaled_before_cut") is not True
+        or signaled_cut.get("signaled_cut_marker")
+        != f"shutdown:keeper-release:signaled:name_sha256={signaled_cut.get('job_name_sha256')}:event=present:keeper_exited=true"
+        or signaled_cut.get("pending_marker_precedes_signaled_cut") is not True
+        or signaled_cut.get("keeper_exit_wait_timeout_ms") != 10_000
+        or signaled_cut.get("keeper_exited_before_abort") is not True
+        or signaled_cut.get("record_after_cut")
+        != {"desired":"running", "observation":"lost", "job_name":None, "outbox_state":"release_pending"}
+        or type(signaled_cut.get("release_pending_before_restart")) is not int
+        or signaled_cut["release_pending_before_restart"] != 1
+        or type(signaled_cut.get("release_pending_after_restart")) is not int
+        or signaled_cut["release_pending_after_restart"] != 0
+        or signaled_cut.get("missing_event_recovery_marker")
+        != f"workload-keeper-release:reconciled:name_sha256={signaled_cut.get('job_name_sha256')}:event=missing:outbox=deleted"
+        or signaled_cut.get("missing_event_before_listener_ready") is not True
+        or not isinstance(signaled_observed, dict)
+        or signaled_observed.get("phase") != "lost"
+        or not isinstance(signaled_replay, dict)
+        or signaled_replay.get("replayed") is not True
+        or type(signaled_replay.get("workload_revision")) is not int
+        or signaled_replay.get("workload_revision") != 1
+        or signaled_cut.get("exact_replay_did_not_relaunch") is not True
+    ):
+        raise ValueError("keeper_release_outbox_signaled_crash must prove SetEvent before the crash, durable pending state, safe missing-event reconciliation before readiness, Lost Get, and non-launching exact replay")
     logs_case = cases["pipe_windows_logs"]
     if (
         not isinstance(logs_case, dict)

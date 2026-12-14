@@ -127,7 +127,7 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
         guest_log.write_text(
             "ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed\n"
             "ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied\n"
-            "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed\n",
+            "ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; sequenced log operations 44/45 passed\n",
             encoding="utf-8",
         )
         report = {
