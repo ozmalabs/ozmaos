@@ -65,6 +65,13 @@ production trust and kernel-path qualification remain open. Run `scripts/preflig
 push and the full `scripts/check.sh` before declaring a gate passed. All other
 unfinished ledger entries are `ready` or `blocked`, not active work.
 
+The new [OzmaDS integration and rollout plan](ozmads-implementation-plan.md)
+is planned work and does not supersede this 2C scope freeze. Its D0–D13 order
+is internal to that track; D0 remains inactive until 2C closes or roadmap
+steering explicitly pauses 2C and updates the ledger. When activated, follow
+D0's compatibility inventory, independent baseline runs, approved subset,
+owners, reference hosts, and numerical budgets before contract implementation.
+
 Hosted run `48875592364` on `3735c3d` completed successfully. Its forced-kernel
 runtime, signed-app positive and denial cases through mapping READY-to-StatusRead,
 settings/OzmaFS route, admitted-workload step, and evidence uploads all passed.
@@ -1847,25 +1854,34 @@ trusted-writer WAL/SHM pre-acquisition identity race, other Windows editions,
 and physical power-loss durability remain open. Keep 2C `in_progress` and
 qualification `none`.
 
-The next local 2C increment should close the SQLite WAL/SHM sidecar identity
-race before SQLite acquires those paths. Add a deterministic native Windows
-replacement race proving initialization either retains the exact file
-identities SQLite uses or fails closed without deleting recoverable data by
-path. Reopen the database and verify committed data and integrity after each
-outcome. Coordinate the race within path preflight and handle acquisition; do
-not claim protection against arbitrary mutation before service startup when
-there is no previously observed sidecar identity. Preserve sidecars on
-uncertain cleanup and keep qualification `none`.
-
-The first local sidecar identity-race regression now runs a concurrent renamer
+The local sidecar identity-race regression now runs a concurrent renamer
 while SQLite opens the database, requires both held WAL/SHM objects to remain
 unreplaceable, compares the resolved sidecar file IDs with the lease handles,
 then checkpoints, closes, reopens, and checks database integrity and committed
-value. It passes under Wine in four focused runs. Native Windows validation is
-pending; Wine does not establish Windows sharing or SCM semantics. This test
-covers replacement after sidecar handles are acquired and before SQLite's
-name-based opens; replacement before the service acquires any identity remains
-outside this guarantee.
+value. It passes under Wine in four focused runs. Native run `49186365858` on
+`dacd401` also passed the native standard-user Windows host-boundary suite
+containing this test, service configuration, the full SCM lifecycle, and its
+report validator on Windows Server 2025 Datacenter build 26100. The retained
+SCM report SHA-256 is
+`38cf22af7cb1c90d49bc0b79e28aaace8f0ec90f80488fb4f4ecb291dce85f3c`; it records
+`failure=null` and `qualification=none` and is retained in the
+`ozmaos-windows-service-scm-lifecycle` artifact. The test covers replacement
+after sidecar handles are acquired and before SQLite's name-based opens;
+replacement before the service acquires any identity remains outside this
+guarantee. The full 2C matrix and physical power-loss durability remain open.
+Continue the active 2C gate against the remaining provider and SCM acceptance
+cases in the [portable Core delivery plan](portable-core-delivery.md); do not
+infer that one Windows Server result closes the full matrix. Keep qualification
+`none`.
+
+The next 2C.6 increment adds a deterministic failure cut after the WAL handle
+is acquired but before SHM acquisition. The regression checks that failed
+acquisition preserves the WAL bytes and both sidecar identities, then reopens
+the database and verifies integrity and the committed value. Windows GNU test
+compilation and the focused Wine selector pass; native Windows validation is
+pending. This injects the failure return path and does not simulate an OS
+sharing denial. It does not establish physical power-loss durability; keep
+qualification `none`.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
 

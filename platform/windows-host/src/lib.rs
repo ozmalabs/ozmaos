@@ -1308,12 +1308,32 @@ fn pin_sqlite_database_sidecars(
     path: &Path,
     database_existed: bool,
 ) -> Result<Vec<File>, PrivateSettingsBackendError> {
+    pin_sqlite_database_sidecars_with(path, database_existed, |_| false)
+}
+
+#[cfg(test)]
+fn pin_sqlite_database_sidecars_with_failure_after(
+    path: &Path,
+    database_existed: bool,
+    fail_after: usize,
+) -> Result<Vec<File>, PrivateSettingsBackendError> {
+    pin_sqlite_database_sidecars_with(path, database_existed, |acquired| acquired == fail_after)
+}
+
+fn pin_sqlite_database_sidecars_with(
+    path: &Path,
+    database_existed: bool,
+    should_fail: impl Fn(usize) -> bool,
+) -> Result<Vec<File>, PrivateSettingsBackendError> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     let mut handles = Vec::with_capacity(2);
     for suffix in ["-wal", "-shm"] {
+        if should_fail(handles.len()) {
+            return Err(PrivateSettingsBackendError::Denied);
+        }
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
         let sidecar_path = PathBuf::from(sidecar);
@@ -8093,6 +8113,92 @@ mod sqlite_private_settings_tests {
                     .get::<_, String>(0))
                 .unwrap(),
             "preserved"
+        );
+        drop(reopened);
+        drop(reopened_lease);
+    }
+
+    #[test]
+    fn sqlite_failed_second_sidecar_acquisition_preserves_wal_for_reopen() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("sidecar-failed-acquisition.sqlite");
+        let (lease, existed) = pin_sqlite_database_path(&database, true).unwrap();
+        assert!(!existed);
+
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; \
+                 CREATE TABLE sidecar_recovery(value TEXT); \
+                 INSERT INTO sidecar_recovery(value) VALUES('recoverable');",
+            )
+            .unwrap();
+        let wal = PathBuf::from(format!("{}-wal", database.display()));
+        let shm = PathBuf::from(format!("{}-shm", database.display()));
+        let before = fs::read(&wal).unwrap();
+        assert!(
+            !before.is_empty(),
+            "expected a populated WAL before acquisition"
+        );
+        assert!(shm.is_file());
+        let sharing = windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+            | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+        let wal_identity = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(sharing)
+            .open(&wal)
+            .unwrap();
+        let shm_identity = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(sharing)
+            .open(&shm)
+            .unwrap();
+
+        // Inject failure after the WAL handle is acquired but before the SHM
+        // name is opened. Production follows the same cleanup path: dropping
+        // the local handle vector, without deleting either sidecar by name.
+        assert!(matches!(
+            pin_sqlite_database_sidecars_with_failure_after(&database, true, 1),
+            Err(PrivateSettingsBackendError::Denied)
+        ));
+        assert_eq!(fs::read(&wal).unwrap(), before);
+        assert!(wal.is_file());
+        assert!(shm.is_file());
+        let wal_after = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(sharing)
+            .open(&wal)
+            .unwrap();
+        let shm_after = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(sharing)
+            .open(&shm)
+            .unwrap();
+        assert!(same_windows_file_object(&wal_identity, &wal_after));
+        assert!(same_windows_file_object(&shm_identity, &shm_after));
+
+        drop(connection);
+        drop(lease);
+        let (reopened_lease, reopened_existed) =
+            pin_sqlite_database_path(&database, false).unwrap();
+        assert!(reopened_existed);
+        let reopened = Connection::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            reopened
+                .query_row("SELECT value FROM sidecar_recovery", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "recoverable"
         );
         drop(reopened);
         drop(reopened_lease);
