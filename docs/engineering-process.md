@@ -253,3 +253,15 @@ script used the shared target and 67 seconds in run `49270927368` afterward, a
 `49270927368` completed the full QEMU job and workflow successfully; its
 admitted-workload report records QEMU 10.2.1, `result=passed`, and
 `qualification=none`.
+
+Follow-up run `49278479793` on `549b629` passed the full Rust Core workflow.
+The same admitted-workload step then took 14 seconds, down from 67 seconds in
+run `49270927368` (53 seconds, or 79%, shorter in this one comparison). The
+retained report SHA-256 is
+`a394b19bb5f4465d754503a1d2a7b1d9f45acbb8def533fe029f1d384bd592f6` and records
+QEMU 10.2.1, `result=passed`, and `qualification=none`. Its phase timings were
+1 second for Cargo build, 1 for base initramfs, 1 for signing/catalog setup, 1
+and 2 for positive/negative guest setup, and 4 seconds for each QEMU run. The
+guest now powers off after emitting its success marker, while the two isolated
+boots remain. This is a single hosted comparison, not a stable budget; details
+are in the `ozmaos-runtime-admitted-workload-development-evidence` artifact.

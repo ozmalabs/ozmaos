@@ -3431,8 +3431,17 @@ seconds for the negative phase, against the existing 30-second per-boot
 deadline. Its local report is
 `/tmp/ozmaos-admitted-workload-rtt-local-warm/runtime-admitted-workload-e2e-report.json`
 (SHA-256 `9d5401c4cfbff44a6d729a26c12fc0fc2ad33565eaf6d8ee6e0e00f48cb43442`).
-This demonstrates local guest shutdown and reports phase timing; it is not a
-hosted before/after RTT comparison. Hosted workflow validation is pending.
+Hosted run `49278479793` on `549b629` passed the full Rust Core workflow. Its
+admitted-workload QEMU step took 14 seconds, down from 67 seconds in run
+`49270927368` after Cargo-target reuse—53 seconds (79%) shorter in this single
+comparison. The uploaded report SHA-256 is
+`a394b19bb5f4465d754503a1d2a7b1d9f45acbb8def533fe029f1d384bd592f6`; QEMU
+10.2.1 reports `result=passed` and `qualification=none`. Phase seconds were
+Cargo build 1, base initramfs build 1, signing/setup 1, positive initramfs
+setup 1, positive QEMU 4, negative initramfs setup 2, and negative QEMU 4.
+The report is in the `ozmaos-runtime-admitted-workload-development-evidence`
+artifact for run `49278479793`. This one comparison does not establish a
+stable RTT budget; keep both fresh boots and separate guest state.
 
 The Windows SQLite preflight race fixture now replaces the database leaf;
 Windows rejects renaming a parent directory while an open descendant exists.
