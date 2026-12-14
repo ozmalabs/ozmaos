@@ -67,7 +67,7 @@ $OmissionPipe = "\\.\pipe\ozmaos-dashboard-optional-omission-$([guid]::NewGuid()
 $OmissionOutput = @(& $AuthenticatedBroker $OmissionPipe $Dashboard $OmittedManifest $SettingsFile $DashboardSha256 '--optional-omission' 2>&1)
 if ($LASTEXITCODE -ne 0 -or
     -not (($OmissionOutput -join "`n").Contains('host_capability=org.ozma.log.append mapped=false result=denied-before-launch'))) {
-  throw 'Omitted optional capability still mapped to its host capability'
+  throw "Optional omission probe failed (exit=$LASTEXITCODE; output=$($OmissionOutput -join ' | '))"
 }
 
 $Server = Start-Process -FilePath $AuthenticatedBroker -ArgumentList @(

@@ -92,6 +92,7 @@ static int required_capabilities_supported(const char *json) {
         int supported =
             (length == strlen("org.ozma.status.read") && strncmp(begin, "org.ozma.status.read", length) == 0) ||
             (length == strlen("org.ozma.app.settings.private") && strncmp(begin, "org.ozma.app.settings.private", length) == 0) ||
+            (length == strlen("org.ozma.fs.read") && strncmp(begin, "org.ozma.fs.read", length) == 0) ||
             (length == strlen("org.ozma.log.append") && strncmp(begin, "org.ozma.log.append", length) == 0);
         if (!supported) return 0;
         p = end + 1;
