@@ -54,6 +54,35 @@ class SelectorCountTests(unittest.TestCase):
             self.assertIn(selector, source)
         self.assertIn('"docs/test-vectors/file-entry-change-capacity-v1.json"', source)
 
+    def test_runner_registers_file_entry_row_capacity_consumers_and_hashes_vector(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        for selector in (
+            "file_entry_capacity_matches_shared_vector_without_partial_state",
+            "sqlite_file_entry_capacity_matches_shared_vector_without_partial_state",
+            "windows_file_entry_capacity_matches_shared_vector_without_partial_state",
+        ):
+            self.assertIn(selector, source)
+        self.assertIn('"docs/test-vectors/file-entry-capacity-v1.json"', source)
+
+    def test_file_entry_capacity_vector_rejects_semantic_mutations(self):
+        vector_path = Path(__file__).parents[1] / "docs/test-vectors/file-entry-capacity-v1.json"
+        vector = json.loads(vector_path.read_text(encoding="utf-8"))
+        for mutate in (
+            lambda v: v.__setitem__("global_entry_capacity", 4),
+            lambda v: v["owner_capacity_denial"].__setitem__("outcome", "committed"),
+            lambda v: v["global_capacity_denial"].__setitem__("owner", v["owner_capacity_denial"]["owner"]),
+            lambda v: v["global_capacity_denial"].__setitem__("path", v["global_fill_entry"]["path"]),
+            lambda v: v["owner_capacity_denial"].__setitem__("path", "relative-owner-denial"),
+            lambda v: v["global_fill_entry"].__setitem__("path", "relative-fill"),
+            lambda v: v["global_capacity_denial"].__setitem__("path", "relative-global-denial"),
+            lambda v: v["final_state"].__setitem__("entry_count", 4),
+            lambda v: v.__setitem__("denial_state_unchanged_through_reopen", False),
+        ):
+            candidate = copy.deepcopy(vector)
+            mutate(candidate)
+            with self.assertRaises(ValueError):
+                VECTOR_VALIDATOR.validate_file_entry_capacity(candidate)
+
     def test_file_entry_change_capacity_vector_rejects_semantic_mutations(self):
         vector_path = Path(__file__).parents[1] / "docs/test-vectors/file-entry-change-capacity-v1.json"
         vector = json.loads(vector_path.read_text(encoding="utf-8"))

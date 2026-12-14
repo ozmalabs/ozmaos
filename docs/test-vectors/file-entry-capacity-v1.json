@@ -1,0 +1,50 @@
+{
+  "vector_version": 1,
+  "per_owner_entry_capacity": 3,
+  "global_entry_capacity": 5,
+  "per_owner_change_capacity": 8,
+  "global_change_capacity": 8,
+  "items": [
+    { "owner": "entry-owner-a", "item": "entry-item-a", "payload_hex": "7061796c6f61642d61" },
+    { "owner": "entry-owner-b", "item": "entry-item-b", "payload_hex": "7061796c6f61642d62" }
+  ],
+  "accepted_entries": [
+    { "owner": "entry-owner-a", "path": "/docs/a1", "item": "entry-item-a" },
+    { "owner": "entry-owner-a", "path": "/docs/a2", "item": "entry-item-a" },
+    { "owner": "entry-owner-a", "path": "/docs/a3", "item": "entry-item-a" },
+    { "owner": "entry-owner-b", "path": "/docs/b1", "item": "entry-item-b" }
+  ],
+  "owner_capacity_denial": {
+    "owner": "entry-owner-a",
+    "path": "/docs/a4",
+    "item": "entry-item-a",
+    "outcome": "quota_exceeded"
+  },
+  "global_fill_entry": {
+    "owner": "entry-owner-b",
+    "path": "/docs/b2",
+    "item": "entry-item-b"
+  },
+  "global_capacity_denial": {
+    "owner": "entry-owner-b",
+    "path": "/docs/b3",
+    "item": "entry-item-b",
+    "outcome": "quota_exceeded"
+  },
+  "final_state": {
+    "revision_count": 2,
+    "head_count": 2,
+    "receipt_count": 2,
+    "entry_count": 5,
+    "change_count": 5,
+    "owner_a_paths": ["/docs/a1", "/docs/a2", "/docs/a3"],
+    "owner_b_paths": ["/docs/b1", "/docs/b2"],
+    "owner_a_sequences": [1, 2, 3],
+    "owner_b_sequences": [1, 2],
+    "item_payloads": [
+      { "owner": "entry-owner-a", "item": "entry-item-a", "revision": 1, "payload_hex": "7061796c6f61642d61" },
+      { "owner": "entry-owner-b", "item": "entry-item-b", "revision": 1, "payload_hex": "7061796c6f61642d62" }
+    ]
+  },
+  "denial_state_unchanged_through_reopen": true
+}

@@ -12,6 +12,7 @@ VECTOR = ROOT / "docs/test-vectors/storage-provider-v1.json"
 CAPACITY_VECTOR = ROOT / "docs/test-vectors/ozmafs-receipt-capacity-v1.json"
 BYTE_CAPACITY_VECTOR = ROOT / "docs/test-vectors/ozmafs-byte-capacity-v1.json"
 FILE_ENTRY_CHANGE_CAPACITY_VECTOR = ROOT / "docs/test-vectors/file-entry-change-capacity-v1.json"
+FILE_ENTRY_CAPACITY_VECTOR = ROOT / "docs/test-vectors/file-entry-capacity-v1.json"
 
 
 def validate_file_entry_change_capacity(value: dict[str, object]) -> None:
@@ -117,6 +118,155 @@ def validate_file_entry_change_capacity(value: dict[str, object]) -> None:
     }
     if final != expected_final or value.get("denial_state_unchanged_through_reopen") is not True:
         raise ValueError("final feed state or denial reopen invariant mismatch")
+
+
+def validate_file_entry_capacity(value: dict[str, object]) -> None:
+    expected = {
+        "vector_version", "per_owner_entry_capacity", "global_entry_capacity",
+        "per_owner_change_capacity", "global_change_capacity", "items",
+        "accepted_entries", "owner_capacity_denial", "global_fill_entry",
+        "global_capacity_denial", "final_state", "denial_state_unchanged_through_reopen",
+    }
+    if set(value) != expected or value.get("vector_version") != 1:
+        raise ValueError("file-entry capacity vector has unexpected fields or version")
+    owner_limit = value.get("per_owner_entry_capacity")
+    global_limit = value.get("global_entry_capacity")
+    owner_change_limit = value.get("per_owner_change_capacity")
+    global_change_limit = value.get("global_change_capacity")
+    limits = (owner_limit, global_limit, owner_change_limit, global_change_limit)
+    if any(not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 for limit in limits):
+        raise ValueError("entry and change capacities must be positive integers")
+    if global_limit <= owner_limit:
+        raise ValueError("global entry capacity must leave room beyond one owner's capacity")
+
+    items = value.get("items")
+    accepted = value.get("accepted_entries")
+    if not isinstance(items, list) or not isinstance(accepted, list) or not items or not accepted:
+        raise ValueError("items and accepted entries must be non-empty arrays")
+    item_state: dict[str, dict[str, str]] = {}
+    for item in items:
+        if not isinstance(item, dict) or set(item) != {"owner", "item", "payload_hex"}:
+            raise ValueError("invalid file-entry capacity item")
+        owner, key, payload = item.get("owner"), item.get("item"), item.get("payload_hex")
+        if not all(isinstance(field, str) and field for field in (owner, key, payload)):
+            raise ValueError("item owner, ID, and payload must be non-empty strings")
+        if key in item_state:
+            raise ValueError("file-entry capacity item IDs must be unique")
+        try:
+            bytes.fromhex(payload)
+        except ValueError as error:
+            raise ValueError("invalid file-entry capacity payload hex") from error
+        item_state[key] = {"owner": owner, "payload_hex": payload}
+
+    owner_counts: dict[str, int] = {}
+    paths: dict[str, list[str]] = {}
+    for entry in accepted:
+        if not isinstance(entry, dict) or set(entry) != {"owner", "path", "item"}:
+            raise ValueError("invalid accepted file entry")
+        owner, path, key = entry.get("owner"), entry.get("path"), entry.get("item")
+        if not all(isinstance(field, str) and field for field in (owner, path, key)):
+            raise ValueError("accepted entry owner, path, and item must be non-empty strings")
+        if item_state.get(key, {}).get("owner") != owner:
+            raise ValueError("accepted entry must reference an item owned by the same owner")
+        if not path.startswith("/") or path in paths.setdefault(owner, []):
+            raise ValueError("accepted entry paths must be unique canonical logical paths")
+        paths[owner].append(path)
+        owner_counts[owner] = owner_counts.get(owner, 0) + 1
+    if len(accepted) >= global_limit or any(count > owner_limit for count in owner_counts.values()):
+        raise ValueError("accepted entries must leave global capacity and stay within owner capacity")
+    if len(owner_counts) != 2 or len(item_state) != 2:
+        raise ValueError("vector must cover exactly two owners and their items")
+
+    owner_denial = value.get("owner_capacity_denial")
+    global_fill = value.get("global_fill_entry")
+    global_denial = value.get("global_capacity_denial")
+    if not isinstance(owner_denial, dict) or set(owner_denial) != {"owner", "path", "item", "outcome"}:
+        raise ValueError("invalid owner capacity denial")
+    if owner_denial.get("outcome") != "quota_exceeded":
+        raise ValueError("owner entry-capacity denial must be quota_exceeded")
+    owner, path, key = owner_denial["owner"], owner_denial["path"], owner_denial["item"]
+    if not all(isinstance(field, str) and field for field in (owner, path, key)):
+        raise ValueError("owner denial identifiers must be non-empty strings")
+    if (
+        item_state.get(key, {}).get("owner") != owner
+        or not path.startswith("/")
+        or path in paths.get(owner, [])
+    ):
+        raise ValueError("owner denial must add a unique path for an owner's existing item")
+    if owner_counts.get(owner) != owner_limit:
+        raise ValueError("owner denial must reach exactly the per-owner entry limit")
+    if len(accepted) >= global_limit:
+        raise ValueError("owner denial must be tested while global entry capacity remains")
+
+    if not isinstance(global_fill, dict) or set(global_fill) != {"owner", "path", "item"}:
+        raise ValueError("invalid global capacity fill entry")
+    fill_owner, fill_path, fill_item = global_fill["owner"], global_fill["path"], global_fill["item"]
+    if not all(isinstance(field, str) and field for field in (fill_owner, fill_path, fill_item)):
+        raise ValueError("global fill identifiers must be non-empty strings")
+    if (
+        item_state.get(fill_item, {}).get("owner") != fill_owner
+        or not fill_path.startswith("/")
+        or fill_path in paths.get(fill_owner, [])
+    ):
+        raise ValueError("global fill must add a unique path for its owner's existing item")
+    if owner_counts.get(fill_owner, 0) >= owner_limit:
+        raise ValueError("global fill must have owner entry-capacity headroom")
+    final_owner_counts = dict(owner_counts)
+    final_owner_counts[fill_owner] = final_owner_counts.get(fill_owner, 0) + 1
+    final_paths = {owner: list(owner_paths) for owner, owner_paths in paths.items()}
+    final_paths.setdefault(fill_owner, []).append(fill_path)
+    if len(accepted) + 1 != global_limit:
+        raise ValueError("global fill must reach the exact global entry capacity")
+
+    if not isinstance(global_denial, dict) or set(global_denial) != {"owner", "path", "item", "outcome"}:
+        raise ValueError("invalid global capacity denial")
+    global_owner, global_path, global_item = (
+        global_denial["owner"], global_denial["path"], global_denial["item"]
+    )
+    if not all(isinstance(field, str) and field for field in (global_owner, global_path, global_item)):
+        raise ValueError("global denial identifiers must be non-empty strings")
+    if global_denial.get("outcome") != "quota_exceeded":
+        raise ValueError("global entry-capacity denial must be quota_exceeded")
+    if item_state.get(global_item, {}).get("owner") != global_owner or not global_path.startswith("/"):
+        raise ValueError("global denial must reference an item belonging to its owner")
+    if global_path in final_paths.get(global_owner, []):
+        raise ValueError("global denial path must be absent after the accepted fill")
+    if final_owner_counts.get(global_owner, 0) >= owner_limit:
+        raise ValueError("global denial must leave per-owner entry capacity available")
+    if owner == global_owner:
+        raise ValueError("owner and global denial cases must use different owners")
+
+    changes_by_owner = dict(final_owner_counts)
+    if sum(changes_by_owner.values()) >= global_change_limit or any(
+        count >= owner_change_limit for count in changes_by_owner.values()
+    ):
+        raise ValueError("file-entry changes must remain below their separate change-feed limits")
+    owners = sorted(owner_counts)
+    item_payloads = [
+        {
+            "owner": item_owner,
+            "item": item_key,
+            "revision": 1,
+            "payload_hex": item_data["payload_hex"],
+        }
+        for item_key, item_data in sorted(item_state.items(), key=lambda pair: pair[1]["owner"])
+        for item_owner in [item_data["owner"]]
+    ]
+    final = value.get("final_state")
+    expected_final = {
+        "revision_count": len(item_state),
+        "head_count": len(item_state),
+        "receipt_count": len(item_state),
+        "entry_count": global_limit,
+        "change_count": global_limit,
+        "owner_a_paths": final_paths[owners[0]],
+        "owner_b_paths": final_paths[owners[1]],
+        "owner_a_sequences": list(range(1, final_owner_counts[owners[0]] + 1)),
+        "owner_b_sequences": list(range(1, final_owner_counts[owners[1]] + 1)),
+        "item_payloads": item_payloads,
+    }
+    if final != expected_final or value.get("denial_state_unchanged_through_reopen") is not True:
+        raise ValueError("final file-entry capacity state or reopen invariant mismatch")
 
 
 def validate_byte_capacity(value: dict[str, object]) -> None:
@@ -252,6 +402,11 @@ try:
     validate_file_entry_change_capacity(change_capacity_value)
 except (ValueError, TypeError) as error:
     raise SystemExit(f"{FILE_ENTRY_CHANGE_CAPACITY_VECTOR.relative_to(ROOT)}: {error}") from error
+entry_capacity_value = json.loads(FILE_ENTRY_CAPACITY_VECTOR.read_text(encoding="utf-8"))
+try:
+    validate_file_entry_capacity(entry_capacity_value)
+except (ValueError, TypeError) as error:
+    raise SystemExit(f"{FILE_ENTRY_CAPACITY_VECTOR.relative_to(ROOT)}: {error}") from error
 value = json.loads(VECTOR.read_text(encoding="utf-8"))
 if set(value) != {"vector_version", "process_reopen_before_replay", "scope", "initial", "put", "replay", "stale_put"}:
     raise SystemExit(f"{VECTOR.relative_to(ROOT)}: unexpected fields")
@@ -302,3 +457,4 @@ print(f"{VECTOR.relative_to(ROOT)}: initial, CAS, replay, conflict, and digests 
 print(f"{CAPACITY_VECTOR.relative_to(ROOT)}: exact replay, denial, reopen, reclaim, and retry valid")
 print(f"{BYTE_CAPACITY_VECTOR.relative_to(ROOT)}: exact logical capacity, terminal receipt, and reopen replay valid")
 print(f"{FILE_ENTRY_CHANGE_CAPACITY_VECTOR.relative_to(ROOT)}: per-owner/global feed capacity and non-mutating denials valid")
+print(f"{FILE_ENTRY_CAPACITY_VECTOR.relative_to(ROOT)}: per-owner/global entry capacity and non-mutating denials valid")

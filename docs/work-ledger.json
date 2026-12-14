@@ -2948,7 +2948,7 @@
       "stage": 2,
       "owner": "storage-provider",
       "status": "in_progress",
-      "evidence": "model-tested",
+      "evidence": "native-host-tested",
       "prerequisites": [
         "ozmafs-logical-byte-capacity-parity"
       ],
@@ -2965,7 +2965,32 @@
         "/tmp/ozmaos-file-entry-change-capacity.json"
       ],
       "limitations": [
-        "The shared small-limit vector independently exercises per-owner denial with global headroom and global denial with owner headroom. Core LocalItemStore, Core SQLite, and Windows SQLite compare complete revisions (including payload bytes), heads, file entries, and change-feed records at each denial and after reopen. The vector validator rejects semantic mutations. `python3 scripts/run-storage-conformance.py --report /tmp/ozmaos-file-entry-change-capacity.json` passed 44 checks with one Windows-native-only group skipped; report SHA-256 94c7125648114f86433fc2f544c9387e01801d2b547737b2a939781a9fa4be61. Core focused selectors passed 2/2 and the Windows GNU selector passed under Wine 1/1. Wine is development-only; native Windows confirmation for this selector remains pending. This does not exercise the signed SCM route, interrupted file-entry writes, physical power-loss durability, full provider equivalence, or qualification. Keep 2C in_progress and qualification none."
+        "The shared small-limit vector independently exercises per-owner denial with global headroom and global denial with owner headroom. Core LocalItemStore, Core SQLite, and Windows SQLite compare complete revisions (including payload bytes), heads, file entries, and change-feed records at each denial and after reopen. The vector validator rejects semantic mutations. `python3 scripts/run-storage-conformance.py --report /tmp/ozmaos-file-entry-change-capacity.json` passed 44 checks with one Windows-native-only group skipped; report SHA-256 94c7125648114f86433fc2f544c9387e01801d2b547737b2a939781a9fa4be61. Core focused selectors passed 2/2 and the Windows GNU selector passed under Wine 1/1. Wine is development-only. Hosted Windows run 49323206737 records the native Windows change-feed selector passing, within a 212 passed / 5 ignored host suite and 4 passed SCM lifecycle cases; this is native development evidence, not qualification. This does not exercise the signed SCM route, interrupted file-entry writes, physical power-loss durability, full provider equivalence, or qualification. Keep 2C in_progress and qualification none."
+      ]
+    },
+    {
+      "id": "ozmafs-file-entry-row-capacity-parity",
+      "stage": 2,
+      "owner": "storage-provider",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "ozmafs-file-entry-change-capacity-parity"
+      ],
+      "evidence_paths": [
+        "docs/ozmafs.md",
+        "docs/test-vectors/file-entry-capacity-v1.json",
+        "docs/storage-conformance-runner.md",
+        "scripts/validate-storage-vectors.py",
+        "scripts/run-storage-conformance.py",
+        "scripts/test_run_storage_conformance.py",
+        "core/ozmad/src/ozmafs.rs",
+        "core/ozmad/src/sqlite_item_store.rs",
+        "platform/windows-host/src/lib.rs",
+        "/tmp/ozmaos-file-entry-row-capacity.json"
+      ],
+      "limitations": [
+        "The shared vector uses per-owner/global row limits 3/5 and independent change-feed limits 8/8. It proves per-owner denial with global headroom, fills the final global row using a different owner with owner headroom, and then proves global denial without mutating provider state. The vector validator checks canonical logical paths and rejects semantic mutations. The shared storage runner passed 46 checks with one Windows-native-only group skipped; report /tmp/ozmaos-file-entry-row-capacity.json SHA-256 8d8f80ee5a31d579fb0b4bdc1b39314e95004f3a1e5571cfcd653cbf4384d4f6. Core focused selectors passed 2/2 and the Windows GNU selector passed under Wine 1/1. Native Windows execution remains pending, as do signed SCM route coverage, interrupted file-entry writes, physical power-loss durability, full provider equivalence, and qualification. Keep 2C in_progress and qualification none."
       ]
     }
   ]

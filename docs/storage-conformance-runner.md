@@ -51,6 +51,10 @@ vectors, plus sequenced-log append behavior:
     owner and denies with owner headroom. Each denial compares complete
     revision, head, entry, and change rows before and after, including after
     provider reopen.
+16. Consume `file-entry-capacity-v1.json` in Core LocalItemStore, Core SQLite,
+    and Windows SQLite. It fills the 3/5 owner/global row limits independently
+    of 8/8 change-feed limits and checks unchanged full state at each denial
+    and after reopen.
 
 The runner rejects a successful test command if its output shows that the
 selector matched zero tests. Pass `--report PATH` to write a JSON report with
@@ -148,11 +152,25 @@ matrix; qualification remains `none`.
 
 The `file-entry-change-capacity-v1.json` vector uses 3 per-owner and 5 global
 changes to prove each capacity independently. Core LocalItemStore and SQLite
-selectors run on this host; the Windows SQLite selector is registered for the
-native Windows host test suite and may be run locally under Wine. Wine results
-are development-only. Native Windows confirmation remains pending; these
+selectors run on this host; the Windows GNU selector also runs under Wine,
+which is development-only. Hosted Windows run 49323206737 records the native
+change-feed capacity selector passing in a host suite with 212 passed and 5
+ignored tests and 4 passed SCM lifecycle cases. This adds native development
+evidence for the change-feed selector; qualification remains `none`. These
 selectors do not exercise the signed SCM route, interrupted writes, physical
 durability, full provider equivalence, or qualification.
+
+Hosted Windows run 49323206737 records the native change-feed capacity
+selector passing in a host suite with 212 passed and 5 ignored tests and 4
+passed SCM lifecycle cases. This adds native development evidence for the
+change-feed selector; qualification remains `none`.
+
+The `file-entry-capacity-v1.json` vector also sets the row caps to 3 entries
+per owner and 5 globally, with both change-feed caps set to 8. It independently
+proves owner-row denial while global row capacity remains and global-row
+denial while the affected owner has room. Core LocalItemStore, Core SQLite,
+and Windows SQLite compare complete provider state at each denial and after
+reopen. Windows native execution remains pending; Wine is development-only.
 
 The `sequenced-log-provider-v1.json` vector compares append/head, commit,
 latest exact replay, stale/future/mismatched conflicts, and unchanged records

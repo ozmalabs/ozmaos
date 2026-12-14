@@ -62,9 +62,18 @@ SQLite, and Windows SQLite. It attempts the owner denial with global headroom,
 fills the final global slot for a second owner, and attempts the global denial
 with owner headroom. Each denial preserves full revision, head, entry, item,
 and feed state through reopen. The Core selectors and Windows GNU selector
-under Wine passed locally; native Windows confirmation remains pending. This
-is a bounded provider slice and does not close the full 2C matrix or durability
-gates.
+under Wine passed locally. Hosted Windows run `49323206737` also passed the
+native change-feed selector within a 212-passed/5-ignored host suite; this is
+development evidence, not qualification. This bounded provider slice does not
+close the full 2C matrix or durability gates.
+
+The separate `file-entry-capacity-v1.json` vector tests the 16,384 per-owner
+and global entry-row limits independently with test limits 3/5 and change-feed
+limits 8/8. Core LocalItemStore, Core SQLite, and Windows SQLite compare full
+revision, head, receipt, payload, entry, and feed state at both denials and
+after reopen. Local conformance passed 46 checks with one native-Windows-only
+group skipped; native Windows confirmation for this row-capacity selector is
+pending. Keep the full 2C matrix and durability gates open.
 
 The native SCM file-entry authorization case now also changes the content
 revision of an already mapped item through the signed pipe route. It captures

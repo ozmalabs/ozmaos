@@ -429,6 +429,14 @@ Core SQLite, and Windows SQLite compare revisions, heads, entry rows, and feed
 records across both denials and provider reopen. The vector uses small test
 limits; production contracts remain 65,536 changes per owner and total.
 
+The separate `file-entry-capacity-v1.json` vector sets row capacity to 3
+entries per owner and 5 globally while setting change-feed capacity to 8 per
+owner and globally. It proves owner-row denial with global headroom and global
+row denial for another owner that still has owner headroom. Core LocalItemStore,
+Core SQLite, and Windows SQLite compare complete revisions, heads, receipts,
+file entries, and change-feed records at each denial and after reopen.
+Production row limits remain 16,384 per owner and globally.
+
 Entry mutations are persisted atomically with their owner-local metadata change
 feed. Feed events bind the resulting path and stable entry identity to the item
 revision current at that mutation. Entry lookup follows later content updates

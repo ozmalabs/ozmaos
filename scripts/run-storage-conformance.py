@@ -177,6 +177,16 @@ def main() -> int:
             "cargo",
         ),
         (
+            "Core LocalItemStore enforces shared file-entry row capacity vector",
+            ["cargo", "test", "-p", "ozmad", "--lib", "file_entry_capacity_matches_shared_vector_without_partial_state"],
+            "cargo",
+        ),
+        (
+            "Core SQLite provider enforces shared file-entry row capacity vector",
+            ["cargo", "test", "-p", "ozmad", "--features", "sqlite-provider", "--lib", "sqlite_file_entry_capacity_matches_shared_vector_without_partial_state"],
+            "cargo",
+        ),
+        (
             "Core file-backed settings provider matches shared vector across reopen",
             [
                 "cargo",
@@ -412,6 +422,7 @@ def main() -> int:
             ("Windows SQLite OzmaFS provider enforces shared receipt capacity vector", "windows_ozmafs_receipt_capacity_matches_shared_vector_and_retries_after_reclaim"),
             ("Windows SQLite OzmaFS provider enforces shared logical byte capacity vector", "windows_ozmafs_logical_byte_capacity_matches_shared_vector_after_reopen"),
             ("Windows SQLite provider enforces shared file-entry change feed capacity vector", "windows_file_entry_change_capacity_matches_shared_vector_without_partial_state"),
+            ("Windows SQLite provider enforces shared file-entry row capacity vector", "windows_file_entry_capacity_matches_shared_vector_without_partial_state"),
         ):
             checks.append((
                 label,
@@ -453,7 +464,7 @@ def main() -> int:
         )
     if os.name != "nt":
         records.append({
-            "label": "Windows memory/SQLite sequenced-log, receipt, byte, and file-entry change capacity shared-vector selectors",
+            "label": "Windows memory/SQLite sequenced-log, receipt, byte, file-entry change, and row capacity shared-vector selectors",
             "result": "skipped",
             "reason": "these native Windows providers are executed by the Windows host test suite",
         })
@@ -488,6 +499,9 @@ def main() -> int:
             ).hexdigest(),
             "docs/test-vectors/file-entry-change-capacity-v1.json": hashlib.sha256(
                 (ROOT / "docs/test-vectors/file-entry-change-capacity-v1.json").read_bytes()
+            ).hexdigest(),
+            "docs/test-vectors/file-entry-capacity-v1.json": hashlib.sha256(
+                (ROOT / "docs/test-vectors/file-entry-capacity-v1.json").read_bytes()
             ).hexdigest(),
             "providers/sqlite_reference.py": hashlib.sha256(
                 (ROOT / "providers/sqlite_reference.py").read_bytes()

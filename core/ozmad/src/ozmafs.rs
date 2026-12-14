@@ -253,6 +253,8 @@ pub struct LocalItemStore {
     root: PathBuf,
     state: Persisted,
     logical_payload_limit: u64,
+    file_entry_owner_limit: usize,
+    file_entry_global_limit: usize,
     file_entry_change_owner_limit: usize,
     file_entry_change_global_limit: usize,
     _lock: File,
@@ -326,6 +328,8 @@ impl LocalItemStore {
             root: root.to_path_buf(),
             state,
             logical_payload_limit: MAX_STORE_BYTES,
+            file_entry_owner_limit: MAX_FILE_ENTRIES_PER_OWNER,
+            file_entry_global_limit: MAX_FILE_ENTRIES_TOTAL,
             file_entry_change_owner_limit: MAX_FILE_ENTRY_CHANGES_PER_OWNER,
             file_entry_change_global_limit: MAX_FILE_ENTRY_CHANGES_TOTAL,
             _lock: lock,
@@ -710,8 +714,8 @@ impl LocalItemStore {
             .filter(|entry| entry.owner == owner)
             .count();
         if existing.is_none()
-            && (owner_entry_count >= MAX_FILE_ENTRIES_PER_OWNER
-                || self.state.file_entries.len() >= MAX_FILE_ENTRIES_TOTAL)
+            && (owner_entry_count >= self.file_entry_owner_limit
+                || self.state.file_entries.len() >= self.file_entry_global_limit)
         {
             return Err(StoreError::QuotaExceeded);
         }
@@ -3490,6 +3494,147 @@ mod tests {
             assert_eq!(
                 sequences,
                 vector["final_state"][if owner == "change-owner-a" {
+                    "owner_a_sequences"
+                } else {
+                    "owner_b_sequences"
+                }]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|sequence| sequence.as_u64().unwrap())
+                .collect::<Vec<_>>()
+            );
+        }
+        drop(store);
+        let reopened = open_item_store_retry(&root).unwrap();
+        assert_eq!(snapshot(&reopened), before_global_denial);
+        assert_eq!(
+            reopened.state.file_entries.len(),
+            vector["final_state"]["entry_count"].as_u64().unwrap() as usize
+        );
+        assert_eq!(
+            reopened.state.file_entry_changes.len(),
+            vector["final_state"]["change_count"].as_u64().unwrap() as usize
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_entry_capacity_matches_shared_vector_without_partial_state() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/file-entry-capacity-v1.json"
+        ))
+        .unwrap();
+        let root = temp_store();
+        let mut store = open_item_store_retry(&root).unwrap();
+        store.file_entry_owner_limit =
+            vector["per_owner_entry_capacity"].as_u64().unwrap() as usize;
+        store.file_entry_global_limit = vector["global_entry_capacity"].as_u64().unwrap() as usize;
+        store.file_entry_change_owner_limit =
+            vector["per_owner_change_capacity"].as_u64().unwrap() as usize;
+        store.file_entry_change_global_limit =
+            vector["global_change_capacity"].as_u64().unwrap() as usize;
+        let decode = |hex: &str| {
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        for item in vector["items"].as_array().unwrap() {
+            let owner = item["owner"].as_str().unwrap();
+            let key = item["item"].as_str().unwrap();
+            store
+                .put(
+                    owner,
+                    key,
+                    &format!("seed-{owner}"),
+                    0,
+                    &decode(item["payload_hex"].as_str().unwrap()),
+                )
+                .unwrap();
+        }
+        for entry in vector["accepted_entries"].as_array().unwrap() {
+            store
+                .create_file_entry(
+                    entry["owner"].as_str().unwrap(),
+                    entry["path"].as_str().unwrap(),
+                    entry["item"].as_str().unwrap(),
+                    false,
+                )
+                .unwrap();
+        }
+        let snapshot = |store: &LocalItemStore| {
+            (
+                serde_json::to_vec(&store.state).unwrap(),
+                store
+                    .get("entry-owner-a", "entry-item-a", None)
+                    .unwrap()
+                    .bytes,
+                store
+                    .get("entry-owner-b", "entry-item-b", None)
+                    .unwrap()
+                    .bytes,
+            )
+        };
+        let before_owner_denial = snapshot(&store);
+        let denial = &vector["owner_capacity_denial"];
+        assert_eq!(
+            store.create_file_entry(
+                denial["owner"].as_str().unwrap(),
+                denial["path"].as_str().unwrap(),
+                denial["item"].as_str().unwrap(),
+                false
+            ),
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(snapshot(&store), before_owner_denial);
+        let fill = &vector["global_fill_entry"];
+        store
+            .create_file_entry(
+                fill["owner"].as_str().unwrap(),
+                fill["path"].as_str().unwrap(),
+                fill["item"].as_str().unwrap(),
+                false,
+            )
+            .unwrap();
+        let before_global_denial = snapshot(&store);
+        let denial = &vector["global_capacity_denial"];
+        assert_eq!(
+            store.create_file_entry(
+                denial["owner"].as_str().unwrap(),
+                denial["path"].as_str().unwrap(),
+                denial["item"].as_str().unwrap(),
+                false
+            ),
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(snapshot(&store), before_global_denial);
+        for owner in ["entry-owner-a", "entry-owner-b"] {
+            let feed = store.file_entry_feed(owner, None, 8).unwrap();
+            let paths: Vec<_> = feed
+                .entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect();
+            let sequences: Vec<_> = feed.entries.iter().map(|entry| entry.sequence).collect();
+            assert_eq!(
+                paths,
+                vector["final_state"][if owner == "entry-owner-a" {
+                    "owner_a_paths"
+                } else {
+                    "owner_b_paths"
+                }]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|path| path.as_str().unwrap())
+                .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                sequences,
+                vector["final_state"][if owner == "entry-owner-a" {
                     "owner_a_sequences"
                 } else {
                     "owner_b_sequences"

@@ -3777,6 +3777,309 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn windows_file_entry_capacity_matches_shared_vector_without_partial_state() {
+        let vector: Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/file-entry-capacity-v1.json"
+        ))
+        .unwrap();
+        let directory = TestDirectory::new();
+        let database = directory.path().join("file-entry-capacity-vector.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        provider.file_entry_owner_limit = vector["per_owner_entry_capacity"].as_u64().unwrap();
+        provider.file_entry_global_limit = vector["global_entry_capacity"].as_u64().unwrap();
+        provider.file_entry_change_owner_limit =
+            vector["per_owner_change_capacity"].as_u64().unwrap();
+        provider.file_entry_change_global_limit =
+            vector["global_change_capacity"].as_u64().unwrap();
+        let decode = |hex: &str| {
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        for item in vector["items"].as_array().unwrap() {
+            provider
+                .put(
+                    item["owner"].as_str().unwrap(),
+                    item["item"].as_str().unwrap(),
+                    &format!("seed-{}", item["owner"].as_str().unwrap()),
+                    0,
+                    &decode(item["payload_hex"].as_str().unwrap()),
+                )
+                .unwrap();
+        }
+        {
+            let connection = provider.connection.lock().unwrap();
+            connection.execute_batch("PRAGMA query_only=OFF;").unwrap();
+            for entry in vector["accepted_entries"].as_array().unwrap() {
+                let owner = entry["owner"].as_str().unwrap();
+                let path = entry["path"].as_str().unwrap();
+                let item = entry["item"].as_str().unwrap();
+                let revision: u64 = connection
+                    .query_row(
+                        "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
+                        params![owner, item],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                connection
+                    .execute(
+                        "INSERT INTO file_entries(owner,path,item) VALUES(?1,?2,?3)",
+                        params![owner, path, item],
+                    )
+                    .unwrap();
+                let entry_id = connection.last_insert_rowid() as u64;
+                let sequence: u64 = connection
+                    .query_row(
+                        "SELECT COALESCE(MAX(sequence),0)+1 FROM file_entry_changes WHERE owner=?1",
+                        [owner],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                connection.execute(
+                    "INSERT INTO file_entry_changes(owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id) VALUES(?1,?2,'created',?3,NULL,?4,?5,?6,NULL)",
+                    params![owner, sequence, entry_id, path, item, revision],
+                ).unwrap();
+            }
+            connection.execute_batch("PRAGMA query_only=ON;").unwrap();
+        }
+        let state = |provider: &SqliteFileEntryReadProvider| {
+            let connection = provider.connection.lock().unwrap();
+            let revisions = {
+                let mut q = connection.prepare("SELECT revision,owner,item,digest,hex(payload) FROM revisions ORDER BY revision").unwrap();
+                q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, u64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            };
+            let heads = {
+                let mut q = connection
+                    .prepare("SELECT owner,item,revision FROM heads ORDER BY owner,item")
+                    .unwrap();
+                q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u64>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            };
+            let receipts = {
+                let mut q = connection.prepare("SELECT owner,request_id,item,expected_revision,digest,hex(payload),payload_bytes,result_revision,current_revision,outcome FROM receipts ORDER BY owner,request_id").unwrap();
+                q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, u64>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, u64>(6)?,
+                        r.get::<_, Option<u64>>(7)?,
+                        r.get::<_, Option<u64>>(8)?,
+                        r.get::<_, String>(9)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            };
+            let entries = {
+                let mut q = connection
+                    .prepare(
+                        "SELECT entry_id,owner,path,item FROM file_entries ORDER BY owner,path",
+                    )
+                    .unwrap();
+                q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, u64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            };
+            let changes = {
+                let mut q = connection.prepare("SELECT owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id FROM file_entry_changes ORDER BY owner,sequence").unwrap();
+                q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, u64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, u64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, u64>(7)?,
+                        r.get::<_, Option<u64>>(8)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            };
+            serde_json::json!({"revisions":revisions,"heads":heads,"receipts":receipts,"entries":entries,"changes":changes})
+        };
+        let before_owner_denial = state(&provider);
+        assert_eq!(before_owner_denial["entries"].as_array().unwrap().len(), 4);
+        let owner_denial_payloads = vector["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                provider
+                    .get(
+                        item["owner"].as_str().unwrap(),
+                        item["item"].as_str().unwrap(),
+                        None,
+                    )
+                    .unwrap()
+                    .bytes
+            })
+            .collect::<Vec<_>>();
+        let denial = &vector["owner_capacity_denial"];
+        assert_eq!(
+            provider.seed_file_entry(
+                denial["owner"].as_str().unwrap(),
+                denial["path"].as_str().unwrap(),
+                denial["item"].as_str().unwrap(),
+                b"denied"
+            ),
+            Err(PipeBrokerFault::ResourceExhausted)
+        );
+        assert_eq!(state(&provider), before_owner_denial);
+        assert_eq!(
+            vector["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| provider
+                    .get(
+                        item["owner"].as_str().unwrap(),
+                        item["item"].as_str().unwrap(),
+                        None
+                    )
+                    .unwrap()
+                    .bytes)
+                .collect::<Vec<_>>(),
+            owner_denial_payloads
+        );
+        let fill = &vector["global_fill_entry"];
+        provider
+            .seed_file_entry(
+                fill["owner"].as_str().unwrap(),
+                fill["path"].as_str().unwrap(),
+                fill["item"].as_str().unwrap(),
+                b"entry-payload",
+            )
+            .unwrap();
+        let before_global_denial = state(&provider);
+        let global_denial_payloads = vector["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                provider
+                    .get(
+                        item["owner"].as_str().unwrap(),
+                        item["item"].as_str().unwrap(),
+                        None,
+                    )
+                    .unwrap()
+                    .bytes
+            })
+            .collect::<Vec<_>>();
+        let denial = &vector["global_capacity_denial"];
+        assert_eq!(
+            provider.seed_file_entry(
+                denial["owner"].as_str().unwrap(),
+                denial["path"].as_str().unwrap(),
+                denial["item"].as_str().unwrap(),
+                b"denied"
+            ),
+            Err(PipeBrokerFault::ResourceExhausted)
+        );
+        assert_eq!(state(&provider), before_global_denial);
+        assert_eq!(
+            vector["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| provider
+                    .get(
+                        item["owner"].as_str().unwrap(),
+                        item["item"].as_str().unwrap(),
+                        None
+                    )
+                    .unwrap()
+                    .bytes)
+                .collect::<Vec<_>>(),
+            global_denial_payloads
+        );
+        for owner in ["entry-owner-a", "entry-owner-b"] {
+            let feed = FileEntryReadProvider::feed(&mut provider, owner, None, 8).unwrap();
+            let paths: Vec<_> = feed
+                .entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect();
+            let sequences: Vec<_> = feed.entries.iter().map(|entry| entry.sequence).collect();
+            let suffix = if owner == "entry-owner-a" { "a" } else { "b" };
+            assert_eq!(
+                paths,
+                vector["final_state"][format!("owner_{suffix}_paths")]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|path| path.as_str().unwrap())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                sequences,
+                vector["final_state"][format!("owner_{suffix}_sequences")]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|sequence| sequence.as_u64().unwrap())
+                    .collect::<Vec<_>>()
+            );
+        }
+        drop(provider);
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert_eq!(state(&reopened), before_global_denial);
+        assert_eq!(
+            FileEntryReadProvider::feed(&mut reopened, "entry-owner-a", None, 8)
+                .unwrap()
+                .entries
+                .len(),
+            3
+        );
+        assert_eq!(
+            FileEntryReadProvider::feed(&mut reopened, "entry-owner-b", None, 8)
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+    }
+
+    #[test]
     fn file_entry_capacity_rejects_write_without_partial_rows_after_reopen() {
         let directory = TestDirectory::new();
         let database = directory.path().join("file-entry-capacity.sqlite");
@@ -10264,6 +10567,8 @@ pub struct SqliteFileEntryReadProvider {
     database_path: Option<Arc<std::path::PathBuf>>,
     _path_lease: Option<Arc<SqliteDatabasePathLease>>,
     logical_payload_limit: u64,
+    file_entry_owner_limit: u64,
+    file_entry_global_limit: u64,
     file_entry_change_owner_limit: u64,
     file_entry_change_global_limit: u64,
 }
@@ -10492,6 +10797,8 @@ impl SqliteFileEntryReadProvider {
             database_path: database_path.map(Arc::new),
             _path_lease: path_lease,
             logical_payload_limit: WINDOWS_OZMAFS_MAX_STORE_BYTES,
+            file_entry_owner_limit: WINDOWS_OZMAFS_MAX_FILE_ENTRIES,
+            file_entry_global_limit: WINDOWS_OZMAFS_MAX_FILE_ENTRIES,
             file_entry_change_owner_limit: WINDOWS_OZMAFS_MAX_FILE_ENTRY_CHANGES,
             file_entry_change_global_limit: WINDOWS_OZMAFS_MAX_FILE_ENTRY_CHANGES,
         })
@@ -10576,8 +10883,8 @@ impl SqliteFileEntryReadProvider {
             let total_count: u64 = transaction
                 .query_row("SELECT count(*) FROM file_entries", [], |row| row.get(0))
                 .map_err(|_| PipeBrokerFault::Unavailable)?;
-            if owner_count >= WINDOWS_OZMAFS_MAX_FILE_ENTRIES
-                || total_count >= WINDOWS_OZMAFS_MAX_FILE_ENTRIES
+            if owner_count >= self.file_entry_owner_limit
+                || total_count >= self.file_entry_global_limit
             {
                 return Err(PipeBrokerFault::ResourceExhausted);
             }

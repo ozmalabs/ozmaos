@@ -3574,6 +3574,27 @@ selector under Wine pass locally. The shared storage runner passed 44 checks
 with one native-Windows-only selector group skipped on Linux. Report
 `/tmp/ozmaos-file-entry-change-capacity.json` SHA-256 is
 `94c7125648114f86433fc2f544c9387e01801d2b547737b2a939781a9fa4be61`.
-Native Windows confirmation for this selector is pending. This is bounded
-provider parity evidence only; retain 2C `in_progress`, qualification `none`,
-and the full provider matrix and durability limitations.
+Hosted Windows run 49323206737 records the native change-feed capacity
+selector passing in a host suite with 212 passed and 5 ignored tests and 4
+passed SCM lifecycle cases. This is native development evidence only; retain
+2C `in_progress`, qualification `none`, and the full provider matrix and
+durability limitations.
+
+### OzmaFS file-entry row-capacity parity (2026-12-15)
+
+The shared `file-entry-capacity-v1.json` vector sets per-owner/global row caps
+to 3/5 while setting both change-feed caps to 8. It rejects owner A's fourth
+entry while global row capacity remains, fills the fifth global row for owner
+B while B remains below its per-owner cap, then rejects B's next entry. Core
+LocalItemStore, Core SQLite, and Windows SQLite compare revisions, heads,
+receipts, payload bytes, entries, and feed records across both denials and
+after reopen. The validator enforces absolute logical paths and keeps row and
+feed capacity gates independent.
+
+The shared storage runner passed 46 checks with one Windows-native-only group
+skipped. Report `/tmp/ozmaos-file-entry-row-capacity.json` SHA-256 is
+`8d8f80ee5a31d579fb0b4bdc1b39314e95004f3a1e5571cfcd653cbf4384d4f6`.
+Core focused selectors pass 2/2 and the Windows GNU selector passes under
+Wine 1/1. Native Windows confirmation for row capacity is pending. This is
+bounded development evidence only; retain 2C `in_progress` and qualification
+`none`.
