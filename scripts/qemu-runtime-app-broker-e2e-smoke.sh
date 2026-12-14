@@ -623,29 +623,34 @@ echo 'ozmaos-dev-initramfs: starting ozmad (development image)'
         echo -n 'ozmaos-2b-app-status-delivered '
         /bin/busybox cat /tmp/ozmaos-2b-app-status-delivered
       fi
+      /bin/busybox poweroff -f
       exit 0
     fi
     if /bin/busybox test -f /tmp/ozmafs-broker-e2e-failed; then
       echo -n 'ozmaos-app-e2e: app failed: '
       /bin/busybox cat /tmp/ozmafs-broker-e2e-failed
+      /bin/busybox poweroff -f
       exit 1
     fi
     for app in status settings; do
       if /bin/busybox test -f "/tmp/ozmaos-cabi-${app}-failed"; then
         echo "ozmaos-cabi-${app}: failed:"
         /bin/busybox cat "/tmp/ozmaos-cabi-${app}-failed"
+        /bin/busybox poweroff -f
         exit 1
       fi
     done
     if /bin/busybox test -f /tmp/ozmaos-dashboard-cli-failed; then
       echo 'ozmaos-dashboard-cli: failed:'
       /bin/busybox cat /tmp/ozmaos-dashboard-cli-failed
+      /bin/busybox poweroff -f
       exit 1
     fi
     /bin/sleep 1
     tries=$((tries + 1))
   done
   echo 'ozmaos-app-e2e: root monitor timed out waiting for app completion marker'
+  /bin/busybox poweroff -f
 ) &
 if [ -f /etc/ozma/forced-kernel-status.json ]; then
   /bin/busybox insmod /e1000.ko || exit 21
@@ -738,8 +743,8 @@ if [[ -n "$PEER_PID" ]]; then
   PEER_PID=""
   [[ "$PEER_STATUS" -eq 0 ]] || { echo "2B peer QEMU exited with status $PEER_STATUS" >&2; cat "$OUT/2b-status-peer-qemu.log" >&2; exit 1; }
 fi
-if [[ "$QEMU_STATUS" -ne 124 ]]; then
-  echo "QEMU exited with status $QEMU_STATUS (expected observation timeout)." >&2
+if [[ "$QEMU_STATUS" -ne 0 ]]; then
+  echo "QEMU exited with status $QEMU_STATUS (expected guest shutdown after scenario completion)." >&2
   cat "$QEMU_LOG" >&2
   exit 1
 fi
