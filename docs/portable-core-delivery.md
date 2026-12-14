@@ -2002,5 +2002,9 @@ markers; mutation tests cover missing and altered evidence. The previous hosted
 attempt `49268254399` reached Stop but exposed the invalid observed-state
 expectation; the correction now requires `lost` through exact replay. The report
 mutation suite passes 76/76; Windows GNU harness compilation and preflight pass.
-Native rerun is pending; qualification remains `none` and the broader provider
-matrix remains open.
+Hosted rerun `49270927368` passed the native Windows host-boundary suite, SCM
+lifecycle and strict report validation on Windows Server 2025 Datacenter build
+26100. It preserves desired `stopped` and observed `lost` after Stop and exact
+replay. The report has 32 cases/53 stages, `failure=null`, `qualification=none`,
+and SHA-256 `8b77cfcad10907a4ee55ce72a9eafc57ad4cd005db56edd8ecd5c726e6b3d84e`.
+The wider provider matrix remains open.
