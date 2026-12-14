@@ -51,7 +51,6 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
-#[cfg(test)]
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -72,13 +71,11 @@ use windows_sys::Win32::Foundation::{
     HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(test)]
-use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
-#[cfg(test)]
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     SetNamedSecurityInfoW, SDDL_REVISION_1,
 };
-use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
     AclSizeInformation, CopySid, GetAce, GetAclInformation, GetLengthSid,
     GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl, IsValidSecurityDescriptor,
@@ -1232,7 +1229,9 @@ fn pin_sqlite_database_path_inner(
         }
         let service_sid = process_user_sid(unsafe { GetCurrentProcess() })
             .map_err(|_| PrivateSettingsBackendError::Denied)?;
-        validate_windows_object_security_handle(&handle, &service_sid, true)?;
+        // The no-delete-sharing handle keeps this path bound to its object
+        // while Windows reads the owner's security descriptor by name.
+        validate_windows_object_security(&directory, &service_sid, true)?;
         pinned_paths.push((directory, handle, true));
     }
 
@@ -1301,7 +1300,9 @@ fn pin_sqlite_database_path_inner(
     }
     let service_sid = process_user_sid(unsafe { GetCurrentProcess() })
         .map_err(|_| PrivateSettingsBackendError::Denied)?;
-    validate_windows_object_security_handle(&leaf_handle, &service_sid, false)?;
+    // The no-delete-sharing leaf handle keeps the path stable during this
+    // query; identity is checked again before the SQLite open.
+    validate_windows_object_security(&leaf, &service_sid, false)?;
     pinned_paths.push((leaf, leaf_handle, false));
 
     // Check that every path name still resolves to the object pinned by its
@@ -1422,7 +1423,22 @@ fn snapshot_settings_database_path(
         {
             return Err(PrivateSettingsBackendError::Denied);
         }
-        validate_windows_object_security_handle(&handle, &service_sid, !is_leaf)?;
+        validate_windows_object_security(&candidate, &service_sid, !is_leaf)?;
+        let mut current_options = OpenOptions::new();
+        current_options.read(true).share_mode(sharing).custom_flags(
+            FILE_FLAG_OPEN_REPARSE_POINT
+                | if is_leaf {
+                    0
+                } else {
+                    FILE_FLAG_BACKUP_SEMANTICS
+                },
+        );
+        let current = current_options
+            .open(&candidate)
+            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        if !same_windows_file_object(&handle, &current) {
+            return Err(PrivateSettingsBackendError::Denied);
+        }
         objects.push(PinnedSettingsPathObject {
             path: candidate,
             handle,
@@ -1538,10 +1554,10 @@ fn same_windows_file_object(left: &File, right: &File) -> bool {
         && left_info.nFileIndexLow == right_info.nFileIndexLow
 }
 
-/// Validate every path component through a share-delete handle and bind its
-/// identity and security descriptor to that same object. This snapshot alone
-/// does not bind a later SQLite open; callers must acquire and retain a
-/// `SqliteDatabasePathLease` before opening the database.
+/// Validate every path component through a share-delete handle, query its
+/// security descriptor by name, then compare the current path identity with
+/// the retained handle. The SQLite lease repeats the security check while
+/// no-delete-sharing handles prevent replacement before SQLite opens.
 fn validate_settings_database_path(
     path: &Path,
     allow_missing_leaf: bool,
@@ -1550,20 +1566,31 @@ fn validate_settings_database_path(
     Ok(())
 }
 
-/// Require the security policy on the object referenced by an already-open
-/// handle. This binds owner/DACL validation to the same file identity that the
-/// SQLite path lease compares and retains.
-fn validate_windows_object_security_handle(
-    handle: &File,
+fn validate_windows_object_security(
+    path: &Path,
     service_sid: &[u8],
     is_directory: bool,
 ) -> Result<(), PrivateSettingsBackendError> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| PrivateSettingsBackendError::Denied)?;
+    if metadata.file_type().is_symlink()
+        || metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        || if is_directory {
+            !metadata.is_dir()
+        } else {
+            !metadata.is_file()
+        }
+    {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut owner = null_mut();
     let mut dacl = null_mut();
     let mut descriptor = null_mut();
     let status = unsafe {
-        GetSecurityInfo(
-            handle.as_raw_handle() as HANDLE,
+        GetNamedSecurityInfoW(
+            path_wide.as_ptr(),
             SE_FILE_OBJECT,
             windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION
                 | windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
@@ -1579,48 +1606,6 @@ fn validate_windows_object_security_handle(
         return Err(PrivateSettingsBackendError::Denied);
     }
     validate_settings_security_descriptor(owner, dacl, descriptor, service_sid, is_directory)
-}
-
-fn validate_windows_object_security(
-    path: &Path,
-    service_sid: &[u8],
-    is_directory: bool,
-) -> Result<(), PrivateSettingsBackendError> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE,
-    };
-
-    let mut options = OpenOptions::new();
-    options
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-    options.custom_flags(
-        FILE_FLAG_OPEN_REPARSE_POINT
-            | if is_directory {
-                FILE_FLAG_BACKUP_SEMANTICS
-            } else {
-                0
-            },
-    );
-    let handle = options
-        .open(path)
-        .map_err(|_| PrivateSettingsBackendError::Denied)?;
-    let metadata = handle
-        .metadata()
-        .map_err(|_| PrivateSettingsBackendError::Denied)?;
-    if metadata.file_attributes()
-        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-        != 0
-        || if is_directory {
-            !metadata.is_dir()
-        } else {
-            !metadata.is_file()
-        }
-    {
-        return Err(PrivateSettingsBackendError::Denied);
-    }
-    validate_windows_object_security_handle(&handle, service_sid, is_directory)
 }
 
 fn validate_settings_security_descriptor(
@@ -8353,7 +8338,7 @@ mod sqlite_private_settings_tests {
     fn write_path_identity_fixture(path: &Path, marker: &str) {
         let connection = Connection::open(path).unwrap();
         connection
-            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE identity_marker(value TEXT);")
+            .execute_batch("CREATE TABLE identity_marker(value TEXT);")
             .unwrap();
         connection
             .execute("INSERT INTO identity_marker(value) VALUES(?1)", [marker])
