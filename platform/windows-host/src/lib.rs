@@ -1329,7 +1329,7 @@ fn pin_sqlite_database_path_inner(
         }
     }
 
-    let sidecar_handles = pin_sqlite_database_sidecars(path, existed)?;
+    let sidecar_handles = pin_sqlite_database_sidecars(path, &preflight.sidecars)?;
     drop(preflight);
     Ok((
         SqliteDatabasePathLease {
@@ -1347,6 +1347,7 @@ fn pin_sqlite_database_path_inner(
 struct SettingsDatabasePathSnapshot {
     objects: Vec<PinnedSettingsPathObject>,
     leaf_missing: bool,
+    sidecars: Vec<Option<PinnedSettingsPathObject>>,
 }
 
 #[derive(Debug)]
@@ -1444,39 +1445,87 @@ fn snapshot_settings_database_path(
             handle,
         });
     }
+    let mut sidecars = Vec::with_capacity(2);
+    for suffix in ["-wal", "-shm"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let sidecar_path = PathBuf::from(name);
+        let handle = match OpenOptions::new()
+            .read(true)
+            .share_mode(sharing)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&sidecar_path)
+        {
+            Ok(handle) => handle,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                sidecars.push(None);
+                continue;
+            }
+            Err(_) => return Err(PrivateSettingsBackendError::Denied),
+        };
+        let metadata = handle
+            .metadata()
+            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        if !metadata.is_file()
+            || metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0
+            || metadata.len() > SETTINGS_SQLITE_MAX_BYTES
+        {
+            return Err(PrivateSettingsBackendError::CorruptState);
+        }
+        validate_settings_database_path(&sidecar_path, false)?;
+        let current = OpenOptions::new()
+            .read(true)
+            .share_mode(sharing)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&sidecar_path)
+            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        if !same_windows_file_object(&handle, &current) {
+            return Err(PrivateSettingsBackendError::Denied);
+        }
+        sidecars.push(Some(PinnedSettingsPathObject {
+            path: sidecar_path,
+            handle,
+        }));
+    }
     Ok(SettingsDatabasePathSnapshot {
         objects,
         leaf_missing,
+        sidecars,
     })
 }
 
 fn pin_sqlite_database_sidecars(
     path: &Path,
-    database_existed: bool,
+    expected: &[Option<PinnedSettingsPathObject>],
 ) -> Result<Vec<File>, PrivateSettingsBackendError> {
-    pin_sqlite_database_sidecars_with(path, database_existed, |_| false)
+    pin_sqlite_database_sidecars_with(path, expected, |_| false)
 }
 
 #[cfg(test)]
 fn pin_sqlite_database_sidecars_with_failure_after(
     path: &Path,
-    database_existed: bool,
+    expected: &[Option<PinnedSettingsPathObject>],
     fail_after: usize,
 ) -> Result<Vec<File>, PrivateSettingsBackendError> {
-    pin_sqlite_database_sidecars_with(path, database_existed, |acquired| acquired == fail_after)
+    pin_sqlite_database_sidecars_with(path, expected, |acquired| acquired == fail_after)
 }
 
 fn pin_sqlite_database_sidecars_with(
     path: &Path,
-    database_existed: bool,
+    expected: &[Option<PinnedSettingsPathObject>],
     should_fail: impl Fn(usize) -> bool,
 ) -> Result<Vec<File>, PrivateSettingsBackendError> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
+    if expected.len() != 2 {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
     let mut handles = Vec::with_capacity(2);
-    for suffix in ["-wal", "-shm"] {
+    for (index, suffix) in ["-wal", "-shm"].iter().enumerate() {
         if should_fail(handles.len()) {
             return Err(PrivateSettingsBackendError::Denied);
         }
@@ -1492,9 +1541,12 @@ fn pin_sqlite_database_sidecars_with(
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(&sidecar_path)
         };
-        let handle = match open() {
-            Ok(handle) => handle,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        let handle = match (&expected[index], open()) {
+            (Some(expected), Ok(handle)) if same_windows_file_object(&expected.handle, &handle) => {
+                handle
+            }
+            (Some(_), _) => return Err(PrivateSettingsBackendError::Denied),
+            (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
                 let create = OpenOptions::new()
                     .read(true)
                     .write(true)
@@ -1505,15 +1557,12 @@ fn pin_sqlite_database_sidecars_with(
                 match create {
                     Ok(handle) => handle,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        if !database_existed {
-                            return Err(PrivateSettingsBackendError::CorruptState);
-                        }
-                        open().map_err(|_| PrivateSettingsBackendError::Denied)?
+                        return Err(PrivateSettingsBackendError::Denied)
                     }
                     Err(_) => return Err(PrivateSettingsBackendError::Denied),
                 }
             }
-            Err(_) => return Err(PrivateSettingsBackendError::Denied),
+            (None, _) => return Err(PrivateSettingsBackendError::Denied),
         };
         let metadata = handle
             .metadata()
@@ -8378,6 +8427,152 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn sqlite_preflight_rejects_wal_replacement_and_preserves_original_for_recovery() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let directory = TestDirectory::new();
+        let database = directory.path().join("wal-preflight-race.sqlite");
+        let wal = PathBuf::from(format!("{}-wal", database.display()));
+        let moved_wal = PathBuf::from(format!("{}-original", wal.display()));
+        let replacement_wal = PathBuf::from(format!("{}-injected", wal.display()));
+        let baseline_database = directory.path().join("wal-preflight-baseline.sqlite");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch("CREATE TABLE wal_preflight(value TEXT);")
+                .unwrap();
+        }
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            .unwrap();
+        assert_eq!(
+            connection
+                .query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "wal"
+        );
+        // Preserve a valid WAL-mode main database before adding the row that
+        // will exist only in the captured WAL frames.
+        fs::copy(&database, &baseline_database).unwrap();
+        connection
+            .execute("INSERT INTO wal_preflight(value) VALUES('recoverable')", [])
+            .unwrap();
+        let original_bytes = fs::read(&wal).expect("SQLite must have a populated WAL");
+        assert!(!original_bytes.is_empty());
+        drop(connection);
+        // Closing the last SQLite connection normally checkpoints its WAL.
+        // Restore the captured database/WAL pair to model a valid uncheckpointed
+        // WAL left by interruption, so the deterministic race can run without
+        // SQLite itself holding the sidecar open.
+        fs::copy(&baseline_database, &database).unwrap();
+        fs::write(&wal, &original_bytes).unwrap();
+        let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        let original_identity = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(sharing)
+            .open(&wal)
+            .unwrap();
+
+        let result = pin_sqlite_database_path_with_hook(&database, false, || {
+            fs::rename(&wal, &moved_wal).expect("preflight WAL handle permits replacement");
+            fs::write(&wal, b"test-owned replacement WAL").unwrap();
+        });
+        assert!(matches!(result, Err(PrivateSettingsBackendError::Denied)));
+        assert_eq!(fs::read(&moved_wal).unwrap(), original_bytes);
+        let moved_identity = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(sharing)
+            .open(&moved_wal)
+            .unwrap();
+        assert!(same_windows_file_object(
+            &original_identity,
+            &moved_identity
+        ));
+
+        fs::rename(&wal, &replacement_wal).unwrap();
+        fs::rename(&moved_wal, &wal).unwrap();
+        assert_eq!(fs::read(&wal).unwrap(), original_bytes);
+
+        let (lease, existed) = pin_sqlite_database_path(&database, false).unwrap();
+        assert!(existed);
+        let reopened = Connection::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            reopened
+                .query_row("SELECT value FROM wal_preflight", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "recoverable"
+        );
+        drop(reopened);
+        drop(lease);
+        assert_eq!(
+            fs::read(&replacement_wal).unwrap(),
+            b"test-owned replacement WAL"
+        );
+        fs::remove_file(replacement_wal).unwrap();
+        fs::remove_file(baseline_database).unwrap();
+    }
+
+    #[test]
+    fn sqlite_preflight_rejects_shm_appearing_after_absent_snapshot() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("shm-preflight-race.sqlite");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE shm_preflight(value TEXT); \
+                     INSERT INTO shm_preflight(value) VALUES('preserved');",
+                )
+                .unwrap();
+        }
+        let shm = PathBuf::from(format!("{}-shm", database.display()));
+        assert!(
+            !shm.exists(),
+            "closed SQLite connection should leave no SHM"
+        );
+        let injected_shm = PathBuf::from(format!("{}-injected", shm.display()));
+        let result = pin_sqlite_database_path_with_hook(&database, false, || {
+            fs::write(&shm, b"test-owned injected SHM").unwrap();
+        });
+        assert!(matches!(result, Err(PrivateSettingsBackendError::Denied)));
+        assert_eq!(fs::read(&shm).unwrap(), b"test-owned injected SHM");
+        fs::rename(&shm, &injected_shm).unwrap();
+
+        let (lease, existed) = pin_sqlite_database_path(&database, false).unwrap();
+        assert!(existed);
+        let reopened = Connection::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            reopened
+                .query_row("SELECT value FROM shm_preflight", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "preserved"
+        );
+        drop(reopened);
+        drop(lease);
+        assert_eq!(fs::read(&injected_shm).unwrap(), b"test-owned injected SHM");
+        fs::remove_file(injected_shm).unwrap();
+    }
+
+    #[test]
     fn sqlite_preflight_rejects_trusted_database_leaf_replacement() {
         let fixture = TestDirectory::new();
         let state = fixture.path().join("state");
@@ -8700,8 +8895,9 @@ mod sqlite_private_settings_tests {
         // Inject failure after the WAL handle is acquired but before the SHM
         // name is opened. Production follows the same cleanup path: dropping
         // the local handle vector, without deleting either sidecar by name.
+        let preflight = snapshot_settings_database_path(&database, false).unwrap();
         assert!(matches!(
-            pin_sqlite_database_sidecars_with_failure_after(&database, true, 1),
+            pin_sqlite_database_sidecars_with_failure_after(&database, &preflight.sidecars, 1),
             Err(PrivateSettingsBackendError::Denied)
         ));
         assert_eq!(fs::read(&wal).unwrap(), before);

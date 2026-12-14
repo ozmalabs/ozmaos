@@ -1871,3 +1871,25 @@ application. Separate presentation from compute, place storage explicitly,
 disconnect one machine and demonstrate bounded local operation, reconnect,
 conflict handling and recovery. Later expand to a TV interface, workstation
 compute, home storage and edge resources, with independent capability grants.
+
+The local 2C follow-up snapshots existing WAL/SHM file identities before the
+SQLite lease acquisition and requires the acquired handles to match those
+objects. A sidecar absent at preflight can only be created by that acquisition;
+if a file appears first, the lease is denied. Deterministic regressions replace
+a captured WAL and inject an SHM after an absent snapshot. The WAL case preserves
+the original uncheckpointed WAL object and bytes, then reopens the database and
+checks integrity plus recovery of the committed row; the SHM case preserves its
+test-owned injected file, then reopens and checks integrity and the committed
+value. Both new tests and the existing sidecar replacement/sharing regressions
+pass under Wine with Windows GNU. Focused commands:
+
+```sh
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p ozmaos-windows-host --target x86_64-pc-windows-gnu --lib sqlite_preflight_rejects_ -- --nocapture
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p ozmaos-windows-host --target x86_64-pc-windows-gnu --lib sqlite_sidecar_ -- --nocapture
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p ozmaos-windows-host --target x86_64-pc-windows-gnu --lib sqlite_shm_sharing_violation_preserves_wal_for_reopen -- --nocapture
+```
+
+Native hosted confirmation is pending. This records local regression coverage
+for WAL/SHM identity substitution before lease acquisition; the full native
+provider matrix, other Windows editions, and physical power-loss durability
+remain open. Keep 2C `in_progress` and qualification `none`.
