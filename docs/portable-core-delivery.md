@@ -1818,9 +1818,15 @@ Get, and exact Submit replay without a new launch. The existing exact ACE
 cleanup assertions remain in place on the final normal stop. Local Windows GNU
 SCM harness compilation, release configuration test, 71 SCM report-validator
 tests, preflight, and diff checks pass. The pre-signal cut passed hosted run
-`49219551784`; the second post-SetEvent cut described below is a separate local
-increment and still needs hosted native validation. Keep 2C `in_progress` and
-qualification `none`.
+`49219551784`. Both the pre-signal and post-SetEvent cuts passed the native
+Windows host-boundary, service-configuration, SCM lifecycle, and strict report
+validator on run `49227219530`, Windows Server 2025 Datacenter build 26100.
+Its SCM report SHA-256 is
+`51a8e03b5443726f634ccd8752d43739eef007256f191ab54e22772686165394`, with
+`failure=null` and `qualification=none`. The post-SetEvent cut records a
+durable release row before the crash, then missing-event reconciliation before
+listener readiness, Lost Get, and exact replay without relaunch. Keep 2C
+`in_progress`; the broader matrix and deferred cases remain open.
 
 Native run `49216653804` reached the first cut but failed its harness
 assertion because the intentional crash prevents the post-release completion
@@ -1833,8 +1839,8 @@ run `49219551784` passed the native Windows SCM lifecycle on Windows Server
 cut only. A separate follow-up now adds a second debug-only cut after SetEvent
 succeeds and before outbox deletion, proving restart treats the consumed/missing
 keeper event as complete and deletes the durable row before listener readiness.
-That follow-up was not included in the passing run and requires its own hosted
-native rerun. The overall Core run `49219551784` failed its forced-kernel 2B
+That follow-up passed in hosted run `49227219530`. The overall Core run
+`49219551784` failed its forced-kernel 2B
 report-validation steps: each runtime smoke itself passed, but the report
 generator serialized required capabilities in the old order and the strict
 validator expected an older Dashboard guest-log marker. The producer now takes

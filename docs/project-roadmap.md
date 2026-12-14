@@ -3338,10 +3338,13 @@ with a release-mode service-configuration regression in the Windows CI job. The
 pre-signal 2C.5/2C.7 crash cut stores `release_pending` before signaling the
 keeper; its SCM case checks durable state, restart reconciliation before
 readiness, Lost Get, exact Submit replay, and final exact ACE cleanup. It passed
-hosted run `49219551784`. The new local follow-up crashes after SetEvent
-succeeds but before deleting the row and requires a separate hosted rerun. Keep
-qualification `none` and 2C `in_progress` until the new slice and wider matrix
-pass.
+hosted run `49219551784`. Both the pre-signal and post-SetEvent cuts then passed
+native host-boundary, service-configuration, SCM lifecycle and strict report
+validation on run `49227219530`, Windows Server 2025 Datacenter build 26100.
+The report SHA-256 is
+`51a8e03b5443726f634ccd8752d43739eef007256f191ab54e22772686165394`, with
+`failure=null` and `qualification=none`. Keep 2C `in_progress` because the
+broader provider matrix and deferred cases remain open.
 
 Native run `49216653804` reached the first keeper release cut but failed because
 the harness required a post-release completion trace that the intentional
@@ -3353,7 +3356,8 @@ validation on Windows Server 2025 Datacenter build 26100; report SHA-256
 `failure=null`, `qualification=none`. That pass covers only the pre-signal
 cut. A second local crash slice now aborts after SetEvent succeeds but before
 outbox deletion and checks missing-event recovery before readiness. It was not
-included in run `49219551784`; a separate hosted native rerun is required. The
+included in run `49219551784`; it passed in separate hosted native run
+`49227219530`. The
 overall Core run `49219551784` failed forced-kernel 2B report validation
 because the report generator retained the old Dashboard required-capability
 order and the strict validator expected an older guest-log marker, although
