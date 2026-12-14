@@ -97,6 +97,7 @@ flate2 = "1"
 quick-xml = "0.38.3"
 zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 zeroize = "1"
 ureq = { version = "3.3", default-features = false, features = ["platform-verifier", "rustls"] }
 rusqlite = { version = "0.37", optional = true, features = ["bundled"] }

@@ -274,3 +274,20 @@ Measure the remaining job steps, then evaluate a pinned prebuilt runner image or
 package cache. Keep separate boots where restart, rollback, or recovery is the
 behavior under test; reuse immutable build artifacts and copy-on-write base
 disks for independent scenarios that do not require those boundaries.
+
+#### QEMU checkpoint and reuse guidance
+
+Use retained step timings to choose the reuse boundary. Current warm guest
+steps have reached 14 seconds, while one hosted run spent 252 seconds installing
+QEMU development inputs. Cache or preinstall those pinned inputs before adding
+VM checkpoint machinery. Reuse the Cargo target, immutable initramfs/kernel and
+firmware inputs, and a read-only base disk with disposable copy-on-write
+overlays. Shut guests down on explicit success markers instead of waiting out
+the full observation timeout.
+
+An in-memory QEMU checkpoint is appropriate only when several cases share the
+same initialized guest and do not depend on a cold boot, restart, rollback,
+crash, or recovery boundary. Restore a fresh copy per case, and retain the
+checkpoint inputs and QEMU version with the evidence. It cannot replace boots
+that establish a lifecycle or durability claim. Measure a small checkpoint
+prototype against the warm 14-second baseline before adopting it.

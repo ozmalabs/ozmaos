@@ -7,7 +7,11 @@
 //! If rename succeeds but parent-directory sync fails, the caller receives an
 //! explicit uncertain-commit result and must reopen/inspect before retrying.
 
-use crate::generation::{GenerationIntent, IntentError, MAX_DESCRIPTOR_BYTES};
+#[cfg(test)]
+use crate::generation::GenerationIntent;
+use crate::generation::{
+    GenerationEnvelope, GenerationTrustKey, IntentError, MAX_DESCRIPTOR_BYTES,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -34,9 +38,9 @@ enum PersistBoundary {
 struct Journal {
     format: u32,
     revision: u64,
-    active: GenerationIntent,
-    trial: Option<GenerationIntent>,
-    recovery: GenerationIntent,
+    active: GenerationEnvelope,
+    trial: Option<GenerationEnvelope>,
+    recovery: GenerationEnvelope,
     #[serde(default)]
     last_trial_outcome: Option<TrialOutcomeAttestation>,
 }
@@ -168,9 +172,35 @@ impl From<io::Error> for UpdateError {
 pub struct UpdateTransaction {
     path: PathBuf,
     owner_uid: u32,
-    pinned_key: [u8; 32],
+    trust: UpdateTrust,
     journal: Journal,
     _writer_lock: File,
+}
+
+/// Artifact signer plus the separate Ed25519 key that authorizes development
+/// trial outcome attestations. Trial outcome receipts remain Ed25519 in this
+/// API; the generation artifact trust algorithm is independently selectable.
+/// Legacy constructors use one Ed25519 key for both roles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateTrust {
+    pub generation_signer: GenerationTrustKey,
+    pub trial_outcome_signer: [u8; 32],
+}
+
+impl UpdateTrust {
+    pub fn ed25519(key: [u8; 32]) -> Self {
+        Self {
+            generation_signer: GenerationTrustKey::Ed25519(key),
+            trial_outcome_signer: key,
+        }
+    }
+
+    pub fn new(generation_signer: GenerationTrustKey, trial_outcome_signer: [u8; 32]) -> Self {
+        Self {
+            generation_signer,
+            trial_outcome_signer,
+        }
+    }
 }
 
 impl UpdateTransaction {
@@ -178,23 +208,41 @@ impl UpdateTransaction {
         path: impl Into<PathBuf>,
         owner_uid: u32,
         pinned_key: [u8; 32],
-        active: GenerationIntent,
-        recovery: GenerationIntent,
+        active: impl Into<GenerationEnvelope>,
+        recovery: impl Into<GenerationEnvelope>,
+    ) -> Result<Self, UpdateError> {
+        Self::initialize_with_trust(
+            path,
+            owner_uid,
+            UpdateTrust::ed25519(pinned_key),
+            active,
+            recovery,
+        )
+    }
+
+    pub fn initialize_with_trust(
+        path: impl Into<PathBuf>,
+        owner_uid: u32,
+        trust: UpdateTrust,
+        active: impl Into<GenerationEnvelope>,
+        recovery: impl Into<GenerationEnvelope>,
     ) -> Result<Self, UpdateError> {
         let path = path.into();
+        let active = active.into();
+        let recovery = recovery.into();
         let writer_lock = acquire_writer_lock(&path, owner_uid)?;
         if fs::symlink_metadata(&path).is_ok() {
             return Err(UpdateError::UnsafeJournal);
         }
-        verify(&active, &pinned_key)?;
-        verify(&recovery, &pinned_key)?;
+        verify(&active, &trust.generation_signer)?;
+        verify(&recovery, &trust.generation_signer)?;
         if active.generation_id == recovery.generation_id {
             return Err(UpdateError::DuplicateGeneration);
         }
         let transaction = Self {
             path,
             owner_uid,
-            pinned_key,
+            trust,
             journal: Journal {
                 format: JOURNAL_FORMAT,
                 revision: 1,
@@ -214,6 +262,14 @@ impl UpdateTransaction {
         owner_uid: u32,
         pinned_key: [u8; 32],
     ) -> Result<Self, UpdateError> {
+        Self::open_with_trust(path, owner_uid, UpdateTrust::ed25519(pinned_key))
+    }
+
+    pub fn open_with_trust(
+        path: impl Into<PathBuf>,
+        owner_uid: u32,
+        trust: UpdateTrust,
+    ) -> Result<Self, UpdateError> {
         let path = path.into();
         let writer_lock = acquire_writer_lock(&path, owner_uid)?;
         let file = open_private_journal(&path, owner_uid)?;
@@ -231,13 +287,13 @@ impl UpdateTransaction {
         if journal.format != JOURNAL_FORMAT || journal.revision == 0 {
             return Err(UpdateError::InvalidJournal);
         }
-        verify(&journal.active, &pinned_key)?;
-        verify(&journal.recovery, &pinned_key)?;
+        verify(&journal.active, &trust.generation_signer)?;
+        verify(&journal.recovery, &trust.generation_signer)?;
         if let Some(trial) = &journal.trial {
-            verify(trial, &pinned_key)?;
+            verify(trial, &trust.generation_signer)?;
         }
         if let Some(outcome) = &journal.last_trial_outcome {
-            outcome.verify(&pinned_key)?;
+            outcome.verify(&trust.trial_outcome_signer)?;
         }
         if journal.active.generation_id == journal.recovery.generation_id
             || journal.trial.as_ref().is_some_and(|trial| {
@@ -250,7 +306,7 @@ impl UpdateTransaction {
         Ok(Self {
             path,
             owner_uid,
-            pinned_key,
+            trust,
             journal,
             _writer_lock: writer_lock,
         })
@@ -265,7 +321,7 @@ impl UpdateTransaction {
     /// Return the signed active descriptor currently retained by the journal.
     /// Consumers must independently verify the booted artifact at their trust
     /// boundary; this accessor exposes metadata only.
-    pub fn active_intent(&self) -> &GenerationIntent {
+    pub fn active_intent(&self) -> &GenerationEnvelope {
         &self.journal.active
     }
     pub fn trial_generation(&self) -> Option<&str> {
@@ -291,8 +347,8 @@ impl UpdateTransaction {
             .trial
             .clone()
             .ok_or(UpdateError::NoTrialPending)?;
-        verify(&candidate, &self.pinned_key)?;
-        outcome.verify(&self.pinned_key)?;
+        verify(&candidate, &self.trust.generation_signer)?;
+        outcome.verify(&self.trust.trial_outcome_signer)?;
         if outcome.based_on_revision != self.journal.revision
             || outcome.generation_id != candidate.generation_id
             || !outcome
@@ -311,11 +367,15 @@ impl UpdateTransaction {
     }
 
     /// Record a signed, already-staged candidate for a trial boot.
-    pub fn begin_trial(&mut self, candidate: GenerationIntent) -> Result<u64, UpdateError> {
+    pub fn begin_trial(
+        &mut self,
+        candidate: impl Into<GenerationEnvelope>,
+    ) -> Result<u64, UpdateError> {
+        let candidate = candidate.into();
         if self.journal.trial.is_some() {
             return Err(UpdateError::TrialAlreadyPending);
         }
-        verify(&candidate, &self.pinned_key)?;
+        verify(&candidate, &self.trust.generation_signer)?;
         if candidate.generation_id == self.journal.active.generation_id
             || candidate.generation_id == self.journal.recovery.generation_id
         {
@@ -335,7 +395,7 @@ impl UpdateTransaction {
             .trial
             .clone()
             .ok_or(UpdateError::NoTrialPending)?;
-        verify(&candidate, &self.pinned_key)?;
+        verify(&candidate, &self.trust.generation_signer)?;
         self.mutate(|journal| {
             journal.active = candidate;
             journal.trial = None;
@@ -377,10 +437,10 @@ impl UpdateTransaction {
     /// boot verifier must independently authenticate the artifact at boot.
     pub fn development_candidate_descriptors(
         &self,
-    ) -> Result<Vec<(BootCandidate, GenerationIntent)>, UpdateError> {
+    ) -> Result<Vec<(BootCandidate, GenerationEnvelope)>, UpdateError> {
         let mut candidates = Vec::with_capacity(3);
         if let Some(trial) = &self.journal.trial {
-            verify(trial, &self.pinned_key)?;
+            verify(trial, &self.trust.generation_signer)?;
             candidates.push((
                 BootCandidate::Trial {
                     generation_id: trial.generation_id.clone(),
@@ -388,14 +448,14 @@ impl UpdateTransaction {
                 trial.clone(),
             ));
         }
-        verify(&self.journal.active, &self.pinned_key)?;
+        verify(&self.journal.active, &self.trust.generation_signer)?;
         candidates.push((
             BootCandidate::Active {
                 generation_id: self.journal.active.generation_id.clone(),
             },
             self.journal.active.clone(),
         ));
-        verify(&self.journal.recovery, &self.pinned_key)?;
+        verify(&self.journal.recovery, &self.trust.generation_signer)?;
         candidates.push((
             BootCandidate::Recovery {
                 generation_id: self.journal.recovery.generation_id.clone(),
@@ -495,9 +555,8 @@ impl UpdateTransaction {
     }
 }
 
-fn verify(intent: &GenerationIntent, key: &[u8; 32]) -> Result<(), UpdateError> {
-    intent
-        .verify_with_pinned_key(key)
+fn verify(intent: &GenerationEnvelope, key: &GenerationTrustKey) -> Result<(), UpdateError> {
+    key.verify(intent)
         .map(|_| ())
         .map_err(UpdateError::InvalidIntent)
 }
@@ -596,6 +655,8 @@ fn open_private_journal(path: &Path, owner_uid: u32) -> Result<File, UpdateError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generation::{PqcGenerationIntent, ML_DSA_65_PUBLIC_KEY_BYTES};
+    use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
     use ed25519_dalek::SigningKey;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -627,6 +688,22 @@ mod tests {
             signature_hex: String::new(),
         };
         intent.sign_with_key(key).unwrap();
+        intent
+    }
+
+    fn pqc_intent(dir: &Path, id: &str, bytes: &[u8], seed: &[u8; 32]) -> PqcGenerationIntent {
+        let artifact = dir.join(format!("{id}.bin"));
+        fs::write(&artifact, bytes).unwrap();
+        let mut intent = PqcGenerationIntent {
+            version: 2,
+            signature_algorithm: "ml-dsa-65-v1".into(),
+            signer_key_id: String::new(),
+            generation_id: id.into(),
+            artifact_path: artifact.display().to_string(),
+            artifact_sha256: format!("{:x}", Sha256::digest(bytes)),
+            signature_hex: String::new(),
+        };
+        intent.sign_with_seed(seed).unwrap();
         intent
     }
 
@@ -682,6 +759,55 @@ mod tests {
     }
 
     #[test]
+    fn ml_dsa_generation_envelopes_survive_ab_journal_trial_and_reopen() {
+        let (path, dir, outcome_key) = setup("ml-dsa-journal");
+        let seed = [0x61; 32];
+        let signing_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap();
+        assert_eq!(
+            signing_key.public_key().as_ref().len(),
+            ML_DSA_65_PUBLIC_KEY_BYTES
+        );
+        let trust = UpdateTrust::new(
+            GenerationTrustKey::MlDsa65(signing_key.public_key().as_ref().to_vec()),
+            outcome_key.verifying_key().to_bytes(),
+        );
+        let active = pqc_intent(&dir, "active-pqc", b"active", &seed);
+        let recovery = pqc_intent(&dir, "recovery-pqc", b"recovery", &seed);
+        let candidate = pqc_intent(&dir, "candidate-pqc", b"candidate", &seed);
+        let owner = unsafe { libc::geteuid() };
+        let mut transaction =
+            UpdateTransaction::initialize_with_trust(&path, owner, trust.clone(), active, recovery)
+                .unwrap();
+        assert_eq!(transaction.begin_trial(candidate).unwrap(), 2);
+        drop(transaction);
+
+        let mut reopened = UpdateTransaction::open_with_trust(&path, owner, trust).unwrap();
+        assert_eq!(reopened.trial_generation(), Some("candidate-pqc"));
+        let trial = reopened
+            .development_candidate_descriptors()
+            .unwrap()
+            .into_iter()
+            .find_map(|(candidate, descriptor)| {
+                matches!(candidate, BootCandidate::Trial { .. }).then_some(descriptor)
+            })
+            .unwrap();
+        let mut outcome = TrialOutcomeAttestation {
+            version: 1,
+            based_on_revision: reopened.revision(),
+            generation_id: trial.generation_id.clone(),
+            artifact_sha256: trial.artifact_sha256.clone(),
+            boot_attempt_id: "pqc-trial-attempt".into(),
+            decision: TrialOutcomeDecision::HealthApproved,
+            signature_hex: String::new(),
+        };
+        outcome.sign_with_key(&outcome_key).unwrap();
+        assert_eq!(reopened.apply_trial_outcome(outcome).unwrap(), 3);
+        assert_eq!(reopened.active_generation(), "candidate-pqc");
+        assert!(reopened.active_intent().signature_algorithm.as_deref() == Some("ml-dsa-65-v1"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn pre_rename_publication_cuts_roll_back_and_allow_exact_retry() {
         for (label, failed_boundary) in [
             ("before-write", PersistBoundary::TempWrite),
@@ -703,7 +829,7 @@ mod tests {
             .unwrap();
 
             let result = transaction.mutate_with(
-                |journal| journal.trial = Some(candidate.clone()),
+                |journal| journal.trial = Some(candidate.clone().into()),
                 |transaction| {
                     transaction.persist_with_boundary_hook(
                         |boundary| {
@@ -793,7 +919,7 @@ mod tests {
         .unwrap();
 
         let result = transaction.mutate_with(
-            |journal| journal.trial = Some(candidate),
+            |journal| journal.trial = Some(candidate.into()),
             |transaction| {
                 transaction
                     .persist_with(|_| Err(io::Error::other("injected directory sync failure")))
@@ -841,7 +967,7 @@ mod tests {
                 UpdateTransaction::initialize(&path, owner, pinned_key, active, recovery).unwrap();
             let staged_intent = staged.intent.clone();
             let result = transaction.mutate_with(
-                |journal| journal.trial = Some(staged_intent.clone()),
+                |journal| journal.trial = Some(staged_intent.clone().into()),
                 |transaction| {
                     transaction.persist_with_boundary_hook(
                         |boundary| {
@@ -887,7 +1013,9 @@ mod tests {
             assert_eq!(trial.artifact_sha256, staged_intent.artifact_sha256);
             assert_eq!(trial.signature_hex, staged_intent.signature_hex);
             assert_eq!(Path::new(&trial.artifact_path), staged.path);
-            trial.verify_with_pinned_key(&pinned_key).unwrap();
+            GenerationTrustKey::Ed25519(pinned_key)
+                .verify(trial)
+                .unwrap();
             assert_eq!(fs::read(&staged.path).unwrap(), b"provisional candidate");
             assert_eq!(
                 fs::metadata(&staged.path).unwrap().permissions().mode() & 0o777,

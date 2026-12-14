@@ -1,0 +1,59 @@
+# Ozmad post-quantum cryptography alignment
+
+This is a development plan and inventory, not a production qualification.
+Ozmad has many fixed Ed25519 signature formats, so the migration uses explicit
+algorithm identifiers and versioned envelopes. Existing trust pins and wire
+formats remain valid only through their existing legacy paths.
+
+## Current increment
+
+Core generation descriptors now have an ML-DSA-65 v2 format, using AWS-LC-RS
+and the FIPS 204 parameter set. It binds the generation domain, profile ID,
+suite byte, public-key-derived signer key ID, generation ID, and SHA-256
+artifact digest. Public keys are 1,952 bytes and signatures are 3,309 bytes.
+The Ed25519 v1 descriptor remains supported.
+
+The update journal can persist and reverify either generation format when
+opened with an explicit `GenerationTrustKey`. New `UpdateTrust` APIs separate
+the generation artifact signer from the trial-outcome signer. Existing APIs
+continue to select Ed25519 for both. The focused journal test exercises an
+ML-DSA-signed active, recovery, and trial generation through reopen and commit.
+
+This does not yet make the complete boot or update path PQC-required. Boot
+intent loading and slot staging still use the legacy Ed25519 type, and trial
+outcome attestations remain Ed25519. Portable-app publisher signatures,
+enrollment, revocation, membership, node identity, status evidence, and several
+other trust boundaries also remain Ed25519. No production trust provisioning,
+key custody, rotation, or anti-rollback policy is defined here.
+
+## Alignment guidance
+
+Use ML-DSA-65 for new long-lived release, boot, update, and publisher
+authorities. Carry the algorithm and key ID in the signed envelope and in the
+trust record; do not infer an algorithm from key or signature length. Keep
+legacy Ed25519 verification explicit and bounded by migration policy. Do not
+change SHA-256 content identifiers as part of this signature migration.
+
+Ozmad also uses `ureq` with rustls for HTTPS OzmaFS remote origins and HTTP
+items. For a PQC-required HTTPS profile, follow Ozma's TLS 1.3
+`X25519MLKEM768` hybrid key exchange and fail closed if it is unavailable.
+Keep certificate verification and endpoint identity checks as separate
+authentication controls. This transport policy has not been implemented yet.
+
+## Remaining increments
+
+1. Wire algorithm-tagged trust configuration into the boot intent loader and
+   slot stager; add explicit legacy policy and retained vectors.
+2. Add ML-DSA-65 trial-outcome attestations so both candidate and outcome
+   authorization can use the selected trust profile.
+3. Migrate portable-app and release/catalog publisher envelopes, preserving
+   signer identity, authorization, and explicit Ed25519 overlap.
+4. Review enrollment, membership, revocation, and status contracts with peer
+   compatibility in mind before changing their signature formats.
+5. Configure the OzmaFS HTTPS client for TLS 1.3 hybrid X25519MLKEM768 and add
+   positive hybrid-negotiation plus classical-only denial coverage.
+
+Each increment must identify its accepted algorithm policy and legacy window.
+Do not describe the whole OS as PQC-aligned until runtime trust paths, fixtures,
+interoperability vectors, and the required release/update profiles enforce the
+new policy.

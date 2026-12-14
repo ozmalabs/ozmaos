@@ -65,6 +65,17 @@ production trust and kernel-path qualification remain open. Run `scripts/preflig
 push and the full `scripts/check.sh` before declaring a gate passed. All other
 unfinished ledger entries are `ready` or `blocked`, not active work.
 
+### PQC alignment steering (2026-12-15)
+
+Ozmad is being aligned with the ML-DSA-65 signatures and hybrid TLS profile
+used by `../ozma`, as a bounded second workstream alongside 2C. The first
+increment adds versioned ML-DSA-65 generation descriptors and explicit
+algorithm-tagged trust for the A/B metadata journal. It does not close or pause
+2C, change production qualification, or claim that all Ozmad trust paths are
+PQC. Track scope, compatibility requirements, and the next migration steps in
+[`pqc-alignment.md`](pqc-alignment.md). Keep the remaining Ozmad feature gates
+ready until the plan and ledger are updated with evidence for each slice.
+
 The new [OzmaDS integration and rollout plan](ozmads-implementation-plan.md)
 is planned work and does not supersede this 2C scope freeze. Its D0–D13 order
 is internal to that track; D0 remains inactive until 2C closes or roadmap
