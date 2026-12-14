@@ -477,6 +477,8 @@ mod tests {
         // boot claim below can bind to the transaction's retained receipt.
         let mut trial_outcome = ozmad::update_transaction::TrialOutcomeAttestation {
             version: 1,
+            signature_algorithm: None,
+            signer_key_id: None,
             based_on_revision: update.revision(),
             generation_id: "B".into(),
             artifact_sha256: standby_digest.clone(),

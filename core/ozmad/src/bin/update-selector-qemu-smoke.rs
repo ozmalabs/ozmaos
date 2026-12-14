@@ -83,6 +83,8 @@ fn record_synthetic_rejection(
         .ok_or("no pending trial descriptor to reject")?;
     let mut outcome = TrialOutcomeAttestation {
         version: 1,
+        signature_algorithm: None,
+        signer_key_id: None,
         based_on_revision: transaction.revision(),
         generation_id: trial.generation_id.clone(),
         artifact_sha256: trial.artifact_sha256.clone(),

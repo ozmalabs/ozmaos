@@ -12,8 +12,12 @@ use crate::generation::GenerationIntent;
 use crate::generation::{
     GenerationEnvelope, GenerationTrustKey, IntentError, MAX_DESCRIPTOR_BYTES,
 };
+use aws_lc_rs::signature::{
+    KeyPair, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING,
+};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -22,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const JOURNAL_FORMAT: u32 = 1;
-const MAX_JOURNAL_BYTES: u64 = 3 * MAX_DESCRIPTOR_BYTES as u64 + 4096;
+const MAX_JOURNAL_BYTES: u64 = 3 * MAX_DESCRIPTOR_BYTES as u64 + 16 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +63,10 @@ pub enum TrialOutcomeDecision {
 #[serde(deny_unknown_fields)]
 pub struct TrialOutcomeAttestation {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_key_id: Option<String>,
     pub based_on_revision: u64,
     pub generation_id: String,
     pub artifact_sha256: String,
@@ -67,10 +75,13 @@ pub struct TrialOutcomeAttestation {
     pub signature_hex: String,
 }
 
+const ML_DSA_65_TRIAL_OUTCOME_PROFILE_ID: &str = "core-trial-outcome-v2";
+const ML_DSA_65_TRIAL_OUTCOME_PUBLIC_KEY_BYTES: usize = 1952;
+const ML_DSA_65_TRIAL_OUTCOME_SIGNATURE_BYTES: usize = 3309;
+
 impl TrialOutcomeAttestation {
     pub fn signing_message(&self) -> Result<Vec<u8>, UpdateError> {
-        if self.version != 1
-            || self.based_on_revision == 0
+        if self.based_on_revision == 0
             || !valid_token(&self.generation_id)
             || !valid_token(&self.boot_attempt_id)
             || self.artifact_sha256.len() != 64
@@ -78,7 +89,22 @@ impl TrialOutcomeAttestation {
         {
             return Err(UpdateError::InvalidTrialOutcome);
         }
-        let mut out = b"OZMAOS-TRIAL-OUTCOME\0v1\0".to_vec();
+        let mut out = match self.version {
+            1 if self.signature_algorithm.is_none() && self.signer_key_id.is_none() => {
+                b"OZMAOS-TRIAL-OUTCOME\0v1\0".to_vec()
+            }
+            2 if self.signature_algorithm.as_deref() == Some("ml-dsa-65-v1")
+                && self.signer_key_id.as_deref().is_some_and(valid_token) =>
+            {
+                let key_id = self.signer_key_id.as_deref().unwrap_or_default();
+                let mut message = b"OZMAOS-TRIAL-OUTCOME\0v2\0".to_vec();
+                message.push(2); // Shared Ozma ML-DSA-65 suite byte.
+                append_field(&mut message, key_id.as_bytes())?;
+                append_field(&mut message, ML_DSA_65_TRIAL_OUTCOME_PROFILE_ID.as_bytes())?;
+                message
+            }
+            _ => return Err(UpdateError::InvalidTrialOutcome),
+        };
         out.extend_from_slice(&self.based_on_revision.to_be_bytes());
         append_field(&mut out, self.generation_id.as_bytes())?;
         append_field(
@@ -96,19 +122,76 @@ impl TrialOutcomeAttestation {
     /// Test/development authority helper. Production keys must remain outside
     /// the guest and policy must independently authenticate health evidence.
     pub fn sign_with_key(&mut self, key: &SigningKey) -> Result<(), UpdateError> {
+        if self.version != 1 || self.signature_algorithm.is_some() || self.signer_key_id.is_some() {
+            return Err(UpdateError::InvalidTrialOutcome);
+        }
         self.signature_hex = hex(&key.sign(&self.signing_message()?).to_bytes());
         Ok(())
     }
 
+    /// Test/development helper for the ML-DSA-65 v2 outcome profile.
+    pub fn sign_with_ml_dsa_seed(&mut self, seed: &[u8; 32]) -> Result<Vec<u8>, UpdateError> {
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
+            .map_err(|_| UpdateError::InvalidTrialOutcome)?;
+        let public_key = key.public_key().as_ref().to_vec();
+        self.version = 2;
+        self.signature_algorithm = Some("ml-dsa-65-v1".into());
+        self.signer_key_id = Some(Self::ml_dsa_key_id(&public_key));
+        let message = self.signing_message()?;
+        let mut signature = vec![0; ML_DSA_65_TRIAL_OUTCOME_SIGNATURE_BYTES];
+        key.sign(&message, &mut signature)
+            .map_err(|_| UpdateError::InvalidTrialOutcome)?;
+        self.signature_hex = hex(&signature);
+        Ok(public_key)
+    }
+
+    pub fn ml_dsa_key_id(public_key: &[u8]) -> String {
+        format!("core-trial-outcome-{:x}", sha2::Sha256::digest(public_key))
+    }
+
     pub fn verify_with_pinned_key(&self, key: &[u8; 32]) -> Result<(), UpdateError> {
+        if self.version != 1 || self.signature_algorithm.is_some() || self.signer_key_id.is_some() {
+            return Err(UpdateError::InvalidTrialOutcome);
+        }
         let bytes = decode_signature(&self.signature_hex)?;
         let key = VerifyingKey::from_bytes(key).map_err(|_| UpdateError::InvalidTrialOutcome)?;
         key.verify_strict(&self.signing_message()?, &Signature::from_bytes(&bytes))
             .map_err(|_| UpdateError::InvalidTrialOutcome)
     }
 
-    fn verify(&self, key: &[u8; 32]) -> Result<(), UpdateError> {
-        self.verify_with_pinned_key(key)
+    pub fn verify_with_ml_dsa_key(&self, public_key: &[u8]) -> Result<(), UpdateError> {
+        let expected_key_id = Self::ml_dsa_key_id(public_key);
+        if self.version != 2
+            || self.signature_algorithm.as_deref() != Some("ml-dsa-65-v1")
+            || public_key.len() != ML_DSA_65_TRIAL_OUTCOME_PUBLIC_KEY_BYTES
+            || self.signature_hex.len() != ML_DSA_65_TRIAL_OUTCOME_SIGNATURE_BYTES * 2
+            || !self
+                .signature_hex
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || self.signer_key_id.as_deref() != Some(expected_key_id.as_str())
+        {
+            return Err(UpdateError::InvalidTrialOutcome);
+        }
+        let message = self.signing_message()?;
+        let signature = decode_hex_bytes(&self.signature_hex)?;
+        UnparsedPublicKey::new(&ML_DSA_65, public_key)
+            .verify(&message, &signature)
+            .map_err(|_| UpdateError::InvalidTrialOutcome)
+    }
+
+    fn verify_with_trust(&self, trust: &TrialOutcomeTrustKey) -> Result<(), UpdateError> {
+        match (self.version, trust) {
+            (1, TrialOutcomeTrustKey::Ed25519(key)) => self.verify_with_pinned_key(key),
+            (1, TrialOutcomeTrustKey::Ed25519AndMlDsa65 { ed25519, .. }) => {
+                self.verify_with_pinned_key(ed25519)
+            }
+            (2, TrialOutcomeTrustKey::MlDsa65(key)) => self.verify_with_ml_dsa_key(key),
+            (2, TrialOutcomeTrustKey::Ed25519AndMlDsa65 { ml_dsa65, .. }) => {
+                self.verify_with_ml_dsa_key(ml_dsa65)
+            }
+            _ => Err(UpdateError::InvalidTrialOutcome),
+        }
     }
 }
 
@@ -177,25 +260,45 @@ pub struct UpdateTransaction {
     _writer_lock: File,
 }
 
-/// Artifact signer plus the separate Ed25519 key that authorizes development
-/// trial outcome attestations. Trial outcome receipts remain Ed25519 in this
-/// API; the generation artifact trust algorithm is independently selectable.
-/// Legacy constructors use one Ed25519 key for both roles.
+/// Algorithm-tagged trust for a trial-outcome authority. A migration profile
+/// can explicitly trust both the v1 Ed25519 and v2 ML-DSA authorities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrialOutcomeTrustKey {
+    Ed25519([u8; 32]),
+    MlDsa65(Vec<u8>),
+    Ed25519AndMlDsa65 {
+        ed25519: [u8; 32],
+        ml_dsa65: Vec<u8>,
+    },
+}
+
+/// Artifact signer and separate trial-outcome authority. Legacy constructors
+/// continue to choose Ed25519 for both roles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateTrust {
     pub generation_signer: GenerationTrustKey,
-    pub trial_outcome_signer: [u8; 32],
+    pub trial_outcome_signer: TrialOutcomeTrustKey,
 }
 
 impl UpdateTrust {
     pub fn ed25519(key: [u8; 32]) -> Self {
         Self {
             generation_signer: GenerationTrustKey::Ed25519(key),
-            trial_outcome_signer: key,
+            trial_outcome_signer: TrialOutcomeTrustKey::Ed25519(key),
         }
     }
 
     pub fn new(generation_signer: GenerationTrustKey, trial_outcome_signer: [u8; 32]) -> Self {
+        Self::with_outcome_signer(
+            generation_signer,
+            TrialOutcomeTrustKey::Ed25519(trial_outcome_signer),
+        )
+    }
+
+    pub fn with_outcome_signer(
+        generation_signer: GenerationTrustKey,
+        trial_outcome_signer: TrialOutcomeTrustKey,
+    ) -> Self {
         Self {
             generation_signer,
             trial_outcome_signer,
@@ -293,7 +396,7 @@ impl UpdateTransaction {
             verify(trial, &trust.generation_signer)?;
         }
         if let Some(outcome) = &journal.last_trial_outcome {
-            outcome.verify(&trust.trial_outcome_signer)?;
+            outcome.verify_with_trust(&trust.trial_outcome_signer)?;
         }
         if journal.active.generation_id == journal.recovery.generation_id
             || journal.trial.as_ref().is_some_and(|trial| {
@@ -348,7 +451,7 @@ impl UpdateTransaction {
             .clone()
             .ok_or(UpdateError::NoTrialPending)?;
         verify(&candidate, &self.trust.generation_signer)?;
-        outcome.verify(&self.trust.trial_outcome_signer)?;
+        outcome.verify_with_trust(&self.trust.trial_outcome_signer)?;
         if outcome.based_on_revision != self.journal.revision
             || outcome.generation_id != candidate.generation_id
             || !outcome
@@ -599,6 +702,19 @@ fn decode_signature(value: &str) -> Result<[u8; 64], UpdateError> {
     Ok(signature)
 }
 
+fn decode_hex_bytes(value: &str) -> Result<Vec<u8>, UpdateError> {
+    if !value.len().is_multiple_of(2) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(UpdateError::InvalidTrialOutcome);
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|index| {
+            u8::from_str_radix(&value[index..index + 2], 16)
+                .map_err(|_| UpdateError::InvalidTrialOutcome)
+        })
+        .collect()
+}
+
 fn acquire_writer_lock(path: &Path, owner_uid: u32) -> Result<File, UpdateError> {
     let parent = path.parent().ok_or(UpdateError::UnsafeJournal)?;
     fs::create_dir_all(parent)?;
@@ -716,6 +832,8 @@ mod tests {
     ) -> TrialOutcomeAttestation {
         let mut outcome = TrialOutcomeAttestation {
             version: 1,
+            signature_algorithm: None,
+            signer_key_id: None,
             based_on_revision: transaction.revision(),
             generation_id: trial.generation_id.clone(),
             artifact_sha256: trial.artifact_sha256.clone(),
@@ -760,16 +878,19 @@ mod tests {
 
     #[test]
     fn ml_dsa_generation_envelopes_survive_ab_journal_trial_and_reopen() {
-        let (path, dir, outcome_key) = setup("ml-dsa-journal");
+        let (path, dir, _legacy_outcome_key) = setup("ml-dsa-journal");
         let seed = [0x61; 32];
         let signing_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap();
+        let outcome_seed = [0x63; 32];
+        let outcome_signing_key =
+            PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &outcome_seed).unwrap();
         assert_eq!(
             signing_key.public_key().as_ref().len(),
             ML_DSA_65_PUBLIC_KEY_BYTES
         );
-        let trust = UpdateTrust::new(
+        let trust = UpdateTrust::with_outcome_signer(
             GenerationTrustKey::MlDsa65(signing_key.public_key().as_ref().to_vec()),
-            outcome_key.verifying_key().to_bytes(),
+            TrialOutcomeTrustKey::MlDsa65(outcome_signing_key.public_key().as_ref().to_vec()),
         );
         let active = pqc_intent(&dir, "active-pqc", b"active", &seed);
         let recovery = pqc_intent(&dir, "recovery-pqc", b"recovery", &seed);
@@ -781,7 +902,7 @@ mod tests {
         assert_eq!(transaction.begin_trial(candidate).unwrap(), 2);
         drop(transaction);
 
-        let mut reopened = UpdateTransaction::open_with_trust(&path, owner, trust).unwrap();
+        let mut reopened = UpdateTransaction::open_with_trust(&path, owner, trust.clone()).unwrap();
         assert_eq!(reopened.trial_generation(), Some("candidate-pqc"));
         let trial = reopened
             .development_candidate_descriptors()
@@ -793,6 +914,8 @@ mod tests {
             .unwrap();
         let mut outcome = TrialOutcomeAttestation {
             version: 1,
+            signature_algorithm: None,
+            signer_key_id: None,
             based_on_revision: reopened.revision(),
             generation_id: trial.generation_id.clone(),
             artifact_sha256: trial.artifact_sha256.clone(),
@@ -800,10 +923,43 @@ mod tests {
             decision: TrialOutcomeDecision::HealthApproved,
             signature_hex: String::new(),
         };
-        outcome.sign_with_key(&outcome_key).unwrap();
+        assert_eq!(
+            outcome.sign_with_ml_dsa_seed(&outcome_seed).unwrap().len(),
+            1952
+        );
         assert_eq!(reopened.apply_trial_outcome(outcome).unwrap(), 3);
         assert_eq!(reopened.active_generation(), "candidate-pqc");
         assert!(reopened.active_intent().signature_algorithm.as_deref() == Some("ml-dsa-65-v1"));
+        drop(reopened);
+
+        let reopened = UpdateTransaction::open_with_trust(&path, owner, trust.clone()).unwrap();
+        let receipt = reopened.last_trial_outcome().unwrap();
+        assert_eq!(receipt.version, 2);
+        assert_eq!(receipt.signature_algorithm.as_deref(), Some("ml-dsa-65-v1"));
+        assert!(receipt
+            .signer_key_id
+            .as_deref()
+            .unwrap()
+            .starts_with("core-trial-outcome-"));
+        assert_eq!(reopened.active_generation(), "candidate-pqc");
+        let wrong_trust = UpdateTrust::with_outcome_signer(
+            trust.generation_signer.clone(),
+            TrialOutcomeTrustKey::Ed25519([0x64; 32]),
+        );
+        drop(reopened);
+        assert!(matches!(
+            UpdateTransaction::open_with_trust(&path, owner, wrong_trust),
+            Err(UpdateError::InvalidTrialOutcome)
+        ));
+        let wrong_outcome_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[0x64; 32]).unwrap();
+        let wrong_pqc_trust = UpdateTrust::with_outcome_signer(
+            trust.generation_signer.clone(),
+            TrialOutcomeTrustKey::MlDsa65(wrong_outcome_key.public_key().as_ref().to_vec()),
+        );
+        assert!(matches!(
+            UpdateTransaction::open_with_trust(&path, owner, wrong_pqc_trust),
+            Err(UpdateError::InvalidTrialOutcome)
+        ));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1050,6 +1206,10 @@ mod tests {
             TrialOutcomeDecision::HealthApproved,
             &key,
         );
+        let outcome_json = serde_json::to_value(&outcome).unwrap();
+        let outcome_object = outcome_json.as_object().unwrap();
+        assert!(!outcome_object.contains_key("signature_algorithm"));
+        assert!(!outcome_object.contains_key("signer_key_id"));
         assert_eq!(transaction.apply_trial_outcome(outcome).unwrap(), 3);
         assert_eq!(transaction.active_generation(), "candidate");
         assert_eq!(transaction.trial_generation(), None);
@@ -1071,6 +1231,9 @@ mod tests {
 
         let mut journal: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let stored_outcome = journal["last_trial_outcome"].as_object().unwrap();
+        assert!(!stored_outcome.contains_key("signature_algorithm"));
+        assert!(!stored_outcome.contains_key("signer_key_id"));
         journal["last_trial_outcome"]["decision"] = serde_json::json!("health_rejected");
         fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
         assert!(matches!(

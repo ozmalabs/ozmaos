@@ -23,7 +23,11 @@ The update journal can persist and reverify either generation format when
 opened with an explicit `GenerationTrustKey`. New `UpdateTrust` APIs separate
 the generation artifact signer from the trial-outcome signer. Existing APIs
 continue to select Ed25519 for both. The focused journal test exercises an
-ML-DSA-signed active, recovery, and trial generation through reopen and commit.
+ML-DSA-signed active, recovery, candidate, and health outcome through reopen
+and approval. Version 2 outcome signatures have a separate domain/profile and
+`core-trial-outcome-` key ID; v1 outcomes omit the added algorithm/key-ID fields
+and retain their serialized shape. The new trust type can explicitly permit
+Ed25519, ML-DSA-65, or both during migration.
 The host-side slot stager also has an explicit envelope API and a test carries
 an ML-DSA candidate through copy verification into A/B trial selection. Current
 staging callers still use the Ed25519 compatibility API.
@@ -36,8 +40,9 @@ and TLS 1.2-only peers. Existing constructors retain their prior TLS defaults;
 the PQC profile is not selected by runtime policy yet.
 
 This does not yet make the complete boot or update path PQC-required. Normal
-boot selection and current staging callers still use the Ed25519 path, and
-trial outcome attestations remain Ed25519. Portable-app publisher signatures,
+boot selection and current staging callers still use the Ed25519 path. The
+existing QEMU health-outcome caller also remains on Ed25519 despite the new
+ML-DSA-65 v2 model API. Portable-app publisher signatures,
 enrollment, revocation, membership, node identity, status evidence, and several
 other trust boundaries also remain Ed25519. No production trust provisioning,
 key custody, rotation, or anti-rollback policy is defined here.
@@ -64,8 +69,8 @@ authentication controls when enabling the opt-in hybrid profile.
 1. Wire algorithm-tagged trust into normal boot selection and current slot
    staging callers; add explicit legacy policy and retained vectors. The
    optional startup intent hook alone does not change boot selection.
-2. Add ML-DSA-65 trial-outcome attestations so both candidate and outcome
-   authorization can use the selected trust profile.
+2. Wire the v2 trial-outcome signer into runtime/QEMU trust configuration and
+   retain an explicit legacy overlap policy.
 3. Migrate portable-app and release/catalog publisher envelopes, preserving
    signer identity, authorization, and explicit Ed25519 overlap.
 4. Review enrollment, membership, revocation, and status contracts with peer

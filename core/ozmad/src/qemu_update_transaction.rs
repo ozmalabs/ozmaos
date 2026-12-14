@@ -77,6 +77,8 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
                 .ok_or_else(|| invalid_data("pending trial descriptor is absent"))?;
             let mut outcome = TrialOutcomeAttestation {
                 version: 1,
+                signature_algorithm: None,
+                signer_key_id: None,
                 based_on_revision: transaction.revision(),
                 generation_id: trial.generation_id.clone(),
                 artifact_sha256: trial.artifact_sha256.clone(),

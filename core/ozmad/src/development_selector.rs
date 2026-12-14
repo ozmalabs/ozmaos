@@ -516,6 +516,8 @@ mod tests {
         fs::rename(&counted, root.join("EFI/Linux/ozma-b+0-1.efi")).unwrap();
         let mut outcome = TrialOutcomeAttestation {
             version: 1,
+            signature_algorithm: None,
+            signer_key_id: None,
             based_on_revision: transaction.revision(),
             generation_id: "trial-b".into(),
             artifact_sha256: trial_digest,
