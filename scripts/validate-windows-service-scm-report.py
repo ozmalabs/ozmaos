@@ -2073,7 +2073,15 @@ def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_
         "feed_cursor": {"owner": file_owner, "watermark": 2, "after_sequence": 1},
         "feed_page": {
             "watermark": 2,
-            "entries": [{"sequence": 2, "kind": "created", **entry_b}],
+            "entries": [
+                {
+                    "sequence": 2,
+                    "kind": "created",
+                    **entry_b,
+                    "old_path": None,
+                    "replaced_entry_id": None,
+                }
+            ],
             "next": None,
         },
         "snapshot_cursor": {

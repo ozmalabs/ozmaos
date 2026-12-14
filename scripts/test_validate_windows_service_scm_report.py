@@ -206,7 +206,7 @@ CASES["dashboard_service_restart_replay"] = {
         "owner":_dashboard_owner, "app_instance":_dashboard_app_instance,
         "session":_dashboard_session, "service_pid_before":11, "service_pid_after_restart":12,
         "feed_cursor":{"owner":_dashboard_owner,"watermark":2,"after_sequence":1},
-        "feed_page":{"watermark":2,"entries":[{"sequence":2,"kind":"created","entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":_dashboard_revision_b}],"next":None},
+        "feed_page":{"watermark":2,"entries":[{"sequence":2,"kind":"created","entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":_dashboard_revision_b,"old_path":None,"replaced_entry_id":None}],"next":None},
         "snapshot_cursor":{"owner":_dashboard_owner,"entry_sequence":2,"content_sequence":3,"after_path":"/dashboard/a"},
         "snapshot_page":{"entry_sequence":2,"content_sequence":3,"entries":[{"entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":_dashboard_revision_b}],"next":None},
         "owner_continuity":True,
