@@ -4526,12 +4526,41 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
-    fn windows_ozmafs_receipt_capacity_preserves_replay_and_rejects_new_put_after_reopen() {
+    fn windows_ozmafs_receipt_capacity_matches_shared_vector_and_retries_after_reclaim() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/ozmafs-receipt-capacity-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            vector["receipt_capacity"].as_u64(),
+            Some(WINDOWS_OZMAFS_MAX_RECEIPTS)
+        );
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let item = vector["scope"]["item"].as_str().unwrap();
+        let seed = &vector["seed_commit"];
+        let unseen = &vector["unseen_put"];
+        let decode = |field: &serde_json::Value| {
+            field
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
         let directory = TestDirectory::new();
         let database = directory.path().join("receipt-capacity.sqlite");
         let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
         let committed = provider
-            .put("alice", "note", "receipt-cap-first", 0, b"kept")
+            .put(
+                owner,
+                item,
+                seed["request_id"].as_str().unwrap(),
+                0,
+                &decode(&seed["payload_hex"]),
+            )
             .unwrap();
         assert_eq!(committed.outcome, ItemPutOutcome::Committed);
         assert_eq!(committed.revision, Some(1));
@@ -4542,20 +4571,18 @@ mod sqlite_private_settings_tests {
             let transaction = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .unwrap();
-            for index in 1..WINDOWS_OZMAFS_MAX_RECEIPTS {
-                let request_id = format!("receipt-cap-fill-{index}");
-                transaction
-                    .execute(
-                        "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision,outcome) \
-                         VALUES('alice',?1,'fixture',0,'fixture-digest',x'',0,NULL,0,'conflict')",
-                        [request_id],
-                    )
-                    .unwrap();
+            let fixture = &vector["fixture_receipts"];
+            for index in 0..fixture["count"].as_u64().unwrap() {
+                let request_id =
+                    format!("{}{index}", fixture["request_id_prefix"].as_str().unwrap());
+                transaction.execute(
+                    "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision,outcome) VALUES(?1,?2,'fixture',0,'fixture-digest',x'',0,NULL,0,'conflict')",
+                    params![owner, request_id],
+                ).unwrap();
             }
             transaction.commit().unwrap();
             connection.execute_batch("PRAGMA query_only=ON;").unwrap();
         }
-
         let read_state = |provider: &SqliteFileEntryReadProvider| {
             let connection = provider.connection.lock().unwrap();
             let revision_rows = connection
@@ -4575,8 +4602,8 @@ mod sqlite_private_settings_tests {
                 .unwrap();
             let head_revision = connection
                 .query_row(
-                    "SELECT revision FROM heads WHERE owner='alice' AND item='note'",
-                    [],
+                    "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
+                    params![owner, item],
                     |row| row.get::<_, u64>(0),
                 )
                 .unwrap();
@@ -4601,29 +4628,47 @@ mod sqlite_private_settings_tests {
                 receipt_payload_bytes,
             )
         };
-
         let full_state = read_state(&provider);
-        assert_eq!(full_state.0, 1);
-        assert_eq!(full_state.1, 4);
-        assert_eq!(full_state.2, 1);
-        assert_eq!(full_state.3, 1);
-        assert_eq!(full_state.4, WINDOWS_OZMAFS_MAX_RECEIPTS);
-        assert_eq!(full_state.5, 4);
+        let full_expected = &vector["full_state"];
+        assert_eq!(
+            (full_state.4, full_state.2, full_state.0, full_state.1),
+            (
+                full_expected["receipt_count"].as_u64().unwrap(),
+                full_expected["item_count"].as_u64().unwrap(),
+                full_expected["revision_count"].as_u64().unwrap(),
+                full_expected["stored_payload_bytes"].as_u64().unwrap(),
+            )
+        );
+        assert_eq!(vector["denial_state_unchanged"], true);
         assert_eq!(
             provider
-                .put("alice", "note", "receipt-cap-first", 0, b"kept")
+                .put(
+                    owner,
+                    item,
+                    seed["request_id"].as_str().unwrap(),
+                    0,
+                    &decode(&seed["payload_hex"])
+                )
                 .unwrap(),
-            committed,
-            "an exact committed retry must resolve before receipt-cap rejection"
+            committed
         );
         assert_eq!(
-            provider.put("alice", "overflow", "receipt-cap-overflow", 0, b"new"),
+            provider.put(
+                owner,
+                unseen["item"].as_str().unwrap(),
+                unseen["request_id"].as_str().unwrap(),
+                0,
+                &decode(&unseen["payload_hex"])
+            ),
             Err(PipeBrokerFault::ResourceExhausted)
         );
         assert_eq!(read_state(&provider), full_state);
-        assert_eq!(provider.get("alice", "note", None).unwrap().bytes, b"kept");
         assert_eq!(
-            provider.get("alice", "overflow", None),
+            provider.get(owner, item, None).unwrap().bytes,
+            decode(&seed["payload_hex"])
+        );
+        assert_eq!(
+            provider.get(owner, unseen["item"].as_str().unwrap(), None),
             Err(PipeBrokerFault::NotFound)
         );
         drop(provider);
@@ -4631,19 +4676,106 @@ mod sqlite_private_settings_tests {
         let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
         assert_eq!(
             reopened
-                .put("alice", "note", "receipt-cap-first", 0, b"kept")
+                .put(
+                    owner,
+                    item,
+                    seed["request_id"].as_str().unwrap(),
+                    0,
+                    &decode(&seed["payload_hex"])
+                )
                 .unwrap(),
             committed
         );
         assert_eq!(
-            reopened.put("alice", "overflow", "receipt-cap-overflow", 0, b"new"),
+            reopened.put(
+                owner,
+                unseen["item"].as_str().unwrap(),
+                unseen["request_id"].as_str().unwrap(),
+                0,
+                &decode(&unseen["payload_hex"])
+            ),
             Err(PipeBrokerFault::ResourceExhausted)
         );
         assert_eq!(read_state(&reopened), full_state);
-        assert_eq!(reopened.get("alice", "note", None).unwrap().bytes, b"kept");
         assert_eq!(
-            reopened.get("alice", "overflow", None),
+            reopened.get(owner, item, None).unwrap().bytes,
+            decode(&seed["payload_hex"])
+        );
+        assert_eq!(
+            reopened.get(owner, unseen["item"].as_str().unwrap(), None),
             Err(PipeBrokerFault::NotFound)
+        );
+
+        let reclaim_id = vector["reclaim_fixture_request_id"].as_str().unwrap();
+        {
+            let connection = reopened.connection.lock().unwrap();
+            connection.execute_batch("PRAGMA query_only=OFF;").unwrap();
+            connection
+                .execute(
+                    "DELETE FROM receipts WHERE owner=?1 AND request_id=?2",
+                    params![owner, reclaim_id],
+                )
+                .unwrap();
+            connection.execute_batch("PRAGMA query_only=ON;").unwrap();
+        }
+        let reclaimed_state = read_state(&reopened);
+        let reclaimed_expected = &vector["reclaimed_state"];
+        assert_eq!(
+            (
+                reclaimed_state.4,
+                reclaimed_state.2,
+                reclaimed_state.0,
+                reclaimed_state.1
+            ),
+            (
+                reclaimed_expected["receipt_count"].as_u64().unwrap(),
+                reclaimed_expected["item_count"].as_u64().unwrap(),
+                reclaimed_expected["revision_count"].as_u64().unwrap(),
+                reclaimed_expected["stored_payload_bytes"].as_u64().unwrap(),
+            )
+        );
+        let recovered = reopened
+            .put(
+                owner,
+                unseen["item"].as_str().unwrap(),
+                unseen["request_id"].as_str().unwrap(),
+                0,
+                &decode(&unseen["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(recovered.outcome, ItemPutOutcome::Committed);
+        assert_eq!(
+            recovered.revision,
+            Some(
+                vector["unseen_put"]["post_reclaim_revision"]
+                    .as_u64()
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            reopened
+                .get(owner, unseen["item"].as_str().unwrap(), None)
+                .unwrap()
+                .bytes,
+            decode(&unseen["payload_hex"])
+        );
+        let post_reclaim_state = read_state(&reopened);
+        let post_reclaim_expected = &vector["post_reclaim_state"];
+        assert_eq!(
+            (
+                post_reclaim_state.4,
+                post_reclaim_state.2,
+                post_reclaim_state.0,
+                post_reclaim_state.1
+            ),
+            (
+                post_reclaim_expected["receipt_count"].as_u64().unwrap(),
+                post_reclaim_expected["item_count"].as_u64().unwrap(),
+                post_reclaim_expected["revision_count"].as_u64().unwrap(),
+                post_reclaim_expected["stored_payload_bytes"]
+                    .as_u64()
+                    .unwrap(),
+            )
         );
     }
 

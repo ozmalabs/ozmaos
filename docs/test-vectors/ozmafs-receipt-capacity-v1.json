@@ -1,0 +1,55 @@
+{
+  "vector_version": 1,
+  "receipt_capacity": 4096,
+  "scope": {
+    "owner": "capacity-owner",
+    "item": "capacity-item"
+  },
+  "seed_commit": {
+    "request_id": "capacity-seed-commit",
+    "expected_revision": 0,
+    "payload_hex": "73656564"
+  },
+  "fixture_receipts": {
+    "request_id_prefix": "capacity-fill-",
+    "count": 4095,
+    "kind": "terminal_conflict"
+  },
+  "exact_replay": {
+    "request_id": "capacity-seed-commit",
+    "expected_revision": 0,
+    "payload_hex": "73656564",
+    "outcome": "committed",
+    "revision": 1
+  },
+  "unseen_put": {
+    "request_id": "capacity-unseen",
+    "item": "capacity-overflow",
+    "expected_revision": 0,
+    "payload_hex": "6e6577",
+    "full_outcome": "resource_exhausted",
+    "receipt_present": false,
+    "post_reclaim_outcome": "committed",
+    "post_reclaim_revision": 2
+  },
+  "full_state": {
+    "receipt_count": 4096,
+    "item_count": 1,
+    "revision_count": 1,
+    "stored_payload_bytes": 4
+  },
+  "denial_state_unchanged": true,
+  "reclaim_fixture_request_id": "capacity-fill-0",
+  "reclaimed_state": {
+    "receipt_count": 4095,
+    "item_count": 1,
+    "revision_count": 1,
+    "stored_payload_bytes": 4
+  },
+  "post_reclaim_state": {
+    "receipt_count": 4096,
+    "item_count": 2,
+    "revision_count": 2,
+    "stored_payload_bytes": 7
+  }
+}

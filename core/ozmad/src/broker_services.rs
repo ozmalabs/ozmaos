@@ -729,7 +729,7 @@ where
                     );
                 let receipt = match result {
                     Ok(receipt) => receipt,
-                    Err(StoreError::Conflict { .. } | StoreError::QuotaExceeded) => {
+                    Err(StoreError::Conflict { .. }) => {
                         #[cfg(feature = "sqlite-provider")]
                         let receipt = if let Some(store) = self.sqlite_item_store.as_deref_mut() {
                             store.lookup_receipt(&owner, &request.request_id)
@@ -744,6 +744,25 @@ where
                             .as_deref_mut()
                             .and_then(|store| store.lookup_receipt(&owner, &request.request_id));
                         receipt.ok_or(BrokerFault::Unavailable)?
+                    }
+                    Err(StoreError::QuotaExceeded) => {
+                        #[cfg(feature = "sqlite-provider")]
+                        let receipt = if let Some(store) = self.sqlite_item_store.as_deref_mut() {
+                            store.lookup_receipt(&owner, &request.request_id)
+                        } else {
+                            self.item_store
+                                .as_deref_mut()
+                                .and_then(|store| store.lookup_receipt(&owner, &request.request_id))
+                        };
+                        #[cfg(not(feature = "sqlite-provider"))]
+                        let receipt = self
+                            .item_store
+                            .as_deref_mut()
+                            .and_then(|store| store.lookup_receipt(&owner, &request.request_id));
+                        match receipt {
+                            Some(receipt) => receipt,
+                            None => return Err(BrokerFault::ResourceExhausted),
+                        }
                     }
                     Err(error) => return Err(map_item_store_error(error)),
                 };
@@ -2342,6 +2361,91 @@ mod tests {
             Err(BrokerFault::NotFound)
         );
         drop(services);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "sqlite-provider")]
+    #[test]
+    fn broker_maps_unreceipted_sqlite_receipt_capacity_to_resource_exhausted() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/ozmafs-receipt-capacity-v1.json"
+        ))
+        .unwrap();
+        let dir = temp_dir();
+        let mut workloads = LocalWorkloadStore::open(dir.join("workloads.json")).unwrap();
+        let mut settings = PrivateSettingsStore::open(dir.join("settings.json")).unwrap();
+        let mut sqlite =
+            crate::sqlite_item_store::SqliteItemStore::open(dir.join("items.sqlite")).unwrap();
+        let ctx = context("capacity-owner", "capacity-app");
+        let owner = format!("owner-{:x}", Sha256::digest(&ctx.owner));
+        let seed = &vector["seed_commit"];
+        let unseen = &vector["unseen_put"];
+        let decode = |field: &serde_json::Value| {
+            field
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let seed_receipt = sqlite
+            .put(
+                &owner,
+                vector["scope"]["item"].as_str().unwrap(),
+                seed["request_id"].as_str().unwrap(),
+                0,
+                &decode(&seed["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(seed_receipt.revision, Some(1));
+        let filler = &vector["fixture_receipts"];
+        sqlite.seed_receipt_capacity_fixture(
+            &owner,
+            filler["request_id_prefix"].as_str().unwrap(),
+            filler["count"].as_u64().unwrap(),
+        );
+        let leases = Arc::new(Mutex::new(
+            crate::sqlite_item_store::SqliteOpenLeaseManager::new(16).unwrap(),
+        ));
+        let mut services = BrokerServices::<AppSessionContext, _, _>::new(
+            &mut workloads,
+            policy(),
+            &mut settings,
+            policy(),
+        )
+        .with_sqlite_item_store(&mut sqlite)
+        .with_sqlite_open_leases(Arc::clone(&leases));
+        let replay = request(
+            seed["request_id"].as_str().unwrap(),
+            Operation::OzmaFsPut,
+            json!({
+                "item": vector["scope"]["item"],
+                "bytes": decode(&seed["payload_hex"]),
+                "expected_revision": 0
+            }),
+        );
+        assert_eq!(services.handle(&ctx, &replay).unwrap()["revision"], 1);
+        let denied = request(
+            unseen["request_id"].as_str().unwrap(),
+            Operation::OzmaFsPut,
+            json!({
+                "item": unseen["item"],
+                "bytes": decode(&unseen["payload_hex"]),
+                "expected_revision": 0
+            }),
+        );
+        assert_eq!(
+            services.handle(&ctx, &denied),
+            Err(BrokerFault::ResourceExhausted)
+        );
+        drop(services);
+        assert_eq!(
+            sqlite.lookup_receipt(&owner, unseen["request_id"].as_str().unwrap()),
+            None
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

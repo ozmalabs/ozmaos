@@ -39,7 +39,7 @@
       "limitations": [
         "Interruption after completed syscalls and process reopen are tested; partial writes, power loss, and hardware durability are not. Collaboration proposal events remain volatile and are not revision receipts."
       ],
-      "normative_source_sha256": "532d77a3df83e959a2cf2d5d0335b5dbee693d6c3326ff158d52e272ef186f08"
+      "normative_source_sha256": "afdf7dfd818cfa1dd628975cde2fd3b36594159fd4f460f4457a5b4589ffba4d"
     },
     {
       "id": "provider-fencing",
@@ -52,7 +52,7 @@
       "limitations": [
         "No qualified provider enforces distributed writer fencing or writable relocation"
       ],
-      "normative_source_sha256": "532d77a3df83e959a2cf2d5d0335b5dbee693d6c3326ff158d52e272ef186f08"
+      "normative_source_sha256": "afdf7dfd818cfa1dd628975cde2fd3b36594159fd4f460f4457a5b4589ffba4d"
     },
     {
       "id": "workload-containment",

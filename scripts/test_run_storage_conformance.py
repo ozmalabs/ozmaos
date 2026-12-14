@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import copy
+import json
 import unittest
 from pathlib import Path
 
@@ -12,6 +14,12 @@ SPEC = importlib.util.spec_from_file_location("run_storage_conformance", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+VECTOR_VALIDATOR_SPEC = importlib.util.spec_from_file_location(
+    "validate_storage_vectors", Path(__file__).with_name("validate-storage-vectors.py")
+)
+assert VECTOR_VALIDATOR_SPEC is not None and VECTOR_VALIDATOR_SPEC.loader is not None
+VECTOR_VALIDATOR = importlib.util.module_from_spec(VECTOR_VALIDATOR_SPEC)
+VECTOR_VALIDATOR_SPEC.loader.exec_module(VECTOR_VALIDATOR)
 
 
 class SelectorCountTests(unittest.TestCase):
@@ -61,6 +69,31 @@ class SelectorCountTests(unittest.TestCase):
         self.assertIn('"core/ozmad/src/ozma_log.rs"', source)
         self.assertIn('"platform/windows-host/src/windows_logs.rs"', source)
         self.assertIn('"platform/windows-host/src/windows_log_sqlite.rs"', source)
+
+    def test_runner_registers_receipt_capacity_consumers_and_hashes_vector(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        for selector in (
+            "receipt_capacity_matches_shared_vector_and_retries_after_reclaim",
+            "sqlite_receipt_capacity_matches_shared_vector_and_retries_after_reclaim",
+            "broker_maps_unreceipted_sqlite_receipt_capacity_to_resource_exhausted",
+            "windows_ozmafs_receipt_capacity_matches_shared_vector_and_retries_after_reclaim",
+        ):
+            self.assertIn(selector, source)
+        self.assertIn('"docs/test-vectors/ozmafs-receipt-capacity-v1.json"', source)
+
+    def test_receipt_capacity_vector_rejects_semantic_mutations(self):
+        vector_path = Path(__file__).parents[1] / "docs/test-vectors/ozmafs-receipt-capacity-v1.json"
+        vector = json.loads(vector_path.read_text(encoding="utf-8"))
+        for mutate in (
+            lambda v: v["unseen_put"].__setitem__("receipt_present", True),
+            lambda v: v["unseen_put"].__setitem__("full_outcome", "unavailable"),
+            lambda v: v["reclaimed_state"].__setitem__("receipt_count", 4096),
+            lambda v: v.__setitem__("denial_state_unchanged", False),
+        ):
+            candidate = copy.deepcopy(vector)
+            mutate(candidate)
+            with self.assertRaises(ValueError):
+                VECTOR_VALIDATOR.validate_receipt_capacity(candidate)
 
 
 if __name__ == "__main__":

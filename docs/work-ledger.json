@@ -325,6 +325,9 @@
       "evidence_paths": [
         "core/ozmad/src/ozmafs.rs",
         "core/ozmad/src/broker_services.rs",
+        "docs/test-vectors/ozmafs-receipt-capacity-v1.json",
+        "docs/ozmafs.md",
+        "platform/windows-host/src/lib.rs",
         "core/ozmad/src/broker_runtime.rs",
         "core/ozmad/src/manifest_policy.rs",
         "core/ozmad/src/trusted_launcher.rs",
@@ -1740,7 +1743,8 @@
         "core/ozmad/src/app_session.rs",
         "scripts/run-storage-conformance.py",
         "/tmp/ozmaos-fs8-sqlite-writer-lock.json",
-        "/tmp/ozmaos-storage-conformance-fs8-snapshot.json"
+        "/tmp/ozmaos-storage-conformance-fs8-snapshot.json",
+        "/tmp/ozmaos-receipt-capacity.json"
       ],
       "limitations": [
         "The standalone Python SQLite reference and Rust SqliteItemStore now consume the shared storage vector: commit, close/reopen, exact request replay, stale-CAS receipt, and unchanged head/data. The storage runner exercises all three providers. This proves only the covered local item-provider semantics; graph/edge APIs, authority and durability promotion remain separate.",
@@ -1748,7 +1752,8 @@
         "SQLite files require an effective-user-owned private parent, a singly-linked 0600 database, NOFOLLOW, and private WAL/SHM sidecars. SqliteItemStore retains a private 0600 nonblocking flock sidecar for the handle lifetime. A focused subprocess test proves a second cooperating provider process fails with the existing-writer open error while the first handle is live, then opens successfully after it closes; this selector is part of the storage conformance runner. The updated 30-check runner passed; report /tmp/ozmaos-fs8-sqlite-writer-lock.json SHA-256 4dbb6fc32cb59c7d816c182c5bdfdeea100a8476c6a1d18ab7fb7085b3fcbbc1. The existing subprocess check covers termination after a completed commit before the reply, followed by reopen and exact receipt replay on the tested local filesystem. The advisory lock does not authorize noncooperating writers or defend against hostile same-UID replacement; it does not establish power-loss, hardware durability, or distributed fencing.",
         "The shared local check now exercises the sqlite-provider feature, broker/runtime config routes, Clippy, and binary compilation; hosted CI evidence is pending.",
         "The direct Rust SQLite parity selector and shared storage runner passed locally; the report is /tmp/ozmaos-fs8-rust-sqlite-parity.json. This is process-level local provider evidence, not power-loss durability, multi-process data-write coordination, or distributed fencing qualification.",
-        "A bounded owner-scoped file-entry snapshot now returns current path-to-item edges in canonical path order from LocalItemStore and Rust SQLite. Its continuation cursor binds owner-local entry and content sequences, invalidating on either graph or item revision changes. The shared storage runner passed all 32 checks, including cross-provider parity for path/item/revision values, ordering, paging, owner mismatch, bounds, and cursor invalidation. `entry_id` remains provider-local and is excluded from portable equality; report /tmp/ozmaos-storage-conformance-fs8-snapshot.json SHA-256 7166ba113cb70ede625ab58c3e29ff6cef680b001033b6ace7d5648be2cbf014. The 1.15 follow-up adds owner-scoped snapshot broker operation 37 and typed C/C++ helpers, gated to provider ABI 1.15; owner is still derived from session authority and the cursor is checked against it. Provider-local entry IDs are not portable. This remains development evidence: no Parquet projection, external writable provider, workspace adapters, native-service parity, or provider qualification is established."
+        "A bounded owner-scoped file-entry snapshot now returns current path-to-item edges in canonical path order from LocalItemStore and Rust SQLite. Its continuation cursor binds owner-local entry and content sequences, invalidating on either graph or item revision changes. The shared storage runner passed all 32 checks, including cross-provider parity for path/item/revision values, ordering, paging, owner mismatch, bounds, and cursor invalidation. `entry_id` remains provider-local and is excluded from portable equality; report /tmp/ozmaos-storage-conformance-fs8-snapshot.json SHA-256 7166ba113cb70ede625ab58c3e29ff6cef680b001033b6ace7d5648be2cbf014. The 1.15 follow-up adds owner-scoped snapshot broker operation 37 and typed C/C++ helpers, gated to provider ABI 1.15; owner is still derived from session authority and the cursor is checked against it. Provider-local entry IDs are not portable. This remains development evidence: no Parquet projection, external writable provider, workspace adapters, native-service parity, or provider qualification is established.",
+        "The shared OzmaFS receipt-capacity vector fills 4,096 receipts, proves exact replay at capacity, nonpersisted ResourceExhausted with unchanged state across provider reopen, and same-request success after reclaim. Core LocalItemStore, Core SQLite, the Core broker route, and Windows SQLite tests consume the vector; the local runner passed 38 checks with one Windows-native-only skip. Report /tmp/ozmaos-receipt-capacity.json SHA-256 0e422efe75087a23fd531af9ec548207809d915315038dd6ec0f1872594ad777. The Windows selector passed under Wine. This is local development evidence; native Windows SCM evidence remains the separate hosted run recorded under windows-scm-ozmafs-receipt-capacity, and full 2C/provider-matrix closure remains open."
       ]
     },
     {

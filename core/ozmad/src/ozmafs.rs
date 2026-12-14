@@ -376,7 +376,7 @@ impl LocalItemStore {
             };
         }
         if self.state.receipts.len() >= MAX_RECEIPTS {
-            return Err(StoreError::Invalid("receipt capacity exhausted"));
+            return Err(StoreError::QuotaExceeded);
         }
         let item_index = self
             .state
@@ -2955,6 +2955,172 @@ mod tests {
             store.snapshot(owner, None, 1).unwrap().sequence,
             stale["current_revision"].as_u64().unwrap()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn receipt_capacity_matches_shared_vector_and_retries_after_reclaim() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/ozmafs-receipt-capacity-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        assert_eq!(
+            vector["receipt_capacity"].as_u64(),
+            Some(MAX_RECEIPTS as u64)
+        );
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let item = vector["scope"]["item"].as_str().unwrap();
+        let seed = &vector["seed_commit"];
+        let replay = &vector["exact_replay"];
+        let unseen = &vector["unseen_put"];
+        let decode = |field: &serde_json::Value| {
+            field
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let root = temp_store();
+        let mut store = open_item_store_retry(&root).unwrap();
+        let committed = store
+            .put(
+                owner,
+                item,
+                seed["request_id"].as_str().unwrap(),
+                seed["expected_revision"].as_u64().unwrap(),
+                &decode(&seed["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(committed.revision, Some(1));
+        let filler = &vector["fixture_receipts"];
+        for index in 0..filler["count"].as_u64().unwrap() {
+            let request_id = format!("{}{index}", filler["request_id_prefix"].as_str().unwrap());
+            store.state.receipts.push(ReceiptRecord {
+                owner: owner.to_owned(),
+                request_id: request_id.clone(),
+                fingerprint: "0".repeat(64),
+                receipt: PutReceipt {
+                    request_id,
+                    revision: None,
+                    outcome: ReceiptOutcome::Conflict {
+                        current_revision: 0,
+                    },
+                },
+            });
+        }
+        let full = store.state.clone();
+        store.persist_state(full.clone()).unwrap();
+        assert_eq!(vector["denial_state_unchanged"], true);
+        assert_eq!(full.receipts.len(), vector["full_state"]["receipt_count"]);
+        assert_eq!(full.items.len(), vector["full_state"]["item_count"]);
+        assert_eq!(
+            full.items
+                .iter()
+                .map(|entry| entry.revisions.len())
+                .sum::<usize>(),
+            vector["full_state"]["revision_count"]
+        );
+        assert_eq!(
+            full.stored_bytes,
+            vector["full_state"]["stored_payload_bytes"]
+        );
+        assert_eq!(
+            store
+                .put(
+                    owner,
+                    item,
+                    replay["request_id"].as_str().unwrap(),
+                    replay["expected_revision"].as_u64().unwrap(),
+                    &decode(&replay["payload_hex"]),
+                )
+                .unwrap(),
+            committed
+        );
+        let unseen_item = unseen["item"].as_str().unwrap();
+        let unseen_id = unseen["request_id"].as_str().unwrap();
+        let unseen_bytes = decode(&unseen["payload_hex"]);
+        assert_eq!(
+            store.put(owner, unseen_item, unseen_id, 0, &unseen_bytes),
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(
+            serde_json::to_value(&store.state).unwrap(),
+            serde_json::to_value(&full).unwrap()
+        );
+        drop(store);
+        let mut reopened = open_item_store_retry(&root).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reopened.state).unwrap(),
+            serde_json::to_value(&full).unwrap()
+        );
+        assert_eq!(
+            reopened.put(owner, unseen_item, unseen_id, 0, &unseen_bytes),
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(
+            serde_json::to_value(&reopened.state).unwrap(),
+            serde_json::to_value(&full).unwrap()
+        );
+        let reclaim_id = vector["reclaim_fixture_request_id"].as_str().unwrap();
+        let mut reclaimed = reopened.state.clone();
+        reclaimed
+            .receipts
+            .retain(|receipt| receipt.request_id != reclaim_id);
+        assert_eq!(
+            reclaimed.receipts.len(),
+            vector["reclaimed_state"]["receipt_count"]
+        );
+        assert_eq!(
+            reclaimed.items.len(),
+            vector["reclaimed_state"]["item_count"]
+        );
+        assert_eq!(
+            reclaimed.stored_bytes,
+            vector["reclaimed_state"]["stored_payload_bytes"]
+        );
+        reopened.persist_state(reclaimed).unwrap();
+        let after_reclaim = reopened
+            .put(owner, unseen_item, unseen_id, 0, &unseen_bytes)
+            .unwrap();
+        assert_eq!(
+            after_reclaim.revision,
+            Some(
+                vector["unseen_put"]["post_reclaim_revision"]
+                    .as_u64()
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            reopened.get(owner, unseen_item, None).unwrap().bytes,
+            unseen_bytes
+        );
+        assert_eq!(
+            reopened.state.receipts.len(),
+            vector["post_reclaim_state"]["receipt_count"]
+        );
+        assert_eq!(
+            reopened.state.items.len(),
+            vector["post_reclaim_state"]["item_count"]
+        );
+        assert_eq!(
+            reopened
+                .state
+                .items
+                .iter()
+                .map(|entry| entry.revisions.len())
+                .sum::<usize>(),
+            vector["post_reclaim_state"]["revision_count"]
+        );
+        assert_eq!(
+            reopened.state.stored_bytes,
+            vector["post_reclaim_state"]["stored_payload_bytes"]
+        );
+        drop(reopened);
         fs::remove_dir_all(root).unwrap();
     }
 

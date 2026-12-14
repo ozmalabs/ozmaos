@@ -214,6 +214,8 @@ key and returns committed or terminal conflict/quota receipts. If the global
 `ResourceExhausted` before mutation and writes no receipt; repeating that ID
 while full is denied again, while the same ID may execute after receipt
 capacity is reclaimed. Existing exact receipts continue to replay at capacity.
+The shared provider scenario is pinned in
+[`ozmafs-receipt-capacity-v1.json`](test-vectors/ozmafs-receipt-capacity-v1.json).
 Get may read a
 head or pinned revision. Lease requests bind opaque incarnation tokens to the
 authenticated app instance and owner. The signed-app QEMU smoke on a provisional kernel exercises snapshot/feed

@@ -184,6 +184,21 @@ def main() -> int:
             "cargo",
         ),
         (
+            "Core LocalItemStore enforces shared OzmaFS receipt capacity vector",
+            ["cargo", "test", "-p", "ozmad", "--lib", "receipt_capacity_matches_shared_vector_and_retries_after_reclaim"],
+            "cargo",
+        ),
+        (
+            "Core SQLite provider enforces shared OzmaFS receipt capacity vector",
+            ["cargo", "test", "-p", "ozmad", "--features", "sqlite-provider", "--lib", "sqlite_receipt_capacity_matches_shared_vector_and_retries_after_reclaim"],
+            "cargo",
+        ),
+        (
+            "Core broker maps unreceipted OzmaFS quota exhaustion",
+            ["cargo", "test", "-p", "ozmad", "--features", "sqlite-provider", "--lib", "broker_maps_unreceipted_sqlite_receipt_capacity_to_resource_exhausted"],
+            "cargo",
+        ),
+        (
             "Rust SQLite writer lock excludes a second process and releases on close",
             [
                 "cargo",
@@ -364,6 +379,7 @@ def main() -> int:
         for label, selector in (
             ("Windows memory sequenced log provider matches shared vector", "windows_memory_sequenced_log_matches_shared_vector_and_volatile_reopen"),
             ("Windows SQLite sequenced log provider matches shared vector across reopen", "sqlite_sequenced_log_matches_shared_vector_across_reopen"),
+            ("Windows SQLite OzmaFS provider enforces shared receipt capacity vector", "windows_ozmafs_receipt_capacity_matches_shared_vector_and_retries_after_reclaim"),
         ):
             checks.append((
                 label,
@@ -405,7 +421,7 @@ def main() -> int:
         )
     if os.name != "nt":
         records.append({
-            "label": "Windows memory and SQLite sequenced-log shared-vector selectors",
+            "label": "Windows memory/SQLite sequenced-log and receipt-capacity shared-vector selectors",
             "result": "skipped",
             "reason": "these native Windows providers are executed by the Windows host test suite",
         })
@@ -426,6 +442,9 @@ def main() -> int:
             "docs/test-vectors/sequenced-log-provider-v1.json": hashlib.sha256(
                 (ROOT / "docs/test-vectors/sequenced-log-provider-v1.json").read_bytes()
             ).hexdigest(),
+            "docs/test-vectors/ozmafs-receipt-capacity-v1.json": hashlib.sha256(
+                (ROOT / "docs/test-vectors/ozmafs-receipt-capacity-v1.json").read_bytes()
+            ).hexdigest(),
             "docs/test-vectors/private-settings-provider-v1.json": hashlib.sha256(
                 (ROOT / "docs/test-vectors/private-settings-provider-v1.json").read_bytes()
             ).hexdigest(),
@@ -443,6 +462,9 @@ def main() -> int:
             ).hexdigest(),
             "core/ozmad/src/sqlite_item_store.rs": hashlib.sha256(
                 (ROOT / "core/ozmad/src/sqlite_item_store.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/broker_services.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/broker_services.rs").read_bytes()
             ).hexdigest(),
             "core/ozmad/src/broker_settings.rs": hashlib.sha256(
                 (ROOT / "core/ozmad/src/broker_settings.rs").read_bytes()

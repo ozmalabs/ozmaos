@@ -265,3 +265,12 @@ and 2 for positive/negative guest setup, and 4 seconds for each QEMU run. The
 guest now powers off after emitting its success marker, while the two isolated
 boots remain. This is a single hosted comparison, not a stable budget; details
 are in the `ozmaos-runtime-admitted-workload-development-evidence` artifact.
+
+Run `49306179546` on `d2f14ae` exposed a setup cost larger than an individual
+guest boot: installing QEMU development inputs took 252 seconds, while the
+development initramfs QEMU step took 22 seconds. This is one runner observation,
+but it makes package provisioning a stronger RTT target than guest snapshots.
+Measure the remaining job steps, then evaluate a pinned prebuilt runner image or
+package cache. Keep separate boots where restart, rollback, or recovery is the
+behavior under test; reuse immutable build artifacts and copy-on-write base
+disks for independent scenarios that do not require those boundaries.

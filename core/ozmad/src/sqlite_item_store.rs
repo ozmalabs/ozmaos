@@ -455,6 +455,18 @@ impl SqliteOpenLeaseManager {
 }
 
 impl SqliteItemStore {
+    #[cfg(test)]
+    pub(crate) fn seed_receipt_capacity_fixture(&mut self, owner: &str, prefix: &str, count: u64) {
+        let transaction = self.connection.transaction().unwrap();
+        for index in 0..count {
+            transaction.execute(
+                "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload_bytes,result_revision,current_revision) VALUES(?1,?2,'fixture',0,?3,0,NULL,0)",
+                params![owner, format!("{prefix}{index}"), "0".repeat(64)],
+            ).unwrap();
+        }
+        transaction.commit().unwrap();
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = prepare_private_database_path(path.as_ref())?;
         let writer_lock = acquire_sqlite_writer_lock(&path)?;
@@ -2101,6 +2113,158 @@ mod tests {
             stale["current_revision"].as_u64().unwrap()
         );
         assert_eq!(unchanged.bytes, payload);
+        drop(reopened);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_receipt_capacity_matches_shared_vector_and_retries_after_reclaim() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/ozmafs-receipt-capacity-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["receipt_capacity"].as_u64(), Some(MAX_RECEIPTS));
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let item = vector["scope"]["item"].as_str().unwrap();
+        let seed = &vector["seed_commit"];
+        let unseen = &vector["unseen_put"];
+        let decode = |field: &serde_json::Value| {
+            field
+                .as_str()
+                .unwrap()
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let base = path("receipt-capacity-vector");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let mut store = SqliteItemStore::open(&database).unwrap();
+        let committed = store
+            .put(
+                owner,
+                item,
+                seed["request_id"].as_str().unwrap(),
+                0,
+                &decode(&seed["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(committed.revision, Some(1));
+        {
+            let transaction = store.connection.transaction().unwrap();
+            let fixture = &vector["fixture_receipts"];
+            for index in 0..fixture["count"].as_u64().unwrap() {
+                transaction.execute(
+                    "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload_bytes,result_revision,current_revision) VALUES(?1,?2,'fixture',0,?3,0,NULL,0)",
+                    params![owner, format!("{}{index}", fixture["request_id_prefix"].as_str().unwrap()), "0".repeat(64)],
+                ).unwrap();
+            }
+            transaction.commit().unwrap();
+        }
+        let state = |store: &SqliteItemStore| {
+            let receipts: u64 = store
+                .connection
+                .query_row("SELECT count(*) FROM receipts", [], |row| row.get(0))
+                .unwrap();
+            let items: u64 = store
+                .connection
+                .query_row("SELECT count(*) FROM heads", [], |row| row.get(0))
+                .unwrap();
+            let revisions: u64 = store
+                .connection
+                .query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))
+                .unwrap();
+            let bytes: u64 = store
+                .connection
+                .query_row(
+                    "SELECT coalesce(sum(length(payload)),0) FROM revisions",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (receipts, items, revisions, bytes)
+        };
+        let full_expected = &vector["full_state"];
+        let full = (
+            full_expected["receipt_count"].as_u64().unwrap(),
+            full_expected["item_count"].as_u64().unwrap(),
+            full_expected["revision_count"].as_u64().unwrap(),
+            full_expected["stored_payload_bytes"].as_u64().unwrap(),
+        );
+        assert_eq!(vector["denial_state_unchanged"], true);
+        assert_eq!(state(&store), full);
+        assert_eq!(
+            store
+                .put(
+                    owner,
+                    item,
+                    seed["request_id"].as_str().unwrap(),
+                    0,
+                    &decode(&seed["payload_hex"])
+                )
+                .unwrap(),
+            committed
+        );
+        let unseen_id = unseen["request_id"].as_str().unwrap();
+        let unseen_item = unseen["item"].as_str().unwrap();
+        let unseen_bytes = decode(&unseen["payload_hex"]);
+        assert_eq!(
+            store.put(owner, unseen_item, unseen_id, 0, &unseen_bytes),
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(state(&store), full);
+        drop(store);
+        let mut reopened = SqliteItemStore::open(&database).unwrap();
+        assert_eq!(state(&reopened), full);
+        assert_eq!(
+            reopened.put(owner, unseen_item, unseen_id, 0, &unseen_bytes),
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(state(&reopened), full);
+        let reclaim_id = vector["reclaim_fixture_request_id"].as_str().unwrap();
+        reopened
+            .connection
+            .execute(
+                "DELETE FROM receipts WHERE owner=?1 AND request_id=?2",
+                params![owner, reclaim_id],
+            )
+            .unwrap();
+        let reclaimed_expected = &vector["reclaimed_state"];
+        assert_eq!(
+            state(&reopened),
+            (
+                reclaimed_expected["receipt_count"].as_u64().unwrap(),
+                reclaimed_expected["item_count"].as_u64().unwrap(),
+                reclaimed_expected["revision_count"].as_u64().unwrap(),
+                reclaimed_expected["stored_payload_bytes"].as_u64().unwrap(),
+            )
+        );
+        let after_reclaim = reopened
+            .put(owner, unseen_item, unseen_id, 0, &unseen_bytes)
+            .unwrap();
+        assert_eq!(
+            after_reclaim.revision,
+            Some(
+                vector["unseen_put"]["post_reclaim_revision"]
+                    .as_u64()
+                    .unwrap()
+            )
+        );
+        let post_reclaim_expected = &vector["post_reclaim_state"];
+        assert_eq!(
+            state(&reopened),
+            (
+                post_reclaim_expected["receipt_count"].as_u64().unwrap(),
+                post_reclaim_expected["item_count"].as_u64().unwrap(),
+                post_reclaim_expected["revision_count"].as_u64().unwrap(),
+                post_reclaim_expected["stored_payload_bytes"]
+                    .as_u64()
+                    .unwrap(),
+            )
+        );
         drop(reopened);
         fs::remove_dir_all(base).unwrap();
     }
