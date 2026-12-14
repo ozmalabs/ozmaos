@@ -1018,9 +1018,9 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         },
         "snapshot_first": {
             "entry_sequence": 2,
-            "content_sequence": 2,
+            "content_sequence": 3,
             "entries": [entry_a],
-            "next": {"owner": file_owner, "entry_sequence": 2, "content_sequence": 2, "after_path": "/dashboard/a"},
+            "next": {"owner": file_owner, "entry_sequence": 2, "content_sequence": 3, "after_path": "/dashboard/a"},
         },
         "foreign_path": "/dashboard/foreign",
         "foreign_lookup_fault": "not_found",
@@ -2076,9 +2076,9 @@ def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_
             "next": None,
         },
         "snapshot_cursor": {
-            "owner": file_owner, "entry_sequence": 2, "content_sequence": 2, "after_path": "/dashboard/a",
+            "owner": file_owner, "entry_sequence": 2, "content_sequence": 3, "after_path": "/dashboard/a",
         },
-        "snapshot_page": {"entry_sequence": 2, "content_sequence": 2, "entries": [entry_b], "next": None},
+        "snapshot_page": {"entry_sequence": 2, "content_sequence": 3, "entries": [entry_b], "next": None},
         "owner_continuity": True,
     }
     if not isinstance(file_resume, dict):

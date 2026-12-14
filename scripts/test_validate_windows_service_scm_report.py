@@ -131,7 +131,7 @@ CASES["dashboard_service_session"] = {
         "foreign_rows_before":{"entries":1,"changes":1}, "foreign_rows_after":{"entries":1,"changes":1},
         "lookup": {"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":_dashboard_revision_a},
         "feed_first": {"watermark":2,"entries":[{"sequence":1,"kind":"created","entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":_dashboard_revision_a,"old_path":None,"replaced_entry_id":None}],"next":{"owner":_dashboard_owner,"watermark":2,"after_sequence":1}},
-        "snapshot_first": {"entry_sequence":2,"content_sequence":2,"entries":[{"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":_dashboard_revision_a}],"next":{"owner":_dashboard_owner,"entry_sequence":2,"content_sequence":2,"after_path":"/dashboard/a"}},
+        "snapshot_first": {"entry_sequence":2,"content_sequence":3,"entries":[{"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":_dashboard_revision_a}],"next":{"owner":_dashboard_owner,"entry_sequence":2,"content_sequence":3,"after_path":"/dashboard/a"}},
         "foreign_path":"/dashboard/foreign","foreign_lookup_fault":"not_found",
         "foreign_feed_cursor_fault":"invalid_request","foreign_snapshot_cursor_fault":"invalid_request",
     },
@@ -206,8 +206,8 @@ CASES["dashboard_service_restart_replay"] = {
         "session":_dashboard_session, "service_pid_before":11, "service_pid_after_restart":12,
         "feed_cursor":{"owner":_dashboard_owner,"watermark":2,"after_sequence":1},
         "feed_page":{"watermark":2,"entries":[{"sequence":2,"kind":"created","entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":_dashboard_revision_b}],"next":None},
-        "snapshot_cursor":{"owner":_dashboard_owner,"entry_sequence":2,"content_sequence":2,"after_path":"/dashboard/a"},
-        "snapshot_page":{"entry_sequence":2,"content_sequence":2,"entries":[{"entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":_dashboard_revision_b}],"next":None},
+        "snapshot_cursor":{"owner":_dashboard_owner,"entry_sequence":2,"content_sequence":3,"after_path":"/dashboard/a"},
+        "snapshot_page":{"entry_sequence":2,"content_sequence":3,"entries":[{"entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":_dashboard_revision_b}],"next":None},
         "owner_continuity":True,
     },
 }
@@ -1331,7 +1331,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("file_entry_missing_owner", lambda c: c["file_entry_resume"].pop("owner")),
             ("file_entry_foreign_owner", lambda c: c["file_entry_resume"]["feed_cursor"].__setitem__("owner", "foreign-owner")),
             ("file_entry_page", lambda c: c["file_entry_resume"]["feed_page"]["entries"][0].__setitem__("item_revision", 2)),
-            ("file_entry_cursor", lambda c: c["file_entry_resume"]["snapshot_cursor"].__setitem__("content_sequence", 3)),
+            ("file_entry_cursor", lambda c: c["file_entry_resume"]["snapshot_cursor"].__setitem__("content_sequence", 4)),
             ("file_entry_same_pid", lambda c: c["file_entry_resume"].__setitem__("service_pid_after_restart", c["file_entry_resume"]["service_pid_before"])),
             ("file_entry_binding", lambda c: c["file_entry_resume"].__setitem__("session", "foreign-session")),
         )

@@ -388,7 +388,7 @@ static int run_windows_file_entry_smoke(ozma_client_t *client, const char *owner
         response = NULL;
         status = ozma_ozmafs_entry_snapshot(client, NULL, 1, &response);
         const int snapshot_entry_sequence_ok = has_json_text(response, "\"entry_sequence\":2");
-        const int snapshot_content_sequence_ok = has_json_text(response, "\"content_sequence\":2");
+        const int snapshot_content_sequence_ok = has_json_text(response, "\"content_sequence\":3");
         const int snapshot_after_path_ok = has_json_text(response, "\"after_path\":\"/dashboard/a\"");
         const int snapshot_entry_ok = verify_entry_page(
             response, "/dashboard/a", "dashboard-file-a", 1, 0, owner);
@@ -439,7 +439,7 @@ static int run_windows_file_entry_smoke(ozma_client_t *client, const char *owner
     response = NULL;
     status = ozma_ozmafs_entry_snapshot(client, &snapshot_cursor, 1, &response);
     if (status != OZMA_STATUS_OK || !has_json_text(response, "\"entry_sequence\":2") ||
-        !has_json_text(response, "\"content_sequence\":2") ||
+        !has_json_text(response, "\"content_sequence\":3") ||
         !has_json_text(response, "\"next\":null") || !verify_entry_page(response,
             "/dashboard/b", "dashboard-file-b", 2, 0, NULL)) {
         fprintf(stderr, "SCM resumed file-entry snapshot page failed with status %d\n", (int)status);

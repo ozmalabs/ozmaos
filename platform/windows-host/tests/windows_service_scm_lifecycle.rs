@@ -735,7 +735,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     },
                     "snapshot_first":{
                         "entry_sequence":2,
-                        "content_sequence":2,
+                        "content_sequence":3,
                         "entries":[{
                             "entry_id":dashboard.file_entry_entries[0].0,
                             "path":"/dashboard/a",
@@ -745,7 +745,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                         "next":{
                             "owner":dashboard.catalog_entry.context.owner,
                             "entry_sequence":2,
-                            "content_sequence":2,
+                            "content_sequence":3,
                             "after_path":"/dashboard/a"
                         }
                     },
@@ -1065,12 +1065,12 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "snapshot_cursor":{
                         "owner":dashboard.catalog_entry.context.owner,
                         "entry_sequence":2,
-                        "content_sequence":2,
+                        "content_sequence":3,
                         "after_path":"/dashboard/a"
                     },
                     "snapshot_page":{
                         "entry_sequence":2,
-                        "content_sequence":2,
+                        "content_sequence":3,
                         "entries":[{
                             "entry_id":dashboard.file_entry_entries[1].0,
                             "path":"/dashboard/b",
