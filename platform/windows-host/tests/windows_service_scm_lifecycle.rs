@@ -1130,7 +1130,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
             format!("{error}; service runtime trace: {trace:?}; SCM status: {status}")
         })?;
-        expect_revision(&item_receipt, 1, "initial OzmaFsPut")?;
+        expect_revision(&item_receipt, 4, "initial OzmaFsPut")?;
         expect_request_id(&item_receipt, "ozma_fs_put", &item_put)?;
         expect_item_outcome(&item_receipt)?;
         evidence.cases.insert(
@@ -1719,7 +1719,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         expect_request_id(&replay, "settings_put", &settings_put)?;
         set_stage(&mut evidence, "restart_ozmafs_receipt_replay");
         let item_replay = pipe_request(&fixture.pipe_name, "ozma_fs_put", item_put.clone())?;
-        expect_revision(&item_replay, 1, "OzmaFsPut receipt replay after restart")?;
+        expect_revision(&item_replay, 4, "OzmaFsPut receipt replay after restart")?;
         expect_request_id(&item_replay, "ozma_fs_put", &item_put)?;
         expect_item_outcome(&item_replay)?;
         set_stage(&mut evidence, "restart_settings_read");

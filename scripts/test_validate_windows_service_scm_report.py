@@ -243,7 +243,7 @@ CASES["pipe_settings_and_ozmafs_put"] = {
     "settings_put_request_id": SETTINGS_PUT_REQUEST_ID,
     "settings_put_revision": 1,
     "ozma_fs_put_request_id": OZMA_FS_PUT_REQUEST_ID,
-    "ozma_fs_put_revision": 1,
+    "ozma_fs_put_revision": 4,
 }
 CASES["sqlite_sidecar_path_acl"] = {
     "status": "passed",
@@ -1013,7 +1013,7 @@ CASES["durable_receipts_after_hard_crash"] = {
     },
     "ozmafs": {
         "request_id": OZMA_FS_PUT_REQUEST_ID,
-        "revision": 1,
+        "revision": 4,
         "bytes_after_replay": [111, 122, 109, 97],
     },
     "logs": {

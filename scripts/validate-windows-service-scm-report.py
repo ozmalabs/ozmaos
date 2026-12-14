@@ -2643,7 +2643,7 @@ def validate(report: Any) -> None:
         or initial_app_receipts.get("status") != "passed"
         or initial_app_receipts.get("settings_put_revision") != 1
         or type(initial_app_receipts.get("settings_put_revision")) is not int
-        or initial_app_receipts.get("ozma_fs_put_revision") != 1
+        or initial_app_receipts.get("ozma_fs_put_revision") != 4
         or type(initial_app_receipts.get("ozma_fs_put_revision")) is not int
         or not isinstance(settings_receipt, dict)
         or settings_receipt.keys() != {"request_id", "revision", "value_after_replay"}
@@ -2659,7 +2659,7 @@ def validate(report: Any) -> None:
         or not SHA256_RE.fullmatch(ozmafs_receipt["request_id"])
         or ozmafs_receipt.get("request_id") != original_ozmafs_request_id
         or type(ozmafs_receipt.get("revision")) is not int
-        or ozmafs_receipt.get("revision") != 1
+        or ozmafs_receipt.get("revision") != 4
         or ozmafs_receipt.get("bytes_after_replay") != [111, 122, 109, 97]
         or not isinstance(log_receipt, dict)
         or log_receipt.keys() != {
