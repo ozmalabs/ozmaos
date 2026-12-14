@@ -2037,3 +2037,22 @@ the full Rust Core workflow and strict SCM report validation on Windows Server
 34 cases, 55 stages, `failure=null`, `cleanup=passed`, and `qualification=none`.
 This adds bounded `native-host-tested` evidence; the full provider matrix and
 other declared deferrals remain open.
+
+The 2C.6 provider-parity slice now defines the logical OzmaFS byte budget as
+committed revision payload plus payload lengths for all retained Put receipts.
+A successful Put charges both its revision and receipt; a new conflict or quota
+receipt charges its request bytes once; exact retry adds no charge. A quota
+denial preserves revision state and retains its terminal receipt, while receipt
+table exhaustion continues to reject an unseen request without storing one.
+The Windows physical database/page guard remains a separate provider-specific
+constraint. The new `ozmafs-byte-capacity-v1.json` vector reaches an exact
+12-byte test limit and checks denial/replay across Core memory, Core SQLite,
+the broker, and Windows SQLite; a stale-CAS conflict also proves that its
+retained request receipt adds the payload charge without changing revisions.
+The shared storage runner passes 42 checks with one Windows-native-only skip;
+report `/tmp/ozmaos-byte-capacity-parity.json` SHA-256
+`b116204d98c2643b0278416a8e0bbcedd8c81abb7bfc0a6022c6cffaf38c6762`. Core and
+Windows GNU/Wine focused selectors pass locally. Legacy LocalItemStore receipts
+without payload lengths remain zero-charge for compatibility. Native hosted
+Windows confirmation and the broader 2C provider matrix remain open; keep 2C
+`in_progress` and qualification `none`.

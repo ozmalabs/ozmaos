@@ -3534,3 +3534,26 @@ reclaim and cleanup. The earlier digest expectation failure in run
 `49292322318` is recorded in `docs/failure-log.md`. Keep bounded evidence
 `native-host-tested`, 2C `in_progress`, and qualification `none` while the full
 provider matrix and other declared deferrals remain open.
+
+### OzmaFS logical payload quota parity (2026-12-15)
+
+The portable logical byte budget now counts committed revision payload bytes
+plus `payload_bytes` for every retained Put receipt. A successful Put charges
+the revision and its receipt; a new conflict or quota receipt charges its
+request payload once; exact replay adds no charge. A quota denial preserves
+revision state and retains its terminal receipt, while receipt-table exhaustion
+continues to deny unseen requests without writing receipts. Core LocalItemStore
+catalogs from before receipt-size persistence load those legacy receipts as
+zero-charge for compatibility, an explicit historical undercount. The Windows
+64 MiB physical database/page/WAL guard and page reserve remain independent of
+the shared logical accounting.
+
+The new 12-byte `ozmafs-byte-capacity-v1.json` vector reaches the exact logical
+limit, then verifies a quota receipt without revision mutation and exact replay
+after reopen across Core LocalItemStore, Core SQLite, the Core broker route,
+and Windows SQLite. It also verifies that a stale-CAS conflict charges only
+its retained receipt payload. Focused Core tests, the vector validator, runner mutation
+tests, and the Windows GNU selector under Wine pass locally. Native Windows
+confirmation for this new selector is pending. This is bounded provider parity
+evidence only; retain 2C `in_progress`, qualification `none`, and all existing
+physical durability and full-matrix limitations.

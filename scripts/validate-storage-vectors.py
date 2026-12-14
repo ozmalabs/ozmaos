@@ -10,6 +10,50 @@ import pathlib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 VECTOR = ROOT / "docs/test-vectors/storage-provider-v1.json"
 CAPACITY_VECTOR = ROOT / "docs/test-vectors/ozmafs-receipt-capacity-v1.json"
+BYTE_CAPACITY_VECTOR = ROOT / "docs/test-vectors/ozmafs-byte-capacity-v1.json"
+
+
+def validate_byte_capacity(value: dict[str, object]) -> None:
+    if set(value) != {"vector_version", "logical_byte_limit", "logical_charge", "scope", "commits", "full_state", "conflict_put", "after_conflict", "overflow_put", "after_denial", "exact_replay_after_reopen"} or value.get("vector_version") != 1:
+        raise ValueError("byte capacity vector has unexpected fields or version")
+    if value.get("logical_byte_limit") != 12 or value.get("logical_charge") != "committed_revision_payload_bytes_plus_payload_bytes_of_all_retained_receipts":
+        raise ValueError("byte capacity accounting contract mismatch")
+    scope = value.get("scope")
+    if not isinstance(scope, dict) or set(scope) != {"owner", "item"} or not all(isinstance(scope.get(k), str) and scope[k] for k in ("owner", "item")):
+        raise ValueError("invalid byte capacity scope")
+    commits = value.get("commits")
+    if not isinstance(commits, list) or len(commits) != 2:
+        raise ValueError("byte capacity vector requires two commits to exact capacity")
+    revision_bytes = 0
+    for expected_revision, commit in enumerate(commits):
+        if not isinstance(commit, dict) or set(commit) != {"request_id", "expected_revision", "payload_hex", "revision"}:
+            raise ValueError("invalid byte capacity commit")
+        payload = bytes.fromhex(commit["payload_hex"])
+        if commit["expected_revision"] != expected_revision or commit["revision"] != expected_revision + 1:
+            raise ValueError("byte capacity commits must form a continuous revision chain")
+        revision_bytes += len(payload)
+    full = value.get("full_state")
+    if full != {"revision_count": 2, "revision_payload_bytes": revision_bytes, "receipt_count": 2, "receipt_payload_bytes": revision_bytes, "logical_charged_bytes": 12} or revision_bytes * 2 != 12:
+        raise ValueError("seed commits must reach the exact logical byte limit")
+    conflict = value.get("conflict_put")
+    after_conflict = value.get("after_conflict")
+    if not isinstance(conflict, dict) or set(conflict) != {"request_id", "expected_revision", "payload_hex", "outcome", "current_revision", "receipt_present"}:
+        raise ValueError("invalid conflict Put")
+    conflict_bytes = len(bytes.fromhex(conflict["payload_hex"]))
+    if conflict.get("outcome") != "conflict" or conflict.get("current_revision") != 2 or conflict.get("receipt_present") is not True:
+        raise ValueError("stale CAS must retain a conflict receipt")
+    if not isinstance(after_conflict, dict) or after_conflict != {"revision_count": 2, "revision_payload_bytes": revision_bytes, "receipt_count": 3, "receipt_payload_bytes": revision_bytes + conflict_bytes, "logical_charged_bytes": 14}:
+        raise ValueError("conflict receipt must charge its payload without changing revisions")
+    overflow = value.get("overflow_put")
+    after = value.get("after_denial")
+    if not isinstance(overflow, dict) or set(overflow) != {"request_id", "item", "expected_revision", "payload_hex", "outcome", "receipt_present"}:
+        raise ValueError("invalid overflow Put")
+    if overflow.get("outcome") != "quota_exceeded" or overflow.get("receipt_present") is not True:
+        raise ValueError("logical quota denial must retain a terminal receipt")
+    if not isinstance(after, dict) or after != {"revision_count": 2, "revision_payload_bytes": revision_bytes, "receipt_count": 4, "receipt_payload_bytes": revision_bytes + conflict_bytes + len(bytes.fromhex(overflow["payload_hex"])), "logical_charged_bytes": 15, "denial_state_preserves_revision_state": True}:
+        raise ValueError("quota denial must preserve revision state and add one payload receipt after the conflict receipt")
+    if value.get("exact_replay_after_reopen") is not True:
+        raise ValueError("quota receipt must replay exactly after reopen")
 
 
 def validate_receipt_capacity(value: dict[str, object]) -> None:
@@ -92,6 +136,11 @@ try:
     validate_receipt_capacity(capacity_value)
 except ValueError as error:
     raise SystemExit(f"{CAPACITY_VECTOR.relative_to(ROOT)}: {error}") from error
+byte_capacity_value = json.loads(BYTE_CAPACITY_VECTOR.read_text(encoding="utf-8"))
+try:
+    validate_byte_capacity(byte_capacity_value)
+except (ValueError, TypeError) as error:
+    raise SystemExit(f"{BYTE_CAPACITY_VECTOR.relative_to(ROOT)}: {error}") from error
 value = json.loads(VECTOR.read_text(encoding="utf-8"))
 if set(value) != {"vector_version", "process_reopen_before_replay", "scope", "initial", "put", "replay", "stale_put"}:
     raise SystemExit(f"{VECTOR.relative_to(ROOT)}: unexpected fields")
@@ -140,3 +189,4 @@ if stale["request_id"] == put["request_id"] or stale["payload_hex"] == put["payl
     raise SystemExit("stale write must use a distinct request and body")
 print(f"{VECTOR.relative_to(ROOT)}: initial, CAS, replay, conflict, and digests valid")
 print(f"{CAPACITY_VECTOR.relative_to(ROOT)}: exact replay, denial, reopen, reclaim, and retry valid")
+print(f"{BYTE_CAPACITY_VECTOR.relative_to(ROOT)}: exact logical capacity, terminal receipt, and reopen replay valid")

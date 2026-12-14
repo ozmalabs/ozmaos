@@ -38,6 +38,13 @@ vectors, plus sequenced-log append behavior:
     Windows, the runner also executes the Windows memory and SQLite consumers;
     elsewhere those native provider selectors run in the Windows host test
     suite and are recorded as skipped by this runner.
+14. Consume `ozmafs-byte-capacity-v1.json` in Core LocalItemStore, Core SQLite,
+    the broker route, and Windows SQLite. The vector fills a test-only logical
+    limit exactly, verifies a stale-CAS conflict adds only its receipt charge,
+    then verifies a quota denial preserves revision state while retaining its
+    payload-charged terminal receipt and replays it after provider reopen.
+    A focused SQLite migration selector preserves outcome and receipt-byte
+    accounting for rows created before explicit terminal outcome storage.
 
 The runner rejects a successful test command if its output shows that the
 selector matched zero tests. Pass `--report PATH` to write a JSON report with
@@ -63,6 +70,18 @@ the shared vector compares the common observable head and bytes.
 The FS3 index checks use a local in-memory projection over `LocalItemStore`;
 they do not establish broker authorization, independent leakage resistance,
 persistent index behavior, or cross-provider equivalence.
+
+The OzmaFS logical quota charges committed revision payload bytes plus the
+payload lengths recorded by retained Put receipts. A successful Put therefore
+charges its payload twice; a conflict or quota receipt charges it once; exact
+replay is free. The Windows provider also applies a separate 64 MiB physical
+database/page guard with reserve. Legacy Core LocalItemStore receipts without
+the new payload-length field retain compatibility as zero-charge records, so
+their historical payload usage is undercounted until those receipts are
+removed. The shared small-limit vector tests logical accounting independently
+of the physical Windows database guard. Windows execution through Wine is
+development-only; native Windows execution remains required for native host
+evidence.
 
 The shared `file-entry-snapshot-v1.json` vector is also consumed by focused
 tests for Core `LocalItemStore`, Core `SqliteItemStore`, and the Windows host's

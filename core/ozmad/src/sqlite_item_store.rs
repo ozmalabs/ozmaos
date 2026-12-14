@@ -70,6 +70,7 @@ pub trait ItemStoreProvider {
 pub struct SqliteItemStore {
     connection: Connection,
     incarnation: String,
+    logical_payload_limit: u64,
     // Keep the cross-process writer lease alive for this handle's lifetime.
     // SQLite still supplies transaction locking; this lease prevents two
     // daemon instances from both claiming the same provider configuration.
@@ -508,6 +509,7 @@ impl SqliteItemStore {
                payload_bytes INTEGER NOT NULL,
                result_revision INTEGER,
                current_revision INTEGER,
+               outcome TEXT NOT NULL DEFAULT 'conflict',
                PRIMARY KEY(owner,request_id)
              );
              CREATE TABLE IF NOT EXISTS file_entries (
@@ -534,16 +536,42 @@ impl SqliteItemStore {
              );",
             )
             .map_err(sql_error)?;
+        let mut receipt_columns = BTreeSet::new();
+        {
+            let mut statement = connection
+                .prepare("PRAGMA table_info(receipts)")
+                .map_err(sql_error)?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(sql_error)?;
+            for row in rows {
+                receipt_columns.insert(row.map_err(sql_error)?);
+            }
+        }
+        if !receipt_columns.contains("outcome") {
+            connection
+                .execute_batch(
+                    "ALTER TABLE receipts ADD COLUMN outcome TEXT NOT NULL DEFAULT 'conflict';\
+                 UPDATE receipts SET outcome='committed' WHERE result_revision IS NOT NULL;",
+                )
+                .map_err(sql_error)?;
+        }
         validate_sqlite_sidecars(&path)?;
         Ok(Self {
             connection,
             incarnation,
+            logical_payload_limit: MAX_STORE_BYTES,
             _writer_lock: writer_lock,
         })
     }
 
     pub fn incarnation(&self) -> &str {
         &self.incarnation
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_logical_payload_limit_for_test(&mut self, limit: u64) {
+        self.logical_payload_limit = limit;
     }
 
     pub fn get(
@@ -595,6 +623,25 @@ impl SqliteItemStore {
         expected_revision: u64,
         bytes: &[u8],
     ) -> Result<PutReceipt, StoreError> {
+        self.put_with_logical_limit(
+            owner,
+            item,
+            request_id,
+            expected_revision,
+            bytes,
+            self.logical_payload_limit,
+        )
+    }
+
+    fn put_with_logical_limit(
+        &mut self,
+        owner: &str,
+        item: &str,
+        request_id: &str,
+        expected_revision: u64,
+        bytes: &[u8],
+        logical_limit: u64,
+    ) -> Result<PutReceipt, StoreError> {
         validate_id(owner)?;
         validate_id(item)?;
         validate_id(request_id)?;
@@ -606,14 +653,14 @@ impl SqliteItemStore {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        if let Some((old_item, old_expected, old_digest, old_bytes, result, conflict)) = transaction
+        if let Some((old_item, old_expected, old_digest, old_bytes, result, conflict, outcome)) = transaction
             .query_row(
-                "SELECT item,expected_revision,digest,payload_bytes,result_revision,current_revision \
+                "SELECT item,expected_revision,digest,payload_bytes,result_revision,current_revision,outcome \
                  FROM receipts WHERE owner=?1 AND request_id=?2",
                 params![owner, request_id],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?,
                     row.get::<_, String>(2)?, row.get::<_, u64>(3)?,
-                    row.get::<_, Option<u64>>(4)?, row.get::<_, Option<u64>>(5)?)),
+                    row.get::<_, Option<u64>>(4)?, row.get::<_, Option<u64>>(5)?, row.get::<_, String>(6)?)),
             )
             .optional()
             .map_err(sql_error)?
@@ -624,7 +671,12 @@ impl SqliteItemStore {
                 return Err(StoreError::RequestIdConflict);
             }
             transaction.commit().map_err(sql_error)?;
-            return operation_result(request_id, result, conflict);
+            return match outcome.as_str() {
+                "quota_exceeded" => Err(StoreError::QuotaExceeded),
+                "conflict" => operation_result(request_id, result, conflict),
+                "committed" => operation_result(request_id, result, conflict),
+                _ => Err(StoreError::CorruptState),
+            };
         }
 
         let receipt_count: u64 = transaction
@@ -646,8 +698,8 @@ impl SqliteItemStore {
         if current != expected_revision {
             transaction
                 .execute(
-                    "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload_bytes,current_revision) \
-                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload_bytes,current_revision,outcome) \
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,'conflict')",
                     params![owner, request_id, item, expected_revision, digest, bytes.len() as u64, current],
                 )
                 .map_err(sql_error)?;
@@ -665,7 +717,7 @@ impl SqliteItemStore {
             .map_err(sql_error)?;
         let stored_bytes: u64 = transaction
             .query_row(
-                "SELECT coalesce(sum(length(payload)),0) FROM revisions",
+                "SELECT coalesce((SELECT sum(length(payload)) FROM revisions),0) + coalesce((SELECT sum(payload_bytes) FROM receipts),0)",
                 [],
                 |row| row.get(0),
             )
@@ -677,11 +729,16 @@ impl SqliteItemStore {
                 |row| row.get(0),
             )
             .map_err(sql_error)?;
-        if receipt_count >= MAX_RECEIPTS
-            || revision_count >= MAX_REVISIONS
+        if revision_count >= MAX_REVISIONS
             || (!exists && item_count >= MAX_ITEMS)
-            || stored_bytes.saturating_add(bytes.len() as u64) > MAX_STORE_BYTES
+            || stored_bytes.saturating_add((bytes.len() as u64).saturating_mul(2)) > logical_limit
         {
+            transaction.execute(
+                "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload_bytes,current_revision,outcome) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'quota_exceeded')",
+                params![owner, request_id, item, expected_revision, digest, bytes.len() as u64, current],
+            ).map_err(sql_error)?;
+            transaction.commit().map_err(sql_error)?;
             return Err(StoreError::QuotaExceeded);
         }
         transaction
@@ -700,8 +757,8 @@ impl SqliteItemStore {
             .map_err(sql_error)?;
         transaction
             .execute(
-                "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload_bytes,result_revision) \
-                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload_bytes,result_revision,outcome) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,'committed')",
                 params![owner, request_id, item, expected_revision, digest, bytes.len() as u64, revision],
             )
             .map_err(sql_error)?;
@@ -711,11 +768,19 @@ impl SqliteItemStore {
 
     pub fn lookup_receipt(&mut self, owner: &str, request_id: &str) -> Option<PutReceipt> {
         let row = self.connection.query_row(
-            "SELECT result_revision,current_revision FROM receipts WHERE owner=?1 AND request_id=?2",
+            "SELECT result_revision,current_revision,outcome FROM receipts WHERE owner=?1 AND request_id=?2",
             params![owner, request_id],
-            |row| Ok((row.get::<_, Option<u64>>(0)?, row.get::<_, Option<u64>>(1)?)),
+            |row| Ok((row.get::<_, Option<u64>>(0)?, row.get::<_, Option<u64>>(1)?, row.get::<_, String>(2)?)),
         ).optional().ok().flatten()?;
-        receipt(request_id, row.0, row.1).ok()
+        match row.2.as_str() {
+            "quota_exceeded" => Some(PutReceipt {
+                request_id: request_id.to_owned(),
+                revision: None,
+                outcome: ReceiptOutcome::QuotaExceeded,
+            }),
+            "committed" | "conflict" => receipt(request_id, row.0, row.1).ok(),
+            _ => None,
+        }
     }
 
     /// Return one stable owner-scoped view of item heads. The sequence counts
@@ -2266,6 +2331,162 @@ mod tests {
             )
         );
         drop(reopened);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_logical_byte_capacity_matches_shared_vector_and_replays_quota_after_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/ozmafs-byte-capacity-v1.json"
+        ))
+        .unwrap();
+        let base = path("byte-capacity");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let decode = |hex: &str| {
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut store = SqliteItemStore::open(&database).unwrap();
+        for commit in vector["commits"].as_array().unwrap() {
+            let receipt = store
+                .put_with_logical_limit(
+                    owner,
+                    vector["scope"]["item"].as_str().unwrap(),
+                    commit["request_id"].as_str().unwrap(),
+                    commit["expected_revision"].as_u64().unwrap(),
+                    &decode(commit["payload_hex"].as_str().unwrap()),
+                    vector["logical_byte_limit"].as_u64().unwrap(),
+                )
+                .unwrap();
+            assert_eq!(receipt.revision, commit["revision"].as_u64());
+        }
+        let conflict = &vector["conflict_put"];
+        assert_eq!(
+            store.put_with_logical_limit(
+                owner,
+                vector["scope"]["item"].as_str().unwrap(),
+                conflict["request_id"].as_str().unwrap(),
+                conflict["expected_revision"].as_u64().unwrap(),
+                &decode(conflict["payload_hex"].as_str().unwrap()),
+                vector["logical_byte_limit"].as_u64().unwrap(),
+            ),
+            Err(StoreError::Conflict {
+                current_revision: 2
+            })
+        );
+        let overflow = &vector["overflow_put"];
+        assert_eq!(
+            store.put_with_logical_limit(
+                owner,
+                overflow["item"].as_str().unwrap(),
+                overflow["request_id"].as_str().unwrap(),
+                0,
+                &decode(overflow["payload_hex"].as_str().unwrap()),
+                vector["logical_byte_limit"].as_u64().unwrap()
+            ),
+            Err(StoreError::QuotaExceeded)
+        );
+        let state = |store: &SqliteItemStore| {
+            let revision_count: u64 = store
+                .connection
+                .query_row("SELECT count(*) FROM revisions", [], |r| r.get(0))
+                .unwrap();
+            let revision_bytes: u64 = store
+                .connection
+                .query_row(
+                    "SELECT COALESCE(sum(length(payload)),0) FROM revisions",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let receipt_count: u64 = store
+                .connection
+                .query_row("SELECT count(*) FROM receipts", [], |r| r.get(0))
+                .unwrap();
+            let receipt_bytes: u64 = store
+                .connection
+                .query_row(
+                    "SELECT COALESCE(sum(payload_bytes),0) FROM receipts",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (revision_count, revision_bytes, receipt_count, receipt_bytes)
+        };
+        assert_eq!(state(&store), (2, 6, 4, 9));
+        drop(store);
+        let mut reopened = SqliteItemStore::open(&database).unwrap();
+        assert_eq!(
+            reopened.put(
+                owner,
+                overflow["item"].as_str().unwrap(),
+                overflow["request_id"].as_str().unwrap(),
+                0,
+                &decode(overflow["payload_hex"].as_str().unwrap())
+            ),
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(state(&reopened), (2, 6, 4, 9));
+        assert_eq!(
+            reopened
+                .lookup_receipt(owner, overflow["request_id"].as_str().unwrap())
+                .unwrap()
+                .outcome,
+            ReceiptOutcome::QuotaExceeded
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_receipt_outcome_column_migrates_existing_committed_and_conflict_rows() {
+        let base = path("receipt-outcome-migration");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE receipts (
+                   owner TEXT NOT NULL, request_id TEXT NOT NULL, item TEXT NOT NULL,
+                   expected_revision INTEGER NOT NULL, digest TEXT NOT NULL,
+                   payload_bytes INTEGER NOT NULL, result_revision INTEGER,
+                   current_revision INTEGER, PRIMARY KEY(owner,request_id));
+                 INSERT INTO receipts VALUES('owner','old-commit','item',0,'hash',3,1,NULL);
+                 INSERT INTO receipts VALUES('owner','old-conflict','item',0,'hash',2,NULL,1);",
+                )
+                .unwrap();
+        }
+        fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut store = SqliteItemStore::open(&database).unwrap();
+        assert_eq!(
+            store.lookup_receipt("owner", "old-commit").unwrap().outcome,
+            ReceiptOutcome::Committed
+        );
+        assert_eq!(
+            store
+                .lookup_receipt("owner", "old-conflict")
+                .unwrap()
+                .outcome,
+            ReceiptOutcome::Conflict {
+                current_revision: 1
+            }
+        );
+        let receipt_bytes: u64 = store
+            .connection
+            .query_row(
+                "SELECT COALESCE(sum(payload_bytes),0) FROM receipts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipt_bytes, 5);
+        drop(store);
         fs::remove_dir_all(base).unwrap();
     }
 

@@ -3239,7 +3239,9 @@ mod sqlite_private_settings_tests {
                 .as_str()
                 .unwrap()
                 .as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
                 .collect::<Vec<_>>()
         };
@@ -4777,6 +4779,105 @@ mod sqlite_private_settings_tests {
                     .unwrap(),
             )
         );
+    }
+
+    #[test]
+    fn windows_ozmafs_logical_byte_capacity_matches_shared_vector_after_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/ozmafs-byte-capacity-v1.json"
+        ))
+        .unwrap();
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let decode = |hex: &str| {
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let directory = TestDirectory::new();
+        let database = directory.path().join("byte-capacity.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        provider.logical_payload_limit = vector["logical_byte_limit"].as_u64().unwrap();
+        for commit in vector["commits"].as_array().unwrap() {
+            let response = provider
+                .put(
+                    owner,
+                    vector["scope"]["item"].as_str().unwrap(),
+                    commit["request_id"].as_str().unwrap(),
+                    commit["expected_revision"].as_u64().unwrap(),
+                    &decode(commit["payload_hex"].as_str().unwrap()),
+                )
+                .unwrap();
+            assert_eq!(response.outcome, ItemPutOutcome::Committed);
+        }
+        let conflict = &vector["conflict_put"];
+        let conflict_response = provider
+            .put(
+                owner,
+                vector["scope"]["item"].as_str().unwrap(),
+                conflict["request_id"].as_str().unwrap(),
+                conflict["expected_revision"].as_u64().unwrap(),
+                &decode(conflict["payload_hex"].as_str().unwrap()),
+            )
+            .unwrap();
+        assert!(matches!(
+            conflict_response.outcome,
+            ItemPutOutcome::Conflict {
+                current_revision: 2
+            }
+        ));
+        let overflow = &vector["overflow_put"];
+        let denied = provider
+            .put(
+                owner,
+                overflow["item"].as_str().unwrap(),
+                overflow["request_id"].as_str().unwrap(),
+                0,
+                &decode(overflow["payload_hex"].as_str().unwrap()),
+            )
+            .unwrap();
+        assert_eq!(denied.outcome, ItemPutOutcome::QuotaExceeded);
+        let state = |provider: &SqliteFileEntryReadProvider| {
+            let connection = provider.connection.lock().unwrap();
+            let revision_count = connection
+                .query_row("SELECT count(*) FROM revisions", [], |r| r.get::<_, u64>(0))
+                .unwrap();
+            let revision_bytes = connection
+                .query_row(
+                    "SELECT COALESCE(sum(length(payload)),0) FROM revisions",
+                    [],
+                    |r| r.get::<_, u64>(0),
+                )
+                .unwrap();
+            let receipt_count = connection
+                .query_row("SELECT count(*) FROM receipts", [], |r| r.get::<_, u64>(0))
+                .unwrap();
+            let receipt_bytes = connection
+                .query_row(
+                    "SELECT COALESCE(sum(payload_bytes),0) FROM receipts",
+                    [],
+                    |r| r.get::<_, u64>(0),
+                )
+                .unwrap();
+            (revision_count, revision_bytes, receipt_count, receipt_bytes)
+        };
+        assert_eq!(state(&provider), (2, 6, 4, 9));
+        drop(provider);
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        reopened.logical_payload_limit = vector["logical_byte_limit"].as_u64().unwrap();
+        let replay = reopened
+            .put(
+                owner,
+                overflow["item"].as_str().unwrap(),
+                overflow["request_id"].as_str().unwrap(),
+                0,
+                &decode(overflow["payload_hex"].as_str().unwrap()),
+            )
+            .unwrap();
+        assert_eq!(replay, denied);
+        assert_eq!(state(&reopened), (2, 6, 4, 9));
     }
 
     fn spawn_signed_core_file_entry_server(
@@ -9904,6 +10005,7 @@ pub struct SqliteFileEntryReadProvider {
     query_count: Arc<AtomicU64>,
     database_path: Option<Arc<std::path::PathBuf>>,
     _path_lease: Option<Arc<SqliteDatabasePathLease>>,
+    logical_payload_limit: u64,
 }
 
 /// Historical name retained for the in-memory Windows development fixture.
@@ -10129,6 +10231,7 @@ impl SqliteFileEntryReadProvider {
             query_count: Arc::new(AtomicU64::new(0)),
             database_path: database_path.map(Arc::new),
             _path_lease: path_lease,
+            logical_payload_limit: WINDOWS_OZMAFS_MAX_STORE_BYTES,
         })
     }
 
@@ -10168,6 +10271,8 @@ impl SqliteFileEntryReadProvider {
             payload.len() as u64,
             true,
             self.database_path.as_deref().map(|path| path.as_path()),
+            0,
+            self.logical_payload_limit,
         )?;
         let revision: u64 = transaction
             .query_row(
@@ -10591,6 +10696,8 @@ impl ItemStoreProvider for SqliteFileEntryReadProvider {
             bytes.len() as u64,
             true,
             self.database_path.as_deref().map(|path| path.as_path()),
+            bytes.len() as u64,
+            self.logical_payload_limit,
         );
         match capacity {
             Ok(()) => {}
@@ -10795,6 +10902,8 @@ fn ensure_windows_ozmafs_capacity(
     additional_payload_bytes: u64,
     adding_revision: bool,
     database_path: Option<&Path>,
+    additional_receipt_payload_bytes: u64,
+    logical_payload_limit: u64,
 ) -> Result<(), PipeBrokerFault> {
     let item_exists: bool = transaction
         .query_row(
@@ -10862,9 +10971,14 @@ fn ensure_windows_ozmafs_capacity(
         || (adding_revision && owner_revision_count >= WINDOWS_OZMAFS_MAX_REVISIONS)
         || (!item_exists && item_count >= WINDOWS_OZMAFS_MAX_ITEMS)
         || (!item_exists && owner_item_count >= WINDOWS_OZMAFS_MAX_ITEMS)
-        || stored_payload.saturating_add(additional_payload_bytes) > WINDOWS_OZMAFS_MAX_STORE_BYTES
-        || owner_stored_payload.saturating_add(additional_payload_bytes)
-            > WINDOWS_OZMAFS_MAX_STORE_BYTES
+        || stored_payload
+            .saturating_add(additional_payload_bytes)
+            .saturating_add(additional_receipt_payload_bytes)
+            > logical_payload_limit
+        || owner_stored_payload
+            .saturating_add(additional_payload_bytes)
+            .saturating_add(additional_receipt_payload_bytes)
+            > logical_payload_limit
         || database_bytes
             .saturating_add(additional_payload_bytes)
             .saturating_add(page_size.saturating_mul(4))

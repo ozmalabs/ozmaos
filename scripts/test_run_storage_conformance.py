@@ -81,6 +81,33 @@ class SelectorCountTests(unittest.TestCase):
             self.assertIn(selector, source)
         self.assertIn('"docs/test-vectors/ozmafs-receipt-capacity-v1.json"', source)
 
+    def test_runner_registers_logical_byte_capacity_consumers_and_hashes_vector(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        for selector in (
+            "logical_byte_capacity_matches_shared_vector_and_replays_quota_receipt_after_reopen",
+            "sqlite_logical_byte_capacity_matches_shared_vector_and_replays_quota_after_reopen",
+            "sqlite_receipt_outcome_column_migrates_existing_committed_and_conflict_rows",
+            "broker_returns_and_replays_logical_byte_quota_receipt",
+            "windows_ozmafs_logical_byte_capacity_matches_shared_vector_after_reopen",
+        ):
+            self.assertIn(selector, source)
+        self.assertIn('"docs/test-vectors/ozmafs-byte-capacity-v1.json"', source)
+
+    def test_logical_byte_capacity_vector_rejects_contract_mutations(self):
+        vector_path = Path(__file__).parents[1] / "docs/test-vectors/ozmafs-byte-capacity-v1.json"
+        vector = json.loads(vector_path.read_text(encoding="utf-8"))
+        for mutate in (
+            lambda v: v.__setitem__("logical_byte_limit", 13),
+            lambda v: v["overflow_put"].__setitem__("receipt_present", False),
+            lambda v: v["conflict_put"].__setitem__("receipt_present", False),
+            lambda v: v["after_denial"].__setitem__("revision_payload_bytes", 7),
+            lambda v: v.__setitem__("exact_replay_after_reopen", False),
+        ):
+            candidate = copy.deepcopy(vector)
+            mutate(candidate)
+            with self.assertRaises(ValueError):
+                VECTOR_VALIDATOR.validate_byte_capacity(candidate)
+
     def test_receipt_capacity_vector_rejects_semantic_mutations(self):
         vector_path = Path(__file__).parents[1] / "docs/test-vectors/ozmafs-receipt-capacity-v1.json"
         vector = json.loads(vector_path.read_text(encoding="utf-8"))

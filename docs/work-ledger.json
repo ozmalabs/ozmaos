@@ -2916,6 +2916,32 @@
       "limitations": [
         "The signed SCM harness fills the global 4,096-row OzmaFS receipt table while the service is stopped, then proves exact receipt replay, non-mutating ResourceExhausted for an unseen Put without receipt persistence, repeated denial after restart, and first execution of the same request ID after capacity reclamation. Sorted digests of all non-seed receipts, including foreign-owner receipts, remain stable across capacity seeding, denial, reclaim, and cleanup, and change after the new commit. Reported payload headroom is bound to revision plus receipt payload totals. It validates signed owner scope, independent quota headroom, integrity, and exact cleanup. The strict report validator and mutation tests cover the evidence shape and transitions. Hosted run 49292322318 on 7185e5a exercised the post-reclaim commit and completed exact cleanup, but failed because the harness compared the opaque post-commit receipt-set digest with the pre-commit value. The service snapshot matched all other fields. The failure is recorded in docs/failure-log.md; the harness and validator now check a changed digest after commit and baseline restoration after cleanup. Hosted run 49295774537 on 174ffd7 passed the full Rust Core workflow, native Windows SCM lifecycle, and strict report validation on Windows Server 2025 Datacenter build 26100. The report SHA-256 is b940711badcce1264a0aae654f29ddba9e0a01dc57bc3d0ce3288a904c0f6969; it records 34 cases, 55 stages, failure=null, cleanup=passed, and qualification=none. The case reaches 4,096 receipts, proves exact replay and non-persisted ResourceExhausted before and after restart, then commits the same request ID after reclamation and restores the baseline receipt digest during cleanup. Keep full 2C in_progress because the full provider matrix and other declared deferrals remain open; qualification remains none."
       ]
+    },
+    {
+      "id": "ozmafs-logical-byte-capacity-parity",
+      "stage": 2,
+      "owner": "storage-provider",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "windows-scm-ozmafs-receipt-capacity"
+      ],
+      "evidence_paths": [
+        "docs/ozmafs.md",
+        "docs/test-vectors/ozmafs-byte-capacity-v1.json",
+        "docs/storage-conformance-runner.md",
+        "scripts/validate-storage-vectors.py",
+        "scripts/run-storage-conformance.py",
+        "scripts/test_run_storage_conformance.py",
+        "core/ozmad/src/ozmafs.rs",
+        "core/ozmad/src/sqlite_item_store.rs",
+        "core/ozmad/src/broker_services.rs",
+        "platform/windows-host/src/lib.rs",
+        "/tmp/ozmaos-byte-capacity-parity.json"
+      ],
+      "limitations": [
+        "A 12-byte shared vector exercises exact logical capacity, stale-CAS receipt charging, denial with unchanged revision state and one retained terminal receipt, and exact replay after reopen across Core LocalItemStore, Core SQLite, the Core broker route, and Windows SQLite. The shared storage runner passed 42 checks with one Windows-native-only skip; report /tmp/ozmaos-byte-capacity-parity.json SHA-256 b116204d98c2643b0278416a8e0bbcedd8c81abb7bfc0a6022c6cffaf38c6762. The local Windows GNU selector under Wine passed; the runner and vector-mutation tests are registered. Windows receipt-inclusive accounting is preserved as the contract: committed revision payload plus all retained receipt payload_bytes. Legacy LocalItemStore receipts without payload_bytes deserialize as zero-charge, an acknowledged historical undercount. The Windows 64 MiB database/page/WAL reserve remains a separate provider-specific guard. Native Windows execution of this new byte-capacity selector is pending; no physical power-loss, full-provider-matrix, or qualification claim is made. Keep 2C in_progress and qualification none."
+      ]
     }
   ]
 }

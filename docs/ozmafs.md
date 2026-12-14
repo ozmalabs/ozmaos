@@ -216,6 +216,20 @@ while full is denied again, while the same ID may execute after receipt
 capacity is reclaimed. Existing exact receipts continue to replay at capacity.
 The shared provider scenario is pinned in
 [`ozmafs-receipt-capacity-v1.json`](test-vectors/ozmafs-receipt-capacity-v1.json).
+The portable logical payload quota is 64 MiB of committed revision payload
+bytes plus `payload_bytes` for every retained Put receipt, globally within the
+provider. A successful new Put charges its payload once for the committed
+revision and once for its receipt; a newly retained conflict or quota receipt
+charges its request payload once. Exact replay adds no charge. A logical quota
+denial preserves item heads and revisions but retains its terminal receipt, so
+its receipt charge can put the total above the quota. Receipt-table exhaustion
+still denies an unseen request without storing a receipt. Core LocalItemStore
+catalogs written before receipt payload lengths were persisted load those old
+receipts with zero charge; new receipts record their payload length. Windows
+SQLite separately enforces a provider-specific physical database/WAL/page
+limit with page reserve; that guard is not part of logical quota accounting.
+The small shared boundary scenario is
+[`ozmafs-byte-capacity-v1.json`](test-vectors/ozmafs-byte-capacity-v1.json).
 Get may read a
 head or pinned revision. Lease requests bind opaque incarnation tokens to the
 authenticated app instance and owner. The signed-app QEMU smoke on a provisional kernel exercises snapshot/feed

@@ -225,6 +225,10 @@ struct ReceiptRecord {
     owner: String,
     request_id: String,
     fingerprint: String,
+    /// Payload bytes represented by this retained request receipt. Legacy
+    /// catalogs predate this field and are read as zero-charge receipts.
+    #[serde(default)]
+    payload_bytes: u64,
     receipt: PutReceipt,
 }
 
@@ -248,6 +252,7 @@ struct CheckpointBlob {
 pub struct LocalItemStore {
     root: PathBuf,
     state: Persisted,
+    logical_payload_limit: u64,
     _lock: File,
 }
 
@@ -318,6 +323,7 @@ impl LocalItemStore {
         Ok(Self {
             root: root.to_path_buf(),
             state,
+            logical_payload_limit: MAX_STORE_BYTES,
             _lock: lock,
         })
     }
@@ -389,6 +395,7 @@ impl LocalItemStore {
                 owner,
                 request_id,
                 fingerprint,
+                bytes.len() as u64,
                 PutReceipt {
                     request_id: request_id.into(),
                     revision: None,
@@ -398,7 +405,18 @@ impl LocalItemStore {
                 },
             );
         }
-        if self.state.stored_bytes.saturating_add(bytes.len() as u64) > MAX_STORE_BYTES
+        let receipt_payload_bytes = self
+            .state
+            .receipts
+            .iter()
+            .map(|receipt| receipt.payload_bytes)
+            .fold(0u64, u64::saturating_add);
+        if self
+            .state
+            .stored_bytes
+            .saturating_add(receipt_payload_bytes)
+            .saturating_add((bytes.len() as u64).saturating_mul(2))
+            > self.logical_payload_limit
             || (item_index.is_none() && self.state.items.len() >= MAX_ITEMS)
             || self
                 .state
@@ -412,6 +430,7 @@ impl LocalItemStore {
                 owner,
                 request_id,
                 fingerprint,
+                bytes.len() as u64,
                 PutReceipt {
                     request_id: request_id.into(),
                     revision: None,
@@ -486,6 +505,7 @@ impl LocalItemStore {
             owner: owner.into(),
             request_id: request_id.into(),
             fingerprint,
+            payload_bytes: bytes.len() as u64,
             receipt: receipt.clone(),
         });
         self.persist_state_with_hook(next, &mut after_stage)?;
@@ -1123,6 +1143,7 @@ impl LocalItemStore {
         owner: &str,
         request_id: &str,
         fingerprint: String,
+        payload_bytes: u64,
         receipt: PutReceipt,
     ) -> Result<PutReceipt, StoreError> {
         let mut next = self.state.clone();
@@ -1130,6 +1151,7 @@ impl LocalItemStore {
             owner: owner.into(),
             request_id: request_id.into(),
             fingerprint,
+            payload_bytes,
             receipt: receipt.clone(),
         });
         self.persist_state(next)?;
@@ -3004,6 +3026,7 @@ mod tests {
                 owner: owner.to_owned(),
                 request_id: request_id.clone(),
                 fingerprint: "0".repeat(64),
+                payload_bytes: 0,
                 receipt: PutReceipt {
                     request_id,
                     revision: None,
@@ -3121,6 +3144,159 @@ mod tests {
             vector["post_reclaim_state"]["stored_payload_bytes"]
         );
         drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn logical_byte_capacity_matches_shared_vector_and_replays_quota_receipt_after_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/ozmafs-byte-capacity-v1.json"
+        ))
+        .unwrap();
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let decode = |hex: &str| {
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let root = temp_store();
+        let mut store = open_item_store_retry(&root).unwrap();
+        store.logical_payload_limit = vector["logical_byte_limit"].as_u64().unwrap();
+        for commit in vector["commits"].as_array().unwrap() {
+            let receipt = store
+                .put_with_hook(
+                    owner,
+                    vector["scope"]["item"].as_str().unwrap(),
+                    commit["request_id"].as_str().unwrap(),
+                    commit["expected_revision"].as_u64().unwrap(),
+                    &decode(commit["payload_hex"].as_str().unwrap()),
+                    |_| Ok(()),
+                )
+                .unwrap();
+            assert_eq!(receipt.revision, commit["revision"].as_u64());
+        }
+        let conflict = &vector["conflict_put"];
+        assert_eq!(
+            store.put_with_hook(
+                owner,
+                vector["scope"]["item"].as_str().unwrap(),
+                conflict["request_id"].as_str().unwrap(),
+                conflict["expected_revision"].as_u64().unwrap(),
+                &decode(conflict["payload_hex"].as_str().unwrap()),
+                |_| Ok(()),
+            ),
+            Err(StoreError::Conflict {
+                current_revision: 2
+            })
+        );
+        let after_conflict = &vector["after_conflict"];
+        let prior_receipt_bytes = store
+            .state
+            .receipts
+            .iter()
+            .map(|r| r.payload_bytes)
+            .sum::<u64>();
+        assert_eq!(
+            store.state.stored_bytes,
+            after_conflict["revision_payload_bytes"].as_u64().unwrap()
+        );
+        assert_eq!(
+            store.state.receipts.len() as u64,
+            after_conflict["receipt_count"].as_u64().unwrap()
+        );
+        assert_eq!(
+            prior_receipt_bytes,
+            after_conflict["receipt_payload_bytes"].as_u64().unwrap()
+        );
+        assert_eq!(
+            store.state.stored_bytes + prior_receipt_bytes,
+            after_conflict["logical_charged_bytes"].as_u64().unwrap()
+        );
+        let overflow = &vector["overflow_put"];
+        assert_eq!(
+            store.put_with_hook(
+                owner,
+                overflow["item"].as_str().unwrap(),
+                overflow["request_id"].as_str().unwrap(),
+                overflow["expected_revision"].as_u64().unwrap(),
+                &decode(overflow["payload_hex"].as_str().unwrap()),
+                |_| Ok(()),
+            ),
+            Err(StoreError::QuotaExceeded)
+        );
+        let after = &vector["after_denial"];
+        let receipt_bytes = store
+            .state
+            .receipts
+            .iter()
+            .map(|r| r.payload_bytes)
+            .sum::<u64>();
+        assert_eq!(
+            store
+                .state
+                .items
+                .iter()
+                .map(|i| i.revisions.len())
+                .sum::<usize>() as u64,
+            after["revision_count"].as_u64().unwrap()
+        );
+        assert_eq!(
+            store.state.stored_bytes,
+            after["revision_payload_bytes"].as_u64().unwrap()
+        );
+        assert_eq!(
+            store.state.receipts.len() as u64,
+            after["receipt_count"].as_u64().unwrap()
+        );
+        assert_eq!(
+            receipt_bytes,
+            after["receipt_payload_bytes"].as_u64().unwrap()
+        );
+        assert_eq!(
+            store.state.stored_bytes + receipt_bytes,
+            after["logical_charged_bytes"].as_u64().unwrap()
+        );
+        drop(store);
+
+        let mut reopened = open_item_store_retry(&root).unwrap();
+        assert_eq!(
+            reopened.put(
+                owner,
+                overflow["item"].as_str().unwrap(),
+                overflow["request_id"].as_str().unwrap(),
+                overflow["expected_revision"].as_u64().unwrap(),
+                &decode(overflow["payload_hex"].as_str().unwrap()),
+            ),
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(
+            reopened.state.stored_bytes,
+            after["revision_payload_bytes"].as_u64().unwrap()
+        );
+        assert_eq!(
+            reopened.state.receipts.len() as u64,
+            after["receipt_count"].as_u64().unwrap()
+        );
+        let mut legacy_receipt = ReceiptRecord {
+            owner: owner.to_owned(),
+            request_id: "legacy-receipt".into(),
+            fingerprint: "0".repeat(64),
+            payload_bytes: 7,
+            receipt: PutReceipt {
+                request_id: "legacy-receipt".into(),
+                revision: None,
+                outcome: ReceiptOutcome::Conflict {
+                    current_revision: 0,
+                },
+            },
+        };
+        let mut legacy_json = serde_json::to_value(&legacy_receipt).unwrap();
+        legacy_json.as_object_mut().unwrap().remove("payload_bytes");
+        legacy_receipt = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_receipt.payload_bytes, 0);
         fs::remove_dir_all(root).unwrap();
     }
 

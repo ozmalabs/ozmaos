@@ -1,0 +1,52 @@
+{
+  "vector_version": 1,
+  "logical_byte_limit": 12,
+  "logical_charge": "committed_revision_payload_bytes_plus_payload_bytes_of_all_retained_receipts",
+  "scope": {
+    "owner": "byte-capacity-owner",
+    "item": "byte-capacity-item"
+  },
+  "commits": [
+    { "request_id": "byte-seed-1", "expected_revision": 0, "payload_hex": "616263", "revision": 1 },
+    { "request_id": "byte-seed-2", "expected_revision": 1, "payload_hex": "646566", "revision": 2 }
+  ],
+  "full_state": {
+    "revision_count": 2,
+    "revision_payload_bytes": 6,
+    "receipt_count": 2,
+    "receipt_payload_bytes": 6,
+    "logical_charged_bytes": 12
+  },
+  "conflict_put": {
+    "request_id": "byte-stale-conflict",
+    "expected_revision": 0,
+    "payload_hex": "6869",
+    "outcome": "conflict",
+    "current_revision": 2,
+    "receipt_present": true
+  },
+  "after_conflict": {
+    "revision_count": 2,
+    "revision_payload_bytes": 6,
+    "receipt_count": 3,
+    "receipt_payload_bytes": 8,
+    "logical_charged_bytes": 14
+  },
+  "overflow_put": {
+    "request_id": "byte-overflow",
+    "item": "byte-overflow-item",
+    "expected_revision": 0,
+    "payload_hex": "78",
+    "outcome": "quota_exceeded",
+    "receipt_present": true
+  },
+  "after_denial": {
+    "revision_count": 2,
+    "revision_payload_bytes": 6,
+    "receipt_count": 4,
+    "receipt_payload_bytes": 9,
+    "logical_charged_bytes": 15,
+    "denial_state_preserves_revision_state": true
+  },
+  "exact_replay_after_reopen": true
+}

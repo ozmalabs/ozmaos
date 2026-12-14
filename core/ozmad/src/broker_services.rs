@@ -2449,6 +2449,104 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(feature = "sqlite-provider")]
+    #[test]
+    fn broker_returns_and_replays_logical_byte_quota_receipt() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/ozmafs-byte-capacity-v1.json"
+        ))
+        .unwrap();
+        let dir = temp_dir();
+        let database = dir.join("items.sqlite");
+        let mut workloads = LocalWorkloadStore::open(dir.join("workloads.json")).unwrap();
+        let mut settings = PrivateSettingsStore::open(dir.join("settings.json")).unwrap();
+        let mut sqlite = crate::sqlite_item_store::SqliteItemStore::open(&database).unwrap();
+        sqlite.set_logical_payload_limit_for_test(vector["logical_byte_limit"].as_u64().unwrap());
+        let ctx = context("byte-capacity-owner", "byte-capacity-app");
+        let owner = format!("owner-{:x}", Sha256::digest(&ctx.owner));
+        let decode = |hex: &str| {
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        for commit in vector["commits"].as_array().unwrap() {
+            sqlite
+                .put(
+                    &owner,
+                    vector["scope"]["item"].as_str().unwrap(),
+                    commit["request_id"].as_str().unwrap(),
+                    commit["expected_revision"].as_u64().unwrap(),
+                    &decode(commit["payload_hex"].as_str().unwrap()),
+                )
+                .unwrap();
+        }
+        let leases = Arc::new(Mutex::new(
+            crate::sqlite_item_store::SqliteOpenLeaseManager::new(16).unwrap(),
+        ));
+        let mut services = BrokerServices::<AppSessionContext, _, _>::new(
+            &mut workloads,
+            policy(),
+            &mut settings,
+            policy(),
+        )
+        .with_sqlite_item_store(&mut sqlite)
+        .with_sqlite_open_leases(Arc::clone(&leases));
+        let conflict = &vector["conflict_put"];
+        let conflict_request = request(
+            conflict["request_id"].as_str().unwrap(),
+            Operation::OzmaFsPut,
+            json!({
+                "item": vector["scope"]["item"],
+                "bytes": decode(conflict["payload_hex"].as_str().unwrap()),
+                "expected_revision": conflict["expected_revision"]
+            }),
+        );
+        let conflict_response = services.handle(&ctx, &conflict_request).unwrap();
+        assert_eq!(
+            conflict_response["outcome"]["conflict"]["current_revision"],
+            2
+        );
+        let overflow = &vector["overflow_put"];
+        let denied = request(
+            overflow["request_id"].as_str().unwrap(),
+            Operation::OzmaFsPut,
+            json!({"item":overflow["item"],"bytes":decode(overflow["payload_hex"].as_str().unwrap()),"expected_revision":0}),
+        );
+        let response = services.handle(&ctx, &denied).unwrap();
+        assert_eq!(response["outcome"], "quota_exceeded");
+        assert_eq!(response["request_id"], overflow["request_id"]);
+        assert!(response["revision"].is_null());
+        drop(services);
+        assert!(sqlite
+            .lookup_receipt(&owner, overflow["request_id"].as_str().unwrap())
+            .is_some());
+        assert!(sqlite
+            .lookup_receipt(&owner, conflict["request_id"].as_str().unwrap())
+            .is_some());
+        drop(sqlite);
+        let mut reopened = crate::sqlite_item_store::SqliteItemStore::open(&database).unwrap();
+        reopened.set_logical_payload_limit_for_test(vector["logical_byte_limit"].as_u64().unwrap());
+        let mut workloads = LocalWorkloadStore::open(dir.join("workloads.json")).unwrap();
+        let mut settings = PrivateSettingsStore::open(dir.join("settings.json")).unwrap();
+        let mut services = BrokerServices::<AppSessionContext, _, _>::new(
+            &mut workloads,
+            policy(),
+            &mut settings,
+            policy(),
+        )
+        .with_sqlite_item_store(&mut reopened);
+        assert_eq!(
+            services.handle(&ctx, &conflict_request).unwrap(),
+            conflict_response
+        );
+        assert_eq!(services.handle(&ctx, &denied).unwrap(), response);
+        drop(services);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn generation_management_broker_route_uses_trusted_scope_and_local_operation_grant() {
         let dir = temp_dir();
