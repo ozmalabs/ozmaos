@@ -346,7 +346,12 @@ import sys
 negative_case = sys.argv[6]
 root = pathlib.Path(sys.argv[7])
 sys.path.insert(0, str(root))
-from scripts.dashboard_portable_manifest import dashboard_session_manifest, load_json
+from scripts.dashboard_portable_manifest import (
+    DASHBOARD_QEMU_ALLOWED_OPERATIONS,
+    dashboard_session_manifest,
+    load_json,
+    validate_required_capability_operations,
+)
 capabilities = [
     "org.ozma.app.settings.private",
     "org.ozma.fs.read",
@@ -414,6 +419,7 @@ pathlib.Path(sys.argv[4]).write_text(json.dumps(settings_c, sort_keys=True) + "\
 portable_manifest = load_json(root / "apps/core-dashboard-cli/app-manifest.json")
 deployment = load_json(root / "apps/core-dashboard-cli/deployment-v1.json")
 dashboard = dashboard_session_manifest(portable_manifest, deployment)
+validate_required_capability_operations(dashboard)
 pathlib.Path(sys.argv[5]).write_text(json.dumps(dashboard, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
@@ -435,7 +441,7 @@ DASHBOARD_ENVELOPE="$WORK/dashboard-cli-envelope.json"
 DASHBOARD_SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$DASHBOARD_MANIFEST" "$DASHBOARD_APP" "$KEY" "$DASHBOARD_ENVELOPE")"
 grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$DASHBOARD_SIGN_OUTPUT"
 
-python3 - "$ROOTFS/etc/ozma/apps-v1.json" "$PUBLIC_KEY" "$ENVELOPE" "$PEER_ENVELOPE" "$C_ABI_ENVELOPE" "$C_ABI_SETTINGS_ENVELOPE" "$DASHBOARD_ENVELOPE" "$NEGATIVE_CASE" <<'PY'
+python3 - "$ROOTFS/etc/ozma/apps-v1.json" "$PUBLIC_KEY" "$ENVELOPE" "$PEER_ENVELOPE" "$C_ABI_ENVELOPE" "$C_ABI_SETTINGS_ENVELOPE" "$DASHBOARD_ENVELOPE" "$NEGATIVE_CASE" "$ROOT" <<'PY'
 import json
 import pathlib
 import sys
@@ -448,6 +454,9 @@ c_abi_envelope = json.loads(pathlib.Path(sys.argv[5]).read_text(encoding="utf-8"
 settings_envelope = json.loads(pathlib.Path(sys.argv[6]).read_text(encoding="utf-8"))
 dashboard_envelope = json.loads(pathlib.Path(sys.argv[7]).read_text(encoding="utf-8"))
 negative_case = sys.argv[8]
+root = pathlib.Path(sys.argv[9])
+sys.path.insert(0, str(root))
+from scripts.dashboard_portable_manifest import DASHBOARD_QEMU_ALLOWED_OPERATIONS
 status_operation = [] if negative_case == "unauthorized-subscription" else ["status_read"]
 mapping_operation = ["mapping_bootstrap"] if negative_case in {"mapping-no-common-profile", "mapping-ready"} else []
 catalog = {
@@ -512,7 +521,7 @@ catalog = {
         "arguments": [],
         "environment": {},
         "manifest": dashboard_envelope,
-        "allowed_operations": ["health", "status_read", "settings_get"],
+        "allowed_operations": DASHBOARD_QEMU_ALLOWED_OPERATIONS,
         "owner": "owner:core-dashboard-cli",
         "app_instance": "org.ozma.core-dashboard-cli.qemu",
         "settings": {

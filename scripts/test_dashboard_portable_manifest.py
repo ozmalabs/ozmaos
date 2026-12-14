@@ -96,6 +96,20 @@ class DashboardPortableManifestTests(unittest.TestCase):
             },
         )
 
+    def test_qemu_dashboard_allowlist_covers_required_capabilities(self) -> None:
+        session = MODULE.dashboard_session_manifest(self.manifest, self.deployment)
+        operations = MODULE.DASHBOARD_QEMU_ALLOWED_OPERATIONS
+        self.assertIsNone(MODULE.validate_required_capability_operations(session, operations))
+        with self.assertRaisesRegex(ValueError, "org.ozma.fs.read"):
+            MODULE.validate_required_capability_operations(
+                session, ["health", "status_read", "settings_get"]
+            )
+        # Optional deployment capabilities do not become implicit grants.
+        with self.assertRaisesRegex(ValueError, "org.ozma.fs.read"):
+            MODULE.validate_required_capability_operations(
+                session, ["health", "status_read", "settings_get", "ozma_fs_read"]
+            )
+
     def test_runtime_manifest_bytes_are_canonical_and_platform_independent(self) -> None:
         runtime = MODULE.runtime_manifest(self.manifest, self.deployment)
         rendered = MODULE.runtime_manifest_bytes(runtime)

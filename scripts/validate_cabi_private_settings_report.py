@@ -13,7 +13,12 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.dashboard_portable_manifest import dashboard_session_manifest, load_json
+from scripts.dashboard_portable_manifest import (
+    DASHBOARD_QEMU_ALLOWED_OPERATIONS,
+    dashboard_session_manifest,
+    load_json,
+    validate_required_capability_operations,
+)
 
 
 def expected_dashboard_signed_manifest() -> dict[str, object]:
@@ -175,6 +180,10 @@ def validate(report_path: Path) -> None:
     expected_capabilities = expected_manifest["required_capabilities"]
     if dashboard_manifest != expected_manifest:
         raise ValueError("dashboard CLI signed manifest grants unexpected capabilities or scope")
+    try:
+        validate_required_capability_operations(dashboard_manifest)
+    except ValueError as error:
+        raise ValueError(f"dashboard CLI required capability lacks catalog operation: {error}") from error
     dashboard_manifest_path = root / dashboard_artifacts["manifest"]["path"]
     if json.loads(dashboard_manifest_path.read_text()) != dashboard_manifest:
         raise ValueError("dashboard CLI source manifest differs from signed manifest")
@@ -196,8 +205,8 @@ def validate(report_path: Path) -> None:
     dashboard_app = dashboard_artifacts["app"]
     if dashboard_entry is None or dashboard_entry.get("executable") != "/bin/ozmaos-dashboard-cli":
         raise ValueError("dashboard CLI app is absent from the signed-app catalog")
-    if dashboard_entry.get("allowed_operations") != ["health", "status_read", "settings_get"]:
-        raise ValueError("dashboard CLI catalog operations exceed status/settings read")
+    if dashboard_entry.get("allowed_operations") != DASHBOARD_QEMU_ALLOWED_OPERATIONS:
+        raise ValueError("dashboard CLI catalog operations differ from required capability grants")
     if dashboard_entry.get("manifest") != dashboard_envelope:
         raise ValueError("dashboard CLI catalog envelope differs from retained envelope")
     catalog_digest = dashboard_entry.get("executable_sha256")

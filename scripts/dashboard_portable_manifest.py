@@ -24,6 +24,17 @@ SDK_REVISION = "86be6a6230b714756cad06b2cd337ea3f339c535"
 MAX_LOG_RECORD_BYTES = 8192
 MAX_LOG_RECORDS_PER_MINUTE = 100
 MAX_LOG_TOTAL_BYTES_PER_MINUTE = 1_048_576
+REQUIRED_CAPABILITY_OPERATION = {
+    "org.ozma.app.settings.private": "settings_get",
+    "org.ozma.fs.read": "ozma_fs_get",
+    "org.ozma.status.read": "status_read",
+}
+DASHBOARD_QEMU_ALLOWED_OPERATIONS = [
+    "health",
+    "status_read",
+    "settings_get",
+    "ozma_fs_get",
+]
 MANIFEST_PATH = ROOT / "apps/core-dashboard-cli/app-manifest.json"
 DEPLOYMENT_PATH = ROOT / "apps/core-dashboard-cli/deployment-v1.json"
 DOMAIN = b"ozma-core-dashboard-source-v1\0"
@@ -244,6 +255,26 @@ def dashboard_session_manifest(
         }
     )
     return result
+
+
+def validate_required_capability_operations(
+    runtime: dict[str, Any], allowed_operations: list[str] | None = None
+) -> None:
+    """Ensure every required Dashboard capability has a local broker grant."""
+    if not isinstance(runtime.get("required_capabilities"), list):
+        raise ValueError("runtime manifest required_capabilities must be a list")
+    allowed = set(allowed_operations or DASHBOARD_QEMU_ALLOWED_OPERATIONS)
+    missing = [
+        capability
+        for capability in runtime["required_capabilities"]
+        if capability not in REQUIRED_CAPABILITY_OPERATION
+        or REQUIRED_CAPABILITY_OPERATION[capability] not in allowed
+    ]
+    if missing:
+        raise ValueError(
+            "QEMU Dashboard fixture lacks operations for required capabilities: "
+            + ", ".join(sorted(missing))
+        )
 
 
 def compatibility_report(

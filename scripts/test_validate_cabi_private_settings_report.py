@@ -8,6 +8,7 @@ from scripts.validate_cabi_private_settings_report import (
     expected_dashboard_signed_manifest,
     validate,
 )
+from scripts.dashboard_portable_manifest import DASHBOARD_QEMU_ALLOWED_OPERATIONS
 
 
 class CAbiPrivateSettingsReportTests(unittest.TestCase):
@@ -111,7 +112,7 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
             "executable": "/bin/ozmaos-dashboard-cli",
             "executable_sha256": dashboard_envelope["executable_sha256"],
             "manifest": dashboard_envelope,
-            "allowed_operations": ["health", "status_read", "settings_get"],
+            "allowed_operations": DASHBOARD_QEMU_ALLOWED_OPERATIONS,
             "settings": {
                 "namespace": "org.ozma.core-dashboard-cli.private",
                 "instance_continuity_authorized": False,
@@ -240,6 +241,26 @@ class CAbiPrivateSettingsReportTests(unittest.TestCase):
             report["dashboard_cli"]["operations"]["ozma_fs_get"] = 24
             report_path.write_text(json.dumps(report), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "existing operations and bounds"):
+                validate(report_path)
+
+    def test_dashboard_cli_required_filesystem_capability_needs_catalog_grant(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            report_path = self.make_bundle(root)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            artifact = report["dashboard_cli"]["artifacts"]["apps_catalog"]
+            catalog_path = root / artifact["path"]
+            catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+            dashboard = next(
+                app for app in catalog["apps"]
+                if app["app_id"] == "org.ozma.core-dashboard-cli"
+            )
+            dashboard["allowed_operations"].remove("ozma_fs_get")
+            catalog_bytes = json.dumps(catalog, separators=(",", ":")).encode()
+            catalog_path.write_bytes(catalog_bytes)
+            artifact["sha256"] = hashlib.sha256(catalog_bytes).hexdigest()
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "catalog operations differ from required capability grants"):
                 validate(report_path)
 
     def test_dashboard_cli_optional_capability_matches_pinned_sources(self):
