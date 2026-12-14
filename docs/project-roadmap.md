@@ -77,6 +77,52 @@ scope, compatibility requirements, and the next migration steps in
 [`pqc-alignment.md`](pqc-alignment.md). Keep the remaining Ozmad feature gates
 ready until the plan and ledger are updated with evidence for each slice.
 
+### Controller A6 publisher-signing reconciliation (2026-12-15)
+
+OzmaOS portable-app publishers now have an ML-DSA-65 v3 envelope with a
+dedicated signed domain/profile, explicit algorithm and key ID, signer
+fingerprint, executable digest, and canonical manifest. The root-owned runtime
+catalog selects the publisher algorithm; Ed25519 v1/v2 remain explicit legacy
+paths. Vectors exercise wrong key, downgrade, tampering, catalog selection,
+and replay-journal reopen. This is the OzmaOS side of A6 and awaits joint
+controller fixture review. Component releases, generation descriptors,
+portable-app publishers, trial outcomes, and controller capabilities retain
+separate domains and trust policies. Development key generation is not
+production publisher enrollment or key custody; see the A6 ledger row and
+[`pqc-alignment.md`](pqc-alignment.md).
+
+### Controller A4 dispatch-to-workload pilot (2026-12-15)
+
+Current OzmaOS coverage is a backend slice, not the controller's public A4
+dispatch record. The local broker envelope carries protocol version, request
+ID, operation, and payload; authenticated peer/session identity and grants are
+verified out-of-band. Workload payloads carry workload ID, expected store
+revision, backend, and artifact digest. The signed-app QEMU path covers
+configured Submit → Running observation → Stop → Stopped observation, plus
+missing-config and conflicting-storage denial. Exact retry and saga recovery
+are covered by model/process-restart tests. Duplicate-key, oversized-frame,
+and generic denial checks are broker unit tests. These layers provide useful
+coverage, but they do not yet implement the A4 mapping from capability manifest
+to dispatch template, instance, lease, and observed controller state.
+
+Open A4 cases are commit-then-timeout recovery through the same dispatch
+record, same-request-ID changed-content conflict at the broker, injected
+provider-unavailable observation, and revoked-handle rejection before workload
+effects. Exact Submit replay has model/process-restart evidence but no QEMU
+scenario. The joined 3B settings/generation path is separate and does not prove
+workload dispatch. No native-host A4 dispatch result or qualification is
+claimed; see the A4 row in [`work-ledger.json`](work-ledger.json).
+
+Keep both SDK evidence pins unchanged while the schema conflict is reviewed:
+Ozma's `sdk/` gitlink is `549db9beb5949d2d99e502ddca838de88d7c43fd` and
+standalone SDK `origin/main` evidence is `cb78be13565a06178239a2aeb1fd95b9e2354758`
+(`git rev-list --left-right --count 549db9b...cb78be1` is `4 / 79`). The
+former uses qualified `{mesh,id}` session/principal lease scopes and rejects
+ambiguous unqualified text; the latter's service-dispatch draft uses text
+domain scope and adds `hostMesh`. Do not flatten either pin into the other.
+Require versioned fixtures and both-consumer evidence before changing lease
+identity semantics.
+
 The new [OzmaDS integration and rollout plan](ozmads-implementation-plan.md)
 is planned work and does not supersede this 2C scope freeze. Its D0–D13 order
 is internal to that track; D0 remains inactive until 2C closes or roadmap

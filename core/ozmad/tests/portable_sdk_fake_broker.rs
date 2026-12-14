@@ -185,12 +185,13 @@ fn manifest_negotiation_drives_fake_broker_settings_and_lost_reply_replay() {
             instance_continuity_authorized: true,
         }),
     };
+    let pinned_signer = ozmad::portable_app::ManifestTrustKey::Ed25519(signing_key.verifying_key());
     let launch_authorization = authorize_manifest_launch(
         ManifestLaunchRequest {
             envelope: &signed,
             expected_executable_sha256: executable_digest,
             expected_nonce: nonce,
-            pinned_signer: &signing_key.verifying_key(),
+            pinned_signer: &pinned_signer,
             host_capabilities: &host,
             local_policy: &local_grant,
             context: host_context,
@@ -347,7 +348,7 @@ fn absent_optional_settings_capability_is_denied_before_store_creation() {
         }),
     };
     let mut replay = ReplayGuard::with_capacity(2);
-    let pinned_signer = signing_key.verifying_key();
+    let pinned_signer = ozmad::portable_app::ManifestTrustKey::Ed25519(signing_key.verifying_key());
     let launch_request = || ManifestLaunchRequest {
         envelope: &signed,
         expected_executable_sha256: executable_digest,

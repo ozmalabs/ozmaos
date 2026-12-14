@@ -32,6 +32,19 @@ The host-side slot stager also has an explicit envelope API and a test carries
 an ML-DSA candidate through copy verification into A/B trial selection. Current
 staging callers still use the Ed25519 compatibility API.
 
+Portable-app publisher envelopes now have a separate ML-DSA-65 v3 signing
+domain and profile (`OZMAOS-PORTABLE-APP-MANIFEST`,
+`portable-app-manifest-v3`) with explicit algorithm, key ID, signer fingerprint,
+manifest version, executable digest, and canonical manifest bytes in the
+signed message. Runtime trust is selected by the root-owned catalog's
+`signer_algorithm`; it does not inherit generation or trial-outcome trust.
+Ed25519 v1/v2 envelopes remain on their original verification paths. Regression
+vectors cover wrong key, downgrade, tampering, catalog algorithm selection,
+and durable replay rejection after journal reopen. The development signing CLI
+does not provide production key custody or publisher enrollment. This is an
+OzmaOS-side A6 contribution pending joint controller review; it does not imply
+that controller capability signatures are trusted by the app catalog.
+
 OzmaFS also has opt-in `new_pqc_required` constructors for its remote
 object-origin and HTTP-item transports. They preserve platform certificate
 verification and configure rustls with only X25519MLKEM768 plus TLS 1.3 cipher
@@ -42,10 +55,10 @@ the PQC profile is not selected by runtime policy yet.
 This does not yet make the complete boot or update path PQC-required. Normal
 boot selection and current staging callers still use the Ed25519 path. The
 existing QEMU health-outcome caller also remains on Ed25519 despite the new
-ML-DSA-65 v2 model API. Portable-app publisher signatures,
-enrollment, revocation, membership, node identity, status evidence, and several
-other trust boundaries also remain Ed25519. No production trust provisioning,
-key custody, rotation, or anti-rollback policy is defined here.
+ML-DSA-65 v2 model API. Enrollment, revocation, membership, node identity,
+status evidence, release catalog publishers, and several other trust boundaries
+also remain Ed25519. No production trust provisioning, key custody, rotation,
+or anti-rollback policy is defined here.
 
 ## Alignment guidance
 
@@ -71,8 +84,10 @@ authentication controls when enabling the opt-in hybrid profile.
    optional startup intent hook alone does not change boot selection.
 2. Wire the v2 trial-outcome signer into runtime/QEMU trust configuration and
    retain an explicit legacy overlap policy.
-3. Migrate portable-app and release/catalog publisher envelopes, preserving
-   signer identity, authorization, and explicit Ed25519 overlap.
+3. Reconcile the portable-app v3 vectors with controller A6 and add shared
+   positive/negative fixtures without transferring trust between domains.
+   Migrate release/catalog publisher envelopes separately, preserving signer
+   identity, authorization, and explicit Ed25519 overlap.
 4. Review enrollment, membership, revocation, and status contracts with peer
    compatibility in mind before changing their signature formats.
 5. Select the opt-in hybrid HTTPS profile through reviewed runtime policy and

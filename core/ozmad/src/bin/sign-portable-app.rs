@@ -8,6 +8,7 @@
 //! utility does not provide hardware key custody, signer authorization,
 //! rotation, production key provisioning, or runtime app policy.
 
+use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
 use ed25519_dalek::SigningKey;
 use ozmad::portable_app::{PortableAppManifest, SignedManifestEnvelope};
 use sha2::{Digest, Sha256};
@@ -37,6 +38,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             publish_new_file(&path, &seed.0, 0o600)?;
             println!("public_key_hex={}", hex(key.verifying_key().as_bytes()));
         }
+        Some("keygen-ml-dsa") => {
+            let path = PathBuf::from(args.next().ok_or("missing private key path")?);
+            if args.next().is_some() {
+                return Err("too many arguments".into());
+            }
+            let mut seed = SecretSeed([0u8; 32]);
+            random_bytes(&mut seed.0)?;
+            let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed.0)
+                .map_err(|_| invalid("cannot derive ML-DSA-65 key"))?;
+            publish_new_file(&path, &seed.0, 0o600)?;
+            println!("signature_algorithm=ml-dsa-65-v1");
+            println!(
+                "signer_key_id=portable-app-{:x}",
+                Sha256::digest(key.public_key().as_ref())
+            );
+            println!("public_key_hex={}", hex(key.public_key().as_ref()));
+        }
         Some("sign") => {
             let manifest_path = PathBuf::from(args.next().ok_or("missing manifest path")?);
             let executable_path = PathBuf::from(args.next().ok_or("missing executable path")?);
@@ -65,8 +83,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             println!("executable_sha256={}", hex(&digest));
         }
+        Some("sign-ml-dsa") => {
+            let manifest_path = PathBuf::from(args.next().ok_or("missing manifest path")?);
+            let executable_path = PathBuf::from(args.next().ok_or("missing executable path")?);
+            let key_path = PathBuf::from(args.next().ok_or("missing private key path")?);
+            let output_path = PathBuf::from(args.next().ok_or("missing output envelope path")?);
+            if args.next().is_some() {
+                return Err("too many arguments".into());
+            }
+
+            let manifest_bytes = read_regular_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
+            let manifest: PortableAppManifest = serde_json::from_slice(&manifest_bytes)?;
+            manifest
+                .validate()
+                .map_err(|error| invalid(&format!("invalid portable-app manifest: {error:?}")))?;
+            let digest = hash_executable(&executable_path)?;
+            let seed = SecretSeed(read_private_key(&key_path)?);
+            let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed.0)
+                .map_err(|_| invalid("cannot load ML-DSA-65 seed"))?;
+            let envelope = SignedManifestEnvelope::sign_reusable_ml_dsa65_for_development(
+                &manifest, digest, &key,
+            )
+            .map_err(|error| invalid(&format!("cannot sign ML-DSA manifest: {error:?}")))?;
+            let envelope_bytes = serde_json::to_vec_pretty(&envelope)?;
+            publish_new_file(&output_path, &envelope_bytes, 0o600)?;
+            println!("signature_algorithm=ml-dsa-65-v1");
+            println!(
+                "signer_key_id={}",
+                envelope.signer_key_id.as_deref().unwrap_or_default()
+            );
+            println!("signer_public_key_hex={}", hex(key.public_key().as_ref()));
+            println!("executable_sha256={}", hex(&digest));
+        }
         _ => {
-            return Err("usage: sign-portable-app keygen PRIVATE_KEY_FILE | sign MANIFEST.json EXECUTABLE PRIVATE_KEY_FILE ENVELOPE.json".into());
+            return Err("usage: sign-portable-app keygen PRIVATE_KEY_FILE | keygen-ml-dsa PRIVATE_KEY_FILE | sign MANIFEST.json EXECUTABLE PRIVATE_KEY_FILE ENVELOPE.json | sign-ml-dsa MANIFEST.json EXECUTABLE PRIVATE_KEY_FILE ENVELOPE.json".into());
         }
     }
     Ok(())

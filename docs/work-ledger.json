@@ -120,13 +120,38 @@
         "/tmp/ozmaos-status-capability-fix-2026-12-10/runtime-app-broker-e2e-report.json"
       ],
       "limitations": [
-        "The runtime catalog now pins one Ed25519 signer, validates signed manifest and executable bindings, verifies fresh kernel challenges with a durable replay journal, intersects local capabilities, and starts explicit autostart entries",
+        "The runtime catalog selects one Ed25519 or ML-DSA-65 portable-app signer by an explicit signer_algorithm field, validates signed manifest and executable bindings, verifies fresh kernel challenges with a durable replay journal, intersects local capabilities, and starts explicit autostart entries",
         "QEMU guest evidence proves a signed app autostarted with UID allocation, cgroup placement, durable session binding, verified-FD execveat, health/private-settings write/read/write, and configured admitted Submit/Get/Stop on one provisional kernel; production signer provenance and policy remain unqualified",
         "App workload Submit/Get/Stop use the admitted broker adapter only when strict root-owned native-backend and resource-budget configs validate; a negative QEMU boot confirms missing configs deny optional workload operations",
         "The admitted runtime path denies workload calls when CPU, memory, or process capacity is unknown or hard enforcement is unavailable; configured budget is a policy ceiling, and cgroups plus UID separation do not provide filesystem or network isolation",
         "Settings grants are catalog-scoped but production settings policy and external authority integration remain absent",
         "Catalog or launch failures disable app sessions while preserving owner health access; no production app sandbox or cross-platform host provider is qualified",
         "The same provisional QEMU app-broker run validates Rust app status_read and C ABI operation 30 through the Unix provider with signed autostart catalog entries; report SHA-256 0737a3440b2342bc010af65682a0901151baf185aa382ccd46f1f0e09cfb592d, guest log SHA-256 c3c3944d6b5ceb86cbba38b64184cd28bca12339f72740fc76feb58e4772ed4c. This adds no production signer policy or cross-platform server authority."
+      ]
+    },
+    {
+      "id": "a6-portable-app-publisher-signing",
+      "stage": 2,
+      "owner": "publisher-trust",
+      "status": "blocked",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "local-broker-authority",
+        "sdk-schema-and-error-contracts"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/portable_app.rs",
+        "core/ozmad/src/manifest_policy.rs",
+        "core/ozmad/src/runtime_app_host.rs",
+        "core/ozmad/src/bin/sign-portable-app.rs",
+        "core/ozmad/tests/portable_sdk_fake_broker.rs",
+        "docs/pqc-alignment.md",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "OzmaOS portable-app envelopes support legacy Ed25519 v1/v2 and an ML-DSA-65 v3 domain/profile. V3 signed bytes bind algorithm, key ID, profile, envelope version, app ID, executable SHA-256, signer fingerprint, and canonical manifest. Runtime verification selects the key algorithm from the root-owned catalog signer_algorithm; portable-app trust is independent of component release, generation, trial-outcome, and controller-capability trust.",
+        "Regression vectors cover wrong key, downgrade, tampering, catalog algorithm selection, and durable replay rejection after journal reopen. This is the OzmaOS A6 contribution pending joint controller fixture review; public SDK canonical bytes and controller A6 vectors are not yet jointly validated.",
+        "The development signing CLI provides no production publisher enrollment, key custody, rotation, or privileged replay-journal anti-rollback. Release/catalog publisher migration and other identity trust domains remain open."
       ]
     },
     {
@@ -220,6 +245,42 @@
         "A development-only QemuVmWorkloadBackend pins the QEMU executable, kernel, initramfs, command line, and configured guest resources in a local artifact digest. The qemu-smoke harness drove a system-owned LocalWorkloadStore record through start, process exit, backend reopen/adoption, and stop using reconcile_system_owned_once; logs /tmp/svm2-start.log SHA-256 6010cac0af9842bb06453b61d92ce9a89279d5a217443c2c83158d5772dfffb2 and /tmp/svm2-adopt-stop.log SHA-256 792927b3822e890a1dda3ed06b8d4a9d0b31433b2d7cc7fc1951a83e3ba6d28a; final VM backend journal /tmp/svm2/vm-state/workloads-v1.json SHA-256 515c3f18b670d8712f7803ee096ae52e9f71f29fa968b46a8221ead481b5bbdb. This is observed development backend/reconciliation API evidence, not a full ozmad Supervisor process boot. App admission, guest isolation, host resource enforcement, QMP arbitration, and production hypervisor support remain unsupported.",
         "The qemu-smoke standalone ozmad Supervisor ran a three-generation QEMU TCG lifecycle: generation 1 started a system-owned VM, generation 2 after Supervisor SIGKILL adopted the same QEMU PID, and generation 3 reconciled a durable stop request. Report /tmp/ozmaos-supervisor-vm-live-2026-12-10/report.json SHA-256 eb0618b2cd27ba2da5c9a4a1869014ec5e064be22441a462e40ed2864d2631cd. This does not boot ozmad as PID 1 or qualify guest isolation, CPU/memory enforcement, production trust, or hardware.",
         "OCI remains unavailable: the shared workload digest has no specified OCI bundle/rootfs digest domain, runtime identity is not pinned, rootless runtime policy is undefined, and OCI runtime recovery/id mapping has no tested implementation. The missing boundary and pre-enable conformance/security cases are recorded in docs/oci-workload-backend-contract.md; installed host runtimes are not implementation evidence."
+      ]
+    },
+    {
+      "id": "a4-dispatch-to-workload-pilot",
+      "stage": 4,
+      "owner": "controller-ozmad-integration",
+      "status": "blocked",
+      "evidence": "guest-tested",
+      "prerequisites": [
+        "local-broker-authority",
+        "admission-enforcement",
+        "workload-runtime",
+        "sdk-schema-and-error-contracts"
+      ],
+      "evidence_paths": [
+        "contracts/broker/src/lib.rs",
+        "core/runtime-services/src/workload_lifecycle.rs",
+        "core/ozmad/src/broker.rs",
+        "core/ozmad/src/workload_service.rs",
+        "core/ozmad/src/admitted_workload.rs",
+        "core/ozmad/src/admitted_workload_service.rs",
+        "core/ozmad/src/bin/qemu-runtime-admitted-workload-e2e.rs",
+        "scripts/qemu-runtime-admitted-workload-e2e-smoke.sh",
+        "/tmp/ozmaos-goal-workload-qemu-abi18/runtime-admitted-workload-e2e-report.json",
+        "/tmp/ozmaos-workload-lifecycle-conformance.json",
+        "docs/workload-lifecycle-conformance.md",
+        "docs/app-host-runtime.md",
+        "docs/3b-local-joined-slice.md",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Provisional QEMU guest evidence covers a configured signed-app Submit -> Running observation -> Stop -> Stopped observation, missing-config denial, and a conflicting-storage denial with no workload record. This is an OzmaOS backend lifecycle, not a controller A4 dispatch record and not native-host or production qualification.",
+        "The local broker envelope carries protocol version, request ID, operation, and payload. Authenticated peer/session identity and grants are verified out-of-band by the authorizer. Workload payload fields include workload ID, expected store revision, backend, and artifact digest; they do not yet map controller capability manifest -> dispatch template -> instance/lease -> observed controller state. The current signed-app host supports health/private settings; workload operations are a separate admitted broker route.",
+        "Duplicate-key, oversized-frame, and generic denial checks are broker unit tests. Exact Submit replay and saga recovery have model/process-restart evidence but no QEMU replay case. Changed-content request-ID conflict is model/store evidence but has no broker dispatch case. Provider-unavailable observation, commit-then-timeout reconciliation through the same dispatch record, and revoked-handle rejection before workload effects remain open. The broker I/O deadline excludes time in authorization/handler callbacks.",
+        "The joined 3B settings/generation/boot-claim evidence is separate from the admitted workload path and does not establish dispatch-to-workload coverage. No native-host A4 dispatch result is recorded.",
+        "Preserve the SDK evidence pins: Ozma sdk gitlink 549db9beb5949d2d99e502ddca838de88d7c43fd and standalone SDK cb78be13565a06178239a2aeb1fd95b9e2354758 (left/right divergence 4/79). The pinned schema uses qualified {mesh,id} session/principal lease scopes and rejects ambiguous/unqualified text; standalone main uses text domain scope and adds hostMesh. Do not flatten or repoint either pin; A4 lease mapping is blocked on reviewed versioned fixtures and two-consumer compatibility evidence."
       ]
     },
     {

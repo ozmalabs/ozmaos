@@ -18,12 +18,13 @@ use crate::manifest_policy::{
     authorize_manifest_launch, LocalAppGrantPolicy, LocalSettingsGrant, ManifestLaunchRequest,
     VerifiedLaunchPolicy,
 };
-use crate::portable_app::{HostCapabilities, ReplayGuard, SignedManifestEnvelope};
+use crate::portable_app::{
+    HostCapabilities, ManifestTrustKey, ReplayGuard, SignedManifestEnvelope,
+};
 use crate::private_settings::ManifestSettingsLimits;
 use crate::trusted_launcher::{
     AppLaunchPolicy, LaunchAuthorization, TrustedAppLauncher, TrustedAppSpec,
 };
-use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -32,7 +33,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-const MAX_APP_CATALOG_BYTES: u64 = 1024 * 1024;
+const MAX_APP_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_APP_CATALOG_ENTRIES: usize = 256;
 const APP_CGROUP_ROOT: &str = "/sys/fs/cgroup/ozma-workloads";
 const APP_STATE_DIR: &str = "/var/lib/ozma/app-host";
@@ -276,10 +277,12 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
             cleanup_unconfigured_app_cgroups(owner_uid)?;
             return Ok(RuntimeAppHost::disabled_with_session_authority(sessions));
         };
-        let signer_key = decode_public_key(&catalog.signer_public_key_hex)?;
-        let root_key = VerifyingKey::from_bytes(&signer_key)
-            .map_err(|_| invalid_catalog("invalid Ed25519 signer key"))?;
-        let replay_guard = ReplayGuard::open_durable(
+        let root_key = ManifestTrustKey::from_algorithm_hex(
+            &catalog.signer_algorithm,
+            &catalog.signer_public_key_hex,
+        )
+        .map_err(|_| invalid_catalog("invalid portable-app signer key"))?;
+        let replay_guard = ReplayGuard::open_durable_with_trust(
             Path::new(MANIFEST_REPLAY_PATH),
             owner_uid,
             &root_key,
@@ -376,6 +379,8 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
 #[serde(deny_unknown_fields)]
 struct RuntimeAppCatalog {
     format: u32,
+    #[serde(default = "default_app_signer_algorithm")]
+    signer_algorithm: String,
     signer_public_key_hex: String,
     uid_range_start: u32,
     uid_range_end: u32,
@@ -409,7 +414,7 @@ struct CatalogSettingsGrant {
 }
 
 pub struct CatalogLaunchPolicy {
-    signer: VerifyingKey,
+    signer: ManifestTrustKey,
     replay_guard: ReplayGuard,
     entries: BTreeMap<String, RuntimeAppCatalogEntry>,
     limits: Limits,
@@ -439,7 +444,7 @@ impl CatalogLaunchPolicy {
     #[cfg(test)]
     fn new(
         catalog: RuntimeAppCatalog,
-        signer: VerifyingKey,
+        signer: impl Into<ManifestTrustKey>,
         replay_guard: ReplayGuard,
         workload_capabilities_enabled: bool,
         log_capabilities_enabled: bool,
@@ -458,7 +463,7 @@ impl CatalogLaunchPolicy {
     #[cfg(test)]
     fn new_with_collaboration(
         catalog: RuntimeAppCatalog,
-        signer: VerifyingKey,
+        signer: impl Into<ManifestTrustKey>,
         replay_guard: ReplayGuard,
         workload_capabilities_enabled: bool,
         log_capabilities_enabled: bool,
@@ -483,7 +488,7 @@ impl CatalogLaunchPolicy {
 
     fn new_with_all_provider_capabilities(
         catalog: RuntimeAppCatalog,
-        signer: VerifyingKey,
+        signer: impl Into<ManifestTrustKey>,
         replay_guard: ReplayGuard,
         providers: ProviderCapabilities,
     ) -> Self {
@@ -498,7 +503,7 @@ impl CatalogLaunchPolicy {
             .map(|(app_id, entry)| (app_id, clone_catalog_entry(entry)))
             .collect();
         Self {
-            signer,
+            signer: signer.into(),
             replay_guard,
             entries,
             limits,
@@ -737,14 +742,21 @@ fn validate_catalog(catalog: &RuntimeAppCatalog) -> io::Result<()> {
     {
         return Err(invalid_catalog("invalid app UID range"));
     }
-    let signer = VerifyingKey::from_bytes(&decode_public_key(&catalog.signer_public_key_hex)?)
-        .map_err(|_| invalid_catalog("invalid Ed25519 signer key"))?;
-    let signer_fingerprint: [u8; 32] =
-        <sha2::Sha256 as sha2::Digest>::digest(signer.as_bytes()).into();
+    let signer = ManifestTrustKey::from_algorithm_hex(
+        &catalog.signer_algorithm,
+        &catalog.signer_public_key_hex,
+    )
+    .map_err(|_| invalid_catalog("invalid portable-app signer key"))?;
+    let signer_fingerprint = signer.fingerprint();
     let mut app_ids = BTreeSet::new();
     for entry in &catalog.apps {
         if !app_ids.insert(entry.app_id.as_str())
-            || entry.manifest.envelope_version != 2
+            || entry.manifest.envelope_version
+                != if catalog.signer_algorithm == "ml-dsa-65-v1" {
+                    3
+                } else {
+                    2
+                }
             || entry.manifest.app_id != entry.app_id
             || entry.manifest.executable_sha256 != decode_digest(&entry.executable_sha256)?
             || entry.manifest.signer_fingerprint != signer_fingerprint
@@ -774,7 +786,16 @@ fn validate_catalog(catalog: &RuntimeAppCatalog) -> io::Result<()> {
             entry.allowed_operations.clone(),
         )?;
     }
+    if catalog.signer_algorithm == "ml-dsa-65-v1" && catalog.replay_capacity > 1024 {
+        return Err(invalid_catalog(
+            "ML-DSA app catalogs support replay capacity up to 1024",
+        ));
+    }
     Ok(())
+}
+
+fn default_app_signer_algorithm() -> String {
+    "ed25519-v1".to_owned()
 }
 
 fn ensure_private_app_state_dir(path: &Path, owner_uid: u32) -> io::Result<()> {
@@ -826,18 +847,6 @@ fn cleanup_unconfigured_app_cgroups(owner_uid: u32) -> io::Result<()> {
     manager
         .cleanup_stale_app_workloads(Duration::from_secs(2))
         .map(|_| ())
-}
-
-fn decode_public_key(value: &str) -> io::Result<[u8; 32]> {
-    if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(invalid_catalog("pinned public key must be 32-byte hex"));
-    }
-    let mut key = [0; 32];
-    for (index, byte) in key.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
-            .map_err(|_| invalid_catalog("pinned public key must be 32-byte hex"))?;
-    }
-    Ok(key)
 }
 
 fn decode_digest(value: &str) -> io::Result<[u8; 32]> {
@@ -907,6 +916,7 @@ mod tests {
     use crate::broker_runtime::RuntimeAuthorizer;
     use crate::manifest_policy::STATUS_READ_CAPABILITY;
     use crate::portable_app::{PortableAppManifest, SettingsManifest, PRIVATE_SETTINGS_CAPABILITY};
+    use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
     use ed25519_dalek::SigningKey;
     use serde_json::Value;
     use std::os::unix::fs::PermissionsExt;
@@ -943,6 +953,7 @@ mod tests {
         (
             RuntimeAppCatalog {
                 format: 1,
+                signer_algorithm: "ed25519-v1".into(),
                 signer_public_key_hex: hex(key.verifying_key().as_bytes()),
                 uid_range_start: 60_000,
                 uid_range_end: 60_100,
@@ -976,6 +987,35 @@ mod tests {
             },
             key,
         )
+    }
+
+    #[test]
+    fn catalog_selects_ml_dsa_trust_and_rejects_legacy_envelope_downgrade() {
+        let (mut catalog, _) = catalog_fixture();
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[77; 32]).unwrap();
+        let digest = decode_digest(&catalog.apps[0].executable_sha256).unwrap();
+        catalog.signer_algorithm = "ml-dsa-65-v1".into();
+        catalog.signer_public_key_hex = hex(key.public_key().as_ref());
+        catalog.apps[0].manifest = SignedManifestEnvelope::sign_reusable_ml_dsa65_for_development(
+            &PortableAppManifest {
+                manifest_version: 1,
+                app_id: catalog.apps[0].app_id.clone(),
+                required_capabilities: vec![],
+                optional_capabilities: vec![PRIVATE_SETTINGS_CAPABILITY.into()],
+                settings: Some(SettingsManifest {
+                    namespace: "org.ozma.test.private".into(),
+                    max_value_bytes: 4096,
+                }),
+                max_log_bytes: 8192,
+                log_limits: None,
+            },
+            digest,
+            &key,
+        )
+        .unwrap();
+        assert!(validate_catalog(&catalog).is_ok());
+        catalog.apps[0].manifest.envelope_version = 2;
+        assert!(validate_catalog(&catalog).is_err());
     }
 
     fn set_log_capability_manifest(

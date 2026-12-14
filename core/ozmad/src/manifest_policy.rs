@@ -9,12 +9,11 @@
 use crate::app_session::{AppSessionContext, SessionSettingsScope};
 use crate::broker::Operation;
 use crate::portable_app::{
-    HostCapabilities, ManifestChallengeProof, ManifestError, ReplayGuard, SignedManifestEnvelope,
-    PRIVATE_SETTINGS_CAPABILITY,
+    HostCapabilities, ManifestChallengeProof, ManifestError, ManifestTrustKey, ReplayGuard,
+    SignedManifestEnvelope, PRIVATE_SETTINGS_CAPABILITY,
 };
 use crate::private_settings::ManifestSettingsLimits;
 use crate::trusted_launcher::{AppLaunchPolicy, LaunchAuthorization};
-use ed25519_dalek::VerifyingKey;
 
 pub const STATUS_READ_CAPABILITY: &str = "org.ozma.status.read";
 pub const MAPPING_BOOTSTRAP_CAPABILITY: &str = "org.ozma.mapping.bootstrap";
@@ -107,7 +106,7 @@ pub struct ManifestLaunchRequest<'a> {
     pub envelope: &'a SignedManifestEnvelope,
     pub expected_executable_sha256: [u8; 32],
     pub expected_nonce: [u8; 32],
-    pub pinned_signer: &'a VerifyingKey,
+    pub pinned_signer: &'a ManifestTrustKey,
     pub host_capabilities: &'a HostCapabilities,
     pub local_policy: &'a LocalAppGrantPolicy,
     pub context: AppSessionContext,
@@ -175,12 +174,14 @@ pub fn authorize_manifest_launch(
         return Err(ManifestLaunchError::InvalidLocalSettings);
     }
 
-    let negotiated = if request.envelope.envelope_version == 2 {
+    let negotiated = if request.envelope.envelope_version == 2
+        || request.envelope.envelope_version == 3
+    {
         // `expected_nonce` is supplied independently by the trusted host.
         // The presentation claim is built from that host challenge here.
         let proof =
             ManifestChallengeProof::for_host_challenge(request.envelope, request.expected_nonce);
-        request.envelope.verify_reusable_and_negotiate(
+        request.envelope.verify_reusable_and_negotiate_with_trust(
             request.expected_executable_sha256,
             proof,
             request.expected_nonce,
@@ -189,7 +190,7 @@ pub fn authorize_manifest_launch(
             replay_guard,
         )?
     } else {
-        request.envelope.verify_and_negotiate(
+        request.envelope.verify_and_negotiate_with_trust(
             request.expected_executable_sha256,
             request.expected_nonce,
             request.pinned_signer,
@@ -422,7 +423,9 @@ fn valid_namespace(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::portable_app::{PortableAppManifest, SettingsManifest, PRIVATE_SETTINGS_CAPABILITY};
+    use crate::portable_app::{
+        ManifestTrustKey, PortableAppManifest, SettingsManifest, PRIVATE_SETTINGS_CAPABILITY,
+    };
     use ed25519_dalek::SigningKey;
     use std::collections::BTreeSet;
 
@@ -504,7 +507,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host(true),
                 local_policy: &local,
                 context: context(),
@@ -558,7 +561,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host,
                 local_policy: &local,
                 context: context(),
@@ -579,7 +582,7 @@ mod tests {
                     envelope: &envelope,
                     expected_executable_sha256: digest,
                     expected_nonce: nonce,
-                    pinned_signer: &key.verifying_key(),
+                    pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                     host_capabilities: &host,
                     local_policy: &denied_local,
                     context: context(),
@@ -613,7 +616,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host,
                 local_policy: &local,
                 context: context(),
@@ -636,7 +639,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host,
                 local_policy: &local_open_only,
                 context: context(),
@@ -664,7 +667,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host(true),
                 local_policy: &no_local_settings,
                 context: context(),
@@ -679,7 +682,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host(false),
                 local_policy: &LocalAppGrantPolicy {
                     app_id: "org.ozma.dashboard".into(),
@@ -718,7 +721,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &supported,
                 local_policy: &local,
                 context: context(),
@@ -737,7 +740,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &missing_host,
                 local_policy: &local,
                 context: context(),
@@ -808,7 +811,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host,
                 local_policy: &local,
                 context: context(),
@@ -849,7 +852,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host,
                 local_policy: &local_without_payload,
                 context: context(),
@@ -870,7 +873,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host,
                 local_policy: &denied_local,
                 context: context(),
@@ -912,7 +915,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host,
                 local_policy: &local,
                 context: context(),
@@ -951,7 +954,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host(true),
                 local_policy: &local,
                 context: context(),
@@ -983,7 +986,7 @@ mod tests {
                     envelope: &envelope,
                     expected_executable_sha256: digest,
                     expected_nonce: nonce,
-                    pinned_signer: &key.verifying_key(),
+                    pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                     host_capabilities: &HostCapabilities {
                         supported: BTreeSet::from(["org.ozma.unknown.future".into()]),
                         max_log_bytes: 4096,
@@ -1015,7 +1018,7 @@ mod tests {
         let envelope =
             SignedManifestEnvelope::sign_for_development(&declared, digest, nonce, &key).unwrap();
         let host = host(false);
-        let pinned_signer = key.verifying_key();
+        let pinned_signer = ManifestTrustKey::Ed25519(key.verifying_key());
         let local = LocalAppGrantPolicy {
             app_id: "org.ozma.dashboard".into(),
             allowed_operations: vec![Operation::WorkloadSubmit],
@@ -1063,7 +1066,7 @@ mod tests {
                     envelope: &envelope,
                     expected_executable_sha256: digest,
                     expected_nonce: nonce,
-                    pinned_signer: &key.verifying_key(),
+                    pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                     host_capabilities: &host,
                     local_policy: &local,
                     context: invalid_context,
@@ -1077,7 +1080,7 @@ mod tests {
                 envelope: &envelope,
                 expected_executable_sha256: digest,
                 expected_nonce: nonce,
-                pinned_signer: &key.verifying_key(),
+                pinned_signer: &ManifestTrustKey::Ed25519(key.verifying_key()),
                 host_capabilities: &host,
                 local_policy: &local,
                 context: context(),

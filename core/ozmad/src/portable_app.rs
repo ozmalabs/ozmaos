@@ -4,6 +4,7 @@
 //! trusted host must still bind an accepted manifest to an authenticated
 //! instance/session and apply policy before exposing any operation.
 
+use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use ozmaos_session_contracts::SessionLogLimits;
 use serde::{Deserialize, Serialize};
@@ -23,9 +24,14 @@ pub const MAX_APP_SETTING_BYTES: usize = 1_048_576;
 pub const MAX_SIGNED_MANIFEST_BYTES: usize = 1_048_576;
 const SIGNED_MANIFEST_DOMAIN: &[u8] = b"ozma-portable-app-manifest-v1\0";
 const REUSABLE_MANIFEST_DOMAIN: &[u8] = b"ozma-portable-app-manifest-v2\0";
+const ML_DSA_MANIFEST_DOMAIN: &[u8] = b"OZMAOS-PORTABLE-APP-MANIFEST\0v3\0";
+const ML_DSA_MANIFEST_PROFILE_ID: &str = "portable-app-manifest-v3";
+const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
+const ML_DSA_65_SIGNATURE_BYTES: usize = 3309;
 const REPLAY_JOURNAL_VERSION: u32 = 1;
 const MAX_REPLAY_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_REPLAY_CAPACITY: usize = 16_384;
+const MAX_ML_DSA_REPLAY_CAPACITY: usize = 1_024;
 static REPLAY_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Development/model-only envelope. The verifier key must be pinned by the
@@ -40,6 +46,122 @@ pub struct SignedManifestEnvelope {
     pub nonce: [u8; 32],
     pub manifest_bytes: Vec<u8>,
     pub signature: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_key_id: Option<String>,
+}
+
+/// Explicit publisher trust for legacy Ed25519 and ML-DSA-65 envelopes.
+#[derive(Debug, Clone)]
+pub enum ManifestTrustKey {
+    Ed25519(VerifyingKey),
+    MlDsa65(Vec<u8>),
+}
+
+impl ManifestTrustKey {
+    pub fn from_algorithm_hex(
+        algorithm: &str,
+        public_key_hex: &str,
+    ) -> Result<Self, ManifestError> {
+        match algorithm {
+            "ed25519-v1" => {
+                let key = decode_public_key::<32>(public_key_hex)?;
+                let key =
+                    VerifyingKey::from_bytes(&key).map_err(|_| ManifestError::UnknownSigner)?;
+                Ok(Self::Ed25519(key))
+            }
+            "ml-dsa-65-v1" => {
+                let key = decode_public_key::<ML_DSA_65_PUBLIC_KEY_BYTES>(public_key_hex)?;
+                Ok(Self::MlDsa65(key.to_vec()))
+            }
+            _ => Err(ManifestError::UnknownSigner),
+        }
+    }
+
+    pub fn algorithm(&self) -> &'static str {
+        match self {
+            Self::Ed25519(_) => "ed25519-v1",
+            Self::MlDsa65(_) => "ml-dsa-65-v1",
+        }
+    }
+
+    pub fn fingerprint(&self) -> [u8; 32] {
+        match self {
+            Self::Ed25519(key) => Sha256::digest(key.as_bytes()).into(),
+            Self::MlDsa65(key) => Sha256::digest(key).into(),
+        }
+    }
+
+    pub fn key_id(&self) -> Option<String> {
+        match self {
+            Self::Ed25519(_) => None,
+            Self::MlDsa65(key) => Some(format!("portable-app-{:x}", Sha256::digest(key))),
+        }
+    }
+
+    fn verify(&self, envelope: &SignedManifestEnvelope) -> Result<(), ManifestError> {
+        match self {
+            Self::Ed25519(key)
+                if envelope.envelope_version == 1 || envelope.envelope_version == 2 =>
+            {
+                if envelope.signature_algorithm.is_some()
+                    || envelope.signer_key_id.is_some()
+                    || envelope.signature.len() != 64
+                {
+                    return Err(ManifestError::InvalidSignature);
+                }
+                let signature: [u8; 64] = envelope
+                    .signature
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ManifestError::InvalidSignature)?;
+                key.verify_strict(
+                    &envelope.signed_message(),
+                    &Signature::from_bytes(&signature),
+                )
+                .map_err(|_| ManifestError::InvalidSignature)
+            }
+            Self::MlDsa65(key) if envelope.envelope_version == 3 => {
+                let expected_key_id = format!("portable-app-{:x}", Sha256::digest(key));
+                if key.len() != ML_DSA_65_PUBLIC_KEY_BYTES
+                    || envelope.signature_algorithm.as_deref() != Some("ml-dsa-65-v1")
+                    || envelope.signer_key_id.as_deref() != Some(expected_key_id.as_str())
+                    || envelope.signature.len() != ML_DSA_65_SIGNATURE_BYTES
+                {
+                    return Err(ManifestError::InvalidSignature);
+                }
+                UnparsedPublicKey::new(&ML_DSA_65, key)
+                    .verify(&envelope.signed_message(), &envelope.signature)
+                    .map_err(|_| ManifestError::InvalidSignature)
+            }
+            _ => Err(ManifestError::UnknownSigner),
+        }
+    }
+}
+
+impl From<VerifyingKey> for ManifestTrustKey {
+    fn from(value: VerifyingKey) -> Self {
+        Self::Ed25519(value)
+    }
+}
+
+impl From<&VerifyingKey> for ManifestTrustKey {
+    fn from(value: &VerifyingKey) -> Self {
+        Self::Ed25519(*value)
+    }
+}
+
+fn decode_public_key<const N: usize>(value: &str) -> Result<[u8; N], ManifestError> {
+    if value.len() != N * 2 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(ManifestError::UnknownSigner);
+    }
+    let mut key = [0u8; N];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)
+            .map_err(|_| ManifestError::UnknownSigner)?;
+    }
+    Ok(key)
 }
 
 /// Presentation claim for a launch challenge. This is not a cryptographic
@@ -109,14 +231,35 @@ impl ReplayGuard {
         pinned_signer: &VerifyingKey,
         capacity: usize,
     ) -> Result<Self, ManifestError> {
-        if capacity == 0 || capacity > MAX_REPLAY_CAPACITY {
+        Self::open_durable_with_trust(
+            path,
+            owner_uid,
+            &ManifestTrustKey::Ed25519(*pinned_signer),
+            capacity,
+        )
+    }
+
+    /// Open a replay journal with an algorithm-tagged publisher trust key.
+    /// ML-DSA has a lower accepted-envelope capacity because its larger
+    /// signatures consume more of the bounded JSON journal file.
+    pub fn open_durable_with_trust(
+        path: impl Into<PathBuf>,
+        owner_uid: u32,
+        pinned_signer: &ManifestTrustKey,
+        capacity: usize,
+    ) -> Result<Self, ManifestError> {
+        let max_capacity = match pinned_signer {
+            ManifestTrustKey::Ed25519(_) => MAX_REPLAY_CAPACITY,
+            ManifestTrustKey::MlDsa65(_) => MAX_ML_DSA_REPLAY_CAPACITY,
+        };
+        if capacity == 0 || capacity > max_capacity {
             return Err(ManifestError::ReplayGuardFull);
         }
         let path = path.into();
         validate_replay_parent(&path, owner_uid)?;
         let lock_path = path.with_extension("replay.lock");
         let lock = open_replay_lock(&lock_path, owner_uid)?;
-        let signer_fingerprint: [u8; 32] = Sha256::digest(pinned_signer.as_bytes()).into();
+        let signer_fingerprint = pinned_signer.fingerprint();
         let accepted = match read_replay_journal(&path, owner_uid)? {
             Some(state) => {
                 if state.signer_fingerprint != signer_fingerprint {
@@ -259,8 +402,37 @@ impl SignedManifestEnvelope {
             nonce: [0; 32],
             manifest_bytes,
             signature: vec![0; 64],
+            signature_algorithm: None,
+            signer_key_id: None,
         };
         envelope.signature = key.sign(&envelope.signed_message()).to_bytes().to_vec();
+        Ok(envelope)
+    }
+
+    /// Sign reusable installation metadata with ML-DSA-65. The returned
+    /// public key is stored in the root-owned catalog under its explicit
+    /// `ml-dsa-65-v1` algorithm selector.
+    pub fn sign_reusable_ml_dsa65_for_development(
+        manifest: &PortableAppManifest,
+        executable_sha256: [u8; 32],
+        key: &PqdsaKeyPair,
+    ) -> Result<Self, ManifestError> {
+        manifest.validate()?;
+        let manifest_bytes = canonical_manifest_bytes(manifest)?;
+        let public_key = key.public_key().as_ref();
+        let mut envelope = Self {
+            envelope_version: 3,
+            app_id: manifest.app_id.clone(),
+            executable_sha256,
+            signer_fingerprint: Sha256::digest(public_key).into(),
+            nonce: [0; 32],
+            manifest_bytes,
+            signature: vec![0; ML_DSA_65_SIGNATURE_BYTES],
+            signature_algorithm: Some("ml-dsa-65-v1".into()),
+            signer_key_id: Some(format!("portable-app-{:x}", Sha256::digest(public_key))),
+        };
+        key.sign(&envelope.signed_message(), &mut envelope.signature)
+            .map_err(|_| ManifestError::InvalidSignature)?;
         Ok(envelope)
     }
 
@@ -277,7 +449,26 @@ impl SignedManifestEnvelope {
         host: &HostCapabilities,
         replay_guard: &mut ReplayGuard,
     ) -> Result<NegotiatedCapabilities, ManifestError> {
-        if self.envelope_version != 2 || self.nonce != [0; 32] {
+        self.verify_reusable_and_negotiate_with_trust(
+            executable_sha256,
+            proof,
+            expected_host_nonce,
+            &ManifestTrustKey::Ed25519(*pinned_signer),
+            host,
+            replay_guard,
+        )
+    }
+
+    pub fn verify_reusable_and_negotiate_with_trust(
+        &self,
+        executable_sha256: [u8; 32],
+        proof: ManifestChallengeProof,
+        expected_host_nonce: [u8; 32],
+        pinned_signer: &ManifestTrustKey,
+        host: &HostCapabilities,
+        replay_guard: &mut ReplayGuard,
+    ) -> Result<NegotiatedCapabilities, ManifestError> {
+        if (self.envelope_version != 2 && self.envelope_version != 3) || self.nonce != [0; 32] {
             return Err(ManifestError::UnsupportedEnvelopeVersion);
         }
         let manifest_sha256: [u8; 32] = Sha256::digest(self.signed_manifest_identity()).into();
@@ -289,7 +480,7 @@ impl SignedManifestEnvelope {
         }
         let mut challenged = self.clone();
         challenged.nonce = proof.nonce;
-        challenged.verify_and_negotiate(
+        challenged.verify_and_negotiate_with_trust(
             executable_sha256,
             proof.nonce,
             pinned_signer,
@@ -328,6 +519,8 @@ impl SignedManifestEnvelope {
             nonce,
             manifest_bytes,
             signature: vec![0; 64],
+            signature_algorithm: None,
+            signer_key_id: None,
         };
         envelope.signature = key.sign(&envelope.signed_message()).to_bytes().to_vec();
         Ok(envelope)
@@ -341,31 +534,40 @@ impl SignedManifestEnvelope {
         host: &HostCapabilities,
         replay_guard: &mut ReplayGuard,
     ) -> Result<NegotiatedCapabilities, ManifestError> {
-        if self.envelope_version != 1 && self.envelope_version != 2 {
+        self.verify_and_negotiate_with_trust(
+            executable_sha256,
+            expected_nonce,
+            &ManifestTrustKey::Ed25519(*pinned_signer),
+            host,
+            replay_guard,
+        )
+    }
+
+    pub fn verify_and_negotiate_with_trust(
+        &self,
+        executable_sha256: [u8; 32],
+        expected_nonce: [u8; 32],
+        pinned_signer: &ManifestTrustKey,
+        host: &HostCapabilities,
+        replay_guard: &mut ReplayGuard,
+    ) -> Result<NegotiatedCapabilities, ManifestError> {
+        if self.envelope_version != 1 && self.envelope_version != 2 && self.envelope_version != 3 {
             return Err(ManifestError::UnsupportedEnvelopeVersion);
         }
-        if self.manifest_bytes.len() > MAX_SIGNED_MANIFEST_BYTES || self.signature.len() != 64 {
+        if self.manifest_bytes.len() > MAX_SIGNED_MANIFEST_BYTES {
             return Err(ManifestError::InvalidCanonicalManifest);
         }
         if self.executable_sha256 != executable_sha256 || self.nonce != expected_nonce {
             return Err(ManifestError::BindingMismatch);
         }
-        let fingerprint: [u8; 32] = Sha256::digest(pinned_signer.as_bytes()).into();
+        let fingerprint = pinned_signer.fingerprint();
         if self.signer_fingerprint != fingerprint {
             return Err(ManifestError::UnknownSigner);
         }
         if replay_guard.consumed.contains(&self.nonce) {
             return Err(ManifestError::Replay);
         }
-        let signature: [u8; 64] = self
-            .signature
-            .as_slice()
-            .try_into()
-            .map_err(|_| ManifestError::InvalidSignature)?;
-        let sig = Signature::from_bytes(&signature);
-        pinned_signer
-            .verify_strict(&self.signed_message(), &sig)
-            .map_err(|_| ManifestError::InvalidSignature)?;
+        pinned_signer.verify(self)?;
         let manifest: PortableAppManifest = serde_json::from_slice(&self.manifest_bytes)
             .map_err(|_| ManifestError::InvalidCanonicalManifest)?;
         if canonical_manifest_bytes(&manifest)? != self.manifest_bytes
@@ -378,6 +580,24 @@ impl SignedManifestEnvelope {
     }
 
     fn signed_message(&self) -> Vec<u8> {
+        if self.envelope_version == 3 {
+            let mut out =
+                Vec::with_capacity(ML_DSA_MANIFEST_DOMAIN.len() + self.manifest_bytes.len() + 200);
+            out.extend_from_slice(ML_DSA_MANIFEST_DOMAIN);
+            out.push(2); // Shared Ozma ML-DSA-65 suite byte.
+            append_len_bytes(&mut out, b"ml-dsa-65-v1");
+            append_len_bytes(
+                &mut out,
+                self.signer_key_id.as_deref().unwrap_or_default().as_bytes(),
+            );
+            append_len_bytes(&mut out, ML_DSA_MANIFEST_PROFILE_ID.as_bytes());
+            out.extend_from_slice(&self.envelope_version.to_le_bytes());
+            append_len_bytes(&mut out, self.app_id.as_bytes());
+            out.extend_from_slice(&self.executable_sha256);
+            out.extend_from_slice(&self.signer_fingerprint);
+            append_len_bytes(&mut out, &self.manifest_bytes);
+            return out;
+        }
         let mut out =
             Vec::with_capacity(SIGNED_MANIFEST_DOMAIN.len() + self.manifest_bytes.len() + 160);
         out.extend_from_slice(if self.envelope_version == 2 {
@@ -404,26 +624,19 @@ fn append_len_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
 
 fn verify_persisted_envelope(
     envelope: &SignedManifestEnvelope,
-    pinned_signer: &VerifyingKey,
+    pinned_signer: &ManifestTrustKey,
     signer_fingerprint: &[u8; 32],
 ) -> Result<(), ManifestError> {
-    if (envelope.envelope_version != 1 && envelope.envelope_version != 2)
+    if (envelope.envelope_version != 1
+        && envelope.envelope_version != 2
+        && envelope.envelope_version != 3)
         || envelope.signer_fingerprint != *signer_fingerprint
         || envelope.manifest_bytes.len() > MAX_SIGNED_MANIFEST_BYTES
-        || envelope.signature.len() != 64
     {
         return Err(ManifestError::ReplayGuardUnavailable);
     }
-    let signature: [u8; 64] = envelope
-        .signature
-        .as_slice()
-        .try_into()
-        .map_err(|_| ManifestError::ReplayGuardUnavailable)?;
     pinned_signer
-        .verify_strict(
-            &envelope.signed_message(),
-            &Signature::from_bytes(&signature),
-        )
+        .verify(envelope)
         .map_err(|_| ManifestError::ReplayGuardUnavailable)?;
     let manifest: PortableAppManifest = serde_json::from_slice(&envelope.manifest_bytes)
         .map_err(|_| ManifestError::ReplayGuardUnavailable)?;
@@ -734,6 +947,7 @@ fn valid_capability(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::signature::ML_DSA_65_SIGNING;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -950,6 +1164,119 @@ mod tests {
             ),
             Err(ManifestError::InvalidSignature)
         );
+    }
+
+    #[test]
+    fn ml_dsa_reusable_manifest_is_versioned_pinned_and_tamper_evident() {
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[61; 32]).unwrap();
+        let trust = ManifestTrustKey::MlDsa65(key.public_key().as_ref().to_vec());
+        let binary = [62; 32];
+        let envelope = SignedManifestEnvelope::sign_reusable_ml_dsa65_for_development(
+            &manifest(),
+            binary,
+            &key,
+        )
+        .unwrap();
+        assert_eq!(envelope.envelope_version, 3);
+        let proof = ManifestChallengeProof::for_host_challenge(&envelope, [63; 32]);
+        assert!(envelope
+            .verify_reusable_and_negotiate_with_trust(
+                binary,
+                proof,
+                [63; 32],
+                &trust,
+                &host(&["org.ozma.status.read"]),
+                &mut ReplayGuard::with_capacity(2),
+            )
+            .is_ok());
+
+        let wrong = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[64; 32]).unwrap();
+        assert_eq!(
+            envelope.verify_reusable_and_negotiate_with_trust(
+                binary,
+                proof,
+                [63; 32],
+                &ManifestTrustKey::MlDsa65(wrong.public_key().as_ref().to_vec()),
+                &host(&[]),
+                &mut ReplayGuard::with_capacity(2),
+            ),
+            Err(ManifestError::UnknownSigner)
+        );
+        let mut downgraded = envelope.clone();
+        downgraded.envelope_version = 2;
+        let downgrade_proof = ManifestChallengeProof::for_host_challenge(&downgraded, [63; 32]);
+        assert_eq!(
+            downgraded.verify_reusable_and_negotiate_with_trust(
+                binary,
+                downgrade_proof,
+                [63; 32],
+                &trust,
+                &host(&[]),
+                &mut ReplayGuard::with_capacity(2),
+            ),
+            Err(ManifestError::UnknownSigner)
+        );
+        let mut tampered = envelope;
+        tampered.signature[0] ^= 1;
+        assert_eq!(
+            tampered.verify_reusable_and_negotiate_with_trust(
+                binary,
+                proof,
+                [63; 32],
+                &trust,
+                &host(&[]),
+                &mut ReplayGuard::with_capacity(2),
+            ),
+            Err(ManifestError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn ml_dsa_replay_journal_reverifies_and_denies_replay_after_reopen() {
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[65; 32]).unwrap();
+        let trust = ManifestTrustKey::MlDsa65(key.public_key().as_ref().to_vec());
+        let binary = [66; 32];
+        let envelope = SignedManifestEnvelope::sign_reusable_ml_dsa65_for_development(
+            &manifest(),
+            binary,
+            &key,
+        )
+        .unwrap();
+        let directory = replay_dir();
+        let path = directory.join("pqc-replay.json");
+        let challenge = [67; 32];
+        let proof = ManifestChallengeProof::for_host_challenge(&envelope, challenge);
+        {
+            let mut guard =
+                ReplayGuard::open_durable_with_trust(&path, unsafe { libc::geteuid() }, &trust, 4)
+                    .unwrap();
+            envelope
+                .verify_reusable_and_negotiate_with_trust(
+                    binary,
+                    proof,
+                    challenge,
+                    &trust,
+                    &host(&["org.ozma.status.read"]),
+                    &mut guard,
+                )
+                .unwrap();
+        }
+        let mut guard =
+            ReplayGuard::open_durable_with_trust(&path, unsafe { libc::geteuid() }, &trust, 4)
+                .unwrap();
+        assert_eq!(
+            envelope.verify_reusable_and_negotiate_with_trust(
+                binary,
+                proof,
+                challenge,
+                &trust,
+                &host(&["org.ozma.status.read"]),
+                &mut guard,
+            ),
+            Err(ManifestError::Replay)
+        );
+        drop(guard);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
