@@ -540,7 +540,7 @@ int wmain(int argc, wchar_t **argv) {
     }
     if (omission_probe) {
         if (optional_log_append) { free(manifest); return 1; }
-        puts("optional-omission capability=org.ozma.app.logging.write host_operation=22 mapped=false result=denied-before-launch");
+        puts("optional-omission capability=org.ozma.app.logging.write host_capability=org.ozma.log.append mapped=false result=denied-before-launch");
         free(manifest);
         return 0;
     }
