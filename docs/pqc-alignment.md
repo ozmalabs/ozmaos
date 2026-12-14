@@ -32,6 +32,19 @@ The host-side slot stager also has an explicit envelope API and a test carries
 an ML-DSA candidate through copy verification into A/B trial selection. Current
 staging callers still use the Ed25519 compatibility API.
 
+The joined 3B QEMU fallback path now has a root-owned `signature_algorithm`
+selector for its development update journal. Its ML-DSA profile signs the
+active, recovery, and trial generation descriptors with one deterministic test
+key and signs the v2 trial outcome with a separate deterministic test key. The
+Supervisor reopens under both explicit trust records, and its report validator
+requires the ML-DSA algorithm and `core-trial-outcome-` key ID. The joined app
+receives its expected outcome algorithm from the root-owned signed app catalog
+and verifies the outcome with a separate pinned test key; it rejects algorithm
+mismatch before issuing the synthetic boot claim. The guest run passed on a
+provisional kernel and remains a synthetic health rejection, not production
+health authority. The legacy bootcount QEMU selector remains Ed25519; normal
+boot selection and current slot-staging callers are still not PQC-required.
+
 Portable-app publisher envelopes now have a separate ML-DSA-65 v3 signing
 domain and profile (`OZMAOS-PORTABLE-APP-MANIFEST`,
 `portable-app-manifest-v3`) with explicit algorithm, key ID, signer fingerprint,

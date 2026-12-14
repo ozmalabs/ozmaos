@@ -261,6 +261,9 @@ def main() -> None:
         or trial_outcome.get("decision") != "health_rejected"
         or trial_outcome.get("generation_id") != "trial-B"
         or trial_outcome.get("boot_attempt_id") != correlation["rollback_receipt"]
+        or trial_outcome.get("version") != 2
+        or trial_outcome.get("signature_algorithm") != "ml-dsa-65-v1"
+        or not str(trial_outcome.get("signer_key_id", "")).startswith("core-trial-outcome-")
         or len(standby) != 1
         or active[0].get("digest") != f"sha256:{outcome_report.get('active_artifact_sha256')}"
         or standby[0].get("digest") != f"sha256:{trial_outcome.get('artifact_sha256')}"

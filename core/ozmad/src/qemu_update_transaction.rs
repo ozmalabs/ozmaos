@@ -6,9 +6,12 @@
 //! reopens the journal, and publishes a read-only report for the signed test
 //! app. This is not health authority or a production update interface.
 
+use crate::generation::GenerationTrustKey;
 use crate::update_transaction::{
-    BootCandidate, TrialOutcomeAttestation, TrialOutcomeDecision, UpdateTransaction,
+    BootCandidate, TrialOutcomeAttestation, TrialOutcomeDecision, TrialOutcomeTrustKey,
+    UpdateTransaction, UpdateTrust,
 };
+use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -21,12 +24,15 @@ const CONFIG_PATH: &str = "/etc/ozma/3b-update-transaction.json";
 const MAX_CONFIG_BYTES: u64 = 8 * 1024;
 const MAX_REPORT_BYTES: usize = 16 * 1024;
 const TEST_SIGNING_SEED: [u8; 32] = [0x5a; 32];
+const TEST_OUTCOME_SEED: [u8; 32] = [0x6b; 32];
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
     format: u32,
+    #[serde(default)]
+    signature_algorithm: Option<String>,
     journal_path: PathBuf,
     report_path: PathBuf,
     expected_active_generation: String,
@@ -59,9 +65,20 @@ pub fn apply_fallback_outcome_from_root_policy() -> io::Result<Option<OutcomeRep
 fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<OutcomeReport> {
     let config = read_config(config_path, expected_owner_uid)?;
     let key = SigningKey::from_bytes(&TEST_SIGNING_SEED);
-    let pinned_key = key.verifying_key().to_bytes();
+    let generation_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &TEST_SIGNING_SEED)
+        .map_err(|_| invalid_data("invalid ML-DSA generation test key"))?;
+    let outcome_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &TEST_OUTCOME_SEED)
+        .map_err(|_| invalid_data("invalid ML-DSA outcome test key"))?;
+    let trust = match config.signature_algorithm.as_deref() {
+        None | Some("ed25519-v1") => UpdateTrust::ed25519(key.verifying_key().to_bytes()),
+        Some("ml-dsa-65-v1") => UpdateTrust::with_outcome_signer(
+            GenerationTrustKey::MlDsa65(generation_key.public_key().as_ref().to_vec()),
+            TrialOutcomeTrustKey::MlDsa65(outcome_key.public_key().as_ref().to_vec()),
+        ),
+        Some(_) => return Err(invalid_data("unsupported update signature algorithm")),
+    };
     let mut transaction =
-        UpdateTransaction::open(&config.journal_path, expected_owner_uid, pinned_key)
+        UpdateTransaction::open_with_trust(&config.journal_path, expected_owner_uid, trust.clone())
             .map_err(invalid_data)?;
 
     match transaction.trial_generation() {
@@ -86,7 +103,13 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
                 decision: TrialOutcomeDecision::HealthRejected,
                 signature_hex: String::new(),
             };
-            outcome.sign_with_key(&key).map_err(invalid_data)?;
+            if config.signature_algorithm.as_deref() == Some("ml-dsa-65-v1") {
+                outcome
+                    .sign_with_ml_dsa_seed(&TEST_OUTCOME_SEED)
+                    .map_err(invalid_data)?;
+            } else {
+                outcome.sign_with_key(&key).map_err(invalid_data)?;
+            }
             transaction
                 .apply_trial_outcome(outcome)
                 .map_err(invalid_data)?;
@@ -98,8 +121,9 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
 
     // Reopen is the recovery boundary: only publish what the durable journal
     // actually retained, including the signed rejection receipt.
-    let transaction = UpdateTransaction::open(&config.journal_path, expected_owner_uid, pinned_key)
-        .map_err(invalid_data)?;
+    let transaction =
+        UpdateTransaction::open_with_trust(&config.journal_path, expected_owner_uid, trust)
+            .map_err(invalid_data)?;
     if transaction.active_generation() != config.expected_active_generation
         || transaction.trial_generation().is_some()
     {
@@ -111,9 +135,15 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
         .last_trial_outcome()
         .cloned()
         .ok_or_else(|| invalid_data("reopened update journal has no trial outcome"))?;
-    outcome
-        .verify_with_pinned_key(&pinned_key)
-        .map_err(invalid_data)?;
+    match config.signature_algorithm.as_deref() {
+        Some("ml-dsa-65-v1") => outcome
+            .verify_with_ml_dsa_key(outcome_key.public_key().as_ref())
+            .map_err(invalid_data)?,
+        None | Some("ed25519-v1") => outcome
+            .verify_with_pinned_key(&key.verifying_key().to_bytes())
+            .map_err(invalid_data)?,
+        Some(_) => return Err(invalid_data("unsupported update signature algorithm")),
+    }
     if outcome.decision != TrialOutcomeDecision::HealthRejected
         || outcome.generation_id != config.expected_trial_generation
         || outcome.boot_attempt_id != config.boot_attempt_id

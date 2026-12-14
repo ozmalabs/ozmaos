@@ -105,13 +105,17 @@ and generic denial checks are broker unit tests. These layers provide useful
 coverage, but they do not yet implement the A4 mapping from capability manifest
 to dispatch template, instance, lease, and observed controller state.
 
-Open A4 cases are commit-then-timeout recovery through the same dispatch
-record, same-request-ID changed-content conflict at the broker, injected
-provider-unavailable observation, and revoked-handle rejection before workload
-effects. Exact Submit replay has model/process-restart evidence but no QEMU
-scenario. The joined 3B settings/generation path is separate and does not prove
-workload dispatch. No native-host A4 dispatch result or qualification is
-claimed; see the A4 row in [`work-ledger.json`](work-ledger.json).
+The authenticated RuntimeHandler dispatch test now verifies that a second
+Submit using the same request ID with changed workload content returns
+Conflict, creates no second desired record, and causes no second backend
+record. This is model-level broker dispatch evidence; QEMU/Unix-socket coverage
+is still open. Other open A4 cases are commit-then-timeout recovery through the
+same dispatch record, injected provider-unavailable observation, and
+revoked-handle rejection before workload effects. Exact Submit replay has
+model/process-restart evidence but no QEMU scenario. The joined 3B
+settings/generation path is separate and does not prove workload dispatch. No
+native-host A4 dispatch result or qualification is claimed; see the A4 row in
+[`work-ledger.json`](work-ledger.json).
 
 Keep both SDK evidence pins unchanged while the schema conflict is reviewed:
 Ozma's `sdk/` gitlink is `549db9beb5949d2d99e502ddca838de88d7c43fd` and

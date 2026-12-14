@@ -113,6 +113,9 @@ class JoinedSettingsReportTests(unittest.TestCase):
             "active_generation": "active-A",
             "active_artifact_sha256": "a" * 64,
             "trial_outcome": {
+                "version": 2,
+                "signature_algorithm": "ml-dsa-65-v1",
+                "signer_key_id": "core-trial-outcome-test",
                 "generation_id": "trial-B",
                 "artifact_sha256": "b" * 64,
                 "decision": "health_rejected",

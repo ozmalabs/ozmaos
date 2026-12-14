@@ -4,6 +4,7 @@
 #[cfg(not(feature = "qemu-smoke"))]
 compile_error!("qemu-3b-joined-settings-e2e requires the qemu-smoke feature");
 
+use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
 use ed25519_dalek::{Signer, SigningKey};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -22,8 +23,11 @@ const SETTING_KEY: &str = "update-state";
 const REQUEST_ID: &str = "trial-r2";
 
 fn main() {
-    let result = match std::env::args().nth(1).as_deref() {
-        Some("active") => run_active_or_fallback(),
+    let mut args = std::env::args().skip(1);
+    let scenario = args.next();
+    let update_algorithm = args.next().unwrap_or_else(|| "ed25519-v1".into());
+    let result = match scenario.as_deref() {
+        Some("active") => run_active_or_fallback(&update_algorithm),
         Some("trial") => run_trial_lost_reply(),
         Some("recovery") => run_recovery_check(),
         Some("different-instance") => run_uncertain_replay_check("different-instance"),
@@ -40,7 +44,7 @@ fn main() {
     }
 }
 
-fn run_active_or_fallback() -> io::Result<()> {
+fn run_active_or_fallback(update_algorithm: &str) -> io::Result<()> {
     verify_status()?;
     match settings_get() {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -60,7 +64,7 @@ fn run_active_or_fallback() -> io::Result<()> {
             let setting = settings_get()?;
             check_setting(&setting, 2, "0x06")?;
             run_generation_action()?;
-            emit_fallback_boot_claim()?;
+            emit_fallback_boot_claim(update_algorithm)?;
             complete("fallback-replay-read-generation-ok")
         }
         Ok(_) => Err(invalid("fallback did not observe the trial value")),
@@ -68,7 +72,7 @@ fn run_active_or_fallback() -> io::Result<()> {
     }
 }
 
-fn emit_fallback_boot_claim() -> io::Result<()> {
+fn emit_fallback_boot_claim(update_algorithm: &str) -> io::Result<()> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct OutcomeReport {
@@ -90,11 +94,33 @@ fn emit_fallback_boot_claim() -> io::Result<()> {
             )
         })?)
         .map_err(|_| invalid("Supervisor update outcome report is invalid"))?;
-    let update_key = SigningKey::from_bytes(&[0x5a; 32]);
     let outcome = &report.trial_outcome;
-    outcome
-        .verify_with_pinned_key(update_key.verifying_key().as_bytes())
-        .map_err(|_| invalid("Supervisor trial outcome signature is invalid"))?;
+    match update_algorithm {
+        "ed25519-v1" => {
+            let update_key = SigningKey::from_bytes(&[0x5a; 32]);
+            if outcome.signature_algorithm.is_some() {
+                return Err(invalid(
+                    "trial outcome algorithm differs from trusted app policy",
+                ));
+            }
+            outcome
+                .verify_with_pinned_key(update_key.verifying_key().as_bytes())
+                .map_err(|_| invalid("Supervisor trial outcome signature is invalid"))?;
+        }
+        "ml-dsa-65-v1" => {
+            if outcome.signature_algorithm.as_deref() != Some("ml-dsa-65-v1") {
+                return Err(invalid(
+                    "trial outcome algorithm differs from trusted app policy",
+                ));
+            }
+            let outcome_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[0x6b; 32])
+                .map_err(|_| invalid("Supervisor trial outcome trust key is invalid"))?;
+            outcome
+                .verify_with_ml_dsa_key(outcome_key.public_key().as_ref())
+                .map_err(|_| invalid("Supervisor trial outcome signature is invalid"))?;
+        }
+        _ => return Err(invalid("unsupported trusted trial outcome algorithm")),
+    }
     if report.report_version != 1
         || report.classification != "development-only"
         || report.qualification != "none"

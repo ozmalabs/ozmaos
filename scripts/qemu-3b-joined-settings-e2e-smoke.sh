@@ -128,7 +128,7 @@ cat > "$OUT/settings-continuity-policy-disabled.json" <<'POLICY'
 POLICY
 chmod 0600 "$OUT/settings-continuity-policy-disabled.json"
 cat > "$OUT/3b-update-transaction.json" <<'UPDATE_CONFIG'
-{"format":1,"journal_path":"/state/update-journal.json","report_path":"/run/ozma/update-transaction-outcome.json","expected_active_generation":"active-A","expected_trial_generation":"trial-B","boot_attempt_id":"qemu-3b-fallback-A-after-B"}
+{"format":1,"signature_algorithm":"ml-dsa-65-v1","journal_path":"/state/update-journal.json","report_path":"/run/ozma/update-transaction-outcome.json","expected_active_generation":"active-A","expected_trial_generation":"trial-B","boot_attempt_id":"qemu-3b-fallback-A-after-B"}
 UPDATE_CONFIG
 chmod 0600 "$OUT/3b-update-transaction.json"
 
@@ -162,6 +162,8 @@ GROUP
   python3 - "$root/etc/ozma/apps-v1.json" "$APP_PUBLIC_KEY" "$APP_ENVELOPE" "$phase" <<'PY'
 import json, pathlib, sys
 out, public_key, envelope_path, phase = sys.argv[1:]
+update_policy = json.loads(pathlib.Path(out).with_name("3b-update-transaction.json").read_text())
+update_algorithm = update_policy.get("signature_algorithm", "ed25519-v1")
 envelope = json.loads(pathlib.Path(envelope_path).read_text())
 scenario = {
     "trial-write": "trial",
@@ -181,7 +183,7 @@ catalog = {
         "app_id": "org.ozmaos.qemu.3b-joined-settings",
         "executable": "/bin/qemu-3b-joined-settings-e2e",
         "executable_sha256": "".join(f"{byte:02x}" for byte in envelope["executable_sha256"]),
-        "arguments": [scenario], "environment": {}, "manifest": envelope,
+        "arguments": [scenario, update_algorithm], "environment": {}, "manifest": envelope,
         "allowed_operations": ["health", "status_read", "settings_get", "settings_put", "generation_management_reconcile", "generation_management_inspect"],
         "owner": "owner:3b-qemu",
         "app_instance": instance,
@@ -235,7 +237,7 @@ chmod 0600 /etc/ozma/status-profile.json.tmp
 mv /etc/ozma/status-profile.json.tmp /etc/ozma/status-profile.json
 echo "3b-status-profile-refreshed-ms=\$((status_now * 1000))"
 if [ "$phase" = active ] && [ ! -e /state/update-journal.json ]; then
-  /bin/update-selector-smoke /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
+  /bin/update-selector-smoke --ml-dsa-65 /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
 fi
 mkdir -p /run/ozma
 chmod 0700 /run/ozma

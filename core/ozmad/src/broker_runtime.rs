@@ -2615,6 +2615,32 @@ mod tests {
         assert_eq!(result["workload"]["disposition"], "desired_committed");
         assert_eq!(result["execution"], "running");
 
+        // Reusing the same dispatch request ID with different workload
+        // content must fail before creating a second desired record or
+        // reconciling a second backend effect.
+        let mut changed_submit = submit.clone();
+        changed_submit.payload = crate::broker::StrictJson(json!({
+            "workload_id":"dashboard-other",
+            "expected_store_revision":1,
+            "backend":"native_process",
+            "artifact_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }));
+        let changed_context = authorizer.authorize(peer, &changed_submit).unwrap();
+        assert_eq!(
+            handler.handle(&changed_context, &changed_submit),
+            Err(BrokerFault::Conflict)
+        );
+        let mut changed_get = request(
+            Operation::WorkloadGet,
+            json!({"workload_id":"dashboard-other"}),
+        );
+        changed_get.request_id = "runtime-get-changed-submit".into();
+        let changed_get_context = authorizer.authorize(peer, &changed_get).unwrap();
+        assert_eq!(
+            handler.handle(&changed_get_context, &changed_get),
+            Err(BrokerFault::NotFound)
+        );
+
         let mut forged_policy = submit.clone();
         forged_policy.request_id = "forged-policy".into();
         forged_policy.payload = crate::broker::StrictJson(json!({
@@ -2669,6 +2695,12 @@ mod tests {
                 .phase,
             DesiredPhase::Stopped
         );
+        assert_eq!(workloads.snapshot().revision(), 2);
+        assert!(workloads
+            .snapshot()
+            .desired(&WorkloadId::parse("dashboard-other").unwrap())
+            .is_none());
+        assert_eq!(backend.0.len(), 1);
 
         drop(workloads);
         drop(settings);
