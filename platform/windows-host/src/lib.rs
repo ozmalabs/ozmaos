@@ -51,7 +51,9 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+#[cfg(test)]
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -70,11 +72,13 @@ use windows_sys::Win32::Foundation::{
     HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 #[cfg(test)]
+use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
+#[cfg(test)]
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     SetNamedSecurityInfoW, SDDL_REVISION_1,
 };
-use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
     AclSizeInformation, CopySid, GetAce, GetAclInformation, GetLengthSid,
     GetSecurityDescriptorDacl, GetTokenInformation, IsValidAcl, IsValidSecurityDescriptor,
@@ -1172,20 +1176,38 @@ pub(crate) fn pin_sqlite_database_path(
     path: &Path,
     allow_missing_leaf: bool,
 ) -> Result<(SqliteDatabasePathLease, bool), PrivateSettingsBackendError> {
+    pin_sqlite_database_path_inner(path, allow_missing_leaf, || {})
+}
+
+#[cfg(test)]
+fn pin_sqlite_database_path_with_hook(
+    path: &Path,
+    allow_missing_leaf: bool,
+    after_preflight: impl FnOnce(),
+) -> Result<(SqliteDatabasePathLease, bool), PrivateSettingsBackendError> {
+    pin_sqlite_database_path_inner(path, allow_missing_leaf, after_preflight)
+}
+
+fn pin_sqlite_database_path_inner(
+    path: &Path,
+    allow_missing_leaf: bool,
+    after_preflight: impl FnOnce(),
+) -> Result<(SqliteDatabasePathLease, bool), PrivateSettingsBackendError> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
-    validate_settings_database_path(path, allow_missing_leaf)?;
+    let preflight = snapshot_settings_database_path(path, allow_missing_leaf)?;
+    after_preflight();
+
+    let leaf = path.to_path_buf();
     let mut components = path
         .ancestors()
+        .skip(1)
         .filter(|candidate| !candidate.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .collect::<Vec<_>>();
     components.reverse();
-    let Some(leaf) = components.pop() else {
-        return Err(PrivateSettingsBackendError::Denied);
-    };
     let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
     let mut pinned_paths: Vec<(PathBuf, File, bool)> = Vec::with_capacity(components.len() + 1);
     for directory in components {
@@ -1195,26 +1217,28 @@ pub(crate) fn pin_sqlite_database_path(
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&directory)
             .map_err(|_| PrivateSettingsBackendError::Denied)?;
-        let pinned = handle
+        let metadata = handle
             .metadata()
             .map_err(|_| PrivateSettingsBackendError::Denied)?;
-        let current = OpenOptions::new()
-            .read(true)
-            .share_mode(sharing)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(&directory)
-            .map_err(|_| PrivateSettingsBackendError::Denied)?;
-        if !pinned.is_dir()
-            || pinned.file_attributes()
+        if !metadata.is_dir()
+            || metadata.file_attributes()
                 & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
                 != 0
-            || !same_windows_file_object(&handle, &current)
+            || !preflight.objects.iter().any(|object| {
+                object.path == directory && same_windows_file_object(&object.handle, &handle)
+            })
         {
             return Err(PrivateSettingsBackendError::Denied);
         }
+        let service_sid = process_user_sid(unsafe { GetCurrentProcess() })
+            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        validate_windows_object_security_handle(&handle, &service_sid, true)?;
         pinned_paths.push((directory, handle, true));
     }
 
+    if preflight.leaf_missing && !allow_missing_leaf {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
     let (leaf_handle, existed) = match OpenOptions::new()
         .read(true)
         .write(true)
@@ -1223,7 +1247,11 @@ pub(crate) fn pin_sqlite_database_path(
         .open(&leaf)
     {
         Ok(handle) => (handle, true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound && allow_missing_leaf => {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && allow_missing_leaf
+                && preflight.leaf_missing =>
+        {
             let created = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1248,29 +1276,36 @@ pub(crate) fn pin_sqlite_database_path(
         }
         Err(_) => return Err(PrivateSettingsBackendError::Denied),
     };
+    if existed == preflight.leaf_missing {
+        // The leaf appeared after an absent preflight, or disappeared after a
+        // present preflight. Either changes the object selected by this path.
+        return Err(PrivateSettingsBackendError::Denied);
+    }
     let pinned_leaf = leaf_handle
         .metadata()
         .map_err(|_| PrivateSettingsBackendError::Denied)?;
-    let current_leaf = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .share_mode(sharing)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&leaf)
-        .map_err(|_| PrivateSettingsBackendError::Denied)?;
+    let leaf_matches_preflight = if preflight.leaf_missing {
+        !existed
+    } else {
+        preflight.objects.iter().any(|object| {
+            object.path == leaf && same_windows_file_object(&object.handle, &leaf_handle)
+        })
+    };
     if !pinned_leaf.is_file()
         || pinned_leaf.file_attributes()
             & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
             != 0
-        || !same_windows_file_object(&leaf_handle, &current_leaf)
+        || !leaf_matches_preflight
     {
         return Err(PrivateSettingsBackendError::Denied);
     }
+    let service_sid = process_user_sid(unsafe { GetCurrentProcess() })
+        .map_err(|_| PrivateSettingsBackendError::Denied)?;
+    validate_windows_object_security_handle(&leaf_handle, &service_sid, false)?;
     pinned_paths.push((leaf, leaf_handle, false));
 
-    // Check the original complete path after pinning every component. The
-    // open handles prevent a subsequent rename/replacement while SQLite opens.
-    validate_settings_database_path(path, false)?;
+    // Check that every path name still resolves to the object pinned by its
+    // no-delete-sharing handle before SQLite opens by name.
     for (object_path, handle, is_directory) in &pinned_paths {
         let mut options = OpenOptions::new();
         options.read(true).share_mode(sharing);
@@ -1294,6 +1329,7 @@ pub(crate) fn pin_sqlite_database_path(
     }
 
     let sidecar_handles = pin_sqlite_database_sidecars(path, existed)?;
+    drop(preflight);
     Ok((
         SqliteDatabasePathLease {
             _handles: pinned_paths
@@ -1304,6 +1340,98 @@ pub(crate) fn pin_sqlite_database_path(
         },
         existed,
     ))
+}
+
+#[derive(Debug)]
+struct SettingsDatabasePathSnapshot {
+    objects: Vec<PinnedSettingsPathObject>,
+    leaf_missing: bool,
+}
+
+#[derive(Debug)]
+struct PinnedSettingsPathObject {
+    path: PathBuf,
+    handle: File,
+}
+
+fn snapshot_settings_database_path(
+    path: &Path,
+    allow_missing_leaf: bool,
+) -> Result<SettingsDatabasePathSnapshot, PrivateSettingsBackendError> {
+    use std::path::Component;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    let service_sid = process_user_sid(unsafe { GetCurrentProcess() })
+        .map_err(|_| PrivateSettingsBackendError::Denied)?;
+    let mut components = path
+        .ancestors()
+        .filter(|candidate| !candidate.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .collect::<Vec<_>>();
+    components.reverse();
+    if components.is_empty() {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+
+    let mut objects = Vec::with_capacity(components.len());
+    let mut leaf_missing = false;
+    let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let last = components.len() - 1;
+    for (index, candidate) in components.into_iter().enumerate() {
+        let is_leaf = index == last;
+        let mut options = OpenOptions::new();
+        options.read(true).share_mode(sharing).custom_flags(
+            FILE_FLAG_OPEN_REPARSE_POINT
+                | if is_leaf {
+                    0
+                } else {
+                    FILE_FLAG_BACKUP_SEMANTICS
+                },
+        );
+        let handle = match options.open(&candidate) {
+            Ok(handle) => handle,
+            Err(error)
+                if is_leaf && allow_missing_leaf && error.kind() == io::ErrorKind::NotFound =>
+            {
+                leaf_missing = true;
+                break;
+            }
+            Err(_) => return Err(PrivateSettingsBackendError::Denied),
+        };
+        let metadata = handle
+            .metadata()
+            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        if metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+            || if is_leaf {
+                !metadata.is_file()
+            } else {
+                !metadata.is_dir()
+            }
+        {
+            return Err(PrivateSettingsBackendError::Denied);
+        }
+        validate_windows_object_security_handle(&handle, &service_sid, !is_leaf)?;
+        objects.push(PinnedSettingsPathObject {
+            path: candidate,
+            handle,
+        });
+    }
+    Ok(SettingsDatabasePathSnapshot {
+        objects,
+        leaf_missing,
+    })
 }
 
 fn pin_sqlite_database_sidecars(
@@ -1410,81 +1538,32 @@ fn same_windows_file_object(left: &File, right: &File) -> bool {
         && left_info.nFileIndexLow == right_info.nFileIndexLow
 }
 
-/// Preflight a host-selected path by name. This alone does not bind a later
-/// SQLite open to the checked objects; callers must acquire and retain a
+/// Validate every path component through a share-delete handle and bind its
+/// identity and security descriptor to that same object. This snapshot alone
+/// does not bind a later SQLite open; callers must acquire and retain a
 /// `SqliteDatabasePathLease` before opening the database.
 fn validate_settings_database_path(
     path: &Path,
     allow_missing_leaf: bool,
 ) -> Result<(), PrivateSettingsBackendError> {
-    use std::path::Component;
-
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
-    {
-        return Err(PrivateSettingsBackendError::Denied);
-    }
-    let service_sid = process_user_sid(unsafe { GetCurrentProcess() })
-        .map_err(|_| PrivateSettingsBackendError::Denied)?;
-    let mut saw_leaf = false;
-    for candidate in path.ancestors() {
-        let is_leaf = !saw_leaf;
-        saw_leaf = true;
-        let metadata = match fs::symlink_metadata(candidate) {
-            Ok(metadata) => metadata,
-            Err(error)
-                if is_leaf && allow_missing_leaf && error.kind() == io::ErrorKind::NotFound =>
-            {
-                continue;
-            }
-            Err(_) => return Err(PrivateSettingsBackendError::Denied),
-        };
-        if metadata.file_type().is_symlink()
-            || metadata.file_attributes()
-                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-                != 0
-            || (is_leaf && !metadata.is_file())
-            || (!is_leaf && !metadata.is_dir())
-        {
-            return Err(PrivateSettingsBackendError::Denied);
-        }
-        validate_windows_object_security(candidate, &service_sid, metadata.is_dir())?;
-    }
+    let _snapshot = snapshot_settings_database_path(path, allow_missing_leaf)?;
     Ok(())
 }
 
-/// Require a service-owned regular file with trusted ancestors, owner, and
-/// DACL before it is used to select authority or launch policy. The SQLite
-/// path check is reused so config, catalog, and executable files receive the
-/// same reparse and write-access checks as private service state.
-pub fn validate_trusted_service_file(path: impl AsRef<Path>) -> Result<(), PipeBrokerFault> {
-    validate_settings_database_path(path.as_ref(), false).map_err(|_| PipeBrokerFault::Denied)
-}
-
-struct SecurityDescriptorAllocation(*mut core::ffi::c_void);
-
-impl Drop for SecurityDescriptorAllocation {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { LocalFree(self.0) };
-        }
-    }
-}
-
-fn validate_windows_object_security(
-    path: &Path,
+/// Require the security policy on the object referenced by an already-open
+/// handle. This binds owner/DACL validation to the same file identity that the
+/// SQLite path lease compares and retains.
+fn validate_windows_object_security_handle(
+    handle: &File,
     service_sid: &[u8],
     is_directory: bool,
 ) -> Result<(), PrivateSettingsBackendError> {
-    let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut owner = null_mut();
     let mut dacl = null_mut();
     let mut descriptor = null_mut();
     let status = unsafe {
-        GetNamedSecurityInfoW(
-            path_wide.as_ptr(),
+        GetSecurityInfo(
+            handle.as_raw_handle() as HANDLE,
             SE_FILE_OBJECT,
             windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION
                 | windows_sys::Win32::Security::DACL_SECURITY_INFORMATION,
@@ -1499,6 +1578,58 @@ fn validate_windows_object_security(
     if status != 0 || descriptor.is_null() || owner.is_null() || dacl.is_null() {
         return Err(PrivateSettingsBackendError::Denied);
     }
+    validate_settings_security_descriptor(owner, dacl, descriptor, service_sid, is_directory)
+}
+
+fn validate_windows_object_security(
+    path: &Path,
+    service_sid: &[u8],
+    is_directory: bool,
+) -> Result<(), PrivateSettingsBackendError> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    options.custom_flags(
+        FILE_FLAG_OPEN_REPARSE_POINT
+            | if is_directory {
+                FILE_FLAG_BACKUP_SEMANTICS
+            } else {
+                0
+            },
+    );
+    let handle = options
+        .open(path)
+        .map_err(|_| PrivateSettingsBackendError::Denied)?;
+    let metadata = handle
+        .metadata()
+        .map_err(|_| PrivateSettingsBackendError::Denied)?;
+    if metadata.file_attributes()
+        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+        != 0
+        || if is_directory {
+            !metadata.is_dir()
+        } else {
+            !metadata.is_file()
+        }
+    {
+        return Err(PrivateSettingsBackendError::Denied);
+    }
+    validate_windows_object_security_handle(&handle, service_sid, is_directory)
+}
+
+fn validate_settings_security_descriptor(
+    owner: *mut core::ffi::c_void,
+    dacl: *mut windows_sys::Win32::Security::ACL,
+    descriptor: *mut core::ffi::c_void,
+    service_sid: &[u8],
+    is_directory: bool,
+) -> Result<(), PrivateSettingsBackendError> {
     if unsafe { IsValidSecurityDescriptor(descriptor) } == 0
         || unsafe { IsValidSid(owner) } == 0
         || unsafe { IsValidAcl(dacl) } == 0
@@ -1579,6 +1710,24 @@ fn validate_windows_object_security(
         }
     }
     Ok(())
+}
+
+/// Require a service-owned regular file with trusted ancestors, owner, and
+/// DACL before it is used to select authority or launch policy. The SQLite
+/// path check is reused so config, catalog, and executable files receive the
+/// same reparse and write-access checks as private service state.
+pub fn validate_trusted_service_file(path: impl AsRef<Path>) -> Result<(), PipeBrokerFault> {
+    validate_settings_database_path(path.as_ref(), false).map_err(|_| PipeBrokerFault::Denied)
+}
+
+struct SecurityDescriptorAllocation(*mut core::ffi::c_void);
+
+impl Drop for SecurityDescriptorAllocation {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { LocalFree(self.0) };
+        }
+    }
 }
 
 fn copy_security_sid(sid: *mut core::ffi::c_void) -> Result<Vec<u8>, PrivateSettingsBackendError> {
@@ -8199,6 +8348,133 @@ mod sqlite_private_settings_tests {
         drop(lease);
         fs::rename(&database, &renamed_database).unwrap();
         assert!(renamed_database.is_file());
+    }
+
+    fn write_path_identity_fixture(path: &Path, marker: &str) {
+        let connection = Connection::open(path).unwrap();
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE identity_marker(value TEXT);")
+            .unwrap();
+        connection
+            .execute("INSERT INTO identity_marker(value) VALUES(?1)", [marker])
+            .unwrap();
+        drop(connection);
+    }
+
+    fn assert_path_identity_fixture(path: &Path, marker: &str) {
+        let connection = Connection::open(path).unwrap();
+        assert_eq!(
+            connection
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT value FROM identity_marker", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            marker
+        );
+    }
+
+    #[test]
+    fn sqlite_preflight_rejects_trusted_state_directory_replacement() {
+        let fixture = TestDirectory::new();
+        let state = fixture.path().join("state");
+        let replacement = fixture.path().join("replacement");
+        let original_moved = fixture.path().join("state-original");
+        fs::create_dir(&state).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        secure_test_directory(&state);
+        secure_test_directory(&replacement);
+
+        let database = state.join("settings.sqlite");
+        let replacement_database = replacement.join("settings.sqlite");
+        write_path_identity_fixture(&database, "original-state");
+        write_path_identity_fixture(&replacement_database, "replacement-state");
+
+        let result = pin_sqlite_database_path_with_hook(&database, false, || {
+            // The preflight handles deliberately share FILE_SHARE_DELETE, so
+            // a trusted writer can move the checked subtree before the
+            // no-delete-sharing lease is acquired.
+            fs::rename(&state, &original_moved)
+                .expect("preflight handles must allow the deterministic rename");
+            fs::rename(&replacement, &state)
+                .expect("trusted replacement directory must become current");
+        });
+        assert!(matches!(result, Err(PrivateSettingsBackendError::Denied)));
+        assert_path_identity_fixture(&original_moved.join("settings.sqlite"), "original-state");
+        assert_path_identity_fixture(&state.join("settings.sqlite"), "replacement-state");
+
+        // Restore the original database path, then prove the successful lease
+        // path still blocks renames until its no-delete-sharing handles drop.
+        let replacement_moved = fixture.path().join("replacement-current");
+        fs::rename(&state, &replacement_moved).unwrap();
+        fs::rename(&original_moved, &state).unwrap();
+        let (lease, existed) = pin_sqlite_database_path(&database, false).unwrap();
+        assert!(existed);
+        let denied_rename = fixture.path().join("state-held");
+        assert!(fs::rename(&state, &denied_rename).is_err());
+        assert!(!denied_rename.exists());
+        drop(lease);
+        fs::rename(&state, &denied_rename).unwrap();
+        fs::rename(&denied_rename, &state).unwrap();
+        assert_path_identity_fixture(&state.join("settings.sqlite"), "original-state");
+        assert_path_identity_fixture(
+            &replacement_moved.join("settings.sqlite"),
+            "replacement-state",
+        );
+    }
+
+    #[test]
+    fn sqlite_preflight_rejects_leaf_appearing_after_absent_snapshot() {
+        let fixture = TestDirectory::new();
+        let database = fixture.path().join("appearing.sqlite");
+        let result = pin_sqlite_database_path_with_hook(&database, true, || {
+            write_path_identity_fixture(&database, "appeared-after-snapshot");
+        });
+        assert!(matches!(result, Err(PrivateSettingsBackendError::Denied)));
+        assert_path_identity_fixture(&database, "appeared-after-snapshot");
+
+        let normal_database = fixture.path().join("fresh.sqlite");
+        let (lease, existed) = pin_sqlite_database_path(&normal_database, true).unwrap();
+        assert!(
+            !existed,
+            "a leaf absent at preflight is created by the lease"
+        );
+        assert!(normal_database.is_file());
+        let connection = Connection::open(&normal_database).unwrap();
+        connection
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE created_by_lease(value TEXT);")
+            .unwrap();
+        drop(connection);
+        drop(lease);
+        let reopened = Connection::open(&normal_database).unwrap();
+        assert_eq!(
+            reopened
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn sqlite_preflight_does_not_recreate_leaf_removed_after_snapshot() {
+        let fixture = TestDirectory::new();
+        let database = fixture.path().join("removed.sqlite");
+        let moved = fixture.path().join("removed-original.sqlite");
+        write_path_identity_fixture(&database, "preserve-existing");
+        let result = pin_sqlite_database_path_with_hook(&database, true, || {
+            fs::rename(&database, &moved)
+                .expect("preflight handles allow rename before lease acquisition");
+        });
+        assert!(matches!(result, Err(PrivateSettingsBackendError::Denied)));
+        assert!(
+            !database.exists(),
+            "a mismatched leaf must not be recreated"
+        );
+        assert_path_identity_fixture(&moved, "preserve-existing");
     }
 
     #[test]
