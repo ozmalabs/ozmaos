@@ -1797,8 +1797,15 @@ the route retains the shared capability authorization and host-clock freshness
 checks. Report validation requires the source to remain labeled simulated and
 does not treat this as a real status authority. Local GNU Dashboard/service
 builds, SCM harness compilation, report-validator tests, preflight, and
-manifest validation pass. Native Windows SCM validation is pending. Keep 2C
-`in_progress` and qualification `none`; this does not close the broader
+manifest validation pass. Hosted run `49211999795` passed the native Windows
+host-boundary suite, service configuration, SCM lifecycle, and strict report
+validation on Windows Server 2025 Datacenter build 26100. The report records
+StatusRead passed on initial start and restart with the same explicitly
+simulated snapshot. Its SHA-256 is
+`eed5da3623b166b4dcaf83678dced1baaef91a1ee53311455f933ee9ef96bafc`; artifact
+digest is `sha256:1af7507214494ed1ccc217f2dbe360dff2b1136e685873378ac8e7c97c9a5384`.
+Independent strict validation passes with `failure=null` and
+`qualification=none`. Keep 2C `in_progress`; this does not close the broader
 provider matrix, deferred 2C cases, or physical power-loss durability.
 
 For the first distributed demonstration use two physical machines and one

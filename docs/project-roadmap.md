@@ -3324,6 +3324,11 @@ installs the provider only when strict service configuration explicitly selects
 StatusRead route continues to enforce `org.ozma.status.read`, the selected
 profile, snapshot profile, and host-clock freshness. The fixture and strict
 report validator bind the returned profile, generation, sequence, timestamp,
-and flags, and label the source simulated. This is local development evidence;
-native Windows SCM validation is pending. Keep 2C `in_progress` and
-qualification `none` until the native run and wider acceptance matrix pass.
+and flags, and label the source simulated. Hosted run `49211999795` passed the
+native Windows host-boundary suite, service configuration, SCM lifecycle, and
+strict report validation on Windows Server 2025 Datacenter build 26100. The
+report SHA-256 is
+`eed5da3623b166b4dcaf83678dced1baaef91a1ee53311455f933ee9ef96bafc`; artifact
+digest is `sha256:1af7507214494ed1ccc217f2dbe360dff2b1136e685873378ac8e7c97c9a5384`.
+It validates with `failure=null` and `qualification=none`. Keep 2C
+`in_progress`; the wider acceptance matrix remains open.
