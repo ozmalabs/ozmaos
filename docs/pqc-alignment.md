@@ -24,6 +24,9 @@ opened with an explicit `GenerationTrustKey`. New `UpdateTrust` APIs separate
 the generation artifact signer from the trial-outcome signer. Existing APIs
 continue to select Ed25519 for both. The focused journal test exercises an
 ML-DSA-signed active, recovery, and trial generation through reopen and commit.
+The host-side slot stager also has an explicit envelope API and a test carries
+an ML-DSA candidate through copy verification into A/B trial selection. Current
+staging callers still use the Ed25519 compatibility API.
 
 OzmaFS also has opt-in `new_pqc_required` constructors for its remote
 object-origin and HTTP-item transports. They preserve platform certificate
@@ -33,8 +36,8 @@ and TLS 1.2-only peers. Existing constructors retain their prior TLS defaults;
 the PQC profile is not selected by runtime policy yet.
 
 This does not yet make the complete boot or update path PQC-required. Normal
-boot selection and slot staging still use the legacy Ed25519 type, and trial
-outcome attestations remain Ed25519. Portable-app publisher signatures,
+boot selection and current staging callers still use the Ed25519 path, and
+trial outcome attestations remain Ed25519. Portable-app publisher signatures,
 enrollment, revocation, membership, node identity, status evidence, and several
 other trust boundaries also remain Ed25519. No production trust provisioning,
 key custody, rotation, or anti-rollback policy is defined here.
@@ -58,9 +61,9 @@ authentication controls when enabling the opt-in hybrid profile.
 
 ## Remaining increments
 
-1. Wire algorithm-tagged trust into normal boot selection and the slot stager;
-   add explicit legacy policy and retained vectors. The optional startup intent
-   hook alone does not change boot selection.
+1. Wire algorithm-tagged trust into normal boot selection and current slot
+   staging callers; add explicit legacy policy and retained vectors. The
+   optional startup intent hook alone does not change boot selection.
 2. Add ML-DSA-65 trial-outcome attestations so both candidate and outcome
    authorization can use the selected trust profile.
 3. Migrate portable-app and release/catalog publisher envelopes, preserving

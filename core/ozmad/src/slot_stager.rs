@@ -6,7 +6,9 @@
 //! It does not authorize keys, write boot metadata, enforce anti-rollback, or
 //! establish trusted boot/update authority.
 
-use crate::generation::{GenerationIntent, IntentError, MAX_ARTIFACT_BYTES};
+use crate::generation::{
+    GenerationEnvelope, GenerationIntent, GenerationTrustKey, IntentError, MAX_ARTIFACT_BYTES,
+};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -87,13 +89,13 @@ impl From<IntentError> for StageError {
 }
 
 #[derive(Debug, Clone)]
-pub struct StagedArtifact {
+pub struct StagedArtifact<T = GenerationIntent> {
     pub generation_id: String,
     pub artifact_sha256: String,
     pub bytes: u64,
     pub path: PathBuf,
     /// Same signed statement rebound to its published local artifact path.
-    pub intent: GenerationIntent,
+    pub intent: T,
 }
 
 /// Copy, verify, and atomically publish a signed generation artifact.
@@ -103,7 +105,39 @@ pub fn stage_generation(
     source: impl AsRef<Path>,
     slot_dir: impl AsRef<Path>,
     pinned_key: &[u8; 32],
-) -> Result<StagedArtifact, StageError> {
+) -> Result<StagedArtifact<GenerationIntent>, StageError> {
+    let envelope: GenerationEnvelope = intent.clone().into();
+    let staged = stage_signed_generation_envelope(
+        &envelope,
+        source,
+        slot_dir,
+        &GenerationTrustKey::Ed25519(*pinned_key),
+    )?;
+    let intent = GenerationIntent {
+        version: staged.intent.version,
+        generation_id: staged.intent.generation_id,
+        artifact_path: staged.intent.artifact_path,
+        artifact_sha256: staged.intent.artifact_sha256,
+        signature_hex: staged.intent.signature_hex,
+    };
+    Ok(StagedArtifact {
+        generation_id: staged.generation_id,
+        artifact_sha256: staged.artifact_sha256,
+        bytes: staged.bytes,
+        path: staged.path,
+        intent,
+    })
+}
+
+/// Copy, verify, and atomically publish an algorithm-tagged signed generation
+/// envelope. Both the source descriptor and the exact copied file are checked
+/// with the caller-selected algorithm trust key before publication.
+pub fn stage_signed_generation_envelope(
+    intent: &GenerationEnvelope,
+    source: impl AsRef<Path>,
+    slot_dir: impl AsRef<Path>,
+    signer: &GenerationTrustKey,
+) -> Result<StagedArtifact<GenerationEnvelope>, StageError> {
     let source = source.as_ref();
     let source_meta = fs::symlink_metadata(source).map_err(StageError::Io)?;
     if source_meta.file_type().is_symlink() || !source_meta.is_file() {
@@ -124,7 +158,7 @@ pub fn stage_generation(
     }
     // This validates all descriptor fields before using generation_id in a
     // destination path, and checks the signed source as an early rejection.
-    intent.verify_with_pinned_key(pinned_key)?;
+    signer.verify(intent)?;
     let root = fs::canonicalize(root).map_err(StageError::Io)?;
     let final_path = root.join(format!("{}.efi", intent.generation_id));
     if fs::symlink_metadata(&final_path).is_ok() {
@@ -172,7 +206,7 @@ pub fn stage_generation(
         // pathname. Verify the exact copied file before publishing it.
         let mut staged_intent = intent.clone();
         staged_intent.artifact_path = temp_path.to_string_lossy().into_owned();
-        let report = staged_intent.verify_with_pinned_key(pinned_key)?;
+        let report = signer.verify(&staged_intent)?;
         fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o444))?;
 
         // hard_link is atomic and fails if the destination already exists.
@@ -213,7 +247,11 @@ pub fn stage_generation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generation::{PqcGenerationIntent, ML_DSA_65_PUBLIC_KEY_BYTES};
+    use crate::update_transaction::{BootCandidate, UpdateTransaction, UpdateTrust};
+    use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
     use ed25519_dalek::SigningKey;
+    use sha2::Digest;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn setup() -> (PathBuf, PathBuf, SigningKey, GenerationIntent, Vec<u8>) {
@@ -252,6 +290,27 @@ mod tests {
             signature_hex: String::new(),
         };
         intent.sign_with_key(key).unwrap();
+        intent
+    }
+
+    fn signed_pqc_intent(
+        path: &Path,
+        id: &str,
+        bytes: &[u8],
+        seed: &[u8; 32],
+    ) -> PqcGenerationIntent {
+        let artifact_path = path.join(format!("{id}.efi"));
+        fs::write(&artifact_path, bytes).unwrap();
+        let mut intent = PqcGenerationIntent {
+            version: 2,
+            signature_algorithm: "ml-dsa-65-v1".into(),
+            signer_key_id: String::new(),
+            generation_id: id.into(),
+            artifact_path: artifact_path.to_string_lossy().into_owned(),
+            artifact_sha256: format!("{:x}", Sha256::digest(bytes)),
+            signature_hex: String::new(),
+        };
+        intent.sign_with_seed(seed).unwrap();
         intent
     }
 
@@ -300,6 +359,64 @@ mod tests {
         .unwrap();
         transaction.begin_trial(staged.intent).unwrap();
         assert_eq!(transaction.trial_generation(), Some("candidate-1"));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn ml_dsa_slot_staging_reverifies_copy_and_feeds_update_trial_selection() {
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("ozma-pqc-slot-stage-{id}"));
+        let slots = base.join("slots");
+        fs::create_dir_all(&slots).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&slots, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let seed = [0x61; 32];
+        let signing_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap();
+        assert_eq!(
+            signing_key.public_key().as_ref().len(),
+            ML_DSA_65_PUBLIC_KEY_BYTES
+        );
+        let signer = GenerationTrustKey::MlDsa65(signing_key.public_key().as_ref().to_vec());
+        let outcome_key = SigningKey::from_bytes(&[0x62; 32]);
+
+        let candidate = signed_pqc_intent(&base, "pqc-candidate", b"candidate EFI", &seed);
+        let source = PathBuf::from(&candidate.artifact_path);
+        let candidate_envelope: GenerationEnvelope = candidate.clone().into();
+        let staged =
+            stage_signed_generation_envelope(&candidate_envelope, &source, &slots, &signer)
+                .unwrap();
+        assert_eq!(fs::read(&staged.path).unwrap(), b"candidate EFI");
+        assert_eq!(staged.intent.artifact_path, staged.path.to_string_lossy());
+        assert!(signer.verify(&staged.intent).unwrap().valid);
+
+        let active = signed_pqc_intent(&base, "pqc-active", b"active EFI", &seed);
+        let recovery = signed_pqc_intent(&base, "pqc-recovery", b"recovery EFI", &seed);
+        let transaction_path = base.join("updates.json");
+        let mut transaction = UpdateTransaction::initialize_with_trust(
+            &transaction_path,
+            unsafe { libc::geteuid() },
+            UpdateTrust::new(signer.clone(), outcome_key.verifying_key().to_bytes()),
+            active,
+            recovery,
+        )
+        .unwrap();
+        transaction.begin_trial(staged.intent).unwrap();
+        assert_eq!(transaction.trial_generation(), Some("pqc-candidate"));
+        let trial = transaction
+            .development_candidate_descriptors()
+            .unwrap()
+            .into_iter()
+            .find_map(|(candidate, envelope)| match candidate {
+                BootCandidate::Trial { .. } => Some(envelope),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(trial.generation_id, "pqc-candidate");
+        assert!(signer.verify(&trial).unwrap().valid);
         fs::remove_dir_all(base).unwrap();
     }
 
