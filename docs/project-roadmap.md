@@ -91,6 +91,15 @@ separate domains and trust policies. Development key generation is not
 production publisher enrollment or key custody; see the A6 ledger row and
 [`pqc-alignment.md`](pqc-alignment.md).
 
+The cross-project mapping is not implemented and verified yet. The controller
+migration plan requires an explicit crypto-suite mapping for OzmaOS's
+`ml-dsa-65-v1` algorithm selector and suite byte. OzmaOS uses the separate
+`portable-app-manifest-v3` profile; controller capabilities use SDK algorithm
+IDs and verifier policy. No shared canonical-byte fixture set or two-consumer
+vector run has been reviewed. Align identifiers and test vectors without
+reusing portable-app catalog trust for controller capability manifests;
+retain separate signing domains and trust records.
+
 ### Controller A4 dispatch-to-workload pilot (2026-12-15)
 
 Current OzmaOS coverage is a backend slice, not the controller's public A4
