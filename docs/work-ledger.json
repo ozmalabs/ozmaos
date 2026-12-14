@@ -2942,6 +2942,31 @@
       "limitations": [
         "A 12-byte shared vector exercises exact logical capacity, stale-CAS receipt charging, denial with unchanged revision state and one retained terminal receipt, and exact replay after reopen across Core LocalItemStore, Core SQLite, the Core broker route, and Windows SQLite. The shared storage runner passed 42 checks with one Windows-native-only skip; report /tmp/ozmaos-byte-capacity-parity.json SHA-256 b116204d98c2643b0278416a8e0bbcedd8c81abb7bfc0a6022c6cffaf38c6762. The local Windows GNU selector under Wine passed; the runner and vector-mutation tests are registered. Windows receipt-inclusive accounting is preserved as the contract: committed revision payload plus all retained receipt payload_bytes. Legacy LocalItemStore receipts without payload_bytes deserialize as zero-charge, an acknowledged historical undercount. The Windows 64 MiB database/page/WAL reserve remains a separate provider-specific guard. Native Windows execution of this new byte-capacity selector is pending; no physical power-loss, full-provider-matrix, or qualification claim is made. Keep 2C in_progress and qualification none."
       ]
+    },
+    {
+      "id": "ozmafs-file-entry-change-capacity-parity",
+      "stage": 2,
+      "owner": "storage-provider",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "ozmafs-logical-byte-capacity-parity"
+      ],
+      "evidence_paths": [
+        "docs/ozmafs.md",
+        "docs/test-vectors/file-entry-change-capacity-v1.json",
+        "docs/storage-conformance-runner.md",
+        "scripts/validate-storage-vectors.py",
+        "scripts/run-storage-conformance.py",
+        "scripts/test_run_storage_conformance.py",
+        "core/ozmad/src/ozmafs.rs",
+        "core/ozmad/src/sqlite_item_store.rs",
+        "platform/windows-host/src/lib.rs",
+        "/tmp/ozmaos-file-entry-change-capacity.json"
+      ],
+      "limitations": [
+        "The shared small-limit vector independently exercises per-owner denial with global headroom and global denial with owner headroom. Core LocalItemStore, Core SQLite, and Windows SQLite compare complete revisions (including payload bytes), heads, file entries, and change-feed records at each denial and after reopen. The vector validator rejects semantic mutations. `python3 scripts/run-storage-conformance.py --report /tmp/ozmaos-file-entry-change-capacity.json` passed 44 checks with one Windows-native-only group skipped; report SHA-256 94c7125648114f86433fc2f544c9387e01801d2b547737b2a939781a9fa4be61. Core focused selectors passed 2/2 and the Windows GNU selector passed under Wine 1/1. Wine is development-only; native Windows confirmation for this selector remains pending. This does not exercise the signed SCM route, interrupted file-entry writes, physical power-loss durability, full provider equivalence, or qualification. Keep 2C in_progress and qualification none."
+      ]
     }
   ]
 }

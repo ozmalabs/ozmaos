@@ -3557,3 +3557,23 @@ tests, and the Windows GNU selector under Wine pass locally. Native Windows
 confirmation for this new selector is pending. This is bounded provider parity
 evidence only; retain 2C `in_progress`, qualification `none`, and all existing
 physical durability and full-matrix limitations.
+
+### OzmaFS file-entry change-feed capacity parity (2026-12-15)
+
+The shared `file-entry-change-capacity-v1.json` vector tests the 65,536
+per-owner and global change-feed gates independently with small limits. Three
+accepted changes for owner A trigger an owner denial while the global limit
+still has one free slot. An accepted change for owner B fills that slot; a
+second B change is denied while B remains below its owner limit. Core
+LocalItemStore, Core SQLite, and Windows SQLite compare complete revision,
+head, entry, and feed rows at both denial points and after reopen. Item payloads
+are checked across the failed writes as well.
+
+The vector validator, mutation tests, focused Core selectors, and Windows GNU
+selector under Wine pass locally. The shared storage runner passed 44 checks
+with one native-Windows-only selector group skipped on Linux. Report
+`/tmp/ozmaos-file-entry-change-capacity.json` SHA-256 is
+`94c7125648114f86433fc2f544c9387e01801d2b547737b2a939781a9fa4be61`.
+Native Windows confirmation for this selector is pending. This is bounded
+provider parity evidence only; retain 2C `in_progress`, qualification `none`,
+and the full provider matrix and durability limitations.

@@ -45,6 +45,12 @@ vectors, plus sequenced-log append behavior:
     payload-charged terminal receipt and replays it after provider reopen.
     A focused SQLite migration selector preserves outcome and receipt-byte
     accounting for rows created before explicit terminal outcome storage.
+15. Consume `file-entry-change-capacity-v1.json` in Core LocalItemStore, Core
+    SQLite, and Windows SQLite. The sequence first denies at the per-owner
+    change cap with global headroom, then fills the global cap for another
+    owner and denies with owner headroom. Each denial compares complete
+    revision, head, entry, and change rows before and after, including after
+    provider reopen.
 
 The runner rejects a successful test command if its output shows that the
 selector matched zero tests. Pass `--report PATH` to write a JSON report with
@@ -139,6 +145,14 @@ The vector compares owner-local sequences and observable change fields while
 excluding provider-local entry IDs. It does not exercise the signed SCM route,
 write interruption, WAL/SHM path replacement, power loss, or the full provider
 matrix; qualification remains `none`.
+
+The `file-entry-change-capacity-v1.json` vector uses 3 per-owner and 5 global
+changes to prove each capacity independently. Core LocalItemStore and SQLite
+selectors run on this host; the Windows SQLite selector is registered for the
+native Windows host test suite and may be run locally under Wine. Wine results
+are development-only. Native Windows confirmation remains pending; these
+selectors do not exercise the signed SCM route, interrupted writes, physical
+durability, full provider equivalence, or qualification.
 
 The `sequenced-log-provider-v1.json` vector compares append/head, commit,
 latest exact replay, stale/future/mismatched conflicts, and unchanged records

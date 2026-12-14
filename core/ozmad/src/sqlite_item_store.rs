@@ -71,6 +71,8 @@ pub struct SqliteItemStore {
     connection: Connection,
     incarnation: String,
     logical_payload_limit: u64,
+    file_entry_change_owner_limit: u64,
+    file_entry_change_global_limit: u64,
     // Keep the cross-process writer lease alive for this handle's lifetime.
     // SQLite still supplies transaction locking; this lease prevents two
     // daemon instances from both claiming the same provider configuration.
@@ -561,6 +563,8 @@ impl SqliteItemStore {
             connection,
             incarnation,
             logical_payload_limit: MAX_STORE_BYTES,
+            file_entry_change_owner_limit: MAX_FILE_ENTRY_CHANGES_PER_OWNER,
+            file_entry_change_global_limit: MAX_FILE_ENTRY_CHANGES_TOTAL,
             _writer_lock: writer_lock,
         })
     }
@@ -1018,6 +1022,8 @@ impl SqliteItemStore {
         append_file_entry_change(
             &transaction,
             owner,
+            self.file_entry_change_owner_limit,
+            self.file_entry_change_global_limit,
             EntryChangeDraft {
                 kind,
                 entry_id,
@@ -1101,6 +1107,8 @@ impl SqliteItemStore {
         append_file_entry_change(
             &transaction,
             owner,
+            self.file_entry_change_owner_limit,
+            self.file_entry_change_global_limit,
             EntryChangeDraft {
                 kind: if destination.is_some() {
                     FileEntryChangeKind::Replaced
@@ -1832,6 +1840,8 @@ struct EntryChangeDraft<'a> {
 fn append_file_entry_change(
     transaction: &rusqlite::Transaction<'_>,
     owner: &str,
+    owner_limit: u64,
+    global_limit: u64,
     change: EntryChangeDraft<'_>,
 ) -> Result<(), StoreError> {
     let next: u64 = transaction
@@ -1846,7 +1856,7 @@ fn append_file_entry_change(
             row.get(0)
         })
         .map_err(sql_error)?;
-    if next > MAX_FILE_ENTRY_CHANGES_PER_OWNER || total >= MAX_FILE_ENTRY_CHANGES_TOTAL {
+    if next > owner_limit || total >= global_limit {
         return Err(StoreError::QuotaExceeded);
     }
     transaction
@@ -2848,6 +2858,216 @@ mod tests {
         );
         drop(sqlite);
         drop(local);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_file_entry_change_capacity_matches_shared_vector_without_partial_state() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/file-entry-change-capacity-v1.json"
+        ))
+        .unwrap();
+        let base = path("file-entry-change-capacity-vector");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let mut store = SqliteItemStore::open(&database).unwrap();
+        store.file_entry_change_owner_limit = vector["per_owner_change_capacity"].as_u64().unwrap();
+        store.file_entry_change_global_limit = vector["global_change_capacity"].as_u64().unwrap();
+        let decode = |hex: &str| {
+            hex.as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        for item in vector["items"].as_array().unwrap() {
+            let owner = item["owner"].as_str().unwrap();
+            let key = item["item"].as_str().unwrap();
+            store
+                .put(
+                    owner,
+                    key,
+                    &format!("seed-{owner}"),
+                    0,
+                    &decode(item["payload_hex"].as_str().unwrap()),
+                )
+                .unwrap();
+        }
+        for entry in vector["accepted_entries"].as_array().unwrap() {
+            store
+                .create_file_entry(
+                    entry["owner"].as_str().unwrap(),
+                    entry["path"].as_str().unwrap(),
+                    entry["item"].as_str().unwrap(),
+                    false,
+                )
+                .unwrap();
+        }
+        let state = |store: &SqliteItemStore| {
+            let revisions = {
+                let mut q = store.connection.prepare("SELECT revision,owner,item,digest,hex(payload) FROM revisions ORDER BY revision").unwrap();
+                q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, u64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            };
+            let heads = {
+                let mut q = store
+                    .connection
+                    .prepare("SELECT owner,item,revision FROM heads ORDER BY owner,item")
+                    .unwrap();
+                q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, u64>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            };
+            let entries = {
+                let mut q = store
+                    .connection
+                    .prepare(
+                        "SELECT entry_id,owner,path,item FROM file_entries ORDER BY owner,path",
+                    )
+                    .unwrap();
+                q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, u64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            };
+            let changes = {
+                let mut q = store.connection.prepare("SELECT owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id FROM file_entry_changes ORDER BY owner,sequence").unwrap();
+                q.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, u64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, u64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, u64>(7)?,
+                        r.get::<_, Option<u64>>(8)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+            };
+            serde_json::json!({"revisions":revisions,"heads":heads,"entries":entries,"changes":changes})
+        };
+        let before_owner_denial = state(&store);
+        assert_eq!(before_owner_denial["entries"].as_array().unwrap().len(), 4);
+        let denial = &vector["owner_capacity_denial"];
+        assert_eq!(
+            store.create_file_entry(
+                denial["owner"].as_str().unwrap(),
+                denial["path"].as_str().unwrap(),
+                denial["item"].as_str().unwrap(),
+                false
+            ),
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(state(&store), before_owner_denial);
+        let fill = &vector["global_fill_entry"];
+        store
+            .create_file_entry(
+                fill["owner"].as_str().unwrap(),
+                fill["path"].as_str().unwrap(),
+                fill["item"].as_str().unwrap(),
+                false,
+            )
+            .unwrap();
+        let before_global_denial = state(&store);
+        for item in vector["items"].as_array().unwrap() {
+            assert_eq!(
+                store
+                    .get(
+                        item["owner"].as_str().unwrap(),
+                        item["item"].as_str().unwrap(),
+                        None
+                    )
+                    .unwrap()
+                    .bytes,
+                decode(item["payload_hex"].as_str().unwrap())
+            );
+        }
+        let denial = &vector["global_capacity_denial"];
+        assert_eq!(
+            store.create_file_entry(
+                denial["owner"].as_str().unwrap(),
+                denial["path"].as_str().unwrap(),
+                denial["item"].as_str().unwrap(),
+                false
+            ),
+            Err(StoreError::QuotaExceeded)
+        );
+        assert_eq!(state(&store), before_global_denial);
+        for owner in ["change-owner-a", "change-owner-b"] {
+            let feed = store.file_entry_feed(owner, None, 8).unwrap();
+            let paths: Vec<_> = feed
+                .entries
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect();
+            let sequences: Vec<_> = feed.entries.iter().map(|entry| entry.sequence).collect();
+            let suffix = if owner == "change-owner-a" { "a" } else { "b" };
+            assert_eq!(
+                paths,
+                vector["final_state"][format!("owner_{suffix}_paths")]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|path| path.as_str().unwrap())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                sequences,
+                vector["final_state"][format!("owner_{suffix}_sequences")]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|sequence| sequence.as_u64().unwrap())
+                    .collect::<Vec<_>>()
+            );
+        }
+        drop(store);
+        let reopened = SqliteItemStore::open(&database).unwrap();
+        assert_eq!(state(&reopened), before_global_denial);
+        assert_eq!(
+            reopened
+                .file_entry_feed("change-owner-a", None, 8)
+                .unwrap()
+                .entries
+                .len(),
+            3
+        );
+        assert_eq!(
+            reopened
+                .file_entry_feed("change-owner-b", None, 8)
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
         fs::remove_dir_all(base).unwrap();
     }
 

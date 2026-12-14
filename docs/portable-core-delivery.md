@@ -56,6 +56,16 @@ provider-level development evidence only: it does not exercise the authorized
 SCM route, native Windows semantics, sidecar path races, interruption during
 file-entry writes, or the full 2C matrix; qualification remains `none`.
 
+The shared `file-entry-change-capacity-v1.json` vector adds independent
+per-owner and global feed-capacity cases across Core LocalItemStore, Core
+SQLite, and Windows SQLite. It attempts the owner denial with global headroom,
+fills the final global slot for a second owner, and attempts the global denial
+with owner headroom. Each denial preserves full revision, head, entry, item,
+and feed state through reopen. The Core selectors and Windows GNU selector
+under Wine passed locally; native Windows confirmation remains pending. This
+is a bounded provider slice and does not close the full 2C matrix or durability
+gates.
+
 The native SCM file-entry authorization case now also changes the content
 revision of an already mapped item through the signed pipe route. It captures
 an owner snapshot cursor first, requires that cursor to fail with

@@ -420,6 +420,15 @@ and allocates a new identity. Invalid or non-canonical paths are rejected as
 logical names. These APIs never open, canonicalize, or access host filesystem
 paths, and entry metadata contains no authoritative bytes.
 
+The shared `file-entry-change-capacity-v1.json` test vector exercises the
+owner-local and total change-feed limits independently. It reaches the owner
+limit while one global change slot remains, checks a non-mutating owner quota
+denial, fills the final global slot for a second owner, then checks a global
+quota denial while that owner remains below its limit. Core LocalItemStore,
+Core SQLite, and Windows SQLite compare revisions, heads, entry rows, and feed
+records across both denials and provider reopen. The vector uses small test
+limits; production contracts remain 65,536 changes per owner and total.
+
 Entry mutations are persisted atomically with their owner-local metadata change
 feed. Feed events bind the resulting path and stable entry identity to the item
 revision current at that mutation. Entry lookup follows later content updates

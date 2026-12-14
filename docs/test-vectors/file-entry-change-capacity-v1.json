@@ -1,0 +1,37 @@
+{
+  "vector_version": 1,
+  "per_owner_change_capacity": 3,
+  "global_change_capacity": 5,
+  "items": [
+    { "owner": "change-owner-a", "item": "change-item-a", "payload_hex": "736565642d61" },
+    { "owner": "change-owner-b", "item": "change-item-b", "payload_hex": "736565642d62" }
+  ],
+  "accepted_entries": [
+    { "owner": "change-owner-a", "path": "/docs/a1", "item": "change-item-a" },
+    { "owner": "change-owner-a", "path": "/docs/a2", "item": "change-item-a" },
+    { "owner": "change-owner-a", "path": "/docs/a3", "item": "change-item-a" },
+    { "owner": "change-owner-b", "path": "/docs/b1", "item": "change-item-b" }
+  ],
+  "owner_capacity_denial": {
+    "owner": "change-owner-a",
+    "path": "/docs/a4",
+    "item": "change-item-a",
+    "outcome": "quota_exceeded"
+  },
+  "global_fill_entry": { "owner": "change-owner-b", "path": "/docs/b2", "item": "change-item-b" },
+  "global_capacity_denial": {
+    "owner": "change-owner-b",
+    "path": "/docs/b3",
+    "item": "change-item-b",
+    "outcome": "quota_exceeded"
+  },
+  "final_state": {
+    "entry_count": 5,
+    "change_count": 5,
+    "owner_a_paths": ["/docs/a1", "/docs/a2", "/docs/a3"],
+    "owner_b_paths": ["/docs/b1", "/docs/b2"],
+    "owner_a_sequences": [1, 2, 3],
+    "owner_b_sequences": [1, 2]
+  },
+  "denial_state_unchanged_through_reopen": true
+}
