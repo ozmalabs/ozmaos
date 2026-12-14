@@ -1901,9 +1901,12 @@ blocker, then reopens and checks integrity and the committed value. Windows
 GNU compilation and the focused Wine selector pass. Hosted run `49192079074` on
 commit `21bd4b9` passed the native standard-user Windows host-boundary suite,
 service configuration, SCM lifecycle, and report validation on Windows Server
-2025 Datacenter build 26100, including this real sharing-denial test.
-Qualification remains `none`; broader 2C matrix and physical power-loss
-durability remain open.
+2025 Datacenter build 26100, including this real sharing-denial test. The SCM
+report SHA-256 is
+`6852823edb60f564bd4547fd9ea9034aa5211d765715cfeb2397657396c54512`; artifact
+digest is `sha256:08bdfd4e3902967477c75fd3fa5b80993a20cc16afacbaa87d5265fcd5531f1c`.
+The report validates with `failure=null` and `qualification=none`. The broader
+2C matrix and physical power-loss durability remain open.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
 
