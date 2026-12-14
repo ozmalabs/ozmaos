@@ -758,6 +758,118 @@ CASES["ozmafs_revision_capacity"] = {
     "state_after_cleanup": deepcopy(_revision_baseline_state),
     "original_item_snapshot_after_cleanup": deepcopy(_revision_original),
 }
+
+_item_capacity = 2048
+_item_seed_prefix = "scm-item-cap-2c6-seed-"
+_item_seed_count = 2046
+_item_seed = {
+    "item": f"{_item_seed_prefix}{_item_seed_count:04}",
+    "revision": 2052,
+    "digest_sha256": hashlib.sha256(b"seed").hexdigest(),
+    "bytes_sha256": hashlib.sha256(b"seed").hexdigest(),
+    "bytes_length": 4,
+}
+_item_replay_head = {
+    "item": "scm-item-cap-2c6-replay",
+    "revision": 5,
+    "digest_sha256": hashlib.sha256(b"item-cap-replay").hexdigest(),
+    "bytes_sha256": hashlib.sha256(b"item-cap-replay").hexdigest(),
+    "bytes_length": len(b"item-cap-replay"),
+}
+
+def _item_state(*, total_items: int, owner_items: int, total_revisions: int,
+                owner_revisions: int, max_revision: int, payload_total: int,
+                payload_owner: int, receipts_total: int, receipts_owner: int,
+                seed_count: int, seed_head: dict | None) -> dict:
+    return {
+        "item_count_total": total_items, "item_count_owner": owner_items,
+        "revision_count_total": total_revisions, "revision_count_owner": owner_revisions,
+        "max_revision": max_revision, "payload_bytes_total": payload_total,
+        "payload_bytes_owner": payload_owner, "receipt_count_total": receipts_total,
+        "receipt_count_owner": receipts_owner, "seed_item_count": seed_count,
+        "seed_item_head": deepcopy(seed_head), "replay_item_head": deepcopy(_item_replay_head),
+        "overflow_item_present": False,
+    }
+
+_item_baseline_state = _item_state(
+    total_items=2, owner_items=2, total_revisions=6, owner_revisions=4, max_revision=6,
+    payload_total=24, payload_owner=16, receipts_total=7, receipts_owner=5,
+    seed_count=0, seed_head=None,
+)
+_item_capacity_state = _item_state(
+    total_items=2048, owner_items=2048, total_revisions=2052, owner_revisions=2050,
+    max_revision=2052, payload_total=24 + _item_seed_count * 4,
+    payload_owner=16 + _item_seed_count * 4, receipts_total=7, receipts_owner=5,
+    seed_count=_item_seed_count, seed_head=_item_seed,
+)
+_item_committed_payload = {
+    "item": "scm-item-cap-2c6-replay", "bytes": list(b"item-cap-replay"),
+    "expected_revision": 0,
+}
+_item_overflow_payload = {
+    "item": "scm-item-cap-2c6-overflow", "bytes": list(b"item-cap-overflow"),
+    "expected_revision": 0,
+}
+
+def _item_request(payload: dict, *, outcome: str, revision: int | None) -> dict:
+    request_id = hashlib.sha256(json.dumps(
+        ("ozma_fs_put", payload), separators=(",", ":"), ensure_ascii=False, sort_keys=True,
+    ).encode()).hexdigest()
+    response = {"request_id": request_id, "revision": revision, "outcome": outcome}
+    return {
+        "payload": deepcopy(payload), "request_id": request_id,
+        "initial_response": deepcopy(response), "replay_response": deepcopy(response),
+    }
+
+CASES["ozmafs_item_capacity"] = {
+    "status": "passed", "item_capacity": _item_capacity,
+    "seed_scope": {
+        "owner": "windows-scm-integration-owner",
+        "app_instance": "windows-scm-integration-instance",
+        "session": "windows-scm-integration-session",
+    },
+    "seed_operation": "direct_sqlite_while_service_stopped",
+    "seed_items_added": _item_seed_count, "seed_rows_validated": True,
+    "seed_prefix": _item_seed_prefix,
+    "other_quota_headroom": {
+        "revision_count_total": 2052, "revision_count_owner": 2050,
+        "receipt_count_total": 7, "receipt_count_owner": 5,
+        "stored_payload_bytes_total": 8223, "stored_payload_bytes_owner": 8215,
+        "database_bytes": 2 * 1024 * 1024, "page_size": 4096,
+        "overflow_payload_bytes": len(b"item-cap-overflow"),
+    },
+    "integrity_after_seed": "ok", "integrity_after_cleanup": "ok",
+    "service_pid_seeded": 40, "service_pid_after_overflow_replay": 41,
+    "service_pid_after_cleanup": 42,
+    "baseline_state": deepcopy(_item_baseline_state),
+    "capacity_state": deepcopy(_item_capacity_state),
+    "committed_request": _item_request(
+        _item_committed_payload, outcome="committed", revision=_item_replay_head["revision"],
+    ),
+    "state_after_committed_replay": deepcopy(_item_capacity_state),
+    "overflow_request": _item_request(
+        _item_overflow_payload, outcome="quota_exceeded", revision=None,
+    ),
+    "state_after_overflow": _item_state(
+        total_items=2048, owner_items=2048, total_revisions=2052, owner_revisions=2050,
+        max_revision=2052, payload_total=24 + _item_seed_count * 4,
+        payload_owner=16 + _item_seed_count * 4, receipts_total=8, receipts_owner=6,
+        seed_count=_item_seed_count, seed_head=_item_seed,
+    ),
+    "state_after_overflow_replay": _item_state(
+        total_items=2048, owner_items=2048, total_revisions=2052, owner_revisions=2050,
+        max_revision=2052, payload_total=24 + _item_seed_count * 4,
+        payload_owner=16 + _item_seed_count * 4, receipts_total=8, receipts_owner=6,
+        seed_count=_item_seed_count, seed_head=_item_seed,
+    ),
+    "cleanup": {
+        "item_rows_removed": _item_seed_count,
+        "revision_rows_removed": _item_seed_count,
+        "receipt_rows_removed": 1,
+        "seed_scope_rows_only": True,
+    },
+    "state_after_cleanup": deepcopy(_item_baseline_state),
+}
 CASES["durable_receipts_after_hard_crash"] = {
     "status": "passed",
     "settings": {
@@ -1467,6 +1579,8 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("scope", lambda c: c["seed_scope"].__setitem__("owner", "other-owner")),
             ("seed_operation", lambda c: c.__setitem__("seed_operation", "direct_sqlite_while_running")),
             ("seed_unchecked", lambda c: c.__setitem__("seed_rows_validated", False)),
+            ("seed_prefix", lambda c: c.__setitem__("seed_prefix", "%")),
+            ("integrity_seed", lambda c: c.__setitem__("integrity_after_seed", "corrupt")),
             ("owner_count", lambda c: c["capacity_state"].__setitem__("revision_count_owner", 8191)),
             ("global_count", lambda c: c["capacity_state"].__setitem__("revision_count_total", 8191)),
             ("max_revision", lambda c: c["capacity_state"].__setitem__("max_revision", 8191)),
@@ -1491,6 +1605,45 @@ class WindowsServiceReportTests(unittest.TestCase):
             with self.subTest(mutation=name):
                 value = report()
                 mutate(value["cases"] if name == "missing_case" else value["cases"]["ozmafs_revision_capacity"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_ozmafs_item_capacity_requires_signed_quota_replay_and_scoped_cleanup(self) -> None:
+        VALIDATOR.validate(report())
+        mutations = (
+            ("missing_case", lambda c: c.pop("ozmafs_item_capacity")),
+            ("capacity", lambda c: c.__setitem__("item_capacity", 2047)),
+            ("scope", lambda c: c["seed_scope"].__setitem__("owner", "other-owner")),
+            ("seed_operation", lambda c: c.__setitem__("seed_operation", "direct_sqlite_while_running")),
+            ("seed_unchecked", lambda c: c.__setitem__("seed_rows_validated", False)),
+            ("seed_count", lambda c: c["capacity_state"].__setitem__("seed_item_count", 2045)),
+            ("global_item_count", lambda c: c["capacity_state"].__setitem__("item_count_total", 2047)),
+            ("owner_item_count", lambda c: c["capacity_state"].__setitem__("item_count_owner", 2047)),
+            ("revision_quota", lambda c: c["other_quota_headroom"].__setitem__("revision_count_total", 8192)),
+            ("receipt_quota", lambda c: c["other_quota_headroom"].__setitem__("receipt_count_owner", 4096)),
+            ("payload_quota", lambda c: c["other_quota_headroom"].__setitem__("stored_payload_bytes_total", 64 * 1024 * 1024)),
+            ("database_quota", lambda c: c["other_quota_headroom"].__setitem__("database_bytes", 64 * 1024 * 1024)),
+            ("seed_head", lambda c: c["capacity_state"]["seed_item_head"].__setitem__("digest_sha256", "f" * 64)),
+            ("committed_request_id", lambda c: c["committed_request"].__setitem__("request_id", "f" * 64)),
+            ("committed_payload", lambda c: c["committed_request"]["payload"].__setitem__("expected_revision", 1)),
+            ("committed_replay", lambda c: c["committed_request"]["replay_response"].__setitem__("revision", 999)),
+            ("overflow_request_id", lambda c: c["overflow_request"].__setitem__("request_id", "e" * 64)),
+            ("overflow_outcome", lambda c: c["overflow_request"]["initial_response"].__setitem__("outcome", "committed")),
+            ("overflow_receipt_delta", lambda c: c["state_after_overflow"].__setitem__("receipt_count_owner", 7)),
+            ("overflow_item_created", lambda c: c["state_after_overflow"].__setitem__("overflow_item_present", True)),
+            ("restart_replay_mutated", lambda c: c["state_after_overflow_replay"].__setitem__("revision_count_total", 2053)),
+            ("cleanup_scope", lambda c: c["cleanup"].__setitem__("seed_scope_rows_only", False)),
+            ("cleanup_items", lambda c: c["cleanup"].__setitem__("item_rows_removed", 1)),
+            ("cleanup_receipt", lambda c: c["cleanup"].__setitem__("receipt_rows_removed", 0)),
+            ("not_restored", lambda c: c["state_after_cleanup"].__setitem__("item_count_total", 2048)),
+            ("integrity", lambda c: c.__setitem__("integrity_after_cleanup", "corrupt")),
+            ("service_pid_reused", lambda c: c.__setitem__("service_pid_after_cleanup", c["service_pid_seeded"])),
+            ("extra_field", lambda c: c.__setitem__("extra", True)),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"] if name == "missing_case" else value["cases"]["ozmafs_item_capacity"])
                 with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 

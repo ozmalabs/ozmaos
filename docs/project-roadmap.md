@@ -3469,3 +3469,17 @@ on Windows Server 2025 Datacenter build 26100. The report SHA-256 is
 records the denied admin request and the positive Dashboard StatusRead. This
 is one integrated authorization case, not closure of the broader provider
 matrix; keep 2C `in_progress` and qualification `none`.
+
+The signed SCM lifecycle now adds an OzmaFS item-count quota case through
+`ozma_fs_put`. It creates one valid signed receipt, stops the service and seeds
+the owner/global item count to 2,048, then proves that the existing committed
+receipt still replays, a new item returns a terminal `quota_exceeded` receipt,
+and that receipt replays after service restart without changing item, revision,
+head, or payload state. The fixture checks SQLite integrity after seeding and
+cleanup, keeps revision/receipt/store/database quotas below their limits, and
+removes only its prefixed rows and overflow receipt while the service is
+stopped. The strict validator and mutation suite cover the signed scope,
+request identities, state transitions, quota headroom, integrity, and exact
+cleanup. Python report tests (77), Windows GNU SCM harness compilation,
+formatting, and diff checks pass locally. Native hosted execution remains
+pending; keep 2C `in_progress` and qualification `none`.
