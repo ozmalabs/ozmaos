@@ -100,7 +100,7 @@ ed25519-dalek = { version = "2", default-features = false, features = ["std", "z
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 zeroize = "1"
 ureq = { version = "3.3", default-features = false, features = ["platform-verifier", "rustls"] }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
 rusqlite = { version = "0.37", optional = true, features = ["bundled"] }
 
 [dev-dependencies]
-rustls = "0.23.48"

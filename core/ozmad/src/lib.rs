@@ -80,6 +80,7 @@ pub mod ozmafs_residency;
 #[path = "model/placement_model.rs"]
 pub mod placement_model;
 pub mod portable_app;
+mod pqc_tls;
 pub mod private_settings;
 pub mod qemu_guest_manager;
 pub mod qemu_workload_backend;

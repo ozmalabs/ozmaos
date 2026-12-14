@@ -6,6 +6,7 @@
 //! or test transport as authorization.
 
 use crate::broker::{BrokerFault, BrokerRequest, Operation, RequestHandler};
+use crate::pqc_tls::hybrid_required_config;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -91,22 +92,37 @@ pub trait HttpTransport {
 /// which this public-origin implementation does not provide.
 pub struct UreqHttpTransport {
     agent: Agent,
+    pqc_required: bool,
 }
 
 impl UreqHttpTransport {
     pub fn new() -> Self {
+        Self::with_tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+            false,
+        )
+    }
+
+    /// Build a transport that requires TLS 1.3 with the hybrid
+    /// X25519MLKEM768 key exchange for HTTPS requests.
+    pub fn new_pqc_required() -> Self {
+        Self::with_tls_config(hybrid_required_config(), true)
+    }
+
+    fn with_tls_config(tls_config: TlsConfig, pqc_required: bool) -> Self {
         let agent: Agent = Agent::config_builder()
-            .tls_config(
-                TlsConfig::builder()
-                    .root_certs(RootCerts::PlatformVerifier)
-                    .build(),
-            )
+            .tls_config(tls_config)
             .max_redirects(0)
             .http_status_as_error(false)
             .proxy(None)
             .build()
             .into();
-        Self { agent }
+        Self {
+            agent,
+            pqc_required,
+        }
     }
 }
 
@@ -127,6 +143,9 @@ impl HttpTransport for UreqHttpTransport {
         let uri: Uri = request.url.parse().map_err(|_| HttpItemError::InvalidUrl)?;
         let scheme = uri.scheme_str().ok_or(HttpItemError::InvalidUrl)?;
         if scheme != "http" && scheme != "https" {
+            return Err(HttpItemError::InvalidUrl);
+        }
+        if self.pqc_required && scheme != "https" {
             return Err(HttpItemError::InvalidUrl);
         }
         let remaining = request

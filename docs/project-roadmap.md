@@ -70,9 +70,10 @@ unfinished ledger entries are `ready` or `blocked`, not active work.
 Ozmad is being aligned with the ML-DSA-65 signatures and hybrid TLS profile
 used by `../ozma`, as a bounded second workstream alongside 2C. The first
 increment adds versioned ML-DSA-65 generation descriptors and explicit
-algorithm-tagged trust for the A/B metadata journal. It does not close or pause
-2C, change production qualification, or claim that all Ozmad trust paths are
-PQC. Track scope, compatibility requirements, and the next migration steps in
+algorithm-tagged trust for the A/B metadata journal. A second increment adds
+opt-in hybrid TLS for OzmaFS HTTPS. Neither closes or pauses 2C, changes
+production qualification, or claims that all Ozmad trust paths are PQC. Track
+scope, compatibility requirements, and the next migration steps in
 [`pqc-alignment.md`](pqc-alignment.md). Keep the remaining Ozmad feature gates
 ready until the plan and ledger are updated with evidence for each slice.
 

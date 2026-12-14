@@ -19,6 +19,13 @@ the generation artifact signer from the trial-outcome signer. Existing APIs
 continue to select Ed25519 for both. The focused journal test exercises an
 ML-DSA-signed active, recovery, and trial generation through reopen and commit.
 
+OzmaFS also has opt-in `new_pqc_required` constructors for its remote
+object-origin and HTTP-item transports. They preserve platform certificate
+verification and configure rustls with only X25519MLKEM768 plus TLS 1.3 cipher
+suites. Local handshake tests accept a hybrid peer and reject classical-only
+and TLS 1.2-only peers. Existing constructors retain their prior TLS defaults;
+the PQC profile is not selected by runtime policy yet.
+
 This does not yet make the complete boot or update path PQC-required. Boot
 intent loading and slot staging still use the legacy Ed25519 type, and trial
 outcome attestations remain Ed25519. Portable-app publisher signatures,
@@ -34,11 +41,14 @@ trust record; do not infer an algorithm from key or signature length. Keep
 legacy Ed25519 verification explicit and bounded by migration policy. Do not
 change SHA-256 content identifiers as part of this signature migration.
 
+The HTTPS profile uses ureq's `unversioned_rustls_crypto_provider` hook, which
+ureq documents as unstable across semver-compatible upgrades. The current lock
+pins ureq 3.6.0; dependency updates must rerun the profile construction and
+handshake tests. The opt-in constructors do not change existing consumers.
+
 Ozmad also uses `ureq` with rustls for HTTPS OzmaFS remote origins and HTTP
-items. For a PQC-required HTTPS profile, follow Ozma's TLS 1.3
-`X25519MLKEM768` hybrid key exchange and fail closed if it is unavailable.
-Keep certificate verification and endpoint identity checks as separate
-authentication controls. This transport policy has not been implemented yet.
+items. Keep certificate verification and endpoint identity checks as separate
+authentication controls when enabling the opt-in hybrid profile.
 
 ## Remaining increments
 
@@ -50,8 +60,8 @@ authentication controls. This transport policy has not been implemented yet.
    signer identity, authorization, and explicit Ed25519 overlap.
 4. Review enrollment, membership, revocation, and status contracts with peer
    compatibility in mind before changing their signature formats.
-5. Configure the OzmaFS HTTPS client for TLS 1.3 hybrid X25519MLKEM768 and add
-   positive hybrid-negotiation plus classical-only denial coverage.
+5. Select the opt-in hybrid HTTPS profile through reviewed runtime policy and
+   retain production-appropriate HTTPS compatibility evidence.
 
 Each increment must identify its accepted algorithm policy and legacy window.
 Do not describe the whole OS as PQC-aligned until runtime trust paths, fixtures,

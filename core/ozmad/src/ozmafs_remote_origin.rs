@@ -4,6 +4,7 @@
 //! It deliberately does not implement transport, credentials, mutable refs, or
 //! write fencing; those remain properties of a concrete provider.
 
+use crate::pqc_tls::hybrid_required_config;
 use sha2::{Digest, Sha256};
 use std::io::{self, Read};
 use std::time::Duration;
@@ -39,8 +40,8 @@ pub trait ReadOnlyObjectOrigin {
 /// Direct, read-only HTTP(S) object origin. The base URI must identify an
 /// origin root (no credentials, query, or fragment). Redirects and proxy
 /// environment variables are disabled so the configured origin remains the
-/// network destination. HTTPS uses platform root certificates and hostname
-/// verification.
+/// network destination. Both constructors use platform root certificates and
+/// hostname verification; `new_pqc_required` additionally requires hybrid TLS.
 /// This adapter authenticates no application or origin identity; callers must
 /// supply any required authorization through a separately reviewed adapter.
 pub struct HttpReadOnlyObjectOrigin {
@@ -51,6 +52,24 @@ pub struct HttpReadOnlyObjectOrigin {
 
 impl HttpReadOnlyObjectOrigin {
     pub fn new(base_url: impl AsRef<str>, timeout: Duration) -> Result<Self, OriginError> {
+        Self::new_with_tls(base_url, timeout, None)
+    }
+
+    /// Construct an HTTPS-only origin that requires the hybrid
+    /// X25519MLKEM768 key exchange. Plain HTTP URLs are rejected.
+    pub fn new_pqc_required(
+        base_url: impl AsRef<str>,
+        timeout: Duration,
+    ) -> Result<Self, OriginError> {
+        Self::new_with_tls(base_url, timeout, Some(hybrid_required_config()))
+    }
+
+    fn new_with_tls(
+        base_url: impl AsRef<str>,
+        timeout: Duration,
+        tls_config: Option<TlsConfig>,
+    ) -> Result<Self, OriginError> {
+        let hybrid_required = tls_config.is_some();
         if timeout.is_zero() || timeout > MAX_HTTP_ORIGIN_TIMEOUT {
             return Err(OriginError::InvalidOrigin);
         }
@@ -62,6 +81,9 @@ impl HttpReadOnlyObjectOrigin {
             return Err(OriginError::InvalidOrigin);
         };
         if scheme != "http" && scheme != "https" {
+            return Err(OriginError::InvalidOrigin);
+        }
+        if hybrid_required && scheme != "https" {
             return Err(OriginError::InvalidOrigin);
         }
         let Some(authority) = uri.authority() else {
@@ -76,12 +98,17 @@ impl HttpReadOnlyObjectOrigin {
             return Err(OriginError::InvalidOrigin);
         }
         let base_url = format!("{scheme}://{authority}");
-        let agent: Agent = Agent::config_builder()
-            .tls_config(
+        let builder = Agent::config_builder();
+        let builder = if let Some(tls_config) = tls_config {
+            builder.tls_config(tls_config)
+        } else {
+            builder.tls_config(
                 TlsConfig::builder()
                     .root_certs(RootCerts::PlatformVerifier)
                     .build(),
             )
+        };
+        let agent: Agent = builder
             .timeout_global(Some(timeout))
             .max_redirects(0)
             .http_status_as_error(false)
