@@ -1839,8 +1839,11 @@ report-validation steps: each runtime smoke itself passed, but the report
 generator serialized required capabilities in the old order and the strict
 validator expected an older Dashboard guest-log marker. The producer now takes
 capabilities from the retained signed manifest, and the validator expects the
-current sequenced log-operation marker. The retained report validates locally
-after applying those two corrections, but a hosted rerun is still pending. No
+verified status/settings response-bounds marker. The Dashboard entry grants
+operations 30 and 5; optional log operations 44/45 may be denied, so the guest
+marker makes no claim that they ran. The retained hosted report has not been
+regenerated with these corrections; a fresh hosted run is required, and the
+failed run is not 2B evidence. No
 broader 2C closure or qualification is claimed. The new SCM
 harness compiles for Windows GNU in debug and release; 72 report-validator
 tests, formatting, ledger JSON validation, and diff checks pass locally.

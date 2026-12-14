@@ -612,7 +612,7 @@ echo 'ozmaos-dev-initramfs: starting ozmad (development image)'
       fi
       echo 'ozmaos-cabi-settings: scoped put/get, lost-reply replay request_id=303530dfb64de20b5901fbfb3ceb65cd481dc6d2c1787bb9eae5124f5b61b1e5 first_reply_unread=true replay_receipt_revision=1 readback_unchanged=true, exact receipt replay, and namespace override denial passed'
       if [ ! -f /etc/ozma/2b-status-case.json ]; then
-        echo 'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; sequenced log operations 44/45 passed'
+        echo 'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
         echo 'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
       elif /bin/busybox grep -q '"case":"mapping-ready"' /etc/ozma/2b-status-case.json; then
         echo 'ozmaos-app-e2e: mapping READY and StatusRead, settings, OzmaFS and FS7 checks passed'
@@ -753,7 +753,7 @@ if [[ -z "$NEGATIVE_CASE" ]]; then
     'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozmaos.qemu-cabi-status'
     'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozma.core-dashboard-cli'
     'ozmaos-cabi-status: operation 30 passed and ungranted private-settings read denied'
-    'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; sequenced log operations 44/45 passed'
+    'ozmaos-dashboard-cli: signed client read status and optional private setting through operations 30/5; response bounds passed'
     'ozmaos-app-e2e: status profile read and peer status_read session denial, settings, OzmaFS put/get, CAS replay, residency warm/renew/read/expiry with source preservation and denied release, local log append replay/tail/export digest, lease lifecycle, observe batch replay/read positions, owner-scoped snapshot/feed/index, stale-index cursor denial, cross-owner cursor denial, FS7 session open/join/propose/observe/revoke/close with nonpublication and revocation denial, and ungranted-operation denial passed'
   )
 elif [[ "$NEGATIVE_CASE" == mapping-ready ]]; then

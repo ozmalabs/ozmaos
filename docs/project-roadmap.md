@@ -3358,9 +3358,12 @@ overall Core run `49219551784` failed forced-kernel 2B report validation
 because the report generator retained the old Dashboard required-capability
 order and the strict validator expected an older guest-log marker, although
 each runtime smoke passed. The producer now reads capabilities from the signed
-manifest and the validator expects the current sequenced log-operation marker.
-The retained report passes local validation after those corrections, but a
-hosted rerun is required. Keep 2C `in_progress` and qualification `none`. The
+manifest and the validator expects the verified status/settings response-bounds
+marker. The Dashboard grant covers operations 30 and 5; optional logging
+operations 44/45 may be denied and are not claimed by the marker. The hosted
+report has not been regenerated with both corrections, so run `49219551784` is
+not 2B evidence and a fresh hosted run is required. Keep 2C `in_progress` and
+qualification `none`. The
 updated GNU SCM harness compiles
 in debug and release; 72 report-validator tests, formatting, ledger JSON
 validation, and diff checks pass locally.
