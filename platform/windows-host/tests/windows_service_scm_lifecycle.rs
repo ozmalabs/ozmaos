@@ -5522,8 +5522,8 @@ fn seed_dashboard_file_entry_items(
     ] {
         let revision: u64 = transaction
             .query_row(
-                "SELECT COALESCE(MAX(revision),0)+1 FROM revisions WHERE owner=?1 AND item=?2",
-                params![owner, item],
+                "SELECT COALESCE(MAX(revision),0)+1 FROM revisions",
+                [],
                 |row| row.get(0),
             )
             .map_err(|error| format!("allocate Dashboard item revision: {error}"))?;

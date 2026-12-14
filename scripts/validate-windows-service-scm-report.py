@@ -995,12 +995,13 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         not isinstance(reads_entries, list) or len(reads_entries) != 2
         or not all(isinstance(entry, dict) for entry in reads_entries)
         or any(type(entry.get("entry_id")) is not int or entry["entry_id"] <= 0 for entry in reads_entries)
+        or any(type(entry.get("item_revision")) is not int or entry["item_revision"] <= 0 for entry in reads_entries)
         or reads_entries[0]["entry_id"] >= reads_entries[1]["entry_id"]
     ):
         raise ValueError("Dashboard file-entry read evidence must contain distinct increasing positive entry IDs")
     foreign_owner = "windows-scm-integration-owner"
-    entry_a = {"entry_id": reads_entries[0]["entry_id"], "path": "/dashboard/a", "item": "dashboard-file-a", "item_revision": 1}
-    entry_b = {"entry_id": reads_entries[1]["entry_id"], "path": "/dashboard/b", "item": "dashboard-file-b", "item_revision": 1}
+    entry_a = {"entry_id": reads_entries[0]["entry_id"], "path": "/dashboard/a", "item": "dashboard-file-a", "item_revision": reads_entries[0]["item_revision"]}
+    entry_b = {"entry_id": reads_entries[1]["entry_id"], "path": "/dashboard/b", "item": "dashboard-file-b", "item_revision": reads_entries[1]["item_revision"]}
     expected_file_reads = {
         "owner": file_owner,
         "foreign_owner": foreign_owner,
@@ -2058,7 +2059,11 @@ def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_
     if not isinstance(initial_entries, list) or len(initial_entries) != 2 or not all(isinstance(entry, dict) for entry in initial_entries):
         raise ValueError("Dashboard replay requires the original file-entry metadata")
     entry_b = initial_entries[1]
-    if entry_b != {"entry_id": entry_b.get("entry_id"), "path": "/dashboard/b", "item": "dashboard-file-b", "item_revision": 1}:
+    if (
+        type(entry_b.get("entry_id")) is not int or entry_b["entry_id"] <= 0
+        or type(entry_b.get("item_revision")) is not int or entry_b["item_revision"] <= 0
+        or entry_b != {"entry_id": entry_b.get("entry_id"), "path": "/dashboard/b", "item": "dashboard-file-b", "item_revision": entry_b.get("item_revision")}
+    ):
         raise ValueError("Dashboard replay file-entry B metadata does not match the initial session")
     expected_file_resume = {
         "owner": file_owner,

@@ -59,6 +59,8 @@ _dashboard_pid = 20
 _dashboard_app_instance = f"dashboard-scm-{_dashboard_pid}"
 _dashboard_session = f"dashboard-scm-session-{_dashboard_pid}"
 _dashboard_owner = "dashboard-scm-owner-12345abcdef"
+_dashboard_revision_a = 41
+_dashboard_revision_b = 42
 CASES["dashboard_service_session"] = {
     "status": "passed",
     "installed_catalog_sha256": HASH,
@@ -122,14 +124,14 @@ CASES["dashboard_service_session"] = {
     "file_entry_reads": {
         "owner": _dashboard_owner, "foreign_owner": "windows-scm-integration-owner",
         "entries": [
-            {"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":1},
-            {"entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":1},
+            {"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":_dashboard_revision_a},
+            {"entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":_dashboard_revision_b},
         ],
         "rows_before":{"entries":2,"changes":2}, "rows_after":{"entries":2,"changes":2},
         "foreign_rows_before":{"entries":1,"changes":1}, "foreign_rows_after":{"entries":1,"changes":1},
-        "lookup": {"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":1},
-        "feed_first": {"watermark":2,"entries":[{"sequence":1,"kind":"created","entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":1,"old_path":None,"replaced_entry_id":None}],"next":{"owner":_dashboard_owner,"watermark":2,"after_sequence":1}},
-        "snapshot_first": {"entry_sequence":2,"content_sequence":2,"entries":[{"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":1}],"next":{"owner":_dashboard_owner,"entry_sequence":2,"content_sequence":2,"after_path":"/dashboard/a"}},
+        "lookup": {"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":_dashboard_revision_a},
+        "feed_first": {"watermark":2,"entries":[{"sequence":1,"kind":"created","entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":_dashboard_revision_a,"old_path":None,"replaced_entry_id":None}],"next":{"owner":_dashboard_owner,"watermark":2,"after_sequence":1}},
+        "snapshot_first": {"entry_sequence":2,"content_sequence":2,"entries":[{"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":_dashboard_revision_a}],"next":{"owner":_dashboard_owner,"entry_sequence":2,"content_sequence":2,"after_path":"/dashboard/a"}},
         "foreign_path":"/dashboard/foreign","foreign_lookup_fault":"not_found",
         "foreign_feed_cursor_fault":"invalid_request","foreign_snapshot_cursor_fault":"invalid_request",
     },
@@ -203,9 +205,9 @@ CASES["dashboard_service_restart_replay"] = {
         "owner":_dashboard_owner, "app_instance":_dashboard_app_instance,
         "session":_dashboard_session, "service_pid_before":11, "service_pid_after_restart":12,
         "feed_cursor":{"owner":_dashboard_owner,"watermark":2,"after_sequence":1},
-        "feed_page":{"watermark":2,"entries":[{"sequence":2,"kind":"created","entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":1}],"next":None},
+        "feed_page":{"watermark":2,"entries":[{"sequence":2,"kind":"created","entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":_dashboard_revision_b}],"next":None},
         "snapshot_cursor":{"owner":_dashboard_owner,"entry_sequence":2,"content_sequence":2,"after_path":"/dashboard/a"},
-        "snapshot_page":{"entry_sequence":2,"content_sequence":2,"entries":[{"entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":1}],"next":None},
+        "snapshot_page":{"entry_sequence":2,"content_sequence":2,"entries":[{"entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":_dashboard_revision_b}],"next":None},
         "owner_continuity":True,
     },
 }
