@@ -331,8 +331,8 @@ truncate -s 32M "$STATE_DISK"
 mkfs.ext4 -F -q "$STATE_DISK"
 
 boot_once() {
-  local label="$1" expected="$2" phase_marker="${3:-}" rc=0
-  timeout "$BOOT_SECONDS" "$QEMU" \
+  local label="$1" expected="$2" phase_marker="${3:-}" rc=0 pid started
+  "$QEMU" \
     -machine q35,smm=on,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m 768 -smp 2 \
     -device virtio-rng-pci \
     -global driver=cfi.pflash01,property=secure,value=on \
@@ -342,19 +342,41 @@ boot_once() {
     -device virtio-blk-pci,drive=esp \
     -drive "if=none,id=state,format=raw,file=$STATE_DISK" \
     -device virtio-blk-pci,drive=state -nographic -no-reboot \
-    > "$OUT/$label.qemu.log" 2>&1 || rc=$?
-  if [[ "$rc" != 124 ]]; then
-    echo "$label QEMU exited with status $rc (expected observation timeout)" >&2
-    cat "$OUT/$label.qemu.log" >&2
-    return 1
+    > "$OUT/$label.qemu.log" 2>&1 &
+  pid=$!
+  started=$SECONDS
+  while :; do
+    if [[ -n "$phase_marker" ]] && grep -Fq "$phase_marker" "$OUT/$label.qemu.log"; then break; fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" || rc=$?
+      echo "$label QEMU exited with status $rc before marker: $phase_marker" >&2
+      cat "$OUT/$label.qemu.log" >&2
+      return 1
+    fi
+    if (( SECONDS - started >= BOOT_SECONDS )); then
+      kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true
+      echo "$label marker deadline expired after ${BOOT_SECONDS}s: $phase_marker" >&2
+      cat "$OUT/$label.qemu.log" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+  if [[ "$label" == trial1 ]]; then
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" || rc=$?
+    [[ "$rc" == 137 ]] || { echo "$label expected SIGKILL exit 137, got $rc" >&2; return 1; }
+  else
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" || rc=$?
+    [[ "$rc" == 143 || "$rc" == 0 ]] || { echo "$label unexpected QEMU exit $rc after marker" >&2; return 1; }
   fi
   grep -Fq 'secureboot-state=1' "$OUT/$label.qemu.log"
   grep -Fq "ozmaos-bootcount-slot=$expected" "$OUT/$label.qemu.log"
   grep -Eq '3b-status-profile-refreshed-ms=[0-9]+' "$OUT/$label.qemu.log"
-  if [[ -n "$phase_marker" ]]; then grep -Fq "$phase_marker" "$OUT/$label.qemu.log"; fi
 }
 
-# Each timeout interrupts trial B before any success marker. systemd-boot
+# Stop each ordinary boot after its expected guest marker. Interrupt trial B
+# only after its durable request marker, before a success marker; systemd-boot
 # should durably decrement the ESP filename counter across QEMU restarts.
 boot_once seed A '3b-app-result=seeded-r1'
 grep -Fq 'update-selector-trial=selected' "$OUT/seed.qemu.log"
@@ -364,6 +386,7 @@ mcopy -o -i "$ESP_FS" ::/loader/loader.conf "$OUT/loader-after-seed.conf"
 cmp -s "$OUT/loader-seed-expected.conf" "$OUT/loader-after-seed.conf"
 boot_once trial1 B '3b-app-result=trial-request-sent-reply-not-read'
 grep -Fq 'bootcount-oneshot-consumed=yes' "$OUT/trial1.qemu.log"
+! grep -Fq '3b-app-result=trial-success' "$OUT/trial1.qemu.log"
 mdir -i "$ESP_FS" ::/EFI/Linux > "$OUT/after-trial1.mdir"
 grep -Fq 'ozma-b+0-1.efi' "$OUT/after-trial1.mdir"
 boot_once rollback A '3b-app-result=fallback-replay-read-generation-ok'

@@ -1927,4 +1927,31 @@ state; mutation coverage rejects missing or weakened evidence. Local report
 mutation tests pass 74/74 and the Windows GNU SCM harness test target compiles
 with `cargo test -p ozmaos-windows-host --target x86_64-pc-windows-gnu --test
 windows_service_scm_lifecycle --no-run`. Preflight passes. Native Windows
-execution of the new case is pending; no new native evidence is claimed.
+execution passed in hosted run `49256504771` on commit `c983640` on Windows
+Server 2025 Datacenter build 26100. The SCM report SHA-256 is
+`ce8677ac2587365294b76f5ac0100b1e78163d2e60356a887f6d759cee8048b5`; the
+report validates with 30 cases, 47 stages, `failure=null`, and
+`qualification=none`. Its `status_read_unavailable_source` case records the
+authorized grant and operation, absent source, typed `Unavailable`, no
+fallback, and Running service state. This remains development evidence; the
+broader provider matrix stays open and qualification remains `none`.
+
+#### QEMU smoke turnaround measurement
+
+Hosted run `49254217798` measured the 3A boot-count trial wrapper at 245 seconds,
+approximately four 60-second QEMU observation windows plus setup and checking.
+The joined 3B run did not complete with a timing result. The wrappers are being
+changed to stop each QEMU process after its expected guest marker, retaining the
+60-second per-boot deadline and a forced interruption after the durable trial
+marker. Local QEMU 8.2.2 TCG smoke runs passed both wrappers with the marker
+changes: the 3A report at `/tmp/ozmaos-bootcount-marker-check-c983640/bootcount-trial-report.json`
+has SHA-256 `1a97171780e57e7fcf7c97898924e78d3896ce9d3457e79141ac6c1d9feba3e0`
+and passes `validate-qemu-bootcount-report.py --verify-files`; the 3B report at
+`/tmp/ozmaos-3b-joined-marker-check-c983640/3b-joined-settings-report.json`
+has SHA-256 `e9cc472adab86f12850ca2dc97a610757d934d4e745313a8d0ad0d66b6778868`
+and passes its strict validator. The reports identify HEAD `c983640`; the
+marker changes were uncommitted, so these are local smoke results rather than
+commit-bound hosted evidence. No runtime savings are claimed until both
+wrappers complete a fresh hosted rerun. The change preserves separate cold
+boots and carries the same mutable EFI variables, ESP, and state disk through
+each sequence.

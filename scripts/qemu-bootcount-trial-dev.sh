@@ -144,6 +144,7 @@ if [ "$phase" = active ] && [ ! -e /state/update-journal.json ]; then
 fi
 printf '%s\n' "$phase" >> /boot/bootcount-phases.log
 sync
+echo "bootcount-phase-complete=$phase"
 export OZMA_STATE_DIR=/state/ozma-supervisor
 exec /bin/ozmad
 INIT
@@ -200,8 +201,8 @@ truncate -s 32M "$STATE_DISK"
 mkfs.ext4 -F -q "$STATE_DISK"
 
 boot_once() {
-  local label="$1" expected="$2" phase_marker="${3:-}" expected_history="${4:-}" rc=0
-  timeout "$BOOT_SECONDS" "$QEMU" \
+  local label="$1" expected="$2" phase_marker="${3:-}" expected_history="${4:-}" rc=0 pid started
+  "$QEMU" \
     -machine q35,smm=on,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m 768 -smp 2 \
     -global driver=cfi.pflash01,property=secure,value=on \
     -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" \
@@ -210,16 +211,41 @@ boot_once() {
     -device virtio-blk-pci,drive=esp \
     -drive "if=none,id=state,format=raw,file=$STATE_DISK" \
     -device virtio-blk-pci,drive=state -nographic -no-reboot \
-    > "$OUT/$label.qemu.log" 2>&1 || rc=$?
-  if [[ "$rc" != 124 ]]; then
-    echo "$label QEMU exited with status $rc (expected observation timeout)" >&2
-    cat "$OUT/$label.qemu.log" >&2
-    return 1
+    > "$OUT/$label.qemu.log" 2>&1 &
+  pid=$!
+  [[ -n "$expected_history" ]] || { echo "$label missing expected phase history" >&2; return 1; }
+  started=$SECONDS
+  expected_phase="${expected_history##*$'\n'}"
+  while :; do
+    if [[ -n "$expected_phase" ]] && grep -Fq "bootcount-phase-complete=$expected_phase" "$OUT/$label.qemu.log"; then break; fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" || rc=$?
+      echo "$label QEMU exited with status $rc before phase completion: $expected_phase" >&2
+      cat "$OUT/$label.qemu.log" >&2
+      return 1
+    fi
+    if (( SECONDS - started >= BOOT_SECONDS )); then
+      kill -TERM "$pid" 2>/dev/null || true; wait "$pid" || true
+      echo "$label phase deadline expired after ${BOOT_SECONDS}s: $expected_phase" >&2
+      cat "$OUT/$label.qemu.log" >&2
+      return 1
+    fi
+    sleep 0.1
+  done
+  if [[ "$label" == trial1 ]]; then
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" || rc=$?
+    [[ "$rc" == 137 ]] || { echo "$label expected SIGKILL exit 137, got $rc" >&2; return 1; }
+  else
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" || rc=$?
+    [[ "$rc" == 143 || "$rc" == 0 ]] || { echo "$label unexpected QEMU exit $rc after marker" >&2; return 1; }
   fi
   grep -Fq 'secureboot-state=1' "$OUT/$label.qemu.log"
   grep -Fq "ozmaos-bootcount-slot=$expected" "$OUT/$label.qemu.log"
+  grep -Fq "bootcount-phase-complete=$expected_phase" "$OUT/$label.qemu.log"
   if [[ -n "$phase_marker" ]] && ! grep -Fq "$phase_marker" "$OUT/$label.qemu.log"; then
-    echo "$label serial phase marker was interleaved or absent; checking synced ESP phase record" >&2
+    echo "$label guest phase marker was interleaved or absent; synced ESP phase record confirms completion" >&2
   fi
   [[ -n "$expected_history" ]] || { echo "$label missing expected phase history" >&2; return 1; }
   mcopy -o -i "$ESP_FS" ::/bootcount-phases.log "$OUT/$label.phases"
@@ -231,7 +257,8 @@ boot_once() {
   }
 }
 
-# Each timeout interrupts trial B before any success marker. systemd-boot
+# Stop each ordinary boot after its expected guest marker. Interrupt trial B
+# only after its durable request marker, before a success marker; systemd-boot
 # should durably decrement the ESP filename counter across QEMU restarts.
 boot_once seed A 'settings-seed=committed revision=1 value=0x05' active
 grep -Fq 'update-selector-trial=selected' "$OUT/seed.qemu.log"
@@ -240,6 +267,7 @@ mcopy -o -i "$ESP_FS" ::/loader/loader.conf "$OUT/loader-after-seed.conf"
 grep -Fq 'default ozma-a.efi' "$OUT/loader-after-seed.conf"
 boot_once trial1 B 'settings-trial-commit=durable reply=discarded' $'active\ntrial-write'
 grep -Fq 'bootcount-oneshot-consumed=yes' "$OUT/trial1.qemu.log"
+! grep -Fq 'settings-trial-success=' "$OUT/trial1.qemu.log"
 mdir -i "$ESP_FS" ::/EFI/Linux > "$OUT/after-trial1.mdir"
 grep -Fq 'ozma-b+0-1.efi' "$OUT/after-trial1.mdir"
 boot_once rollback A 'settings-fallback-verified revision=2 value=0x06 receipt=trial-r2' $'active\ntrial-write\nactive'

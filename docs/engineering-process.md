@@ -220,3 +220,14 @@ contract work must stay within the active gate and existing WIP rules.
 - [ ] Hosted CI is green for the final commit.
 - [ ] No unrelated breadth or refactor in the same change.
 - [ ] Failure log entry added if a red run was fixed.
+
+#### QEMU lifecycle smoke turnaround baseline
+
+The hosted run `49254217798` measured the 3A boot-count trial wrapper at 245
+seconds. It spent roughly one 60-second observation window on each of its four
+QEMU boots, although the guest phase markers appeared earlier. The joined 3B
+wrapper had no completed timing in that run. These are pre-change measurements;
+marker-triggered QEMU shutdown is being introduced while retaining the
+configured boot timeout as a hard limit. Record a completed post-change 3A and
+3B run before claiming any turnaround savings. Preserve separate cold boots
+and the same ESP, firmware variables, and state disk across each scenario.
