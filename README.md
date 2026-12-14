@@ -40,6 +40,10 @@ authorized storage access.
 [`docs/ozmafs.md`](docs/ozmafs.md) defines the OzmaFS local item store, native
 Git graph provider, indexing and recovery plan, with implementation gates.
 
+[`docs/ozmads-implementation-plan.md`](docs/ozmads-implementation-plan.md)
+maps those gates to the proposed Ozma Data Services broker, database and
+telemetry providers, compatibility tests and rollout.
+
 [`docs/process-and-runtime-management.md`](docs/process-and-runtime-management.md)
 defines portable workload/process lifecycle, supervisor adapters, recovery,
 resource enforcement, and the cross-OS SDK process API.
