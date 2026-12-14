@@ -8325,6 +8325,134 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn sqlite_shm_sharing_violation_preserves_wal_for_reopen() {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let directory = TestDirectory::new();
+        let fixture_database = directory.path().join("sidecar-sharing-fixture.sqlite");
+        let database = directory.path().join("sidecar-sharing-target.sqlite");
+        {
+            let fixture = Connection::open(&fixture_database).unwrap();
+            fixture
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; \
+                     CREATE TABLE sidecar_recovery(value TEXT);",
+                )
+                .unwrap();
+            fixture
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        fs::copy(&fixture_database, &database).unwrap();
+
+        // Make a valid committed WAL against the database image copied above,
+        // and keep SQLite's writer open so its commit is not checkpointed.
+        let fixture = Connection::open(&fixture_database).unwrap();
+        fixture
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint=0; \
+                 INSERT INTO sidecar_recovery(value) VALUES('recoverable');",
+            )
+            .unwrap();
+        let fixture_wal = PathBuf::from(format!("{}-wal", fixture_database.display()));
+        let wal = PathBuf::from(format!("{}-wal", database.display()));
+        let shm = PathBuf::from(format!("{}-shm", database.display()));
+        let wal_before = fs::read(&fixture_wal).unwrap();
+        assert!(
+            !wal_before.is_empty(),
+            "expected committed fixture WAL bytes"
+        );
+        fs::copy(&fixture_wal, &wal).unwrap();
+        assert_eq!(fs::read(&wal).unwrap(), wal_before);
+
+        let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let wal_identity = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(sharing)
+            .open(&wal)
+            .unwrap();
+        // Create the known test-owned empty SHM file, then retain a read-only
+        // handle that deliberately omits FILE_SHARE_WRITE. The provider's
+        // read/write open must receive ERROR_SHARING_VIOLATION.
+        drop(
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(sharing)
+                .open(&shm)
+                .unwrap(),
+        );
+        let shm_blocker = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&shm)
+            .unwrap();
+        let shm_identity = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&shm)
+            .unwrap();
+        assert!(same_windows_file_object(&shm_blocker, &shm_identity));
+
+        assert!(matches!(
+            SqlitePrivateSettingsBackend::open(&database),
+            Err(PrivateSettingsBackendError::Denied)
+        ));
+        let sharing_probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(sharing)
+            .open(&shm)
+            .unwrap_err();
+        assert_eq!(
+            sharing_probe.raw_os_error(),
+            Some(32),
+            "the SHM blocker should produce ERROR_SHARING_VIOLATION"
+        );
+        assert_eq!(fs::read(&wal).unwrap(), wal_before);
+        let wal_after = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(sharing)
+            .open(&wal)
+            .unwrap();
+        let shm_after = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&shm)
+            .unwrap();
+        assert!(same_windows_file_object(&wal_identity, &wal_after));
+        assert!(same_windows_file_object(&shm_blocker, &shm_after));
+
+        drop(shm_after);
+        drop(shm_identity);
+        drop(shm_blocker);
+        drop(wal_after);
+        drop(wal_identity);
+        drop(fixture);
+
+        let (lease, existed) = pin_sqlite_database_path(&database, false).unwrap();
+        assert!(existed);
+        let reopened = Connection::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            reopened
+                .query_row("SELECT value FROM sidecar_recovery", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap(),
+            "recoverable"
+        );
+        drop(reopened);
+        drop(lease);
+    }
+
+    #[test]
     fn sqlite_put_uses_compare_and_swap() {
         let database = TestDatabase::new();
         let authorized = session("app-instance-sqlite", true);

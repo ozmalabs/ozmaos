@@ -1885,17 +1885,22 @@ test could not connect because its pipe was absent. Service configuration and
 SCM steps were skipped. Inspection found the existing pipe test started its
 client before the server finished opening SQLite; the test now signals
 readiness after bridge setup and the client waits on that barrier. Formatting,
-Windows GNU test compilation, and its focused Wine selector pass. A full native
-suite rerun is still required. This injects the failure return path and does
-not simulate an OS sharing denial. It does not establish physical power-loss
-durability; keep qualification `none`.
+Windows GNU test compilation, and its focused Wine selector pass. Hosted run
+`49190784913` on commit `25c289f` then passed the complete native standard-user
+host-boundary suite, service configuration, SCM lifecycle, and report
+validation on Windows Server 2025 Datacenter build 26100. The injected sidecar
+failure and settings receipt-cap selectors passed within the native host suite;
+qualification remains `none`. The injection exercises the failure return path
+but does not simulate an OS sharing denial or establish physical power-loss
+durability.
 
-The next 2C provider increment adds a Windows private-settings SQLite receipt
-capacity regression. It fills the 4,096 receipt cap, checks exact replay still
-works at capacity, requires a new put to return `ResourceExhausted`, and
-verifies setting state and receipt count after reopen. Windows GNU compilation
-and the focused Wine selector pass; native Windows validation is pending.
-Qualification remains `none`.
+The next sidecar regression uses an actual incompatible Windows sharing mode
+on `-shm` after a valid WAL is prepared. It requires provider startup to fail
+closed, preserves WAL bytes and object identity, releases only the test-owned
+blocker, then reopens and checks integrity and the committed value. Windows
+GNU compilation and the focused Wine selector pass; Wine does not establish
+Windows sharing behavior. Native validation is pending; qualification remains
+`none`.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
 
