@@ -1864,7 +1864,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "ozma_fs_get",
             json!({"item":"lifecycle/item","revision":null}),
         )?;
-        if item["revision"] != 1 || item["bytes"] != json!([111, 122, 109, 97]) {
+        if item["revision"] != 4 || item["bytes"] != json!([111, 122, 109, 97]) {
             return Err(format!("OzmaFS item did not survive restart: {item}"));
         }
         set_stage(&mut evidence, "restart_file_entry_lookup_and_cursor_resume");
@@ -2887,7 +2887,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "ozma_fs_get",
             json!({"item":"lifecycle/item","revision":null}),
         )?;
-        if recovered_item["revision"] != 1 || recovered_item["bytes"] != json!([111, 122, 109, 97])
+        if recovered_item["revision"] != 4 || recovered_item["bytes"] != json!([111, 122, 109, 97])
         {
             return Err(format!(
                 "OzmaFS item unavailable after crash recovery: {recovered_item}"
