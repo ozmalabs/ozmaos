@@ -231,6 +231,11 @@ jobs:
 
   core:
     runs-on: ubuntu-latest
+    # The QEMU smoke runners compile into their own temporary target directory
+    # by default. Reuse Cargo's fingerprinted artifacts across this job's
+    # sequential scenarios while keeping each guest image and report isolated.
+    env:
+      OZMA_QEMU_CARGO_TARGET_DIR: ${{ runner.temp }}/ozmaos-qemu-cargo-target
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
