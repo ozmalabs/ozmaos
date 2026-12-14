@@ -22,7 +22,7 @@ HASH = "a" * 64
 
 def report() -> dict:
     return {
-        "report_version": 3,
+        "report_version": 4,
         "result": "passed",
         "transport": "windows-named-pipe",
         "child_process_id": 42,
@@ -73,6 +73,21 @@ def report() -> dict:
             "host_operation": 22,
             "mapping_present": False,
             "result": "denied-before-launch",
+        },
+        "incompatible_manifest_denials": {
+            "source_manifest_sha256": "sha256:" + HASH,
+            "cases": [
+                {
+                    "field": "schema", "value": "org.ozma.portable-app/99",
+                    "rejected": True, "errors": ["unsupported schema"],
+                    "mutated_manifest_sha256": "sha256:" + "b" * 64,
+                },
+                {
+                    "field": "sdk_contract", "value": "99",
+                    "rejected": True, "errors": ["unsupported sdk_contract"],
+                    "mutated_manifest_sha256": "sha256:" + "c" * 64,
+                },
+            ],
         },
         "settings": {
             "result": "commit-reopen-and-exact-lost-reply-retry-passed",
@@ -149,6 +164,7 @@ def report() -> dict:
             "client-token-SID-matches-child", "required-capabilities-granted-by-host",
             "missing-required-capability-denied-before-launch",
             "available-and-unavailable-optional-capabilities-reported",
+            "incompatible-schema-and-sdk-contract-denied-by-pinned-sdk",
             "server-owned-read-only-process-observation",
             "settings-commit-reopen", "lost-reply-receipt-lookup-and-exact-retry",
             "bounded-log-quota-and-drop-report", "typed-denial",
@@ -179,7 +195,12 @@ class WindowsNativeReportTests(unittest.TestCase):
             VALIDATOR.validate(path)
 
     def test_valid_development_report(self) -> None:
-        self.validate_report(report())
+        serialized = json.dumps(report())
+        decoded = json.loads(serialized)
+        for contract in decoded["capability_negotiation"]["target_contracts"]:
+            self.assertIsInstance(contract["negotiated_capabilities"]["required"], list)
+            self.assertIsInstance(contract["negotiated_capabilities"]["optional"], list)
+        self.validate_report(decoded)
 
     def test_rejects_false_production_qualification(self) -> None:
         value = report()
@@ -199,6 +220,12 @@ class WindowsNativeReportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not denied before launch"):
             self.validate_report(value)
 
+    def test_rejects_missing_incompatible_manifest_probe(self) -> None:
+        value = report()
+        value["incompatible_manifest_denials"]["cases"].pop()
+        with self.assertRaisesRegex(ValueError, "both incompatible schema and SDK contract"):
+            self.validate_report(value)
+
     def test_rejects_same_process_or_unobserved_exit_revocation(self) -> None:
         value = report()
         value["child_exit_revocation"]["probe_process_id"] = 42
@@ -215,6 +242,15 @@ class WindowsNativeReportTests(unittest.TestCase):
         value = report()
         del value["capability_negotiation"]["portable_manifest_sha256"]
         with self.assertRaisesRegex(ValueError, "portable_manifest_sha256"):
+            self.validate_report(value)
+
+    def test_rejects_target_capabilities_serialized_as_strings(self) -> None:
+        value = report()
+        value["capability_negotiation"]["target_contracts"][0]["negotiated_capabilities"] = {
+            "required": "org.ozma.app.settings.private org.ozma.status.read",
+            "optional": "org.ozma.log.append org.ozma.log.read org.ozma.workload.get",
+        }
+        with self.assertRaisesRegex(ValueError, "target negotiated capabilities"):
             self.validate_report(value)
 
         value = report()

@@ -9,6 +9,7 @@ $CompatibilityReport = Join-Path $env:TEMP "ozmaos-dashboard-compatibility-$([gu
 $InvalidManifest = Join-Path $env:TEMP "ozmaos-dashboard-invalid-manifest-$([guid]::NewGuid().ToString('N')).json"
 $OmittedManifest = Join-Path $env:TEMP "ozmaos-dashboard-omitted-optional-$([guid]::NewGuid().ToString('N')).json"
 $OmittedCompatibility = Join-Path $env:TEMP "ozmaos-dashboard-omitted-optional-report-$([guid]::NewGuid().ToString('N')).json"
+$IncompatibleManifestReport = Join-Path $env:TEMP "ozmaos-dashboard-incompatible-manifest-$([guid]::NewGuid().ToString('N')).json"
 $SettingsFile = Join-Path $env:TEMP "ozmaos-dashboard-settings-$([guid]::NewGuid().ToString('N')).json"
 $Pipe = "\\.\pipe\ozmaos-dashboard-$([guid]::NewGuid().ToString('N'))"
 $Log = Join-Path $env:TEMP "ozmaos-dashboard-pipe-$([guid]::NewGuid().ToString('N')).log"
@@ -33,6 +34,11 @@ if (-not $env:OZMA_SDK_ROOT) {
   --target-artifact "x86_64-windows-msvc=$Dashboard"
 if ($LASTEXITCODE -ne 0) { throw 'Pinned public Dashboard manifest validation failed' }
 $Compatibility = Get-Content -Raw -LiteralPath $CompatibilityReport | ConvertFrom-Json
+& python scripts/probe_dashboard_manifest_rejections.py `
+  --sdk-root $env:OZMA_SDK_ROOT `
+  --report-output $IncompatibleManifestReport
+if ($LASTEXITCODE -ne 0) { throw 'Pinned SDK did not reject incompatible Dashboard manifest variants' }
+$IncompatibleManifestEvidence = Get-Content -Raw -LiteralPath $IncompatibleManifestReport | ConvertFrom-Json
 & python scripts/dashboard_portable_manifest.py `
   --sdk-root $env:OZMA_SDK_ROOT `
   --runtime-output $OmittedManifest `
@@ -226,7 +232,7 @@ try {
     throw 'Same-instance receipt continuity did not replay one request under a durable authorized binding'
   }
   $ReportObject = [ordered]@{
-    report_version = 3
+    report_version = 4
     evidence_level = 'native-host-tested'
     result = 'passed'
     transport = 'windows-named-pipe'
@@ -259,6 +265,7 @@ try {
       mapping_present = $false
       result = 'denied-before-launch'
     }
+    incompatible_manifest_denials = $IncompatibleManifestEvidence
     settings = [ordered]@{
       result = 'commit-reopen-and-exact-lost-reply-retry-passed'
       revision = [int]$Receipt.revision
@@ -341,6 +348,7 @@ try {
       'server-launches-client', 'client-PID-bound-to-child', 'client-token-SID-matches-child',
       'required-capabilities-granted-by-host', 'missing-required-capability-denied-before-launch',
       'available-and-unavailable-optional-capabilities-reported', 'status_read',
+      'incompatible-schema-and-sdk-contract-denied-by-pinned-sdk',
       'server-owned-read-only-process-observation',
       'settings-commit-reopen', 'lost-reply-receipt-lookup-and-exact-retry',
       'bounded-log-quota-and-drop-report', 'typed-denial', 'child-exit-session-revocation',
@@ -359,7 +367,7 @@ try {
   }
   $ReportDirectory = Split-Path -Parent $Report
   if ($ReportDirectory) { New-Item -ItemType Directory -Force -Path $ReportDirectory | Out-Null }
-  $ReportObject | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Report -Encoding utf8
+  $ReportObject | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $Report -Encoding utf8
   Write-Output ($Output -join "`n")
   Write-Output 'core-dashboard-cli native Windows Named Pipe fixture=passed'
   Write-Output "report=$Report"
@@ -371,7 +379,7 @@ catch {
   $CapturedOutput = if (Test-Path $Log) { Get-Content -LiteralPath $Log -Raw -ErrorAction SilentlyContinue } else { '' }
   $CapturedErrors = if (Test-Path $ErrorLog) { Get-Content -LiteralPath $ErrorLog -Raw -ErrorAction SilentlyContinue } else { '' }
   $FailureReport = [ordered]@{
-    report_version = 3
+    report_version = 4
     evidence_level = 'native-host-tested'
     result = 'failed'
     transport = 'windows-named-pipe'
@@ -386,7 +394,7 @@ catch {
     fixture_source_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $PSScriptRoot 'tests\authenticated_dashboard_pipe.c')).Hash.ToLowerInvariant()
     runner_source_sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $PSCommandPath).Hash.ToLowerInvariant()
   }
-  $FailureReport | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $Report -Encoding utf8
+  $FailureReport | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $Report -Encoding utf8
   throw
 }
 finally {

@@ -16,7 +16,7 @@ def require(condition: bool, message: str) -> None:
 
 def validate(path: Path) -> None:
     report = json.loads(path.read_text(encoding="utf-8-sig"))
-    require(report.get("report_version") == 3, "report_version must be 3")
+    require(report.get("report_version") == 4, "report_version must be 4")
     require(report.get("result") == "passed", "native Windows smoke did not pass")
     require(report.get("transport") == "windows-named-pipe", "unexpected transport")
     require(report.get("child_process_id", 0) > 0, "missing child process identity")
@@ -51,6 +51,21 @@ def validate(path: Path) -> None:
         "mapping_present": False,
         "result": "denied-before-launch",
     }, "omitted optional capability must not map to its host operation")
+    incompatible = report.get("incompatible_manifest_denials", {})
+    require(re.fullmatch(r"sha256:[0-9a-f]{64}", capabilities.get("portable_manifest_sha256", "")) is not None,
+            "portable_manifest_sha256 is missing or malformed")
+    require(incompatible.get("source_manifest_sha256") == capabilities.get("portable_manifest_sha256"),
+            "incompatible manifest probes are not bound to the source Dashboard manifest")
+    cases = incompatible.get("cases", [])
+    require(isinstance(cases, list) and len(cases) == 2 and
+            [(case.get("field"), case.get("value")) for case in cases] == [
+                ("schema", "org.ozma.portable-app/99"), ("sdk_contract", "99")
+            ], "both incompatible schema and SDK contract probes are required")
+    for case in cases:
+        require(case.get("rejected") is True and isinstance(case.get("errors"), list) and
+                bool(case["errors"]) and
+                re.fullmatch(r"sha256:[0-9a-f]{64}", case.get("mutated_manifest_sha256", "")) is not None,
+                "pinned SDK rejection evidence is incomplete")
 
     settings = report.get("settings", {})
     require(settings.get("result") == "commit-reopen-and-exact-lost-reply-retry-passed",
@@ -159,6 +174,7 @@ def validate(path: Path) -> None:
         "client-token-SID-matches-child", "required-capabilities-granted-by-host",
         "missing-required-capability-denied-before-launch",
         "available-and-unavailable-optional-capabilities-reported",
+        "incompatible-schema-and-sdk-contract-denied-by-pinned-sdk",
         "server-owned-read-only-process-observation",
         "settings-commit-reopen", "lost-reply-receipt-lookup-and-exact-retry",
         "bounded-log-quota-and-drop-report", "typed-denial",
