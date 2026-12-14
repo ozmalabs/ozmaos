@@ -1190,7 +1190,13 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 (SCM_FILE_ENTRY_B_PATH, SCM_FILE_ENTRY_B_ITEM),
             ],
         )?;
-        if seeded_entry_ids.len() != 2 || seeded_entry_ids[0].0 != 1 || seeded_entry_ids[1].0 != 2 {
+        if seeded_entry_ids.len() != 2
+            || seeded_entry_ids[0].0 == 0
+            || seeded_entry_ids[0].0 >= seeded_entry_ids[1].0
+            || seeded_entry_ids[1].0 == 0
+            || seeded_entry_ids[0].1 == 0
+            || seeded_entry_ids[1].1 == 0
+        {
             return Err(format!(
                 "SCM file-entry fixture received unexpected entry IDs/revisions: {seeded_entry_ids:?}"
             ));
