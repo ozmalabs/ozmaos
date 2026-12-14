@@ -430,6 +430,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "fixture_and_signed_catalog",
         "dashboard_service_session",
         "status_read_authorization",
+        "status_read_unavailable_source",
         "dashboard_service_restart_replay",
         "install",
         "service_account_acl_setup",
@@ -643,6 +644,117 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "child_exit_code":exit_code
             }));
             run_service_cli(fixture, "stop")?;
+            wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+            set_stage(&mut evidence, "status_read_unavailable_provider_source");
+            let original_config = fs::read(&fixture.config_path).map_err(|error| {
+                format!("read service config before unavailable-source case: {error}")
+            })?;
+            let mut unavailable_config: Value =
+                serde_json::from_slice(&original_config).map_err(|error| {
+                    format!("parse service config before unavailable-source case: {error}")
+                })?;
+            if unavailable_config.as_object_mut().is_none()
+                || unavailable_config
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("status_source")
+                    .is_none()
+            {
+                return Err(
+                    "expected configured optional StatusRead source before unavailable-source case"
+                        .into(),
+                );
+            }
+            fs::write(
+                &fixture.config_path,
+                serde_json::to_vec_pretty(&unavailable_config)
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| format!("write service config without StatusRead source: {error}"))?;
+            let catalog_path = PathBuf::from(
+                unavailable_config["catalog"]["path"]
+                    .as_str()
+                    .ok_or("service config omitted catalog path")?,
+            );
+            let dashboard_entry = fixture
+                .dashboard_service_session
+                .as_ref()
+                .ok_or("Dashboard fixture is missing")?
+                .catalog_entry
+                .clone();
+            let (unavailable_catalog_sha, unavailable_grants, unavailable_operations) =
+                install_status_read_authorized_catalog(
+                    &catalog_path,
+                    &fixture
+                        .dashboard_service_session
+                        .as_ref()
+                        .unwrap()
+                        .original_catalog,
+                    &dashboard_entry,
+                )?;
+            run_service_cli(fixture, "start")?;
+            let unavailable_pid = wait_running(
+                &fixture.service_name,
+                Some(first_pid),
+                Duration::from_secs(45),
+            )?;
+            let unavailable = pipe_request(
+                &fixture.pipe_name,
+                "status_read",
+                json!({"profile":"org.ozma.indicators/1"}),
+            )
+            .expect_err("authorized StatusRead without a configured source must be unavailable");
+            if !unavailable.contains(r#"{"Err":"unavailable"}"#) {
+                return Err(format!(
+                    "authorized StatusRead without a source must return typed Unavailable: {unavailable}"
+                ));
+            }
+            let service_state = query_status(&fixture.service_name).map_err(|error| {
+                format!("query service state after unavailable StatusRead: {error}")
+            })?;
+            if service_state.current_state != windows_service::service::ServiceState::Running {
+                return Err(format!(
+                    "service must remain Running after unavailable StatusRead, got {service_state:?}"
+                ));
+            }
+            evidence.catalog_sha256 = Some(unavailable_catalog_sha.clone());
+            evidence.cases.insert(
+                "status_read_unavailable_source".into(),
+                json!({
+                    "status":"passed",
+                    "installed_catalog_sha256":unavailable_catalog_sha,
+                    "caller_pid":current_peer()?.pid,
+                    "requested_profile":"org.ozma.indicators/1",
+                    "capability":"org.ozma.status.read",
+                    "capability_granted":true,
+                    "operation":"status_read",
+                    "operation_id":30,
+                    "operation_allowed":true,
+                    "catalog_entry_granted_capabilities":unavailable_grants,
+                    "catalog_entry_allowed_operations":unavailable_operations,
+                    "status_source_configured":false,
+                    "fallback_used":false,
+                    "result":{"Err":"unavailable"},
+                    "fault":"unavailable",
+                    "service_state":"running",
+                    "service_pid":unavailable_pid
+                }),
+            );
+            run_service_cli(fixture, "stop")?;
+            wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+            fs::write(&fixture.config_path, &original_config).map_err(|error| {
+                format!("restore service config after unavailable-source case: {error}")
+            })?;
+            evidence.config_sha256 = Some(sha256_file(&fixture.config_path)?);
+            evidence.catalog_sha256 = Some(install_dashboard_catalog_variant(
+                &catalog_path,
+                &fixture
+                    .dashboard_service_session
+                    .as_ref()
+                    .unwrap()
+                    .original_catalog,
+                &dashboard_entry,
+            )?);
             let second = spawn_suspended_dashboard(
                 &fixture.root.join("bin/ozma-dashboard.exe"),
                 &fixture.pipe_name,
@@ -3866,25 +3978,79 @@ fn install_dashboard_catalog_entry(fixture: &mut Fixture) -> Result<String, Stri
             .as_str()
             .ok_or("service config omitted catalog path")?,
     );
-    let mut envelope: ScmSignedCatalogEnvelope =
-        serde_json::from_slice(&dashboard.original_catalog)
-            .map_err(|error| format!("parse admin catalog before Dashboard grant: {error}"))?;
+    install_dashboard_catalog_variant(
+        &catalog_path,
+        &dashboard.original_catalog,
+        &dashboard.catalog_entry,
+    )
+}
+
+fn install_dashboard_catalog_variant(
+    catalog_path: &Path,
+    original_catalog: &[u8],
+    dashboard_entry: &SignedCatalogEntry,
+) -> Result<String, String> {
+    let mut envelope: ScmSignedCatalogEnvelope = serde_json::from_slice(original_catalog)
+        .map_err(|error| format!("parse admin catalog before Dashboard grant: {error}"))?;
     if envelope.format != 1 || envelope.payload.entries.len() != 1 {
         return Err("expected exactly one distinct administrative catalog entry".into());
     }
     envelope.payload.revision = "native-scm-fixture-dashboard-session-1".into();
-    envelope
-        .payload
-        .entries
-        .push(dashboard.catalog_entry.clone());
+    envelope.payload.entries.push(dashboard_entry.clone());
     let signing_key = SigningKey::from_bytes(&[0x4a; 32]);
     envelope.signature_hex = hex(&signing_key
         .sign(&serde_json::to_vec(&envelope.payload).map_err(|error| error.to_string())?)
         .to_bytes());
     let bytes = serde_json::to_vec(&envelope).map_err(|error| error.to_string())?;
-    fs::write(&catalog_path, bytes)
+    fs::write(catalog_path, bytes)
         .map_err(|error| format!("write Dashboard-bound signed catalog: {error}"))?;
     sha256_file(&catalog_path)
+}
+
+fn install_status_read_authorized_catalog(
+    catalog_path: &Path,
+    original_catalog: &[u8],
+    dashboard_entry: &SignedCatalogEntry,
+) -> Result<(String, Vec<String>, Vec<u32>), String> {
+    let mut envelope: ScmSignedCatalogEnvelope =
+        serde_json::from_slice(original_catalog).map_err(|error| {
+            format!("parse administrative catalog for unavailable-source case: {error}")
+        })?;
+    if envelope.format != 1 || envelope.payload.entries.len() != 1 {
+        return Err(
+            "expected one administrative entry before adding the unavailable-source grants".into(),
+        );
+    }
+    let administrative = &mut envelope.payload.entries[0];
+    if administrative
+        .granted_capabilities
+        .iter()
+        .any(|grant| grant == "org.ozma.status.read")
+        || administrative.allowed_operations.contains(&30)
+    {
+        return Err("administrative fixture unexpectedly already has StatusRead authority".into());
+    }
+    administrative
+        .granted_capabilities
+        .push("org.ozma.status.read".into());
+    administrative.granted_capabilities.sort();
+    administrative.allowed_operations.push(30);
+    administrative.allowed_operations.sort_unstable();
+    let grants = administrative.granted_capabilities.clone();
+    let operations = administrative.allowed_operations.clone();
+    envelope.payload.revision = "native-scm-fixture-status-read-unavailable-source".into();
+    envelope.payload.entries.push(dashboard_entry.clone());
+    let signing_key = SigningKey::from_bytes(&[0x4a; 32]);
+    envelope.signature_hex = hex(&signing_key
+        .sign(&serde_json::to_vec(&envelope.payload).map_err(|error| error.to_string())?)
+        .to_bytes());
+    fs::write(
+        catalog_path,
+        serde_json::to_vec(&envelope).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("write authorized unavailable-source catalog: {error}"))?;
+    let digest = sha256_file(catalog_path)?;
+    Ok((digest, grants, operations))
 }
 
 fn restore_dashboard_catalog(fixture: &Fixture) -> Result<(), String> {

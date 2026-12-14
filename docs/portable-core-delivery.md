@@ -1915,3 +1915,16 @@ typed `denied`, `capability_granted=false`, and `operation_allowed=false` for
 the admin caller while Dashboard StatusRead remains passed. This adds one
 integration authorization case; the wider provider matrix remains open and
 qualification remains `none`.
+
+The next local 2C increment adds the complementary authorized-caller case:
+operation 30 and `org.ozma.status.read` are present in a temporary signed
+catalog entry, the optional `status_source` is removed, and the installed SCM
+service must return typed `Unavailable` while remaining Running. The harness
+restores the original service configuration and Dashboard catalog before the
+existing replay lifecycle proceeds. The strict report validator binds the
+caller, grants, absent source, no-fallback result, typed fault and service
+state; mutation coverage rejects missing or weakened evidence. Local report
+mutation tests pass 74/74 and the Windows GNU SCM harness test target compiles
+with `cargo test -p ozmaos-windows-host --target x86_64-pc-windows-gnu --test
+windows_service_scm_lifecycle --no-run`. Preflight passes. Native Windows
+execution of the new case is pending; no new native evidence is claimed.

@@ -16,6 +16,7 @@ REQUIRED_CASES = {
     "fixture_and_signed_catalog",
     "dashboard_service_session",
     "status_read_authorization",
+    "status_read_unavailable_source",
     "dashboard_service_restart_replay",
     "install",
     "service_account_acl_setup",
@@ -1049,6 +1050,49 @@ def validate_status_read_authorization(value: Any, dashboard_session: Any) -> No
         raise ValueError("status_read_authorization must retain the positive Dashboard StatusRead case")
 
 
+def validate_status_read_unavailable_source(value: Any, dashboard_session: Any) -> None:
+    """Require an authorized caller to receive Unavailable with no source configured."""
+    if not isinstance(value, dict) or value.get("status") != "passed":
+        raise ValueError("status_read_unavailable_source must report passed")
+    admin = dashboard_session.get("administrative_identity") if isinstance(dashboard_session, dict) else None
+    if not isinstance(admin, dict):
+        raise ValueError("status_read_unavailable_source requires the signed administrative identity")
+    catalog_digest = value.get("installed_catalog_sha256")
+    if not isinstance(catalog_digest, str) or not SHA256_RE.fullmatch(catalog_digest):
+        raise ValueError("status_read_unavailable_source must retain the temporary signed catalog digest")
+    expected_grants = sorted(set(admin.get("granted_capabilities", [])) | {"org.ozma.status.read"})
+    expected_operations = sorted(set(admin.get("allowed_operations", [])) | {30})
+    expected = {
+        "caller_pid": admin.get("pid"),
+        "requested_profile": "org.ozma.indicators/1",
+        "capability": "org.ozma.status.read",
+        "capability_granted": True,
+        "operation": "status_read",
+        "operation_id": 30,
+        "operation_allowed": True,
+        "status_source_configured": False,
+        "fallback_used": False,
+        "result": {"Err": "unavailable"},
+        "fault": "unavailable",
+        "service_state": "running",
+        "catalog_entry_granted_capabilities": expected_grants,
+        "catalog_entry_allowed_operations": expected_operations,
+    }
+    for field, expected_value in expected.items():
+        if value.get(field) != expected_value:
+            raise ValueError(f"status_read_unavailable_source {field} does not prove authorized unavailability")
+    if type(value.get("caller_pid")) is not int or value["caller_pid"] <= 0:
+        raise ValueError("status_read_unavailable_source caller PID is invalid")
+    if type(value.get("service_pid")) is not int or value["service_pid"] <= 0:
+        raise ValueError("status_read_unavailable_source service PID is invalid")
+    if value["service_pid"] == value["caller_pid"]:
+        raise ValueError("status_read_unavailable_source must distinguish the service and caller processes")
+    if type(value.get("capability_granted")) is not bool or type(value.get("operation_allowed")) is not bool:
+        raise ValueError("status_read_unavailable_source grant and operation evidence must be booleans")
+    if dashboard_session.get("calls", {}).get("status_read") != "passed":
+        raise ValueError("status_read_unavailable_source must retain the positive Dashboard StatusRead case")
+
+
 def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_root: str) -> None:
     if not isinstance(value, dict) or value.get("status") != "passed":
         raise ValueError("dashboard_service_restart_replay must report passed")
@@ -1194,6 +1238,9 @@ def validate(report: Any) -> None:
     )
     validate_status_read_authorization(
         cases["status_read_authorization"], cases["dashboard_service_session"]
+    )
+    validate_status_read_unavailable_source(
+        cases["status_read_unavailable_source"], cases["dashboard_service_session"]
     )
     validate_dashboard_service_restart_replay(
         cases["dashboard_service_restart_replay"], cases["dashboard_service_session"], report["fixture_root"]

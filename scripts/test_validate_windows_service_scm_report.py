@@ -142,6 +142,25 @@ CASES["status_read_authorization"] = {
     "operation_allowed": False,
     "fault": "denied",
 }
+CASES["status_read_unavailable_source"] = {
+    "status": "passed",
+    "installed_catalog_sha256": HASH,
+    "caller_pid": 10,
+    "requested_profile": "org.ozma.indicators/1",
+    "capability": "org.ozma.status.read",
+    "capability_granted": True,
+    "operation": "status_read",
+    "operation_id": 30,
+    "operation_allowed": True,
+    "catalog_entry_granted_capabilities": sorted(set(CASES["dashboard_service_session"]["administrative_identity"]["granted_capabilities"]) | {"org.ozma.status.read"}),
+    "catalog_entry_allowed_operations": sorted(set(CASES["dashboard_service_session"]["administrative_identity"]["allowed_operations"]) | {30}),
+    "status_source_configured": False,
+    "fallback_used": False,
+    "result": {"Err": "unavailable"},
+    "fault": "unavailable",
+    "service_state": "running",
+    "service_pid": 11,
+}
 _dashboard_settings_request_id = hashlib.sha256(json.dumps(("settings_put", {"key":"dashboard.scm-service","value":"manifest-session","expected_revision":0}), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 _dashboard_log_request_id = hashlib.sha256(json.dumps(("ozma_log_append", {"stream":"dashboard-scm","payload":[109,97,110,105,102,101,115,116,45,115,101,115,115,105,111,110]}), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 CASES["dashboard_service_restart_replay"] = {
@@ -878,6 +897,29 @@ class WindowsServiceReportTests(unittest.TestCase):
             with self.subTest(mutation=name):
                 value = report()
                 mutate(value if name in report_mutations else value["cases"]["status_read_authorization"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_status_read_unavailable_requires_authorized_caller_and_absent_source(self) -> None:
+        VALIDATOR.validate(report())
+        mutations = (
+            ("missing_case", lambda c: c.pop("status_read_unavailable_source")),
+            ("catalog_digest", lambda c: c.__setitem__("installed_catalog_sha256", "bad")),
+            ("grant_flag", lambda c: c.__setitem__("capability_granted", False)),
+            ("missing_catalog_grant", lambda c: c["catalog_entry_granted_capabilities"].remove("org.ozma.status.read")),
+            ("operation_flag", lambda c: c.__setitem__("operation_allowed", False)),
+            ("missing_catalog_operation", lambda c: c["catalog_entry_allowed_operations"].remove(30)),
+            ("source_configured", lambda c: c.__setitem__("status_source_configured", True)),
+            ("fallback", lambda c: c.__setitem__("fallback_used", True)),
+            ("wrong_result", lambda c: c.__setitem__("result", {"Ok": {"profile": "org.ozma.indicators/1"}})),
+            ("wrong_fault", lambda c: c.__setitem__("fault", "denied")),
+            ("service_stopped", lambda c: c.__setitem__("service_state", "stopped")),
+            ("caller_pid", lambda c: c.__setitem__("caller_pid", 99)),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"] if name == "missing_case" else value["cases"]["status_read_unavailable_source"])
                 with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 
