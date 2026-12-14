@@ -1884,8 +1884,15 @@ focused Wine test pass. This serializes cooperating Core compositions and
 prevents replacement of the lock file while held. It does not stop an
 administrator or another process with the service identity from directly
 changing database or sidecar files while ignoring the lock. Direct maintenance
-must run with the service stopped. The pre-acquisition trusted-writer race is
-not qualified, the native rerun is pending, and qualification remains `none`.
+must run with the service stopped. Hosted run `49207581958` on `b1eb233`
+passed the native Windows host-boundary suite containing the lock contention
+and reopen test, complete SCM lifecycle, and strict report validation on
+Windows Server 2025 Datacenter build 26100. SCM report SHA-256 is
+`3a758e3e4aed3d1fe4e3133a50d33171b40ce92d79b9176fe29cb2da7dbdfdb4`; it
+validates with `failure=null` and `qualification=none`. The overall Core/QEMU
+job remains in progress. The pre-acquisition race with a privileged process
+that ignores the lock is outside this guarantee; the full 2C matrix remains
+open.
 
 The next 2C.6 increment adds a deterministic failure cut after the WAL handle
 is acquired but before SHM acquisition. The regression checks that failed

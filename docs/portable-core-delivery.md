@@ -1634,8 +1634,14 @@ after the first bridge drops. GNU Windows compilation and the focused Wine
 test pass. This coordinates Core compositions; direct maintenance must run
 while the service is stopped. A privileged or same-service-identity process
 that ignores the lock can still change sidecars, so the pre-acquisition
-trusted-writer race remains outside this guarantee. Native hosted confirmation
-is pending; qualification remains `none`.
+trusted-writer race remains outside this guarantee. Hosted run `49207581958`
+on `b1eb233` passed the native Windows host-boundary suite containing the lock
+contention/reopen test, complete SCM lifecycle and strict report validation on
+Windows Server 2025 Datacenter build 26100. The SCM report SHA-256 is
+`3a758e3e4aed3d1fe4e3133a50d33171b40ce92d79b9176fe29cb2da7dbdfdb4`; it
+validates with `failure=null` and `qualification=none`. The overall Core/QEMU
+job remains in progress; the privileged-writer and full provider-matrix gaps
+remain open.
 
 The SCM runner and strict-config service executable now compose the signed
 catalog, trusted launch root, native workload manager, three SQLite stores,
