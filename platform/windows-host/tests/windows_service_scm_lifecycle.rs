@@ -62,6 +62,7 @@ const SCM_OZMAFS_RECEIPT_CAP_SEED_PREFIX: &str = "scm-ozmafs-receipt-cap-2c6-see
 const SCM_OZMAFS_RECEIPT_CAP_REPLAY_ITEM: &str = "scm-ozmafs-receipt-cap-2c6-replay";
 const SCM_OZMAFS_RECEIPT_CAP_OVERFLOW_ITEM: &str = "scm-ozmafs-receipt-cap-2c6-overflow";
 const SCM_FILE_ENTRY_OWNER: &str = "windows-scm-integration-owner";
+const SCM_DASHBOARD_FOREIGN_OWNER: &str = "windows-dashboard-foreign-owner";
 const SCM_FILE_ENTRY_A_PATH: &str = "/scm/a";
 const SCM_FILE_ENTRY_B_PATH: &str = "/scm/b";
 const SCM_FILE_ENTRY_A_ITEM: &str = "scm-entry-a";
@@ -540,7 +541,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 .expect("Dashboard session was checked above");
             let owner = dashboard.catalog_entry.context.owner.clone();
             let (dashboard_entries, foreign_entries) =
-                seed_dashboard_file_entry_items(&database, &owner, SCM_FILE_ENTRY_OWNER)?;
+                seed_dashboard_file_entry_items(&database, &owner, SCM_DASHBOARD_FOREIGN_OWNER)?;
             if dashboard_entries.len() != 2
                 || foreign_entries.len() != 1
                 || dashboard_entries
@@ -600,7 +601,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             let dashboard_rows_before =
                 query_scm_file_entry_counts(&ozmafs_database, &dashboard_owner)?;
             let foreign_rows_before =
-                query_scm_file_entry_counts(&ozmafs_database, SCM_FILE_ENTRY_OWNER)?;
+                query_scm_file_entry_counts(&ozmafs_database, SCM_DASHBOARD_FOREIGN_OWNER)?;
             let exit_code = fixture
                 .dashboard_service_session
                 .as_mut()
@@ -609,7 +610,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             let dashboard_rows_after =
                 query_scm_file_entry_counts(&ozmafs_database, &dashboard_owner)?;
             let foreign_rows_after =
-                query_scm_file_entry_counts(&ozmafs_database, SCM_FILE_ENTRY_OWNER)?;
+                query_scm_file_entry_counts(&ozmafs_database, SCM_DASHBOARD_FOREIGN_OWNER)?;
             if dashboard_rows_before != dashboard_rows_after
                 || foreign_rows_before != foreign_rows_after
             {
@@ -694,7 +695,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 },
                 "file_entry_reads":{
                     "owner":dashboard.catalog_entry.context.owner,
-                    "foreign_owner":SCM_FILE_ENTRY_OWNER,
+                    "foreign_owner":SCM_DASHBOARD_FOREIGN_OWNER,
                     "rows_before":{"entries":dashboard_rows_before.0,"changes":dashboard_rows_before.1},
                     "rows_after":{"entries":dashboard_rows_after.0,"changes":dashboard_rows_after.1},
                     "foreign_rows_before":{"entries":foreign_rows_before.0,"changes":foreign_rows_before.1},

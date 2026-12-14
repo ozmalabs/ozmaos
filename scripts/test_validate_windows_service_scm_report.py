@@ -122,7 +122,7 @@ CASES["dashboard_service_session"] = {
         "file_entry_foreign_snapshot_cursor":"invalid_request",
     },
     "file_entry_reads": {
-        "owner": _dashboard_owner, "foreign_owner": "windows-scm-integration-owner",
+        "owner": _dashboard_owner, "foreign_owner": "windows-dashboard-foreign-owner",
         "entries": [
             {"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":_dashboard_revision_a},
             {"entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":_dashboard_revision_b},

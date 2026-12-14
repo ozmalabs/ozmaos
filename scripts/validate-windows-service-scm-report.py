@@ -999,7 +999,7 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         or reads_entries[0]["entry_id"] >= reads_entries[1]["entry_id"]
     ):
         raise ValueError("Dashboard file-entry read evidence must contain distinct increasing positive entry IDs")
-    foreign_owner = "windows-scm-integration-owner"
+    foreign_owner = "windows-dashboard-foreign-owner"
     entry_a = {"entry_id": reads_entries[0]["entry_id"], "path": "/dashboard/a", "item": "dashboard-file-a", "item_revision": reads_entries[0]["item_revision"]}
     entry_b = {"entry_id": reads_entries[1]["entry_id"], "path": "/dashboard/b", "item": "dashboard-file-b", "item_revision": reads_entries[1]["item_revision"]}
     expected_file_reads = {

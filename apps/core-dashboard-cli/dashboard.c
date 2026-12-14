@@ -348,7 +348,7 @@ static int run_windows_file_entry_smoke(ozma_client_t *client, const char *owner
                                         int expect_replay) {
     static const uint8_t path_a[] = "/dashboard/a";
     static const uint8_t path_foreign[] = "/dashboard/foreign";
-    static const uint8_t wrong_owner[] = "windows-scm-integration-owner";
+    static const uint8_t wrong_owner[] = "windows-dashboard-foreign-owner";
     ozma_buffer_t *response = NULL;
     ozma_status_t status = ozma_ozmafs_entry_lookup(
         client, path_a, sizeof(path_a) - 1, &response);
