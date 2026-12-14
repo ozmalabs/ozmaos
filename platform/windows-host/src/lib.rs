@@ -3501,6 +3501,8 @@ mod sqlite_private_settings_tests {
                 "OZMAOS_TEST_OZMAFS_CRASH_AT",
                 "receipt_payload_bytes_after_alter",
             );
+        } else if operation == "receipt_outcome_migration" {
+            std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_AT", "receipt_outcome_after_alter");
         }
         let mut provider = SqliteFileEntryReadProvider::open(database).unwrap();
         match operation {
@@ -3517,6 +3519,7 @@ mod sqlite_private_settings_tests {
                 let _ = provider.put("alice", "partial", "put-partial", 0, b"new");
             }
             "receipt_migration" => {}
+            "receipt_outcome_migration" => {}
             unknown => panic!("unknown crash child operation: {unknown}"),
         }
         panic!("configured crash failpoint was not reached");
@@ -3935,6 +3938,122 @@ mod sqlite_private_settings_tests {
             .unwrap();
         assert_eq!(receipt, (b"new".to_vec(), 3, "committed".into()));
         assert_eq!(reopened.lookup("alice", "/docs/doc").unwrap().item, "doc");
+    }
+
+    #[test]
+    fn interrupted_ozmafs_outcome_migration_reopens_and_preserves_receipt_replay() {
+        let directory = TestDirectory::new();
+        let database = directory
+            .path()
+            .join("interrupted-receipt-outcome-migration.sqlite");
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA foreign_keys=ON;
+                 CREATE TABLE revisions (
+                   revision INTEGER PRIMARY KEY AUTOINCREMENT,
+                   owner TEXT NOT NULL, item TEXT NOT NULL, digest TEXT NOT NULL,
+                   payload BLOB NOT NULL, UNIQUE(owner,item,revision)
+                 );
+                 CREATE TABLE heads (
+                   owner TEXT NOT NULL, item TEXT NOT NULL, revision INTEGER NOT NULL,
+                   PRIMARY KEY(owner,item),
+                   FOREIGN KEY(owner,item,revision) REFERENCES revisions(owner,item,revision)
+                 );
+                 CREATE TABLE receipts (
+                   owner TEXT NOT NULL, request_id TEXT NOT NULL, item TEXT NOT NULL,
+                   expected_revision INTEGER NOT NULL, digest TEXT NOT NULL, payload BLOB NOT NULL,
+                   payload_bytes INTEGER NOT NULL DEFAULT 0, result_revision INTEGER,
+                   current_revision INTEGER, PRIMARY KEY(owner,request_id)
+                 );
+                 CREATE TABLE file_entries (
+                   entry_id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL,
+                   path TEXT NOT NULL, item TEXT NOT NULL, UNIQUE(owner,path),
+                   UNIQUE(owner,entry_id), FOREIGN KEY(owner,item) REFERENCES heads(owner,item)
+                 );
+                 CREATE TABLE file_entry_changes (
+                   owner TEXT NOT NULL, sequence INTEGER NOT NULL, kind TEXT NOT NULL,
+                   entry_id INTEGER NOT NULL, old_path TEXT, path TEXT NOT NULL,
+                   item TEXT NOT NULL, item_revision INTEGER NOT NULL, replaced_entry_id INTEGER,
+                   PRIMARY KEY(owner,sequence),
+                   FOREIGN KEY(owner,item,item_revision) REFERENCES revisions(owner,item,revision)
+                 );
+                 INSERT INTO revisions VALUES(1,'alice','doc',
+                   '11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437',x'6e6577');
+                 INSERT INTO heads VALUES('alice','doc',1);
+                 INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,
+                                      payload_bytes,result_revision,current_revision)
+                   VALUES('alice','put-once','doc',0,
+                     '11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437',
+                     x'6e6577',0,1,1);
+                 INSERT INTO file_entries VALUES(1,'alice','/docs/doc','doc');",
+            )
+            .unwrap();
+        drop(connection);
+
+        run_ozmafs_crash_child(&database, "receipt_outcome_migration");
+
+        // The child died with ALTER TABLE still inside the migration
+        // transaction. Reopening the raw database proves SQLite rolled back
+        // that schema edit and left the old receipt bytes intact for retry.
+        let interrupted = Connection::open(&database).unwrap();
+        let columns: std::collections::BTreeSet<String> = interrupted
+            .prepare("PRAGMA table_info(receipts)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(columns.contains("payload_bytes"));
+        assert!(!columns.contains("outcome"));
+        let before_retry: (Vec<u8>, u64, Option<u64>) = interrupted
+            .query_row(
+                "SELECT payload,payload_bytes,result_revision FROM receipts \
+                 WHERE owner='alice' AND request_id='put-once'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(before_retry, (b"new".to_vec(), 0, Some(1)));
+        drop(interrupted);
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let receipt: (Vec<u8>, u64, String, Option<u64>, Option<u64>) = reopened
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload,payload_bytes,outcome,result_revision,current_revision \
+                 FROM receipts WHERE owner='alice' AND request_id='put-once'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            receipt,
+            (b"new".to_vec(), 3, "committed".into(), Some(1), Some(1))
+        );
+        assert_eq!(
+            reopened.put("alice", "doc", "put-once", 0, b"new").unwrap(),
+            ItemPutReceipt {
+                request_id: "put-once".into(),
+                revision: Some(1),
+                outcome: ItemPutOutcome::Committed,
+            }
+        );
+        assert_eq!(
+            reopened.put("alice", "doc", "put-once", 0, b"different"),
+            Err(PipeBrokerFault::Conflict)
+        );
+        assert_eq!(reopened.get("alice", "doc", None).unwrap().bytes, b"new");
     }
 
     #[test]
@@ -9307,8 +9426,14 @@ impl SqliteFileEntryReadProvider {
             connection
                 .execute_batch(
                     "BEGIN IMMEDIATE; \
-                     ALTER TABLE receipts ADD COLUMN outcome TEXT NOT NULL DEFAULT 'committed'; \
-                     UPDATE receipts SET payload_bytes=length(payload) WHERE payload_bytes=0; \
+                     ALTER TABLE receipts ADD COLUMN outcome TEXT NOT NULL DEFAULT 'committed';",
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            #[cfg(test)]
+            terminate_ozmafs_test_write_at("receipt_outcome_after_alter");
+            connection
+                .execute_batch(
+                    "UPDATE receipts SET payload_bytes=length(payload) WHERE payload_bytes=0; \
                      COMMIT;",
                 )
                 .map_err(|_| PipeBrokerFault::Unavailable)?;
