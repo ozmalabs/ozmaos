@@ -15,6 +15,7 @@ from typing import Any
 REQUIRED_CASES = {
     "fixture_and_signed_catalog",
     "dashboard_service_session",
+    "status_read_authorization",
     "dashboard_service_restart_replay",
     "install",
     "service_account_acl_setup",
@@ -1014,6 +1015,40 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         raise ValueError("manifest-bound Dashboard service smoke must exit successfully")
 
 
+def validate_status_read_authorization(value: Any, dashboard_session: Any) -> None:
+    """Require a signed catalog caller without StatusRead authority to be denied."""
+    if not isinstance(value, dict) or value.get("status") != "passed":
+        raise ValueError("status_read_authorization must report passed")
+    if not isinstance(dashboard_session, dict):
+        raise ValueError("status_read_authorization requires the positive Dashboard service session")
+    admin = dashboard_session.get("administrative_identity")
+    if not isinstance(admin, dict):
+        raise ValueError("status_read_authorization requires the signed administrative identity")
+    expected = {
+        "caller_pid": admin.get("pid"),
+        "requested_profile": "org.ozma.indicators/1",
+        "capability": "org.ozma.status.read",
+        "capability_granted": False,
+        "operation": "status_read",
+        "operation_id": 30,
+        "operation_allowed": False,
+        "fault": "denied",
+    }
+    for field, expected_value in expected.items():
+        if value.get(field) != expected_value:
+            raise ValueError(f"status_read_authorization {field} does not prove the ungranted denial")
+    if type(value.get("caller_pid")) is not int or value["caller_pid"] <= 0:
+        raise ValueError("status_read_authorization caller PID is invalid")
+    if type(value.get("capability_granted")) is not bool or type(value.get("operation_allowed")) is not bool:
+        raise ValueError("status_read_authorization grant and operation evidence must be booleans")
+    if "org.ozma.status.read" in admin.get("granted_capabilities", []):
+        raise ValueError("administrative StatusRead denial caller must lack the capability grant")
+    if 30 in admin.get("allowed_operations", []):
+        raise ValueError("administrative StatusRead denial caller must lack operation 30")
+    if dashboard_session.get("calls", {}).get("status_read") != "passed":
+        raise ValueError("status_read_authorization must retain the positive Dashboard StatusRead case")
+
+
 def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_root: str) -> None:
     if not isinstance(value, dict) or value.get("status") != "passed":
         raise ValueError("dashboard_service_restart_replay must report passed")
@@ -1156,6 +1191,9 @@ def validate(report: Any) -> None:
     validate_service_account_acl_setup(cases["service_account_acl_setup"], report["service_name"])
     validate_dashboard_service_session(
         cases["dashboard_service_session"], report["fixture_root"], report["catalog_sha256"]
+    )
+    validate_status_read_authorization(
+        cases["status_read_authorization"], cases["dashboard_service_session"]
     )
     validate_dashboard_service_restart_replay(
         cases["dashboard_service_restart_replay"], cases["dashboard_service_session"], report["fixture_root"]

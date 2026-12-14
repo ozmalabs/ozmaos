@@ -429,6 +429,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     for case in [
         "fixture_and_signed_catalog",
         "dashboard_service_session",
+        "status_read_authorization",
         "dashboard_service_restart_replay",
         "install",
         "service_account_acl_setup",
@@ -515,6 +516,35 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         );
 
         if fixture.dashboard_service_session.is_some() {
+            set_stage(&mut evidence, "status_read_unauthorized_catalog_denial");
+            let status_profile = "org.ozma.indicators/1";
+            let denial = pipe_request(
+                &fixture.pipe_name,
+                "status_read",
+                json!({"profile":status_profile}),
+            )
+            .expect_err("administrative catalog entry lacks StatusRead grant and operation");
+            if !denial.contains(r#"{"Err":"denied"}"#) {
+                return Err(format!(
+                    "ungranted administrative StatusRead must return typed Denied: {denial}"
+                ));
+            }
+            let admin = current_peer()?;
+            evidence.cases.insert(
+                "status_read_authorization".into(),
+                json!({
+                    "status":"passed",
+                    "caller_pid":admin.pid,
+                    "requested_profile":status_profile,
+                    "capability":"org.ozma.status.read",
+                    "capability_granted":false,
+                    "operation":"status_read",
+                    "operation_id":30,
+                    "operation_allowed":false,
+                    "fault":"denied"
+                }),
+            );
+
             let exit_code = fixture
                 .dashboard_service_session
                 .as_mut()

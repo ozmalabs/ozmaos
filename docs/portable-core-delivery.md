@@ -1893,3 +1893,16 @@ Native hosted confirmation is pending. This records local regression coverage
 for WAL/SHM identity substitution before lease acquisition; the full native
 provider matrix, other Windows editions, and physical power-loss durability
 remain open. Keep 2C `in_progress` and qualification `none`.
+
+The local SCM follow-up now sends `StatusRead` through the installed
+service as the signed administrative catalog caller, whose grants omit
+`org.ozma.status.read` and whose operation map omits operation 30. The test
+requires a typed `Denied`; the manifest-bound Dashboard path still requires a
+positive StatusRead against the explicitly simulated snapshot. The SCM report
+validator cross-binds the denied caller PID and missing authority to the
+administrative identity, retains the positive Dashboard result, and rejects
+mutations to the grant, operation, profile, fault, or caller. Local report
+mutation tests pass 73/73, Windows GNU SCM harness test-target compilation,
+formatting, and `git diff --check` pass. Native SCM execution is pending. This
+adds one integration authorization case; the wider provider matrix remains
+open and qualification remains `none`.

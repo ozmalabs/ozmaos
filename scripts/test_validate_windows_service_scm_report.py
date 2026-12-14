@@ -131,6 +131,17 @@ CASES["dashboard_service_session"] = {
         "log_limits": _runtime_manifest["log_limits"],
     },
 }
+CASES["status_read_authorization"] = {
+    "status": "passed",
+    "caller_pid": 10,
+    "requested_profile": "org.ozma.indicators/1",
+    "capability": "org.ozma.status.read",
+    "capability_granted": False,
+    "operation": "status_read",
+    "operation_id": 30,
+    "operation_allowed": False,
+    "fault": "denied",
+}
 _dashboard_settings_request_id = hashlib.sha256(json.dumps(("settings_put", {"key":"dashboard.scm-service","value":"manifest-session","expected_revision":0}), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 _dashboard_log_request_id = hashlib.sha256(json.dumps(("ozma_log_append", {"stream":"dashboard-scm","payload":[109,97,110,105,102,101,115,116,45,115,101,115,115,105,111,110]}), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 CASES["dashboard_service_restart_replay"] = {
@@ -846,6 +857,27 @@ class WindowsServiceReportTests(unittest.TestCase):
             with self.subTest(mutation=name):
                 value = report()
                 mutate(value["cases"]["dashboard_service_session"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_status_read_requires_denial_without_grant_and_positive_dashboard_read(self) -> None:
+        VALIDATOR.validate(report())
+        mutations = (
+            ("grant", lambda c: c.__setitem__("capability_granted", True)),
+            ("operation", lambda c: c.__setitem__("operation_allowed", True)),
+            ("fault", lambda c: c.__setitem__("fault", "unavailable")),
+            ("profile", lambda c: c.__setitem__("requested_profile", "org.ozma.other/1")),
+            ("caller", lambda c: c.__setitem__("caller_pid", 99)),
+            ("admin_grant", lambda c: c["cases"]["dashboard_service_session"]["administrative_identity"]["granted_capabilities"].append("org.ozma.status.read")),
+            ("admin_operation", lambda c: c["cases"]["dashboard_service_session"]["administrative_identity"]["allowed_operations"].append(30)),
+            ("missing_case", lambda c: c["cases"].pop("status_read_authorization")),
+            ("positive_path", lambda c: c["cases"]["dashboard_service_session"]["calls"].__setitem__("status_read", "denied")),
+        )
+        report_mutations = {"admin_grant", "admin_operation", "missing_case", "positive_path"}
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value if name in report_mutations else value["cases"]["status_read_authorization"])
                 with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 

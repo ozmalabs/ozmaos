@@ -3429,3 +3429,15 @@ SCM report SHA-256 is
 28 cases and 45 stages, with `failure=null` and `qualification=none`. The
 report defers the broader provider/concurrency matrix, other Windows editions,
 power-loss and trusted-directory sidecar cases. Keep 2C `in_progress`.
+
+The next local SCM case exercises the negative side of the configured
+StatusRead provider through the installed service. The signed administrative
+catalog caller lacks both `org.ozma.status.read` and operation 30; its request
+must return typed `Denied`, while the manifest-bound Dashboard retains the
+positive simulated StatusRead. The strict report validator binds the denied
+caller to that administrative identity and rejects mutations to the missing
+grant/operation, requested profile, fault, caller, or positive Dashboard call.
+Local report mutation tests pass 73/73 and the Windows GNU SCM harness
+test-target compiles with formatting and diff checks clean. Native SCM
+execution is pending. This is one integrated authorization case, not closure
+of the broader provider matrix; keep 2C `in_progress` and qualification `none`.
