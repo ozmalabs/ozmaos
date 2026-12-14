@@ -44,6 +44,13 @@ def validate(path: Path) -> None:
     require(capabilities.get("max_log_bytes") == 1024 and
             capabilities.get("max_setting_value_bytes") == 4096,
             "negotiated limits mismatch")
+    omission = report.get("optional_capability_omission", {})
+    require(omission == {
+        "source_capability": "org.ozma.app.logging.write",
+        "host_operation": 22,
+        "mapping_present": False,
+        "result": "denied-before-launch",
+    }, "omitted optional capability must not map to its host operation")
 
     settings = report.get("settings", {})
     require(settings.get("result") == "commit-reopen-and-exact-lost-reply-retry-passed",
@@ -185,10 +192,35 @@ def validate(path: Path) -> None:
             capabilities.get("package_digest_source_files") == ["apps/core-dashboard-cli/dashboard.c"],
             "scoped development source digest is missing or malformed")
     target_hashes = capabilities.get("target_artifact_hashes", [])
-    require(isinstance(target_hashes, list) and len(target_hashes) == 1 and
-            target_hashes[0].get("platform_id") == "x86_64-windows-msvc" and
-            re.fullmatch(r"sha256:[0-9a-f]{64}", target_hashes[0].get("sha256", "")) is not None,
-            "exact Windows executable digest is missing")
+    expected_targets = {"x86_64-windows-gnu", "x86_64-windows-msvc"}
+    require(isinstance(target_hashes, list) and
+            {row.get("platform_id") for row in target_hashes} == expected_targets and
+            all(re.fullmatch(r"sha256:[0-9a-f]{64}", row.get("sha256", "")) for row in target_hashes),
+            "exact Windows GNU and MSVC executable digests are required")
+    contracts = capabilities.get("target_contracts", [])
+    require(isinstance(contracts, list) and
+            {row.get("platform_id") for row in contracts} == expected_targets,
+            "normalized contract evidence for both Windows targets is required")
+    by_target = {row["platform_id"]: row for row in contracts}
+    for row in target_hashes:
+        contract = by_target[row["platform_id"]]
+        require(contract.get("sha256") == row["sha256"],
+                "target contract digest does not bind its executable")
+        require(contract.get("negotiated_capabilities") == {
+            "required": ["org.ozma.app.settings.private", "org.ozma.status.read"],
+            "optional": ["org.ozma.log.append", "org.ozma.log.read", "org.ozma.workload.get"],
+        } and contract.get("effective_settings_limits") == {
+            "namespace": "org.ozma.core-dashboard-cli.private", "max_value_bytes": 4096,
+        } and contract.get("effective_logging_limits") == {
+            "max_log_record_bytes": 1024,
+            "max_log_records_per_minute": 100,
+            "max_log_bytes": 1024,
+        }, "target negotiated capabilities or effective limits differ")
+    require(by_target["x86_64-windows-gnu"] == {
+        **by_target["x86_64-windows-msvc"],
+        "platform_id": "x86_64-windows-gnu",
+        "sha256": by_target["x86_64-windows-gnu"]["sha256"],
+    }, "normalized Windows target contracts do not have parity")
     require(re.fullmatch(r"[0-9a-f]{64}", settings.get("state_sha256", "")) is not None,
             "settings state hash is missing or malformed")
 

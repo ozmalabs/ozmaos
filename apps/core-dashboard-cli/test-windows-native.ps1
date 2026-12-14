@@ -7,6 +7,8 @@ $AuthenticatedBroker = Join-Path $Out 'authenticated-dashboard-pipe.exe'
 $Manifest = Join-Path $env:TEMP "ozmaos-dashboard-runtime-manifest-$([guid]::NewGuid().ToString('N')).json"
 $CompatibilityReport = Join-Path $env:TEMP "ozmaos-dashboard-compatibility-$([guid]::NewGuid().ToString('N')).json"
 $InvalidManifest = Join-Path $env:TEMP "ozmaos-dashboard-invalid-manifest-$([guid]::NewGuid().ToString('N')).json"
+$OmittedManifest = Join-Path $env:TEMP "ozmaos-dashboard-omitted-optional-$([guid]::NewGuid().ToString('N')).json"
+$OmittedCompatibility = Join-Path $env:TEMP "ozmaos-dashboard-omitted-optional-report-$([guid]::NewGuid().ToString('N')).json"
 $SettingsFile = Join-Path $env:TEMP "ozmaos-dashboard-settings-$([guid]::NewGuid().ToString('N')).json"
 $Pipe = "\\.\pipe\ozmaos-dashboard-$([guid]::NewGuid().ToString('N'))"
 $Log = Join-Path $env:TEMP "ozmaos-dashboard-pipe-$([guid]::NewGuid().ToString('N')).log"
@@ -27,9 +29,16 @@ if (-not $env:OZMA_SDK_ROOT) {
   --sdk-root $env:OZMA_SDK_ROOT `
   --runtime-output $Manifest `
   --report-output $CompatibilityReport `
+  --target-artifact "x86_64-windows-gnu=$(Join-Path $Root 'target\dashboard-windows-gnu\ozma-dashboard.exe')" `
   --target-artifact "x86_64-windows-msvc=$Dashboard"
 if ($LASTEXITCODE -ne 0) { throw 'Pinned public Dashboard manifest validation failed' }
 $Compatibility = Get-Content -Raw -LiteralPath $CompatibilityReport | ConvertFrom-Json
+& python scripts/dashboard_portable_manifest.py `
+  --sdk-root $env:OZMA_SDK_ROOT `
+  --runtime-output $OmittedManifest `
+  --report-output $OmittedCompatibility `
+  --omit-optional-capability org.ozma.app.logging.write
+if ($LASTEXITCODE -ne 0) { throw 'Optional capability omission manifest generation failed' }
 
 function Get-Sha256Hex([string]$Path) {
   return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
@@ -47,6 +56,12 @@ if ($DeniedExitCode -ne 3 -or
     -not (($DeniedOutput -join "`n").Contains('missing required capability')) -or
     (($DeniedOutput -join "`n").Contains('child-launched'))) {
   throw 'Missing required capability did not deny launch before app execution'
+}
+$OmissionPipe = "\\.\pipe\ozmaos-dashboard-optional-omission-$([guid]::NewGuid().ToString('N'))"
+$OmissionOutput = @(& $AuthenticatedBroker $OmissionPipe $Dashboard $OmittedManifest $SettingsFile $DashboardSha256 '--optional-omission' 2>&1)
+if ($LASTEXITCODE -ne 0 -or
+    -not (($OmissionOutput -join "`n").Contains('host_operation=22 mapped=false result=denied-before-launch'))) {
+  throw 'Omitted optional capability still mapped to host operation 22'
 }
 
 $Server = Start-Process -FilePath $AuthenticatedBroker -ArgumentList @(
@@ -234,8 +249,15 @@ try {
       package_digest_source_files = $Compatibility.package_digest_source_files
       sdk_abi_input_sha256 = $Compatibility.sdk_abi_input_sha256
       target_artifact_hashes = $Compatibility.target_artifact_hashes
+      target_contracts = $Compatibility.target_contracts
       max_log_bytes = 1024
       max_setting_value_bytes = 4096
+    }
+    optional_capability_omission = [ordered]@{
+      source_capability = 'org.ozma.app.logging.write'
+      host_operation = 22
+      mapping_present = $false
+      result = 'denied-before-launch'
     }
     settings = [ordered]@{
       result = 'commit-reopen-and-exact-lost-reply-retry-passed'

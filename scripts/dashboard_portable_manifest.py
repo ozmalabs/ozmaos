@@ -254,6 +254,7 @@ def compatibility_report(
         },
         "target_artifact_hash_policy": deployment["target_artifact_hash_policy"],
         "target_artifact_hashes": [],
+        "target_contracts": [],
         "native_windows_qualification": False,
         "production_authority_claim": False,
         "open_semantics": [
@@ -296,9 +297,27 @@ def main() -> int:
         metavar="PLATFORM=PATH",
         help="include exact executable-byte SHA-256 for one target (repeatable)",
     )
+    parser.add_argument(
+        "--omit-optional-capability",
+        action="append",
+        default=[],
+        metavar="PUBLIC_ID",
+        help="remove one optional public capability and its host mapping from the rendered runtime manifest",
+    )
     args = parser.parse_args()
     try:
         manifest, runtime, report = validate_and_render(args.sdk_root)
+        deployment = load_json(DEPLOYMENT_PATH)
+        for public_id in args.omit_optional_capability:
+            entry = next((item for item in manifest["capabilities"] if item["id"] == public_id), None)
+            if entry is None or entry["requirement"] != "optional":
+                raise ValueError(f"cannot omit a capability that is not declared optional: {public_id}")
+            host_id = deployment["ozmaos_runtime"]["capability_mappings"].get(public_id)
+            if not isinstance(host_id, str):
+                raise ValueError(f"no explicit OzmaOS capability mapping for {public_id}")
+            runtime["optional_capabilities"] = [
+                value for value in runtime["optional_capabilities"] if value != host_id
+            ]
         artifact_hashes = []
         for value in args.target_artifact:
             platform, separator, file_name = value.partition("=")
@@ -316,6 +335,14 @@ def main() -> int:
         if len({row["platform_id"] for row in artifact_hashes}) != len(artifact_hashes):
             raise ValueError("target executable digest was supplied more than once")
         report["target_artifact_hashes"] = sorted(artifact_hashes, key=lambda row: row["platform_id"])
+        normalized = {
+            "negotiated_capabilities": report["normalized_ozmaos_capabilities"],
+            "effective_settings_limits": report["settings_limits"],
+            "effective_logging_limits": report["ozmaos_runtime_limits"],
+        }
+        report["target_contracts"] = [
+            {**row, **normalized} for row in report["target_artifact_hashes"]
+        ]
         args.runtime_output.parent.mkdir(parents=True, exist_ok=True)
         # Keep the bytes used by host-side manifest digests stable across
         # Windows and Unix newline conventions and JSON object ordering.

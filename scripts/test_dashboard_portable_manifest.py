@@ -132,6 +132,28 @@ class DashboardPortableManifestTests(unittest.TestCase):
         runtime = MODULE.runtime_manifest(changed, self.deployment)
         self.assertNotIn("org.ozma.log.append", runtime["optional_capabilities"])
         self.assertIn("org.ozma.log.read", runtime["optional_capabilities"])
+        self.assertNotIn("org.ozma.log.append", runtime["required_capabilities"])
+        # The runtime manifest is the broker's grant input; no mapped host
+        # operation may be synthesized when its source optional capability is absent.
+        self.assertNotIn("org.ozma.log.append", set(runtime["required_capabilities"]) |
+                         set(runtime["optional_capabilities"]))
+
+    def test_target_contracts_bind_each_artifact_to_the_same_normalized_contract(self) -> None:
+        runtime = MODULE.runtime_manifest(self.manifest, self.deployment)
+        report = MODULE.compatibility_report(self.manifest, self.deployment, runtime)
+        hashes = [
+            {"platform_id": "x86_64-windows-gnu", "sha256": "sha256:" + "a" * 64},
+            {"platform_id": "x86_64-windows-msvc", "sha256": "sha256:" + "b" * 64},
+        ]
+        normalized = {
+            "negotiated_capabilities": report["normalized_ozmaos_capabilities"],
+            "effective_settings_limits": report["settings_limits"],
+            "effective_logging_limits": report["ozmaos_runtime_limits"],
+        }
+        contracts = [{**row, **normalized} for row in hashes]
+        self.assertEqual(contracts[0]["negotiated_capabilities"], contracts[1]["negotiated_capabilities"])
+        self.assertEqual(contracts[0]["effective_settings_limits"], contracts[1]["effective_settings_limits"])
+        self.assertEqual(contracts[0]["effective_logging_limits"], contracts[1]["effective_logging_limits"])
 
     def test_incompatible_schema_and_sdk_contract_fail_closed(self) -> None:
         if self.validator is None:

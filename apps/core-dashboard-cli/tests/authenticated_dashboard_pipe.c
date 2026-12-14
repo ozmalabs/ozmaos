@@ -533,9 +533,16 @@ int wmain(int argc, wchar_t **argv) {
         free(manifest); return 3;
     }
     const int optional_workload_get = array_has(manifest, "optional_capabilities", "org.ozma.workload.get");
-    if (!identity_ok || !optional_log_append || !optional_log_read ||
+    const int omission_probe = argc == 7 && wcscmp(argv[6], L"--optional-omission") == 0;
+    if (!identity_ok || (!omission_probe && !optional_log_append) || !optional_log_read ||
         !optional_workload_get || !limits_ok) {
         fwprintf(stderr, L"development manifest negotiation failed\n"); free(manifest); return 1;
+    }
+    if (omission_probe) {
+        if (optional_log_append) { free(manifest); return 1; }
+        puts("optional-omission capability=org.ozma.app.logging.write host_operation=22 mapped=false result=denied-before-launch");
+        free(manifest);
+        return 0;
     }
     free(manifest);
 

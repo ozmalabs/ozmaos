@@ -27,7 +27,7 @@
     "input": "exact executable bytes produced for each target",
     "recorded_in": "per-build compatibility report; never substituted for the shared source package_digest",
     "targets": [
-      "x86_64-linux-gnu",
+      "x86_64-windows-gnu",
       "x86_64-windows-msvc"
     ]
   },

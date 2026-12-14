@@ -44,10 +44,35 @@ def report() -> dict:
             "package_digest_scheme": "ozma-core-dashboard-source-v1",
             "package_digest_source_files": ["apps/core-dashboard-cli/dashboard.c"],
             "sdk_abi_input_sha256": "sha256:" + HASH,
-            "target_artifact_hashes": [{
-                "platform_id": "x86_64-windows-msvc",
-                "sha256": "sha256:" + HASH,
-            }],
+            "target_artifact_hashes": [
+                {"platform_id": "x86_64-windows-gnu", "sha256": "sha256:" + HASH},
+                {"platform_id": "x86_64-windows-msvc", "sha256": "sha256:" + HASH},
+            ],
+            "target_contracts": [
+                {
+                    "platform_id": target,
+                    "sha256": "sha256:" + HASH,
+                    "negotiated_capabilities": {
+                        "required": ["org.ozma.app.settings.private", "org.ozma.status.read"],
+                        "optional": ["org.ozma.log.append", "org.ozma.log.read", "org.ozma.workload.get"],
+                    },
+                    "effective_settings_limits": {
+                        "namespace": "org.ozma.core-dashboard-cli.private", "max_value_bytes": 4096,
+                    },
+                    "effective_logging_limits": {
+                        "max_log_record_bytes": 1024,
+                        "max_log_records_per_minute": 100,
+                        "max_log_bytes": 1024,
+                    },
+                }
+                for target in ("x86_64-windows-gnu", "x86_64-windows-msvc")
+            ],
+        },
+        "optional_capability_omission": {
+            "source_capability": "org.ozma.app.logging.write",
+            "host_operation": 22,
+            "mapping_present": False,
+            "result": "denied-before-launch",
         },
         "settings": {
             "result": "commit-reopen-and-exact-lost-reply-retry-passed",
@@ -194,7 +219,7 @@ class WindowsNativeReportTests(unittest.TestCase):
 
         value = report()
         value["capability_negotiation"]["target_artifact_hashes"] = []
-        with self.assertRaisesRegex(ValueError, "Windows executable digest"):
+        with self.assertRaisesRegex(ValueError, "Windows GNU and MSVC executable digests"):
             self.validate_report(value)
 
     def test_requires_general_instance_continuity_to_remain_open(self) -> None:

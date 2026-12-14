@@ -42,6 +42,7 @@ on:
 
 jobs:
   sdk-native-tests:
+    needs: dashboard-windows-cross-build
     strategy:
       fail-fast: false
       matrix:
@@ -63,6 +64,11 @@ jobs:
           repository: ozmalabs/ozma-sdk
           ref: 86be6a6230b714756cad06b2cd337ea3f339c535
           path: target/ozma-sdk
+      - uses: actions/download-artifact@v4
+        if: matrix.os == 'windows-latest'
+        with:
+          name: ozma-dashboard-windows-gnu-target
+          path: target/dashboard-windows-gnu
       - uses: actions/setup-python@v5
         if: matrix.os == 'windows-latest'
         with:
@@ -93,7 +99,7 @@ jobs:
           $Dashboard = Join-Path $env:GITHUB_WORKSPACE 'target/core-dashboard-cli/windows-msvc/ozma-dashboard.exe'
           $Runtime = Join-Path $env:RUNNER_TEMP 'ozmaos-dashboard-runtime-manifest.json'
           $Compatibility = Join-Path $env:RUNNER_TEMP 'ozmaos-dashboard-runtime-compatibility.json'
-          python scripts/dashboard_portable_manifest.py --sdk-root $env:OZMA_SDK_ROOT --runtime-output $Runtime --report-output $Compatibility
+          python scripts/dashboard_portable_manifest.py --sdk-root $env:OZMA_SDK_ROOT --runtime-output $Runtime --report-output $Compatibility --target-artifact "x86_64-windows-gnu=$env:GITHUB_WORKSPACE\target\dashboard-windows-gnu\ozma-dashboard.exe" --target-artifact "x86_64-windows-msvc=$Dashboard"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_ENV -Value "OZMA_DASHBOARD_PORTABLE_MANIFEST=$Manifest"
           Add-Content -Path $env:GITHUB_ENV -Value "OZMA_DASHBOARD_DEPLOYMENT_MANIFEST=$Deployment"
@@ -210,6 +216,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --yes gcc-mingw-w64-x86-64
       - name: Build Core Dashboard C ABI DLL and Windows client
         run: apps/core-dashboard-cli/build-windows.sh
+      - name: Upload Windows GNU Dashboard executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozma-dashboard-windows-gnu-target
+          path: target/core-dashboard-cli/windows/ozma-dashboard.exe
 
   core:
     runs-on: ubuntu-latest
