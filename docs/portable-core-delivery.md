@@ -1940,18 +1940,43 @@ broader provider matrix stays open and qualification remains `none`.
 
 Hosted run `49254217798` measured the 3A boot-count trial wrapper at 245 seconds,
 approximately four 60-second QEMU observation windows plus setup and checking.
-The joined 3B run did not complete with a timing result. The wrappers are being
-changed to stop each QEMU process after its expected guest marker, retaining the
-60-second per-boot deadline and a forced interruption after the durable trial
-marker. Local QEMU 8.2.2 TCG smoke runs passed both wrappers with the marker
-changes: the 3A report at `/tmp/ozmaos-bootcount-marker-check-c983640/bootcount-trial-report.json`
+The joined 3B run did not complete with a timing result. Commit `56e12b4` changes
+the wrappers to stop each QEMU process after its expected guest marker, retains
+the 60-second per-boot deadline, and forces interruption after the durable
+trial marker. Local QEMU 8.2.2 TCG smoke runs passed both wrappers: the 3A
+report at `/tmp/ozmaos-bootcount-marker-check-c983640/bootcount-trial-report.json`
 has SHA-256 `1a97171780e57e7fcf7c97898924e78d3896ce9d3457e79141ac6c1d9feba3e0`
 and passes `validate-qemu-bootcount-report.py --verify-files`; the 3B report at
 `/tmp/ozmaos-3b-joined-marker-check-c983640/3b-joined-settings-report.json`
 has SHA-256 `e9cc472adab86f12850ca2dc97a610757d934d4e745313a8d0ad0d66b6778868`
 and passes its strict validator. The reports identify HEAD `c983640`; the
 marker changes were uncommitted, so these are local smoke results rather than
-commit-bound hosted evidence. No runtime savings are claimed until both
-wrappers complete a fresh hosted rerun. The change preserves separate cold
-boots and carries the same mutable EFI variables, ESP, and state disk through
-each sequence.
+commit-bound hosted evidence. Hosted run `49259337073` on `56e12b4` passed both
+wrapper and report-validation steps. The 3A step took 57 seconds versus 245
+seconds in run `49254217798`, a measured 188-second (77%) reduction. Joined 3B
+took 92 seconds; no completed baseline is available for comparison. The CI
+artifacts `ozmaos-3a-qemu-trial-recovery-development-evidence` and
+`ozmaos-3b-joined-settings-fallback-development-evidence` retain the reports,
+logs and images. The 3A report SHA-256 is
+`31dd640980e4e2355a88f36f827b87677fb18e5b85f0781dbc92bca749f98be8`; local
+`validate-qemu-bootcount-report.py --verify-files` accepts it. The hosted QEMU
+was version 10.2.1 using TCG. This is one hosted comparison. The change
+preserves separate cold boots and carries the same mutable EFI variables, ESP,
+and state disk through each sequence.
+
+The local 2C.7 SCM increment exercises the durable workload Stop-reserve
+guarantee through the installed service after hard-crash recovery. With SCM
+stopped, the harness verifies the existing `lifecycle-ping` Submit receipt and
+record, then seeds structurally valid Submit receipt rows in the signed
+administrative session scope up to the 4,096 Submit-receipt cap. On restart,
+the service loads the seeded journal; the harness requires the hard-crash
+workload Get to remain Lost, exact Submit replay without launch, Stop to commit
+at the cap, exact Stop replay after another restart, and a new Submit to return
+typed `ResourceExhausted` without changing records or receipts while SCM stays
+Running. It removes only its synthetic seed rows while SCM is stopped so later
+lifecycle cases retain Submit capacity. The strict validator binds scope,
+counts, request IDs, original receipts, restart PIDs, service state and launch
+markers; mutation tests cover missing and altered evidence. The report mutation
+suite passes 75/75; Windows GNU harness compilation and preflight pass. Native execution
+of this increment is pending; qualification remains `none` and the broader
+provider matrix remains open.

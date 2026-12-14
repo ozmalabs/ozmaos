@@ -35,6 +35,7 @@ REQUIRED_CASES = {
     "workload_recovery_lost_stop",
     "restart_and_durable_replay",
     "crash_recovery",
+    "workload_stop_receipt_capacity",
     "durable_receipts_after_hard_crash",
     "ace_journal_crash_recovery",
     "service_stop_workload_drain",
@@ -962,9 +963,11 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         raise ValueError("Dashboard process identity executable digest does not match staged executable")
     if admin_identity.get("app_id") != "org.ozma.scm-test" or not all(
         isinstance(admin_identity.get(field), str) and admin_identity[field]
-        for field in ("app_instance", "session")
+        for field in ("app_instance", "session", "owner")
     ):
         raise ValueError("administrative test session must retain its explicit SCM identity")
+    if admin_identity.get("owner") != "windows-scm-integration-owner":
+        raise ValueError("administrative session must retain its signed workload receipt owner")
     if value["app_instance"] != f"dashboard-scm-{dashboard_identity['pid']}" or value["session"] != f"dashboard-scm-session-{dashboard_identity['pid']}":
         raise ValueError("Dashboard app/session binding must be derived from its child process identity")
     if value["owner"] != f"dashboard-scm-owner-{dashboard_identity['pid']}":
@@ -1091,6 +1094,178 @@ def validate_status_read_unavailable_source(value: Any, dashboard_session: Any) 
         raise ValueError("status_read_unavailable_source grant and operation evidence must be booleans")
     if dashboard_session.get("calls", {}).get("status_read") != "passed":
         raise ValueError("status_read_unavailable_source must retain the positive Dashboard StatusRead case")
+
+
+def _workload_request_id(operation: str, payload: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps((operation, payload), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+
+def validate_workload_stop_receipt_capacity(
+    value: Any,
+    dashboard_session: Any,
+    crash_recovery: Any,
+    launch_artifact_sha256: str,
+) -> None:
+    """Require SCM-level proof that Stop retains reserved receipt space at Submit capacity."""
+    expected_keys = {
+        "status", "receipt_capacity", "seed_scope", "seed_operation", "seed_rows_validated",
+        "seed_receipt_prefix", "service_pid_terminated", "service_pid_after_crash_recovery",
+        "service_pid_after_stop_replay", "service_pid_after_seed_cleanup", "receipt_count_before_seed",
+        "seed_receipts_added", "receipt_count_at_submit_capacity", "record_count_before_seed",
+        "record_count_at_submit_capacity", "store_revision_before_seed", "preserved_lifecycle_ping",
+        "hard_crash_submit_replay", "resume_markers_before_replay", "resume_markers_after_replay",
+        "stop_request_id", "stop_at_capacity", "receipt_count_after_stop", "stop_replay_after_restart",
+        "receipt_count_after_stop_replay", "record_after_stop", "stop_replay_exact",
+        "stop_replay_preserved_state", "resume_markers_after_stop_replay", "service_running_after_stop",
+        "service_running_after_stop_replay", "overflow_request_id", "overflow_fault",
+        "overflow_record_present", "overflow_receipt_present", "receipt_count_after_overflow",
+        "record_count_after_overflow", "resume_markers_after_overflow", "service_running_after_overflow",
+        "receipt_seed_rows_removed_after_case", "receipt_count_after_seed_cleanup",
+        "record_count_after_seed_cleanup",
+    }
+    if not isinstance(value, dict) or value.keys() != expected_keys or value.get("status") != "passed":
+        raise ValueError("workload_stop_receipt_capacity must include its exact passed evidence shape")
+    admin = dashboard_session.get("administrative_identity") if isinstance(dashboard_session, dict) else None
+    if not isinstance(admin, dict):
+        raise ValueError("workload_stop_receipt_capacity requires the signed administrative session scope")
+    expected_scope = {
+        "owner": admin.get("owner"),
+        "app_instance": admin.get("app_instance"),
+        "session": admin.get("session"),
+    }
+    ping = value.get("preserved_lifecycle_ping")
+    ping_receipt = ping.get("receipt") if isinstance(ping, dict) else None
+    ping_record = ping.get("record_after_crash") if isinstance(ping, dict) else None
+    ping_replay = ping.get("exact_replay") if isinstance(ping, dict) else None
+    hard = value.get("hard_crash_submit_replay")
+    hard_get = hard.get("get_after_restart") if isinstance(hard, dict) else None
+    hard_replay = hard.get("exact_replay") if isinstance(hard, dict) else None
+    stop = value.get("stop_at_capacity")
+    stop_replay = value.get("stop_replay_after_restart")
+    overflow_id = _workload_request_id("workload_submit", {
+        "workload_id": "lifecycle-stop-cap-overflow",
+        "expected_store_revision": 6,
+        "backend": "native_process",
+        "artifact_digest": launch_artifact_sha256,
+    })
+    expected_ping_id = _workload_request_id("workload_submit", {
+        "workload_id": "lifecycle-ping",
+        "expected_store_revision": 0,
+        "backend": "native_process",
+        "artifact_digest": launch_artifact_sha256,
+    })
+    expected_hard_submit_id = _workload_request_id("workload_submit", {
+        "workload_id": "lifecycle-hard-crash",
+        "expected_store_revision": 4,
+        "backend": "native_process",
+        "artifact_digest": launch_artifact_sha256,
+    })
+    expected_stop_id = _workload_request_id("workload_stop", {
+        "workload_id": "lifecycle-hard-crash",
+        "expected_workload_revision": 1,
+    })
+    before = value.get("receipt_count_before_seed")
+    added = value.get("seed_receipts_added")
+    record_count = value.get("record_count_before_seed")
+    seed_store = value.get("store_revision_before_seed")
+    pids = [
+        value.get("service_pid_terminated"),
+        value.get("service_pid_after_crash_recovery"),
+        value.get("service_pid_after_stop_replay"),
+        value.get("service_pid_after_seed_cleanup"),
+    ]
+    receipt_counts = [
+        value.get("receipt_count_at_submit_capacity"),
+        value.get("receipt_count_after_stop"),
+        value.get("receipt_count_after_stop_replay"),
+        value.get("receipt_count_after_overflow"),
+    ]
+    if (
+        value.get("receipt_capacity") != 4096
+        or value.get("seed_scope") != expected_scope
+        or value.get("seed_operation") != "submit"
+        or value.get("seed_rows_validated") is not True
+        or value.get("seed_receipt_prefix") != "scm-stop-reserve-seed-"
+        or type(before) is not int or not 1 <= before < 4096
+        or type(added) is not int or added != 4096 - before
+        or receipt_counts != [4096, 4097, 4097, 4097]
+        or type(record_count) is not int or record_count <= 0
+        or value.get("record_count_at_submit_capacity") != record_count
+        or value.get("record_count_after_overflow") != record_count
+        or value.get("record_count_after_seed_cleanup") != record_count
+        or type(seed_store) is not int or seed_store != 5
+        or value.get("receipt_seed_rows_removed_after_case") != added
+        or value.get("receipt_count_after_seed_cleanup") != before + 1
+        or any(type(pid) is not int or pid <= 0 for pid in pids)
+        or any(left == right for left, right in zip(pids, pids[1:]))
+        or type(value.get("resume_markers_before_replay")) is not int
+        or value.get("resume_markers_before_replay") <= 0
+        or type(value.get("resume_markers_after_replay")) is not int
+        or value.get("resume_markers_after_replay") != value.get("resume_markers_before_replay")
+        or type(value.get("resume_markers_after_stop_replay")) is not int
+        or value.get("resume_markers_after_stop_replay") != value.get("resume_markers_before_replay")
+        or type(value.get("resume_markers_after_overflow")) is not int
+        or value.get("resume_markers_after_overflow") != value.get("resume_markers_before_replay")
+        or value.get("service_running_after_stop") is not True
+        or value.get("service_running_after_stop_replay") is not True
+        or value.get("service_running_after_overflow") is not True
+        or not isinstance(crash_recovery, dict)
+        or value.get("service_pid_terminated") != crash_recovery.get("pid_terminated")
+        or value.get("service_pid_after_crash_recovery") != crash_recovery.get("pid_after")
+        or not isinstance(ping, dict)
+        or ping.keys() != {"workload_id", "receipt", "replay_request_id", "record_after_crash", "exact_replay", "replay_did_not_launch"}
+        or ping.get("workload_id") != "lifecycle-ping"
+        or ping.get("replay_request_id") != expected_ping_id
+        or not isinstance(ping_receipt, dict)
+        or ping_receipt.keys() != {"request_id", "operation", "store_revision", "workload_revision", "request_hash_sha256"}
+        or ping_receipt.get("request_id") != expected_ping_id
+        or ping.get("replay_request_id") != ping_receipt.get("request_id")
+        or ping_receipt.get("operation") != "submit"
+        or ping_receipt.get("store_revision") != 1
+        or ping_receipt.get("workload_revision") != 1
+        or not isinstance(ping_receipt.get("request_hash_sha256"), str)
+        or not SHA256_RE.fullmatch(ping_receipt["request_hash_sha256"])
+        or ping_record != {"desired": "stopped", "observed": "stopped", "workload_revision": 2}
+        or not isinstance(ping_replay, dict)
+        or ping_replay.get("replayed") is not True
+        or ping_replay.get("store_revision") != 1
+        or ping_replay.get("workload_revision") != 1
+        or ping.get("replay_did_not_launch") is not True
+        or not isinstance(hard, dict)
+        or hard.keys() != {"workload_id", "replay_request_id", "get_after_restart", "exact_replay", "replay_did_not_launch"}
+        or hard.get("workload_id") != "lifecycle-hard-crash"
+        or hard.get("replay_request_id") != expected_hard_submit_id
+        or hard_get != {"desired": "running", "observed": "lost"}
+        or not isinstance(hard_replay, dict)
+        or hard_replay.get("replayed") is not True
+        or hard_replay.get("store_revision") != 5
+        or hard_replay.get("workload_revision") != 1
+        or hard.get("replay_did_not_launch") is not True
+        or crash_recovery.get("recovered_observation") != "lost"
+        or crash_recovery.get("exact_submit_replay_did_not_relaunch") is not True
+        or not isinstance(value.get("stop_request_id"), str)
+        or value.get("stop_request_id") != expected_stop_id
+        or not isinstance(stop, dict)
+        or stop.keys() != {"disposition", "execution", "store_revision", "workload_revision", "replayed"}
+        or stop.get("disposition") != "desired_committed"
+        or stop.get("execution") != "pending"
+        or stop.get("store_revision") != 6
+        or stop.get("workload_revision") != 2
+        or stop.get("replayed") is not False
+        or not isinstance(stop_replay, dict)
+        or stop_replay != {**stop, "replayed": True}
+        or value.get("record_after_stop") != {"desired": "stopped", "observed": "stopped", "workload_revision": 2}
+        or value.get("stop_replay_exact") is not True
+        or value.get("stop_replay_preserved_state") is not True
+        or not isinstance(value.get("overflow_request_id"), str)
+        or value.get("overflow_request_id") != overflow_id
+        or value.get("overflow_fault") != "resource_exhausted"
+        or value.get("overflow_record_present") is not False
+        or value.get("overflow_receipt_present") is not False
+    ):
+        raise ValueError("workload_stop_receipt_capacity must prove Stop reserve, exact replay, bounded state, and a non-mutating Submit denial after hard-crash recovery")
 
 
 def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_root: str) -> None:
@@ -1617,6 +1792,12 @@ def validate(report: Any) -> None:
         or any(not isinstance(line, str) for line in startup_trace)
     ):
         raise ValueError("crash_recovery must prove the root and descendant survived service termination and were drained before ACE pruning")
+    validate_workload_stop_receipt_capacity(
+        cases["workload_stop_receipt_capacity"],
+        cases["dashboard_service_session"],
+        hard_crash,
+        report["launch_artifact_sha256"],
+    )
     crash_receipts = cases["durable_receipts_after_hard_crash"]
     settings_receipt = crash_receipts.get("settings") if isinstance(crash_receipts, dict) else None
     ozmafs_receipt = crash_receipts.get("ozmafs") if isinstance(crash_receipts, dict) else None

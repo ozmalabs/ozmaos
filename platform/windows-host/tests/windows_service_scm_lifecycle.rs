@@ -1,4 +1,5 @@
 #![cfg(windows)]
+#![recursion_limit = "256"]
 
 //! Opt-in native SCM integration test. It installs only a uniquely named
 //! virtual-account service under a private SYSTEM-owned fixture directory.
@@ -51,6 +52,7 @@ const JOB_KEEPER_BINARY: &str = env!("CARGO_BIN_EXE_ozmaos-windows-job-keeper");
 const WORKLOAD_FIXTURE_SOURCE: &str = include_str!("fixtures/windows_workload_fixture.c");
 const LEGACY_LOG_RECEIPT_CAP: i64 = 4096;
 const SETTINGS_RECEIPT_CAPACITY: u64 = 4096;
+const WORKLOAD_RECEIPT_CAPACITY: u64 = 4096;
 const SCM_FILE_ENTRY_OWNER: &str = "windows-scm-integration-owner";
 const SCM_FILE_ENTRY_A_PATH: &str = "/scm/a";
 const SCM_FILE_ENTRY_B_PATH: &str = "/scm/b";
@@ -446,6 +448,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "workload_resource_limits",
         "restart_and_durable_replay",
         "crash_recovery",
+        "workload_stop_receipt_capacity",
         "ace_journal_crash_recovery",
         "stop",
         "remove",
@@ -587,6 +590,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "app_id":"org.ozma.scm-test",
                     "app_instance":"windows-scm-integration-instance",
                     "session":"windows-scm-integration-session",
+                    "owner":"windows-scm-integration-owner",
                     "granted_capabilities":[
                         "org.ozma.app.settings.private","org.ozma.fs.read","org.ozma.fs.write",
                         "org.ozma.workload.submit","org.ozma.workload.get","org.ozma.workload.stop",
@@ -2639,6 +2643,34 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         wait_stopped(&fixture.service_name, Duration::from_secs(15))?;
         require_process_alive_after_service_termination(root_process.0, "workload root")?;
         require_process_alive_after_service_termination(child_process.0, "workload descendant")?;
+        set_stage(&mut evidence, "workload_stop_receipt_capacity_seed");
+        let admin_catalog: ScmSignedCatalogEnvelope = serde_json::from_slice(
+            &fixture
+                .dashboard_service_session
+                .as_ref()
+                .ok_or("Dashboard fixture is missing")?
+                .original_catalog,
+        )
+        .map_err(|error| {
+            format!("parse signed caller scope for workload receipt seeding: {error}")
+        })?;
+        let admin_scope = &admin_catalog
+            .payload
+            .entries
+            .first()
+            .ok_or("signed administrative catalog entry is missing")?
+            .context;
+        let lifecycle_ping_request_id = request_id_for("workload_submit", &submit_payload)?;
+        let workload_database = fixture.root.join("state/workload.sqlite");
+        let workload_capacity_seed = seed_workload_receipts_to_capacity(
+            &workload_database,
+            &admin_scope.owner,
+            &admin_scope.app_instance,
+            &admin_scope.session,
+            "lifecycle-ping",
+            &fixture.artifact_sha256,
+            &lifecycle_ping_request_id,
+        )?;
         run_service_cli(fixture, "start")?;
         let recovered_pid = wait_running(
             &fixture.service_name,
@@ -2830,10 +2862,15 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "hard-crashed Submit replay relaunched the workload: {crash_after_replay}"
             ));
         }
+        let crash_stop_payload = json!({
+            "workload_id":"lifecycle-hard-crash",
+            "expected_workload_revision":1
+        });
+        let crash_stop_request_id = request_id_for("workload_stop", &crash_stop_payload)?;
         let crash_stop = pipe_request(
             &fixture.pipe_name,
             "workload_stop",
-            json!({"workload_id":"lifecycle-hard-crash","expected_workload_revision":1}),
+            crash_stop_payload.clone(),
         )?;
         if crash_stop["store_revision"] != 6 || crash_stop["workload_revision"] != 2 {
             return Err(format!(
@@ -2861,6 +2898,274 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "recovered_observation":"lost",
                 "exact_submit_replay_did_not_relaunch":true,
                 "startup_trace":startup_trace.lines().filter(|line| line.starts_with("startup:workload-job:") || line.starts_with("startup:workload-jobs:") || line.starts_with("startup:window-station:ace-journal=")).collect::<Vec<_>>()
+            }),
+        );
+
+        set_stage(
+            &mut evidence,
+            "workload_stop_receipt_capacity_ping_submit_replay",
+        );
+        let ping_state_after_crash = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-ping"}),
+        )?;
+        if ping_state_after_crash["desired"]["phase"] != "stopped"
+            || ping_state_after_crash["desired"]["revision"] != 2
+            || ping_state_after_crash["observed"]["phase"] != "stopped"
+        {
+            return Err(format!("lifecycle-ping record did not survive hard-crash recovery in its stopped state: {ping_state_after_crash}"));
+        }
+        let submit_trace_path = fixture.root.join("state/workload.submit-trace");
+        let resume_count_before_replay =
+            count_trace_marker(&submit_trace_path, "submit:process:resume:ready")?;
+        let ping_submit_replay = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            submit_payload.clone(),
+        )?;
+        let mut expected_ping_replay = submitted.clone();
+        expected_ping_replay["replayed"] = json!(true);
+        if ping_submit_replay != expected_ping_replay {
+            return Err(format!("lifecycle-ping Submit receipt changed after receipt seeding and hard-crash recovery: original={submitted}; replay={ping_submit_replay}"));
+        }
+        let ping_state_after_replay = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-ping"}),
+        )?;
+        let resume_count_after_replay =
+            count_trace_marker(&submit_trace_path, "submit:process:resume:ready")?;
+        if ping_state_after_replay["desired"]["phase"] != "stopped"
+            || ping_state_after_replay["observed"]["phase"] != "stopped"
+            || resume_count_after_replay != resume_count_before_replay
+        {
+            return Err(format!("lifecycle-ping Submit replay changed its stopped record or launched a process: get={ping_state_after_replay}; resume markers={resume_count_before_replay}->{resume_count_after_replay}"));
+        }
+
+        set_stage(&mut evidence, "workload_stop_receipt_capacity_stop_at_cap");
+        let crash_stopped = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-hard-crash"}),
+        )?;
+        if crash_stopped["desired"]["phase"] != "stopped"
+            || crash_stopped["desired"]["revision"] != 2
+            || crash_stopped["observed"]["phase"] != "stopped"
+        {
+            return Err(format!("hard-crash workload Stop did not persist stopped state at full Submit receipt capacity: {crash_stopped}"));
+        }
+        let snapshot_after_stop = query_workload_capacity_snapshot(
+            &workload_database,
+            &admin_scope.owner,
+            &admin_scope.app_instance,
+            &admin_scope.session,
+            "lifecycle-hard-crash",
+            &request_id_for("workload_submit", &crash_submit_payload)?,
+            &crash_stop_request_id,
+            "",
+        )?;
+        if snapshot_after_stop.receipt_count != WORKLOAD_RECEIPT_CAPACITY + 1
+            || snapshot_after_stop.record_count != workload_capacity_seed.record_count_before
+            || snapshot_after_stop.store_revision != 6
+            || snapshot_after_stop
+                .target_record
+                .as_ref()
+                .map(|record| record.3)
+                != Some(2)
+            || snapshot_after_stop.original_receipt.is_none()
+            || snapshot_after_stop.stop_receipt.is_none()
+        {
+            return Err(format!(
+                "workload Stop-at-cap durable state is wrong: {snapshot_after_stop:?}"
+            ));
+        }
+        let stop_status = query_status(&fixture.service_name)
+            .map_err(|error| format!("query service after Stop at receipt capacity: {error}"))?;
+        if stop_status.current_state != ServiceState::Running
+            || stop_status.process_id != Some(recovered_pid)
+        {
+            return Err(format!(
+                "service was not Running after Stop at receipt capacity: {stop_status:?}"
+            ));
+        }
+
+        set_stage(
+            &mut evidence,
+            "workload_stop_receipt_capacity_restart_and_exact_replay",
+        );
+        run_service_cli(fixture, "restart")?;
+        let stop_replay_pid = wait_running(
+            &fixture.service_name,
+            Some(recovered_pid),
+            Duration::from_secs(45),
+        )?;
+        let crash_stop_replay = pipe_request(
+            &fixture.pipe_name,
+            "workload_stop",
+            crash_stop_payload.clone(),
+        )?;
+        let mut expected_stop_replay = crash_stop.clone();
+        expected_stop_replay["replayed"] = json!(true);
+        if crash_stop_replay != expected_stop_replay {
+            return Err(format!("hard-crash workload Stop replay changed its durable receipt: original={crash_stop}; replay={crash_stop_replay}"));
+        }
+        let crash_stopped_after_replay = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-hard-crash"}),
+        )?;
+        let snapshot_after_stop_replay = query_workload_capacity_snapshot(
+            &workload_database,
+            &admin_scope.owner,
+            &admin_scope.app_instance,
+            &admin_scope.session,
+            "lifecycle-hard-crash",
+            &request_id_for("workload_submit", &crash_submit_payload)?,
+            &crash_stop_request_id,
+            "",
+        )?;
+        let resume_count_after_stop_replay =
+            count_trace_marker(&submit_trace_path, "submit:process:resume:ready")?;
+        let replay_status = query_status(&fixture.service_name)
+            .map_err(|error| format!("query service after Stop replay: {error}"))?;
+        if crash_stopped_after_replay["desired"]["phase"] != "stopped"
+            || crash_stopped_after_replay["observed"]["phase"] != "stopped"
+            || snapshot_after_stop_replay != snapshot_after_stop
+            || resume_count_after_stop_replay != resume_count_before_replay
+            || replay_status.current_state != ServiceState::Running
+            || replay_status.process_id != Some(stop_replay_pid)
+        {
+            return Err(format!("Stop replay changed durable state, relaunched a workload, or lost service readiness: get={crash_stopped_after_replay}; state={snapshot_after_stop_replay:?}; service={replay_status:?}"));
+        }
+
+        set_stage(
+            &mut evidence,
+            "workload_stop_receipt_capacity_new_submit_denial",
+        );
+        let overflow_payload = json!({
+            "workload_id":"lifecycle-stop-cap-overflow",
+            "expected_store_revision":6,
+            "backend":"native_process",
+            "artifact_digest":fixture.artifact_sha256
+        });
+        let overflow_request_id = request_id_for("workload_submit", &overflow_payload)?;
+        let overflow_error = pipe_request(&fixture.pipe_name, "workload_submit", overflow_payload)
+            .expect_err("new Submit must be denied at the ordinary workload receipt cap");
+        if !overflow_error.contains(r#"{"Err":"resource_exhausted"}"#) {
+            return Err(format!("new Submit at workload receipt capacity returned the wrong fault: {overflow_error}"));
+        }
+        let snapshot_after_overflow = query_workload_capacity_snapshot(
+            &workload_database,
+            &admin_scope.owner,
+            &admin_scope.app_instance,
+            &admin_scope.session,
+            "lifecycle-hard-crash",
+            &request_id_for("workload_submit", &crash_submit_payload)?,
+            &crash_stop_request_id,
+            &overflow_request_id,
+        )?;
+        let overflow_status = query_status(&fixture.service_name)
+            .map_err(|error| format!("query service after workload receipt-cap denial: {error}"))?;
+        let resume_count_after_overflow =
+            count_trace_marker(&submit_trace_path, "submit:process:resume:ready")?;
+        if snapshot_after_overflow != snapshot_after_stop_replay
+            || snapshot_after_overflow.overflow_record_present
+            || snapshot_after_overflow.overflow_receipt_present
+            || overflow_status.current_state != ServiceState::Running
+            || overflow_status.process_id != Some(stop_replay_pid)
+            || resume_count_after_overflow != resume_count_before_replay
+        {
+            return Err(format!("resource-exhausted Submit changed records/receipts, launched a process, or stopped SCM: state={snapshot_after_overflow:?}; service={overflow_status:?}; resume markers={resume_count_before_replay}->{resume_count_after_overflow}"));
+        }
+
+        // Remove only the synthetic same-scope seed rows so later lifecycle
+        // Submit cases continue to exercise a non-full receipt table.
+        run_service_cli(fixture, "stop")?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+        let seeded_rows_removed = remove_workload_receipt_seeds(
+            &workload_database,
+            &admin_scope.owner,
+            &admin_scope.app_instance,
+            &admin_scope.session,
+        )?;
+        let cleaned_capacity_state = query_workload_capacity_snapshot(
+            &workload_database,
+            &admin_scope.owner,
+            &admin_scope.app_instance,
+            &admin_scope.session,
+            "lifecycle-hard-crash",
+            &request_id_for("workload_submit", &crash_submit_payload)?,
+            &crash_stop_request_id,
+            &overflow_request_id,
+        )?;
+        if seeded_rows_removed != workload_capacity_seed.receipt_count_added
+            || cleaned_capacity_state.receipt_count
+                != workload_capacity_seed.receipt_count_before + 1
+            || cleaned_capacity_state.store_revision != 6
+            || cleaned_capacity_state
+                .target_record
+                .as_ref()
+                .map(|record| record.3)
+                != Some(2)
+            || cleaned_capacity_state.original_receipt.is_none()
+            || cleaned_capacity_state.stop_receipt.is_none()
+            || cleaned_capacity_state.overflow_record_present
+            || cleaned_capacity_state.overflow_receipt_present
+        {
+            return Err(format!("temporary workload receipt seeds were not removed cleanly: removed={seeded_rows_removed}; state={cleaned_capacity_state:?}"));
+        }
+        run_service_cli(fixture, "start")?;
+        let service_after_seed_cleanup = wait_running(
+            &fixture.service_name,
+            Some(stop_replay_pid),
+            Duration::from_secs(45),
+        )?;
+        evidence.cases.insert(
+            "workload_stop_receipt_capacity".into(),
+            json!({
+                "status":"passed",
+                "receipt_capacity":WORKLOAD_RECEIPT_CAPACITY,
+                "seed_scope":{"owner":admin_scope.owner,"app_instance":admin_scope.app_instance,"session":admin_scope.session},
+                "seed_operation":"submit",
+                "seed_rows_validated":true,
+                "seed_receipt_prefix":WORKLOAD_RECEIPT_SEED_PREFIX,
+                "service_pid_terminated":terminated_pid,
+                "service_pid_after_crash_recovery":recovered_pid,
+                "service_pid_after_stop_replay":stop_replay_pid,
+                "service_pid_after_seed_cleanup":service_after_seed_cleanup,
+                "receipt_count_before_seed":workload_capacity_seed.receipt_count_before,
+                "seed_receipts_added":workload_capacity_seed.receipt_count_added,
+                "receipt_count_at_submit_capacity":workload_capacity_seed.receipt_count_at_capacity,
+                "record_count_before_seed":workload_capacity_seed.record_count_before,
+                "record_count_at_submit_capacity":snapshot_after_stop.record_count,
+                "store_revision_before_seed":workload_capacity_seed.store_revision,
+                "preserved_lifecycle_ping":{"workload_id":"lifecycle-ping","request_id":lifecycle_ping_request_id,"replay_request_id":request_id_for("workload_submit", &submit_payload)?,"operation":"submit","store_revision":workload_capacity_seed.original_submit_store_revision,"workload_revision":workload_capacity_seed.original_submit_workload_revision,"request_hash_sha256":workload_capacity_seed.original_submit_hash_sha256,"record_after_crash":{"desired":"stopped","observed":"stopped","workload_revision":2},"exact_replay":ping_submit_replay,"replay_did_not_launch":true},
+                "hard_crash_submit_replay":{"workload_id":"lifecycle-hard-crash","replay_request_id":request_id_for("workload_submit", &crash_submit_payload)?,"get_after_restart":{"desired":"running","observed":"lost"},"exact_replay":crash_replay,"replay_did_not_launch":true},
+                "resume_markers_before_replay":resume_count_before_replay,
+                "resume_markers_after_replay":resume_count_after_replay,
+                "stop_request_id":crash_stop_request_id,
+                "stop_at_capacity":crash_stop,
+                "receipt_count_after_stop":snapshot_after_stop.receipt_count,
+                "stop_replay_after_restart":crash_stop_replay,
+                "receipt_count_after_stop_replay":snapshot_after_stop_replay.receipt_count,
+                "record_after_stop":{"desired":"stopped","observed":"stopped","workload_revision":2},
+                "stop_replay_exact":true,
+                "stop_replay_preserved_state":true,
+                "resume_markers_after_stop_replay":resume_count_after_stop_replay,
+                "service_running_after_stop":true,
+                "service_running_after_stop_replay":true,
+                "overflow_request_id":overflow_request_id,
+                "overflow_fault":"resource_exhausted",
+                "overflow_record_present":snapshot_after_overflow.overflow_record_present,
+                "overflow_receipt_present":snapshot_after_overflow.overflow_receipt_present,
+                "receipt_count_after_overflow":snapshot_after_overflow.receipt_count,
+                "record_count_after_overflow":snapshot_after_overflow.record_count,
+                "resume_markers_after_overflow":resume_count_after_overflow,
+                "service_running_after_overflow":true,
+                "receipt_seed_rows_removed_after_case":seeded_rows_removed,
+                "receipt_count_after_seed_cleanup":cleaned_capacity_state.receipt_count,
+                "record_count_after_seed_cleanup":cleaned_capacity_state.record_count
             }),
         );
 
@@ -5339,6 +5644,267 @@ struct SettingsReceiptCapacitySeed {
     receipt_count_added: u64,
     receipt_count_at_capacity: u64,
     pid_before_seed: u32,
+}
+
+#[derive(Debug)]
+struct WorkloadReceiptCapacitySeed {
+    receipt_count_before: u64,
+    receipt_count_added: u64,
+    receipt_count_at_capacity: u64,
+    record_count_before: u64,
+    store_revision: u64,
+    original_submit_store_revision: u64,
+    original_submit_workload_revision: u64,
+    original_submit_hash_sha256: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WorkloadReceiptCapacitySnapshot {
+    store_revision: u64,
+    record_count: u64,
+    receipt_count: u64,
+    target_record: Option<(String, String, String, u64, String, String)>,
+    original_receipt: Option<(String, Vec<u8>, u64, u64)>,
+    stop_receipt: Option<(String, Vec<u8>, u64, u64)>,
+    overflow_record_present: bool,
+    overflow_receipt_present: bool,
+}
+
+const WORKLOAD_RECEIPT_SEED_PREFIX: &str = "scm-stop-reserve-seed-";
+
+fn seed_workload_receipts_to_capacity(
+    database: &Path,
+    owner: &str,
+    app_instance: &str,
+    session: &str,
+    workload_id: &str,
+    artifact_digest: &str,
+    original_submit_request_id: &str,
+) -> Result<WorkloadReceiptCapacitySeed, String> {
+    let mut connection = Connection::open(database)
+        .map_err(|error| format!("open workload journal while SCM is stopped: {error}"))?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin stopped-service workload receipt seed: {error}"))?;
+    let integrity: String = transaction
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| format!("check workload journal before receipt seed: {error}"))?;
+    if integrity != "ok" {
+        return Err(format!(
+            "workload journal integrity failed before receipt seed: {integrity}"
+        ));
+    }
+    let (store_revision, record_count, receipt_count): (i64, i64, i64) = transaction
+        .query_row(
+            "SELECT store_revision, (SELECT count(*) FROM workload_records), (SELECT count(*) FROM workload_receipts) FROM workload_meta WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| format!("read workload journal head before receipt seed: {error}"))?;
+    if store_revision <= 0
+        || record_count < 0
+        || receipt_count < 0
+        || receipt_count as u64 >= WORKLOAD_RECEIPT_CAPACITY
+    {
+        return Err(format!("workload receipt table is not seedable: store_revision={store_revision}, records={record_count}, receipts={receipt_count}"));
+    }
+    let target_record: Option<(String, String, String, i64, String, String, String)> = transaction
+        .query_row(
+            "SELECT owner,app_instance,session_id,workload_revision,desired_phase,observation,artifact_digest FROM workload_records WHERE workload_id=?1",
+            [workload_id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)),
+        )
+        .optional()
+        .map_err(|error| format!("read lifecycle-ping record before receipt seed: {error}"))?;
+    let expected_record = (
+        owner.to_owned(),
+        app_instance.to_owned(),
+        session.to_owned(),
+        2,
+        "stopped".to_owned(),
+        "stopped".to_owned(),
+        artifact_digest.to_owned(),
+    );
+    if target_record.as_ref() != Some(&expected_record) {
+        return Err(format!(
+            "committed lifecycle-ping record changed before cap seed: {target_record:?}"
+        ));
+    }
+    let original_receipt: Option<(String, Vec<u8>, i64, i64)> = transaction
+        .query_row(
+            "SELECT operation,request_hash,store_revision,workload_revision FROM workload_receipts WHERE owner=?1 AND app_instance=?2 AND session_id=?3 AND request_id=?4",
+            params![owner, app_instance, session, original_submit_request_id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )
+        .optional()
+        .map_err(|error| format!("read original lifecycle-ping Submit receipt before seed: {error}"))?;
+    let (original_operation, original_hash, original_store, original_workload) =
+        original_receipt
+            .ok_or("committed lifecycle-ping Submit receipt is missing before cap seed")?;
+    if original_operation != "submit"
+        || original_hash.len() != 32
+        || original_store != 1
+        || original_workload != 1
+    {
+        return Err(format!("original lifecycle-ping Submit receipt has unexpected contents: operation={original_operation}, hash_len={}, store={original_store}, workload={original_workload}", original_hash.len()));
+    }
+
+    let mut receipt_count_added = 0_u64;
+    let missing = WORKLOAD_RECEIPT_CAPACITY - receipt_count as u64;
+    for index in 0..missing {
+        let request_id = format!("{WORKLOAD_RECEIPT_SEED_PREFIX}{index:04}");
+        let seed_material =
+            format!("ozmaos-scm-workload-stop-reserve-v1:{owner}:{app_instance}:{session}:{index}");
+        let hash = Sha256::digest(seed_material.as_bytes());
+        let inserted = transaction
+            .execute(
+                "INSERT INTO workload_receipts(owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision) VALUES(?1,?2,?3,?4,'submit',?5,?6,1)",
+                params![owner, app_instance, session, request_id, hash.as_slice(), store_revision],
+            )
+            .map_err(|error| format!("insert same-scope workload receipt seed row: {error}"))?;
+        receipt_count_added += inserted as u64;
+    }
+    let receipt_count_at_capacity: i64 = transaction
+        .query_row("SELECT count(*) FROM workload_receipts", [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| format!("count workload receipts after seed: {error}"))?;
+    let record_count_after: i64 = transaction
+        .query_row("SELECT count(*) FROM workload_records", [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| format!("count workload records after seed: {error}"))?;
+    let original_after: (String, Vec<u8>, i64, i64) = transaction
+        .query_row(
+            "SELECT operation,request_hash,store_revision,workload_revision FROM workload_receipts WHERE owner=?1 AND app_instance=?2 AND session_id=?3 AND request_id=?4",
+            params![owner, app_instance, session, original_submit_request_id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )
+        .map_err(|error| format!("verify original Submit receipt after cap seed: {error}"))?;
+    if receipt_count_at_capacity != WORKLOAD_RECEIPT_CAPACITY as i64
+        || receipt_count_added != missing
+        || record_count_after != record_count
+        || original_after
+            != (
+                original_operation,
+                original_hash.clone(),
+                original_store,
+                original_workload,
+            )
+    {
+        return Err(format!("workload cap seed failed its preservation checks: receipts={receipt_count_at_capacity}, added={receipt_count_added}, records={record_count}->{record_count_after}"));
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("commit workload receipt cap seed: {error}"))?;
+    drop(connection);
+    Ok(WorkloadReceiptCapacitySeed {
+        receipt_count_before: receipt_count as u64,
+        receipt_count_added,
+        receipt_count_at_capacity: receipt_count_at_capacity as u64,
+        record_count_before: record_count as u64,
+        store_revision: store_revision as u64,
+        original_submit_store_revision: original_store as u64,
+        original_submit_workload_revision: original_workload as u64,
+        original_submit_hash_sha256: hex(&original_hash),
+    })
+}
+
+fn query_workload_capacity_snapshot(
+    database: &Path,
+    owner: &str,
+    app_instance: &str,
+    session: &str,
+    workload_id: &str,
+    original_submit_request_id: &str,
+    stop_request_id: &str,
+    overflow_request_id: &str,
+) -> Result<WorkloadReceiptCapacitySnapshot, String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open workload database for receipt-cap readback: {error}"))?;
+    let (store_revision, record_count, receipt_count): (u64, u64, u64) = connection
+        .query_row(
+            "SELECT store_revision, (SELECT count(*) FROM workload_records), (SELECT count(*) FROM workload_receipts) FROM workload_meta WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        )
+        .map_err(|error| format!("read workload capacity snapshot: {error}"))?;
+    let target_record = connection
+        .query_row(
+            "SELECT owner,app_instance,session_id,workload_revision,desired_phase,observation FROM workload_records WHERE workload_id=?1",
+            [workload_id],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get::<_, i64>(3)? as u64,row.get(4)?,row.get(5)?)),
+        )
+        .optional()
+        .map_err(|error| format!("read stopped workload record at receipt capacity: {error}"))?;
+    let read_receipt = |request_id: &str| -> Result<Option<(String, Vec<u8>, u64, u64)>, String> {
+        connection
+            .query_row(
+                "SELECT operation,request_hash,store_revision,workload_revision FROM workload_receipts WHERE owner=?1 AND app_instance=?2 AND session_id=?3 AND request_id=?4",
+                params![owner, app_instance, session, request_id],
+                |row| Ok((row.get(0)?,row.get(1)?,row.get::<_, i64>(2)? as u64,row.get::<_, i64>(3)? as u64)),
+            )
+            .optional()
+            .map_err(|error| format!("read workload receipt at capacity: {error}"))
+    };
+    let overflow_record_present = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM workload_records WHERE workload_id='lifecycle-stop-cap-overflow')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("check rejected workload record presence: {error}"))?;
+    let overflow_receipt_present = if overflow_request_id.is_empty() {
+        false
+    } else {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workload_receipts WHERE owner=?1 AND app_instance=?2 AND session_id=?3 AND request_id=?4)",
+                params![owner, app_instance, session, overflow_request_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("check rejected workload receipt presence: {error}"))?
+    };
+    Ok(WorkloadReceiptCapacitySnapshot {
+        store_revision,
+        record_count,
+        receipt_count,
+        target_record,
+        original_receipt: read_receipt(original_submit_request_id)?,
+        stop_receipt: read_receipt(stop_request_id)?,
+        overflow_record_present,
+        overflow_receipt_present,
+    })
+}
+
+fn remove_workload_receipt_seeds(
+    database: &Path,
+    owner: &str,
+    app_instance: &str,
+    session: &str,
+) -> Result<u64, String> {
+    let mut connection = Connection::open(database)
+        .map_err(|error| format!("open workload journal to remove receipt seed rows: {error}"))?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin workload receipt seed cleanup: {error}"))?;
+    let removed = transaction
+        .execute(
+            "DELETE FROM workload_receipts WHERE owner=?1 AND app_instance=?2 AND session_id=?3 AND request_id LIKE ?4",
+            params![owner, app_instance, session, format!("{WORKLOAD_RECEIPT_SEED_PREFIX}%")],
+        )
+        .map_err(|error| format!("remove temporary workload receipt seeds: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("commit workload receipt seed cleanup: {error}"))?;
+    drop(connection);
+    Ok(removed as u64)
+}
+
+fn count_trace_marker(path: &Path, marker: &str) -> Result<u64, String> {
+    let trace = fs::read_to_string(path)
+        .map_err(|error| format!("read workload trace marker count: {error}"))?;
+    Ok(trace.lines().filter(|line| *line == marker).count() as u64)
 }
 
 fn seed_settings_receipts_to_capacity(

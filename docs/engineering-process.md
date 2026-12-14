@@ -226,8 +226,17 @@ contract work must stay within the active gate and existing WIP rules.
 The hosted run `49254217798` measured the 3A boot-count trial wrapper at 245
 seconds. It spent roughly one 60-second observation window on each of its four
 QEMU boots, although the guest phase markers appeared earlier. The joined 3B
-wrapper had no completed timing in that run. These are pre-change measurements;
-marker-triggered QEMU shutdown is being introduced while retaining the
-configured boot timeout as a hard limit. Record a completed post-change 3A and
-3B run before claiming any turnaround savings. Preserve separate cold boots
-and the same ESP, firmware variables, and state disk across each scenario.
+wrapper had no completed timing in that run. Commit `56e12b4` adds marker-driven
+shutdown while retaining separate cold boots and the 60-second per-boot
+deadline. Hosted run `49259337073` passed the updated 3A and 3B steps and their
+report validation. On the hosted Linux runner with QEMU 10.2.1 TCG, 3A took 57
+seconds, 188 seconds (77%) shorter than the 245-second observation; its uploaded
+report SHA-256 is
+`31dd640980e4e2355a88f36f827b87677fb18e5b85f0781dbc92bca749f98be8` and passes
+`validate-qemu-bootcount-report.py --verify-files`. Joined 3B took 92 seconds,
+with no previous completed timing for comparison. Its report and logs are in
+the `ozmaos-3b-joined-settings-fallback-development-evidence` artifact; 3A is
+in `ozmaos-3a-qemu-trial-recovery-development-evidence`. This is one hosted
+comparison, not a stable budget. Preserve the same ESP, firmware variables,
+and state disk through each scenario, and review repeat timings before setting
+a target.

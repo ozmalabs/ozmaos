@@ -87,6 +87,7 @@ CASES["dashboard_service_session"] = {
         "app_id": "org.ozma.scm-test",
         "app_instance": "windows-scm-integration-instance",
         "session": "windows-scm-integration-session",
+        "owner": "windows-scm-integration-owner",
         "granted_capabilities": [
             "org.ozma.app.settings.private", "org.ozma.fs.read", "org.ozma.fs.write",
             "org.ozma.workload.submit", "org.ozma.workload.get", "org.ozma.workload.stop",
@@ -616,6 +617,78 @@ CASES["crash_recovery"] = {
         "startup:workload-jobs:drained:count=1",
         "startup:window-station:ace-journal=stale-object-absent:object=Service-0x0-1$",
     ],
+}
+_ping_submit_request_id = VALIDATOR._workload_request_id("workload_submit", {
+    "workload_id": "lifecycle-ping", "expected_store_revision": 0,
+    "backend": "native_process", "artifact_digest": HASH,
+})
+_hard_crash_submit_request_id = VALIDATOR._workload_request_id("workload_submit", {
+    "workload_id": "lifecycle-hard-crash", "expected_store_revision": 4,
+    "backend": "native_process", "artifact_digest": HASH,
+})
+_hard_crash_stop_request_id = VALIDATOR._workload_request_id("workload_stop", {
+    "workload_id": "lifecycle-hard-crash", "expected_workload_revision": 1,
+})
+_stop_overflow_request_id = VALIDATOR._workload_request_id("workload_submit", {
+    "workload_id": "lifecycle-stop-cap-overflow", "expected_store_revision": 6,
+    "backend": "native_process", "artifact_digest": HASH,
+})
+CASES["workload_stop_receipt_capacity"] = {
+    "status": "passed",
+    "receipt_capacity": 4096,
+    "seed_scope": {"owner": "windows-scm-integration-owner", "app_instance": "windows-scm-integration-instance", "session": "windows-scm-integration-session"},
+    "seed_operation": "submit",
+    "seed_rows_validated": True,
+    "seed_receipt_prefix": "scm-stop-reserve-seed-",
+    "service_pid_terminated": 20,
+    "service_pid_after_crash_recovery": 21,
+    "service_pid_after_stop_replay": 22,
+    "service_pid_after_seed_cleanup": 23,
+    "receipt_count_before_seed": 4,
+    "seed_receipts_added": 4092,
+    "receipt_count_at_submit_capacity": 4096,
+    "record_count_before_seed": 3,
+    "record_count_at_submit_capacity": 3,
+    "store_revision_before_seed": 5,
+    "preserved_lifecycle_ping": {
+        "workload_id": "lifecycle-ping",
+        "receipt": {"request_id": _ping_submit_request_id, "operation": "submit", "store_revision": 1, "workload_revision": 1, "request_hash_sha256": HASH},
+        "replay_request_id": _ping_submit_request_id,
+        "record_after_crash": {"desired": "stopped", "observed": "stopped", "workload_revision": 2},
+        "exact_replay": {"replayed": True, "store_revision": 1, "workload_revision": 1},
+        "replay_did_not_launch": True,
+    },
+    "hard_crash_submit_replay": {
+        "workload_id": "lifecycle-hard-crash",
+        "replay_request_id": _hard_crash_submit_request_id,
+        "get_after_restart": {"desired": "running", "observed": "lost"},
+        "exact_replay": {"replayed": True, "store_revision": 5, "workload_revision": 1},
+        "replay_did_not_launch": True,
+    },
+    "resume_markers_before_replay": 2,
+    "resume_markers_after_replay": 2,
+    "stop_request_id": _hard_crash_stop_request_id,
+    "stop_at_capacity": {"disposition": "desired_committed", "execution": "pending", "store_revision": 6, "workload_revision": 2, "replayed": False},
+    "receipt_count_after_stop": 4097,
+    "stop_replay_after_restart": {"disposition": "desired_committed", "execution": "pending", "store_revision": 6, "workload_revision": 2, "replayed": True},
+    "receipt_count_after_stop_replay": 4097,
+    "record_after_stop": {"desired": "stopped", "observed": "stopped", "workload_revision": 2},
+    "stop_replay_exact": True,
+    "stop_replay_preserved_state": True,
+    "resume_markers_after_stop_replay": 2,
+    "service_running_after_stop": True,
+    "service_running_after_stop_replay": True,
+    "overflow_request_id": _stop_overflow_request_id,
+    "overflow_fault": "resource_exhausted",
+    "overflow_record_present": False,
+    "overflow_receipt_present": False,
+    "receipt_count_after_overflow": 4097,
+    "record_count_after_overflow": 3,
+    "resume_markers_after_overflow": 2,
+    "service_running_after_overflow": True,
+    "receipt_seed_rows_removed_after_case": 4092,
+    "receipt_count_after_seed_cleanup": 5,
+    "record_count_after_seed_cleanup": 3,
 }
 CASES["durable_receipts_after_hard_crash"] = {
     "status": "passed",
@@ -1267,6 +1340,49 @@ class WindowsServiceReportTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     ValueError, "durable_receipts_after_hard_crash must prove"
                 ):
+                    VALIDATOR.validate(value)
+
+    def test_workload_stop_receipt_capacity_requires_reserved_stop_and_exact_replay(self) -> None:
+        VALIDATOR.validate(report())
+        mutations = (
+            ("missing_case", lambda c: c.pop("workload_stop_receipt_capacity")),
+            ("capacity", lambda c: c.__setitem__("receipt_capacity", 4095)),
+            ("scope", lambda c: c["seed_scope"].__setitem__("owner", "other-owner")),
+            ("seed_operation", lambda c: c.__setitem__("seed_operation", "stop")),
+            ("seed_not_validated", lambda c: c.__setitem__("seed_rows_validated", False)),
+            ("wrong_seed_count", lambda c: c.__setitem__("seed_receipts_added", 1)),
+            ("submit_count", lambda c: c.__setitem__("receipt_count_at_submit_capacity", 4095)),
+            ("record_count_changed", lambda c: c.__setitem__("record_count_at_submit_capacity", 4)),
+            ("ping_request", lambda c: c["preserved_lifecycle_ping"]["receipt"].__setitem__("request_id", "f" * 64)),
+            ("ping_replay_request_id", lambda c: c["preserved_lifecycle_ping"].__setitem__("replay_request_id", "f" * 64)),
+            ("ping_receipt_hash", lambda c: c["preserved_lifecycle_ping"]["receipt"].__setitem__("request_hash_sha256", "bad")),
+            ("ping_record", lambda c: c["preserved_lifecycle_ping"]["record_after_crash"].__setitem__("desired", "running")),
+            ("ping_replay", lambda c: c["preserved_lifecycle_ping"]["exact_replay"].__setitem__("replayed", False)),
+            ("hard_crash_get", lambda c: c["hard_crash_submit_replay"]["get_after_restart"].__setitem__("observed", "running")),
+            ("hard_crash_replay", lambda c: c["hard_crash_submit_replay"]["exact_replay"].__setitem__("replayed", False)),
+            ("hard_crash_replay_request_id", lambda c: c["hard_crash_submit_replay"].__setitem__("replay_request_id", "f" * 64)),
+            ("resume_launch", lambda c: c.__setitem__("resume_markers_after_replay", 3)),
+            ("stop_id", lambda c: c.__setitem__("stop_request_id", "e" * 64)),
+            ("stop_receipt", lambda c: c["stop_at_capacity"].__setitem__("store_revision", 7)),
+            ("stop_count", lambda c: c.__setitem__("receipt_count_after_stop", 4096)),
+            ("stop_replay", lambda c: c["stop_replay_after_restart"].__setitem__("replayed", False)),
+            ("stopped_record", lambda c: c["record_after_stop"].__setitem__("observed", "lost")),
+            ("service_after_stop", lambda c: c.__setitem__("service_running_after_stop_replay", False)),
+            ("overflow_fault", lambda c: c.__setitem__("overflow_fault", "denied")),
+            ("overflow_record", lambda c: c.__setitem__("overflow_record_present", True)),
+            ("overflow_receipt", lambda c: c.__setitem__("overflow_receipt_present", True)),
+            ("overflow_count", lambda c: c.__setitem__("receipt_count_after_overflow", 4098)),
+            ("cleanup_count", lambda c: c.__setitem__("receipt_seed_rows_removed_after_case", 1)),
+            ("cleanup_prefix", lambda c: c.__setitem__("seed_receipt_prefix", "other-prefix-")),
+            ("cleanup_receipts", lambda c: c.__setitem__("receipt_count_after_seed_cleanup", 4096)),
+            ("cleanup_records", lambda c: c.__setitem__("record_count_after_seed_cleanup", 4)),
+            ("extra_field", lambda c: c.__setitem__("extra", True)),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"] if name == "missing_case" else value["cases"]["workload_stop_receipt_capacity"])
+                with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 
     def test_hard_crash_receipt_ids_match_the_original_puts(self) -> None:
