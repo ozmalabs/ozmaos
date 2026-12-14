@@ -96,6 +96,7 @@ CASES["dashboard_service_session"] = {
     },
     "app_instance": _dashboard_app_instance,
     "session": _dashboard_session,
+    "owner": f"dashboard-scm-owner-{_dashboard_pid}",
     "granted_capabilities": sorted(set(_runtime_manifest["required_capabilities"]) | {"org.ozma.log.append"}),
     "selected_optional_capabilities": ["org.ozma.log.append"],
     "allowed_operations": [5, 6, 20, 30],
@@ -124,6 +125,35 @@ CASES["dashboard_service_session"] = {
         },
         "log_limits": _runtime_manifest["log_limits"],
     },
+}
+_dashboard_settings_request_id = hashlib.sha256(json.dumps(("settings_put", {"key":"dashboard.scm-service","value":"manifest-session","expected_revision":0}), separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+_dashboard_log_request_id = hashlib.sha256(json.dumps(("ozma_log_append", {"stream":"dashboard-scm","payload":[109,97,110,105,102,101,115,116,45,115,101,115,115,105,111,110]}), separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+CASES["dashboard_service_restart_replay"] = {
+    "status":"passed", "installed_catalog_sha256":HASH,
+    "app_id":_portable_manifest["app_id"], "package_digest":_portable_manifest["package_digest"],
+    "namespace":_runtime_manifest["settings"]["namespace"], "app_instance":_dashboard_app_instance,
+    "session":_dashboard_session, "owner":f"dashboard-scm-owner-{_dashboard_pid}",
+    "settings_request_id":_dashboard_settings_request_id, "settings_replayed":True,
+    "settings_value":"manifest-session", "settings_revision":1, "settings_receipts":1,
+    "log_request_id":_dashboard_log_request_id, "log_replayed":True,
+    "log_sequence":1, "log_digest":hashlib.sha256(b"manifest-session").hexdigest(),
+    "log_receipts":1, "log_rows":1,
+    "installed_catalog_sha256":HASH,
+    "old_identity":{"pid":_dashboard_pid,"process_created_filetime":2000,"executable_path":r"C:\Program Files\OzmaScmFixture-123\bin\ozma-dashboard.exe","token_user_sid":"S-1-5-21-10-20-30-1001"},
+    "new_identity":{"pid":21,"process_created_filetime":3000,"executable_path":r"C:\Program Files\OzmaScmFixture-123\bin\ozma-dashboard.exe","token_user_sid":"S-1-5-21-10-20-30-1001"},
+    "dashboard_executable_sha256":HASH,"child_exit_code":0,
+}
+CASES["dashboard_service_restart_replay"]["catalog_entry_binding"] = {
+    "process_id":21,"process_created_filetime":3000,
+    "token_user_sid_hex":VALIDATOR._sid_hex("S-1-5-21-10-20-30-1001"),
+    "executable_path":r"C:\Program Files\OzmaScmFixture-123\bin\ozma-dashboard.exe",
+    "artifact_sha256":HASH,"app_id":_portable_manifest["app_id"],
+    "app_instance":_dashboard_app_instance,"session":_dashboard_session,
+    "owner":f"dashboard-scm-owner-{_dashboard_pid}",
+    "granted_capabilities":sorted(set(_runtime_manifest["required_capabilities"]) | {"org.ozma.log.append"}),
+    "allowed_operations":[5,6,20,30],
+    "settings":{"namespace":_runtime_manifest["settings"]["namespace"],"max_value_bytes":_runtime_manifest["settings"]["max_value_bytes"]},
+    "log_limits":_runtime_manifest["log_limits"],
 }
 SERVICE_SID = "S-1-5-80-12345-23456-34567-45678-56789"
 WORKLOAD_SID = VALIDATOR._expected_workload_restricting_sid("OzmaScm123")
@@ -762,6 +792,25 @@ class WindowsServiceReportTests(unittest.TestCase):
             with self.subTest(mutation=name):
                 value = report()
                 mutate(value["cases"]["dashboard_service_session"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_rejects_dashboard_restart_replay_mutations(self) -> None:
+        mutations = (
+            ("app_instance", lambda c: c.__setitem__("app_instance", "other")),
+            ("settings_id", lambda c: c.__setitem__("settings_request_id", "f" * 64)),
+            ("settings_replay", lambda c: c.__setitem__("settings_replayed", False)),
+            ("settings_receipts", lambda c: c.__setitem__("settings_receipts", 2)),
+            ("log_id", lambda c: c.__setitem__("log_request_id", "f" * 64)),
+            ("log_replay", lambda c: c.__setitem__("log_replayed", False)),
+            ("log_digest", lambda c: c.__setitem__("log_digest", "f" * 64)),
+            ("same_pid", lambda c: c["new_identity"].__setitem__("pid", c["old_identity"]["pid"])),
+            ("package", lambda c: c.__setitem__("package_digest", "sha256:" + "f" * 64)),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"]["dashboard_service_restart_replay"])
                 with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 

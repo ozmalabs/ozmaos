@@ -263,6 +263,23 @@ struct DashboardServiceSession {
     exit_code: Option<u32>,
 }
 
+struct DashboardChildGuard {
+    process: Handle,
+    thread: Handle,
+    completed: bool,
+}
+
+impl Drop for DashboardChildGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            unsafe {
+                TerminateProcess(self.process.0, 0xe200071c);
+                WaitForSingleObject(self.process.0, 5_000);
+            }
+        }
+    }
+}
+
 impl DashboardServiceSession {
     fn resume_and_wait(&mut self) -> Result<u32, String> {
         if unsafe { ResumeThread(self.child_thread.0) } == u32::MAX {
@@ -409,6 +426,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
     for case in [
         "fixture_and_signed_catalog",
         "dashboard_service_session",
+        "dashboard_service_restart_replay",
         "install",
         "service_account_acl_setup",
         "start_and_running",
@@ -493,8 +511,16 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({"status":"passed","pid":first_pid}),
         );
 
-        if let Some(dashboard) = fixture.dashboard_service_session.as_mut() {
-            let exit_code = dashboard.resume_and_wait()?;
+        if fixture.dashboard_service_session.is_some() {
+            let exit_code = fixture
+                .dashboard_service_session
+                .as_mut()
+                .expect("Dashboard fixture exists")
+                .resume_and_wait()?;
+            let dashboard = fixture
+                .dashboard_service_session
+                .as_ref()
+                .expect("Dashboard fixture exists");
             evidence.cases.insert("dashboard_service_session".into(), json!({
                 "status":"passed",
                 "installed_catalog_sha256":evidence.catalog_sha256,
@@ -509,6 +535,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "app_id":dashboard.app_id,
                 "app_instance":dashboard.catalog_entry.context.app_instance,
                 "session":dashboard.catalog_entry.context.session,
+                "owner":dashboard.catalog_entry.context.owner,
                 "dashboard_executable_sha256":dashboard.executable_sha256,
                 "selected_optional_capabilities":dashboard.selected_optional_capabilities,
                 "dashboard_identity":{
@@ -572,6 +599,120 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     && dashboard.catalog_entry.granted_capabilities == dashboard.granted_capabilities
                     && dashboard.catalog_entry.allowed_operations == dashboard.allowed_operations,
                 "child_exit_code":exit_code
+            }));
+            run_service_cli(fixture, "stop")?;
+            let second = spawn_suspended_dashboard(
+                &fixture.root.join("bin/ozma-dashboard.exe"),
+                &fixture.pipe_name,
+                &fixture.root.join("control/dashboard-runtime-manifest.json"),
+                true,
+            )?;
+            let replay_child = DashboardChildGuard {
+                process: Handle(second.0),
+                thread: Handle(second.1),
+                completed: false,
+            };
+            let mut replay_entry = dashboard.catalog_entry.clone();
+            replay_entry.process_id = second.2.pid;
+            replay_entry.process_created_filetime = second.2.created;
+            replay_entry.token_user_sid_hex = hex(&second.2.sid);
+            replay_entry.executable_path = second.2.image.clone();
+            let replay_catalog_sha = install_dashboard_replay_catalog(
+                &fixture.config_path,
+                &dashboard.original_catalog,
+                &replay_entry,
+            )?;
+            run_service_cli(fixture, "start")?;
+            first_pid = wait_running(
+                &fixture.service_name,
+                Some(first_pid),
+                Duration::from_secs(45),
+            )?;
+            if unsafe { ResumeThread(replay_child.thread.0) } == u32::MAX {
+                return Err(last_error("resume replay Dashboard child"));
+            }
+            if unsafe { WaitForSingleObject(replay_child.process.0, 30_000) } != WAIT_OBJECT_0 {
+                return Err("replay Dashboard did not finish within 30 seconds".into());
+            }
+            let mut replay_child = replay_child;
+            replay_child.completed = true;
+            let mut replay_exit = 0;
+            if unsafe { GetExitCodeProcess(replay_child.process.0, &mut replay_exit) } == 0
+                || replay_exit != 0
+            {
+                return Err(format!("replay Dashboard exited with {replay_exit}"));
+            }
+            let settings_db = fixture.root.join("state/settings.sqlite");
+            let settings_request = json!({"key":"dashboard.scm-service","value":"manifest-session","expected_revision":0});
+            let settings_request_id = request_id_for("settings_put", &settings_request)?;
+            let settings =
+                Connection::open_with_flags(&settings_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|e| format!("open Dashboard settings store: {e}"))?;
+            let (settings_rows, setting_value, setting_revision, settings_receipts, stored_settings_request_id): (u64,String,u64,u64,String) = settings.query_row(
+                "SELECT (SELECT count(*) FROM private_settings WHERE app_id=?1 AND namespace=?2 AND key='dashboard.scm-service'), (SELECT value_json FROM private_settings WHERE app_id=?1 AND namespace=?2 AND key='dashboard.scm-service'), (SELECT revision FROM private_settings WHERE app_id=?1 AND namespace=?2 AND key='dashboard.scm-service'), (SELECT count(*) FROM private_settings_receipts WHERE app_id=?1 AND namespace=?2 AND app_instance=?3 AND key='dashboard.scm-service'), (SELECT request_id FROM private_settings_receipts WHERE app_id=?1 AND namespace=?2 AND app_instance=?3 AND key='dashboard.scm-service')",
+                params![dashboard.app_id, dashboard.settings_namespace, dashboard.catalog_entry.context.app_instance], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
+                .map_err(|e| format!("query Dashboard settings replay: {e}"))?;
+            if settings_rows != 1
+                || setting_value != "\"manifest-session\""
+                || setting_revision != 1
+                || settings_receipts != 1
+                || stored_settings_request_id != settings_request_id
+            {
+                return Err(format!("Dashboard SettingsPut replay did not preserve one original row/receipt: rows={settings_rows}, value={setting_value}, revision={setting_revision}, receipts={settings_receipts}, request_id={stored_settings_request_id}"));
+            }
+            let service_config: Value = serde_json::from_slice(
+                &fs::read(&fixture.config_path).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            let logs_db = PathBuf::from(
+                service_config["stores"]["logs_database"]
+                    .as_str()
+                    .ok_or("service config omitted stores.logs_database")?,
+            );
+            let logs = Connection::open_with_flags(&logs_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .map_err(|e| format!("open Dashboard log store: {e}"))?;
+            let (log_receipts, log_rows, log_request_id, log_sequence, log_digest): (u64,u64,String,u64,String) = logs.query_row(
+                "SELECT (SELECT count(*) FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream='dashboard-scm'), (SELECT count(*) FROM log_records WHERE owner=?1 AND app_instance=?2 AND stream='dashboard-scm'), (SELECT request_id FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream='dashboard-scm'), (SELECT sequence FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream='dashboard-scm'), (SELECT digest FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream='dashboard-scm')",
+                params![dashboard.catalog_entry.context.owner, dashboard.catalog_entry.context.app_instance], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
+                .map_err(|e| format!("query Dashboard log replay: {e}"))?;
+            if log_receipts != 1 || log_rows != 1 {
+                return Err(format!("Dashboard LogAppend replay did not preserve one receipt/row: receipts={log_receipts}, rows={log_rows}"));
+            }
+            let log_request = json!({"stream":"dashboard-scm","payload":[109,97,110,105,102,101,115,116,45,115,101,115,115,105,111,110]});
+            let expected_log_request_id = request_id_for("ozma_log_append", &log_request)?;
+            let expected_log_digest = hex(&Sha256::digest(b"manifest-session"));
+            if log_request_id != expected_log_request_id
+                || log_sequence != 1
+                || log_digest != expected_log_digest
+            {
+                return Err("Dashboard LogAppend replay receipt did not match the original request, sequence, and digest".into());
+            }
+            evidence.cases.insert("dashboard_service_restart_replay".into(), json!({
+                "status":"passed", "installed_catalog_sha256":replay_catalog_sha,
+                "app_id":dashboard.app_id,"package_digest":dashboard.package_digest,
+                "namespace":dashboard.settings_namespace,"app_instance":dashboard.catalog_entry.context.app_instance,
+                "session":dashboard.catalog_entry.context.session,"owner":dashboard.catalog_entry.context.owner,
+                "settings_request_id":settings_request_id,"settings_replayed":true,"settings_value":"manifest-session","settings_revision":setting_revision,"settings_receipts":settings_receipts,
+                "log_request_id":log_request_id,"log_replayed":true,"log_sequence":log_sequence,"log_digest":log_digest,"log_receipts":log_receipts,"log_rows":log_rows,
+                "old_identity":{"pid":dashboard.identity.pid,"process_created_filetime":dashboard.identity.created,"executable_path":dashboard.identity.image,"token_user_sid":sid_to_sddl(&dashboard.identity.sid)?},
+                "new_identity":{"pid":second.2.pid,"process_created_filetime":second.2.created,"executable_path":second.2.image,"token_user_sid":sid_to_sddl(&second.2.sid)?},
+                "catalog_entry_binding":{
+                    "process_id":replay_entry.process_id,
+                    "process_created_filetime":replay_entry.process_created_filetime,
+                    "token_user_sid_hex":replay_entry.token_user_sid_hex,
+                    "executable_path":replay_entry.executable_path,
+                    "artifact_sha256":replay_entry.context.artifact_sha256,
+                    "app_id":replay_entry.context.settings.as_ref().unwrap().app_id,
+                    "app_instance":replay_entry.context.app_instance,
+                    "session":replay_entry.context.session,
+                    "owner":replay_entry.context.owner,
+                    "granted_capabilities":replay_entry.granted_capabilities,
+                    "allowed_operations":replay_entry.allowed_operations,
+                    "settings":{"namespace":replay_entry.context.settings.as_ref().unwrap().namespace,"max_value_bytes":replay_entry.context.settings.as_ref().unwrap().limits.max_value_bytes},
+                    "log_limits":replay_entry.context.session_log_limits.as_ref().unwrap()
+                },
+                "dashboard_executable_sha256":dashboard.executable_sha256,
+                "child_exit_code":replay_exit
             }));
             run_service_cli(fixture, "stop")?;
             restore_dashboard_catalog(fixture)?;
@@ -3154,7 +3295,7 @@ fn create_dashboard_service_session(
         .map_err(|error| format!("stage Dashboard C ABI DLL in fixture: {error}"))?;
     let executable_sha256 = sha256_file(&executable)?;
     let (process, child_thread, identity) =
-        spawn_suspended_dashboard(&executable, pipe_name, &staged_runtime_path)?;
+        spawn_suspended_dashboard(&executable, pipe_name, &staged_runtime_path, false)?;
     let context = AppSessionContext {
         app_instance: format!("dashboard-scm-{}", identity.pid),
         session: format!("dashboard-scm-session-{}", identity.pid),
@@ -3259,6 +3400,38 @@ fn restore_dashboard_catalog(fixture: &Fixture) -> Result<(), String> {
         .map_err(|error| format!("restore admin-only catalog: {error}"))
 }
 
+fn install_dashboard_replay_catalog(
+    config_path: &Path,
+    original_catalog: &[u8],
+    replay_entry: &SignedCatalogEntry,
+) -> Result<String, String> {
+    let config: Value =
+        serde_json::from_slice(&fs::read(config_path).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+    let catalog_path = PathBuf::from(
+        config["catalog"]["path"]
+            .as_str()
+            .ok_or("service config omitted catalog path")?,
+    );
+    let mut envelope: ScmSignedCatalogEnvelope = serde_json::from_slice(original_catalog)
+        .map_err(|error| format!("parse admin catalog before Dashboard replay grant: {error}"))?;
+    if envelope.format != 1 || envelope.payload.entries.len() != 1 {
+        return Err("expected exactly one administrative catalog entry for replay".into());
+    }
+    envelope.payload.revision = "native-scm-fixture-dashboard-session-replay".into();
+    envelope.payload.entries.push(replay_entry.clone());
+    let signing_key = SigningKey::from_bytes(&[0x4a; 32]);
+    envelope.signature_hex = hex(&signing_key
+        .sign(&serde_json::to_vec(&envelope.payload).map_err(|error| error.to_string())?)
+        .to_bytes());
+    fs::write(
+        &catalog_path,
+        serde_json::to_vec(&envelope).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| format!("write replay Dashboard catalog: {error}"))?;
+    sha256_file(&catalog_path)
+}
+
 fn string_array(value: &Value, label: &str) -> Result<Vec<String>, String> {
     value
         .as_array()
@@ -3276,6 +3449,7 @@ fn spawn_suspended_dashboard(
     executable: &Path,
     pipe_name: &str,
     runtime_manifest_path: &Path,
+    expect_replay: bool,
 ) -> Result<(HANDLE, HANDLE, ClientIdentity), String> {
     let executable_w: Vec<u16> = executable
         .as_os_str()
@@ -3283,10 +3457,15 @@ fn spawn_suspended_dashboard(
         .chain(Some(0))
         .collect();
     let command = format!(
-        "\"{}\" --scm-service-smoke \"{}\" \"{}\"",
+        "\"{}\" --scm-service-smoke \"{}\" \"{}\"{}",
         executable.display(),
         pipe_name,
-        runtime_manifest_path.display()
+        runtime_manifest_path.display(),
+        if expect_replay {
+            " --expect-replay"
+        } else {
+            ""
+        }
     );
     let mut command_w: Vec<u16> = command.encode_utf16().chain(Some(0)).collect();
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };

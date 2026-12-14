@@ -15,6 +15,7 @@ from typing import Any
 REQUIRED_CASES = {
     "fixture_and_signed_catalog",
     "dashboard_service_session",
+    "dashboard_service_restart_replay",
     "install",
     "service_account_acl_setup",
     "start_and_running",
@@ -930,6 +931,8 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
     dashboard_session = value.get("session")
     if not all(isinstance(item, str) and item for item in (dashboard_app_instance, dashboard_session)):
         raise ValueError("dashboard_service_session must record its app-instance and session bindings")
+    if not isinstance(value.get("owner"), str) or not value["owner"]:
+        raise ValueError("dashboard_service_session must record its log owner binding")
 
     dashboard_identity = value.get("dashboard_identity")
     admin_identity = value.get("administrative_identity")
@@ -960,6 +963,8 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         raise ValueError("administrative test session must retain its explicit SCM identity")
     if value["app_instance"] != f"dashboard-scm-{dashboard_identity['pid']}" or value["session"] != f"dashboard-scm-session-{dashboard_identity['pid']}":
         raise ValueError("Dashboard app/session binding must be derived from its child process identity")
+    if value["owner"] != f"dashboard-scm-owner-{dashboard_identity['pid']}":
+        raise ValueError("Dashboard log owner binding must be stable across its service restart")
     expected_admin_capabilities = [
         "org.ozma.app.settings.private", "org.ozma.fs.read", "org.ozma.fs.write",
         "org.ozma.workload.submit", "org.ozma.workload.get", "org.ozma.workload.stop",
@@ -992,6 +997,77 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         raise ValueError("dashboard_service_session must prove SettingsPut/Get and optional LogAppend")
     if value.get("child_exit_code") != 0:
         raise ValueError("manifest-bound Dashboard service smoke must exit successfully")
+
+
+def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_root: str) -> None:
+    if not isinstance(value, dict) or value.get("status") != "passed":
+        raise ValueError("dashboard_service_restart_replay must report passed")
+    if value.get("app_id") != initial.get("app_id") or value.get("package_digest") != initial.get("package_digest"):
+        raise ValueError("Dashboard replay must retain manifest package identity")
+    if not isinstance(value.get("installed_catalog_sha256"), str) or not SHA256_RE.fullmatch(value["installed_catalog_sha256"]):
+        raise ValueError("Dashboard replay must record the refreshed catalog digest")
+    if value.get("namespace") != initial.get("settings", {}).get("namespace"):
+        raise ValueError("Dashboard replay must retain manifest settings namespace")
+    for field in ("app_instance", "session"):
+        if value.get(field) != initial.get(field):
+            raise ValueError(f"Dashboard replay must retain {field}")
+    if value.get("owner") != initial.get("owner"):
+        raise ValueError("Dashboard replay must retain the original log owner")
+    request = {"key": "dashboard.scm-service", "value": "manifest-session", "expected_revision": 0}
+    request_id = hashlib.sha256(json.dumps(("settings_put", request), separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    if value.get("settings_request_id") != request_id:
+        raise ValueError("Dashboard replay must retain the original SettingsPut request ID")
+    if value.get("settings_value") != "manifest-session" or value.get("settings_revision") != 1 or value.get("settings_receipts") != 1:
+        raise ValueError("Dashboard replay must prove the original SettingsPut value, revision, and single receipt")
+    if value.get("settings_replayed") is not True:
+        raise ValueError("Dashboard replay must prove SettingsPut receipt replay")
+    log_request = {"stream": "dashboard-scm", "payload": [109, 97, 110, 105, 102, 101, 115, 116, 45, 115, 101, 115, 115, 105, 111, 110]}
+    log_request_id = hashlib.sha256(json.dumps(("ozma_log_append", log_request), separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    log_digest = hashlib.sha256(b"manifest-session").hexdigest()
+    if value.get("log_request_id") != log_request_id or value.get("log_digest") != log_digest or value.get("log_sequence") != 1:
+        raise ValueError("Dashboard replay must retain the original LogAppend request ID, sequence, and digest")
+    if value.get("log_replayed") is not True or value.get("log_receipts") != 1 or value.get("log_rows") != 1:
+        raise ValueError("Dashboard replay must prove a single replayed LogAppend receipt and row")
+    old, new = value.get("old_identity"), value.get("new_identity")
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        raise ValueError("Dashboard replay must report both process identities")
+    for identity in (old, new):
+        if type(identity.get("pid")) is not int or identity["pid"] <= 0 or type(identity.get("process_created_filetime")) is not int or identity["process_created_filetime"] <= 0:
+            raise ValueError("Dashboard replay process identity is invalid")
+        if not isinstance(identity.get("executable_path"), str) or not _path_is_within(identity["executable_path"], fixture_root):
+            raise ValueError("Dashboard replay executable must be staged within the fixture root")
+    if old["pid"] == new["pid"] or old["process_created_filetime"] == new["process_created_filetime"]:
+        raise ValueError("Dashboard replay must use a refreshed process identity")
+    original_identity = initial.get("dashboard_identity", {})
+    for field in ("pid", "process_created_filetime", "executable_path"):
+        if old.get(field) != original_identity.get(field):
+            raise ValueError(f"Dashboard replay old identity {field} must match the initial peer")
+    if new.get("token_user_sid") != initial.get("dashboard_identity", {}).get("token_user_sid"):
+        raise ValueError("Dashboard replay must retain the fixture caller SID")
+    if old.get("token_user_sid") != initial.get("dashboard_identity", {}).get("token_user_sid"):
+        raise ValueError("Dashboard replay old identity must match the initial peer SID")
+    if value.get("dashboard_executable_sha256") != initial.get("dashboard_executable_sha256"):
+        raise ValueError("Dashboard replay executable digest must match the manifest-bound child")
+    binding = value.get("catalog_entry_binding")
+    expected_binding = {
+        "process_id": new["pid"],
+        "process_created_filetime": new["process_created_filetime"],
+        "token_user_sid_hex": _sid_hex(new["token_user_sid"]),
+        "executable_path": new["executable_path"],
+        "artifact_sha256": initial["dashboard_executable_sha256"],
+        "app_id": initial["app_id"],
+        "app_instance": initial["app_instance"],
+        "session": initial["session"],
+        "owner": value["owner"],
+        "granted_capabilities": initial["granted_capabilities"],
+        "allowed_operations": initial["allowed_operations"],
+        "settings": initial["settings"],
+        "log_limits": initial["log_limits"],
+    }
+    if binding != expected_binding:
+        raise ValueError("Dashboard replay catalog must refresh only peer identity and preserve manifest-bound app scope")
+    if value.get("child_exit_code") != 0:
+        raise ValueError("Dashboard replay child must exit successfully")
 
 
 def validate(report: Any) -> None:
@@ -1063,6 +1139,9 @@ def validate(report: Any) -> None:
     validate_service_account_acl_setup(cases["service_account_acl_setup"], report["service_name"])
     validate_dashboard_service_session(
         cases["dashboard_service_session"], report["fixture_root"], report["catalog_sha256"]
+    )
+    validate_dashboard_service_restart_replay(
+        cases["dashboard_service_restart_replay"], cases["dashboard_service_session"], report["fixture_root"]
     )
     validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
     validate_file_entry_service_restart(cases["file_entry_service_restart"])

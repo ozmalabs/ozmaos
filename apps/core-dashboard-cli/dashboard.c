@@ -272,7 +272,8 @@ static int run_dashboard(ozma_client_t *client) {
 #if defined(_WIN32)
 static int run_windows_scm_service_smoke(const uint8_t *pipe_name,
                                         size_t pipe_name_len,
-                                        const char *runtime_manifest_path) {
+                                        const char *runtime_manifest_path,
+                                        int expect_replay) {
     static const uint8_t settings_put[] =
         "{\"key\":\"dashboard.scm-service\",\"value\":\"manifest-session\",\"expected_revision\":0}";
     static const uint8_t settings_get[] =
@@ -314,6 +315,9 @@ static int run_windows_scm_service_smoke(const uint8_t *pipe_name,
         settings_put, sizeof(settings_put) - 1, &response);
     if (status != OZMA_STATUS_OK || response == NULL ||
         !bytes_contain(ozma_buffer_data(response), ozma_buffer_len(response),
+                       "\"request_id\":\"4c4b90fe6a6c72279b3f681cca6e116a6f4e08c8722005812a42b5d1cd970d4c\"",
+                       sizeof("\"request_id\":\"4c4b90fe6a6c72279b3f681cca6e116a6f4e08c8722005812a42b5d1cd970d4c\"") - 1) ||
+        !bytes_contain(ozma_buffer_data(response), ozma_buffer_len(response),
                        "\"revision\":1", sizeof("\"revision\":1") - 1)) {
         fprintf(stderr, "SCM dashboard settings put failed with status %d\n", (int)status);
         ozma_buffer_destroy(response);
@@ -350,10 +354,21 @@ static int run_windows_scm_service_smoke(const uint8_t *pipe_name,
         ozma_windows_pipe_provider_destroy(transport);
         return 1;
     }
+    const char *replay_field = expect_replay ? "\"replayed\":true" : "\"replayed\":false";
+    if (!bytes_contain(ozma_buffer_data(response), ozma_buffer_len(response),
+                       replay_field, strlen(replay_field))) {
+        fprintf(stderr, "SCM dashboard log append replay state did not match mode\n");
+        ozma_buffer_destroy(response);
+        ozma_client_destroy(client);
+        ozma_windows_pipe_provider_destroy(transport);
+        return 1;
+    }
     ozma_buffer_destroy(response);
     ozma_client_destroy(client);
     ozma_windows_pipe_provider_destroy(transport);
-    puts("SCM dashboard service session: settings put/get and optional log append passed");
+    puts(expect_replay
+        ? "SCM dashboard service session: replayed settings put/get and log append passed"
+        : "SCM dashboard service session: settings put/get and optional log append passed");
     return 0;
 }
 
@@ -455,9 +470,11 @@ int main(int argc, char **argv) {
     ozma_unix_provider_destroy(transport);
     return failed ? 1 : 0;
 #elif defined(_WIN32)
-    if (argc == 4 && strcmp(argv[1], "--scm-service-smoke") == 0) {
+    if ((argc == 4 || argc == 5) && strcmp(argv[1], "--scm-service-smoke") == 0) {
         const uint8_t *service_pipe = (const uint8_t *)argv[2];
-        return run_windows_scm_service_smoke(service_pipe, strlen(argv[2]), argv[3]);
+        const int expect_replay = argc == 5 && strcmp(argv[4], "--expect-replay") == 0;
+        if (argc == 5 && !expect_replay) return 2;
+        return run_windows_scm_service_smoke(service_pipe, strlen(argv[2]), argv[3], expect_replay);
     }
     if (argc == 3 && strcmp(argv[1], "--session-revocation-probe") == 0) {
         const uint8_t *probe_pipe = (const uint8_t *)argv[2];
