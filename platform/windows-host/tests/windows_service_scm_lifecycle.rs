@@ -271,6 +271,7 @@ struct DashboardServiceSession {
     allowed_operations: Vec<u32>,
     catalog_entry: SignedCatalogEntry,
     original_catalog: Vec<u8>,
+    file_entry_entries: Vec<(u64, u64)>,
     exit_code: Option<u32>,
 }
 
@@ -529,6 +530,35 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         );
 
         if fixture.dashboard_service_session.is_some() {
+            set_stage(&mut evidence, "dashboard_file_entry_seed");
+            run_service_cli(fixture, "stop")?;
+            wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+            let database = fixture.root.join("state/ozmafs.sqlite");
+            let dashboard = fixture
+                .dashboard_service_session
+                .as_mut()
+                .expect("Dashboard session was checked above");
+            let owner = dashboard.catalog_entry.context.owner.clone();
+            let (dashboard_entries, foreign_entries) =
+                seed_dashboard_file_entry_items(&database, &owner, SCM_FILE_ENTRY_OWNER)?;
+            if dashboard_entries.len() != 2
+                || foreign_entries.len() != 1
+                || dashboard_entries
+                    .iter()
+                    .any(|(entry_id, revision)| *entry_id == 0 || *revision == 0)
+            {
+                return Err(format!(
+                    "Dashboard file-entry fixture seed was incomplete: owner={dashboard_entries:?}, foreign={foreign_entries:?}"
+                ));
+            }
+            dashboard.file_entry_entries = dashboard_entries.clone();
+            run_service_cli(fixture, "start")?;
+            first_pid = wait_running(
+                &fixture.service_name,
+                Some(first_pid),
+                Duration::from_secs(45),
+            )?;
+
             set_stage(&mut evidence, "status_read_unauthorized_catalog_denial");
             let status_profile = "org.ozma.indicators/1";
             let denial = pipe_request(
@@ -558,11 +588,35 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 }),
             );
 
+            let ozmafs_database = fixture.root.join("state/ozmafs.sqlite");
+            let dashboard_owner = fixture
+                .dashboard_service_session
+                .as_ref()
+                .unwrap()
+                .catalog_entry
+                .context
+                .owner
+                .clone();
+            let dashboard_rows_before =
+                query_scm_file_entry_counts(&ozmafs_database, &dashboard_owner)?;
+            let foreign_rows_before =
+                query_scm_file_entry_counts(&ozmafs_database, SCM_FILE_ENTRY_OWNER)?;
             let exit_code = fixture
                 .dashboard_service_session
                 .as_mut()
                 .expect("Dashboard fixture exists")
                 .resume_and_wait()?;
+            let dashboard_rows_after =
+                query_scm_file_entry_counts(&ozmafs_database, &dashboard_owner)?;
+            let foreign_rows_after =
+                query_scm_file_entry_counts(&ozmafs_database, SCM_FILE_ENTRY_OWNER)?;
+            if dashboard_rows_before != dashboard_rows_after
+                || foreign_rows_before != foreign_rows_after
+            {
+                return Err(format!(
+                    "manifest-bound Dashboard file-entry reads changed provider rows: dashboard={dashboard_rows_before:?}->{dashboard_rows_after:?}, foreign={foreign_rows_before:?}->{foreign_rows_after:?}"
+                ));
+            }
             let dashboard = fixture
                 .dashboard_service_session
                 .as_ref()
@@ -582,6 +636,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "app_instance":dashboard.catalog_entry.context.app_instance,
                 "session":dashboard.catalog_entry.context.session,
                 "owner":dashboard.catalog_entry.context.owner,
+                "service_pid":first_pid,
                 "dashboard_executable_sha256":dashboard.executable_sha256,
                 "selected_optional_capabilities":dashboard.selected_optional_capabilities,
                 "dashboard_identity":{
@@ -625,7 +680,80 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "flags_v1":5,
                     "flags":{"online":true,"muted":false,"charging":true}
                 },
-                "calls":{"status_read":"passed","settings_put":"passed","settings_get":"passed","log_append":"passed"},
+                "calls":{
+                    "status_read":"passed",
+                    "settings_put":"passed",
+                    "settings_get":"passed",
+                    "log_append":"passed",
+                    "file_entry_lookup":"passed",
+                    "file_entry_feed_first_page":"passed",
+                    "file_entry_snapshot_first_page":"passed",
+                    "file_entry_foreign_lookup":"not_found",
+                    "file_entry_foreign_feed_cursor":"invalid_request",
+                    "file_entry_foreign_snapshot_cursor":"invalid_request"
+                },
+                "file_entry_reads":{
+                    "owner":dashboard.catalog_entry.context.owner,
+                    "foreign_owner":SCM_FILE_ENTRY_OWNER,
+                    "rows_before":{"entries":dashboard_rows_before.0,"changes":dashboard_rows_before.1},
+                    "rows_after":{"entries":dashboard_rows_after.0,"changes":dashboard_rows_after.1},
+                    "foreign_rows_before":{"entries":foreign_rows_before.0,"changes":foreign_rows_before.1},
+                    "foreign_rows_after":{"entries":foreign_rows_after.0,"changes":foreign_rows_after.1},
+                    "entries":[
+                        {
+                            "entry_id":dashboard.file_entry_entries[0].0,
+                            "path":"/dashboard/a",
+                            "item":"dashboard-file-a",
+                            "item_revision":dashboard.file_entry_entries[0].1
+                        },
+                        {
+                            "entry_id":dashboard.file_entry_entries[1].0,
+                            "path":"/dashboard/b",
+                            "item":"dashboard-file-b",
+                            "item_revision":dashboard.file_entry_entries[1].1
+                        }
+                    ],
+                    "lookup":{
+                        "entry_id":dashboard.file_entry_entries[0].0,
+                        "path":"/dashboard/a",
+                        "item":"dashboard-file-a",
+                        "item_revision":dashboard.file_entry_entries[0].1
+                    },
+                    "feed_first":{
+                        "watermark":2,
+                        "entries":[{
+                            "sequence":1,
+                            "kind":"created",
+                            "entry_id":dashboard.file_entry_entries[0].0,
+                            "old_path":null,
+                            "path":"/dashboard/a",
+                            "item":"dashboard-file-a",
+                            "item_revision":dashboard.file_entry_entries[0].1,
+                            "replaced_entry_id":null
+                        }],
+                        "next":{"owner":dashboard.catalog_entry.context.owner,"watermark":2,"after_sequence":1}
+                    },
+                    "snapshot_first":{
+                        "entry_sequence":2,
+                        "content_sequence":2,
+                        "entries":[{
+                            "entry_id":dashboard.file_entry_entries[0].0,
+                            "path":"/dashboard/a",
+                            "item":"dashboard-file-a",
+                            "item_revision":dashboard.file_entry_entries[0].1
+                        }],
+                        "next":{
+                            "owner":dashboard.catalog_entry.context.owner,
+                            "entry_sequence":2,
+                            "content_sequence":2,
+                            "after_path":"/dashboard/a"
+                        }
+                    },
+                    "foreign_path":"/dashboard/foreign",
+                    "foreign_lookup_fault":"not_found",
+                    "foreign_feed_cursor_fault":"invalid_request",
+                    "foreign_snapshot_cursor_fault":"invalid_request"
+                },
                 "catalog_entry_binding":{
                     "process_id":dashboard.catalog_entry.process_id,
                     "process_created_filetime":dashboard.catalog_entry.process_created_filetime,
@@ -637,6 +765,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "session":dashboard.catalog_entry.context.session,
                     "granted_capabilities":dashboard.catalog_entry.granted_capabilities,
                     "allowed_operations":dashboard.catalog_entry.allowed_operations,
+                    "owner":dashboard.catalog_entry.context.owner,
                     "settings":{
                         "namespace":dashboard.catalog_entry.context.settings.as_ref().unwrap().namespace,
                         "max_value_bytes":dashboard.catalog_entry.context.settings.as_ref().unwrap().limits.max_value_bytes
@@ -711,6 +840,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 Some(first_pid),
                 Duration::from_secs(45),
             )?;
+            let dashboard_service_pid_before_replay = unavailable_pid;
             let unavailable = pipe_request(
                 &fixture.pipe_name,
                 "status_read",
@@ -776,6 +906,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 fixture
                     .status_captured_at_ms
                     .ok_or("fixture omitted StatusRead capture timestamp")?,
+                &dashboard_entry.context.owner,
             )?;
             let replay_child = DashboardChildGuard {
                 process: Handle(second.0),
@@ -798,6 +929,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 Some(first_pid),
                 Duration::from_secs(45),
             )?;
+            let dashboard_service_pid_after_replay = first_pid;
             if unsafe { ResumeThread(replay_child.thread.0) } == u32::MAX {
                 return Err(last_error("resume replay Dashboard child"));
             }
@@ -867,6 +999,13 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             {
                 return Err("Dashboard LogAppend replay receipt did not match the original request, sequence, and digest".into());
             }
+            if dashboard_service_pid_before_replay == dashboard_service_pid_after_replay
+                || replay_entry.context.owner != dashboard.catalog_entry.context.owner
+                || replay_entry.context.app_instance != dashboard.catalog_entry.context.app_instance
+                || replay_entry.context.session != dashboard.catalog_entry.context.session
+            {
+                return Err("Dashboard file-entry cursor replay did not preserve its signed session across a service PID change".into());
+            }
             evidence.cases.insert("dashboard_service_restart_replay".into(), json!({
                 "status":"passed", "installed_catalog_sha256":replay_catalog_sha,
                 "app_id":dashboard.app_id,"package_digest":dashboard.package_digest,
@@ -901,6 +1040,46 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "log_limits":replay_entry.context.session_log_limits.as_ref().unwrap()
                 },
                 "dashboard_executable_sha256":dashboard.executable_sha256,
+                "file_entry_resume":{
+                    "owner":dashboard.catalog_entry.context.owner,
+                    "app_instance":dashboard.catalog_entry.context.app_instance,
+                    "session":dashboard.catalog_entry.context.session,
+                    "service_pid_before":dashboard_service_pid_before_replay,
+                    "service_pid_after_restart":dashboard_service_pid_after_replay,
+                    "owner_continuity":true,
+                    "feed_cursor":{"owner":dashboard.catalog_entry.context.owner,"watermark":2,"after_sequence":1},
+                    "feed_page":{
+                        "watermark":2,
+                        "entries":[{
+                            "sequence":2,
+                            "kind":"created",
+                            "entry_id":dashboard.file_entry_entries[1].0,
+                            "old_path":null,
+                            "path":"/dashboard/b",
+                            "item":"dashboard-file-b",
+                            "item_revision":dashboard.file_entry_entries[1].1,
+                            "replaced_entry_id":null
+                        }],
+                        "next":null
+                    },
+                    "snapshot_cursor":{
+                        "owner":dashboard.catalog_entry.context.owner,
+                        "entry_sequence":2,
+                        "content_sequence":2,
+                        "after_path":"/dashboard/a"
+                    },
+                    "snapshot_page":{
+                        "entry_sequence":2,
+                        "content_sequence":2,
+                        "entries":[{
+                            "entry_id":dashboard.file_entry_entries[1].0,
+                            "path":"/dashboard/b",
+                            "item":"dashboard-file-b",
+                            "item_revision":dashboard.file_entry_entries[1].1
+                        }],
+                        "next":null
+                    }
+                },
                 "child_exit_code":replay_exit
             }));
             run_service_cli(fixture, "stop")?;
@@ -2924,7 +3103,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             || ping_state_after_crash["observed"]["phase"].as_str()
                 != Some(workload_capacity_seed.original_record_observation.as_str())
         {
-            return Err(format!("lifecycle-ping record did not survive hard-crash recovery in its stopped state: {ping_state_after_crash}"));
+            return Err(format!(
+                "lifecycle-ping record did not survive hard-crash recovery in its stopped state: {ping_state_after_crash}"
+            ));
         }
         let submit_trace_path = fixture.root.join("state/workload.submit-trace");
         let resume_count_before_replay =
@@ -2937,7 +3118,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let mut expected_ping_replay = submitted.clone();
         expected_ping_replay["replayed"] = json!(true);
         if ping_submit_replay != expected_ping_replay {
-            return Err(format!("lifecycle-ping Submit receipt changed after receipt seeding and hard-crash recovery: original={submitted}; replay={ping_submit_replay}"));
+            return Err(format!(
+                "lifecycle-ping Submit receipt changed after receipt seeding and hard-crash recovery: original={submitted}; replay={ping_submit_replay}"
+            ));
         }
         let ping_state_after_replay = pipe_request(
             &fixture.pipe_name,
@@ -2951,7 +3134,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 != Some(workload_capacity_seed.original_record_observation.as_str())
             || resume_count_after_replay != resume_count_before_replay
         {
-            return Err(format!("lifecycle-ping Submit replay changed its stopped record or launched a process: get={ping_state_after_replay}; resume markers={resume_count_before_replay}->{resume_count_after_replay}"));
+            return Err(format!(
+                "lifecycle-ping Submit replay changed its stopped record or launched a process: get={ping_state_after_replay}; resume markers={resume_count_before_replay}->{resume_count_after_replay}"
+            ));
         }
 
         set_stage(&mut evidence, "workload_stop_receipt_capacity_stop_at_cap");
@@ -2964,7 +3149,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             || crash_stopped["desired"]["revision"] != 2
             || crash_stopped["observed"]["phase"] != "lost"
         {
-            return Err(format!("hard-crash workload Stop did not persist stopped state at full Submit receipt capacity: {crash_stopped}"));
+            return Err(format!(
+                "hard-crash workload Stop did not persist stopped state at full Submit receipt capacity: {crash_stopped}"
+            ));
         }
         let snapshot_after_stop = query_workload_capacity_snapshot(
             &workload_database,
@@ -3019,7 +3206,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let mut expected_stop_replay = crash_stop.clone();
         expected_stop_replay["replayed"] = json!(true);
         if crash_stop_replay != expected_stop_replay {
-            return Err(format!("hard-crash workload Stop replay changed its durable receipt: original={crash_stop}; replay={crash_stop_replay}"));
+            return Err(format!(
+                "hard-crash workload Stop replay changed its durable receipt: original={crash_stop}; replay={crash_stop_replay}"
+            ));
         }
         let crash_stopped_after_replay = pipe_request(
             &fixture.pipe_name,
@@ -3047,7 +3236,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             || replay_status.current_state != ServiceState::Running
             || replay_status.process_id != Some(stop_replay_pid)
         {
-            return Err(format!("Stop replay changed durable state, relaunched a workload, or lost service readiness: get={crash_stopped_after_replay}; state={snapshot_after_stop_replay:?}; service={replay_status:?}"));
+            return Err(format!(
+                "Stop replay changed durable state, relaunched a workload, or lost service readiness: get={crash_stopped_after_replay}; state={snapshot_after_stop_replay:?}; service={replay_status:?}"
+            ));
         }
 
         set_stage(
@@ -3064,7 +3255,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let overflow_error = pipe_request(&fixture.pipe_name, "workload_submit", overflow_payload)
             .expect_err("new Submit must be denied at the ordinary workload receipt cap");
         if !overflow_error.contains(r#"{"Err":"resource_exhausted"}"#) {
-            return Err(format!("new Submit at workload receipt capacity returned the wrong fault: {overflow_error}"));
+            return Err(format!(
+                "new Submit at workload receipt capacity returned the wrong fault: {overflow_error}"
+            ));
         }
         let snapshot_after_overflow = query_workload_capacity_snapshot(
             &workload_database,
@@ -3087,7 +3280,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             || overflow_status.process_id != Some(stop_replay_pid)
             || resume_count_after_overflow != resume_count_before_replay
         {
-            return Err(format!("resource-exhausted Submit changed records/receipts, launched a process, or stopped SCM: state={snapshot_after_overflow:?}; service={overflow_status:?}; resume markers={resume_count_before_replay}->{resume_count_after_overflow}"));
+            return Err(format!(
+                "resource-exhausted Submit changed records/receipts, launched a process, or stopped SCM: state={snapshot_after_overflow:?}; service={overflow_status:?}; resume markers={resume_count_before_replay}->{resume_count_after_overflow}"
+            ));
         }
 
         // Remove only the synthetic same-scope seed rows so later lifecycle
@@ -3124,7 +3319,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             || cleaned_capacity_state.overflow_record_present
             || cleaned_capacity_state.overflow_receipt_present
         {
-            return Err(format!("temporary workload receipt seeds were not removed cleanly: removed={seeded_rows_removed}; state={cleaned_capacity_state:?}"));
+            return Err(format!(
+                "temporary workload receipt seeds were not removed cleanly: removed={seeded_rows_removed}; state={cleaned_capacity_state:?}"
+            ));
         }
         run_service_cli(fixture, "start")?;
         let service_after_seed_cleanup = wait_running(
@@ -4126,6 +4323,7 @@ fn create_fixture_with_ace_crash(
             &control_dir,
             &bin_dir,
             status_captured_at_ms,
+            format!("dashboard-scm-owner-{nonce}"),
         )?;
         fixture_slot.as_mut().unwrap().dashboard_service_session = Some(dashboard);
     }
@@ -4142,6 +4340,7 @@ fn create_dashboard_service_session(
     control_dir: &Path,
     bin_dir: &Path,
     status_captured_at_ms: u64,
+    dashboard_owner: String,
 ) -> Result<DashboardServiceSession, String> {
     let manifest_path = std::env::var_os("OZMA_DASHBOARD_PORTABLE_MANIFEST")
         .map(PathBuf::from)
@@ -4192,6 +4391,7 @@ fn create_dashboard_service_session(
     for capability in &granted_capabilities {
         match capability.as_str() {
             "org.ozma.app.settings.private" => allowed_operations.extend([5, 6]),
+            "org.ozma.fs.read" => allowed_operations.extend([35, 36, 37]),
             "org.ozma.status.read" => allowed_operations.push(30),
             "org.ozma.log.append" => allowed_operations.push(20),
             other => {
@@ -4245,11 +4445,12 @@ fn create_dashboard_service_session(
         &staged_runtime_path,
         false,
         status_captured_at_ms,
+        &dashboard_owner,
     )?;
     let context = AppSessionContext {
         app_instance: format!("dashboard-scm-{}", identity.pid),
         session: format!("dashboard-scm-session-{}", identity.pid),
-        owner: format!("dashboard-scm-owner-{}", identity.pid),
+        owner: dashboard_owner,
         artifact_sha256: Some(executable_sha256.clone()),
         session_log_limits: Some(log_limits.clone()),
         settings: Some(SessionSettingsScope {
@@ -4295,6 +4496,7 @@ fn create_dashboard_service_session(
         allowed_operations,
         catalog_entry,
         original_catalog: original_catalog.to_vec(),
+        file_entry_entries: Vec::new(),
         exit_code: None,
     })
 }
@@ -4455,6 +4657,7 @@ fn spawn_suspended_dashboard(
     runtime_manifest_path: &Path,
     expect_replay: bool,
     status_captured_at_ms: u64,
+    owner: &str,
 ) -> Result<(HANDLE, HANDLE, ClientIdentity), String> {
     let executable_w: Vec<u16> = executable
         .as_os_str()
@@ -4462,11 +4665,12 @@ fn spawn_suspended_dashboard(
         .chain(Some(0))
         .collect();
     let command = format!(
-        "\"{}\" --scm-service-smoke \"{}\" \"{}\" {}{}",
+        "\"{}\" --scm-service-smoke \"{}\" \"{}\" {} \"{}\"{}",
         executable.display(),
         pipe_name,
         runtime_manifest_path.display(),
         status_captured_at_ms,
+        owner,
         if expect_replay {
             " --expect-replay"
         } else {
@@ -5286,6 +5490,77 @@ fn seed_scm_file_entries(
     Ok(entry_ids)
 }
 
+fn seed_dashboard_file_entry_items(
+    database: &Path,
+    dashboard_owner: &str,
+    foreign_owner: &str,
+) -> Result<(Vec<(u64, u64)>, Vec<(u64, u64)>), String> {
+    let mut connection = Connection::open(database)
+        .map_err(|error| format!("open Dashboard OzmaFS database: {error}"))?;
+    connection
+        .busy_timeout(Duration::from_secs(10))
+        .map_err(|error| format!("set Dashboard OzmaFS seed timeout: {error}"))?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin Dashboard item seed: {error}"))?;
+    for (owner, item, payload) in [
+        (
+            dashboard_owner,
+            "dashboard-file-a",
+            b"dashboard-a".as_slice(),
+        ),
+        (
+            dashboard_owner,
+            "dashboard-file-b",
+            b"dashboard-b".as_slice(),
+        ),
+        (
+            foreign_owner,
+            "dashboard-file-foreign",
+            b"dashboard-foreign".as_slice(),
+        ),
+    ] {
+        let revision: u64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(revision),0)+1 FROM revisions WHERE owner=?1 AND item=?2",
+                params![owner, item],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("allocate Dashboard item revision: {error}"))?;
+        let digest = hex(&Sha256::digest(payload));
+        transaction
+            .execute(
+                "INSERT INTO revisions(owner,item,revision,digest,payload) VALUES(?1,?2,?3,?4,?5)",
+                params![owner, item, revision, digest, payload],
+            )
+            .map_err(|error| format!("seed Dashboard item revision {item}: {error}"))?;
+        transaction
+            .execute(
+                "INSERT INTO heads(owner,item,revision) VALUES(?1,?2,?3)",
+                params![owner, item, revision],
+            )
+            .map_err(|error| format!("seed Dashboard item head {item}: {error}"))?;
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("commit Dashboard item seed: {error}"))?;
+
+    let dashboard_entries = seed_scm_file_entries(
+        database,
+        dashboard_owner,
+        &[
+            ("/dashboard/a", "dashboard-file-a"),
+            ("/dashboard/b", "dashboard-file-b"),
+        ],
+    )?;
+    let foreign_entries = seed_scm_file_entries(
+        database,
+        foreign_owner,
+        &[("/dashboard/foreign", "dashboard-file-foreign")],
+    )?;
+    Ok((dashboard_entries, foreign_entries))
+}
+
 fn append_scm_file_entry(
     database: &Path,
     owner: &str,
@@ -6099,7 +6374,9 @@ fn seed_ozmafs_revisions_to_capacity(
         || capacity["synthetic_item_head"]["revision"] != head_revision
         || capacity["synthetic_item_head"]["bytes_length"] != 8
     {
-        return Err(format!("OzmaFS revision seed did not reach the owner quota: baseline={baseline}; capacity={capacity}; added={revisions_added}"));
+        return Err(format!(
+            "OzmaFS revision seed did not reach the owner quota: baseline={baseline}; capacity={capacity}; added={revisions_added}"
+        ));
     }
     validate_ozmafs_revision_seed_rows(database, owner, synthetic_item, revisions_added)?;
     Ok((baseline, capacity, revisions_added))
@@ -6180,7 +6457,9 @@ fn remove_ozmafs_revision_cap_seed(
         || head_rows_removed != 1
         || revision_rows_removed as u64 != revisions_added
     {
-        return Err(format!("OzmaFS revision-cap cleanup removed unexpected rows: receipts={receipt_rows_removed}, heads={head_rows_removed}, revisions={revision_rows_removed}, expected={revisions_added}"));
+        return Err(format!(
+            "OzmaFS revision-cap cleanup removed unexpected rows: receipts={receipt_rows_removed}, heads={head_rows_removed}, revisions={revision_rows_removed}, expected={revisions_added}"
+        ));
     }
     transaction
         .commit()
@@ -6830,7 +7109,9 @@ fn remove_ozmafs_item_cap_seed(
         || head_rows_removed as u64 != items_added
         || revision_rows_removed as u64 != items_added
     {
-        return Err(format!("OzmaFS item-cap cleanup removed unexpected rows: receipts={receipt_rows_removed}, heads={head_rows_removed}, revisions={revision_rows_removed}, expected_items={items_added}"));
+        return Err(format!(
+            "OzmaFS item-cap cleanup removed unexpected rows: receipts={receipt_rows_removed}, heads={head_rows_removed}, revisions={revision_rows_removed}, expected_items={items_added}"
+        ));
     }
     transaction
         .commit()
@@ -7519,7 +7800,9 @@ fn remove_ozmafs_receipt_capacity_rows(
         || overflow_heads_removed != 1
         || overflow_revisions_removed != 1
     {
-        return Err(format!("OzmaFS receipt-cap cleanup removed unexpected rows: seeds={seed_receipts_removed}/{seed_rows}, overflow_receipts={overflow_receipts_removed}, heads={overflow_heads_removed}, revisions={overflow_revisions_removed}"));
+        return Err(format!(
+            "OzmaFS receipt-cap cleanup removed unexpected rows: seeds={seed_receipts_removed}/{seed_rows}, overflow_receipts={overflow_receipts_removed}, heads={overflow_heads_removed}, revisions={overflow_revisions_removed}"
+        ));
     }
     transaction
         .commit()
@@ -7722,7 +8005,9 @@ fn seed_workload_receipts_to_capacity(
         || receipt_count < 0
         || receipt_count as u64 >= WORKLOAD_RECEIPT_CAPACITY
     {
-        return Err(format!("workload receipt table is not seedable: store_revision={store_revision}, records={record_count}, receipts={receipt_count}"));
+        return Err(format!(
+            "workload receipt table is not seedable: store_revision={store_revision}, records={record_count}, receipts={receipt_count}"
+        ));
     }
     let target_record: Option<(String, String, String, i64, String, String, String)> = transaction
         .query_row(
@@ -7764,7 +8049,10 @@ fn seed_workload_receipts_to_capacity(
         || original_store != 1
         || original_workload != 1
     {
-        return Err(format!("original lifecycle-ping Submit receipt has unexpected contents: operation={original_operation}, hash_len={}, store={original_store}, workload={original_workload}", original_hash.len()));
+        return Err(format!(
+            "original lifecycle-ping Submit receipt has unexpected contents: operation={original_operation}, hash_len={}, store={original_store}, workload={original_workload}",
+            original_hash.len()
+        ));
     }
 
     let mut receipt_count_added = 0_u64;
@@ -7810,7 +8098,9 @@ fn seed_workload_receipts_to_capacity(
                 original_workload,
             )
     {
-        return Err(format!("workload cap seed failed its preservation checks: receipts={receipt_count_at_capacity}, added={receipt_count_added}, records={record_count}->{record_count_after}"));
+        return Err(format!(
+            "workload cap seed failed its preservation checks: receipts={receipt_count_at_capacity}, added={receipt_count_added}, records={record_count}->{record_count_after}"
+        ));
     }
     transaction
         .commit()

@@ -3552,11 +3552,14 @@ The new 12-byte `ozmafs-byte-capacity-v1.json` vector reaches the exact logical
 limit, then verifies a quota receipt without revision mutation and exact replay
 after reopen across Core LocalItemStore, Core SQLite, the Core broker route,
 and Windows SQLite. It also verifies that a stale-CAS conflict charges only
-its retained receipt payload. Focused Core tests, the vector validator, runner mutation
-tests, and the Windows GNU selector under Wine pass locally. Native Windows
-confirmation for this new selector is pending. This is bounded provider parity
-evidence only; retain 2C `in_progress`, qualification `none`, and all existing
-physical durability and full-matrix limitations.
+its retained receipt payload. Focused Core tests, the vector validator, runner
+mutation tests, and the Windows GNU selector under Wine pass locally. Hosted
+run `49340667956` on commit `bcf6456` passed the native Windows standard-user
+host-boundary suite containing this selector, service configuration, SCM
+lifecycle, and strict report validation on Windows Server 2025 Datacenter
+build 26100. The overall Core/QEMU job remains in progress. This is bounded
+provider parity evidence only; retain 2C `in_progress`, qualification `none`,
+and all existing physical durability and full-matrix limitations.
 
 ### OzmaFS file-entry change-feed capacity parity (2026-12-15)
 

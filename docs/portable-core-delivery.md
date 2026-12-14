@@ -2071,18 +2071,21 @@ retained request receipt adds the payload charge without changing revisions.
 The shared storage runner passes 42 checks with one Windows-native-only skip;
 report `/tmp/ozmaos-byte-capacity-parity.json` SHA-256
 `b116204d98c2643b0278416a8e0bbcedd8c81abb7bfc0a6022c6cffaf38c6762`. Core and
-Windows GNU/Wine focused selectors pass locally. Legacy LocalItemStore receipts
-without payload lengths remain zero-charge for compatibility. Native hosted
-Windows confirmation and the broader 2C provider matrix remain open; keep 2C
-`in_progress` and qualification `none`.
+Windows GNU/Wine focused selectors pass locally. Hosted run `49340667956` on
+`bcf6456` passed the native Windows host-boundary suite containing the byte
+capacity selector, service configuration, SCM lifecycle, and strict report
+validation on Windows Server 2025 Datacenter build 26100. Legacy LocalItemStore
+receipts without payload lengths remain zero-charge for compatibility. This
+remains bounded native development evidence; the broader 2C provider matrix
+stays open, with 2C `in_progress` and qualification `none`.
 
 The file-entry row-capacity vector now has native Windows evidence. Hosted run
 `49329798798` on `51c6f76` passed the unfiltered native standard-user host
 suite, service configuration, SCM lifecycle, and report validation on Windows
 Server 2025 Datacenter build 26100; the suite includes the row-capacity
 selector. The overall run later completed with failure because its macOS SDK
-job was cancelled. This does not alter the completed Windows evidence or
-qualify 2C.
+job was cancelled. Run `49340667956` on `bcf6456` passed the same native Windows
+jobs, independently confirming the selector. This does not qualify 2C.
 
 Core file-entry process-interruption coverage now exercises the actual
 LocalItemStore create, create-replacement, move, and move-replacement routes at

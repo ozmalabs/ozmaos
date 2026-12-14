@@ -2922,7 +2922,7 @@
       "stage": 2,
       "owner": "storage-provider",
       "status": "in_progress",
-      "evidence": "model-tested",
+      "evidence": "native-host-tested",
       "prerequisites": [
         "windows-scm-ozmafs-receipt-capacity"
       ],
@@ -2940,7 +2940,7 @@
         "/tmp/ozmaos-byte-capacity-parity.json"
       ],
       "limitations": [
-        "A 12-byte shared vector exercises exact logical capacity, stale-CAS receipt charging, denial with unchanged revision state and one retained terminal receipt, and exact replay after reopen across Core LocalItemStore, Core SQLite, the Core broker route, and Windows SQLite. The shared storage runner passed 42 checks with one Windows-native-only skip; report /tmp/ozmaos-byte-capacity-parity.json SHA-256 b116204d98c2643b0278416a8e0bbcedd8c81abb7bfc0a6022c6cffaf38c6762. The local Windows GNU selector under Wine passed; the runner and vector-mutation tests are registered. Windows receipt-inclusive accounting is preserved as the contract: committed revision payload plus all retained receipt payload_bytes. Legacy LocalItemStore receipts without payload_bytes deserialize as zero-charge, an acknowledged historical undercount. The Windows 64 MiB database/page/WAL reserve remains a separate provider-specific guard. Native Windows execution of this new byte-capacity selector is pending; no physical power-loss, full-provider-matrix, or qualification claim is made. Keep 2C in_progress and qualification none."
+        "A 12-byte shared vector exercises exact logical capacity, stale-CAS receipt charging, denial with unchanged revision state and one retained terminal receipt, and exact replay after reopen across Core LocalItemStore, Core SQLite, the Core broker route, and Windows SQLite. The shared storage runner passed 42 checks with one Windows-native-only skip; report /tmp/ozmaos-byte-capacity-parity.json SHA-256 b116204d98c2643b0278416a8e0bbcedd8c81abb7bfc0a6022c6cffaf38c6762. The local Windows GNU selector under Wine passed; the runner and vector-mutation tests are registered. Hosted run 49340667956 on commit bcf6456 passed the full native Windows standard-user host suite, service configuration, SCM lifecycle, and strict report validation on Windows Server 2025 Datacenter build 26100; the unfiltered host suite includes this byte-capacity selector. This is native development evidence, not qualification. Windows receipt-inclusive accounting is preserved as the contract: committed revision payload plus all retained receipt payload_bytes. Legacy LocalItemStore receipts without payload_bytes deserialize as zero-charge, an acknowledged historical undercount. The Windows 64 MiB database/page/WAL reserve remains a separate provider-specific guard. No physical power-loss, full-provider-matrix, or qualification claim is made. Keep 2C in_progress and qualification none."
       ]
     },
     {

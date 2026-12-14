@@ -322,9 +322,129 @@ static int verify_scm_status_snapshot(ozma_client_t *client, unsigned long long 
     return 0;
 }
 
+static int has_json_text(const ozma_buffer_t *response, const char *text) {
+    return response != NULL && bytes_contain(ozma_buffer_data(response),
+        ozma_buffer_len(response), text, strlen(text));
+}
+
+static int verify_entry_page(ozma_buffer_t *response, const char *path,
+                             const char *item, unsigned sequence,
+                             int feed, const char *owner) {
+    char path_field[256], item_field[256], sequence_field[64], owner_field[384];
+    if (snprintf(path_field, sizeof(path_field), "\"path\":\"%s\"", path) < 0 ||
+        snprintf(item_field, sizeof(item_field), "\"item\":\"%s\"", item) < 0 ||
+        snprintf(sequence_field, sizeof(sequence_field), feed ?
+                 "\"sequence\":%u" : "\"item_revision\":%u", sequence) < 0 ||
+        (owner != NULL && snprintf(owner_field, sizeof(owner_field),
+                                    "\"owner\":\"%s\"", owner) < 0))
+        return 0;
+    return has_json_text(response, path_field) && has_json_text(response, item_field) &&
+           (feed ? has_json_text(response, sequence_field) : 1) &&
+           (owner == NULL || has_json_text(response, owner_field));
+}
+
+static int run_windows_file_entry_smoke(ozma_client_t *client, const char *owner,
+                                        int expect_replay) {
+    static const uint8_t path_a[] = "/dashboard/a";
+    static const uint8_t path_foreign[] = "/dashboard/foreign";
+    static const uint8_t wrong_owner[] = "windows-scm-integration-owner";
+    ozma_buffer_t *response = NULL;
+    ozma_status_t status = ozma_ozmafs_entry_lookup(
+        client, path_a, sizeof(path_a) - 1, &response);
+    if (status != OZMA_STATUS_OK || !has_json_text(response, "\"path\":\"/dashboard/a\"") ||
+        !has_json_text(response, "\"item\":\"dashboard-file-a\"")) {
+        fprintf(stderr, "SCM file-entry lookup for /dashboard/a failed with status %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    ozma_buffer_destroy(response);
+    response = NULL;
+    status = ozma_ozmafs_entry_lookup(client, path_foreign,
+        sizeof(path_foreign) - 1, &response);
+    if (status != OZMA_STATUS_NOT_FOUND || response != NULL) {
+        fprintf(stderr, "SCM foreign file-entry lookup was not hidden: %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+
+    ozma_file_entry_cursor_t feed_cursor = {
+        (const uint8_t *)owner, strlen(owner), 2, 1
+    };
+    ozma_file_entry_snapshot_cursor_t snapshot_cursor = {
+        (const uint8_t *)owner, strlen(owner), 2, 2,
+        path_a, sizeof(path_a) - 1
+    };
+    if (!expect_replay) {
+        status = ozma_ozmafs_entry_feed(client, NULL, 1, &response);
+        if (status != OZMA_STATUS_OK || !has_json_text(response, "\"watermark\":2") ||
+            !has_json_text(response, "\"after_sequence\":1") ||
+            !verify_entry_page(response, "/dashboard/a", "dashboard-file-a", 1, 1, owner)) {
+            fprintf(stderr, "SCM first file-entry feed page failed with status %d\n", (int)status);
+            ozma_buffer_destroy(response);
+            return 1;
+        }
+        ozma_buffer_destroy(response);
+        response = NULL;
+        status = ozma_ozmafs_entry_snapshot(client, NULL, 1, &response);
+        if (status != OZMA_STATUS_OK || !has_json_text(response, "\"entry_sequence\":2") ||
+            !has_json_text(response, "\"content_sequence\":2") ||
+            !has_json_text(response, "\"after_path\":\"/dashboard/a\"") ||
+            !verify_entry_page(response, "/dashboard/a", "dashboard-file-a", 1, 0, owner)) {
+            fprintf(stderr, "SCM first file-entry snapshot page failed with status %d\n", (int)status);
+            ozma_buffer_destroy(response);
+            return 1;
+        }
+        ozma_buffer_destroy(response);
+        response = NULL;
+    }
+    ozma_file_entry_cursor_t foreign_feed_cursor = {
+        wrong_owner, sizeof(wrong_owner) - 1, 2, 1
+    };
+    status = ozma_ozmafs_entry_feed(client, &foreign_feed_cursor, 1, &response);
+    if (status != OZMA_STATUS_INVALID_ARGUMENT || response != NULL) {
+        fprintf(stderr, "SCM foreign-owner feed cursor was not rejected: %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    ozma_file_entry_snapshot_cursor_t foreign_snapshot_cursor = {
+        wrong_owner, sizeof(wrong_owner) - 1, 2, 2,
+        path_a, sizeof(path_a) - 1
+    };
+    status = ozma_ozmafs_entry_snapshot(client, &foreign_snapshot_cursor, 1, &response);
+    if (status != OZMA_STATUS_INVALID_ARGUMENT || response != NULL) {
+        fprintf(stderr, "SCM foreign-owner snapshot cursor was not rejected: %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    status = ozma_ozmafs_entry_feed(client, &feed_cursor, 1, &response);
+    if (status != OZMA_STATUS_OK || !has_json_text(response, "\"watermark\":2") ||
+        !has_json_text(response, "\"next\":null") ||
+        !verify_entry_page(response, "/dashboard/b", "dashboard-file-b", 2, 1, NULL)) {
+        fprintf(stderr, "SCM resumed file-entry feed page failed with status %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    ozma_buffer_destroy(response);
+    response = NULL;
+    status = ozma_ozmafs_entry_snapshot(client, &snapshot_cursor, 1, &response);
+    if (status != OZMA_STATUS_OK || !has_json_text(response, "\"entry_sequence\":2") ||
+        !has_json_text(response, "\"content_sequence\":2") ||
+        !has_json_text(response, "\"next\":null") || !verify_entry_page(response,
+            "/dashboard/b", "dashboard-file-b", 2, 0, NULL)) {
+        fprintf(stderr, "SCM resumed file-entry snapshot page failed with status %d\n", (int)status);
+        ozma_buffer_destroy(response);
+        return 1;
+    }
+    ozma_buffer_destroy(response);
+    puts(expect_replay ? "file-entry-read: replay pages and owner-bound cursors passed" :
+                         "file-entry-read: lookup, paging, and owner-bound cursors passed");
+    return 0;
+}
+
 static int run_windows_scm_service_smoke(const uint8_t *pipe_name,
                                         size_t pipe_name_len,
                                         const char *runtime_manifest_path,
+                                        const char *owner,
                                         int expect_replay,
                                         unsigned long long expected_status_timestamp) {
     static const uint8_t settings_put[] =
@@ -364,6 +484,11 @@ static int run_windows_scm_service_smoke(const uint8_t *pipe_name,
 
     ozma_buffer_t *response = NULL;
     if (verify_scm_status_snapshot(client, expected_status_timestamp) != 0) {
+        ozma_client_destroy(client);
+        ozma_windows_pipe_provider_destroy(transport);
+        return 1;
+    }
+    if (run_windows_file_entry_smoke(client, owner, expect_replay) != 0) {
         ozma_client_destroy(client);
         ozma_windows_pipe_provider_destroy(transport);
         return 1;
@@ -528,15 +653,18 @@ int main(int argc, char **argv) {
     ozma_unix_provider_destroy(transport);
     return failed ? 1 : 0;
 #elif defined(_WIN32)
-    if ((argc == 5 || argc == 6) && strcmp(argv[1], "--scm-service-smoke") == 0) {
+    if ((argc == 6 || argc == 7) && strcmp(argv[1], "--scm-service-smoke") == 0) {
         const uint8_t *service_pipe = (const uint8_t *)argv[2];
         errno = 0;
         char *timestamp_end = NULL;
         unsigned long long expected_timestamp = strtoull(argv[4], &timestamp_end, 10);
         if (errno || timestamp_end == argv[4] || *timestamp_end != '\0' || expected_timestamp == 0) return 2;
-        const int expect_replay = argc == 6 && strcmp(argv[5], "--expect-replay") == 0;
-        if (argc == 6 && !expect_replay) return 2;
-        return run_windows_scm_service_smoke(service_pipe, strlen(argv[2]), argv[3], expect_replay, expected_timestamp);
+        const char *owner = argv[5];
+        if (owner[0] == '\0' || strlen(owner) > 255) return 2;
+        const int expect_replay = argc == 7 && strcmp(argv[6], "--expect-replay") == 0;
+        if (argc == 7 && !expect_replay) return 2;
+        return run_windows_scm_service_smoke(service_pipe, strlen(argv[2]), argv[3],
+            owner, expect_replay, expected_timestamp);
     }
     if (argc == 3 && strcmp(argv[1], "--session-revocation-probe") == 0) {
         const uint8_t *probe_pipe = (const uint8_t *)argv[2];

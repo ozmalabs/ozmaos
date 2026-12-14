@@ -58,6 +58,7 @@ _runtime_bytes = _manifest_module.runtime_manifest_bytes(_runtime_manifest)
 _dashboard_pid = 20
 _dashboard_app_instance = f"dashboard-scm-{_dashboard_pid}"
 _dashboard_session = f"dashboard-scm-session-{_dashboard_pid}"
+_dashboard_owner = "dashboard-scm-owner-12345abcdef"
 CASES["dashboard_service_session"] = {
     "status": "passed",
     "installed_catalog_sha256": HASH,
@@ -97,10 +98,10 @@ CASES["dashboard_service_session"] = {
     },
     "app_instance": _dashboard_app_instance,
     "session": _dashboard_session,
-    "owner": f"dashboard-scm-owner-{_dashboard_pid}",
+    "owner": _dashboard_owner,
     "granted_capabilities": sorted(set(_runtime_manifest["required_capabilities"]) | {"org.ozma.log.append"}),
     "selected_optional_capabilities": ["org.ozma.log.append"],
-    "allowed_operations": [5, 6, 20, 30],
+    "allowed_operations": [5, 6, 20, 30, 35, 36, 37],
     "settings": {
         "namespace": _runtime_manifest["settings"]["namespace"],
         "max_value_bytes": _runtime_manifest["settings"]["max_value_bytes"],
@@ -112,7 +113,26 @@ CASES["dashboard_service_session"] = {
         "generation":7, "sequence":11, "captured_at_ms":1760000000000,
         "flags_v1":5, "flags":{"online":True,"muted":False,"charging":True},
     },
-    "calls": {"status_read":"passed", "settings_put": "passed", "settings_get": "passed", "log_append": "passed"},
+    "calls": {
+        "status_read":"passed", "settings_put": "passed", "settings_get": "passed", "log_append": "passed",
+        "file_entry_lookup":"passed", "file_entry_feed_first_page":"passed", "file_entry_snapshot_first_page":"passed",
+        "file_entry_foreign_lookup":"not_found", "file_entry_foreign_feed_cursor":"invalid_request",
+        "file_entry_foreign_snapshot_cursor":"invalid_request",
+    },
+    "file_entry_reads": {
+        "owner": _dashboard_owner, "foreign_owner": "windows-scm-integration-owner",
+        "entries": [
+            {"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":1},
+            {"entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":1},
+        ],
+        "rows_before":{"entries":2,"changes":2}, "rows_after":{"entries":2,"changes":2},
+        "foreign_rows_before":{"entries":1,"changes":1}, "foreign_rows_after":{"entries":1,"changes":1},
+        "lookup": {"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":1},
+        "feed_first": {"watermark":2,"entries":[{"sequence":1,"kind":"created","entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":1,"old_path":None,"replaced_entry_id":None}],"next":{"owner":_dashboard_owner,"watermark":2,"after_sequence":1}},
+        "snapshot_first": {"entry_sequence":2,"content_sequence":2,"entries":[{"entry_id":1,"path":"/dashboard/a","item":"dashboard-file-a","item_revision":1}],"next":{"owner":_dashboard_owner,"entry_sequence":2,"content_sequence":2,"after_path":"/dashboard/a"}},
+        "foreign_path":"/dashboard/foreign","foreign_lookup_fault":"not_found",
+        "foreign_feed_cursor_fault":"invalid_request","foreign_snapshot_cursor_fault":"invalid_request",
+    },
     "child_exit_code": 0,
     "catalog_entry_binding": {
         "process_id": _dashboard_pid,
@@ -124,7 +144,7 @@ CASES["dashboard_service_session"] = {
         "app_instance": _dashboard_app_instance,
         "session": _dashboard_session,
         "granted_capabilities": sorted(set(_runtime_manifest["required_capabilities"]) | {"org.ozma.log.append"}),
-        "allowed_operations": [5, 6, 20, 30],
+        "allowed_operations": [5, 6, 20, 30, 35, 36, 37],
         "settings": {
             "namespace": _runtime_manifest["settings"]["namespace"],
             "max_value_bytes": _runtime_manifest["settings"]["max_value_bytes"],
@@ -168,7 +188,7 @@ CASES["dashboard_service_restart_replay"] = {
     "status":"passed", "installed_catalog_sha256":HASH,
     "app_id":_portable_manifest["app_id"], "package_digest":_portable_manifest["package_digest"],
     "namespace":_runtime_manifest["settings"]["namespace"], "app_instance":_dashboard_app_instance,
-    "session":_dashboard_session, "owner":f"dashboard-scm-owner-{_dashboard_pid}",
+    "session":_dashboard_session, "owner":_dashboard_owner,
     "settings_request_id":_dashboard_settings_request_id, "settings_replayed":True,
     "settings_value":"manifest-session", "settings_revision":1, "settings_receipts":1,
     "log_request_id":_dashboard_log_request_id, "log_replayed":True,
@@ -179,6 +199,15 @@ CASES["dashboard_service_restart_replay"] = {
     "new_identity":{"pid":21,"process_created_filetime":3000,"executable_path":r"C:\Program Files\OzmaScmFixture-123\bin\ozma-dashboard.exe","token_user_sid":"S-1-5-21-10-20-30-1001"},
     "dashboard_executable_sha256":HASH,"child_exit_code":0,
     "status_snapshot":CASES["dashboard_service_session"]["status_snapshot"].copy(),
+    "file_entry_resume": {
+        "owner":_dashboard_owner, "app_instance":_dashboard_app_instance,
+        "session":_dashboard_session, "service_pid_before":11, "service_pid_after_restart":12,
+        "feed_cursor":{"owner":_dashboard_owner,"watermark":2,"after_sequence":1},
+        "feed_page":{"watermark":2,"entries":[{"sequence":2,"kind":"created","entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":1}],"next":None},
+        "snapshot_cursor":{"owner":_dashboard_owner,"entry_sequence":2,"content_sequence":2,"after_path":"/dashboard/a"},
+        "snapshot_page":{"entry_sequence":2,"content_sequence":2,"entries":[{"entry_id":2,"path":"/dashboard/b","item":"dashboard-file-b","item_revision":1}],"next":None},
+        "owner_continuity":True,
+    },
 }
 CASES["dashboard_service_restart_replay"]["catalog_entry_binding"] = {
     "process_id":21,"process_created_filetime":3000,
@@ -186,9 +215,9 @@ CASES["dashboard_service_restart_replay"]["catalog_entry_binding"] = {
     "executable_path":r"C:\Program Files\OzmaScmFixture-123\bin\ozma-dashboard.exe",
     "artifact_sha256":HASH,"app_id":_portable_manifest["app_id"],
     "app_instance":_dashboard_app_instance,"session":_dashboard_session,
-    "owner":f"dashboard-scm-owner-{_dashboard_pid}",
+    "owner":_dashboard_owner,
     "granted_capabilities":sorted(set(_runtime_manifest["required_capabilities"]) | {"org.ozma.log.append"}),
-    "allowed_operations":[5,6,20,30],
+    "allowed_operations":[5,6,20,30,35,36,37],
     "settings":{"namespace":_runtime_manifest["settings"]["namespace"],"max_value_bytes":_runtime_manifest["settings"]["max_value_bytes"]},
     "log_limits":_runtime_manifest["log_limits"],
 }
@@ -233,18 +262,18 @@ CASES["file_entry_service_restart"] = {
     "owner": FILE_ENTRY_OWNER,
     "service_pid_before": 10,
     "service_pid_after": 12,
-    "entry_a_id": 1,
-    "entry_b_id": 2,
+    "entry_a_id": 4,
+    "entry_b_id": 5,
     "entry_a_revision": 3,
     "entry_b_revision": 4,
     "lookup": {
-        "entry_id": 1,
+        "entry_id": 4,
         "path": "/scm/a",
         "item": "scm-entry-a",
         "item_revision": 3,
     },
     "lookup_after_restart": {
-        "entry_id": 1,
+        "entry_id": 4,
         "path": "/scm/a",
         "item": "scm-entry-a",
         "item_revision": 3,
@@ -255,7 +284,7 @@ CASES["file_entry_service_restart"] = {
             {
                 "sequence": 1,
                 "kind": "created",
-                "entry_id": 1,
+                "entry_id": 4,
                 "old_path": None,
                 "path": "/scm/a",
                 "item": "scm-entry-a",
@@ -275,7 +304,7 @@ CASES["file_entry_service_restart"] = {
             {
                 "sequence": 2,
                 "kind": "created",
-                "entry_id": 2,
+                "entry_id": 5,
                 "old_path": None,
                 "path": "/scm/b",
                 "item": "scm-entry-b",
@@ -289,7 +318,7 @@ CASES["file_entry_service_restart"] = {
         "entry_sequence": 2,
         "content_sequence": 4,
         "entries": [
-            {"entry_id": 1, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3}
+            {"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3}
         ],
         "next": {
             "owner": FILE_ENTRY_OWNER,
@@ -302,7 +331,7 @@ CASES["file_entry_service_restart"] = {
         "entry_sequence": 2,
         "content_sequence": 4,
         "entries": [
-            {"entry_id": 2, "path": "/scm/b", "item": "scm-entry-b", "item_revision": 4}
+            {"entry_id": 5, "path": "/scm/b", "item": "scm-entry-b", "item_revision": 4}
         ],
         "next": None,
     },
@@ -311,7 +340,8 @@ CASES["file_entry_cursor_authorization"] = {
     "status": "passed",
     "owner": FILE_ENTRY_OWNER,
     "valid_owner_cursor_resume": "passed",
-    "entry_b_id": 2,
+    "entry_a_id": 4,
+    "entry_b_id": 5,
     "entry_b_revision": 4,
     "foreign_owner": {
         "feed_error": "invalid_request",
@@ -338,18 +368,18 @@ CASES["file_entry_cursor_authorization"] = {
         "put_outcome": "committed",
         "old_item_revision": 3,
         "new_item_revision": 5,
-        "lookup_before": {"entry_id": 1, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3},
-        "lookup_after": {"entry_id": 1, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 5},
+        "lookup_before": {"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3},
+        "lookup_after": {"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 5},
         "snapshot_before": {
             "entry_sequence": 2,
             "content_sequence": 4,
-            "entries": [{"entry_id": 1, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3}],
+            "entries": [{"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3}],
             "next": {"owner": FILE_ENTRY_OWNER, "entry_sequence": 2, "content_sequence": 4, "after_path": "/scm/a"},
         },
         "snapshot_after": {
             "entry_sequence": 2,
             "content_sequence": 5,
-            "entries": [{"entry_id": 1, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 5}],
+            "entries": [{"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 5}],
             "next": {"owner": FILE_ENTRY_OWNER, "entry_sequence": 2, "content_sequence": 5, "after_path": "/scm/a"},
         },
     },
@@ -368,7 +398,7 @@ CASES["file_entry_cursor_authorization"] = {
             {
                 "sequence": 2,
                 "kind": "created",
-                "entry_id": 2,
+                "entry_id": 5,
                 "old_path": None,
                 "path": "/scm/b",
                 "item": "scm-entry-b",
@@ -377,7 +407,7 @@ CASES["file_entry_cursor_authorization"] = {
             }
         ],
         "restored_snapshot_entries": [
-            {"entry_id": 2, "path": "/scm/b", "item": "scm-entry-b", "item_revision": 4}
+            {"entry_id": 5, "path": "/scm/b", "item": "scm-entry-b", "item_revision": 4}
         ],
     },
 }
@@ -1209,6 +1239,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("app_id", lambda c: c.__setitem__("app_id", "org.ozma.other")),
             ("package_digest", lambda c: c.__setitem__("package_digest", "sha256:" + "f" * 64)),
             ("required_grant", lambda c: c["granted_capabilities"].remove("org.ozma.status.read")),
+            ("filesystem_read_grant", lambda c: c["granted_capabilities"].remove("org.ozma.fs.read")),
             ("optional_selection", lambda c: c["selected_optional_capabilities"].append("org.ozma.workload.get")),
             ("extra_admin_grant", lambda c: c["granted_capabilities"].append("org.ozma.fs.write")),
             ("operation_allowlist", lambda c: c["allowed_operations"].append(35)),
@@ -1226,6 +1257,11 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("catalog_entry_digest", lambda c: c["catalog_entry_binding"].__setitem__("artifact_sha256", "f" * 64)),
             ("catalog_entry_scope", lambda c: c["catalog_entry_binding"]["settings"].__setitem__("namespace", "org.ozma.other")),
             ("catalog_entry_operations", lambda c: c["catalog_entry_binding"]["allowed_operations"].append(35)),
+            ("missing_file_operation", lambda c: c["allowed_operations"].remove(36)),
+            ("file_entry_foreign_owner", lambda c: c["file_entry_reads"].__setitem__("foreign_owner", c["owner"])),
+            ("file_entry_rows_changed", lambda c: c["file_entry_reads"]["foreign_rows_after"].__setitem__("entries", 2)),
+            ("file_entry_page", lambda c: c["file_entry_reads"]["feed_first"]["entries"][0].__setitem__("item", "foreign-item")),
+            ("file_entry_cursor", lambda c: c["file_entry_reads"]["snapshot_first"]["next"].__setitem__("after_path", "/dashboard/b")),
         ]
         for name, mutate in mutations:
             with self.subTest(mutation=name):
@@ -1290,6 +1326,12 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("same_pid", lambda c: c["new_identity"].__setitem__("pid", c["old_identity"]["pid"])),
             ("package", lambda c: c.__setitem__("package_digest", "sha256:" + "f" * 64)),
             ("status_snapshot", lambda c: c["status_snapshot"].__setitem__("sequence", 12)),
+            ("file_entry_missing_owner", lambda c: c["file_entry_resume"].pop("owner")),
+            ("file_entry_foreign_owner", lambda c: c["file_entry_resume"]["feed_cursor"].__setitem__("owner", "foreign-owner")),
+            ("file_entry_page", lambda c: c["file_entry_resume"]["feed_page"]["entries"][0].__setitem__("item_revision", 2)),
+            ("file_entry_cursor", lambda c: c["file_entry_resume"]["snapshot_cursor"].__setitem__("content_sequence", 3)),
+            ("file_entry_same_pid", lambda c: c["file_entry_resume"].__setitem__("service_pid_after_restart", c["file_entry_resume"]["service_pid_before"])),
+            ("file_entry_binding", lambda c: c["file_entry_resume"].__setitem__("session", "foreign-session")),
         )
         for name, mutate in mutations:
             with self.subTest(mutation=name):
@@ -1304,7 +1346,7 @@ class WindowsServiceReportTests(unittest.TestCase):
     def test_file_entry_service_restart_binds_owner_cursors_and_service_pid(self) -> None:
         mutations = (
             ("owner", lambda case: case.__setitem__("owner", "foreign-owner")),
-            ("entry_a_id_wrong", lambda case: case.__setitem__("entry_a_id", 3)),
+            ("entry_a_id_wrong", lambda case: case.__setitem__("entry_a_id", 1)),
             ("entry_b_id_wrong", lambda case: case.__setitem__("entry_b_id", 3)),
             ("entry_a_revision_wrong", lambda case: case.__setitem__("entry_a_revision", 0)),
             ("entry_b_revision_wrong", lambda case: case.__setitem__("entry_b_revision", 0)),
@@ -1321,7 +1363,7 @@ class WindowsServiceReportTests(unittest.TestCase):
                 lambda case: case["lookup"].__setitem__("item", "foreign-item"),
             ),
             ("lookup_missing_entry_id", lambda case: case["lookup"].pop("entry_id")),
-            ("lookup_wrong_entry_id", lambda case: case["lookup"].__setitem__("entry_id", 3)),
+            ("lookup_wrong_entry_id", lambda case: case["lookup"].__setitem__("entry_id", 1)),
             (
                 "lookup_after_restart_changed",
                 lambda case: case["lookup_after_restart"].__setitem__("item_revision", 2),
@@ -1422,6 +1464,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("catalog_rows_changed", lambda case: case["catalog_revocation"]["rows_after"].__setitem__("changes", 4)),
             ("catalog_count_zero", lambda case: case["catalog_revocation"]["rows_before"].__setitem__("entries", 0)),
             ("catalog_hash_missing", lambda case: case["catalog_revocation"].pop("revoked_catalog_sha256")),
+            ("entry_a_id_missing", lambda case: case.pop("entry_a_id")),
             ("entry_b_id_missing", lambda case: case.pop("entry_b_id")),
             ("entry_b_revision_missing", lambda case: case.pop("entry_b_revision")),
             ("entry_b_revision_mismatch", lambda case: case.__setitem__("entry_b_revision", 5)),

@@ -519,9 +519,9 @@ def validate_file_entry_service_restart(value: Any) -> None:
         and pid_after > 0
         and pid_before != pid_after
         and type(entry_a_id) is int
-        and entry_a_id == 1
+        and entry_a_id > 0
         and type(entry_b_id) is int
-        and entry_b_id == 2
+        and entry_b_id > entry_a_id
         and type(entry_a_revision) is int
         and entry_a_revision > 0
         and type(entry_b_revision) is int
@@ -627,7 +627,7 @@ def validate_file_entry_service_restart(value: Any) -> None:
         )
 
 
-def validate_file_entry_cursor_authorization(value: Any) -> None:
+def validate_file_entry_cursor_authorization(value: Any, restart_case: Any = None) -> None:
     owner = "windows-scm-integration-owner"
 
     def unchanged_rows(candidate: Any) -> bool:
@@ -653,6 +653,7 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
     content_update = value.get("content_revision_update")
     revoked = value.get("catalog_revocation")
     entry_b_id = value.get("entry_b_id")
+    entry_a_id = value.get("entry_a_id")
     entry_b_revision = value.get("entry_b_revision")
     pids = (
         [revoked.get(field) for field in ("service_pid_before", "service_pid_without_read", "service_pid_after_restore")]
@@ -663,6 +664,9 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
         value.get("valid_owner_cursor_resume") != "passed"
         or type(entry_b_id) is not int
         or entry_b_id <= 0
+        or type(entry_a_id) is not int
+        or entry_a_id <= 0
+        or entry_b_id <= entry_a_id
         or type(entry_b_revision) is not int
         or entry_b_revision <= 0
         or not isinstance(foreign, dict)
@@ -710,8 +714,8 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
         )
         or not isinstance(content_update.get("lookup_before"), dict)
         or not isinstance(content_update.get("lookup_after"), dict)
-        or content_update["lookup_before"].get("entry_id") != 1
-        or content_update["lookup_after"].get("entry_id") != 1
+        or content_update["lookup_before"].get("entry_id") != entry_a_id
+        or content_update["lookup_after"].get("entry_id") != entry_a_id
         or content_update["lookup_before"].get("path") != "/scm/a"
         or content_update["lookup_after"].get("path") != "/scm/a"
         or content_update["lookup_before"].get("item") != "scm-entry-a"
@@ -731,7 +735,7 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
         or content_update["snapshot_before"].get("entries")
         != [
             {
-                "entry_id": 1,
+                "entry_id": entry_a_id,
                 "path": "/scm/a",
                 "item": "scm-entry-a",
                 "item_revision": content_update.get("old_item_revision"),
@@ -740,7 +744,7 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
         or content_update["snapshot_after"].get("entries")
         != [
             {
-                "entry_id": 1,
+                "entry_id": entry_a_id,
                 "path": "/scm/a",
                 "item": "scm-entry-a",
                 "item_revision": content_update.get("new_item_revision"),
@@ -782,6 +786,11 @@ def validate_file_entry_cursor_authorization(value: Any) -> None:
         raise ValueError(
             "file_entry_cursor_authorization must prove foreign and stale cursor denial without effects and read-grant removal/restoration across service restarts"
         )
+    if isinstance(restart_case, dict) and (
+        value.get("entry_a_id") != restart_case.get("entry_a_id")
+        or value.get("entry_b_id") != restart_case.get("entry_b_id")
+    ):
+        raise ValueError("file-entry authorization IDs must match the owner-scoped service restart entries")
 
 
 def validate_settings_replay_conflict(value: Any) -> None:
@@ -898,6 +907,8 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
     if manifest.get("package_digest") != module.package_digest(manifest, deployment, PROJECT_ROOT):
         raise ValueError("Dashboard public manifest package digest is stale")
     runtime = module.runtime_manifest(manifest, deployment)
+    if "org.ozma.fs.read" not in runtime.get("required_capabilities", []):
+        raise ValueError("Dashboard portable manifest must require org.ozma.fs.read for file-entry reads")
     normalize_lines = lambda data: data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     manifest_sha = hashlib.sha256(normalize_lines(manifest_path.read_bytes())).hexdigest()
     deployment_sha = hashlib.sha256(normalize_lines(deployment_path.read_bytes())).hexdigest()
@@ -919,7 +930,7 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
             | {"org.ozma.log.append"}
         ),
         "selected_optional_capabilities": ["org.ozma.log.append"],
-        "allowed_operations": [5, 6, 20, 30],
+        "allowed_operations": [5, 6, 20, 30, 35, 36, 37],
         "settings": {
             "namespace": runtime["settings"]["namespace"],
             "max_value_bytes": runtime["settings"]["max_value_bytes"],
@@ -973,8 +984,50 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         raise ValueError("administrative session must retain its signed workload receipt owner")
     if value["app_instance"] != f"dashboard-scm-{dashboard_identity['pid']}" or value["session"] != f"dashboard-scm-session-{dashboard_identity['pid']}":
         raise ValueError("Dashboard app/session binding must be derived from its child process identity")
-    if value["owner"] != f"dashboard-scm-owner-{dashboard_identity['pid']}":
-        raise ValueError("Dashboard log owner binding must be stable across its service restart")
+    if not isinstance(value.get("owner"), str) or not re.fullmatch(
+        r"dashboard-scm-owner-[0-9]+[0-9a-f]{1,10}", value["owner"]
+    ):
+        raise ValueError("Dashboard owner must use the stable fixture nonce binding")
+    file_reads = value.get("file_entry_reads")
+    file_owner = value["owner"]
+    reads_entries = file_reads.get("entries") if isinstance(file_reads, dict) else None
+    if (
+        not isinstance(reads_entries, list) or len(reads_entries) != 2
+        or not all(isinstance(entry, dict) for entry in reads_entries)
+        or any(type(entry.get("entry_id")) is not int or entry["entry_id"] <= 0 for entry in reads_entries)
+        or reads_entries[0]["entry_id"] >= reads_entries[1]["entry_id"]
+    ):
+        raise ValueError("Dashboard file-entry read evidence must contain distinct increasing positive entry IDs")
+    foreign_owner = "windows-scm-integration-owner"
+    entry_a = {"entry_id": reads_entries[0]["entry_id"], "path": "/dashboard/a", "item": "dashboard-file-a", "item_revision": 1}
+    entry_b = {"entry_id": reads_entries[1]["entry_id"], "path": "/dashboard/b", "item": "dashboard-file-b", "item_revision": 1}
+    expected_file_reads = {
+        "owner": file_owner,
+        "foreign_owner": foreign_owner,
+        "entries": [entry_a, entry_b],
+        "rows_before": {"entries": 2, "changes": 2},
+        "rows_after": {"entries": 2, "changes": 2},
+        "foreign_rows_before": {"entries": 1, "changes": 1},
+        "foreign_rows_after": {"entries": 1, "changes": 1},
+        "lookup": entry_a,
+        "feed_first": {
+            "watermark": 2,
+            "entries": [{"sequence": 1, "kind": "created", **entry_a, "old_path": None, "replaced_entry_id": None}],
+            "next": {"owner": file_owner, "watermark": 2, "after_sequence": 1},
+        },
+        "snapshot_first": {
+            "entry_sequence": 2,
+            "content_sequence": 2,
+            "entries": [entry_a],
+            "next": {"owner": file_owner, "entry_sequence": 2, "content_sequence": 2, "after_path": "/dashboard/a"},
+        },
+        "foreign_path": "/dashboard/foreign",
+        "foreign_lookup_fault": "not_found",
+        "foreign_feed_cursor_fault": "invalid_request",
+        "foreign_snapshot_cursor_fault": "invalid_request",
+    }
+    if file_reads != expected_file_reads:
+        raise ValueError("Dashboard service session must prove owner-scoped file-entry lookup, feed, snapshot, and foreign denial")
     status_snapshot = value.get("status_snapshot")
     expected_status = {
         "source": "simulated_development",
@@ -1016,8 +1069,14 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
     if admin_identity["app_instance"] == value.get("app_instance") or admin_identity["session"] == value.get("session"):
         raise ValueError("Dashboard and administrative test sessions must have distinct app/session bindings")
     calls = value.get("calls")
-    if calls != {"status_read": "passed", "settings_put": "passed", "settings_get": "passed", "log_append": "passed"}:
-        raise ValueError("dashboard_service_session must prove StatusRead, SettingsPut/Get and optional LogAppend")
+    expected_calls = {
+        "status_read": "passed", "settings_put": "passed", "settings_get": "passed", "log_append": "passed",
+        "file_entry_lookup": "passed", "file_entry_feed_first_page": "passed",
+        "file_entry_snapshot_first_page": "passed", "file_entry_foreign_lookup": "not_found",
+        "file_entry_foreign_feed_cursor": "invalid_request", "file_entry_foreign_snapshot_cursor": "invalid_request",
+    }
+    if calls != expected_calls:
+        raise ValueError("dashboard_service_session must prove StatusRead, SettingsPut/Get, LogAppend, and owner-scoped file-entry reads")
     if value.get("child_exit_code") != 0:
         raise ValueError("manifest-bound Dashboard service smoke must exit successfully")
 
@@ -1992,6 +2051,41 @@ def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_
             raise ValueError(f"Dashboard replay must retain {field}")
     if value.get("owner") != initial.get("owner"):
         raise ValueError("Dashboard replay must retain the original log owner")
+    file_resume = value.get("file_entry_resume")
+    file_owner = initial.get("owner")
+    initial_file_reads = initial.get("file_entry_reads") if isinstance(initial, dict) else None
+    initial_entries = initial_file_reads.get("entries") if isinstance(initial_file_reads, dict) else None
+    if not isinstance(initial_entries, list) or len(initial_entries) != 2 or not all(isinstance(entry, dict) for entry in initial_entries):
+        raise ValueError("Dashboard replay requires the original file-entry metadata")
+    entry_b = initial_entries[1]
+    if entry_b != {"entry_id": entry_b.get("entry_id"), "path": "/dashboard/b", "item": "dashboard-file-b", "item_revision": 1}:
+        raise ValueError("Dashboard replay file-entry B metadata does not match the initial session")
+    expected_file_resume = {
+        "owner": file_owner,
+        "app_instance": initial.get("app_instance"),
+        "session": initial.get("session"),
+        "feed_cursor": {"owner": file_owner, "watermark": 2, "after_sequence": 1},
+        "feed_page": {
+            "watermark": 2,
+            "entries": [{"sequence": 2, "kind": "created", **entry_b}],
+            "next": None,
+        },
+        "snapshot_cursor": {
+            "owner": file_owner, "entry_sequence": 2, "content_sequence": 2, "after_path": "/dashboard/a",
+        },
+        "snapshot_page": {"entry_sequence": 2, "content_sequence": 2, "entries": [entry_b], "next": None},
+        "owner_continuity": True,
+    }
+    if not isinstance(file_resume, dict):
+        raise ValueError("Dashboard replay must resume file-entry cursors through the signed child")
+    for field, expected_value in expected_file_resume.items():
+        if file_resume.get(field) != expected_value:
+            raise ValueError(f"Dashboard replay file-entry {field} does not preserve the original owner and cursor")
+    for field in ("service_pid_before", "service_pid_after_restart"):
+        if type(file_resume.get(field)) is not int or file_resume[field] <= 0:
+            raise ValueError("Dashboard replay file-entry service PIDs must be positive integers")
+    if file_resume["service_pid_before"] == file_resume["service_pid_after_restart"]:
+        raise ValueError("Dashboard replay file-entry cursor resume must cross a service restart")
     if value.get("status_snapshot") != initial.get("status_snapshot"):
         raise ValueError("Dashboard replay must retain the configured StatusRead snapshot")
     request = {"key": "dashboard.scm-service", "value": "manifest-session", "expected_revision": 0}
@@ -2132,7 +2226,9 @@ def validate(report: Any) -> None:
     )
     validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
     validate_file_entry_service_restart(cases["file_entry_service_restart"])
-    validate_file_entry_cursor_authorization(cases["file_entry_cursor_authorization"])
+    validate_file_entry_cursor_authorization(
+        cases["file_entry_cursor_authorization"], cases["file_entry_service_restart"]
+    )
     validate_settings_replay_conflict(cases["restart_and_durable_replay"])
     overlap_case = cases["workload_overlap_lifecycle"]
     overlap_stop = overlap_case.get("normal_stop") if isinstance(overlap_case, dict) else None

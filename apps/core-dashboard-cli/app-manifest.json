@@ -1,11 +1,15 @@
 {
   "schema": "org.ozma.portable-app/1",
   "app_id": "org.ozma.core-dashboard-cli",
-  "package_digest": "sha256:90e9cb27f3260580c49d8bc2d727fbb471e84380cb2987ae57c8a0a02393d57a",
+  "package_digest": "sha256:d973ada8daa09c48a3673323246b5e9739e5f59708d590cadca9ba308c7301aa",
   "sdk_contract": "1",
   "capabilities": [
     {
       "id": "org.ozma.app.settings.private",
+      "requirement": "required"
+    },
+    {
+      "id": "org.ozma.fs.read",
       "requirement": "required"
     },
     {

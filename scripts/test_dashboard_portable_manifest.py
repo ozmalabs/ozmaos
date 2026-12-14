@@ -77,7 +77,7 @@ class DashboardPortableManifestTests(unittest.TestCase):
         session = MODULE.dashboard_session_manifest(self.manifest, self.deployment)
         self.assertEqual(
             session["required_capabilities"],
-            ["org.ozma.app.settings.private", "org.ozma.status.read"],
+            ["org.ozma.app.settings.private", "org.ozma.fs.read", "org.ozma.status.read"],
         )
         self.assertEqual(session["optional_capabilities"], ["org.ozma.log.append"])
         self.assertNotIn("org.ozma.log.read", session["optional_capabilities"])

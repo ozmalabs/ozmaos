@@ -35,7 +35,8 @@
     "platform_id": "org.ozma.os.core",
     "capability_mappings": {
       "org.ozma.app.settings.private": "org.ozma.app.settings.private",
-      "org.ozma.app.logging.write": "org.ozma.log.append"
+      "org.ozma.app.logging.write": "org.ozma.log.append",
+      "org.ozma.fs.read": "org.ozma.fs.read"
     },
     "additional_required_capabilities": [
       "org.ozma.status.read"
