@@ -2430,7 +2430,11 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         #[derive(Default)]
-        struct TestBackend(BTreeMap<WorkloadId, WorkloadObserved>);
+        struct TestBackend {
+            observed: BTreeMap<WorkloadId, WorkloadObserved>,
+            running_apply_calls: usize,
+            stopped_apply_calls: usize,
+        }
         impl crate::workload::WorkloadBackend for TestBackend {
             fn capabilities(&self) -> BackendCapabilities {
                 let mut capabilities = BackendCapabilities::default();
@@ -2449,7 +2453,7 @@ mod tests {
                 &mut self,
                 id: &WorkloadId,
             ) -> Result<WorkloadObserved, crate::workload::WorkloadError> {
-                Ok(self.0.get(id).cloned().unwrap_or(WorkloadObserved {
+                Ok(self.observed.get(id).cloned().unwrap_or(WorkloadObserved {
                     phase: crate::workload::ObservedPhase::Stopped,
                     applied_revision: None,
                     failure: None,
@@ -2460,7 +2464,11 @@ mod tests {
                 &mut self,
                 desired: &crate::workload::WorkloadDesired,
             ) -> Result<(), crate::workload::WorkloadError> {
-                self.0.insert(
+                match desired.phase {
+                    DesiredPhase::Running => self.running_apply_calls += 1,
+                    DesiredPhase::Stopped => self.stopped_apply_calls += 1,
+                }
+                self.observed.insert(
                     desired.id.clone(),
                     WorkloadObserved {
                         phase: match desired.phase {
@@ -2472,6 +2480,32 @@ mod tests {
                     },
                 );
                 Ok(())
+            }
+        }
+
+        // A transport can lose its response after the handler has committed
+        // the desired mutation. Keep the exact handler and authenticated
+        // context, return Unavailable once after commit, then pass the retry
+        // through the same dispatch path.
+        struct LoseFirstReply<'a, H> {
+            inner: &'a mut H,
+            lose_next: bool,
+            lost_response: Option<Value>,
+        }
+        impl<H: RequestHandler<RuntimeContext>> RequestHandler<RuntimeContext> for LoseFirstReply<'_, H> {
+            fn handle(
+                &mut self,
+                context: &RuntimeContext,
+                request: &BrokerRequest,
+            ) -> Result<Value, BrokerFault> {
+                let response = self.inner.handle(context, request)?;
+                if self.lose_next {
+                    self.lose_next = false;
+                    self.lost_response = Some(response);
+                    Err(BrokerFault::Unavailable)
+                } else {
+                    Ok(response)
+                }
             }
         }
 
@@ -2610,10 +2644,37 @@ mod tests {
             Err(BrokerFault::Denied)
         );
 
-        let result = handler.handle(&context, &submit).unwrap();
-        assert_eq!(result["admission"]["disposition"]["kind"], "granted");
-        assert_eq!(result["workload"]["disposition"], "desired_committed");
-        assert_eq!(result["execution"], "running");
+        let mut dispatch = LoseFirstReply {
+            inner: &mut handler,
+            lose_next: true,
+            lost_response: None,
+        };
+        assert_eq!(
+            dispatch.handle(&context, &submit),
+            Err(BrokerFault::Unavailable)
+        );
+        let committed_response = dispatch.lost_response.clone().unwrap();
+        assert_eq!(
+            committed_response["admission"]["disposition"]["kind"],
+            "granted"
+        );
+        assert_eq!(
+            committed_response["workload"]["disposition"],
+            "desired_committed"
+        );
+        assert_eq!(committed_response["execution"], "running");
+
+        let replay_response = dispatch.handle(&context, &submit).unwrap();
+        assert_eq!(replay_response["workload"]["replayed"], true);
+        assert_eq!(
+            replay_response["reservation_id"],
+            committed_response["reservation_id"]
+        );
+        assert_eq!(
+            replay_response["workload"]["store_revision"],
+            committed_response["workload"]["store_revision"]
+        );
+        drop(dispatch);
 
         // Reusing the same dispatch request ID with different workload
         // content must fail before creating a second desired record or
@@ -2700,7 +2761,9 @@ mod tests {
             .snapshot()
             .desired(&WorkloadId::parse("dashboard-other").unwrap())
             .is_none());
-        assert_eq!(backend.0.len(), 1);
+        assert_eq!(backend.observed.len(), 1);
+        assert_eq!(backend.running_apply_calls, 1);
+        assert_eq!(backend.stopped_apply_calls, 1);
 
         drop(workloads);
         drop(settings);

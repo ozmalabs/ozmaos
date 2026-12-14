@@ -105,16 +105,17 @@ and generic denial checks are broker unit tests. These layers provide useful
 coverage, but they do not yet implement the A4 mapping from capability manifest
 to dispatch template, instance, lease, and observed controller state.
 
-The authenticated RuntimeHandler dispatch test now verifies that a second
-Submit using the same request ID with changed workload content returns
-Conflict, creates no second desired record, and causes no second backend
-record. This is model-level broker dispatch evidence; QEMU/Unix-socket coverage
-is still open. Other open A4 cases are commit-then-timeout recovery through the
-same dispatch record, injected provider-unavailable observation, and
-revoked-handle rejection before workload effects. Exact Submit replay has
-model/process-restart evidence but no QEMU scenario. The joined 3B
-settings/generation path is separate and does not prove workload dispatch. No
-native-host A4 dispatch result or qualification is claimed; see the A4 row in
+The authenticated RuntimeHandler dispatch test now simulates a lost reply after
+the Submit handler commits: the first response is reported unavailable, and an
+exact retry through the same authenticated handler returns the original
+reservation receipt with `replayed=true` and no second Running backend apply.
+It also verifies changed workload content under that request ID returns
+Conflict without another desired or backend record. This remains model-level
+dispatch evidence; actual Unix-socket/QEMU commit-then-timeout recovery is
+still open. Provider-unavailable observation and revoked-handle rejection
+before workload effects also remain open. The joined 3B settings/generation
+path is separate and does not prove workload dispatch. No native-host A4
+dispatch result or qualification is claimed; see the A4 row in
 [`work-ledger.json`](work-ledger.json).
 
 Keep both SDK evidence pins unchanged while the schema conflict is reviewed:
