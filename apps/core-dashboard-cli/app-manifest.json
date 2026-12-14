@@ -1,7 +1,7 @@
 {
   "schema": "org.ozma.portable-app/1",
   "app_id": "org.ozma.core-dashboard-cli",
-  "package_digest": "sha256:22904fd2c20eb4fa8300e94a7f4cb07335d43d8742deb87e174f71dc2e97e6b4",
+  "package_digest": "sha256:80a63107f14408ff292c3eb69b88b0b63afa2da671c6b6d361cfeeecb5bb3558",
   "sdk_contract": "1",
   "capabilities": [
     {

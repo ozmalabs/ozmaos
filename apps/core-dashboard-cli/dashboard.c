@@ -372,7 +372,7 @@ static int run_windows_file_entry_smoke(ozma_client_t *client, const char *owner
         (const uint8_t *)owner, strlen(owner), 2, 1
     };
     ozma_file_entry_snapshot_cursor_t snapshot_cursor = {
-        (const uint8_t *)owner, strlen(owner), 2, 2,
+        (const uint8_t *)owner, strlen(owner), 2, 3,
         path_a, sizeof(path_a) - 1
     };
     if (!expect_replay) {
