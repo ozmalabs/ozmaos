@@ -2111,7 +2111,16 @@ counts, and full sorted-table digests. It stops SCM, removes only its prefixed
 records, checks that both table digests and the SQLite integrity check return
 to baseline, then restarts SCM. The strict report validator binds request IDs,
 the signed scope, exact cap counts, PIDs, service continuity, replay behavior,
-denial behavior, and cleanup; its mutation suite now has 80 passing cases.
-The Windows GNU lifecycle harness compiles locally. Native Windows execution
-and the hosted report are pending; keep 2C `in_progress` and qualification
-`none` until that evidence is available.
+denial behavior, and cleanup; its mutation suite passes 80 cases. Hosted run
+`49420081591` on `9a95c47` passed the native Windows host-boundary suite, SCM
+lifecycle, and strict report validation on Windows Server 2025 Datacenter
+build 26100. The SCM report records 36 cases and 57 stages, with
+`failure=null`, `cleanup=passed`, and `qualification=none`; report SHA-256 is
+`5d598dc1ddb0bb8439a645e580bb7df4bdcd6567db4a811e35299a418db1d160`, and
+artifact digest is `sha256:2a2d364019f214c4e8fa7d24e9a2c80cc1c586a77c80eca0ff4c7f5cd2045ebf`.
+The record-cap case reached 4,096 records, replayed the original Submit without
+launch, rejected a new Submit as `ResourceExhausted` without persisting a
+record or receipt, then removed its 4,093 scoped seed rows and restored the
+baseline table digests and SQLite integrity. This is native development
+evidence, not qualification; keep 2C `in_progress` for the remaining provider
+matrix and declared deferrals.
