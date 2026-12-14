@@ -31,7 +31,7 @@ def report() -> dict:
         "native_windows_qualification": False,
         "production_authority_claim": False,
         "capability_negotiation": {
-            "required": ["org.ozma.status.read", "org.ozma.app.settings.private"],
+            "required": ["org.ozma.app.settings.private", "org.ozma.fs.read", "org.ozma.status.read"],
             "optional_available": ["org.ozma.log.append", "org.ozma.workload.get"],
             "optional_unavailable": ["org.ozma.log.read"],
             "missing_required_denied_before_launch": True,
@@ -53,7 +53,7 @@ def report() -> dict:
                     "platform_id": target,
                     "sha256": "sha256:" + HASH,
                     "negotiated_capabilities": {
-                        "required": ["org.ozma.app.settings.private", "org.ozma.status.read"],
+                        "required": ["org.ozma.app.settings.private", "org.ozma.fs.read", "org.ozma.status.read"],
                         "optional": ["org.ozma.log.append", "org.ozma.log.read", "org.ozma.workload.get"],
                     },
                     "effective_settings_limits": {
@@ -70,7 +70,7 @@ def report() -> dict:
         },
         "optional_capability_omission": {
             "source_capability": "org.ozma.app.logging.write",
-            "host_operation": 22,
+            "host_capability": "org.ozma.log.append",
             "mapping_present": False,
             "result": "denied-before-launch",
         },

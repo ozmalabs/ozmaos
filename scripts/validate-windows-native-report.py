@@ -31,7 +31,7 @@ def validate(path: Path) -> None:
 
     capabilities = report.get("capability_negotiation", {})
     require(set(capabilities.get("required", [])) == {
-        "org.ozma.status.read", "org.ozma.app.settings.private"
+        "org.ozma.status.read", "org.ozma.app.settings.private", "org.ozma.fs.read"
     }, "required capabilities do not match the fixture manifest")
     require(capabilities.get("optional_available") == [
         "org.ozma.log.append", "org.ozma.workload.get"
@@ -47,7 +47,7 @@ def validate(path: Path) -> None:
     omission = report.get("optional_capability_omission", {})
     require(omission == {
         "source_capability": "org.ozma.app.logging.write",
-        "host_operation": 22,
+        "host_capability": "org.ozma.log.append",
         "mapping_present": False,
         "result": "denied-before-launch",
     }, "omitted optional capability must not map to its host operation")
@@ -223,7 +223,7 @@ def validate(path: Path) -> None:
         require(contract.get("sha256") == row["sha256"],
                 "target contract digest does not bind its executable")
         require(contract.get("negotiated_capabilities") == {
-            "required": ["org.ozma.app.settings.private", "org.ozma.status.read"],
+            "required": ["org.ozma.app.settings.private", "org.ozma.fs.read", "org.ozma.status.read"],
             "optional": ["org.ozma.log.append", "org.ozma.log.read", "org.ozma.workload.get"],
         } and contract.get("effective_settings_limits") == {
             "namespace": "org.ozma.core-dashboard-cli.private", "max_value_bytes": 4096,

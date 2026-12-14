@@ -243,7 +243,7 @@ try {
     app_id = 'org.ozma.core-dashboard-cli'
     app_claims_from_request_used_for_authorization = $false
     capability_negotiation = [ordered]@{
-      required = @('org.ozma.status.read', 'org.ozma.app.settings.private')
+      required = @('org.ozma.app.settings.private', 'org.ozma.fs.read', 'org.ozma.status.read')
       optional_available = @('org.ozma.log.append', 'org.ozma.workload.get')
       optional_unavailable = @('org.ozma.log.read')
       missing_required_denied_before_launch = $true
@@ -261,7 +261,7 @@ try {
     }
     optional_capability_omission = [ordered]@{
       source_capability = 'org.ozma.app.logging.write'
-      host_operation = 22
+      host_capability = 'org.ozma.log.append'
       mapping_present = $false
       result = 'denied-before-launch'
     }

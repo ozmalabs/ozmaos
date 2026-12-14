@@ -617,9 +617,9 @@ int wmain(int argc, wchar_t **argv) {
     free(command); CloseHandle(pi.hThread);
     PSID sid = token_sid(pi.hProcess);
     if (!sid) { TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess); return 1; }
-    printf("child-launched pid=%lu app=org.ozma.core-dashboard-cli grants=status.read,settings.private,log.append\n",
+    printf("child-launched pid=%lu app=org.ozma.core-dashboard-cli grants=status.read,settings.private,fs.read,log.append\n",
            (unsigned long)pi.dwProcessId);
-    printf("capability-negotiation required=2 optional_available=org.ozma.log.append optional_unavailable=org.ozma.log.read log_limit=%u settings_value_limit=%u\n",
+    printf("capability-negotiation required=3 optional_available=org.ozma.log.append optional_unavailable=org.ozma.log.read log_limit=%u settings_value_limit=%u\n",
            LOG_QUOTA_BYTES, SETTINGS_MAX_VALUE);
     printf("capability-negotiation optional_available=org.ozma.workload.get\n");
     fflush(stdout);
