@@ -3408,6 +3408,17 @@ established. Full QEMU VM
 snapshots remain unused because these scenarios require isolated policy and
 initramfs state.
 
+The same RTT review found the Windows private WindowStation/Desktop probe runs
+the SCM lifecycle a second time even though it is diagnostic and non-gating.
+In run `49244029354` that rerun took 74 seconds. The workflow now offers it
+only through an explicit `workflow_dispatch` input; ordinary push and
+pull-request gate runs skip it, while the main SCM lifecycle and strict report
+validation remain required. Hosted timing for this change is pending. QEMU
+checkpoint/reuse does not address this Windows delay. For QEMU, continue using
+fresh boots when policy or initramfs changes; measure signed-app scenario setup
+phases before deciding whether a prepared immutable artifact or parallel
+scenario matrix is worthwhile.
+
 The Windows SQLite preflight race fixture now replaces the database leaf;
 Windows rejects renaming a parent directory while an open descendant exists.
 Hosted run `49239329221` on commit `d652f232e12906e2468d88223a79c8f12d1c0d5a`
