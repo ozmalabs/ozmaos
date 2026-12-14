@@ -36,7 +36,7 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ozmaos-admitted-workload-e2e.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-BUILD_TARGET_DIR="$WORK/cargo-target"
+BUILD_TARGET_DIR="${OZMA_QEMU_CARGO_TARGET_DIR:-$WORK/cargo-target}"
 RUSTFLAGS='-C target-feature=+crt-static' cargo build \
   --target-dir "$BUILD_TARGET_DIR" \
   --manifest-path "$ROOT/Cargo.toml" -p ozmad --release \

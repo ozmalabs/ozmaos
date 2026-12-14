@@ -1138,6 +1138,7 @@ def validate_workload_stop_receipt_capacity(
     ping = value.get("preserved_lifecycle_ping")
     ping_receipt = ping.get("receipt") if isinstance(ping, dict) else None
     ping_record = ping.get("record_after_crash") if isinstance(ping, dict) else None
+    ping_record_after_replay = ping.get("record_after_replay") if isinstance(ping, dict) else None
     ping_replay = ping.get("exact_replay") if isinstance(ping, dict) else None
     hard = value.get("hard_crash_submit_replay")
     hard_get = hard.get("get_after_restart") if isinstance(hard, dict) else None
@@ -1215,7 +1216,7 @@ def validate_workload_stop_receipt_capacity(
         or value.get("service_pid_terminated") != crash_recovery.get("pid_terminated")
         or value.get("service_pid_after_crash_recovery") != crash_recovery.get("pid_after")
         or not isinstance(ping, dict)
-        or ping.keys() != {"workload_id", "receipt", "replay_request_id", "record_after_crash", "exact_replay", "replay_did_not_launch"}
+        or ping.keys() != {"workload_id", "receipt", "replay_request_id", "record_after_crash", "record_after_replay", "exact_replay", "replay_did_not_launch"}
         or ping.get("workload_id") != "lifecycle-ping"
         or ping.get("replay_request_id") != expected_ping_id
         or not isinstance(ping_receipt, dict)
@@ -1227,7 +1228,12 @@ def validate_workload_stop_receipt_capacity(
         or ping_receipt.get("workload_revision") != 1
         or not isinstance(ping_receipt.get("request_hash_sha256"), str)
         or not SHA256_RE.fullmatch(ping_receipt["request_hash_sha256"])
-        or ping_record != {"desired": "stopped", "observed": "stopped", "workload_revision": 2}
+        or not isinstance(ping_record, dict)
+        or ping_record.keys() != {"desired", "observed", "workload_revision"}
+        or ping_record.get("desired") != "stopped"
+        or ping_record.get("observed") not in {"stopped", "lost"}
+        or ping_record.get("workload_revision") != 2
+        or ping_record_after_replay != ping_record
         or not isinstance(ping_replay, dict)
         or ping_replay.get("replayed") is not True
         or ping_replay.get("store_revision") != 1

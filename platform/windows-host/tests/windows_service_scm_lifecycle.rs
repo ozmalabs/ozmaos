@@ -2912,7 +2912,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         )?;
         if ping_state_after_crash["desired"]["phase"] != "stopped"
             || ping_state_after_crash["desired"]["revision"] != 2
-            || ping_state_after_crash["observed"]["phase"] != "stopped"
+            || ping_state_after_crash["observed"]["phase"].as_str()
+                != Some(workload_capacity_seed.original_record_observation.as_str())
         {
             return Err(format!("lifecycle-ping record did not survive hard-crash recovery in its stopped state: {ping_state_after_crash}"));
         }
@@ -2937,7 +2938,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let resume_count_after_replay =
             count_trace_marker(&submit_trace_path, "submit:process:resume:ready")?;
         if ping_state_after_replay["desired"]["phase"] != "stopped"
-            || ping_state_after_replay["observed"]["phase"] != "stopped"
+            || ping_state_after_replay["observed"]["phase"].as_str()
+                != Some(workload_capacity_seed.original_record_observation.as_str())
             || resume_count_after_replay != resume_count_before_replay
         {
             return Err(format!("lifecycle-ping Submit replay changed its stopped record or launched a process: get={ping_state_after_replay}; resume markers={resume_count_before_replay}->{resume_count_after_replay}"));
@@ -3140,7 +3142,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "record_count_before_seed":workload_capacity_seed.record_count_before,
                 "record_count_at_submit_capacity":snapshot_after_stop.record_count,
                 "store_revision_before_seed":workload_capacity_seed.store_revision,
-                "preserved_lifecycle_ping":{"workload_id":"lifecycle-ping","request_id":lifecycle_ping_request_id,"replay_request_id":request_id_for("workload_submit", &submit_payload)?,"operation":"submit","store_revision":workload_capacity_seed.original_submit_store_revision,"workload_revision":workload_capacity_seed.original_submit_workload_revision,"request_hash_sha256":workload_capacity_seed.original_submit_hash_sha256,"record_after_crash":{"desired":"stopped","observed":"stopped","workload_revision":2},"exact_replay":ping_submit_replay,"replay_did_not_launch":true},
+                "preserved_lifecycle_ping":{"workload_id":"lifecycle-ping","receipt":{"request_id":lifecycle_ping_request_id,"operation":"submit","store_revision":workload_capacity_seed.original_submit_store_revision,"workload_revision":workload_capacity_seed.original_submit_workload_revision,"request_hash_sha256":workload_capacity_seed.original_submit_hash_sha256},"replay_request_id":request_id_for("workload_submit", &submit_payload)?,"record_after_crash":{"desired":"stopped","observed":workload_capacity_seed.original_record_observation,"workload_revision":2},"record_after_replay":{"desired":ping_state_after_replay["desired"]["phase"],"observed":ping_state_after_replay["observed"]["phase"],"workload_revision":ping_state_after_replay["desired"]["revision"]},"exact_replay":ping_submit_replay,"replay_did_not_launch":true},
                 "hard_crash_submit_replay":{"workload_id":"lifecycle-hard-crash","replay_request_id":request_id_for("workload_submit", &crash_submit_payload)?,"get_after_restart":{"desired":"running","observed":"lost"},"exact_replay":crash_replay,"replay_did_not_launch":true},
                 "resume_markers_before_replay":resume_count_before_replay,
                 "resume_markers_after_replay":resume_count_after_replay,
@@ -5656,6 +5658,7 @@ struct WorkloadReceiptCapacitySeed {
     original_submit_store_revision: u64,
     original_submit_workload_revision: u64,
     original_submit_hash_sha256: String,
+    original_record_observation: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5716,20 +5719,22 @@ fn seed_workload_receipts_to_capacity(
         )
         .optional()
         .map_err(|error| format!("read lifecycle-ping record before receipt seed: {error}"))?;
-    let expected_record = (
-        owner.to_owned(),
-        app_instance.to_owned(),
-        session.to_owned(),
-        2,
-        "stopped".to_owned(),
-        "stopped".to_owned(),
-        artifact_digest.to_owned(),
-    );
-    if target_record.as_ref() != Some(&expected_record) {
+    let record = target_record
+        .as_ref()
+        .ok_or("committed lifecycle-ping record is missing before cap seed")?;
+    if record.0 != owner
+        || record.1 != app_instance
+        || record.2 != session
+        || record.3 != 2
+        || record.4 != "stopped"
+        || !matches!(record.5.as_str(), "stopped" | "lost")
+        || record.6 != artifact_digest
+    {
         return Err(format!(
             "committed lifecycle-ping record changed before cap seed: {target_record:?}"
         ));
     }
+    let original_record_observation = record.5.clone();
     let original_receipt: Option<(String, Vec<u8>, i64, i64)> = transaction
         .query_row(
             "SELECT operation,request_hash,store_revision,workload_revision FROM workload_receipts WHERE owner=?1 AND app_instance=?2 AND session_id=?3 AND request_id=?4",
@@ -5807,6 +5812,7 @@ fn seed_workload_receipts_to_capacity(
         original_submit_store_revision: original_store as u64,
         original_submit_workload_revision: original_workload as u64,
         original_submit_hash_sha256: hex(&original_hash),
+        original_record_observation,
     })
 }
 

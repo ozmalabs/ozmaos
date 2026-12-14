@@ -655,6 +655,7 @@ CASES["workload_stop_receipt_capacity"] = {
         "receipt": {"request_id": _ping_submit_request_id, "operation": "submit", "store_revision": 1, "workload_revision": 1, "request_hash_sha256": HASH},
         "replay_request_id": _ping_submit_request_id,
         "record_after_crash": {"desired": "stopped", "observed": "stopped", "workload_revision": 2},
+        "record_after_replay": {"desired": "stopped", "observed": "stopped", "workload_revision": 2},
         "exact_replay": {"replayed": True, "store_revision": 1, "workload_revision": 1},
         "replay_did_not_launch": True,
     },
@@ -1344,6 +1345,10 @@ class WindowsServiceReportTests(unittest.TestCase):
 
     def test_workload_stop_receipt_capacity_requires_reserved_stop_and_exact_replay(self) -> None:
         VALIDATOR.validate(report())
+        valid_lost_observation = report()
+        valid_lost_observation["cases"]["workload_stop_receipt_capacity"]["preserved_lifecycle_ping"]["record_after_crash"]["observed"] = "lost"
+        valid_lost_observation["cases"]["workload_stop_receipt_capacity"]["preserved_lifecycle_ping"]["record_after_replay"]["observed"] = "lost"
+        VALIDATOR.validate(valid_lost_observation)
         mutations = (
             ("missing_case", lambda c: c.pop("workload_stop_receipt_capacity")),
             ("capacity", lambda c: c.__setitem__("receipt_capacity", 4095)),
@@ -1357,6 +1362,8 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("ping_replay_request_id", lambda c: c["preserved_lifecycle_ping"].__setitem__("replay_request_id", "f" * 64)),
             ("ping_receipt_hash", lambda c: c["preserved_lifecycle_ping"]["receipt"].__setitem__("request_hash_sha256", "bad")),
             ("ping_record", lambda c: c["preserved_lifecycle_ping"]["record_after_crash"].__setitem__("desired", "running")),
+            ("ping_observation", lambda c: c["preserved_lifecycle_ping"]["record_after_crash"].__setitem__("observed", "running")),
+            ("ping_record_changed_after_replay", lambda c: c["preserved_lifecycle_ping"]["record_after_replay"].__setitem__("observed", "lost")),
             ("ping_replay", lambda c: c["preserved_lifecycle_ping"]["exact_replay"].__setitem__("replayed", False)),
             ("hard_crash_get", lambda c: c["hard_crash_submit_replay"]["get_after_restart"].__setitem__("observed", "running")),
             ("hard_crash_replay", lambda c: c["hard_crash_submit_replay"]["exact_replay"].__setitem__("replayed", False)),

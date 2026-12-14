@@ -240,3 +240,11 @@ in `ozmaos-3a-qemu-trial-recovery-development-evidence`. This is one hosted
 comparison, not a stable budget. Preserve the same ESP, firmware variables,
 and state disk through each scenario, and review repeat timings before setting
 a target.
+
+The QEMU job also shares `target/ozmaos-qemu-cargo-target` through the hosted
+Rust cache. Runtime-app-broker and admitted-workload smoke builds now use this
+shared target, so unchanged Rust dependencies can be reused on warm CI runs;
+each scenario still keeps its own evidence directory, writable guest state and
+boot sequence. This avoids recompiling the admitted-workload guest on every
+run without substituting snapshots for the recovery boots. Hosted timing for
+this cache-wiring change has not yet been recorded.
