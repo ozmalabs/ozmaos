@@ -310,6 +310,18 @@ lifecycle stage failed in the separate stale-peer test because of an obsolete
 revision assertion, as recorded in the failure log. This is native provider
 development evidence, not a passing SCM report; the remaining 2C.6 matrix is
 open.
+
+The signed SCM lifecycle harness now adds a global revision-cap case on the
+authorized OzmaFS route. With the service stopped, it seeds valid revisions
+until the database contains exactly 8,192, preserving the original
+`lifecycle/item` snapshot. The installed service must return and replay a
+terminal `QuotaExceeded` receipt with no new revision, first for an exact retry
+after restart and then for a distinct request followed by its own restart and
+replay. Revision heads and payload totals stay fixed while receipts advance;
+cleanup removes only the synthetic item and two quota receipts, then checks the
+original snapshot is restored. The Windows GNU harness compiles, 76 report
+validator tests pass, and `scripts/preflight.sh` passes locally. Native hosted
+execution is pending; qualification remains `none` and 2C.6 remains open.
 Opening the intermediate no-`outcome` schema repairs zero `payload_bytes`
 left by an earlier interrupted split migration, in the same transaction that
 adds the outcome column. A separate fixture verifies repair when that older
@@ -1971,12 +1983,15 @@ record, then seeds structurally valid Submit receipt rows in the signed
 administrative session scope up to the 4,096 Submit-receipt cap. On restart,
 the service loads the seeded journal; the harness requires the hard-crash
 workload Get to remain Lost, exact Submit replay without launch, Stop to commit
-at the cap, exact Stop replay after another restart, and a new Submit to return
+at the cap with desired phase `stopped` and observed phase `lost`, exact Stop
+replay after another restart preserving that state, and a new Submit to return
 typed `ResourceExhausted` without changing records or receipts while SCM stays
 Running. It removes only its synthetic seed rows while SCM is stopped so later
 lifecycle cases retain Submit capacity. The strict validator binds scope,
 counts, request IDs, original receipts, restart PIDs, service state and launch
-markers; mutation tests cover missing and altered evidence. The report mutation
-suite passes 75/75; Windows GNU harness compilation and preflight pass. Native execution
-of this increment is pending; qualification remains `none` and the broader
-provider matrix remains open.
+markers; mutation tests cover missing and altered evidence. The previous hosted
+attempt `49268254399` reached Stop but exposed the invalid observed-state
+expectation; the correction now requires `lost` through exact replay. The report
+mutation suite passes 76/76; Windows GNU harness compilation and preflight pass.
+Native rerun is pending; qualification remains `none` and the broader provider
+matrix remains open.

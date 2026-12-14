@@ -673,7 +673,7 @@ CASES["workload_stop_receipt_capacity"] = {
     "receipt_count_after_stop": 4097,
     "stop_replay_after_restart": {"disposition": "desired_committed", "execution": "pending", "store_revision": 6, "workload_revision": 2, "replayed": True},
     "receipt_count_after_stop_replay": 4097,
-    "record_after_stop": {"desired": "stopped", "observed": "stopped", "workload_revision": 2},
+    "record_after_stop": {"desired": "stopped", "observed": "lost", "workload_revision": 2},
     "stop_replay_exact": True,
     "stop_replay_preserved_state": True,
     "resume_markers_after_stop_replay": 2,
@@ -690,6 +690,73 @@ CASES["workload_stop_receipt_capacity"] = {
     "receipt_seed_rows_removed_after_case": 4092,
     "receipt_count_after_seed_cleanup": 5,
     "record_count_after_seed_cleanup": 3,
+}
+
+_revision_capacity = 8192
+_revision_seed_count = 8186
+_revision_seed_max = _revision_seed_count + 6
+_revision_item = "scm-revision-cap-2c6"
+_revision_head_bytes = _revision_capacity.to_bytes(8, "big")
+_revision_original_bytes = b"ozma"
+_revision_original = {
+    "item": "lifecycle/item", "revision": 1,
+    "digest_sha256": hashlib.sha256(_revision_original_bytes).hexdigest(),
+    "bytes_sha256": hashlib.sha256(_revision_original_bytes).hexdigest(), "bytes_length": len(_revision_original_bytes),
+}
+_revision_head = {
+    "revision": _revision_capacity,
+    "digest_sha256": hashlib.sha256(_revision_head_bytes).hexdigest(),
+    "bytes_sha256": hashlib.sha256(_revision_head_bytes).hexdigest(), "bytes_length": 8,
+}
+
+def _revision_state(*, owner_count: int, total_count: int, max_revision: int, payload_total: int,
+                    payload_owner: int, receipts_total: int, receipts_owner: int,
+                    head: dict | None) -> dict:
+    return {
+        "revision_count_total": total_count, "revision_count_owner": owner_count,
+        "max_revision": max_revision, "payload_bytes_total": payload_total,
+        "payload_bytes_owner": payload_owner, "receipt_count_total": receipts_total,
+        "receipt_count_owner": receipts_owner,
+        "synthetic_item_head": head,
+        "original_item_snapshot": deepcopy(_revision_original),
+    }
+
+_revision_baseline_state = _revision_state(
+    owner_count=4, total_count=6, max_revision=6, payload_total=24, payload_owner=16,
+    receipts_total=7, receipts_owner=5, head=None,
+)
+_revision_capacity_state = _revision_state(
+    owner_count=8190, total_count=8192, max_revision=8192,
+    payload_total=24 + _revision_seed_count * 8,
+    payload_owner=16 + _revision_seed_count * 8,
+    receipts_total=7, receipts_owner=5, head=_revision_head,
+)
+_revision_first_payload = {"item": _revision_item, "bytes": list(b"revision-cap-v1"), "expected_revision": _revision_capacity}
+_revision_second_payload = {"item": _revision_item, "bytes": list(b"revision-cap-v2"), "expected_revision": _revision_capacity}
+
+def _revision_request(payload: dict) -> dict:
+    request_id = hashlib.sha256(json.dumps(("ozma_fs_put", payload), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    response = {"request_id": request_id, "outcome": "quota_exceeded", "revision": None}
+    return {"payload": payload, "request_id": request_id, "initial_response": response, "replay_response": deepcopy(response)}
+
+CASES["ozmafs_revision_capacity"] = {
+    "status": "passed", "revision_capacity": _revision_capacity,
+    "seed_scope": {"owner": "windows-scm-integration-owner", "app_instance": "windows-scm-integration-instance", "session": "windows-scm-integration-session"},
+    "seed_operation": "direct_sqlite_while_service_stopped", "seed_rows_validated": True,
+    "synthetic_item": _revision_item,
+    "service_pid_seeded": 30, "service_pid_after_first_replay": 31,
+    "service_pid_after_distinct_replay": 32, "service_pid_after_cleanup": 33,
+    "baseline_state": deepcopy(_revision_baseline_state),
+    "capacity_state": deepcopy(_revision_capacity_state),
+    "first_request": _revision_request(_revision_first_payload),
+    "state_after_first": _revision_state(owner_count=8190,total_count=8192,max_revision=8192,payload_total=24+_revision_seed_count*8,payload_owner=16+_revision_seed_count*8,receipts_total=8,receipts_owner=6,head=_revision_head),
+    "state_after_first_replay": _revision_state(owner_count=8190,total_count=8192,max_revision=8192,payload_total=24+_revision_seed_count*8,payload_owner=16+_revision_seed_count*8,receipts_total=8,receipts_owner=6,head=_revision_head),
+    "distinct_request": _revision_request(_revision_second_payload),
+    "state_after_distinct": _revision_state(owner_count=8190,total_count=8192,max_revision=8192,payload_total=24+_revision_seed_count*8,payload_owner=16+_revision_seed_count*8,receipts_total=9,receipts_owner=7,head=_revision_head),
+    "state_after_distinct_replay": _revision_state(owner_count=8190,total_count=8192,max_revision=8192,payload_total=24+_revision_seed_count*8,payload_owner=16+_revision_seed_count*8,receipts_total=9,receipts_owner=7,head=_revision_head),
+    "cleanup": {"revision_rows_removed": _revision_seed_count, "head_rows_removed": 1, "receipt_rows_removed": 2, "seed_scope_rows_only": True},
+    "state_after_cleanup": deepcopy(_revision_baseline_state),
+    "original_item_snapshot_after_cleanup": deepcopy(_revision_original),
 }
 CASES["durable_receipts_after_hard_crash"] = {
     "status": "passed",
@@ -1373,7 +1440,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("stop_receipt", lambda c: c["stop_at_capacity"].__setitem__("store_revision", 7)),
             ("stop_count", lambda c: c.__setitem__("receipt_count_after_stop", 4096)),
             ("stop_replay", lambda c: c["stop_replay_after_restart"].__setitem__("replayed", False)),
-            ("stopped_record", lambda c: c["record_after_stop"].__setitem__("observed", "lost")),
+            ("stopped_record", lambda c: c["record_after_stop"].__setitem__("observed", "stopped")),
             ("service_after_stop", lambda c: c.__setitem__("service_running_after_stop_replay", False)),
             ("overflow_fault", lambda c: c.__setitem__("overflow_fault", "denied")),
             ("overflow_record", lambda c: c.__setitem__("overflow_record_present", True)),
@@ -1389,6 +1456,41 @@ class WindowsServiceReportTests(unittest.TestCase):
             with self.subTest(mutation=name):
                 value = report()
                 mutate(value["cases"] if name == "missing_case" else value["cases"]["workload_stop_receipt_capacity"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_ozmafs_revision_capacity_requires_signed_quota_receipts_and_scoped_cleanup(self) -> None:
+        VALIDATOR.validate(report())
+        mutations = (
+            ("missing_case", lambda c: c.pop("ozmafs_revision_capacity")),
+            ("capacity", lambda c: c.__setitem__("revision_capacity", 8191)),
+            ("scope", lambda c: c["seed_scope"].__setitem__("owner", "other-owner")),
+            ("seed_operation", lambda c: c.__setitem__("seed_operation", "direct_sqlite_while_running")),
+            ("seed_unchecked", lambda c: c.__setitem__("seed_rows_validated", False)),
+            ("owner_count", lambda c: c["capacity_state"].__setitem__("revision_count_owner", 8191)),
+            ("global_count", lambda c: c["capacity_state"].__setitem__("revision_count_total", 8191)),
+            ("max_revision", lambda c: c["capacity_state"].__setitem__("max_revision", 8191)),
+            ("payload_bytes", lambda c: c["capacity_state"].__setitem__("payload_bytes_owner", 65519)),
+            ("head_changed", lambda c: c["state_after_first"]["synthetic_item_head"].__setitem__("revision", 8191)),
+            ("first_request_id", lambda c: c["first_request"].__setitem__("request_id", "f" * 64)),
+            ("first_response", lambda c: c["first_request"]["initial_response"].__setitem__("revision", 8192)),
+            ("first_replay", lambda c: c["first_request"]["replay_response"].__setitem__("outcome", "committed")),
+            ("first_payload", lambda c: c["first_request"]["payload"].__setitem__("expected_revision", 8191)),
+            ("distinct_request_id", lambda c: c["distinct_request"].__setitem__("request_id", "e" * 64)),
+            ("distinct_response", lambda c: c["distinct_request"]["initial_response"].__setitem__("outcome", "conflict")),
+            ("receipt_count", lambda c: c["state_after_distinct"].__setitem__("receipt_count_owner", 8)),
+            ("original_changed", lambda c: c["state_after_first_replay"]["original_item_snapshot"].__setitem__("revision", 3)),
+            ("cleanup_scope", lambda c: c["cleanup"].__setitem__("seed_scope_rows_only", False)),
+            ("cleanup_rows", lambda c: c["cleanup"].__setitem__("revision_rows_removed", 1)),
+            ("not_restored", lambda c: c["state_after_cleanup"].__setitem__("revision_count_total", 1)),
+            ("original_after_cleanup", lambda c: c["original_item_snapshot_after_cleanup"].__setitem__("bytes_sha256", "f" * 64)),
+            ("service_pid_reused", lambda c: c.__setitem__("service_pid_after_distinct_replay", c["service_pid_after_first_replay"])),
+            ("extra_field", lambda c: c.__setitem__("extra", True)),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"] if name == "missing_case" else value["cases"]["ozmafs_revision_capacity"])
                 with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 

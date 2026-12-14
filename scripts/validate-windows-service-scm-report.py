@@ -36,6 +36,7 @@ REQUIRED_CASES = {
     "restart_and_durable_replay",
     "crash_recovery",
     "workload_stop_receipt_capacity",
+    "ozmafs_revision_capacity",
     "durable_receipts_after_hard_crash",
     "ace_journal_crash_recovery",
     "service_stop_workload_drain",
@@ -1200,7 +1201,7 @@ def validate_workload_stop_receipt_capacity(
         or value.get("receipt_seed_rows_removed_after_case") != added
         or value.get("receipt_count_after_seed_cleanup") != before + 1
         or any(type(pid) is not int or pid <= 0 for pid in pids)
-        or any(left == right for left, right in zip(pids, pids[1:]))
+        or len(set(pids)) != len(pids)
         or type(value.get("resume_markers_before_replay")) is not int
         or value.get("resume_markers_before_replay") <= 0
         or type(value.get("resume_markers_after_replay")) is not int
@@ -1262,7 +1263,7 @@ def validate_workload_stop_receipt_capacity(
         or stop.get("replayed") is not False
         or not isinstance(stop_replay, dict)
         or stop_replay != {**stop, "replayed": True}
-        or value.get("record_after_stop") != {"desired": "stopped", "observed": "stopped", "workload_revision": 2}
+        or value.get("record_after_stop") != {"desired": "stopped", "observed": "lost", "workload_revision": 2}
         or value.get("stop_replay_exact") is not True
         or value.get("stop_replay_preserved_state") is not True
         or not isinstance(value.get("overflow_request_id"), str)
@@ -1272,6 +1273,173 @@ def validate_workload_stop_receipt_capacity(
         or value.get("overflow_receipt_present") is not False
     ):
         raise ValueError("workload_stop_receipt_capacity must prove Stop reserve, exact replay, bounded state, and a non-mutating Submit denial after hard-crash recovery")
+
+
+def validate_ozmafs_revision_capacity(value: Any, dashboard_session: Any) -> None:
+    """Require signed SCM route evidence for terminal OzmaFS owner revision quota."""
+    expected_keys = {
+        "status", "revision_capacity", "seed_scope", "seed_operation", "seed_rows_validated",
+        "synthetic_item", "service_pid_seeded", "service_pid_after_first_replay",
+        "service_pid_after_distinct_replay", "service_pid_after_cleanup", "baseline_state",
+        "capacity_state", "first_request", "state_after_first", "state_after_first_replay",
+        "distinct_request", "state_after_distinct", "state_after_distinct_replay", "cleanup",
+        "state_after_cleanup", "original_item_snapshot_after_cleanup",
+    }
+    if not isinstance(value, dict) or value.keys() != expected_keys or value.get("status") != "passed":
+        raise ValueError("ozmafs_revision_capacity must include its exact passed evidence shape")
+    admin = dashboard_session.get("administrative_identity") if isinstance(dashboard_session, dict) else None
+    if not isinstance(admin, dict):
+        raise ValueError("ozmafs_revision_capacity requires the signed administrative session scope")
+    expected_scope = {
+        "owner": admin.get("owner"),
+        "app_instance": admin.get("app_instance"),
+        "session": admin.get("session"),
+    }
+    capacity = value.get("revision_capacity")
+    synthetic_item = value.get("synthetic_item")
+    baseline = value.get("baseline_state")
+    full = value.get("capacity_state")
+    cleanup = value.get("cleanup")
+    pids = [
+        value.get("service_pid_seeded"), value.get("service_pid_after_first_replay"),
+        value.get("service_pid_after_distinct_replay"), value.get("service_pid_after_cleanup"),
+    ]
+    state_names = (
+        "baseline_state", "capacity_state", "state_after_first", "state_after_first_replay",
+        "state_after_distinct", "state_after_distinct_replay", "state_after_cleanup",
+    )
+    snapshots = {name: value.get(name) for name in state_names}
+    scope_fields = (
+        "revision_count_total", "revision_count_owner", "max_revision", "payload_bytes_total",
+        "payload_bytes_owner", "receipt_count_total", "receipt_count_owner",
+    )
+    head_fields = {"revision", "digest_sha256", "bytes_sha256", "bytes_length"}
+    original_fields = {"item", "revision", "digest_sha256", "bytes_sha256", "bytes_length"}
+    if (
+        value.get("revision_capacity") != 8192
+        or value.get("seed_scope") != expected_scope
+        or value.get("seed_operation") != "direct_sqlite_while_service_stopped"
+        or value.get("seed_rows_validated") is not True
+        or not isinstance(synthetic_item, str)
+        or not synthetic_item.startswith("scm-revision-cap-")
+        or any(type(pid) is not int or pid <= 0 for pid in pids)
+        or any(left == right for left, right in zip(pids, pids[1:]))
+        or not isinstance(baseline, dict)
+        or not isinstance(full, dict)
+        or not isinstance(cleanup, dict)
+        or cleanup.keys() != {"revision_rows_removed", "head_rows_removed", "receipt_rows_removed", "seed_scope_rows_only"}
+        or cleanup.get("seed_scope_rows_only") is not True
+    ):
+        raise ValueError("ozmafs_revision_capacity must retain the signed scope, stopped-service seed, and distinct service lifecycles")
+
+    def valid_state(candidate: Any, *, has_head: bool) -> bool:
+        if not isinstance(candidate, dict) or candidate.keys() != set(scope_fields) | {"synthetic_item_head", "original_item_snapshot"}:
+            return False
+        if any(type(candidate.get(field)) is not int or candidate[field] < 0 for field in scope_fields):
+            return False
+        head = candidate.get("synthetic_item_head")
+        original = candidate.get("original_item_snapshot")
+        if has_head:
+            if (
+                not isinstance(head, dict) or head.keys() != head_fields
+                or type(head.get("revision")) is not int or head["revision"] <= 0
+                or type(head.get("bytes_length")) is not int or head["bytes_length"] != 8
+                or not isinstance(head.get("digest_sha256"), str) or not SHA256_RE.fullmatch(head["digest_sha256"])
+                or not isinstance(head.get("bytes_sha256"), str) or not SHA256_RE.fullmatch(head["bytes_sha256"])
+            ):
+                return False
+        elif head is not None:
+            return False
+        return (
+            isinstance(original, dict)
+            and original.keys() == original_fields
+            and original.get("item") == "lifecycle/item"
+            and type(original.get("revision")) is int and original["revision"] > 0
+            and type(original.get("bytes_length")) is int and original["bytes_length"] > 0
+            and isinstance(original.get("digest_sha256"), str) and SHA256_RE.fullmatch(original["digest_sha256"])
+            and isinstance(original.get("bytes_sha256"), str) and SHA256_RE.fullmatch(original["bytes_sha256"])
+        )
+
+    if not valid_state(baseline, has_head=False) or not valid_state(full, has_head=True):
+        raise ValueError("ozmafs_revision_capacity baseline or capacity snapshot has an invalid shape")
+    original = baseline["original_item_snapshot"]
+    if original != full["original_item_snapshot"]:
+        raise ValueError("ozmafs_revision_capacity must preserve the original lifecycle item during seeding")
+    added = capacity - baseline["revision_count_total"]
+    if (
+        baseline["revision_count_total"] >= capacity
+        or baseline["revision_count_total"] < baseline["revision_count_owner"]
+        or baseline["payload_bytes_owner"] > baseline["payload_bytes_total"]
+        or baseline["receipt_count_owner"] > baseline["receipt_count_total"]
+        or baseline["max_revision"] <= 0
+        or full["revision_count_owner"] != baseline["revision_count_owner"] + added
+        or full["revision_count_total"] < full["revision_count_owner"]
+        or full["revision_count_total"] != capacity
+        or full["payload_bytes_owner"] > full["payload_bytes_total"]
+        or full["receipt_count_owner"] > full["receipt_count_total"]
+        or full["revision_count_total"] != baseline["revision_count_total"] + added
+        or full["max_revision"] != baseline["max_revision"] + added
+        or full["payload_bytes_total"] != baseline["payload_bytes_total"] + added * 8
+        or full["payload_bytes_owner"] != baseline["payload_bytes_owner"] + added * 8
+        or full["receipt_count_total"] != baseline["receipt_count_total"]
+        or full["receipt_count_owner"] != baseline["receipt_count_owner"]
+        or full["synthetic_item_head"]["revision"] != full["max_revision"]
+        or full["synthetic_item_head"]["digest_sha256"] != hashlib.sha256(full["max_revision"].to_bytes(8, "big")).hexdigest()
+        or full["synthetic_item_head"]["bytes_sha256"] != hashlib.sha256(full["max_revision"].to_bytes(8, "big")).hexdigest()
+        or cleanup.get("revision_rows_removed") != added
+        or cleanup.get("head_rows_removed") != 1
+        or cleanup.get("receipt_rows_removed") != 2
+    ):
+        raise ValueError("ozmafs_revision_capacity must seed exactly the global quota and report bounded revision/payload state")
+
+    expected_owner_delta = (0, 1, 1, 2, 2)
+    expected_total_delta = (0, 1, 1, 2, 2)
+    live_states = [full] + [value.get(name) for name in state_names[2:6]]
+    for index, state in enumerate(live_states):
+        if not valid_state(state, has_head=True):
+            raise ValueError("ozmafs_revision_capacity contains an invalid live snapshot")
+        expected = {
+            "revision_count_total": full["revision_count_total"],
+            "revision_count_owner": full["revision_count_owner"],
+            "max_revision": full["max_revision"],
+            "payload_bytes_total": full["payload_bytes_total"],
+            "payload_bytes_owner": full["payload_bytes_owner"],
+            "receipt_count_total": full["receipt_count_total"] + expected_total_delta[index],
+            "receipt_count_owner": full["receipt_count_owner"] + expected_owner_delta[index],
+            "synthetic_item_head": full["synthetic_item_head"],
+            "original_item_snapshot": original,
+        }
+        if state != expected:
+            raise ValueError("ozmafs_revision_capacity request/replay snapshots must preserve revisions and bytes while receipts advance once")
+
+    def valid_request(candidate: Any, *, version: int) -> bool:
+        expected_keys = {"payload", "request_id", "initial_response", "replay_response"}
+        if not isinstance(candidate, dict) or candidate.keys() != expected_keys:
+            return False
+        payload = candidate.get("payload")
+        expected_payload = {
+            "item": synthetic_item,
+            "bytes": list(b"revision-cap-v1" if version == 1 else b"revision-cap-v2"),
+            "expected_revision": full["synthetic_item_head"]["revision"],
+        }
+        expected_id = hashlib.sha256(
+            json.dumps(("ozma_fs_put", expected_payload), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        response = {"request_id": expected_id, "outcome": "quota_exceeded", "revision": None}
+        return (
+            payload == expected_payload
+            and candidate.get("request_id") == expected_id
+            and candidate.get("initial_response") == response
+            and candidate.get("replay_response") == response
+        )
+
+    if (
+        not valid_request(value.get("first_request"), version=1)
+        or not valid_request(value.get("distinct_request"), version=2)
+        or snapshots["state_after_cleanup"] != baseline
+        or value.get("original_item_snapshot_after_cleanup") != original
+    ):
+        raise ValueError("ozmafs_revision_capacity must prove terminal quota receipt replay and exact scoped cleanup")
 
 
 def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_root: str) -> None:
@@ -1803,6 +1971,10 @@ def validate(report: Any) -> None:
         cases["dashboard_service_session"],
         hard_crash,
         report["launch_artifact_sha256"],
+    )
+    validate_ozmafs_revision_capacity(
+        cases["ozmafs_revision_capacity"],
+        cases["dashboard_service_session"],
     )
     crash_receipts = cases["durable_receipts_after_hard_crash"]
     settings_receipt = crash_receipts.get("settings") if isinstance(crash_receipts, dict) else None

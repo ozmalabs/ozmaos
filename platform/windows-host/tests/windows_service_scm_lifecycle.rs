@@ -449,6 +449,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "restart_and_durable_replay",
         "crash_recovery",
         "workload_stop_receipt_capacity",
+        "ozmafs_revision_capacity",
         "ace_journal_crash_recovery",
         "stop",
         "remove",
@@ -2953,7 +2954,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         )?;
         if crash_stopped["desired"]["phase"] != "stopped"
             || crash_stopped["desired"]["revision"] != 2
-            || crash_stopped["observed"]["phase"] != "stopped"
+            || crash_stopped["observed"]["phase"] != "lost"
         {
             return Err(format!("hard-crash workload Stop did not persist stopped state at full Submit receipt capacity: {crash_stopped}"));
         }
@@ -3032,7 +3033,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         let replay_status = query_status(&fixture.service_name)
             .map_err(|error| format!("query service after Stop replay: {error}"))?;
         if crash_stopped_after_replay["desired"]["phase"] != "stopped"
-            || crash_stopped_after_replay["observed"]["phase"] != "stopped"
+            || crash_stopped_after_replay["observed"]["phase"] != "lost"
             || snapshot_after_stop_replay != snapshot_after_stop
             || resume_count_after_stop_replay != resume_count_before_replay
             || replay_status.current_state != ServiceState::Running
@@ -3151,7 +3152,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "receipt_count_after_stop":snapshot_after_stop.receipt_count,
                 "stop_replay_after_restart":crash_stop_replay,
                 "receipt_count_after_stop_replay":snapshot_after_stop_replay.receipt_count,
-                "record_after_stop":{"desired":"stopped","observed":"stopped","workload_revision":2},
+                "record_after_stop":{"desired":"stopped","observed":crash_stopped["observed"]["phase"],"workload_revision":2},
                 "stop_replay_exact":true,
                 "stop_replay_preserved_state":true,
                 "resume_markers_after_stop_replay":resume_count_after_stop_replay,
@@ -3170,6 +3171,12 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "record_count_after_seed_cleanup":cleaned_capacity_state.record_count
             }),
         );
+
+        set_stage(&mut evidence, "ozmafs_revision_capacity");
+        let ozmafs_revision_case = run_ozmafs_revision_capacity_case(fixture, admin_scope)?;
+        evidence
+            .cases
+            .insert("ozmafs_revision_capacity".into(), ozmafs_revision_case);
 
         set_stage(&mut evidence, "workload_resource_limits");
         let initial_service_pid = query_status(&fixture.service_name)
@@ -5659,6 +5666,511 @@ struct WorkloadReceiptCapacitySeed {
     original_submit_workload_revision: u64,
     original_submit_hash_sha256: String,
     original_record_observation: String,
+}
+
+const SCM_OZMAFS_REVISION_CAPACITY: u64 = 8192;
+const SCM_OZMAFS_REVISION_CAP_ITEM: &str = "scm-revision-cap-2c6";
+
+fn run_ozmafs_revision_capacity_case(
+    fixture: &Fixture,
+    signed_scope: &AppSessionContext,
+) -> Result<serde_json::Value, String> {
+    let database = fixture.root.join("state/ozmafs.sqlite");
+    let status_before_seed = query_status(&fixture.service_name)
+        .map_err(|error| format!("query service before OzmaFS revision-cap seed: {error}"))?;
+    let pid_before_seed = status_before_seed
+        .process_id
+        .ok_or("service status omitted PID before OzmaFS revision-cap seed")?;
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    let (baseline_state, capacity_state, revisions_added) = seed_ozmafs_revisions_to_capacity(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_REVISION_CAP_ITEM,
+    )?;
+    let expected_revision = capacity_state["synthetic_item_head"]["revision"]
+        .as_u64()
+        .ok_or("OzmaFS revision-cap seed omitted its synthetic head revision")?;
+    let payload_v1 = json!({
+        "item":SCM_OZMAFS_REVISION_CAP_ITEM,
+        "bytes":b"revision-cap-v1",
+        "expected_revision":expected_revision
+    });
+    let payload_v2 = json!({
+        "item":SCM_OZMAFS_REVISION_CAP_ITEM,
+        "bytes":b"revision-cap-v2",
+        "expected_revision":expected_revision
+    });
+    let request_id_v1 = request_id_for("ozma_fs_put", &payload_v1)?;
+    let request_id_v2 = request_id_for("ozma_fs_put", &payload_v2)?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_seeded = wait_running(
+        &fixture.service_name,
+        Some(pid_before_seed),
+        Duration::from_secs(45),
+    )?;
+    let first_response = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload_v1.clone())?;
+    require_ozmafs_quota_receipt(&first_response, &request_id_v1)?;
+    let state_after_first = read_ozmafs_revision_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_REVISION_CAP_ITEM,
+        &signed_scope.owner,
+    )?;
+    ensure_ozmafs_revision_snapshot_transition(
+        &capacity_state,
+        &state_after_first,
+        1,
+        "first quota request",
+    )?;
+
+    run_service_cli(fixture, "restart")?;
+    let service_pid_after_first_replay = wait_running(
+        &fixture.service_name,
+        Some(service_pid_seeded),
+        Duration::from_secs(45),
+    )?;
+    let first_replay = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload_v1.clone())?;
+    require_ozmafs_quota_receipt(&first_replay, &request_id_v1)?;
+    if first_replay != first_response {
+        return Err(format!(
+            "OzmaFS quota receipt changed after service restart: initial={first_response}; replay={first_replay}"
+        ));
+    }
+    let state_after_first_replay = read_ozmafs_revision_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_REVISION_CAP_ITEM,
+        &signed_scope.owner,
+    )?;
+    ensure_ozmafs_revision_snapshot_transition(
+        &state_after_first,
+        &state_after_first_replay,
+        0,
+        "first quota exact replay",
+    )?;
+
+    let distinct_response = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload_v2.clone())?;
+    require_ozmafs_quota_receipt(&distinct_response, &request_id_v2)?;
+    if request_id_v1 == request_id_v2 {
+        return Err("distinct OzmaFS quota payloads generated the same request ID".into());
+    }
+    let state_after_distinct = read_ozmafs_revision_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_REVISION_CAP_ITEM,
+        &signed_scope.owner,
+    )?;
+    ensure_ozmafs_revision_snapshot_transition(
+        &state_after_first_replay,
+        &state_after_distinct,
+        1,
+        "distinct quota request",
+    )?;
+
+    run_service_cli(fixture, "restart")?;
+    let service_pid_after_distinct_replay = wait_running(
+        &fixture.service_name,
+        Some(service_pid_after_first_replay),
+        Duration::from_secs(45),
+    )?;
+    let distinct_replay = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload_v2.clone())?;
+    require_ozmafs_quota_receipt(&distinct_replay, &request_id_v2)?;
+    if distinct_replay != distinct_response {
+        return Err(format!(
+            "distinct OzmaFS quota receipt changed after service restart: initial={distinct_response}; replay={distinct_replay}"
+        ));
+    }
+    let state_after_distinct_replay = read_ozmafs_revision_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_REVISION_CAP_ITEM,
+        &signed_scope.owner,
+    )?;
+    ensure_ozmafs_revision_snapshot_transition(
+        &state_after_distinct,
+        &state_after_distinct_replay,
+        0,
+        "distinct quota exact replay",
+    )?;
+
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    let cleanup = remove_ozmafs_revision_cap_seed(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_REVISION_CAP_ITEM,
+        &request_id_v1,
+        &request_id_v2,
+        revisions_added,
+    )?;
+    let state_after_cleanup = read_ozmafs_revision_capacity_state(
+        &database,
+        &signed_scope.owner,
+        SCM_OZMAFS_REVISION_CAP_ITEM,
+        &signed_scope.owner,
+    )?;
+    if state_after_cleanup != baseline_state {
+        return Err(format!(
+            "OzmaFS revision-cap cleanup did not restore the original provider state: baseline={baseline_state}; after={state_after_cleanup}"
+        ));
+    }
+    run_service_cli(fixture, "start")?;
+    let service_pid_after_cleanup = wait_running(
+        &fixture.service_name,
+        Some(service_pid_after_distinct_replay),
+        Duration::from_secs(45),
+    )?;
+    let running = query_status(&fixture.service_name)
+        .map_err(|error| format!("query service after OzmaFS revision-cap cleanup: {error}"))?;
+    if running.current_state != ServiceState::Running
+        || running.process_id != Some(service_pid_after_cleanup)
+    {
+        return Err(format!(
+            "service did not return to Running after OzmaFS revision-cap cleanup: {running:?}"
+        ));
+    }
+    Ok(json!({
+        "status":"passed",
+        "revision_capacity":SCM_OZMAFS_REVISION_CAPACITY,
+        "seed_scope":{"owner":signed_scope.owner,"app_instance":signed_scope.app_instance,"session":signed_scope.session},
+        "seed_operation":"direct_sqlite_while_service_stopped",
+        "seed_rows_validated":capacity_state["revision_count_total"] == SCM_OZMAFS_REVISION_CAPACITY,
+        "synthetic_item":SCM_OZMAFS_REVISION_CAP_ITEM,
+        "service_pid_seeded":service_pid_seeded,
+        "service_pid_after_first_replay":service_pid_after_first_replay,
+        "service_pid_after_distinct_replay":service_pid_after_distinct_replay,
+        "service_pid_after_cleanup":service_pid_after_cleanup,
+        "baseline_state":baseline_state,
+        "capacity_state":capacity_state,
+        "first_request":{"payload":payload_v1,"request_id":request_id_v1,"initial_response":first_response,"replay_response":first_replay},
+        "state_after_first":state_after_first,
+        "state_after_first_replay":state_after_first_replay,
+        "distinct_request":{"payload":payload_v2,"request_id":request_id_v2,"initial_response":distinct_response,"replay_response":distinct_replay},
+        "state_after_distinct":state_after_distinct,
+        "state_after_distinct_replay":state_after_distinct_replay,
+        "cleanup":cleanup,
+        "state_after_cleanup":state_after_cleanup,
+        "original_item_snapshot_after_cleanup":state_after_cleanup["original_item_snapshot"]
+    }))
+}
+
+fn require_ozmafs_quota_receipt(
+    response: &serde_json::Value,
+    expected_request_id: &str,
+) -> Result<(), String> {
+    if response["request_id"] != expected_request_id
+        || response["outcome"] != "quota_exceeded"
+        || !response["revision"].is_null()
+    {
+        return Err(format!(
+            "OzmaFS revision-cap route did not return the expected terminal quota receipt: {response}"
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_ozmafs_revision_snapshot_transition(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    receipt_delta: u64,
+    description: &str,
+) -> Result<(), String> {
+    for field in [
+        "revision_count_total",
+        "revision_count_owner",
+        "max_revision",
+        "payload_bytes_total",
+        "payload_bytes_owner",
+        "synthetic_item_head",
+        "original_item_snapshot",
+    ] {
+        if before[field] != after[field] {
+            return Err(format!(
+                "OzmaFS {description} changed {field}: before={}; after={}",
+                before[field], after[field]
+            ));
+        }
+    }
+    let before_receipts = before["receipt_count_total"]
+        .as_u64()
+        .ok_or("OzmaFS snapshot omitted total receipt count")?;
+    let after_receipts = after["receipt_count_total"]
+        .as_u64()
+        .ok_or("OzmaFS snapshot omitted total receipt count")?;
+    let before_owner_receipts = before["receipt_count_owner"]
+        .as_u64()
+        .ok_or("OzmaFS snapshot omitted owner receipt count")?;
+    let after_owner_receipts = after["receipt_count_owner"]
+        .as_u64()
+        .ok_or("OzmaFS snapshot omitted owner receipt count")?;
+    if after_receipts != before_receipts + receipt_delta
+        || after_owner_receipts != before_owner_receipts + receipt_delta
+    {
+        return Err(format!(
+            "OzmaFS {description} changed receipt counts unexpectedly: total {before_receipts}->{after_receipts}, owner {before_owner_receipts}->{after_owner_receipts}, expected delta {receipt_delta}"
+        ));
+    }
+    Ok(())
+}
+
+fn read_ozmafs_revision_capacity_state(
+    database: &Path,
+    owner: &str,
+    synthetic_item: &str,
+    original_owner: &str,
+) -> Result<serde_json::Value, String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open OzmaFS database for revision-cap snapshot: {error}"))?;
+    let revision_count_total: u64 = connection
+        .query_row("SELECT count(*) FROM revisions", [], |row| row.get(0))
+        .map_err(|error| format!("count OzmaFS revisions: {error}"))?;
+    let revision_count_owner: u64 = connection
+        .query_row(
+            "SELECT count(*) FROM revisions WHERE owner=?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count owner OzmaFS revisions: {error}"))?;
+    let max_revision: u64 = connection
+        .query_row(
+            "SELECT COALESCE(MAX(revision),0) FROM revisions",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("read maximum OzmaFS revision: {error}"))?;
+    let payload_bytes_total: u64 = connection
+        .query_row(
+            "SELECT COALESCE(SUM(length(payload)),0) FROM revisions",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("sum OzmaFS payload bytes: {error}"))?;
+    let payload_bytes_owner: u64 = connection
+        .query_row(
+            "SELECT COALESCE(SUM(length(payload)),0) FROM revisions WHERE owner=?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("sum owner OzmaFS payload bytes: {error}"))?;
+    let receipt_count_total: u64 = connection
+        .query_row("SELECT count(*) FROM receipts", [], |row| row.get(0))
+        .map_err(|error| format!("count OzmaFS receipts: {error}"))?;
+    let receipt_count_owner: u64 = connection
+        .query_row(
+            "SELECT count(*) FROM receipts WHERE owner=?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count owner OzmaFS receipts: {error}"))?;
+    let synthetic_item_head: Option<(u64, String, Vec<u8>)> = connection
+        .query_row(
+            "SELECT r.revision,r.digest,r.payload FROM heads h JOIN revisions r ON r.revision=h.revision AND r.owner=h.owner AND r.item=h.item WHERE h.owner=?1 AND h.item=?2",
+            params![owner, synthetic_item],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| format!("read synthetic OzmaFS head: {error}"))?;
+    let original_item_snapshot: Option<(u64, String, Vec<u8>)> = connection
+        .query_row(
+            "SELECT r.revision,r.digest,r.payload FROM heads h JOIN revisions r ON r.revision=h.revision AND r.owner=h.owner AND r.item=h.item WHERE h.owner=?1 AND h.item='lifecycle/item'",
+            [original_owner],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| format!("read original lifecycle OzmaFS item head: {error}"))?;
+    let digest_payload = |bytes: &[u8]| hex(&Sha256::digest(bytes));
+    let synthetic_item_head = synthetic_item_head.map(|(revision, digest, bytes)| {
+        json!({
+            "revision":revision,
+            "digest_sha256":digest,
+            "bytes_sha256":digest_payload(&bytes),
+            "bytes_length":bytes.len()
+        })
+    });
+    let original_item_snapshot = original_item_snapshot.map(|(revision, digest, bytes)| {
+        json!({
+            "item":"lifecycle/item",
+            "revision":revision,
+            "digest_sha256":digest,
+            "bytes_sha256":digest_payload(&bytes),
+            "bytes_length":bytes.len()
+        })
+    });
+    Ok(json!({
+        "revision_count_total":revision_count_total,
+        "revision_count_owner":revision_count_owner,
+        "max_revision":max_revision,
+        "payload_bytes_total":payload_bytes_total,
+        "payload_bytes_owner":payload_bytes_owner,
+        "receipt_count_total":receipt_count_total,
+        "receipt_count_owner":receipt_count_owner,
+        "synthetic_item_head":synthetic_item_head,
+        "original_item_snapshot":original_item_snapshot
+    }))
+}
+
+fn seed_ozmafs_revisions_to_capacity(
+    database: &Path,
+    owner: &str,
+    synthetic_item: &str,
+) -> Result<(serde_json::Value, serde_json::Value, u64), String> {
+    let mut connection = Connection::open(database).map_err(|error| {
+        format!("open OzmaFS DB while SCM is stopped for revision seed: {error}")
+    })?;
+    let integrity: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| format!("check OzmaFS DB before revision seed: {error}"))?;
+    if integrity != "ok" {
+        return Err(format!(
+            "OzmaFS integrity check failed before revision seed: {integrity}"
+        ));
+    }
+    let baseline = read_ozmafs_revision_capacity_state(database, owner, synthetic_item, owner)?;
+    if !baseline["synthetic_item_head"].is_null()
+        || baseline["original_item_snapshot"].is_null()
+        || baseline["revision_count_total"]
+            .as_u64()
+            .unwrap_or(u64::MAX)
+            >= SCM_OZMAFS_REVISION_CAPACITY
+    {
+        return Err(format!(
+            "OzmaFS revision-cap fixture is not seedable: {baseline}"
+        ));
+    }
+    let revisions_added = SCM_OZMAFS_REVISION_CAPACITY
+        - baseline["revision_count_total"]
+            .as_u64()
+            .ok_or("baseline omitted total revision count")?;
+    let max_revision = baseline["max_revision"]
+        .as_u64()
+        .ok_or("baseline omitted maximum revision")?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin stopped-service OzmaFS revision seed: {error}"))?;
+    for offset in 1..=revisions_added {
+        let revision = max_revision + offset;
+        let bytes = revision.to_be_bytes();
+        let digest = hex(&Sha256::digest(bytes));
+        transaction
+            .execute(
+                "INSERT INTO revisions(revision,owner,item,digest,payload) VALUES(?1,?2,?3,?4,?5)",
+                params![revision, owner, synthetic_item, digest, bytes.as_slice()],
+            )
+            .map_err(|error| format!("insert synthetic OzmaFS revision {revision}: {error}"))?;
+    }
+    let head_revision = max_revision + revisions_added;
+    transaction
+        .execute(
+            "INSERT INTO heads(owner,item,revision) VALUES(?1,?2,?3)",
+            params![owner, synthetic_item, head_revision],
+        )
+        .map_err(|error| format!("insert synthetic OzmaFS revision-cap head: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("commit stopped-service OzmaFS revision seed: {error}"))?;
+    drop(connection);
+    let capacity = read_ozmafs_revision_capacity_state(database, owner, synthetic_item, owner)?;
+    if capacity["revision_count_total"] != SCM_OZMAFS_REVISION_CAPACITY
+        || capacity["revision_count_owner"].as_u64()
+            != baseline["revision_count_owner"]
+                .as_u64()
+                .map(|count| count + revisions_added)
+        || capacity["synthetic_item_head"]["revision"] != head_revision
+        || capacity["synthetic_item_head"]["bytes_length"] != 8
+    {
+        return Err(format!("OzmaFS revision seed did not reach the owner quota: baseline={baseline}; capacity={capacity}; added={revisions_added}"));
+    }
+    validate_ozmafs_revision_seed_rows(database, owner, synthetic_item, revisions_added)?;
+    Ok((baseline, capacity, revisions_added))
+}
+
+fn validate_ozmafs_revision_seed_rows(
+    database: &Path,
+    owner: &str,
+    synthetic_item: &str,
+    expected_rows: u64,
+) -> Result<(), String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open OzmaFS DB to validate synthetic revision rows: {error}"))?;
+    let mut statement = connection
+        .prepare("SELECT revision,digest,payload FROM revisions WHERE owner=?1 AND item=?2 ORDER BY revision")
+        .map_err(|error| format!("prepare synthetic revision validation: {error}"))?;
+    let rows = statement
+        .query_map(params![owner, synthetic_item], |row| {
+            Ok((
+                row.get::<_, u64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        })
+        .map_err(|error| format!("query synthetic revision rows: {error}"))?;
+    let mut seen = 0_u64;
+    for row in rows {
+        let (revision, digest, payload) =
+            row.map_err(|error| format!("read synthetic revision row: {error}"))?;
+        if payload != revision.to_be_bytes() || digest != hex(&Sha256::digest(&payload)) {
+            return Err(format!(
+                "synthetic OzmaFS revision row {revision} has invalid payload or digest"
+            ));
+        }
+        seen += 1;
+    }
+    if seen != expected_rows {
+        return Err(format!(
+            "synthetic OzmaFS revision rows were not fully validated: seen={seen}, expected={expected_rows}"
+        ));
+    }
+    Ok(())
+}
+
+fn remove_ozmafs_revision_cap_seed(
+    database: &Path,
+    owner: &str,
+    synthetic_item: &str,
+    request_id_v1: &str,
+    request_id_v2: &str,
+    revisions_added: u64,
+) -> Result<serde_json::Value, String> {
+    let mut connection = Connection::open(database).map_err(|error| {
+        format!("open OzmaFS DB while SCM is stopped for revision cleanup: {error}")
+    })?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin stopped-service OzmaFS revision cleanup: {error}"))?;
+    let receipt_rows_removed = transaction
+        .execute(
+            "DELETE FROM receipts WHERE owner=?1 AND request_id IN (?2,?3)",
+            params![owner, request_id_v1, request_id_v2],
+        )
+        .map_err(|error| format!("delete synthetic OzmaFS quota receipts: {error}"))?;
+    let head_rows_removed = transaction
+        .execute(
+            "DELETE FROM heads WHERE owner=?1 AND item=?2",
+            params![owner, synthetic_item],
+        )
+        .map_err(|error| format!("delete synthetic OzmaFS head: {error}"))?;
+    let revision_rows_removed = transaction
+        .execute(
+            "DELETE FROM revisions WHERE owner=?1 AND item=?2",
+            params![owner, synthetic_item],
+        )
+        .map_err(|error| format!("delete synthetic OzmaFS revision rows: {error}"))?;
+    if receipt_rows_removed != 2
+        || head_rows_removed != 1
+        || revision_rows_removed as u64 != revisions_added
+    {
+        return Err(format!("OzmaFS revision-cap cleanup removed unexpected rows: receipts={receipt_rows_removed}, heads={head_rows_removed}, revisions={revision_rows_removed}, expected={revisions_added}"));
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("commit stopped-service OzmaFS revision cleanup: {error}"))?;
+    Ok(json!({
+        "revision_rows_removed":revision_rows_removed,
+        "head_rows_removed":head_rows_removed,
+        "receipt_rows_removed":receipt_rows_removed,
+        "seed_scope_rows_only":true
+    }))
 }
 
 #[derive(Debug, PartialEq, Eq)]
