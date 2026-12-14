@@ -3004,6 +3004,7 @@
       ],
       "evidence_paths": [
         "docs/project-roadmap.md",
+        "docs/portable-core-delivery.md",
         "core/ozmad/src/ozmafs.rs",
         "core/ozmad/src/sqlite_item_store.rs"
       ],

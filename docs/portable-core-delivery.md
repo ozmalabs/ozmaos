@@ -2075,3 +2075,25 @@ Windows GNU/Wine focused selectors pass locally. Legacy LocalItemStore receipts
 without payload lengths remain zero-charge for compatibility. Native hosted
 Windows confirmation and the broader 2C provider matrix remain open; keep 2C
 `in_progress` and qualification `none`.
+
+The file-entry row-capacity vector now has native Windows evidence. Hosted run
+`49329798798` on `51c6f76` passed the unfiltered native standard-user host
+suite, service configuration, SCM lifecycle, and report validation on Windows
+Server 2025 Datacenter build 26100; the suite includes the row-capacity
+selector. The overall run later completed with failure because its macOS SDK
+job was cancelled. This does not alter the completed Windows evidence or
+qualify 2C.
+
+Core file-entry process-interruption coverage now exercises the actual
+LocalItemStore create, create-replacement, move, and move-replacement routes at
+all four catalog publication stages (16 child-process cuts). Reopen compares
+both owners' item snapshots, payload reads, receipts, file-entry snapshots,
+and feeds, and checks temporary cleanup. Core SQLite covers create,
+create-replacement, and move-replacement after entry mutation, feed insertion,
+and commit, plus destination deletion where applicable (11 cuts); complete
+table snapshots and SQLite integrity checks prove rollback before commit or
+complete state after commit. Both focused host selectors pass. These tests
+cover process termination after completed publication/transaction steps, not
+partial writes or physical power-loss durability. Commit `bcf6456` is pushed;
+its hosted Rust Core run `49340667956` is still in progress. Keep 2C
+`in_progress`, qualification `none`, and the remaining provider matrix open.
