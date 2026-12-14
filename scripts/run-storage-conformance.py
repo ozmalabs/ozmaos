@@ -179,6 +179,11 @@ def main() -> int:
             "cargo",
         ),
         (
+            "Core sequenced log provider matches shared append/replay vector across reopen",
+            ["cargo", "test", "-p", "ozmad", "--lib", "sequenced_log_provider_matches_shared_vector_across_reopen"],
+            "cargo",
+        ),
+        (
             "Rust SQLite writer lock excludes a second process and releases on close",
             [
                 "cargo",
@@ -355,6 +360,16 @@ def main() -> int:
                 "cargo",
             )
         )
+    if os.name == "nt":
+        for label, selector in (
+            ("Windows memory sequenced log provider matches shared vector", "windows_memory_sequenced_log_matches_shared_vector_and_volatile_reopen"),
+            ("Windows SQLite sequenced log provider matches shared vector across reopen", "sqlite_sequenced_log_matches_shared_vector_across_reopen"),
+        ):
+            checks.append((
+                label,
+                ["cargo", "test", "-p", "ozmaos-windows-host", "--lib", selector],
+                "cargo",
+            ))
     for label, selector in index_selectors:
         checks.append(
             (
@@ -388,6 +403,12 @@ def main() -> int:
                 "reason": "/dev/shm is unavailable or shares the /tmp device",
             }
         )
+    if os.name != "nt":
+        records.append({
+            "label": "Windows memory and SQLite sequenced-log shared-vector selectors",
+            "result": "skipped",
+            "reason": "these native Windows providers are executed by the Windows host test suite",
+        })
 
     vector_path = "docs/test-vectors/storage-provider-v1.json"
     report = {
@@ -402,6 +423,9 @@ def main() -> int:
         },
         "inputs": {
             vector_path: hashlib.sha256((ROOT / vector_path).read_bytes()).hexdigest(),
+            "docs/test-vectors/sequenced-log-provider-v1.json": hashlib.sha256(
+                (ROOT / "docs/test-vectors/sequenced-log-provider-v1.json").read_bytes()
+            ).hexdigest(),
             "docs/test-vectors/private-settings-provider-v1.json": hashlib.sha256(
                 (ROOT / "docs/test-vectors/private-settings-provider-v1.json").read_bytes()
             ).hexdigest(),
@@ -413,6 +437,9 @@ def main() -> int:
             ).hexdigest(),
             "core/ozmad/src/ozmafs.rs": hashlib.sha256(
                 (ROOT / "core/ozmad/src/ozmafs.rs").read_bytes()
+            ).hexdigest(),
+            "core/ozmad/src/ozma_log.rs": hashlib.sha256(
+                (ROOT / "core/ozmad/src/ozma_log.rs").read_bytes()
             ).hexdigest(),
             "core/ozmad/src/sqlite_item_store.rs": hashlib.sha256(
                 (ROOT / "core/ozmad/src/sqlite_item_store.rs").read_bytes()
@@ -428,6 +455,12 @@ def main() -> int:
             ).hexdigest(),
             "platform/windows-host/src/lib.rs": hashlib.sha256(
                 (ROOT / "platform/windows-host/src/lib.rs").read_bytes()
+            ).hexdigest(),
+            "platform/windows-host/src/windows_logs.rs": hashlib.sha256(
+                (ROOT / "platform/windows-host/src/windows_logs.rs").read_bytes()
+            ).hexdigest(),
+            "platform/windows-host/src/windows_log_sqlite.rs": hashlib.sha256(
+                (ROOT / "platform/windows-host/src/windows_log_sqlite.rs").read_bytes()
             ).hexdigest(),
             "core/ozmad/src/ozmafs_checkpoint_target.rs": hashlib.sha256(
                 (ROOT / "core/ozmad/src/ozmafs_checkpoint_target.rs").read_bytes()

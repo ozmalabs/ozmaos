@@ -1024,6 +1024,136 @@ mod tests {
     }
 
     #[test]
+    fn sequenced_log_provider_matches_shared_vector_across_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/sequenced-log-provider-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let scope = &vector["scope"];
+        let owner = scope["owner"].as_str().unwrap();
+        let stream = scope["stream"].as_str().unwrap();
+        let payload = |hex: &serde_json::Value| {
+            hex.as_str()
+                .unwrap()
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let root = temp_root("sequenced-shared-vector");
+        let mut store = LocalLogStore::open(&root, 8).unwrap();
+        assert_eq!(
+            store.append_head(owner, stream).unwrap(),
+            vector["initial_head"]
+        );
+
+        let first = &vector["first_append"];
+        let first_receipt = store
+            .append_sequenced(
+                owner,
+                stream,
+                first["request_id"].as_str().unwrap(),
+                first["expected_previous_sequence"].as_u64().unwrap(),
+                &payload(&first["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(first_receipt.sequence, first["sequence"]);
+        assert_eq!(first_receipt.replayed, first["replayed"]);
+
+        let replay = &vector["first_exact_replay"];
+        let replay_receipt = store
+            .append_sequenced(
+                owner,
+                stream,
+                replay["request_id"].as_str().unwrap(),
+                replay["expected_previous_sequence"].as_u64().unwrap(),
+                &payload(&replay["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(replay_receipt.sequence, replay["sequence"]);
+        assert_eq!(replay_receipt.replayed, replay["replayed"]);
+
+        let second = &vector["second_append"];
+        let second_receipt = store
+            .append_sequenced(
+                owner,
+                stream,
+                second["request_id"].as_str().unwrap(),
+                second["expected_previous_sequence"].as_u64().unwrap(),
+                &payload(&second["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(second_receipt.sequence, second["sequence"]);
+        assert_eq!(second_receipt.replayed, second["replayed"]);
+
+        for denial in vector["denials"].as_array().unwrap() {
+            assert_eq!(denial["result"], "conflict");
+            assert_eq!(
+                store.append_sequenced(
+                    owner,
+                    stream,
+                    denial["request_id"].as_str().unwrap(),
+                    denial["expected_previous_sequence"].as_u64().unwrap(),
+                    &payload(&denial["payload_hex"]),
+                ),
+                Err(LogStoreError::RequestIdConflict)
+            );
+        }
+        let page = store.tail(owner, stream, 0, 8).unwrap();
+        assert_eq!(page.latest_sequence, vector["after_denials"]["head"]);
+        let expected_payloads = vector["after_denials"]["payloads_hex"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(payload)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.payload.clone())
+                .collect::<Vec<_>>(),
+            expected_payloads
+        );
+
+        drop(store);
+        let mut reopened = LocalLogStore::open(&root, 8).unwrap();
+        let durable = &vector["durable_reopen"];
+        assert_eq!(
+            reopened.append_head(owner, stream).unwrap(),
+            durable["head"]
+        );
+        let latest = &durable["latest_replay"];
+        let latest_receipt = reopened
+            .append_sequenced(
+                owner,
+                stream,
+                latest["request_id"].as_str().unwrap(),
+                latest["expected_previous_sequence"].as_u64().unwrap(),
+                &payload(&latest["payload_hex"]),
+            )
+            .unwrap();
+        assert_eq!(latest_receipt.sequence, latest["sequence"]);
+        assert_eq!(latest_receipt.replayed, latest["replayed"]);
+        let reopened_page = reopened.tail(owner, stream, 0, 8).unwrap();
+        assert_eq!(
+            reopened_page
+                .entries
+                .iter()
+                .map(|entry| entry.payload.clone())
+                .collect::<Vec<_>>(),
+            durable["payloads_hex"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(payload)
+                .collect::<Vec<_>>()
+        );
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn sequenced_append_succeeds_past_legacy_cap_with_bounded_receipts() {
         let root = temp_root("sequenced-over-cap");
         let mut store = LocalLogStore::open(&root, 1).unwrap();

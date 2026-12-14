@@ -1321,6 +1321,87 @@ mod tests {
     }
 
     #[test]
+    fn windows_memory_sequenced_log_matches_shared_vector_and_volatile_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/sequenced-log-provider-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let scope = &vector["scope"];
+        let owner = scope["owner"].as_str().unwrap();
+        let app_instance = scope["app_instance"].as_str().unwrap();
+        let stream = scope["stream"].as_str().unwrap();
+        let payload = |hex: &serde_json::Value| {
+            hex.as_str()
+                .unwrap()
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let limits = default_app_log_limits();
+        let mut provider = MemoryWindowsLogBackend::default();
+        assert_eq!(
+            provider.append_head(owner, app_instance, stream),
+            Ok(vector["initial_head"].as_u64().unwrap())
+        );
+
+        let append = |provider: &mut MemoryWindowsLogBackend, request: &serde_json::Value| {
+            provider.append_sequenced(
+                owner,
+                app_instance,
+                stream,
+                request["request_id"].as_str().unwrap(),
+                request["expected_previous_sequence"].as_u64().unwrap(),
+                &payload(&request["payload_hex"]),
+                limits,
+            )
+        };
+        for key in ["first_append", "first_exact_replay", "second_append"] {
+            let expected = &vector[key];
+            let receipt = append(&mut provider, expected).unwrap();
+            assert_eq!(receipt.sequence, expected["sequence"]);
+            assert_eq!(receipt.replayed, expected["replayed"]);
+        }
+        for denial in vector["denials"].as_array().unwrap() {
+            assert_eq!(denial["result"], "conflict");
+            assert_eq!(
+                append(&mut provider, denial),
+                Err(PipeBrokerFault::Conflict)
+            );
+        }
+        let after_denials = &vector["after_denials"];
+        let page = provider.tail(owner, app_instance, stream, 0, 8).unwrap();
+        assert_eq!(page.latest_sequence, after_denials["head"]);
+        let expected_payloads = after_denials["payloads_hex"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(payload)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.payload.clone())
+                .collect::<Vec<_>>(),
+            expected_payloads
+        );
+
+        // This backend is deliberately volatile. The same shared vector
+        // defines its reopen observable separately from durable providers.
+        drop(provider);
+        let mut reopened = MemoryWindowsLogBackend::default();
+        let volatile = &vector["volatile_reopen"];
+        assert_eq!(
+            reopened.append_head(owner, app_instance, stream),
+            Ok(volatile["head"].as_u64().unwrap())
+        );
+        let reopened_page = reopened.tail(owner, app_instance, stream, 0, 8).unwrap();
+        assert!(volatile["payloads_hex"].as_array().unwrap().is_empty());
+        assert!(reopened_page.entries.is_empty());
+    }
+
+    #[test]
     fn sequenced_appends_keep_one_receipt_per_stream_beyond_legacy_cap() {
         let mut provider = MemoryWindowsLogBackend::default();
         for expected in 0..(MAX_LOG_RECEIPTS as u64 + 2) {

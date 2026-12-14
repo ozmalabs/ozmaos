@@ -1389,6 +1389,97 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_sequenced_log_matches_shared_vector_across_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/sequenced-log-provider-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let scope = &vector["scope"];
+        let owner = scope["owner"].as_str().unwrap();
+        let app_instance = scope["app_instance"].as_str().unwrap();
+        let stream = scope["stream"].as_str().unwrap();
+        let payload = |hex: &serde_json::Value| {
+            hex.as_str()
+                .unwrap()
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let limits = session_limits();
+        let database = TestDatabase::new();
+        let mut backend = SqliteWindowsLogBackend::open(database.path()).unwrap();
+        assert_eq!(
+            backend.append_head(owner, app_instance, stream),
+            Ok(vector["initial_head"].as_u64().unwrap())
+        );
+        let append = |backend: &mut SqliteWindowsLogBackend, request: &serde_json::Value| {
+            backend.append_sequenced(
+                owner,
+                app_instance,
+                stream,
+                request["request_id"].as_str().unwrap(),
+                request["expected_previous_sequence"].as_u64().unwrap(),
+                &payload(&request["payload_hex"]),
+                limits,
+            )
+        };
+        for key in ["first_append", "first_exact_replay", "second_append"] {
+            let expected = &vector[key];
+            let receipt = append(&mut backend, expected).unwrap();
+            assert_eq!(receipt.sequence, expected["sequence"]);
+            assert_eq!(receipt.replayed, expected["replayed"]);
+        }
+        for denial in vector["denials"].as_array().unwrap() {
+            assert_eq!(denial["result"], "conflict");
+            assert_eq!(append(&mut backend, denial), Err(PipeBrokerFault::Conflict));
+        }
+        let expected_after_denials = &vector["after_denials"];
+        let page = backend.tail(owner, app_instance, stream, 0, 8).unwrap();
+        assert_eq!(page.latest_sequence, expected_after_denials["head"]);
+        let expected_payloads = expected_after_denials["payloads_hex"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(payload)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| entry.payload.clone())
+                .collect::<Vec<_>>(),
+            expected_payloads
+        );
+        drop(backend);
+
+        let mut reopened = SqliteWindowsLogBackend::open(database.path()).unwrap();
+        let durable = &vector["durable_reopen"];
+        assert_eq!(
+            reopened.append_head(owner, app_instance, stream),
+            Ok(durable["head"].as_u64().unwrap())
+        );
+        let latest = &durable["latest_replay"];
+        let latest_receipt = append(&mut reopened, latest).unwrap();
+        assert_eq!(latest_receipt.sequence, latest["sequence"]);
+        assert_eq!(latest_receipt.replayed, latest["replayed"]);
+        let reopened_page = reopened.tail(owner, app_instance, stream, 0, 8).unwrap();
+        assert_eq!(
+            reopened_page
+                .entries
+                .iter()
+                .map(|entry| entry.payload.clone())
+                .collect::<Vec<_>>(),
+            durable["payloads_hex"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(payload)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn sqlite_v2_appends_work_when_v1_receipts_are_at_capacity() {
         let database = TestDatabase::new();
         let mut backend = SqliteWindowsLogBackend::open(database.path()).unwrap();

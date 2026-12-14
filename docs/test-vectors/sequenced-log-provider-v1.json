@@ -1,0 +1,72 @@
+{
+  "vector_version": 1,
+  "scope": {
+    "owner": "vector-owner",
+    "app_instance": "vector-app",
+    "stream": "vector-stream"
+  },
+  "initial_head": 0,
+  "first_append": {
+    "request_id": "vector-seq-0",
+    "expected_previous_sequence": 0,
+    "payload_hex": "616c706861",
+    "sequence": 1,
+    "replayed": false
+  },
+  "first_exact_replay": {
+    "request_id": "vector-seq-0",
+    "expected_previous_sequence": 0,
+    "payload_hex": "616c706861",
+    "sequence": 1,
+    "replayed": true
+  },
+  "second_append": {
+    "request_id": "vector-seq-1",
+    "expected_previous_sequence": 1,
+    "payload_hex": "62657461",
+    "sequence": 2,
+    "replayed": false
+  },
+  "denials": [
+    {
+      "kind": "stale_sequence",
+      "request_id": "vector-seq-0",
+      "expected_previous_sequence": 0,
+      "payload_hex": "616c706861",
+      "result": "conflict"
+    },
+    {
+      "kind": "future_sequence",
+      "request_id": "vector-seq-future",
+      "expected_previous_sequence": 9,
+      "payload_hex": "67616d6d61",
+      "result": "conflict"
+    },
+    {
+      "kind": "mismatched_retry",
+      "request_id": "vector-seq-1",
+      "expected_previous_sequence": 1,
+      "payload_hex": "6368616e676564",
+      "result": "conflict"
+    }
+  ],
+  "after_denials": {
+    "head": 2,
+    "payloads_hex": ["616c706861", "62657461"]
+  },
+  "durable_reopen": {
+    "head": 2,
+    "latest_replay": {
+      "request_id": "vector-seq-1",
+      "expected_previous_sequence": 1,
+      "payload_hex": "62657461",
+      "sequence": 2,
+      "replayed": true
+    },
+    "payloads_hex": ["616c706861", "62657461"]
+  },
+  "volatile_reopen": {
+    "head": 0,
+    "payloads_hex": []
+  }
+}

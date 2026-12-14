@@ -33,6 +33,19 @@ results for its recorded environment. Test Windows 11 separately if it differs.
 | 2C.6 OzmaFS | Reopen durable owner-scoped items and file entries. Check paging, stale cursors, authorization changes and interruption during writes. |
 | 2C.7 Service | Install, start, restart, recover and remove the composed service. Verify authority and storage survive the declared restart model and run the full provider suite. |
 
+The sequenced-log provider increment adds a shared vector for ABI 1.16
+append/head operations 44–45. Core memory, Windows memory, and Windows SQLite
+must agree on head values, first commit, latest exact replay, stale/future/
+mismatched retry conflicts, and unchanged records after denial. Core and
+Windows SQLite also prove latest-receipt replay after reopen; the Windows
+memory provider must report its declared volatile reset. This completes one
+bounded cross-provider slice only; it does not close the full provider matrix,
+change legacy operation 20, or define receipt expiry/retention behavior.
+The local shared-vector increment now passes in Core and in Wine for both
+Windows providers; the Windows GNU test targets compile. The storage runner
+reports 35 passed checks and one Windows-native-only skip on Linux. Native
+hosted Windows execution is still required, and the full 2C matrix remains open.
+
 The current file-entry snapshot conformance increment adds the shared
 `file-entry-snapshot-v1.json` vector. Core `LocalItemStore`, Core
 `SqliteItemStore`, and Windows `SqliteFileEntryReadProvider` consume it to

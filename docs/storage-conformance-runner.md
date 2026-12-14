@@ -2,7 +2,7 @@
 
 Run `python3 scripts/run-storage-conformance.py` to execute local provider
 conformance and recovery checks around the shared storage and private-settings
-vectors:
+vectors, plus sequenced-log append behavior:
 
 1. Validate the vector structure, initial state, CAS commit, exact replay,
    stale-write conflict, and payload digests.
@@ -34,6 +34,10 @@ vectors:
     reopen, foreign-owner denial, and stale-cursor denial after a graph change
     across Core `LocalItemStore` and `SqliteItemStore` using
     `file-entry-feed-v1.json`.
+13. Consume `sequenced-log-provider-v1.json` in the Core memory store. On
+    Windows, the runner also executes the Windows memory and SQLite consumers;
+    elsewhere those native provider selectors run in the Windows host test
+    suite and are recorded as skipped by this runner.
 
 The runner rejects a successful test command if its output shows that the
 selector matched zero tests. Pass `--report PATH` to write a JSON report with
@@ -116,3 +120,12 @@ The vector compares owner-local sequences and observable change fields while
 excluding provider-local entry IDs. It does not exercise the signed SCM route,
 write interruption, WAL/SHM path replacement, power loss, or the full provider
 matrix; qualification remains `none`.
+
+The `sequenced-log-provider-v1.json` vector compares append/head, commit,
+latest exact replay, stale/future/mismatched conflicts, and unchanged records
+after denial across Core memory and Windows memory/SQLite. Durable providers
+must replay the latest receipt after reopen; the Windows memory backend instead
+proves its declared empty state after recreation. The Windows native host test
+suite executes both Windows selectors. These provider tests do not change
+legacy append operation 20, introduce receipt expiry, or qualify physical
+power-loss durability.

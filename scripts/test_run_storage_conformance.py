@@ -46,6 +46,22 @@ class SelectorCountTests(unittest.TestCase):
         self.assertIn('"core/ozmad/src/broker_settings.rs"', source)
         self.assertIn('"core/settings-broker/src/lib.rs"', source)
 
+    def test_runner_registers_sequenced_log_provider_vector_consumers_and_hashes(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(
+            "sequenced_log_provider_matches_shared_vector_across_reopen",
+            source,
+        )
+        self.assertIn("sequenced-log-provider-v1.json", source)
+        for selector in (
+            "windows_memory_sequenced_log_matches_shared_vector_and_volatile_reopen",
+            "sqlite_sequenced_log_matches_shared_vector_across_reopen",
+        ):
+            self.assertIn(selector, source)
+        self.assertIn('"core/ozmad/src/ozma_log.rs"', source)
+        self.assertIn('"platform/windows-host/src/windows_logs.rs"', source)
+        self.assertIn('"platform/windows-host/src/windows_log_sqlite.rs"', source)
+
 
 if __name__ == "__main__":
     unittest.main()
