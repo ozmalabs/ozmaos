@@ -671,9 +671,15 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             );
             let logs = Connection::open_with_flags(&logs_db, OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .map_err(|e| format!("open Dashboard log store: {e}"))?;
+            let mut scoped_stream_digest = Sha256::new();
+            scoped_stream_digest.update(b"ozma-log-app-stream-v1\0");
+            scoped_stream_digest.update(dashboard.catalog_entry.context.app_instance.as_bytes());
+            scoped_stream_digest.update([0]);
+            scoped_stream_digest.update(b"dashboard-scm");
+            let scoped_log_stream = format!("app-{}", hex(&scoped_stream_digest.finalize()));
             let (log_receipts, log_rows, log_request_id, log_sequence, log_digest): (u64,u64,String,u64,String) = logs.query_row(
-                "SELECT (SELECT count(*) FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream='dashboard-scm'), (SELECT count(*) FROM log_records WHERE owner=?1 AND app_instance=?2 AND stream='dashboard-scm'), (SELECT request_id FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream='dashboard-scm'), (SELECT sequence FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream='dashboard-scm'), (SELECT digest FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream='dashboard-scm')",
-                params![dashboard.catalog_entry.context.owner, dashboard.catalog_entry.context.app_instance], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
+                "SELECT (SELECT count(*) FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream=?3), (SELECT count(*) FROM log_records WHERE owner=?1 AND app_instance=?2 AND stream=?3), (SELECT request_id FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream=?3), (SELECT sequence FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream=?3), (SELECT digest FROM log_receipts WHERE owner=?1 AND app_instance=?2 AND stream=?3)",
+                params![dashboard.catalog_entry.context.owner, dashboard.catalog_entry.context.app_instance, scoped_log_stream], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
                 .map_err(|e| format!("query Dashboard log replay: {e}"))?;
             if log_receipts != 1 || log_rows != 1 {
                 return Err(format!("Dashboard LogAppend replay did not preserve one receipt/row: receipts={log_receipts}, rows={log_rows}"));
