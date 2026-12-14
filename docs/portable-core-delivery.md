@@ -2100,3 +2100,18 @@ cover process termination after completed publication/transaction steps, not
 partial writes or physical power-loss durability. Commit `bcf6456` is pushed;
 its hosted Rust Core run `49340667956` is still in progress. Keep 2C
 `in_progress`, qualification `none`, and the remaining provider matrix open.
+
+The installed signed-SCM workload path now includes a record-count-cap case.
+With SCM stopped, the harness fills `workload_records` to 4,096 using valid,
+unique, stopped records under the signed administrative owner. After restart,
+it retries the original `lifecycle-ping` Submit and requires the original
+receipt without another process resume, then submits a new workload and
+requires `ResourceExhausted` with unchanged store revision, record/receipt
+counts, and full sorted-table digests. It stops SCM, removes only its prefixed
+records, checks that both table digests and the SQLite integrity check return
+to baseline, then restarts SCM. The strict report validator binds request IDs,
+the signed scope, exact cap counts, PIDs, service continuity, replay behavior,
+denial behavior, and cleanup; its mutation suite now has 80 passing cases.
+The Windows GNU lifecycle harness compiles locally. Native Windows execution
+and the hosted report are pending; keep 2C `in_progress` and qualification
+`none` until that evidence is available.

@@ -780,6 +780,59 @@ CASES["workload_stop_receipt_capacity"] = {
     "receipt_count_after_seed_cleanup": 5,
     "record_count_after_seed_cleanup": 3,
 }
+_record_cap_baseline = {
+    "store_revision": 6,
+    "record_count": 3,
+    "receipt_count": 5,
+    "records_sha256": "1" * 64,
+    "receipts_sha256": "2" * 64,
+    "integrity": "ok",
+}
+_record_cap_full = {
+    **_record_cap_baseline,
+    "record_count": 4096,
+    "records_sha256": "3" * 64,
+}
+_record_cap_ping_replay = VALIDATOR._workload_request_id("workload_submit", {
+    "workload_id": "lifecycle-ping", "expected_store_revision": 0,
+    "backend": "native_process", "artifact_digest": HASH,
+})
+_record_cap_overflow_payload = {
+    "workload_id": "lifecycle-record-cap-overflow", "expected_store_revision": 6,
+    "backend": "native_process", "artifact_digest": HASH,
+}
+CASES["workload_record_capacity"] = {
+    "status": "passed",
+    "record_capacity": 4096,
+    "seed_scope": {"owner": "windows-scm-integration-owner", "app_instance": "windows-scm-integration-instance", "session": "windows-scm-integration-session"},
+    "seed_prefix": "scm-record-cap-seed-",
+    "seed_operation": "stopped_record",
+    "seed_rows_validated": True,
+    "seed_rows_added": 4093,
+    "seed_rows_removed": 4093,
+    "service_pid_before_seed": 30,
+    "service_pid_at_capacity": 31,
+    "service_pid_after_cleanup": 32,
+    "baseline": deepcopy(_record_cap_baseline),
+    "capacity": deepcopy(_record_cap_full),
+    "state_after_exact_replay": deepcopy(_record_cap_full),
+    "state_after_denial": deepcopy(_record_cap_full),
+    "state_after_cleanup": deepcopy(_record_cap_baseline),
+    "exact_replay": {
+        "workload_id": "lifecycle-ping", "request_id": _record_cap_ping_replay,
+        "response": {"disposition": "desired_committed", "execution": "pending", "store_revision": 1, "workload_revision": 1, "replayed": True},
+        "did_not_launch": True,
+    },
+    "overflow": {
+        "payload": _record_cap_overflow_payload,
+        "request_id": VALIDATOR._workload_request_id("workload_submit", _record_cap_overflow_payload),
+        "fault": "resource_exhausted", "record_present": False, "receipt_present": False,
+    },
+    "resume_markers_before": 2,
+    "resume_markers_after_replay": 2,
+    "resume_markers_after_denial": 2,
+    "service_running_after_denial": True,
+}
 
 _revision_capacity = 8192
 _revision_seed_count = 8186
@@ -1798,6 +1851,42 @@ class WindowsServiceReportTests(unittest.TestCase):
             with self.subTest(mutation=name):
                 value = report()
                 mutate(value["cases"] if name == "missing_case" else value["cases"]["workload_stop_receipt_capacity"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_workload_record_capacity_requires_non_mutating_denial_and_exact_cleanup(self) -> None:
+        VALIDATOR.validate(report())
+        mutations = (
+            ("missing_case", lambda c: c.pop("workload_record_capacity")),
+            ("capacity", lambda c: c.__setitem__("record_capacity", 4095)),
+            ("scope", lambda c: c["seed_scope"].__setitem__("session", "other-session")),
+            ("seed_prefix", lambda c: c.__setitem__("seed_prefix", "%")),
+            ("seed_operation", lambda c: c.__setitem__("seed_operation", "active_record")),
+            ("seed_count", lambda c: c.__setitem__("seed_rows_added", 1)),
+            ("capacity_record_count", lambda c: c["capacity"].__setitem__("record_count", 4095)),
+            ("capacity_meta_revision", lambda c: c["capacity"].__setitem__("store_revision", 7)),
+            ("receipt_mutation", lambda c: c["capacity"].__setitem__("receipts_sha256", "4" * 64)),
+            ("replay_mutation", lambda c: c["state_after_exact_replay"].__setitem__("records_sha256", "5" * 64)),
+            ("denial_mutation", lambda c: c["state_after_denial"].__setitem__("receipt_count", 6)),
+            ("cleanup_drift", lambda c: c["state_after_cleanup"].__setitem__("records_sha256", "6" * 64)),
+            ("bad_integrity", lambda c: c["capacity"].__setitem__("integrity", "corrupt")),
+            ("ping_request", lambda c: c["exact_replay"].__setitem__("request_id", "f" * 64)),
+            ("ping_launch", lambda c: c["exact_replay"].__setitem__("did_not_launch", False)),
+            ("ping_not_replayed", lambda c: c["exact_replay"]["response"].__setitem__("replayed", False)),
+            ("ping_disposition", lambda c: c["exact_replay"]["response"].__setitem__("disposition", "denied")),
+            ("ping_execution", lambda c: c["exact_replay"]["response"].__setitem__("execution", "running")),
+            ("overflow_payload", lambda c: c["overflow"]["payload"].__setitem__("expected_store_revision", 7)),
+            ("overflow_fault", lambda c: c["overflow"].__setitem__("fault", "denied")),
+            ("overflow_record", lambda c: c["overflow"].__setitem__("record_present", True)),
+            ("overflow_receipt", lambda c: c["overflow"].__setitem__("receipt_present", True)),
+            ("service_stopped", lambda c: c.__setitem__("service_running_after_denial", False)),
+            ("launch_marker_changed", lambda c: c.__setitem__("resume_markers_after_denial", 3)),
+            ("extra_field", lambda c: c.__setitem__("extra", True)),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"] if name == "missing_case" else value["cases"]["workload_record_capacity"])
                 with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 

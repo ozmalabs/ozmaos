@@ -37,6 +37,7 @@ REQUIRED_CASES = {
     "restart_and_durable_replay",
     "crash_recovery",
     "workload_stop_receipt_capacity",
+    "workload_record_capacity",
     "ozmafs_revision_capacity",
     "ozmafs_item_capacity",
     "ozmafs_receipt_capacity",
@@ -1471,6 +1472,109 @@ def validate_workload_stop_receipt_capacity(
         raise ValueError("workload_stop_receipt_capacity must prove Stop reserve, exact replay, bounded state, and a non-mutating Submit denial after hard-crash recovery")
 
 
+def validate_workload_record_capacity(value: Any, dashboard_session: Any, launch_artifact_sha256: str) -> None:
+    """Require signed SCM proof of the durable workload-record limit."""
+    expected_keys = {
+        "status", "record_capacity", "seed_scope", "seed_prefix", "seed_operation",
+        "seed_rows_validated", "seed_rows_added", "seed_rows_removed",
+        "service_pid_before_seed", "service_pid_at_capacity", "service_pid_after_cleanup",
+        "baseline", "capacity", "state_after_exact_replay", "state_after_denial",
+        "state_after_cleanup", "exact_replay", "overflow", "resume_markers_before",
+        "resume_markers_after_replay", "resume_markers_after_denial", "service_running_after_denial",
+    }
+    if not isinstance(value, dict) or value.keys() != expected_keys or value.get("status") != "passed":
+        raise ValueError("workload_record_capacity must include its exact passed evidence shape")
+    admin = dashboard_session.get("administrative_identity") if isinstance(dashboard_session, dict) else None
+    if not isinstance(admin, dict):
+        raise ValueError("workload_record_capacity requires signed administrative session scope")
+    expected_scope = {"owner": admin.get("owner"), "app_instance": admin.get("app_instance"), "session": admin.get("session")}
+    baseline = value.get("baseline")
+    capacity = value.get("capacity")
+    after_replay = value.get("state_after_exact_replay")
+    after_denial = value.get("state_after_denial")
+    after_cleanup = value.get("state_after_cleanup")
+    state_keys = {"store_revision", "record_count", "receipt_count", "records_sha256", "receipts_sha256", "integrity"}
+    if any(not isinstance(state, dict) or state.keys() != state_keys for state in (baseline, capacity, after_replay, after_denial, after_cleanup)):
+        raise ValueError("workload_record_capacity snapshots have an invalid shape")
+    for state in (baseline, capacity, after_replay, after_denial, after_cleanup):
+        if (
+            type(state.get("store_revision")) is not int or state["store_revision"] <= 0
+            or type(state.get("record_count")) is not int or state["record_count"] < 1
+            or type(state.get("receipt_count")) is not int or state["receipt_count"] < 1
+            or not isinstance(state.get("records_sha256"), str) or not SHA256_RE.fullmatch(state["records_sha256"])
+            or not isinstance(state.get("receipts_sha256"), str) or not SHA256_RE.fullmatch(state["receipts_sha256"])
+            or state.get("integrity") != "ok"
+        ):
+            raise ValueError("workload_record_capacity snapshot has invalid counts, digest, or SQLite integrity")
+    capacity_limit = value.get("record_capacity")
+    added = value.get("seed_rows_added")
+    removed = value.get("seed_rows_removed")
+    if (
+        capacity_limit != 4096
+        or value.get("seed_scope") != expected_scope
+        or value.get("seed_prefix") != "scm-record-cap-seed-"
+        or value.get("seed_operation") != "stopped_record"
+        or value.get("seed_rows_validated") is not True
+        or type(added) is not int or type(removed) is not int
+        or baseline["record_count"] >= capacity_limit
+        or added != capacity_limit - baseline["record_count"]
+        or removed != added
+        or capacity["record_count"] != capacity_limit
+        or capacity["store_revision"] != baseline["store_revision"]
+        or capacity["receipt_count"] != baseline["receipt_count"]
+        or capacity["records_sha256"] == baseline["records_sha256"]
+        or capacity["receipts_sha256"] != baseline["receipts_sha256"]
+        or after_replay != capacity
+        or after_denial != capacity
+        or after_cleanup != baseline
+    ):
+        raise ValueError("workload_record_capacity must prove exact cap seeding, unchanged replay/denial, and full baseline restoration")
+    pids = [value.get("service_pid_before_seed"), value.get("service_pid_at_capacity"), value.get("service_pid_after_cleanup")]
+    if any(type(pid) is not int or pid <= 0 for pid in pids) or pids[0] == pids[1] or pids[1] == pids[2]:
+        raise ValueError("workload_record_capacity must bind the stopped-service seed and both service restarts")
+    replay = value.get("exact_replay")
+    expected_ping_id = _workload_request_id("workload_submit", {
+        "workload_id": "lifecycle-ping", "expected_store_revision": 0,
+        "backend": "native_process", "artifact_digest": launch_artifact_sha256,
+    })
+    response = replay.get("response") if isinstance(replay, dict) else None
+    if (
+        not isinstance(replay, dict) or replay.keys() != {"workload_id", "request_id", "response", "did_not_launch"}
+        or replay.get("workload_id") != "lifecycle-ping" or replay.get("request_id") != expected_ping_id
+        or replay.get("did_not_launch") is not True or not isinstance(response, dict)
+        or response.keys() != {"disposition", "execution", "store_revision", "workload_revision", "replayed"}
+        or response.get("disposition") != "desired_committed" or response.get("execution") != "pending"
+        or response.get("replayed") is not True or response.get("store_revision") != 1
+        or response.get("workload_revision") != 1
+    ):
+        raise ValueError("workload_record_capacity must prove exact original Submit receipt replay without launch")
+    overflow = value.get("overflow")
+    expected_overflow_payload = {
+        "workload_id": "lifecycle-record-cap-overflow",
+        "expected_store_revision": baseline["store_revision"],
+        "backend": "native_process",
+        "artifact_digest": launch_artifact_sha256,
+    }
+    expected_overflow_id = _workload_request_id("workload_submit", expected_overflow_payload)
+    if (
+        not isinstance(overflow, dict) or overflow.keys() != {"payload", "request_id", "fault", "record_present", "receipt_present"}
+        or overflow.get("payload") != expected_overflow_payload
+        or overflow.get("request_id") != expected_overflow_id
+        or overflow.get("fault") != "resource_exhausted"
+        or overflow.get("record_present") is not False
+        or overflow.get("receipt_present") is not False
+        or value.get("service_running_after_denial") is not True
+    ):
+        raise ValueError("workload_record_capacity must prove non-mutating signed Submit denial and service continuity")
+    before = value.get("resume_markers_before")
+    if (
+        type(before) is not int or before < 0
+        or value.get("resume_markers_after_replay") != before
+        or value.get("resume_markers_after_denial") != before
+    ):
+        raise ValueError("workload_record_capacity replay and denial must not launch another workload")
+
+
 def validate_ozmafs_revision_capacity(value: Any, dashboard_session: Any) -> None:
     """Require signed SCM route evidence for terminal OzmaFS owner revision quota."""
     expected_keys = {
@@ -2750,6 +2854,11 @@ def validate(report: Any) -> None:
         cases["workload_stop_receipt_capacity"],
         cases["dashboard_service_session"],
         hard_crash,
+        report["launch_artifact_sha256"],
+    )
+    validate_workload_record_capacity(
+        cases["workload_record_capacity"],
+        cases["dashboard_service_session"],
         report["launch_artifact_sha256"],
     )
     validate_ozmafs_revision_capacity(

@@ -53,6 +53,8 @@ const WORKLOAD_FIXTURE_SOURCE: &str = include_str!("fixtures/windows_workload_fi
 const LEGACY_LOG_RECEIPT_CAP: i64 = 4096;
 const SETTINGS_RECEIPT_CAPACITY: u64 = 4096;
 const WORKLOAD_RECEIPT_CAPACITY: u64 = 4096;
+const WORKLOAD_RECORD_CAPACITY: u64 = 4096;
+const WORKLOAD_RECORD_CAP_SEED_PREFIX: &str = "scm-record-cap-seed-";
 const SCM_OZMAFS_ITEM_CAPACITY: u64 = 2048;
 const SCM_OZMAFS_ITEM_CAP_SEED_PREFIX: &str = "scm-item-cap-2c6-seed-";
 const SCM_OZMAFS_ITEM_CAP_REPLAY_ITEM: &str = "scm-item-cap-2c6-replay";
@@ -460,6 +462,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "restart_and_durable_replay",
         "crash_recovery",
         "workload_stop_receipt_capacity",
+        "workload_record_capacity",
         "ozmafs_revision_capacity",
         "ace_journal_crash_recovery",
         "stop",
@@ -3396,6 +3399,18 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "record_count_after_seed_cleanup":cleaned_capacity_state.record_count
             }),
         );
+
+        set_stage(&mut evidence, "workload_record_capacity");
+        let workload_record_case = run_workload_record_capacity_case(
+            fixture,
+            admin_scope,
+            &submit_payload,
+            &submitted,
+            &fixture.artifact_sha256,
+        )?;
+        evidence
+            .cases
+            .insert("workload_record_capacity".into(), workload_record_case);
 
         set_stage(&mut evidence, "ozmafs_revision_capacity");
         let ozmafs_revision_case = run_ozmafs_revision_capacity_case(fixture, admin_scope)?;
@@ -6428,6 +6443,313 @@ struct WorkloadReceiptCapacitySeed {
     original_submit_workload_revision: u64,
     original_submit_hash_sha256: String,
     original_record_observation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+struct WorkloadRecordCapacitySnapshot {
+    store_revision: u64,
+    record_count: u64,
+    receipt_count: u64,
+    records_sha256: String,
+    receipts_sha256: String,
+    integrity: String,
+}
+
+fn workload_record_table_digest(connection: &Connection) -> Result<String, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name FROM workload_records ORDER BY workload_id",
+        )
+        .map_err(|error| format!("prepare workload-record digest query: {error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+            ))
+        })
+        .map_err(|error| format!("query workload-record digest rows: {error}"))?;
+    let mut records = Vec::new();
+    for row in rows {
+        records.push(row.map_err(|error| format!("read workload-record digest row: {error}"))?);
+    }
+    let bytes = serde_json::to_vec(&records)
+        .map_err(|error| format!("serialize workload-record digest rows: {error}"))?;
+    Ok(hex(&Sha256::digest(bytes)))
+}
+
+fn workload_receipt_table_digest(connection: &Connection) -> Result<String, String> {
+    let mut statement = connection
+        .prepare(
+            "SELECT owner,app_instance,session_id,request_id,operation,request_hash,store_revision,workload_revision FROM workload_receipts ORDER BY owner,app_instance,session_id,request_id",
+        )
+        .map_err(|error| format!("prepare workload-receipt digest query: {error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, Vec<u8>>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })
+        .map_err(|error| format!("query workload-receipt digest rows: {error}"))?;
+    let mut receipts = Vec::new();
+    for row in rows {
+        receipts.push(row.map_err(|error| format!("read workload-receipt digest row: {error}"))?);
+    }
+    let bytes = serde_json::to_vec(&receipts)
+        .map_err(|error| format!("serialize workload-receipt digest rows: {error}"))?;
+    Ok(hex(&Sha256::digest(bytes)))
+}
+
+fn query_workload_record_capacity_snapshot(
+    database: &Path,
+) -> Result<WorkloadRecordCapacitySnapshot, String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open workload journal for record-cap snapshot: {error}"))?;
+    let integrity: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| format!("check workload journal integrity at record cap: {error}"))?;
+    let (store_revision, record_count, receipt_count): (u64, u64, u64) = connection
+        .query_row(
+            "SELECT store_revision,(SELECT count(*) FROM workload_records),(SELECT count(*) FROM workload_receipts) FROM workload_meta WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|error| format!("read workload-record capacity counts: {error}"))?;
+    Ok(WorkloadRecordCapacitySnapshot {
+        store_revision,
+        record_count,
+        receipt_count,
+        records_sha256: workload_record_table_digest(&connection)?,
+        receipts_sha256: workload_receipt_table_digest(&connection)?,
+        integrity,
+    })
+}
+
+fn seed_workload_records_to_capacity(
+    database: &Path,
+    owner: &str,
+    app_instance: &str,
+    session: &str,
+    artifact_digest: &str,
+) -> Result<(WorkloadRecordCapacitySnapshot, u64), String> {
+    let baseline = query_workload_record_capacity_snapshot(database)?;
+    if baseline.integrity != "ok"
+        || baseline.record_count == 0
+        || baseline.record_count >= WORKLOAD_RECORD_CAPACITY
+        || baseline.store_revision == 0
+        || artifact_digest.len() != 64
+        || !artifact_digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "workload record table is not seedable: baseline={baseline:?}"
+        ));
+    }
+    let mut connection = Connection::open(database)
+        .map_err(|error| format!("open workload journal to seed record cap: {error}"))?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin stopped-service workload record-cap seed: {error}"))?;
+    let mut added = 0_u64;
+    let missing = WORKLOAD_RECORD_CAPACITY - baseline.record_count;
+    for index in 0..missing {
+        let workload_id = format!("{WORKLOAD_RECORD_CAP_SEED_PREFIX}{index:04}");
+        transaction
+            .execute(
+                "INSERT INTO workload_records(workload_id,owner,app_instance,session_id,workload_revision,backend,artifact_digest,desired_phase,observation,failure,admission_reservation_id,job_name) VALUES(?1,?2,?3,?4,1,'native_process',?5,'stopped','stopped',NULL,NULL,NULL)",
+                params![workload_id, owner, app_instance, session, artifact_digest],
+            )
+            .map_err(|error| format!("insert valid stopped workload record seed: {error}"))?;
+        added += 1;
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("commit stopped-service workload record-cap seed: {error}"))?;
+    drop(connection);
+    let capacity = query_workload_record_capacity_snapshot(database)?;
+    if capacity.integrity != "ok"
+        || capacity.store_revision != baseline.store_revision
+        || capacity.record_count != WORKLOAD_RECORD_CAPACITY
+        || capacity.receipt_count != baseline.receipt_count
+        || added != missing
+        || capacity.records_sha256 == baseline.records_sha256
+        || capacity.receipts_sha256 != baseline.receipts_sha256
+    {
+        return Err(format!(
+            "workload record-cap seed failed validation: baseline={baseline:?}; capacity={capacity:?}; added={added}"
+        ));
+    }
+    Ok((baseline, added))
+}
+
+fn remove_workload_record_seeds(
+    database: &Path,
+    owner: &str,
+    app_instance: &str,
+    session: &str,
+) -> Result<u64, String> {
+    let mut connection = Connection::open(database)
+        .map_err(|error| format!("open workload journal to clean record seeds: {error}"))?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin workload record seed cleanup: {error}"))?;
+    let removed = transaction
+        .execute(
+            "DELETE FROM workload_records WHERE owner=?1 AND app_instance=?2 AND session_id=?3 AND workload_id LIKE ?4",
+            params![owner, app_instance, session, format!("{WORKLOAD_RECORD_CAP_SEED_PREFIX}%")],
+        )
+        .map_err(|error| format!("remove temporary workload record seeds: {error}"))?;
+    transaction
+        .commit()
+        .map_err(|error| format!("commit workload record seed cleanup: {error}"))?;
+    drop(connection);
+    Ok(removed as u64)
+}
+
+fn run_workload_record_capacity_case(
+    fixture: &Fixture,
+    signed_scope: &AppSessionContext,
+    ping_payload: &Value,
+    ping_response: &Value,
+    artifact_digest: &str,
+) -> Result<Value, String> {
+    let database = fixture.root.join("state/workload.sqlite");
+    let service_before_seed = query_status(&fixture.service_name)
+        .map_err(|error| format!("query service before workload record-cap seed: {error}"))?;
+    let pid_before_seed = service_before_seed
+        .process_id
+        .ok_or("service status omitted PID before workload record-cap seed")?;
+    if service_before_seed.current_state != ServiceState::Running {
+        return Err("service must be Running before workload record-cap seed".into());
+    }
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    let (baseline, seed_rows_added) = seed_workload_records_to_capacity(
+        &database,
+        &signed_scope.owner,
+        &signed_scope.app_instance,
+        &signed_scope.session,
+        artifact_digest,
+    )?;
+    run_service_cli(fixture, "start")?;
+    let pid_at_capacity = wait_running(
+        &fixture.service_name,
+        Some(pid_before_seed),
+        Duration::from_secs(45),
+    )?;
+    let capacity = query_workload_record_capacity_snapshot(&database)?;
+    if capacity.integrity != "ok"
+        || capacity.record_count != WORKLOAD_RECORD_CAPACITY
+        || capacity.store_revision != baseline.store_revision
+        || capacity.receipt_count != baseline.receipt_count
+    {
+        return Err(format!(
+            "service did not load workload record cap: {capacity:?}"
+        ));
+    }
+    let ping_request_id = request_id_for("workload_submit", ping_payload)?;
+    let trace_path = fixture.root.join("state/workload.submit-trace");
+    let resume_markers_before = count_trace_marker(&trace_path, "submit:process:resume:ready")?;
+    let ping_replay = pipe_request(&fixture.pipe_name, "workload_submit", ping_payload.clone())?;
+    let mut expected_replay = ping_response.clone();
+    expected_replay["replayed"] = json!(true);
+    if ping_replay != expected_replay {
+        return Err(format!("exact Submit replay changed at workload record capacity: expected={expected_replay}; actual={ping_replay}"));
+    }
+    let resume_markers_after_replay =
+        count_trace_marker(&trace_path, "submit:process:resume:ready")?;
+    let after_replay = query_workload_record_capacity_snapshot(&database)?;
+    if after_replay != capacity || resume_markers_after_replay != resume_markers_before {
+        return Err(format!("exact Submit replay mutated capped workload state or relaunched: before={capacity:?}; after={after_replay:?}; resumes={resume_markers_before}->{resume_markers_after_replay}"));
+    }
+    let overflow_payload = json!({
+        "workload_id":"lifecycle-record-cap-overflow",
+        "expected_store_revision":baseline.store_revision,
+        "backend":"native_process",
+        "artifact_digest":artifact_digest
+    });
+    let overflow_request_id = request_id_for("workload_submit", &overflow_payload)?;
+    let overflow_error = pipe_request(
+        &fixture.pipe_name,
+        "workload_submit",
+        overflow_payload.clone(),
+    )
+    .expect_err("new Submit must be denied at workload record capacity");
+    if !overflow_error.contains(r#"{"Err":"resource_exhausted"}"#) {
+        return Err(format!(
+            "new Submit at workload record capacity returned wrong fault: {overflow_error}"
+        ));
+    }
+    let after_denial = query_workload_record_capacity_snapshot(&database)?;
+    let status_after_denial = query_status(&fixture.service_name)
+        .map_err(|error| format!("query service after workload record-cap denial: {error}"))?;
+    let resume_markers_after_denial =
+        count_trace_marker(&trace_path, "submit:process:resume:ready")?;
+    if after_denial != capacity
+        || status_after_denial.current_state != ServiceState::Running
+        || status_after_denial.process_id != Some(pid_at_capacity)
+        || resume_markers_after_denial != resume_markers_before
+    {
+        return Err(format!("record-cap Submit denial changed state or service: before={capacity:?}; after={after_denial:?}; service={status_after_denial:?}; resumes={resume_markers_before}->{resume_markers_after_denial}"));
+    }
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    let seed_rows_removed = remove_workload_record_seeds(
+        &database,
+        &signed_scope.owner,
+        &signed_scope.app_instance,
+        &signed_scope.session,
+    )?;
+    let after_cleanup = query_workload_record_capacity_snapshot(&database)?;
+    if seed_rows_removed != seed_rows_added || after_cleanup != baseline {
+        return Err(format!("record-cap seed cleanup did not restore exact baseline: removed={seed_rows_removed}/{seed_rows_added}; baseline={baseline:?}; cleanup={after_cleanup:?}"));
+    }
+    run_service_cli(fixture, "start")?;
+    let pid_after_cleanup = wait_running(
+        &fixture.service_name,
+        Some(pid_at_capacity),
+        Duration::from_secs(45),
+    )?;
+    Ok(json!({
+        "status":"passed",
+        "record_capacity":WORKLOAD_RECORD_CAPACITY,
+        "seed_scope":{"owner":signed_scope.owner,"app_instance":signed_scope.app_instance,"session":signed_scope.session},
+        "seed_prefix":WORKLOAD_RECORD_CAP_SEED_PREFIX,
+        "seed_operation":"stopped_record",
+        "seed_rows_validated":true,
+        "seed_rows_added":seed_rows_added,
+        "seed_rows_removed":seed_rows_removed,
+        "service_pid_before_seed":pid_before_seed,
+        "service_pid_at_capacity":pid_at_capacity,
+        "service_pid_after_cleanup":pid_after_cleanup,
+        "baseline":baseline,
+        "capacity":capacity,
+        "state_after_exact_replay":after_replay,
+        "state_after_denial":after_denial,
+        "state_after_cleanup":after_cleanup,
+        "exact_replay":{"workload_id":"lifecycle-ping","request_id":ping_request_id,"response":ping_replay,"did_not_launch":resume_markers_after_replay==resume_markers_before},
+        "overflow":{"payload":overflow_payload,"request_id":overflow_request_id,"fault":"resource_exhausted","record_present":false,"receipt_present":false},
+        "resume_markers_before":resume_markers_before,
+        "resume_markers_after_replay":resume_markers_after_replay,
+        "resume_markers_after_denial":resume_markers_after_denial,
+        "service_running_after_denial":status_after_denial.current_state==ServiceState::Running
+    }))
 }
 
 const SCM_OZMAFS_REVISION_CAPACITY: u64 = 8192;
