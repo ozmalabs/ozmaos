@@ -1301,19 +1301,38 @@ def validate(report: Any) -> None:
     ozmafs_receipt = crash_receipts.get("ozmafs") if isinstance(crash_receipts, dict) else None
     log_receipt = crash_receipts.get("logs") if isinstance(crash_receipts, dict) else None
     log_tail = log_receipt.get("tail_after_replay") if isinstance(log_receipt, dict) else None
+    initial_app_receipts = cases["pipe_settings_and_ozmafs_put"]
+    original_settings_request_id = cases["restart_and_durable_replay"].get(
+        "settings_replay_request_id"
+    )
+    original_ozmafs_request_id = (
+        initial_app_receipts.get("ozma_fs_put_request_id")
+        if isinstance(initial_app_receipts, dict)
+        else None
+    )
     if (
         not isinstance(crash_receipts, dict)
         or crash_receipts.keys() != {"status", "settings", "ozmafs", "logs"}
         or crash_receipts.get("status") != "passed"
+        or not isinstance(initial_app_receipts, dict)
+        or initial_app_receipts.get("status") != "passed"
+        or initial_app_receipts.get("settings_put_revision") != 1
+        or type(initial_app_receipts.get("settings_put_revision")) is not int
+        or initial_app_receipts.get("ozma_fs_put_revision") != 1
+        or type(initial_app_receipts.get("ozma_fs_put_revision")) is not int
         or not isinstance(settings_receipt, dict)
-        or settings_receipt.keys() != {"replayed", "revision", "value_after_replay"}
-        or settings_receipt.get("replayed") is not True
+        or settings_receipt.keys() != {"request_id", "revision", "value_after_replay"}
+        or not isinstance(settings_receipt.get("request_id"), str)
+        or not SHA256_RE.fullmatch(settings_receipt["request_id"])
+        or settings_receipt.get("request_id") != original_settings_request_id
         or type(settings_receipt.get("revision")) is not int
         or settings_receipt.get("revision") != 1
         or settings_receipt.get("value_after_replay") != "blue"
         or not isinstance(ozmafs_receipt, dict)
-        or ozmafs_receipt.keys() != {"replayed", "revision", "bytes_after_replay"}
-        or ozmafs_receipt.get("replayed") is not True
+        or ozmafs_receipt.keys() != {"request_id", "revision", "bytes_after_replay"}
+        or not isinstance(ozmafs_receipt.get("request_id"), str)
+        or not SHA256_RE.fullmatch(ozmafs_receipt["request_id"])
+        or ozmafs_receipt.get("request_id") != original_ozmafs_request_id
         or type(ozmafs_receipt.get("revision")) is not int
         or ozmafs_receipt.get("revision") != 1
         or ozmafs_receipt.get("bytes_after_replay") != [111, 122, 109, 97]
@@ -1326,15 +1345,16 @@ def validate(report: Any) -> None:
         or log_receipt.get("sequence") != 1
         or not isinstance(log_receipt.get("digest"), str)
         or log_receipt.get("digest") != logs_case["append"].get("digest")
-        or log_receipt.get("head_after_replay") != 4
+        or type(log_receipt.get("head_after_replay")) is not int
+        or log_receipt.get("head_after_replay") != 5
         or not isinstance(log_tail, dict)
         or log_tail.keys() != {"latest_sequence", "dropped_records", "dropped_bytes"}
         or type(log_tail.get("latest_sequence")) is not int
-        or log_tail.get("latest_sequence") != 4
+        or log_tail.get("latest_sequence") != 5
         or type(log_tail.get("dropped_records")) is not int
-        or log_tail.get("dropped_records") != 3
+        or log_tail.get("dropped_records") != 4
         or type(log_tail.get("dropped_bytes")) is not int
-        or log_tail.get("dropped_bytes") != 15
+        or log_tail.get("dropped_bytes") != 16
     ):
         raise ValueError(
             "durable_receipts_after_hard_crash must prove exact settings, OzmaFS, and log replay without changing stored state"

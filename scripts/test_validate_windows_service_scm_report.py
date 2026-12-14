@@ -37,6 +37,8 @@ LOG_MIGRATION_REQUEST_ID = hashlib.sha256(
         ensure_ascii=False,
     ).encode("utf-8")
 ).hexdigest()
+SETTINGS_PUT_REQUEST_ID = "e" * 64
+OZMA_FS_PUT_REQUEST_ID = "c" * 64
 CASES = {
     name: "passed"
     for name in VALIDATOR.REQUIRED_CASES
@@ -137,6 +139,13 @@ CASES["service_account_acl_setup"] = {
         "workload_sid": WORKLOAD_SID,
         "workload_traverse_read_attributes": True,
     },
+}
+CASES["pipe_settings_and_ozmafs_put"] = {
+    "status": "passed",
+    "settings_put_request_id": SETTINGS_PUT_REQUEST_ID,
+    "settings_put_revision": 1,
+    "ozma_fs_put_request_id": OZMA_FS_PUT_REQUEST_ID,
+    "ozma_fs_put_revision": 1,
 }
 CASES["sqlite_sidecar_path_acl"] = {
     "status": "passed",
@@ -501,12 +510,12 @@ CASES["crash_recovery"] = {
 CASES["durable_receipts_after_hard_crash"] = {
     "status": "passed",
     "settings": {
-        "replayed": True,
+        "request_id": SETTINGS_PUT_REQUEST_ID,
         "revision": 1,
         "value_after_replay": "blue",
     },
     "ozmafs": {
-        "replayed": True,
+        "request_id": OZMA_FS_PUT_REQUEST_ID,
         "revision": 1,
         "bytes_after_replay": [111, 122, 109, 97],
     },
@@ -514,11 +523,11 @@ CASES["durable_receipts_after_hard_crash"] = {
         "replayed": True,
         "sequence": 1,
         "digest": hashlib.sha256(bytes([111, 107, 49])).hexdigest(),
-        "head_after_replay": 4,
+        "head_after_replay": 5,
         "tail_after_replay": {
-            "latest_sequence": 4,
-            "dropped_records": 3,
-            "dropped_bytes": 15,
+            "latest_sequence": 5,
+            "dropped_records": 4,
+            "dropped_bytes": 16,
         },
     },
 }
@@ -964,30 +973,30 @@ class WindowsServiceReportTests(unittest.TestCase):
 
     def test_hard_crash_requires_exact_app_receipt_replay_without_mutation(self) -> None:
         mutations = (
-            ("settings replay", ("settings", "replayed"), False),
+            ("settings request ID", ("settings", "request_id"), "f" * 64),
             ("settings revision", ("settings", "revision"), 2),
             ("settings readback", ("settings", "value_after_replay"), "red"),
-            ("OzmaFS replay", ("ozmafs", "replayed"), False),
+            ("OzmaFS request ID", ("ozmafs", "request_id"), "d" * 64),
             ("OzmaFS revision", ("ozmafs", "revision"), 2),
             ("OzmaFS bytes", ("ozmafs", "bytes_after_replay"), [9]),
             ("log replay", ("logs", "replayed"), False),
             ("log sequence", ("logs", "sequence"), 2),
             ("log digest", ("logs", "digest"), "f" * 64),
-            ("log head", ("logs", "head_after_replay"), 5),
+            ("log head", ("logs", "head_after_replay"), 6),
             (
                 "tail sequence",
                 ("logs", "tail_after_replay", "latest_sequence"),
-                5,
+                6,
             ),
             (
                 "dropped records",
                 ("logs", "tail_after_replay", "dropped_records"),
-                4,
+                5,
             ),
             (
                 "dropped bytes",
                 ("logs", "tail_after_replay", "dropped_bytes"),
-                16,
+                17,
             ),
         )
         for name, path, invalid in mutations:
@@ -1004,8 +1013,9 @@ class WindowsServiceReportTests(unittest.TestCase):
 
     def test_hard_crash_receipt_report_shape_is_closed(self) -> None:
         mutations = (
-            lambda case: case["settings"].pop("revision"),
-            lambda case: case["ozmafs"].pop("bytes_after_replay"),
+            lambda case: case["settings"].pop("request_id"),
+            lambda case: case["ozmafs"].pop("revision"),
+            lambda case: case["logs"].pop("replayed"),
             lambda case: case["logs"].pop("tail_after_replay"),
             lambda case: case["settings"].__setitem__("extra", True),
         )
@@ -1013,6 +1023,40 @@ class WindowsServiceReportTests(unittest.TestCase):
             with self.subTest(mutation=mutate):
                 value = report()
                 mutate(value["cases"]["durable_receipts_after_hard_crash"])
+                with self.assertRaisesRegex(
+                    ValueError, "durable_receipts_after_hard_crash must prove"
+                ):
+                    VALIDATOR.validate(value)
+
+    def test_hard_crash_receipt_ids_match_the_original_puts(self) -> None:
+        for case_name, receipt_name, field in (
+            ("restart_and_durable_replay", "settings", "request_id"),
+            ("pipe_settings_and_ozmafs_put", "ozmafs", "request_id"),
+        ):
+            with self.subTest(case=case_name):
+                value = report()
+                original = value["cases"][case_name]
+                expected = (
+                    original["settings_replay_request_id"]
+                    if receipt_name == "settings"
+                    else original["ozma_fs_put_request_id"]
+                )
+                value["cases"]["durable_receipts_after_hard_crash"][receipt_name][
+                    field
+                ] = "f" * 64 if expected != "f" * 64 else "d" * 64
+                with self.assertRaisesRegex(
+                    ValueError, "durable_receipts_after_hard_crash must prove"
+                ):
+                    VALIDATOR.validate(value)
+
+    def test_hard_crash_receipts_must_match_original_put_ids(self) -> None:
+        for case_name, field in (
+            ("restart_and_durable_replay", "settings_replay_request_id"),
+            ("pipe_settings_and_ozmafs_put", "ozma_fs_put_request_id"),
+        ):
+            with self.subTest(case=case_name):
+                value = report()
+                value["cases"][case_name][field] = "b" * 64
                 with self.assertRaisesRegex(
                     ValueError, "durable_receipts_after_hard_crash must prove"
                 ):

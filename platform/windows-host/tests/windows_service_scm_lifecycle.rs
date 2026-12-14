@@ -628,7 +628,11 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({
                 "status":"passed",
                 "settings_put_attempts":settings_put_attempts,
-                "ozma_fs_put_attempts":ozmafs_put_attempts
+                "ozma_fs_put_attempts":ozmafs_put_attempts,
+                "settings_put_request_id":settings_receipt["request_id"],
+                "settings_put_revision":settings_receipt["revision"],
+                "ozma_fs_put_request_id":item_receipt["request_id"],
+                "ozma_fs_put_revision":item_receipt["revision"]
             }),
         );
 
@@ -2244,17 +2248,31 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "ozma_log_tail",
             json!({"stream":"stdout","after_sequence":0,"limit":16}),
         )?;
-        if crash_settings_replay["replayed"] != true
+        let crash_settings_after_replay = pipe_request(
+            &fixture.pipe_name,
+            "settings_get",
+            json!({"key":"lifecycle/theme"}),
+        )?;
+        let crash_item_after_replay = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_get",
+            json!({"item":"lifecycle/item","revision":null}),
+        )?;
+        if crash_settings_replay["request_id"] != settings_receipt["request_id"]
             || crash_settings_replay["revision"] != settings_receipt["revision"]
-            || crash_item_replay["replayed"] != true
+            || crash_item_replay["request_id"] != item_receipt["request_id"]
             || crash_item_replay["revision"] != item_receipt["revision"]
+            || crash_settings_after_replay["value"] != "blue"
+            || crash_settings_after_replay["revision"] != settings_receipt["revision"]
+            || crash_item_after_replay["bytes"] != recovered_item["bytes"]
+            || crash_item_after_replay["revision"] != item_receipt["revision"]
             || crash_log_replay["replayed"] != true
             || crash_log_replay["sequence"] != log_receipt["sequence"]
             || crash_log_replay["digest"] != log_receipt["digest"]
-            || crash_log_head["latest_sequence"] != 4
-            || crash_log_tail["latest_sequence"] != 4
-            || crash_log_tail["dropped_records"] != 3
-            || crash_log_tail["dropped_bytes"] != 15
+            || crash_log_head["latest_sequence"] != 5
+            || crash_log_tail["latest_sequence"] != 5
+            || crash_log_tail["dropped_records"] != 4
+            || crash_log_tail["dropped_bytes"] != 16
         {
             return Err(format!(
                 "durable receipts changed after hard crash: settings={crash_settings_replay}; item={crash_item_replay}; log={crash_log_replay}; head={crash_log_head}; tail={crash_log_tail}"
@@ -2265,14 +2283,14 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             json!({
                 "status":"passed",
                 "settings":{
-                    "replayed":crash_settings_replay["replayed"],
+                    "request_id":crash_settings_replay["request_id"],
                     "revision":crash_settings_replay["revision"],
-                    "value_after_replay":after_recovery["value"]
+                    "value_after_replay":crash_settings_after_replay["value"]
                 },
                 "ozmafs":{
-                    "replayed":crash_item_replay["replayed"],
+                    "request_id":crash_item_replay["request_id"],
                     "revision":crash_item_replay["revision"],
-                    "bytes_after_replay":recovered_item["bytes"]
+                    "bytes_after_replay":crash_item_after_replay["bytes"]
                 },
                 "logs":{
                     "replayed":crash_log_replay["replayed"],

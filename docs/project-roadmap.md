@@ -1853,6 +1853,17 @@ receipt evidence. This is process-termination recovery evidence only; the
 native SCM lifecycle run and full 2C matrix remain required, and qualification
 stays `none`.
 
+Native run `49181942145` on `f271198` passed host-boundary and service
+configuration tests. The installed-service v1-to-v2 log migration also passed,
+but the SCM lifecycle and validator stopped at the new hard-crash receipt case.
+The report showed that Settings and OzmaFS receipts carry request IDs and
+revisions without a replay boolean, and that the log checkpoint follows the
+receipt-cap scenario (head 5, dropped 4 records/16 bytes). The local correction
+compares exact request IDs/revisions, reads Settings and OzmaFS again after
+replay, and checks the observed log state. The failed report SHA-256 is
+`6196875f30b7a7ba78e1a3a22d2ca78b63b413418347812fceab88092430d47f`; native
+acceptance remains pending and qualification stays `none`.
+
 ### 0B and 2C execution checkpoint (2026-12-12)
 
 The status broker now has static, simulated-development, and unavailable
