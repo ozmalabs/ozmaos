@@ -761,17 +761,17 @@ CASES["ozmafs_revision_capacity"] = {
 
 _item_capacity = 2048
 _item_seed_prefix = "scm-item-cap-2c6-seed-"
-_item_seed_count = 2046
+_item_seed_count = 2040
 _item_seed = {
     "item": f"{_item_seed_prefix}{_item_seed_count:04}",
-    "revision": 2052,
+    "revision": 2049,
     "digest_sha256": hashlib.sha256(b"seed").hexdigest(),
     "bytes_sha256": hashlib.sha256(b"seed").hexdigest(),
     "bytes_length": 4,
 }
 _item_replay_head = {
     "item": "scm-item-cap-2c6-replay",
-    "revision": 5,
+    "revision": 9,
     "digest_sha256": hashlib.sha256(b"item-cap-replay").hexdigest(),
     "bytes_sha256": hashlib.sha256(b"item-cap-replay").hexdigest(),
     "bytes_length": len(b"item-cap-replay"),
@@ -783,6 +783,7 @@ def _item_state(*, total_items: int, owner_items: int, total_revisions: int,
                 seed_count: int, seed_head: dict | None) -> dict:
     return {
         "item_count_total": total_items, "item_count_owner": owner_items,
+        "foreign_heads_sha256": hashlib.sha256(b"foreign-owner-head-fixture").hexdigest(),
         "revision_count_total": total_revisions, "revision_count_owner": owner_revisions,
         "max_revision": max_revision, "payload_bytes_total": payload_total,
         "payload_bytes_owner": payload_owner, "receipt_count_total": receipts_total,
@@ -792,14 +793,14 @@ def _item_state(*, total_items: int, owner_items: int, total_revisions: int,
     }
 
 _item_baseline_state = _item_state(
-    total_items=2, owner_items=2, total_revisions=6, owner_revisions=4, max_revision=6,
-    payload_total=24, payload_owner=16, receipts_total=7, receipts_owner=5,
+    total_items=8, owner_items=6, total_revisions=9, owner_revisions=7, max_revision=9,
+    payload_total=89, payload_owner=71, receipts_total=9, receipts_owner=7,
     seed_count=0, seed_head=None,
 )
 _item_capacity_state = _item_state(
-    total_items=2048, owner_items=2048, total_revisions=2052, owner_revisions=2050,
-    max_revision=2052, payload_total=24 + _item_seed_count * 4,
-    payload_owner=16 + _item_seed_count * 4, receipts_total=7, receipts_owner=5,
+    total_items=2048, owner_items=2046, total_revisions=2049, owner_revisions=2047,
+    max_revision=2049, payload_total=8249,
+    payload_owner=8231, receipts_total=9, receipts_owner=7,
     seed_count=_item_seed_count, seed_head=_item_seed,
 )
 _item_committed_payload = {
@@ -832,9 +833,9 @@ CASES["ozmafs_item_capacity"] = {
     "seed_items_added": _item_seed_count, "seed_rows_validated": True,
     "seed_prefix": _item_seed_prefix,
     "other_quota_headroom": {
-        "revision_count_total": 2052, "revision_count_owner": 2050,
-        "receipt_count_total": 7, "receipt_count_owner": 5,
-        "stored_payload_bytes_total": 8223, "stored_payload_bytes_owner": 8215,
+        "revision_count_total": 2049, "revision_count_owner": 2047,
+        "receipt_count_total": 9, "receipt_count_owner": 7,
+        "stored_payload_bytes_total": 8288, "stored_payload_bytes_owner": 8270,
         "database_bytes": 2 * 1024 * 1024, "page_size": 4096,
         "overflow_payload_bytes": len(b"item-cap-overflow"),
     },
@@ -851,15 +852,15 @@ CASES["ozmafs_item_capacity"] = {
         _item_overflow_payload, outcome="quota_exceeded", revision=None,
     ),
     "state_after_overflow": _item_state(
-        total_items=2048, owner_items=2048, total_revisions=2052, owner_revisions=2050,
-        max_revision=2052, payload_total=24 + _item_seed_count * 4,
-        payload_owner=16 + _item_seed_count * 4, receipts_total=8, receipts_owner=6,
+        total_items=2048, owner_items=2046, total_revisions=2049, owner_revisions=2047,
+        max_revision=2049, payload_total=8249,
+        payload_owner=8231, receipts_total=10, receipts_owner=8,
         seed_count=_item_seed_count, seed_head=_item_seed,
     ),
     "state_after_overflow_replay": _item_state(
-        total_items=2048, owner_items=2048, total_revisions=2052, owner_revisions=2050,
-        max_revision=2052, payload_total=24 + _item_seed_count * 4,
-        payload_owner=16 + _item_seed_count * 4, receipts_total=8, receipts_owner=6,
+        total_items=2048, owner_items=2046, total_revisions=2049, owner_revisions=2047,
+        max_revision=2049, payload_total=8249,
+        payload_owner=8231, receipts_total=10, receipts_owner=8,
         seed_count=_item_seed_count, seed_head=_item_seed,
     ),
     "cleanup": {
@@ -1619,6 +1620,7 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("seed_count", lambda c: c["capacity_state"].__setitem__("seed_item_count", 2045)),
             ("global_item_count", lambda c: c["capacity_state"].__setitem__("item_count_total", 2047)),
             ("owner_item_count", lambda c: c["capacity_state"].__setitem__("item_count_owner", 2047)),
+            ("foreign_owner_content", lambda c: c["state_after_overflow"].__setitem__("foreign_heads_sha256", "f" * 64)),
             ("revision_quota", lambda c: c["other_quota_headroom"].__setitem__("revision_count_total", 8192)),
             ("receipt_quota", lambda c: c["other_quota_headroom"].__setitem__("receipt_count_owner", 4096)),
             ("payload_quota", lambda c: c["other_quota_headroom"].__setitem__("stored_payload_bytes_total", 64 * 1024 * 1024)),

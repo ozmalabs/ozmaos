@@ -6220,7 +6220,15 @@ fn run_ozmafs_item_capacity_case(
         SCM_OZMAFS_ITEM_CAP_OVERFLOW_ITEM,
     )?;
     if capacity_state["item_count_total"] != SCM_OZMAFS_ITEM_CAPACITY
-        || capacity_state["item_count_owner"] != SCM_OZMAFS_ITEM_CAPACITY
+        || capacity_state["item_count_owner"]
+            .as_u64()
+            .unwrap_or(u64::MAX)
+            >= SCM_OZMAFS_ITEM_CAPACITY
+        || capacity_state["item_count_owner"]
+            != baseline_state["item_count_owner"]
+                .as_u64()
+                .unwrap_or(u64::MAX)
+                + items_added
         || capacity_state["revision_count_total"]
             .as_u64()
             .map_or(true, |count| count >= SCM_OZMAFS_REVISION_CAPACITY)
@@ -6401,6 +6409,36 @@ fn read_ozmafs_item_capacity_state(
     };
     let item_count_total = count("SELECT count(*) FROM heads", None)?;
     let item_count_owner = count("SELECT count(*) FROM heads WHERE owner=?1", Some(owner))?;
+    let mut foreign_heads = Sha256::new();
+    let mut foreign_statement = connection
+        .prepare("SELECT h.owner,h.item,h.revision,r.digest,r.payload FROM heads h JOIN revisions r ON r.owner=h.owner AND r.item=h.item AND r.revision=h.revision WHERE h.owner<>?1 ORDER BY h.owner,h.item")
+        .map_err(|error| format!("prepare foreign-owner item-cap snapshot: {error}"))?;
+    let foreign_rows = foreign_statement
+        .query_map([owner], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+            ))
+        })
+        .map_err(|error| format!("query foreign-owner item-cap snapshot: {error}"))?;
+    for row in foreign_rows {
+        let (foreign_owner, item, revision, digest, payload) =
+            row.map_err(|error| format!("read foreign-owner item-cap snapshot: {error}"))?;
+        for field in [
+            foreign_owner.as_bytes(),
+            item.as_bytes(),
+            digest.as_bytes(),
+            payload.as_slice(),
+        ] {
+            foreign_heads.update((field.len() as u64).to_le_bytes());
+            foreign_heads.update(field);
+        }
+        foreign_heads.update(revision.to_le_bytes());
+    }
+    let foreign_heads_sha256 = hex(&foreign_heads.finalize());
     let revision_count_total = count("SELECT count(*) FROM revisions", None)?;
     let revision_count_owner = count("SELECT count(*) FROM revisions WHERE owner=?1", Some(owner))?;
     let max_revision = count("SELECT COALESCE(MAX(revision),0) FROM revisions", None)?;
@@ -6467,6 +6505,7 @@ fn read_ozmafs_item_capacity_state(
     Ok(json!({
         "item_count_total":item_count_total,
         "item_count_owner":item_count_owner,
+        "foreign_heads_sha256":foreign_heads_sha256,
         "revision_count_total":revision_count_total,
         "revision_count_owner":revision_count_owner,
         "max_revision":max_revision,
@@ -6616,8 +6655,9 @@ fn seed_ozmafs_items_to_capacity(
     if baseline["seed_item_count"] != 0
         || !baseline["seed_item_head"].is_null()
         || baseline["overflow_item_present"] != false
+        || baseline["item_count_owner"].as_u64().unwrap_or(u64::MAX)
+            > baseline["item_count_total"].as_u64().unwrap_or(0)
         || baseline["replay_item_head"].is_null()
-        || baseline["item_count_total"] != baseline["item_count_owner"]
         || baseline["item_count_total"].as_u64().unwrap_or(u64::MAX) >= SCM_OZMAFS_ITEM_CAPACITY
     {
         return Err(format!(
@@ -6671,7 +6711,8 @@ fn seed_ozmafs_items_to_capacity(
     let capacity =
         read_ozmafs_item_capacity_state(database, owner, seed_prefix, replay_item, overflow_item)?;
     if capacity["item_count_total"] != SCM_OZMAFS_ITEM_CAPACITY
-        || capacity["item_count_owner"] != SCM_OZMAFS_ITEM_CAPACITY
+        || capacity["item_count_owner"]
+            != baseline["item_count_owner"].as_u64().unwrap_or(u64::MAX) + items_added
         || capacity["seed_item_count"] != items_added
         || capacity["revision_count_total"] != revision_count + items_added
         || capacity["max_revision"] != max_revision + items_added

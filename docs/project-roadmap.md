@@ -3481,7 +3481,8 @@ matrix; keep 2C `in_progress` and qualification `none`.
 
 The signed SCM lifecycle now adds an OzmaFS item-count quota case through
 `ozma_fs_put`. It creates one valid signed receipt, stops the service and seeds
-the owner/global item count to 2,048, then proves that the existing committed
+the global item count to 2,048 while preserving pre-existing foreign-owner
+items, then proves that the existing committed
 receipt still replays, a new item returns a terminal `quota_exceeded` receipt,
 and that receipt replays after service restart without changing item, revision,
 head, or payload state. The fixture checks SQLite integrity after seeding and

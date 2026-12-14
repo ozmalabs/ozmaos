@@ -1486,7 +1486,7 @@ def validate_ozmafs_item_capacity(value: Any, dashboard_session: Any) -> None:
     )
     head_fields = {"item", "revision", "digest_sha256", "bytes_sha256", "bytes_length"}
     state_fields = set(count_fields) | {
-        "seed_item_head", "replay_item_head", "overflow_item_present",
+        "seed_item_head", "replay_item_head", "overflow_item_present", "foreign_heads_sha256",
     }
     if (
         capacity != 2048
@@ -1534,6 +1534,8 @@ def validate_ozmafs_item_capacity(value: Any, dashboard_session: Any) -> None:
     def valid_state(candidate: Any) -> bool:
         if not isinstance(candidate, dict) or candidate.keys() != state_fields:
             return False
+        if not isinstance(candidate.get("foreign_heads_sha256"), str) or not SHA256_RE.fullmatch(candidate["foreign_heads_sha256"]):
+            return False
         if any(type(candidate.get(field)) is not int or candidate[field] < 0 for field in count_fields):
             return False
         seed_count = candidate["seed_item_count"]
@@ -1552,7 +1554,7 @@ def validate_ozmafs_item_capacity(value: Any, dashboard_session: Any) -> None:
         raise ValueError("ozmafs_item_capacity baseline or capacity snapshot has an invalid shape")
     if (
         baseline["item_count_total"] >= capacity
-        or baseline["item_count_total"] != baseline["item_count_owner"]
+        or baseline["item_count_owner"] > baseline["item_count_total"]
         or baseline["seed_item_count"] != 0
         or baseline["revision_count_total"] >= 8192
         or baseline["payload_bytes_total"] >= 64 * 1024 * 1024
@@ -1572,7 +1574,8 @@ def validate_ozmafs_item_capacity(value: Any, dashboard_session: Any) -> None:
     if (
         value.get("seed_items_added") != added
         or full["item_count_total"] != capacity
-        or full["item_count_owner"] != capacity
+        or full["item_count_owner"] >= capacity
+        or full["item_count_owner"] != baseline["item_count_owner"] + added
         or full["seed_item_count"] != added
         or full["revision_count_total"] != baseline["revision_count_total"] + added
         or full["revision_count_owner"] != baseline["revision_count_owner"] + added
@@ -1608,7 +1611,7 @@ def validate_ozmafs_item_capacity(value: Any, dashboard_session: Any) -> None:
         + headroom.get("overflow_payload_bytes", 0)
         + headroom.get("page_size", 0) * 4 > 64 * 1024 * 1024
     ):
-        raise ValueError("ozmafs_item_capacity must seed exactly the global and owner item quotas, preserve database integrity, and keep other quotas below capacity")
+        raise ValueError("ozmafs_item_capacity must reach the global item cap while leaving the owner cap and other quotas below capacity, preserve foreign-owner heads, and retain database integrity")
 
     committed_payload = {
         "item": "scm-item-cap-2c6-replay",
