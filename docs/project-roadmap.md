@@ -1913,8 +1913,18 @@ signed SCM pipe. While the service is stopped, it preserves the original
 SettingsPut receipt and seeds the database to 4,096 rows; after restart, it
 requires exact replay, typed `ResourceExhausted` for a new request, unchanged
 setting and receipt state, and a live service PID. Windows GNU compilation, 69
-report-validator tests, formatting, and `scripts/preflight.sh` pass. Native SCM
-validation is pending; keep qualification `none`.
+report-validator tests, formatting, and `scripts/preflight.sh` pass. Hosted run
+`49194565384` on commit `4af8339` passed the native standard-user Windows host
+suite, service configuration, SCM lifecycle, and report validation on Windows
+Server 2025 Datacenter build 26100. The report records 3 receipts seeded to
+4,096, exact original replay at revision 1, `ResourceExhausted` for the new
+request, unchanged setting `blue` at revision 1, and service PID change from
+2816 to 2228. Its SHA-256 is
+`45fbc4f91a50b5c94fe3470689dec07df3591bb3094949a8decc2c592f42a96a`; artifact
+digest is `sha256:7a24e2963228ee58b040c7d1dedd839e71730976eed464875727847abf03e41b`.
+The report validates with `failure=null` and `qualification=none`. The hosted
+Core check is still in progress; keep full 2C and physical power-loss claims
+open.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
 
