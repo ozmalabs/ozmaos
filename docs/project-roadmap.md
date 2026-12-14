@@ -1898,9 +1898,12 @@ The next sidecar regression uses an actual incompatible Windows sharing mode
 on `-shm` after a valid WAL is prepared. It requires provider startup to fail
 closed, preserves WAL bytes and object identity, releases only the test-owned
 blocker, then reopens and checks integrity and the committed value. Windows
-GNU compilation and the focused Wine selector pass; Wine does not establish
-Windows sharing behavior. Native validation is pending; qualification remains
-`none`.
+GNU compilation and the focused Wine selector pass. Hosted run `49192079074` on
+commit `21bd4b9` passed the native standard-user Windows host-boundary suite,
+service configuration, SCM lifecycle, and report validation on Windows Server
+2025 Datacenter build 26100, including this real sharing-denial test.
+Qualification remains `none`; broader 2C matrix and physical power-loss
+durability remain open.
 
 ### 0B and 2C execution checkpoint (2026-12-12)
 
