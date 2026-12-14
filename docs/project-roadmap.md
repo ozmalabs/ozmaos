@@ -3413,7 +3413,9 @@ the SCM lifecycle a second time even though it is diagnostic and non-gating.
 In run `49244029354` that rerun took 74 seconds. The workflow now offers it
 only through an explicit `workflow_dispatch` input; ordinary push and
 pull-request gate runs skip it, while the main SCM lifecycle and strict report
-validation remain required. Hosted timing for this change is pending. QEMU
+validation remain required. Runs `49246737289` and `49250938124` confirm the
+diagnostic and its validator are skipped on the ordinary push path. The
+end-to-end workflow timing change remains unmeasured. QEMU
 checkpoint/reuse does not address this Windows delay. For QEMU, continue using
 fresh boots when policy or initramfs changes; measure signed-app scenario setup
 phases before deciding whether a prepared immutable artifact or parallel
@@ -3430,7 +3432,16 @@ SCM report SHA-256 is
 report defers the broader provider/concurrency matrix, other Windows editions,
 power-loss and trusted-directory sidecar cases. Keep 2C `in_progress`.
 
-The next local SCM case exercises the negative side of the configured
+Hosted run `49250938124` on commit `7be51f9` passed the native Windows
+host-boundary suite, including pre-acquisition WAL replacement and SHM
+appearance regressions, and passed the complete SCM lifecycle and strict
+report validator on Windows Server 2025 Datacenter build 26100. The report
+SHA-256 is `d19f656d31d620a4ed82208eee0e737420cebbf27daf13b63bc271ef4a5d1da5`;
+it records 29 cases and 46 stages, `failure=null`, and `qualification=none`.
+The wider provider matrix, other editions, and physical power-loss durability
+remain open.
+
+The local SCM StatusRead authorization case exercises the negative side of the configured
 StatusRead provider through the installed service. The signed administrative
 catalog caller lacks both `org.ozma.status.read` and operation 30; its request
 must return typed `Denied`, while the manifest-bound Dashboard retains the
@@ -3438,6 +3449,10 @@ positive simulated StatusRead. The strict report validator binds the denied
 caller to that administrative identity and rejects mutations to the missing
 grant/operation, requested profile, fault, caller, or positive Dashboard call.
 Local report mutation tests pass 73/73 and the Windows GNU SCM harness
-test-target compiles with formatting and diff checks clean. Native SCM
-execution is pending. This is one integrated authorization case, not closure
-of the broader provider matrix; keep 2C `in_progress` and qualification `none`.
+test-target compiles with formatting and diff checks clean. Hosted run
+`49250938124` passed the authorization denial and strict SCM report validation
+on Windows Server 2025 Datacenter build 26100. The report SHA-256 is
+`d19f656d31d620a4ed82208eee0e737420cebbf27daf13b63bc271ef4a5d1da5`; it
+records the denied admin request and the positive Dashboard StatusRead. This
+is one integrated authorization case, not closure of the broader provider
+matrix; keep 2C `in_progress` and qualification `none`.

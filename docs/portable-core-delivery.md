@@ -1889,10 +1889,16 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p ozmaos-windows-host
 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine cargo test -p ozmaos-windows-host --target x86_64-pc-windows-gnu --lib sqlite_shm_sharing_violation_preserves_wal_for_reopen -- --nocapture
 ```
 
-Native hosted confirmation is pending. This records local regression coverage
-for WAL/SHM identity substitution before lease acquisition; the full native
-provider matrix, other Windows editions, and physical power-loss durability
-remain open. Keep 2C `in_progress` and qualification `none`.
+Hosted run `49250938124` on commit `7be51f9` passed the native Windows
+host-boundary suite on Windows Server 2025 Datacenter build 26100, including
+both pre-acquisition sidecar regressions. Its SCM lifecycle and strict report
+validator also passed. Report SHA-256 is
+`d19f656d31d620a4ed82208eee0e737420cebbf27daf13b63bc271ef4a5d1da5`; it
+records 29 cases and 46 stages, with `failure=null` and `qualification=none`.
+The current validator passes the retained artifact. This confirms native
+process/filesystem behavior for this race; the full native provider matrix,
+other Windows editions, and physical power-loss durability remain open. Keep
+2C `in_progress` and qualification `none`.
 
 The local SCM follow-up now sends `StatusRead` through the installed
 service as the signed administrative catalog caller, whose grants omit
@@ -1903,6 +1909,9 @@ validator cross-binds the denied caller PID and missing authority to the
 administrative identity, retains the positive Dashboard result, and rejects
 mutations to the grant, operation, profile, fault, or caller. Local report
 mutation tests pass 73/73, Windows GNU SCM harness test-target compilation,
-formatting, and `git diff --check` pass. Native SCM execution is pending. This
-adds one integration authorization case; the wider provider matrix remains
-open and qualification remains `none`.
+formatting, and `git diff --check` pass. Hosted run `49250938124` passed this
+native SCM case and strict report validation. The retained report records
+typed `denied`, `capability_granted=false`, and `operation_allowed=false` for
+the admin caller while Dashboard StatusRead remains passed. This adds one
+integration authorization case; the wider provider matrix remains open and
+qualification remains `none`.
