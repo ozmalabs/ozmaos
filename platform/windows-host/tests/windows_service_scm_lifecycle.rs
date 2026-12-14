@@ -449,6 +449,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "start_and_running",
         "pipe_settings_and_ozmafs_put",
         "file_entry_service_restart",
+        "file_entry_interrupted_write_recovery",
         "file_entry_cursor_authorization",
         "stale_peer_authorization",
         "workload_submit_running",
@@ -2027,7 +2028,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         fs::write(&catalog_path, &original_catalog)
             .map_err(|error| format!("restore owner catalog for cursor rejection: {error}"))?;
         run_service_cli(fixture, "start")?;
-        restart_pid = wait_running(
+        wait_running(
             &fixture.service_name,
             Some(foreign_service_pid),
             Duration::from_secs(45),
@@ -2086,15 +2087,26 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "content-revision cursor fixture did not capture the first mapped item: snapshot={content_revision_snapshot_before}; lookup={content_revision_lookup_before}"
             ));
         }
-        let content_revision_put = pipe_request(
+        let feed_before_interrupted_put = pipe_request(
             &fixture.pipe_name,
-            "ozma_fs_put",
-            json!({
-                "item":SCM_FILE_ENTRY_A_ITEM,
-                "bytes":[115,99,109,45,101,110,116,114,121,45,97,45,118,50],
-                "expected_revision":file_entry_state.entry_a_revision
-            }),
+            "ozma_fs_entry_feed",
+            json!({"cursor":null,"limit":1}),
         )?;
+        let (interrupted_write_case, content_revision_put, recovered_after_interrupted_put_pid) =
+            exercise_scm_interrupted_item_put(
+                fixture,
+                file_entry_state,
+                &ozmafs_database,
+                &content_revision_snapshot_before,
+                &content_revision_lookup_before,
+                &feed_before_interrupted_put,
+                file_entry_state.entry_a_revision,
+            )?;
+        evidence.cases.insert(
+            "file_entry_interrupted_write_recovery".into(),
+            interrupted_write_case,
+        );
+        restart_pid = recovered_after_interrupted_put_pid;
         let content_revision_denial = pipe_request(
             &fixture.pipe_name,
             "ozma_fs_entry_snapshot",
@@ -5635,6 +5647,453 @@ fn query_scm_file_entry_counts(database: &Path, owner: &str) -> Result<(u64, u64
         )
         .map_err(|error| format!("count SCM owner file-entry changes: {error}"))?;
     Ok((entries, changes))
+}
+
+fn read_scm_ozmafs_recovery_snapshot(
+    database: &Path,
+    owner: &str,
+    item: &str,
+    request_id: &str,
+) -> Result<Value, String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open OzmaFS recovery snapshot: {error}"))?;
+    let integrity_check: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| format!("check OzmaFS integrity after crash cut: {error}"))?;
+    let mut foreign_key_check = connection
+        .prepare("PRAGMA foreign_key_check")
+        .map_err(|error| format!("prepare OzmaFS foreign-key check: {error}"))?;
+    let foreign_key_violations = foreign_key_check
+        .query_map([], |_| Ok(()))
+        .map_err(|error| format!("query OzmaFS foreign-key check: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("read OzmaFS foreign-key check: {error}"))?
+        .len() as u64;
+
+    let revisions = {
+        let mut statement = connection
+            .prepare("SELECT owner,item,revision,digest,payload FROM revisions ORDER BY owner,item,revision")
+            .map_err(|error| format!("prepare complete OzmaFS revision snapshot: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                let payload: Vec<u8> = row.get(4)?;
+                Ok(json!({
+                    "owner":row.get::<_,String>(0)?,
+                    "item":row.get::<_,String>(1)?,
+                    "revision":row.get::<_,u64>(2)?,
+                    "digest":row.get::<_,String>(3)?,
+                    "payload_sha256":hex(&Sha256::digest(&payload)),
+                    "payload_bytes":payload.len()
+                }))
+            })
+            .map_err(|error| format!("query complete OzmaFS revision snapshot: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read complete OzmaFS revision snapshot: {error}"))?
+    };
+    let heads = {
+        let mut statement = connection
+            .prepare("SELECT owner,item,revision FROM heads ORDER BY owner,item")
+            .map_err(|error| format!("prepare complete OzmaFS head snapshot: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(json!({
+                    "owner":row.get::<_,String>(0)?,
+                    "item":row.get::<_,String>(1)?,
+                    "revision":row.get::<_,u64>(2)?
+                }))
+            })
+            .map_err(|error| format!("query complete OzmaFS head snapshot: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read complete OzmaFS head snapshot: {error}"))?
+    };
+    let receipts = {
+        let mut statement = connection
+            .prepare("SELECT owner,request_id,item,expected_revision,digest,payload_bytes,result_revision,current_revision,outcome FROM receipts ORDER BY owner,request_id")
+            .map_err(|error| format!("prepare complete OzmaFS receipt snapshot: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(json!({
+                    "owner":row.get::<_,String>(0)?,
+                    "request_id":row.get::<_,String>(1)?,
+                    "item":row.get::<_,String>(2)?,
+                    "expected_revision":row.get::<_,u64>(3)?,
+                    "digest":row.get::<_,String>(4)?,
+                    "payload_bytes":row.get::<_,u64>(5)?,
+                    "result_revision":row.get::<_,Option<u64>>(6)?,
+                    "current_revision":row.get::<_,Option<u64>>(7)?,
+                    "outcome":row.get::<_,String>(8)?
+                }))
+            })
+            .map_err(|error| format!("query complete OzmaFS receipt snapshot: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read complete OzmaFS receipt snapshot: {error}"))?
+    };
+    let entries = {
+        let mut statement = connection
+            .prepare("SELECT owner,entry_id,path,item FROM file_entries ORDER BY owner,path")
+            .map_err(|error| format!("prepare complete OzmaFS entry snapshot: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(json!({
+                    "owner":row.get::<_,String>(0)?,
+                    "entry_id":row.get::<_,u64>(1)?,
+                    "path":row.get::<_,String>(2)?,
+                    "item":row.get::<_,String>(3)?
+                }))
+            })
+            .map_err(|error| format!("query complete OzmaFS entry snapshot: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read complete OzmaFS entry snapshot: {error}"))?
+    };
+    let changes = {
+        let mut statement = connection
+            .prepare("SELECT owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id FROM file_entry_changes ORDER BY owner,sequence")
+            .map_err(|error| format!("prepare complete OzmaFS change snapshot: {error}"))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(json!({
+                    "owner":row.get::<_,String>(0)?,
+                    "sequence":row.get::<_,u64>(1)?,
+                    "kind":row.get::<_,String>(2)?,
+                    "entry_id":row.get::<_,u64>(3)?,
+                    "old_path":row.get::<_,Option<String>>(4)?,
+                    "path":row.get::<_,Option<String>>(5)?,
+                    "item":row.get::<_,Option<String>>(6)?,
+                    "item_revision":row.get::<_,Option<u64>>(7)?,
+                    "replaced_entry_id":row.get::<_,Option<u64>>(8)?
+                }))
+            })
+            .map_err(|error| format!("query complete OzmaFS change snapshot: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read complete OzmaFS change snapshot: {error}"))?
+    };
+    let head = connection
+        .query_row(
+            "SELECT r.revision,r.digest,r.payload FROM heads h JOIN revisions r ON r.owner=h.owner AND r.item=h.item AND r.revision=h.revision WHERE h.owner=?1 AND h.item=?2",
+            params![owner, item],
+            |row| {
+                let payload: Vec<u8> = row.get(2)?;
+                Ok(json!({
+                    "revision":row.get::<_,u64>(0)?,
+                    "digest":row.get::<_,String>(1)?,
+                    "payload_sha256":hex(&Sha256::digest(&payload)),
+                    "payload_bytes":payload.len()
+                }))
+            },
+        )
+        .optional()
+        .map_err(|error| format!("read target OzmaFS item head: {error}"))?;
+    let request_receipt_present: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM receipts WHERE owner=?1 AND request_id=?2)",
+            params![owner, request_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("read interrupted OzmaFS receipt presence: {error}"))?;
+    let digest = |value: &Value| -> Result<String, String> {
+        serde_json::to_vec(value)
+            .map(|bytes| hex(&Sha256::digest(bytes)))
+            .map_err(|error| format!("serialize OzmaFS recovery snapshot digest: {error}"))
+    };
+    Ok(json!({
+        "owner":owner,
+        "item":item,
+        "integrity_check":integrity_check,
+        "foreign_key_violations":foreign_key_violations,
+        "revision_count":revisions.len(),
+        "revision_rows_sha256":digest(&json!(revisions))?,
+        "head_count":heads.len(),
+        "head_rows_sha256":digest(&json!(heads))?,
+        "receipt_count":receipts.len(),
+        "receipt_rows_sha256":digest(&json!(receipts))?,
+        "entry_count":entries.len(),
+        "entry_rows_sha256":digest(&json!(entries))?,
+        "change_count":changes.len(),
+        "change_rows_sha256":digest(&json!(changes))?,
+        "item_head":head,
+        "request_receipt_present":request_receipt_present
+    }))
+}
+
+fn exercise_scm_interrupted_item_put(
+    fixture: &mut Fixture,
+    route: &FileEntryServiceRouteState,
+    database: &Path,
+    snapshot_before: &Value,
+    lookup_before: &Value,
+    feed_before: &Value,
+    expected_revision: u64,
+) -> Result<(Value, Value, u32), String> {
+    let item = SCM_FILE_ENTRY_A_ITEM;
+    let path = SCM_FILE_ENTRY_A_PATH;
+    let owner = route.owner.as_str();
+    let payload = json!({
+        "item":item,
+        "bytes":[115,99,109,45,101,110,116,114,121,45,97,45,99,114,97,115,104],
+        "expected_revision":expected_revision
+    });
+    let request_id = request_id_for("ozma_fs_put", &payload)?;
+    let payload_sha256 = hex(&Sha256::digest(
+        serde_json::to_vec(&payload)
+            .map_err(|error| format!("serialize interrupted OzmaFS Put payload: {error}"))?,
+    ));
+    let state_before = read_scm_ozmafs_recovery_snapshot(database, owner, item, &request_id)?;
+    if state_before["integrity_check"] != "ok"
+        || state_before["foreign_key_violations"] != 0
+        || state_before["request_receipt_present"] != false
+        || state_before["item_head"]["revision"] != expected_revision
+        || lookup_before["entry_id"] != route.entry_a_id
+        || lookup_before["path"] != path
+        || lookup_before["item"] != item
+        || lookup_before["item_revision"] != expected_revision
+        || snapshot_before["entries"].as_array().map(Vec::len) != Some(1)
+        || snapshot_before["entries"][0]["entry_id"] != route.entry_a_id
+        || snapshot_before["entries"][0]["item_revision"] != expected_revision
+        || feed_before["entries"].as_array().map(Vec::len) != Some(1)
+        || feed_before["next"].is_null()
+    {
+        return Err(format!(
+            "invalid interrupted Put baseline: state={state_before}; lookup={lookup_before}; feed={feed_before}; snapshot={snapshot_before}"
+        ));
+    }
+
+    let status_before = query_status(&fixture.service_name)
+        .map_err(|error| format!("query service before OzmaFS crash cut: {error}"))?;
+    let service_pid_before_cut = status_before
+        .process_id
+        .ok_or("service status omitted PID before OzmaFS crash cut")?;
+    let original_config = fs::read(&fixture.config_path)
+        .map_err(|error| format!("read service config before OzmaFS crash cut: {error}"))?;
+    let mut crash_config: Value = serde_json::from_slice(&original_config)
+        .map_err(|error| format!("parse service config before OzmaFS crash cut: {error}"))?;
+    crash_config["diagnostic_crash_after_ozmafs_item_head"] = json!({
+        "owner":owner,
+        "item":item
+    });
+    crash_config["service"]["recovery"]["actions"] = json!([
+        {"action":"restart","delay_millis":3600000}
+    ]);
+    let crash_config_bytes = serde_json::to_vec_pretty(&crash_config)
+        .map_err(|error| format!("serialize service config with crash cut: {error}"))?;
+
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    fs::write(&fixture.config_path, &crash_config_bytes)
+        .map_err(|error| format!("write service config with OzmaFS crash cut: {error}"))?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_at_cut = wait_running(
+        &fixture.service_name,
+        Some(service_pid_before_cut),
+        Duration::from_secs(45),
+    )?;
+    let transport_error = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload.clone())
+        .expect_err("test failpoint must terminate the service before Put receipt commit");
+    if !is_peer_authorization_transport_denial(&transport_error) {
+        return Err(format!(
+            "interrupted OzmaFS Put did not lose its pipe response: {transport_error}"
+        ));
+    }
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    let status_after_cut = query_status(&fixture.service_name)
+        .map_err(|error| format!("query service after OzmaFS crash cut: {error}"))?;
+    if status_after_cut.current_state != ServiceState::Stopped {
+        return Err(format!(
+            "SCM service did not stop at the OzmaFS transaction cut: {status_after_cut:?}"
+        ));
+    }
+    let state_after_crash = read_scm_ozmafs_recovery_snapshot(database, owner, item, &request_id)?;
+    if state_after_crash != state_before {
+        return Err(format!(
+            "interrupted OzmaFS Put changed database state: before={state_before}; after={state_after_crash}"
+        ));
+    }
+
+    fs::write(&fixture.config_path, &original_config)
+        .map_err(|error| format!("restore service config after OzmaFS crash cut: {error}"))?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_after_recovery = wait_running(
+        &fixture.service_name,
+        Some(service_pid_at_cut),
+        Duration::from_secs(45),
+    )?;
+    let lookup_after_crash = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_lookup",
+        json!({"path":path}),
+    )?;
+    let feed_after_crash = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_feed",
+        json!({"cursor":feed_before["next"].clone(),"limit":1}),
+    )?;
+    let snapshot_after_crash = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_snapshot",
+        json!({"cursor":snapshot_before["next"].clone(),"limit":1}),
+    )?;
+    let expected_feed_entry = json!({
+        "sequence":2,
+        "kind":"created",
+        "entry_id":route.entry_b_id,
+        "old_path":null,
+        "path":SCM_FILE_ENTRY_B_PATH,
+        "item":SCM_FILE_ENTRY_B_ITEM,
+        "item_revision":route.entry_b_revision,
+        "replaced_entry_id":null
+    });
+    let expected_snapshot_entry = json!({
+        "entry_id":route.entry_b_id,
+        "path":SCM_FILE_ENTRY_B_PATH,
+        "item":SCM_FILE_ENTRY_B_ITEM,
+        "item_revision":route.entry_b_revision
+    });
+    if lookup_after_crash != *lookup_before
+        || feed_after_crash["watermark"] != feed_before["watermark"]
+        || feed_after_crash["entries"] != json!([expected_feed_entry])
+        || !feed_after_crash["next"].is_null()
+        || snapshot_after_crash["entry_sequence"] != snapshot_before["entry_sequence"]
+        || snapshot_after_crash["content_sequence"] != snapshot_before["content_sequence"]
+        || snapshot_after_crash["entries"] != json!([expected_snapshot_entry])
+        || !snapshot_after_crash["next"].is_null()
+    {
+        return Err(format!(
+            "signed file-entry reads did not resume after interrupted Put: lookup={lookup_after_crash}; feed={feed_after_crash}; snapshot={snapshot_after_crash}"
+        ));
+    }
+    let state_before_retry = read_scm_ozmafs_recovery_snapshot(database, owner, item, &request_id)?;
+    if state_before_retry != state_before {
+        return Err(format!(
+            "service restart changed OzmaFS state before the exact retry: before={state_before}; after={state_before_retry}"
+        ));
+    }
+
+    let put_retry = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload.clone())?;
+    expect_request_id(&put_retry, "ozma_fs_put", &payload)?;
+    expect_item_outcome(&put_retry)?;
+    let state_after_retry = read_scm_ozmafs_recovery_snapshot(database, owner, item, &request_id)?;
+    let put_exact_replay = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload.clone())?;
+    expect_request_id(&put_exact_replay, "ozma_fs_put", &payload)?;
+    expect_item_outcome(&put_exact_replay)?;
+    if put_exact_replay["revision"] != put_retry["revision"] {
+        return Err(format!(
+            "exact retry did not replay committed revision: retry={put_retry}; replay={put_exact_replay}"
+        ));
+    }
+    let state_after_exact_replay =
+        read_scm_ozmafs_recovery_snapshot(database, owner, item, &request_id)?;
+    let cursor_denial = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_snapshot",
+        json!({"cursor":snapshot_before["next"].clone(),"limit":1}),
+    )
+    .expect_err("committed exact retry must invalidate the earlier content snapshot cursor");
+    let committed_revision = put_retry["revision"]
+        .as_u64()
+        .ok_or("exact retry omitted committed revision")?;
+    let expected_payload_sha256 = hex(&Sha256::digest([
+        115u8, 99, 109, 45, 101, 110, 116, 114, 121, 45, 97, 45, 99, 114, 97, 115, 104,
+    ]));
+    let item_after_retry = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_get",
+        json!({"item":item,"revision":null}),
+    )?;
+    let snapshot_after_retry = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_snapshot",
+        json!({"cursor":null,"limit":1}),
+    )?;
+    let lookup_after_retry = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_lookup",
+        json!({"path":path}),
+    )?;
+    let feed_after_retry = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_feed",
+        json!({"cursor":feed_before["next"].clone(),"limit":1}),
+    )?;
+    if state_after_retry["integrity_check"] != "ok"
+        || state_after_retry["foreign_key_violations"] != 0
+        || state_after_retry["request_receipt_present"] != true
+        || state_after_retry["revision_count"].as_u64()
+            != state_before["revision_count"]
+                .as_u64()
+                .map(|count| count + 1)
+        || state_after_retry["receipt_count"].as_u64()
+            != state_before["receipt_count"]
+                .as_u64()
+                .map(|count| count + 1)
+        || state_after_retry["head_count"] != state_before["head_count"]
+        || state_after_retry["entry_count"] != state_before["entry_count"]
+        || state_after_retry["change_count"] != state_before["change_count"]
+        || state_after_retry["entry_rows_sha256"] != state_before["entry_rows_sha256"]
+        || state_after_retry["change_rows_sha256"] != state_before["change_rows_sha256"]
+        || state_after_retry["item_head"]["revision"] != committed_revision
+        || state_after_retry["item_head"]["payload_sha256"] != expected_payload_sha256
+        || state_after_retry["item_head"] == state_before["item_head"]
+        || state_after_retry["revision_rows_sha256"] == state_before["revision_rows_sha256"]
+        || state_after_retry["head_rows_sha256"] == state_before["head_rows_sha256"]
+        || state_after_retry["receipt_rows_sha256"] == state_before["receipt_rows_sha256"]
+        || state_after_exact_replay != state_after_retry
+        || item_after_retry["revision"] != committed_revision
+        || item_after_retry["bytes"]
+            != json!([115, 99, 109, 45, 101, 110, 116, 114, 121, 45, 97, 45, 99, 114, 97, 115, 104])
+        || lookup_after_retry["entry_id"] != route.entry_a_id
+        || lookup_after_retry["path"] != path
+        || lookup_after_retry["item"] != item
+        || lookup_after_retry["item_revision"] != committed_revision
+        || snapshot_after_retry["entry_sequence"] != snapshot_before["entry_sequence"]
+        || snapshot_after_retry["content_sequence"]
+            .as_u64()
+            .is_none_or(|sequence| {
+                sequence <= snapshot_before["content_sequence"].as_u64().unwrap_or(0)
+            })
+        || snapshot_after_retry["entries"].as_array().map(Vec::len) != Some(1)
+        || snapshot_after_retry["entries"][0]["item_revision"] != committed_revision
+        || !cursor_denial.contains("invalid_request")
+        || feed_after_retry != feed_after_crash
+    {
+        return Err(format!(
+            "exact retry did not commit one atomic OzmaFS revision while preserving path/feed state: before={state_before}; after={state_after_retry}; item={item_after_retry}; lookup={lookup_after_retry}; feed={feed_after_retry}; snapshot={snapshot_after_retry}; cursor={cursor_denial}"
+        ));
+    }
+
+    let case = json!({
+        "status":"passed",
+        "owner":owner,
+        "item":item,
+        "path":path,
+        "cut_point":"item_put_after_head",
+        "request_id":request_id,
+        "put_payload":payload,
+        "payload_sha256":payload_sha256,
+        "crash_config_sha256":hex(&Sha256::digest(&crash_config_bytes)),
+        "transport_error":transport_error,
+        "cursor_error_after_commit":cursor_denial,
+        "service_pid_before_cut":service_pid_before_cut,
+        "service_pid_at_cut":service_pid_at_cut,
+        "service_pid_after_recovery":service_pid_after_recovery,
+        "service_stopped_after_cut":true,
+        "state_before":state_before,
+        "state_after_crash":state_after_crash,
+        "state_before_retry":state_before_retry,
+        "state_after_retry":state_after_retry,
+        "state_after_exact_replay":state_after_exact_replay,
+        "lookup_before":lookup_before,
+        "lookup_after_crash":lookup_after_crash,
+        "lookup_after_retry":lookup_after_retry,
+        "feed_before":feed_before,
+        "feed_after_crash":feed_after_crash,
+        "feed_after_retry":feed_after_retry,
+        "snapshot_before":snapshot_before,
+        "snapshot_after_crash":snapshot_after_crash,
+        "snapshot_after_retry":snapshot_after_retry,
+        "put_retry":put_retry,
+        "put_exact_replay":put_exact_replay,
+        "exact_replay_added_no_rows":true
+    });
+    Ok((case, put_retry, service_pid_after_recovery))
 }
 
 fn scm_catalog_variant(
@@ -9189,7 +9648,7 @@ fn write_report(evidence: &Evidence, failure: Option<&String>) -> Result<(), Str
         "run_id":std::env::var("GITHUB_RUN_ID").ok(),
         "run_attempt":std::env::var("GITHUB_RUN_ATTEMPT").ok(),
         "os_build":evidence.os_build,
-        "command":"cargo test -p ozmaos-windows-host --test windows_service_scm_lifecycle -- --nocapture",
+        "command":"cargo test -p ozmaos-windows-host --features scm-test-failpoints --test windows_service_scm_lifecycle -- --nocapture",
         "service_name":evidence.service_name,
         "fixture_root":evidence.fixture_root,
         "service_binary_sha256":evidence.service_binary_sha256,

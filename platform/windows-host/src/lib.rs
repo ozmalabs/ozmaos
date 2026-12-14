@@ -9,6 +9,9 @@
 //! are provided; the signed-catalog authority is an explicitly injected
 //! development seam, not a production policy or settings backend.
 
+#[cfg(all(feature = "scm-test-failpoints", not(debug_assertions)))]
+compile_error!("scm-test-failpoints is restricted to debug SCM integration builds");
+
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use ozmaos_broker_contracts::{
     AuthorizedRequestContext, BrokerRequest, Operation, RequestHandler, StrictJson,
@@ -10711,7 +10714,7 @@ impl SqliteFileEntryReadProvider {
                 )
                 .map_err(|_| PipeBrokerFault::Unavailable)?;
             #[cfg(test)]
-            terminate_ozmafs_test_write_at("receipt_payload_bytes_after_alter");
+            terminate_ozmafs_test_write_at("receipt_payload_bytes_after_alter", None, None);
             connection
                 .execute_batch(
                     "UPDATE receipts SET payload_bytes=length(payload) WHERE payload_bytes=0; \
@@ -10727,7 +10730,7 @@ impl SqliteFileEntryReadProvider {
                 )
                 .map_err(|_| PipeBrokerFault::Unavailable)?;
             #[cfg(test)]
-            terminate_ozmafs_test_write_at("receipt_outcome_after_alter");
+            terminate_ozmafs_test_write_at("receipt_outcome_after_alter", None, None);
             connection
                 .execute_batch(
                     "UPDATE receipts SET payload_bytes=length(payload) WHERE payload_bytes=0; \
@@ -10905,7 +10908,7 @@ impl SqliteFileEntryReadProvider {
             .map_err(|_| PipeBrokerFault::Conflict)?;
         let entry_id = transaction.last_insert_rowid() as u64;
         #[cfg(test)]
-        terminate_ozmafs_test_write_at("seed_file_entry_after_entry");
+        terminate_ozmafs_test_write_at("seed_file_entry_after_entry", None, None);
         let sequence: u64 = transaction
             .query_row(
                 "SELECT COALESCE(MAX(sequence),0)+1 FROM file_entry_changes WHERE owner=?1",
@@ -11314,8 +11317,8 @@ impl ItemStoreProvider for SqliteFileEntryReadProvider {
             "INSERT INTO heads(owner,item,revision) VALUES(?1,?2,?3) ON CONFLICT(owner,item) DO UPDATE SET revision=excluded.revision",
             params![owner, item, next],
         ).map_err(|_| PipeBrokerFault::Unavailable)?;
-        #[cfg(test)]
-        terminate_ozmafs_test_write_at("item_put_after_head");
+        #[cfg(any(test, feature = "scm-test-failpoints"))]
+        terminate_ozmafs_test_write_at("item_put_after_head", Some(owner), Some(item));
         transaction.execute(
             "INSERT INTO receipts(owner,request_id,item,expected_revision,digest,payload,payload_bytes,result_revision,current_revision,outcome) VALUES(?1,?2,?3,?4,?5,x'',?6,?7,?7,'committed')",
             params![owner, request_id, item, expected_revision, digest, bytes.len() as u64, next],
@@ -11334,13 +11337,71 @@ impl ItemStoreProvider for SqliteFileEntryReadProvider {
     }
 }
 
-#[cfg(test)]
-fn terminate_ozmafs_test_write_at(point: &str) {
+#[cfg(any(test, feature = "scm-test-failpoints"))]
+fn terminate_ozmafs_test_write_at(point: &str, owner: Option<&str>, item: Option<&str>) {
     const FAILPOINT_ENV: &str = "OZMAOS_TEST_OZMAFS_CRASH_AT";
-    if std::env::var_os(FAILPOINT_ENV).is_some_and(|configured| configured == point) {
+    const OWNER_ENV: &str = "OZMAOS_TEST_OZMAFS_CRASH_OWNER";
+    const ITEM_ENV: &str = "OZMAOS_TEST_OZMAFS_CRASH_ITEM";
+    let point_matches = std::env::var(FAILPOINT_ENV).is_ok_and(|configured| configured == point);
+    let target_matches = ozmafs_test_write_target_matches(
+        std::env::var(OWNER_ENV).ok().as_deref(),
+        std::env::var(ITEM_ENV).ok().as_deref(),
+        owner,
+        item,
+    );
+    if point_matches && target_matches {
         // This deliberately skips Rust destructors so SQLite must recover the
         // open transaction from the process crash, rather than a Rust rollback.
         std::process::exit(86);
+    }
+}
+
+#[cfg(any(test, feature = "scm-test-failpoints"))]
+fn ozmafs_test_write_target_matches(
+    target_owner: Option<&str>,
+    target_item: Option<&str>,
+    owner: Option<&str>,
+    item: Option<&str>,
+) -> bool {
+    match (target_owner, target_item, owner, item) {
+        (None, None, _, _) => true,
+        (Some(target_owner), Some(target_item), Some(owner), Some(item)) => {
+            target_owner == owner && target_item == item
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod ozmafs_failpoint_target_tests {
+    use super::ozmafs_test_write_target_matches;
+
+    #[test]
+    fn failpoint_target_is_owner_and_item_scoped() {
+        assert!(ozmafs_test_write_target_matches(
+            Some("owner-a"),
+            Some("item-a"),
+            Some("owner-a"),
+            Some("item-a")
+        ));
+        assert!(!ozmafs_test_write_target_matches(
+            Some("owner-a"),
+            Some("item-a"),
+            Some("owner-b"),
+            Some("item-a")
+        ));
+        assert!(!ozmafs_test_write_target_matches(
+            Some("owner-a"),
+            Some("item-a"),
+            Some("owner-a"),
+            Some("item-b")
+        ));
+        assert!(!ozmafs_test_write_target_matches(
+            Some("owner-a"),
+            None,
+            Some("owner-a"),
+            Some("item-a")
+        ));
     }
 }
 

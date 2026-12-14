@@ -44,6 +44,12 @@ mod config_impl {
         /// cut. This is only for the hosted SCM recovery fixture.
         #[serde(default)]
         pub diagnostic_crash_after_ace_phase: Option<String>,
+        /// Terminates the SCM-test service after updating the selected
+        /// owner's item head but before committing its OzmaFS receipt
+        /// transaction. Accepted only with scm-test-failpoints enabled.
+        #[cfg(feature = "scm-test-failpoints")]
+        #[serde(default)]
+        pub diagnostic_crash_after_ozmafs_item_head: Option<OzmafsCrashTarget>,
     }
 
     #[derive(Clone, Debug, Deserialize)]
@@ -55,6 +61,14 @@ mod config_impl {
         pub account: ServiceAccount,
         pub start_type: ServiceStartType,
         pub recovery: RecoverySpec,
+    }
+
+    #[cfg(feature = "scm-test-failpoints")]
+    #[derive(Clone, Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct OzmafsCrashTarget {
+        pub owner: String,
+        pub item: String,
     }
 
     #[derive(Clone, Debug, Deserialize)]
@@ -234,6 +248,24 @@ mod config_impl {
                 }
                 if !matches!(phase.as_str(), "pending_persisted" | "dacl_written") {
                     return Err("diagnostic_crash_after_ace_phase must be pending_persisted or dacl_written".into());
+                }
+            }
+            #[cfg(feature = "scm-test-failpoints")]
+            if let Some(target) = &self.diagnostic_crash_after_ozmafs_item_head {
+                if !cfg!(debug_assertions) {
+                    return Err(
+                        "diagnostic OzmaFS crash cuts are unavailable in release services".into(),
+                    );
+                }
+                if [&target.owner, &target.item].iter().any(|value| {
+                    value.is_empty()
+                        || value.len() > 256
+                        || value.contains('\0')
+                        || value.chars().any(char::is_control)
+                }) {
+                    return Err(
+                        "diagnostic_crash_after_ozmafs_item_head owner and item must be bounded identifiers".into(),
+                    );
                 }
             }
             if self.service.name.is_empty()
@@ -498,6 +530,36 @@ mod config_impl {
             let launch = serde_json::from_str::<LaunchSpec>(&launch)
                 .expect_err("unknown launch fields must be rejected");
             assert!(launch.to_string().contains("unexpected"));
+        }
+
+        #[cfg(not(feature = "scm-test-failpoints"))]
+        #[test]
+        fn default_service_config_rejects_scm_crash_failpoint_field() {
+            let config = config("").replace(
+                "\"launches\":[]",
+                "\"launches\":[],\"diagnostic_crash_after_ozmafs_item_head\":{\"owner\":\"scm-owner\",\"item\":\"scm-entry-a\"}",
+            );
+            let error = serde_json::from_str::<ServiceConfig>(&config)
+                .expect_err("default service builds must reject test-only crash fields");
+            assert!(error
+                .to_string()
+                .contains("diagnostic_crash_after_ozmafs_item_head"));
+        }
+
+        #[cfg(feature = "scm-test-failpoints")]
+        #[test]
+        fn scm_test_crash_target_is_scoped_to_owner_and_item() {
+            let config = config("").replace(
+                "\"launches\":[]",
+                "\"launches\":[],\"diagnostic_crash_after_ozmafs_item_head\":{\"owner\":\"scm-owner\",\"item\":\"scm-entry-a\"}",
+            );
+            let parsed: ServiceConfig = serde_json::from_str(&config)
+                .expect("feature build parses the explicit scoped SCM failpoint");
+            let target = parsed
+                .diagnostic_crash_after_ozmafs_item_head
+                .expect("SCM target should be selected");
+            assert_eq!(target.owner, "scm-owner");
+            assert_eq!(target.item, "scm-entry-a");
         }
 
         #[test]

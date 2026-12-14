@@ -3006,10 +3006,16 @@
         "docs/project-roadmap.md",
         "docs/portable-core-delivery.md",
         "core/ozmad/src/ozmafs.rs",
-        "core/ozmad/src/sqlite_item_store.rs"
+        "core/ozmad/src/sqlite_item_store.rs",
+        "platform/windows-host/src/lib.rs",
+        "platform/windows-host/src/bin/ozmaos-windows-service.rs",
+        "platform/windows-host/src/bin/ozmaos-windows-service/config.rs",
+        "platform/windows-host/tests/windows_service_scm_lifecycle.rs",
+        "scripts/validate-windows-service-scm-report.py",
+        "scripts/test_validate_windows_service_scm_report.py"
       ],
       "limitations": [
-        "Core LocalItemStore now tests create, create-replacement, move, and move-replacement at all four catalog publication stages using abrupt child-process termination. Reopen compares item snapshots, payload reads, receipts, file-entry snapshots and feeds for two owners, and checks temporary cleanup. Core SQLite tests create, create-replacement, and move-replacement after entry mutation, feed insertion, and commit, plus after destination deletion where applicable; exact table snapshots and SQLite integrity checks prove rollback before commit or complete state after commit. Both focused process-crash selectors pass. This covers completed syscall/transaction boundaries, not partial writes or physical power loss. The Windows provider has separate native insert/replacement interruption tests; signed SCM mutation-route coverage, the full provider matrix, power-loss durability and qualification remain open. Keep 2C in_progress and qualification none."
+        "Core LocalItemStore now tests create, create-replacement, move, and move-replacement at all four catalog publication stages using abrupt child-process termination. Reopen compares item snapshots, payload reads, receipts, file-entry snapshots and feeds for two owners, and checks temporary cleanup. Core SQLite tests create, create-replacement, and move-replacement after entry mutation, feed insertion, and commit, plus after destination deletion where applicable; exact table snapshots and SQLite integrity checks prove rollback before commit or complete state after commit. Both focused process-crash selectors pass. This covers completed syscall/transaction boundaries, not partial writes or physical power loss. The installed Windows SCM harness now adds one signed content update to an existing file entry, terminating after item-head update and before receipt commit. It checks unchanged SQLite state and signed lookup/feed/snapshot behavior after restart, then exact retry commits one revision and receipt without changing entry/feed state. Local Windows GNU service and lifecycle target builds pass, the scoped failpoint-config selector passes under Wine, 79 report-validator tests pass, and preflight passes. Native hosted execution and a fresh validated report are pending. Signed SCM create/move routes, the full provider matrix, power-loss durability and qualification remain open. Keep 2C in_progress and qualification none."
       ]
     }
   ]

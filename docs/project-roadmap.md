@@ -3627,3 +3627,15 @@ has separate native insert/replacement interruption tests. Signed SCM
 file-entry mutation routes, the full provider matrix, physical power-loss
 durability, and qualification remain open; keep 2C `in_progress` and
 qualification `none`.
+
+The installed Windows SCM harness now also covers one signed content update
+to an existing file entry. A feature-gated service cut terminates after the
+item head update and before its receipt transaction commits. The harness
+verifies that SQLite reopens unchanged, signed lookup/feed/snapshot reads still
+work, and exact retry commits one revision and receipt while preserving entry
+and feed state. Locally, the Windows GNU service and lifecycle targets
+compile, the scoped failpoint config test passes under Wine, 79
+report-validator tests pass, and preflight passes. Native hosted execution and
+a freshly validated SCM report are still required. This does not cover signed
+create or move routes, partial writes, physical power loss, or the full 2C
+provider matrix; keep 2C `in_progress` and qualification `none`.

@@ -156,7 +156,7 @@ jobs:
         env:
           OZMA_RUN_WINDOWS_SCM_INTEGRATION: '1'
           OZMA_WINDOWS_SERVICE_REPORT: ${{ runner.temp }}\ozmaos-windows-service-scm.json
-        run: cargo test -p ozmaos-windows-host --test windows_service_scm_lifecycle -- --nocapture
+        run: cargo test -p ozmaos-windows-host --features scm-test-failpoints --test windows_service_scm_lifecycle -- --nocapture
       - name: Validate native Windows SCM service report
         if: always() && matrix.os == 'windows-latest'
         run: |
@@ -171,7 +171,7 @@ jobs:
           OZMA_RUN_WINDOWS_SCM_INTEGRATION: '1'
           OZMA_DIAGNOSTIC_PRIVATE_WINDOW_OBJECTS: '1'
           OZMA_WINDOWS_SERVICE_REPORT: ${{ runner.temp }}\ozmaos-private-window-objects-scm.json
-        run: cargo test -p ozmaos-windows-host --test windows_service_scm_lifecycle -- --nocapture
+        run: cargo test -p ozmaos-windows-host --features scm-test-failpoints --test windows_service_scm_lifecycle -- --nocapture
       - name: Validate diagnostic private WindowStation/Desktop report
         if: ${{ always() && matrix.os == 'windows-latest' && github.event_name == 'workflow_dispatch' && inputs.run_private_window_objects_diagnostic }}
         continue-on-error: true

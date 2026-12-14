@@ -23,6 +23,7 @@ REQUIRED_CASES = {
     "start_and_running",
     "pipe_settings_and_ozmafs_put",
     "file_entry_service_restart",
+    "file_entry_interrupted_write_recovery",
     "file_entry_cursor_authorization",
     "stale_peer_authorization",
     "pipe_windows_logs",
@@ -625,6 +626,89 @@ def validate_file_entry_service_restart(value: Any) -> None:
         raise ValueError(
             "file_entry_service_restart must prove owner-scoped lookup, feed and snapshot cursor resume across a service PID change"
         )
+
+
+def validate_file_entry_interrupted_write_recovery(value: Any, restart_case: Any = None) -> None:
+    owner = "windows-scm-integration-owner"
+    item = "scm-entry-a"
+    path = "/scm/a"
+    def require(condition: bool, message: str) -> None:
+        if not condition:
+            raise ValueError(f"file_entry_interrupted_write_recovery {message}")
+    def digest(candidate: Any) -> bool:
+        return isinstance(candidate, str) and SHA256_RE.fullmatch(candidate) is not None
+    require(isinstance(value, dict) and value.get("status") == "passed", "must report passed")
+    require(value.get("owner") == owner and value.get("item") == item and value.get("path") == path,
+            "must target the mapped integration item")
+    require(value.get("cut_point") == "item_put_after_head", "must identify the transaction cut point")
+    payload = value.get("put_payload")
+    require(payload == {"item": item, "bytes": list(b"scm-entry-a-crash"), "expected_revision": payload.get("expected_revision") if isinstance(payload, dict) else None}
+            and type(payload.get("expected_revision")) is int and payload["expected_revision"] > 0,
+            "must retain the exact signed Put payload")
+    request_id = value.get("request_id")
+    expected_request = hashlib.sha256(json.dumps(["ozma_fs_put", payload], separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    expected_payload_hash = hashlib.sha256(json.dumps(payload, separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    require(request_id == expected_request and digest(request_id), "request ID does not match the canonical Put payload")
+    require(value.get("payload_sha256") == expected_payload_hash, "payload digest does not match the Put payload")
+    require(digest(value.get("crash_config_sha256")), "crash config digest is missing")
+    require(isinstance(value.get("transport_error"), str) and value["transport_error"], "must record the lost pipe response")
+    require("invalid_request" in str(value.get("cursor_error_after_commit")), "must deny the stale content cursor")
+    pids = [value.get(k) for k in ("service_pid_before_cut", "service_pid_at_cut", "service_pid_after_recovery")]
+    require(all(type(pid) is int and pid > 0 for pid in pids) and len(set(pids)) == 3,
+            "must prove distinct service processes before cut, at cut, and after recovery")
+    require(isinstance(restart_case, dict) and value.get("service_pid_before_cut") == restart_case.get("service_pid_after"),
+            "must continue from the prior file-entry service restart")
+    require(value.get("service_stopped_after_cut") is True and value.get("exact_replay_added_no_rows") is True,
+            "must prove process stop and idempotent replay")
+    before = value.get("state_before")
+    crashed = value.get("state_after_crash")
+    before_retry = value.get("state_before_retry")
+    committed = value.get("state_after_retry")
+    replayed = value.get("state_after_exact_replay")
+    require(all(isinstance(s, dict) for s in (before, crashed, before_retry, committed, replayed)),
+            "must include all database snapshots")
+    required_state = {"owner", "item", "integrity_check", "foreign_key_violations", "revision_count", "revision_rows_sha256", "head_count", "head_rows_sha256", "receipt_count", "receipt_rows_sha256", "entry_count", "entry_rows_sha256", "change_count", "change_rows_sha256", "item_head", "request_receipt_present"}
+    for state in (before, crashed, before_retry, committed, replayed):
+        require(required_state <= state.keys() and state["owner"] == owner and state["item"] == item,
+                "database snapshot is incomplete or has the wrong scope")
+        require(state["integrity_check"] == "ok" and type(state["foreign_key_violations"]) is int and state["foreign_key_violations"] == 0,
+                "database integrity evidence is invalid")
+        require(all(type(state[k]) is int and state[k] >= 0 for k in ("revision_count", "head_count", "receipt_count", "entry_count", "change_count")),
+                "database row counts are invalid")
+        require(all(digest(state[k]) for k in ("revision_rows_sha256", "head_rows_sha256", "receipt_rows_sha256", "entry_rows_sha256", "change_rows_sha256")),
+                "database row digest is invalid")
+    require(before["request_receipt_present"] is False and crashed == before and before_retry == before,
+            "crash or restart must roll back all database effects")
+    require(committed["request_receipt_present"] is True and committed["revision_count"] == before["revision_count"] + 1 and committed["receipt_count"] == before["receipt_count"] + 1,
+            "exact retry must add exactly one revision and receipt")
+    for field in ("head_count", "entry_count", "change_count", "entry_rows_sha256", "change_rows_sha256"):
+        require(committed[field] == before[field], "retry must preserve mapped entries and change feed")
+    require(committed["item_head"] != before["item_head"] and committed["revision_rows_sha256"] != before["revision_rows_sha256"] and committed["head_rows_sha256"] != before["head_rows_sha256"] and committed["receipt_rows_sha256"] != before["receipt_rows_sha256"],
+            "retry must commit the item head and receipt")
+    require(replayed == committed, "second exact request must leave the complete database state unchanged")
+    put_retry = value.get("put_retry")
+    put_replay = value.get("put_exact_replay")
+    require(isinstance(put_retry, dict) and isinstance(put_replay, dict) and put_retry == put_replay,
+            "exact retry response must be stable on replay")
+    revision = committed.get("item_head", {}).get("revision") if isinstance(committed.get("item_head"), dict) else None
+    require(type(revision) is int and revision > payload["expected_revision"] and put_retry.get("revision") == revision,
+            "retry response and committed head revision must agree")
+    require(isinstance(value.get("lookup_before"), dict) and value.get("lookup_after_crash") == value.get("lookup_before"),
+            "lookup must survive crash recovery")
+    lookup = value.get("lookup_after_retry")
+    require(isinstance(lookup, dict) and lookup.get("path") == path and lookup.get("item") == item and lookup.get("item_revision") == revision,
+            "lookup must expose the committed item revision")
+    feed_before, feed_crash, feed_retry = (value.get(k) for k in ("feed_before", "feed_after_crash", "feed_after_retry"))
+    require(isinstance(feed_before, dict) and feed_crash == feed_before and feed_retry == feed_crash,
+            "feed must remain unchanged across crash and content-only retry")
+    snap_before, snap_crash, snap_retry = (value.get(k) for k in ("snapshot_before", "snapshot_after_crash", "snapshot_after_retry"))
+    require(isinstance(snap_before, dict) and snap_crash == snap_before and isinstance(snap_retry, dict),
+            "snapshot must survive rollback and expose retry")
+    require(snap_retry.get("entry_sequence") == snap_before.get("entry_sequence") and snap_retry.get("content_sequence", 0) > snap_before.get("content_sequence", 0),
+            "snapshot sequences must reflect only a content revision")
+    entries = snap_retry.get("entries")
+    require(isinstance(entries, list) and len(entries) == 1 and entries[0].get("path") == path and entries[0].get("item") == item and entries[0].get("item_revision") == revision,
+            "snapshot must show the mapped entry at the committed revision")
 
 
 def validate_file_entry_cursor_authorization(value: Any, restart_case: Any = None) -> None:
@@ -2191,7 +2275,7 @@ def validate(report: Any) -> None:
         if not isinstance(report.get(field), str) or not SHA256_RE.fullmatch(report[field]):
             raise ValueError(f"{field} must be a SHA-256 digest")
     if report.get("command") != (
-        "cargo test -p ozmaos-windows-host --test windows_service_scm_lifecycle -- --nocapture"
+        "cargo test -p ozmaos-windows-host --features scm-test-failpoints --test windows_service_scm_lifecycle -- --nocapture"
     ):
         raise ValueError("command must identify the lifecycle test invocation")
     if report.get("cleanup") != "passed":
@@ -2240,6 +2324,10 @@ def validate(report: Any) -> None:
     )
     validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
     validate_file_entry_service_restart(cases["file_entry_service_restart"])
+    validate_file_entry_interrupted_write_recovery(
+        cases["file_entry_interrupted_write_recovery"],
+        cases["file_entry_service_restart"],
+    )
     validate_file_entry_cursor_authorization(
         cases["file_entry_cursor_authorization"], cases["file_entry_service_restart"]
     )

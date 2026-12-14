@@ -339,6 +339,42 @@ CASES["file_entry_service_restart"] = {
         "next": None,
     },
 }
+_crash_payload = {"item": "scm-entry-a", "bytes": list(b"scm-entry-a-crash"), "expected_revision": 3}
+_crash_request_id = hashlib.sha256(json.dumps(["ozma_fs_put", _crash_payload], separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+_crash_payload_hash = hashlib.sha256(json.dumps(_crash_payload, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+def _crash_state(*, revision_count: int, receipt_count: int, revision_digest: str, head_digest: str, receipt_digest: str, head_revision: int, head_payload: str, receipt: bool) -> dict:
+    return {
+        "owner": FILE_ENTRY_OWNER, "item": "scm-entry-a", "integrity_check": "ok", "foreign_key_violations": 0,
+        "revision_count": revision_count, "revision_rows_sha256": revision_digest,
+        "head_count": 2, "head_rows_sha256": head_digest,
+        "receipt_count": receipt_count, "receipt_rows_sha256": receipt_digest,
+        "entry_count": 2, "entry_rows_sha256": "1" * 64,
+        "change_count": 2, "change_rows_sha256": "2" * 64,
+        "item_head": {"revision": head_revision, "digest": "3" * 64, "payload_sha256": head_payload, "payload_bytes": 18},
+        "request_receipt_present": receipt,
+    }
+_crash_baseline = _crash_state(revision_count=4, receipt_count=3, revision_digest="4" * 64, head_digest="5" * 64, receipt_digest="6" * 64, head_revision=3, head_payload="7" * 64, receipt=False)
+_crash_committed = _crash_state(revision_count=5, receipt_count=4, revision_digest="8" * 64, head_digest="9" * 64, receipt_digest="a" * 64, head_revision=4, head_payload=hashlib.sha256(bytes(_crash_payload["bytes"])).hexdigest(), receipt=True)
+_crash_lookup_before = {"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3}
+_crash_feed = {"watermark": 2, "entries": [{"sequence": 1, "kind": "created", "entry_id": 4, "old_path": None, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3, "replaced_entry_id": None}], "next": None}
+_crash_snapshot_before = {"entry_sequence": 2, "content_sequence": 4, "entries": [{"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3}], "next": None}
+CASES["file_entry_interrupted_write_recovery"] = {
+    "status": "passed", "owner": FILE_ENTRY_OWNER, "item": "scm-entry-a", "path": "/scm/a",
+    "cut_point": "item_put_after_head", "request_id": _crash_request_id, "put_payload": _crash_payload,
+    "payload_sha256": _crash_payload_hash, "crash_config_sha256": "b" * 64,
+    "transport_error": "pipe peer disconnected after service crash", "cursor_error_after_commit": "invalid_request: stale content cursor",
+    "service_pid_before_cut": 12, "service_pid_at_cut": 13, "service_pid_after_recovery": 14,
+    "service_stopped_after_cut": True, "exact_replay_added_no_rows": True,
+    "state_before": _crash_baseline, "state_after_crash": deepcopy(_crash_baseline), "state_before_retry": deepcopy(_crash_baseline),
+    "state_after_retry": _crash_committed, "state_after_exact_replay": deepcopy(_crash_committed),
+    "lookup_before": _crash_lookup_before, "lookup_after_crash": deepcopy(_crash_lookup_before),
+    "lookup_after_retry": {**_crash_lookup_before, "item_revision": 4},
+    "feed_before": _crash_feed, "feed_after_crash": deepcopy(_crash_feed), "feed_after_retry": deepcopy(_crash_feed),
+    "snapshot_before": _crash_snapshot_before, "snapshot_after_crash": deepcopy(_crash_snapshot_before),
+    "snapshot_after_retry": {"entry_sequence": 2, "content_sequence": 5, "entries": [{"entry_id": 4, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 4}], "next": None},
+    "put_retry": {"request_id": _crash_request_id, "outcome": "committed", "revision": 4},
+    "put_exact_replay": {"request_id": _crash_request_id, "outcome": "committed", "revision": 4},
+}
 CASES["file_entry_cursor_authorization"] = {
     "status": "passed",
     "owner": FILE_ENTRY_OWNER,
@@ -1123,7 +1159,7 @@ def report() -> dict:
         "launch_artifact_sha256": HASH,
         "catalog_sha256": HASH,
         "config_sha256": HASH,
-        "command": "cargo test -p ozmaos-windows-host --test windows_service_scm_lifecycle -- --nocapture",
+        "command": "cargo test -p ozmaos-windows-host --features scm-test-failpoints --test windows_service_scm_lifecycle -- --nocapture",
         "cases": deepcopy(CASES),
         "deferred": ["full provider suite remains open"],
         "cleanup": "passed",
@@ -1345,6 +1381,32 @@ class WindowsServiceReportTests(unittest.TestCase):
 
     def test_accepts_complete_unqualified_report(self) -> None:
         VALIDATOR.validate(report())
+
+    def test_file_entry_interrupted_write_recovery_rejects_weakened_evidence(self) -> None:
+        mutations = (
+            ("cut_point", lambda c: c.__setitem__("cut_point", "before_transaction")),
+            ("owner", lambda c: c.__setitem__("owner", "foreign-owner")),
+            ("item", lambda c: c.__setitem__("item", "foreign-item")),
+            ("request_id", lambda c: c.__setitem__("request_id", "f" * 64)),
+            ("payload", lambda c: c["put_payload"]["bytes"].__setitem__(0, 0)),
+            ("rollback", lambda c: c["state_after_crash"].__setitem__("receipt_count", 99)),
+            ("pre_retry", lambda c: c["state_before_retry"].__setitem__("revision_rows_sha256", "f" * 64)),
+            ("revision_count", lambda c: c["state_after_retry"].__setitem__("revision_count", c["state_before"]["revision_count"] + 2)),
+            ("receipt_count", lambda c: c["state_after_retry"].__setitem__("receipt_count", c["state_before"]["receipt_count"])),
+            ("entry_digest", lambda c: c["state_after_retry"].__setitem__("entry_rows_sha256", "f" * 64)),
+            ("replay_state", lambda c: c["state_after_exact_replay"].__setitem__("receipt_count", 99)),
+            ("pid", lambda c: c.__setitem__("service_pid_after_recovery", c["service_pid_at_cut"])),
+            ("lookup", lambda c: c["lookup_after_retry"].__setitem__("item_revision", 3)),
+            ("feed", lambda c: c["feed_after_retry"].__setitem__("watermark", 99)),
+            ("snapshot", lambda c: c["snapshot_after_retry"]["entries"][0].__setitem__("item_revision", 3)),
+            ("stale_cursor", lambda c: c.__setitem__("cursor_error_after_commit", "accepted")),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"]["file_entry_interrupted_write_recovery"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
 
     def test_file_entry_service_restart_binds_owner_cursors_and_service_pid(self) -> None:
         mutations = (

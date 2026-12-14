@@ -85,6 +85,16 @@ mod windows_main {
         }
 
         fn initialize(&mut self) -> Result<(), String> {
+            #[cfg(feature = "scm-test-failpoints")]
+            if let Some(target) = &self.config.diagnostic_crash_after_ozmafs_item_head {
+                // This config field does not exist in default or release builds.
+                // The SCM test enables the feature and targets one unique item
+                // so unrelated OzmaFS requests cannot trigger the process cut.
+                std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_AT", "item_put_after_head");
+                std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_OWNER", &target.owner);
+                std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_ITEM", &target.item);
+                self.startup_stage("ozmafs-test-crash:item_put_after_head:armed");
+            }
             #[cfg(debug_assertions)]
             self.startup_stage(&format!(
                 "ace-journal-crash-hook:{}",
