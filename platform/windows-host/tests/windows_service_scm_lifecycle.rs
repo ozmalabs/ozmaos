@@ -6304,6 +6304,11 @@ fn exercise_scm_interrupted_item_put(
     expect_request_id(&put_retry, "ozma_fs_put", &payload)?;
     expect_item_outcome(&put_retry)?;
     let state_after_retry = read_scm_ozmafs_recovery_snapshot(database, owner, item, &request_id)?;
+    let committed_feed_after_retry = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_committed_feed",
+        json!({"after_sequence":committed_feed_before_sequence,"limit":8}),
+    )?;
     let put_exact_replay = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload.clone())?;
     expect_request_id(&put_exact_replay, "ozma_fs_put", &payload)?;
     expect_item_outcome(&put_exact_replay)?;
@@ -6352,11 +6357,6 @@ fn exercise_scm_interrupted_item_put(
         &fixture.pipe_name,
         "ozma_fs_entry_feed",
         json!({"cursor":feed_before["next"].clone(),"limit":1}),
-    )?;
-    let committed_feed_after_retry = pipe_request(
-        &fixture.pipe_name,
-        "ozma_fs_committed_feed",
-        json!({"after_sequence":committed_feed_before_sequence,"limit":8}),
     )?;
     let committed_feed_after_replay = pipe_request(
         &fixture.pipe_name,
