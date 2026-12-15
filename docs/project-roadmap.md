@@ -4786,8 +4786,9 @@ single-consumer queue now forwards peer credentials, typed requests and an
 absolute deadline; its transport adapter returns a typed reply. Expired queued
 requests are rejected before authorization/effects, and focused tests cover
 FIFO ordering, backpressure, denial, disconnect, expiry and the forwarded
-socket path. `BrokerListener::run_with_ready_and_owner_work` now offers a
-no-op-default hook that polls one bounded O1 item before each broker-v1 accept,
+socket path, including zero-capacity rejection.
+`BrokerListener::run_with_ready_and_owner_work` now offers a no-op-default hook
+that polls one bounded O1 item before each broker-v1 accept,
 using the same mutable authorizer and handler; a focused integration test
 checks O1/broker ordering through one handler and shutdown. The production
 `run_local_runtime_listener` does not supply this hook or compose an O1

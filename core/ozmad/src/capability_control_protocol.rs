@@ -169,6 +169,11 @@ pub enum CapabilityControlQueueError {
     Disconnected,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapabilityControlQueueBuildError {
+    ZeroCapacity,
+}
+
 impl CapabilityControlQueueError {
     pub fn broker_fault(self) -> BrokerFault {
         match self {
@@ -188,10 +193,10 @@ pub fn bounded_runtime_forwarder(
         CapabilityControlRequestSender,
         CapabilityControlRequestOwner,
     ),
-    (),
+    CapabilityControlQueueBuildError,
 > {
     if capacity == 0 {
-        return Err(());
+        return Err(CapabilityControlQueueBuildError::ZeroCapacity);
     }
     let (tx, rx) = mpsc::sync_channel(capacity);
     Ok((
@@ -514,6 +519,14 @@ mod tests {
             second.recv_timeout(Duration::ZERO).unwrap().result,
             Ok(StrictJson(json!({"uid": 7})))
         );
+    }
+
+    #[test]
+    fn bounded_forwarder_rejects_zero_capacity() {
+        assert!(matches!(
+            bounded_runtime_forwarder(0),
+            Err(CapabilityControlQueueBuildError::ZeroCapacity)
+        ));
     }
 
     #[test]
