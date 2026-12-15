@@ -4226,8 +4226,16 @@ report validation found that a shared snapshot helper had added `max_revision`
 to other exact-schema cases and that Windows CRLF conversion changed the
 embedded capacity-vector digest. The snapshot now adds `max_revision` only to
 this create case, and `.gitattributes` pins the shared vector to LF so its
-digest is portable. A normalized copy of the retained report passes the
-validator after those two corrections; native validation of the committed
-correction is pending. The existing content-update interruption remains
-independently covered. Keep 2C `in_progress` and qualification `none` until
-hosted native evidence is reviewed.
+digest is portable. Hosted run `49496930571` on commit `1e2f01f` passed the
+native Windows host-boundary suite, service configuration, release-mode
+simulated-source rejection, SCM lifecycle, and strict SCM report validation on
+Windows Server 2025 Datacenter build 26100. Its SCM report SHA-256 is
+`d085eebf857c01253bd1b79e20141a254eaf122567e6dda495bf57171bb6a04d`; it
+records 38 cases, 58 stages, `failure=null`, `cleanup=passed`, and
+`qualification=none`. The new create case records baseline maximum revision 9,
+commits revision 10 exactly once, replays identically, and restores the full
+baseline after cleanup. The report also validated locally from the downloaded
+artifact, and its capacity-vector digest matches the pinned LF blob. The
+workflow's Core/QEMU job is still running, so do not mark the full 2C gate
+complete yet. The existing content-update interruption remains independently
+covered; qualification remains `none`.
