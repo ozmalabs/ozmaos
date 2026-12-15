@@ -312,8 +312,19 @@ drained effects are required before stop/revoke completion. Start intent must
 match the fencing epoch in the persisted resource lease. Fourteen focused
 tests cover those transitions, replay, identity scope, and unsafe/corrupt
 storage. This is still a persisted model only: no authenticated broker
-operation, verified manifest/grant resolution, launch delivery, actual
-readmission, or joined P2 lifecycle is implemented.
+operation, verified manifest/grant resolution, authenticated launch handle,
+actual readmission, or joined P2 lifecycle is implemented. The local workload
+backend now has a fail-closed `prepare_launch` hook and native-process adapter:
+it keeps a one-shot socket path and generation handle in memory, passes them
+to the child as the B1 `OZMA_CAPABILITY_SOCKET` and
+`OZMA_CAPABILITY_LAUNCH_HANDLE` environment values, and excludes them from
+desired state and journals. The owned handle string is zeroized when dropped;
+the handle remains present in the launched worker as required for its
+handshake. This is delivery plumbing only: Ozmad does not yet mint or
+authenticate the handle or expose it over broker transport. Focused native
+process and coordinator tests cover the local handoff and ordered start
+replay, but the shared P2 fixture still uses a fake backend and correctly
+records authenticated launch delivery as unsupported.
 
 `MeshWorkloadService` now separates `prepare` from `start_prepared`: prepare
 commits desired workload and resource reservation without touching the
@@ -356,11 +367,12 @@ pending, both dispatch and resource journals reopen held, and only the exact
 original stop request can resume the same fence command; capacity is released
 after its exact drain acknowledgement. This establishes a fail-closed stop
 reconciliation path, not adoption/readmission. A terminal dispatch also rejects
-old readiness evidence, but no launch handle is minted, delivered, or
-authenticated yet. Authenticated broker transport, signed artifact and
-provider-grant resolution, launch-handle delivery, successful readmission,
-stale-handle rejection, and execution of the fixture by Kiro's host adapter
-still need evidence. The current OzmaOS-only fixture result is recorded in
+old readiness evidence. The native backend now accepts one-shot launch
+authority through `prepare_launch` and passes the socket path and handle to
+the initial child environment without journaling them. Authenticated broker
+transport, handle minting and verification, signed artifact and provider-grant
+resolution, successful readmission, stale-handle rejection, and execution of
+the fixture by Kiro's host adapter still need evidence. The current OzmaOS-only fixture result is recorded in
 [`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
 The development P2 sequence is captured in
 [`capability-worker-lifecycle-v1.json`](test-vectors/capability-worker-lifecycle-v1.json)
@@ -373,11 +385,12 @@ still needed.
 The host-side B1 adapter on `controller-migration/b1-capability` (worktree
 HEAD `ab753a4e5`) expects synchronous `capabilities`, `inspect`, `apply`, and
 `prepare_launch`. Ozmad's internal [`WorkloadBackend`](../core/ozmad/src/workload.rs)
-has only `capabilities`, `inspect`, and `apply`; the O1 coordinator is not an
-authenticated RPC or a trait adapter. In particular, no Ozmad launch-handle
-minting/delivery operation currently implements `prepare_launch`. Kiro's
-adapter has not run the candidate fixture, so this is an explicit interface
-gap rather than conformance evidence.
+now exposes those methods, with `prepare_launch` failing closed by default and
+the native process backend implementing one-shot local environment delivery.
+The O1 coordinator remains a development-only in-process module, not an
+authenticated RPC or trait adapter, and it does not mint or authenticate
+launch handles. Kiro's adapter has not run the candidate fixture; the trait
+shape alignment is not provider conformance evidence.
 The module remains behind `cfg(test|qemu-smoke)` and production `main` does
 not install it; keep broker composition fail-closed. Kiro owns the controller
 `WorkloadBackend` adapter, while OzmaOS owns this versioned authenticated

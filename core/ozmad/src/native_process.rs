@@ -10,8 +10,8 @@
 
 use crate::cgroup_v2::{CgroupManager, Limits, WorkloadCgroup, WorkloadUidAllocator};
 use crate::workload::{
-    BackendCapabilities, BackendKind, DesiredPhase, FailureCode, ObservedPhase, WorkloadBackend,
-    WorkloadDesired, WorkloadError, WorkloadId, WorkloadObserved,
+    BackendCapabilities, BackendKind, DesiredPhase, FailureCode, LaunchSecret, ObservedPhase,
+    WorkloadBackend, WorkloadDesired, WorkloadError, WorkloadId, WorkloadObserved,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -179,6 +179,7 @@ pub struct NativeProcessBackend {
     registry: ArtifactRegistry,
     records: BTreeMap<WorkloadId, JournalRecord>,
     active: BTreeMap<WorkloadId, ActiveChild>,
+    pending_launches: BTreeMap<WorkloadId, LaunchSecret>,
     recovered_uncertain: BTreeSet<WorkloadId>,
     stop_grace: Duration,
     cgroup: Option<CgroupLaunchConfig>,
@@ -250,6 +251,7 @@ impl NativeProcessBackend {
             registry,
             records,
             active: BTreeMap::new(),
+            pending_launches: BTreeMap::new(),
             recovered_uncertain,
             stop_grace,
             cgroup: None,
@@ -314,7 +316,11 @@ impl NativeProcessBackend {
         self.persist()
     }
 
-    fn start(&mut self, desired: &WorkloadDesired) -> Result<(), WorkloadError> {
+    fn start(
+        &mut self,
+        desired: &WorkloadDesired,
+        launch_secret: Option<LaunchSecret>,
+    ) -> Result<(), WorkloadError> {
         let digest = desired.artifact_digest.to_ascii_lowercase();
         let artifact = self.registry.get(&digest)?.clone();
         let executable = open_verified_executable(&artifact, self.registry.expected_owner_uid)?;
@@ -368,6 +374,9 @@ impl NativeProcessBackend {
             None
         };
 
+        // A capability handle is one-shot and remains only in memory. The
+        // process receives it through its initial environment; it is never
+        // added to the workload journal or static artifact configuration.
         let mut command = Command::new(executable_path);
         command
             .args(&artifact.arguments)
@@ -376,6 +385,9 @@ impl NativeProcessBackend {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if let Some(secret) = launch_secret.as_ref() {
+            command.envs(secret.environment());
+        }
         // Keep the already-verified executable descriptor open across exec so
         // replacing the registered path cannot swap the launched inode.
         // SAFETY: this hook only clears FD_CLOEXEC on the descriptor opened
@@ -703,6 +715,28 @@ impl WorkloadBackend for NativeProcessBackend {
         }
     }
 
+    fn prepare_launch(
+        &mut self,
+        id: &WorkloadId,
+        secret: LaunchSecret,
+    ) -> Result<(), WorkloadError> {
+        if self.active.contains_key(id)
+            || self.recovered_uncertain.contains(id)
+            || self.pending_launches.contains_key(id)
+        {
+            return Err(WorkloadError::Backend(
+                "launch authority conflicts with existing workload state".into(),
+            ));
+        }
+        self.pending_launches.insert(id.clone(), secret);
+        Ok(())
+    }
+
+    fn cancel_launch(&mut self, id: &WorkloadId) -> Result<(), WorkloadError> {
+        self.pending_launches.remove(id);
+        Ok(())
+    }
+
     fn apply(&mut self, desired: &WorkloadDesired) -> Result<(), WorkloadError> {
         desired.validate()?;
         if desired.backend != BackendKind::NativeProcess {
@@ -713,6 +747,13 @@ impl WorkloadBackend for NativeProcessBackend {
         if self.recovered_uncertain.contains(&desired.id) {
             return Err(WorkloadError::Lost);
         }
+        let launch_secret = match desired.phase {
+            DesiredPhase::Running => self.pending_launches.remove(&desired.id),
+            DesiredPhase::Stopped => {
+                self.pending_launches.remove(&desired.id);
+                None
+            }
+        };
         if desired.phase == DesiredPhase::Running {
             #[cfg(test)]
             let allow_test_bypass = self.allow_uncontained_test_launch;
@@ -783,7 +824,7 @@ impl WorkloadBackend for NativeProcessBackend {
                         "failed revision cannot be restarted without a new desired revision".into(),
                     ));
                 }
-                self.start(desired)
+                self.start(desired, launch_secret)
             }
             DesiredPhase::Stopped => {
                 if self.active.contains_key(&desired.id) {
@@ -1267,7 +1308,7 @@ mod tests {
 log="$1"
 shift
 IFS=' ' read -r uptime rest < /proc/uptime
-{ printf 'start pid=%s ppid=%s argv=' "$$" "$PPID"; printf ' <%s>' "$@"; printf '\nstart_uptime=%s\n' "$uptime"; } >> "$log"
+{ printf 'start pid=%s ppid=%s argv=' "$$" "$PPID"; printf ' <%s>' "$@"; printf '\nstart_uptime=%s\n' "$uptime"; printf 'capability_socket=%s\n' "$OZMA_CAPABILITY_SOCKET"; printf 'capability_handle=%s\n' "$OZMA_CAPABILITY_LAUNCH_HANDLE"; } >> "$log"
 # Keep the fixture to one process in the owned group. A shell trap plus a
 # background sleep can leave an orphaned zombie in the group after TERM,
 # making the adapter correctly report uncertain ownership.
@@ -1539,6 +1580,38 @@ exec /bin/sleep "$@" 2>> "$log"
             ObservedPhase::Stopped
         );
         assert!(backend.active.is_empty());
+    }
+
+    #[test]
+    fn one_shot_launch_authority_reaches_child_but_not_journal() {
+        let (journal, executable, digest, diagnostics) = diagnostic_sleep_fixture();
+        let mut backend = test_backend(
+            journal.clone(),
+            diagnostic_registry(executable, digest.clone(), &diagnostics),
+        );
+        let running = desired(&digest, DesiredPhase::Running, 1);
+        let handle = "generation-handle-secret";
+        backend
+            .prepare_launch(
+                &running.id,
+                LaunchSecret::new("/run/ozmad/capability.sock".into(), handle.into()).unwrap(),
+            )
+            .unwrap();
+        backend.apply(&running).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !diagnostics.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let output = child_diagnostics(&diagnostics);
+        assert!(output.contains("capability_socket=/run/ozmad/capability.sock"));
+        assert!(output.contains("capability_handle=generation-handle-secret"));
+        assert!(!backend.pending_launches.contains_key(&running.id));
+        assert!(!fs::read_to_string(&journal).unwrap().contains(handle));
+
+        backend
+            .apply(&desired(&digest, DesiredPhase::Stopped, 2))
+            .unwrap();
     }
 
     #[test]

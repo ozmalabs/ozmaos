@@ -1697,6 +1697,14 @@ mod tests {
     }
 
     impl LocalLeaseBackend for FakeCgroupBackend {
+        fn prepare_launch(
+            &mut self,
+            _id: &crate::workload::WorkloadId,
+            _secret: crate::workload::LaunchSecret,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
         fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {
             self.started.push(lease.clone());
             if self.fail_start_after_effect_once {
@@ -1996,6 +2004,14 @@ mod tests {
     }
 
     impl LocalLeaseBackend for JournalCheckingBackend {
+        fn prepare_launch(
+            &mut self,
+            _id: &crate::workload::WorkloadId,
+            _secret: crate::workload::LaunchSecret,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
         fn start(&mut self, _lease: &ResourceLease) -> Result<(), String> {
             self.starts += 1;
             self.observed_start_intent |= self.phase() == "start_intent";
@@ -2026,6 +2042,14 @@ mod tests {
     }
 
     impl LocalLeaseBackend for P2FixtureBackend {
+        fn prepare_launch(
+            &mut self,
+            _id: &crate::workload::WorkloadId,
+            _secret: crate::workload::LaunchSecret,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
         fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {
             self.committed_starts.insert(lease.lease_id.clone());
             self.live_owners.insert(lease.lease_id.clone());
@@ -2213,6 +2237,13 @@ mod tests {
             dispatch_id: dispatch_id.clone(),
             expected_revision: revision,
             generation,
+            launch_secret: Some(
+                crate::workload::LaunchSecret::new(
+                    "/run/ozmad/capability.sock".into(),
+                    "p2-generation-handle".into(),
+                )
+                .unwrap(),
+            ),
         };
         control
             .start(&mut service, &mut backend, &authority, start_request())
@@ -2224,6 +2255,7 @@ mod tests {
                 &authority,
                 CapabilityStartRequest {
                     request_id: step_request("start_exact_retry"),
+                    launch_secret: None,
                     ..start_request()
                 },
             )
@@ -2458,12 +2490,27 @@ mod tests {
             dispatch_id: "dispatch-1".into(),
             expected_revision: revision,
             generation: 7,
+            launch_secret: Some(
+                crate::workload::LaunchSecret::new(
+                    "/run/ozmad/capability.sock".into(),
+                    "test-generation-handle".into(),
+                )
+                .unwrap(),
+            ),
         };
         control
             .start(&mut service, &mut backend, &authority, start())
             .unwrap();
         control
-            .start(&mut service, &mut backend, &authority, start())
+            .start(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityStartRequest {
+                    launch_secret: None,
+                    ..start()
+                },
+            )
             .unwrap();
         assert_eq!(
             backend.starts, 1,
@@ -2616,6 +2663,13 @@ mod tests {
                     dispatch_id: "dispatch-revoke".into(),
                     expected_revision: prepared.workload.desired_revision.unwrap(),
                     generation: 9,
+                    launch_secret: Some(
+                        crate::workload::LaunchSecret::new(
+                            "/run/ozmad/capability.sock".into(),
+                            "revoke-generation-handle".into(),
+                        )
+                        .unwrap(),
+                    ),
                 },
             )
             .unwrap();
@@ -2755,6 +2809,13 @@ mod tests {
             dispatch_id: "dispatch-uncertain".into(),
             expected_revision: prepared.workload.desired_revision.unwrap(),
             generation: 10,
+            launch_secret: Some(
+                crate::workload::LaunchSecret::new(
+                    "/run/ozmad/capability.sock".into(),
+                    "uncertain-generation-handle".into(),
+                )
+                .unwrap(),
+            ),
         };
         assert!(matches!(
             control.start(&mut service, &mut backend, &authority, start),
@@ -2781,6 +2842,7 @@ mod tests {
                     dispatch_id: "dispatch-uncertain".into(),
                     expected_revision: prepared.workload.desired_revision.unwrap(),
                     generation: 10,
+                    launch_secret: None,
                 },
             ),
             Err(CapabilityWorkerControlError::RecoveryRequired)

@@ -30,7 +30,7 @@ use crate::mesh_local_admission::{
     MeshWorkloadStopReply, MeshWorkloadSubmit, TrustedMeshLeaseContext,
 };
 use crate::resource_graph_lease::FenceAcknowledgement;
-use crate::workload::MutationDisposition;
+use crate::workload::{LaunchSecret, MutationDisposition};
 use std::path::Path;
 
 #[derive(Debug)]
@@ -149,6 +149,9 @@ pub struct CapabilityStartRequest {
     pub dispatch_id: String,
     pub expected_revision: u64,
     pub generation: u64,
+    /// Minted by Ozmad after authenticating the capability host and bound to
+    /// this dispatch generation. It is never accepted from request JSON.
+    pub launch_secret: Option<LaunchSecret>,
 }
 
 /// Input whose identity fields have already been resolved by a trusted
@@ -259,6 +262,9 @@ impl CapabilityWorkerControl {
         validate_request_id(&request.request_id)?;
         let replayed_observation = match lifecycle.phase {
             DispatchPhase::Prepared => {
+                if request.launch_secret.is_none() {
+                    return Err(CapabilityWorkerControlError::InvalidIntent);
+                }
                 self.dispatches.record_start_intent(
                     &request.request_id,
                     &request.dispatch_id,
@@ -273,13 +279,36 @@ impl CapabilityWorkerControl {
             } if desired_revision == request.expected_revision
                 && observed_generation == request.generation =>
             {
+                if request.launch_secret.is_some() {
+                    return Err(CapabilityWorkerControlError::InvalidIntent);
+                }
                 true
             }
             _ => return Err(CapabilityWorkerControlError::LifecycleConflict),
         };
 
-        let workload_id = crate::workload::WorkloadId::parse(record.ozma_workload_id.clone())
-            .map_err(|_| CapabilityWorkerControlError::InvalidIntent)?;
+        let workload_id = match crate::workload::WorkloadId::parse(record.ozma_workload_id.clone())
+        {
+            Ok(id) => id,
+            Err(_) => return Err(CapabilityWorkerControlError::InvalidIntent),
+        };
+        if let Some(launch_secret) = request.launch_secret {
+            if let Err(workload) = backend.prepare_launch(&workload_id, launch_secret) {
+                let journal = self
+                    .dispatches
+                    .record_uncertain(
+                        &format!("{}.launch-uncertain", request.request_id),
+                        &request.dispatch_id,
+                    )
+                    .err();
+                return Err(CapabilityWorkerControlError::StartUncertain {
+                    workload: MeshWorkloadError::Workload(crate::workload::WorkloadError::Backend(
+                        workload,
+                    )),
+                    journal,
+                });
+            }
+        }
         let started = match service.start_prepared(
             backend,
             authority.credential,
@@ -290,6 +319,7 @@ impl CapabilityWorkerControl {
         ) {
             Ok(started) => started,
             Err(workload) => {
+                let _ = backend.cancel_launch(&workload_id);
                 let journal = self
                     .dispatches
                     .record_uncertain(

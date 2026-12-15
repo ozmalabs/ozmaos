@@ -12,11 +12,22 @@ use crate::resource_graph_lease::{
     ResourceGraphJournalError, ResourceLease, ResourceLeaseError, ResourceLeaseRequest,
 };
 use crate::workload::{
-    effective_requirements, BackendKind, DesiredPhase, ObservedPhase, WorkloadBackend,
-    WorkloadDesired, WorkloadId, WorkloadRequirements,
+    effective_requirements, BackendKind, DesiredPhase, LaunchSecret, ObservedPhase,
+    WorkloadBackend, WorkloadDesired, WorkloadId, WorkloadRequirements,
 };
 
 pub trait LocalLeaseBackend {
+    /// Deliver one-shot worker launch authority before the exact workload
+    /// revision is started. Test adapters may model delivery; production
+    /// adapters must pass it to their process backend without persistence.
+    fn prepare_launch(&mut self, _id: &WorkloadId, _secret: LaunchSecret) -> Result<(), String> {
+        Err("backend does not support capability launch delivery".into())
+    }
+
+    fn cancel_launch(&mut self, _id: &WorkloadId) -> Result<(), String> {
+        Err("backend does not support capability launch cancellation".into())
+    }
+
     /// Must be idempotent for the same durable lease ID and token. An error is
     /// ambiguous: the start may have taken effect, so its reservation remains.
     fn start(&mut self, lease: &ResourceLease) -> Result<(), String>;
@@ -66,6 +77,18 @@ impl<'a> NativeProcessLeaseBackend<'a> {
 }
 
 impl LocalLeaseBackend for NativeProcessLeaseBackend<'_> {
+    fn prepare_launch(&mut self, id: &WorkloadId, secret: LaunchSecret) -> Result<(), String> {
+        self.backend
+            .prepare_launch(id, secret)
+            .map_err(|error| error.to_string())
+    }
+
+    fn cancel_launch(&mut self, id: &WorkloadId) -> Result<(), String> {
+        self.backend
+            .cancel_launch(id)
+            .map_err(|error| error.to_string())
+    }
+
     fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {
         let desired = Self::desired(lease, lease.fencing_token, DesiredPhase::Running)?;
         self.backend

@@ -14,6 +14,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use zeroize::Zeroizing;
 
 const FORMAT_VERSION: u32 = 4;
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
@@ -274,6 +275,52 @@ pub struct WorkloadObserved {
     pub phase: ObservedPhase,
     pub applied_revision: Option<u64>,
     pub failure: Option<FailureCode>,
+}
+
+/// One-shot local launch authority for a capability worker. It is supplied
+/// over the authenticated provider path, kept only in backend memory, and is
+/// never serialized into workload desired state or journals.
+pub struct LaunchSecret {
+    socket: String,
+    handle: Zeroizing<String>,
+}
+
+impl LaunchSecret {
+    pub const SOCKET_ENV: &'static str = "OZMA_CAPABILITY_SOCKET";
+    pub const HANDLE_ENV: &'static str = "OZMA_CAPABILITY_LAUNCH_HANDLE";
+
+    pub fn new(socket: String, handle: String) -> Result<Self, WorkloadError> {
+        if socket.is_empty()
+            || socket.len() > 4096
+            || socket.contains('\0')
+            || handle.is_empty()
+            || handle.len() > 4096
+            || handle.contains('\0')
+        {
+            return Err(WorkloadError::Invalid("capability launch secret"));
+        }
+        Ok(Self {
+            socket,
+            handle: Zeroizing::new(handle),
+        })
+    }
+
+    pub(crate) fn environment(&self) -> [(&'static str, &str); 2] {
+        [
+            (Self::SOCKET_ENV, self.socket.as_str()),
+            (Self::HANDLE_ENV, self.handle.as_str()),
+        ]
+    }
+}
+
+impl std::fmt::Debug for LaunchSecret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LaunchSecret")
+            .field("socket", &self.socket)
+            .field("handle", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl WorkloadObserved {
@@ -1017,6 +1064,26 @@ pub trait WorkloadBackend {
         BackendCapabilities::default()
     }
     fn inspect(&mut self, id: &WorkloadId) -> Result<WorkloadObserved, WorkloadError>;
+
+    /// Attach one-shot launch authority to the next start of `id`. Backends
+    /// that cannot deliver capability launch authority fail closed by default.
+    fn prepare_launch(
+        &mut self,
+        _id: &WorkloadId,
+        _secret: LaunchSecret,
+    ) -> Result<(), WorkloadError> {
+        Err(WorkloadError::Backend(
+            "backend does not support capability launch delivery".into(),
+        ))
+    }
+
+    /// Drop an unconsumed launch grant after a failed or cancelled start.
+    fn cancel_launch(&mut self, _id: &WorkloadId) -> Result<(), WorkloadError> {
+        Err(WorkloadError::Backend(
+            "backend does not support capability launch cancellation".into(),
+        ))
+    }
+
     fn apply(&mut self, desired: &WorkloadDesired) -> Result<(), WorkloadError>;
 }
 
