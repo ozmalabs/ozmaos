@@ -34,7 +34,40 @@ pub trait CapabilityWorkerChannelHandler: Send + Sync + 'static {
         stream: &mut UnixStream,
         session: &CapabilityWorkerSession,
         registry: Arc<Mutex<CapabilityLaunchRegistry>>,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
     );
+}
+
+/// Closes the registry session on every worker-task exit, including unwind.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct WorkerSessionGuard {
+    registry: Arc<Mutex<CapabilityLaunchRegistry>>,
+    session: CapabilityWorkerSession,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl WorkerSessionGuard {
+    pub(crate) fn new(
+        registry: Arc<Mutex<CapabilityLaunchRegistry>>,
+        session: CapabilityWorkerSession,
+    ) -> Self {
+        Self { registry, session }
+    }
+
+    pub(crate) fn session(&self) -> &CapabilityWorkerSession {
+        &self.session
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for WorkerSessionGuard {
+    fn drop(&mut self) {
+        let mut registry = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        registry.close_session(&self.session);
+    }
 }
 
 struct SecretLaunchHandle(Zeroizing<String>);

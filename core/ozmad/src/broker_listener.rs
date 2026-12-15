@@ -14,6 +14,8 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(test, feature = "qemu-smoke"))]
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -144,6 +146,118 @@ impl BrokerListener {
             }
         }
         Ok(())
+    }
+
+    /// Serve persistent worker channels with a hard bound on active tasks.
+    /// This is separate from both broker-v1 and the O1 controller-control
+    /// listener. The caller supplies the launch registry shared with revoke,
+    /// a fresh peer policy per connection, and a handler that checks session
+    /// liveness before each request and serializes effects against revoke.
+    #[cfg(any(test, feature = "qemu-smoke"))]
+    pub fn run_capability_workers<P, F, H>(
+        &self,
+        shutdown: Arc<AtomicBool>,
+        registry: Arc<Mutex<crate::capability_launch::CapabilityLaunchRegistry>>,
+        policy_factory: Arc<F>,
+        handler: Arc<H>,
+        handshake_timeout: Duration,
+        max_workers: usize,
+    ) -> io::Result<()>
+    where
+        P: crate::capability_launch::CapabilityWorkerPeerPolicy + Send + 'static,
+        F: Fn() -> P + Send + Sync + 'static,
+        H: crate::capability_worker_channel::CapabilityWorkerChannelHandler,
+    {
+        if max_workers == 0 || max_workers > 128 || handshake_timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "worker limit must be 1..=128 and handshake timeout must be positive",
+            ));
+        }
+
+        let mut workers: Vec<(thread::JoinHandle<()>, UnixStream)> = Vec::new();
+        let result = loop {
+            let mut index = 0;
+            while index < workers.len() {
+                if workers[index].0.is_finished() {
+                    let (task, _) = workers.swap_remove(index);
+                    let _ = task.join();
+                } else {
+                    index += 1;
+                }
+            }
+            if shutdown.load(Ordering::Acquire) {
+                break Ok(());
+            }
+            if workers.len() >= max_workers {
+                thread::sleep(ACCEPT_POLL_INTERVAL);
+                continue;
+            }
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    let interrupt_stream = match stream.try_clone() {
+                        Ok(stream) => stream,
+                        Err(_) => {
+                            let _ = stream.shutdown(std::net::Shutdown::Both);
+                            continue;
+                        }
+                    };
+                    let worker_registry = Arc::clone(&registry);
+                    let worker_policy_factory = Arc::clone(&policy_factory);
+                    let worker_handler = Arc::clone(&handler);
+                    let worker_shutdown = Arc::clone(&shutdown);
+                    let task = match thread::Builder::new()
+                        .name("ozmad-capability-worker".into())
+                        .spawn(move || {
+                            let mut policy = worker_policy_factory();
+                            let session = {
+                                let mut registry = worker_registry
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                crate::capability_worker_channel::serve_worker_hello(
+                                    &mut stream,
+                                    handshake_timeout,
+                                    &mut registry,
+                                    &mut policy,
+                                )
+                            };
+                            if let Ok(session) = session {
+                                let guard =
+                                    crate::capability_worker_channel::WorkerSessionGuard::new(
+                                        Arc::clone(&worker_registry),
+                                        session,
+                                    );
+                                worker_handler.serve(
+                                    &mut stream,
+                                    guard.session(),
+                                    Arc::clone(&worker_registry),
+                                    worker_shutdown,
+                                );
+                            }
+                        }) {
+                        Ok(task) => task,
+                        Err(error) => {
+                            let _ = interrupt_stream.shutdown(std::net::Shutdown::Both);
+                            break Err(error);
+                        }
+                    };
+                    workers.push((task, interrupt_stream));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+            }
+        };
+
+        for (_, stream) in &workers {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        for (task, _) in workers {
+            let _ = task.join();
+        }
+        result
     }
 
     /// Serve requests after invoking `ready` on the request-handling thread.
@@ -335,7 +449,9 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
+    use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
+    use std::time::Instant;
 
     struct Deny;
 
@@ -356,6 +472,59 @@ mod tests {
     impl RequestHandler<()> for MustNotRun {
         fn handle(&mut self, _: &(), _: &BrokerRequest) -> Result<Value, BrokerFault> {
             panic!("denied request reached handler")
+        }
+    }
+
+    struct CurrentWorker;
+
+    impl crate::capability_launch::CapabilityWorkerPeerPolicy for CurrentWorker {
+        fn authorize_peer(
+            &mut self,
+            peer: PeerCredentials,
+            binding: &crate::capability_launch::CapabilityLaunchBinding,
+        ) -> bool {
+            peer.uid == unsafe { libc::geteuid() }
+                && peer.pid == std::process::id()
+                && binding.dispatch_id == "listener-dispatch"
+        }
+    }
+
+    struct WaitForWorkerClose;
+
+    impl crate::capability_worker_channel::CapabilityWorkerChannelHandler for WaitForWorkerClose {
+        fn serve(
+            &self,
+            stream: &mut UnixStream,
+            session: &crate::capability_launch::CapabilityWorkerSession,
+            registry: Arc<Mutex<crate::capability_launch::CapabilityLaunchRegistry>>,
+            shutdown: Arc<AtomicBool>,
+        ) {
+            use std::io::Read;
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+            let mut byte = [0; 1];
+            while !shutdown.load(Ordering::Acquire) {
+                let live = registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if crate::capability_worker_channel::require_active_worker_session(
+                    stream, &live, session,
+                )
+                .is_err()
+                {
+                    return;
+                }
+                drop(live);
+                match stream.read(&mut byte) {
+                    Ok(0) => return,
+                    Ok(_) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => return,
+                }
+            }
         }
     }
 
@@ -383,6 +552,73 @@ mod tests {
             .write_all(&(body.len() as u32).to_be_bytes())
             .unwrap();
         stream.write_all(&body).unwrap();
+    }
+
+    #[test]
+    fn worker_listener_closes_session_when_peer_disconnects() {
+        let dir = private_dir("worker-channel");
+        let path = dir.join("worker.sock");
+        let listener = BrokerListener::bind(&path, Duration::from_secs(1)).unwrap();
+        let binding = crate::capability_launch::CapabilityLaunchBinding {
+            dispatch_id: "listener-dispatch".into(),
+            generation: 1,
+            workload_id: "worker-1".into(),
+            sdk_lease_id: "sdk-lease-1".into(),
+            resource_lease_id: "resource-lease-1".into(),
+            resource_fencing_epoch: 1,
+        };
+        let registry = Arc::new(Mutex::new(
+            crate::capability_launch::CapabilityLaunchRegistry::new(path.to_string_lossy().into())
+                .unwrap(),
+        ));
+        let secret = registry.lock().unwrap().mint(binding).unwrap();
+        let handle = secret
+            .environment()
+            .into_iter()
+            .find(|(key, _)| *key == crate::workload::LaunchSecret::HANDLE_ENV)
+            .unwrap()
+            .1
+            .to_owned();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server_shutdown = Arc::clone(&shutdown);
+        let server_registry = Arc::clone(&registry);
+        let server = std::thread::spawn(move || {
+            listener.run_capability_workers(
+                server_shutdown,
+                server_registry,
+                Arc::new(|| CurrentWorker),
+                Arc::new(WaitForWorkerClose),
+                Duration::from_secs(1),
+                2,
+            )
+        });
+
+        let mut client = UnixStream::connect(&path).unwrap();
+        let hello = format!("{{\"schema_version\":1,\"launch_handle\":\"{handle}\"}}");
+        client
+            .write_all(&(hello.len() as u32).to_be_bytes())
+            .unwrap();
+        client.write_all(hello.as_bytes()).unwrap();
+        let mut prefix = [0; 4];
+        client.read_exact(&mut prefix).unwrap();
+        let mut response = vec![0; u32::from_be_bytes(prefix) as usize];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response).unwrap()["accepted"],
+            true
+        );
+        assert_eq!(registry.lock().unwrap().active_sessions(), 1);
+
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while registry.lock().unwrap().active_sessions() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(registry.lock().unwrap().active_sessions(), 0);
+        shutdown.store(true, Ordering::Release);
+        server.join().unwrap().unwrap();
+        drop(registry);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

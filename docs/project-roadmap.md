@@ -275,14 +275,18 @@ denial, and creates a revocable session tied to the stream peer. Sensitive
 frame input is zeroized. Session helpers allow the handler to recheck liveness
 and serialize an effect against registry revoke. Focused hello tests (2),
 launch-registry tests (4), and `cargo check -p ozmad --features qemu-smoke`
-pass. This is handshake plumbing only: it is not wired to a bounded listener
-or per-worker task, session close is not composed into worker cleanup, the test
-peer policy checks UID only, and no production launched-worker identity
-(PID/start time, cgroup, or equivalent) is bound. The shared P2 fixture still
-uses a fake backend and does not prove a controller-to-Ozmad round trip,
-readiness, same-owner re-adoption, or authenticated handle delivery. The
-concrete O1 ownership remains Kiro for the `WorkloadBackend` adapter and
-OzmaOS for this provider API and joined P2 run.
+pass. A development-only `BrokerListener::run_capability_workers` now serves
+accepted worker channels with a hard active-task bound, closes the session on
+every task exit, interrupts streams and joins tasks on shutdown. Its focused
+listener integration test passes and confirms disconnect cleanup. The listener
+is still gated to tests/QEMU and is not installed in production `main`; the O1
+control protocol is not composed with it. Test peer policies check current
+credentials, but no production launch policy binds a handle to the recorded
+worker PID/start time or cgroup. The shared P2 fixture still uses a fake
+backend and does not prove a controller-to-Ozmad round trip, readiness,
+same-owner re-adoption, or authenticated handle delivery. The concrete O1
+ownership remains Kiro for the `WorkloadBackend` adapter and OzmaOS for this
+provider API and joined P2 run.
 
 ### Joint A4/A6 review response (2026-12-15)
 
@@ -463,9 +467,10 @@ selector payload, and response binding to the request ID. The selector is
 only a lookup key: Ozmad must resolve identities, lease state, grants, and
 artifacts from trusted records. The accepted-stream path reads kernel peer
 credentials and runs an O1-specific preflight and authorization interface,
-then dispatches only after authorization; `BrokerListener::run_capability_control` can host it on a
-separate socket path without using broker-v1 request types. This transport is
-not yet composed with the new worker hello channel and remains plumbing, not an
+then dispatches only after authorization;
+`BrokerListener::run_capability_control` can host it on a separate socket
+path without using broker-v1 request types. This transport is not yet composed
+with the bounded worker-channel listener and remains plumbing, not an
 O1 identity policy: no trusted controller binding, typed operation payloads,
 durable receipt integration, verified artifact/grant resolver, lifecycle
 handler composition, dedicated production socket, or joined P2 result exists.
