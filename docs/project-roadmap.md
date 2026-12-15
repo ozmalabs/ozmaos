@@ -403,6 +403,18 @@ OS-side resource reservation and monotonic fencing through an explicit
 versioned mapping; they do not replace or flatten the SDK service-dispatch
 lease.
 
+The P2 readiness audit found no controller `OzmadWorkloadBackend` adapter or
+joined runner in P1 (`ozma-p1`, `controller-migration/p1-grid`, `733d4ab04`)
+or B1 (`ozma-b1`, `controller-migration/b1-capability`, `ab753a4e5`). B1 has
+the conventional-host supervisor only. The current runnable shared-fixture
+selector is `p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup`
+in `mesh_local_admission.rs`; it exercises the OzmaOS coordinator with a fake
+backend, not the O1 socket/handler or Kiro's local adapter. It passes one start
+effect and cleanup checks but records `same_owner_readmit` and
+`authenticated_launch_handle` unsupported. Do not report the joined P2 gate as
+passed until the adapter invokes the versioned O1 service and the shared
+fixture's full acceptance assertions are covered end to end.
+
 Transport integration is a separate gate: `contracts/broker` has a closed
 operation enum on global protocol v1, and production `main` currently passes
 `mesh_workloads: None`. A separate `capability_control_protocol` scaffold now
