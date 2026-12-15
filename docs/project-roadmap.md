@@ -4236,6 +4236,9 @@ records 38 cases, 58 stages, `failure=null`, `cleanup=passed`, and
 commits revision 10 exactly once, replays identically, and restores the full
 baseline after cleanup. The report also validated locally from the downloaded
 artifact, and its capacity-vector digest matches the pinned LF blob. The
-workflow's Core/QEMU job is still running, so do not mark the full 2C gate
-complete yet. The existing content-update interruption remains independently
-covered; qualification remains `none`.
+full Rust Core workflow completed successfully across all six jobs, including
+Core/QEMU. This closes the bounded native Windows development slice, not full
+2C: the full provider matrix, other Windows editions, broader workload limits,
+physical power-loss durability, and production qualification remain open. The
+existing content-update interruption remains independently covered; keep
+full 2C `in_progress` and qualification `none`.
