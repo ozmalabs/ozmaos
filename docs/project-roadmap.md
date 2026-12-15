@@ -251,15 +251,26 @@ stop retry through fence/drain, native-process restart to `Lost`, and held
 capacity through restart until drain acknowledgement (5/5). These are local
 model tests, not a joined P2 result.
 
-The initial O1 provider-side scaffold is now in
-[`capability_dispatch.rs`](../core/ozmad/src/capability_dispatch.rs): strict
-version-1 dispatch record types preserve qualified principal, instance and
-session, SDK lease identity and scope, Ozma workload ID, and Ozma resource
-lease ID as separate fields. Its focused tests reject unqualified and
-`legacy:<sub>` references and unknown versions/fields. This is only an
-in-memory schema/validation model; there is not yet a durable journal,
-authenticated broker operation, manifest/grant resolution, launch delivery,
-readiness, or joined lifecycle implementation.
+The O1 provider-side scaffold is in
+[`capability_dispatch.rs`](../core/ozmad/src/capability_dispatch.rs). Its
+bounded schema-v1 store atomically persists prepared dispatch mappings and
+scoped replay receipts, with a private single-writer lock on Unix. It preserves
+qualified principal, instance and session, SDK lease identity and scope, Ozma
+workload ID, and Ozma resource lease ID separately. Nine focused tests pass for
+identity validation, exact replay after reopen, changed-content conflict,
+corrupt and unsafe paths, symlink refusal, and writer locking. This remains a
+record store only: no authenticated broker operation, manifest/grant
+resolution, launch delivery, readiness, or joined lifecycle is implemented.
+
+Transport integration is a separate gate: `contracts/broker` has a closed
+operation enum on global protocol v1, and production `main` currently passes
+`mesh_workloads: None`. Keep production fail-closed until O1 has the durable
+store, verified artifact/grant sources, and handler composition. Add a new
+internal versioned request profile and coordinated operation authorization
+when those inputs exist; do not silently bump the global frame version. The
+pending provider-grant draft is not yet sufficient effect authority because
+issuer integrity and binding to principal, instance/generation, and request
+are unresolved.
 
 ### A4 field-map review: identity, provider grants, and leases (2026-12-15)
 
