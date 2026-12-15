@@ -1205,7 +1205,7 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
             | {"org.ozma.log.append"}
         ),
         "selected_optional_capabilities": ["org.ozma.log.append"],
-        "allowed_operations": [5, 6, 20, 30, 35, 36, 37],
+        "allowed_operations": [5, 6, 14, 20, 30, 35, 36, 37],
         "settings": {
             "namespace": runtime["settings"]["namespace"],
             "max_value_bytes": runtime["settings"]["max_value_bytes"],
@@ -1322,7 +1322,7 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         "org.ozma.workload.submit", "org.ozma.workload.get", "org.ozma.workload.stop",
         "org.ozma.log.append", "org.ozma.log.read",
     ]
-    expected_admin_operations = [2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 35, 36, 37]
+    expected_admin_operations = [2, 3, 4, 5, 6, 7, 8, 14, 20, 21, 22, 35, 36, 37]
     if admin_identity.get("granted_capabilities") != expected_admin_capabilities or admin_identity.get("allowed_operations") != expected_admin_operations:
         raise ValueError("administrative session must retain the explicit SCM fixture grants separately")
     binding = value.get("catalog_entry_binding")

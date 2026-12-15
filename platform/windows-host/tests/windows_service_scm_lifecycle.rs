@@ -4314,7 +4314,7 @@ fn create_fixture_with_ace_crash(
                 "org.ozma.log.append".into(),
                 "org.ozma.log.read".into(),
             ],
-            allowed_operations: vec![2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 35, 36, 37],
+            allowed_operations: vec![2, 3, 4, 5, 6, 7, 8, 14, 20, 21, 22, 35, 36, 37],
             allowed_workload_artifact_digests: vec![artifact_sha256.clone()],
         }],
     };
