@@ -4990,3 +4990,85 @@ full workflow's unrelated `core` job remains in progress. The complete local
 `scripts/check.sh` now also passes: 664 Ozmad tests, workspace Clippy, musl
 release build, and feature-gated helper builds. Keep the overall workflow and
 full 2C gate open until the remaining project acceptance jobs complete.
+
+### Controller O1/P2 and joint A4 review (2026-12-16)
+
+**Ownership and adapter surface.** OzmaOS will build O1; Kiro owns the
+controller-side `OzmadWorkloadBackend` adapter and the joined P2 lifecycle run.
+The adapter target is a new versioned, authenticated
+`CapabilityWorkerControl` service, with its own schema version and dedicated
+transport, backed by the existing capability dispatch coordinator,
+`MeshWorkloadService` prepare/start, and `LocalLeaseCoordinator`. The existing
+`capability_control_protocol` is only a development transport seam: peer
+credentials and framing exist, but trusted controller identity, grant
+resolution, durable request receipts, lifecycle composition, authenticated
+worker channel, and production installation do not. Keep production dispatch
+fail-closed until those inputs and the service are present. Under OzmaOS,
+ozmad owns spawn, restart, containment, adoption, and launch delivery; the
+controller retains observation plus host `fence_generation` and `readmit`
+hooks.
+
+**A4 field-map review.** Reviewed the pending A44-QREF and A44-PROVIDER-GRANT
+text and draft schema at SDK candidate `controller-migration/a44-contract`
+(`3a38e61`); neither proposal is normative or present in wire 1.1. QREF's
+`{mesh,id}` identity is the right direction and matches the qualified
+references in pinned `service-dispatch/1` at `549db9b`. Keep the proposed
+new-minor negotiation and reject ambiguous legacy IDs before effects. Before
+freeze, decide whether `mesh` is a mesh ID or key fingerprint and define the
+qualified identity of cross-mesh node principals. The legacy fallback must
+never pass a foreign-mesh identity to an older capability. Provider grants
+must be independently verified at the provider effect boundary in addition to
+controller scopes. A context-carried grant is evidence/reference, not authority
+by itself: bind it to trusted issuer/integrity, principal, instance and
+generation, request, operation/object, and expiry; define object naming,
+per-request versus per-session evaluation, and revocation of in-flight effects.
+Use one canonical wire spelling and place it in both schema and vectors before
+promotion. Preserve SDK evidence pins `549db9b` and `cb78be1`; the lease
+identity difference remains unresolved pending versioned fixtures and
+two-consumer evidence. Further schema review found that A44-QREF tightens the
+pinned `service-dispatch/1` `{mesh,id}` constraints (pinned fields are nonempty
+text; the candidate adds mesh/id length and grammar limits) and its qualified
+`id` schema still permits strings that the prose calls ambiguous legacy IDs.
+Align constraints or explicitly version the narrowing, and distinguish
+qualified IDs from legacy-string rejection. Name the new negotiated minor:
+changing principal and session field shapes is non-additive under the closed
+wire schemas, so 1.1 must retain local-mesh legacy encoding and reject foreign
+mesh identities before dispatch. `on_behalf_of` is a request-ID string in the
+wire schema, not a principal; validate its referenced request/generation and
+carry qualified caller identity from that context. Keep capability `caller`
+identity distinct from the end-user principal. Bind principal and session to
+their authenticated issuers, and only migrate old unqualified state when
+provenance establishes it was local; otherwise fail closed.
+
+The provider-grant draft is not yet wired into both HTTP and RPC context
+schemas. Canonicalize the field spelling and define exact operation and object
+identifiers, including whether missing/empty object lists permit object-free
+operations only. Treat the grant as an opaque/unforgeable provider-minted
+reference or authenticated envelope, bound to provider audience, caller,
+capability instance/generation, dispatch/session, request, and downstream
+operation/object. Recheck at the effect boundary; specify expiry, revocation
+linearization and in-flight uncertain outcomes, retry behavior, and
+provider-unavailable fail-closed behavior. Add vectors for cross-mesh identity
+collisions and delegation, old-minor denial, forged or misbound/expired grants,
+object and operation mismatch, revocation races, provider outage, replay, and
+changed-content conflict before promotion.
+
+**OzmaOS lease reuse.** `ResourceLease`, `FenceCommand`, and
+`FenceAcknowledgement` plus `LocalLeaseCoordinator` already provide reusable
+Ozma resource reservation, monotonic fencing, hold-until-drained, and
+membership-recheck semantics. Map them explicitly; they are not the SDK
+service-dispatch lease or worker-delivered authority. Keep SDK lease ID/scope,
+Ozma workload ID, resource lease ID, delivered worker authority, and fencing
+epoch distinct. Existing records do not yet deliver an SDK lease to a worker,
+enforce its exclusive epoch at every effect, or define generic hot-swap
+handoff. Require exact old-owner fence/drain acknowledgement before delivery
+to a replacement. P2 remains open until admit/start/readiness/interrupted
+reply/restart/reconcile/revoke/stop/cleanup passes through Kiro's adapter with
+one owner, one committed effect, no privilege expansion, no stale handles, and
+unsupported paths recorded.
+
+Hosted run `49633391565` completed successfully: Core QEMU, native Windows SCM
+lifecycle, strict report validation, and all signed-app matrix jobs passed. The
+retained SCM report is documented above. Do not infer 2C completion from the
+SCM result; keep 2C and the overall project gate open until the remaining
+acceptance lanes finish.
