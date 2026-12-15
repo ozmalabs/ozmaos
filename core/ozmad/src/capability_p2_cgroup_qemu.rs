@@ -13,7 +13,7 @@ use crate::capability_control_protocol::{
     MAX_CAPABILITY_CONTROL_FRAME_BYTES,
 };
 use crate::capability_control_receipts::{
-    O1EndpointReceiptJournal, O1ReceiptBegin, O1ReceiptError,
+    O1EndpointReceiptHandler, O1EndpointReceiptJournal, O1ReceiptBegin, O1ReceiptDisposition,
 };
 use crate::capability_dispatch::{
     QualifiedRef, ReadinessEvidence, ReadinessOutcome, SdkLeaseScopeKind, SdkServiceDispatchLease,
@@ -754,15 +754,6 @@ fn fixture_o1_allowlist(
     allowed
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum O1ReceiptDisposition {
-    Executed,
-    Replayed,
-    Conflict,
-    Unresolved,
-    Rejected,
-}
-
 struct O1TransportOutcome {
     disposition: O1ReceiptDisposition,
     response: Option<CapabilityControlResponse>,
@@ -867,7 +858,7 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
             .map_err(|error| io::Error::other(format!("open O1 receipt journal: {error}")))?;
         let mut registry = launches.lock().map_err(|_| invalid("launch lock"))?;
         let mut handler = CapabilityLifecycleHandler::new(control, service, backend, &mut registry);
-        let mut receipt_handler = O1ReceiptHandler::new(
+        let mut receipt_handler = O1EndpointReceiptHandler::new(
             &mut handler,
             &mut receipt_journal,
             SYNTHETIC_O1_RECEIPT_SCOPE,
@@ -910,112 +901,6 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
         receipt_response_bytes,
         received_response_bytes: Some(received_response_bytes),
     })
-}
-
-struct O1ReceiptHandler<'a, H> {
-    inner: &'a mut H,
-    journal: &'a mut O1EndpointReceiptJournal,
-    trusted_scope: &'a [u8],
-    disposition: O1ReceiptDisposition,
-    response_bytes: Option<Vec<u8>>,
-}
-
-impl<'a, H> O1ReceiptHandler<'a, H> {
-    fn new(
-        inner: &'a mut H,
-        journal: &'a mut O1EndpointReceiptJournal,
-        trusted_scope: &'a [u8],
-    ) -> Self {
-        Self {
-            inner,
-            journal,
-            trusted_scope,
-            disposition: O1ReceiptDisposition::Rejected,
-            response_bytes: None,
-        }
-    }
-}
-
-impl<C, H> crate::capability_control_protocol::CapabilityControlHandler<C>
-    for O1ReceiptHandler<'_, H>
-where
-    H: crate::capability_control_protocol::CapabilityControlHandler<C>,
-{
-    fn handle(
-        &mut self,
-        context: &C,
-        request: &CapabilityControlRequest,
-    ) -> Result<crate::broker::StrictJson, BrokerFault> {
-        // `serve_one_with_timeout` has already validated and authorized this
-        // exact request before dispatching to the wrapper. The complete typed
-        // envelope, not an SDK identity field subset, is the digest input.
-        let request_bytes = serde_json::to_vec(request).map_err(|_| BrokerFault::InvalidRequest)?;
-        let begin = self
-            .journal
-            .begin(self.trusted_scope, &request.request_id, &request_bytes);
-        match begin {
-            Ok(O1ReceiptBegin::Execute(token)) => {
-                let result = self.inner.handle(context, request);
-                let response = CapabilityControlResponse {
-                    schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
-                    request_id: request.request_id.clone(),
-                    result: result.clone(),
-                };
-                let response_bytes = serialize_o1_response(&response)
-                    .map_err(|_| BrokerFault::BackendUnavailable)?;
-                match self.journal.complete(&token, &response_bytes) {
-                    Ok(()) => {
-                        self.disposition = O1ReceiptDisposition::Executed;
-                        self.response_bytes = Some(response_bytes);
-                        result
-                    }
-                    Err(_) => {
-                        self.disposition = O1ReceiptDisposition::Unresolved;
-                        Err(BrokerFault::Uncertain)
-                    }
-                }
-            }
-            Ok(O1ReceiptBegin::Replay(response_bytes)) => {
-                let response: CapabilityControlResponse =
-                    serde_json::from_slice(&response_bytes)
-                        .map_err(|_| BrokerFault::BackendUnavailable)?;
-                response
-                    .validate_for(request)
-                    .map_err(|_| BrokerFault::BackendUnavailable)?;
-                self.disposition = O1ReceiptDisposition::Replayed;
-                self.response_bytes = Some(response_bytes);
-                response.result
-            }
-            Ok(O1ReceiptBegin::Unresolved(_)) => {
-                self.disposition = O1ReceiptDisposition::Unresolved;
-                Err(BrokerFault::Uncertain)
-            }
-            Ok(O1ReceiptBegin::Conflict) => {
-                self.disposition = O1ReceiptDisposition::Conflict;
-                Err(BrokerFault::Conflict)
-            }
-            Err(error) => {
-                self.disposition = O1ReceiptDisposition::Unresolved;
-                Err(match error {
-                    O1ReceiptError::Full => BrokerFault::ResourceExhausted,
-                    O1ReceiptError::InvalidInput => BrokerFault::InvalidRequest,
-                    _ => BrokerFault::Uncertain,
-                })
-            }
-        }
-    }
-}
-
-fn serialize_o1_response(response: &CapabilityControlResponse) -> io::Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(response)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "serialize O1 response"))?;
-    if bytes.is_empty() || bytes.len() > MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "O1 response exceeds frame limit",
-        ));
-    }
-    Ok(bytes)
 }
 
 fn o1_success(outcome: &O1TransportOutcome) -> io::Result<serde_json::Value> {

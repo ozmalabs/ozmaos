@@ -11,6 +11,11 @@
 //! listener, or crash-recovery policy. Callers must reconcile unresolved work
 //! before recording a terminal response.
 
+use crate::broker::{BrokerFault, StrictJson};
+use crate::capability_control_protocol::{
+    CapabilityControlHandler, CapabilityControlRequest, CapabilityControlResponse,
+    CAPABILITY_CONTROL_SCHEMA_VERSION, MAX_CAPABILITY_CONTROL_FRAME_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -22,6 +27,130 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Outcome recorded by the reusable endpoint receipt handler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum O1ReceiptDisposition {
+    Executed,
+    Replayed,
+    Conflict,
+    Unresolved,
+    Rejected,
+}
+
+/// Wraps an authorized O1 handler with durable at-most-once receipt semantics.
+/// The transport must authenticate and authorize the request before calling
+/// this wrapper. `trusted_scope` must come from trusted caller context.
+pub struct O1EndpointReceiptHandler<'a, H> {
+    inner: &'a mut H,
+    journal: &'a mut O1EndpointReceiptJournal,
+    trusted_scope: &'a [u8],
+    pub disposition: O1ReceiptDisposition,
+    pub response_bytes: Option<Vec<u8>>,
+}
+
+impl<'a, H> O1EndpointReceiptHandler<'a, H> {
+    pub fn new(
+        inner: &'a mut H,
+        journal: &'a mut O1EndpointReceiptJournal,
+        trusted_scope: &'a [u8],
+    ) -> Self {
+        Self {
+            inner,
+            journal,
+            trusted_scope,
+            disposition: O1ReceiptDisposition::Rejected,
+            response_bytes: None,
+        }
+    }
+}
+
+impl<C, H> CapabilityControlHandler<C> for O1EndpointReceiptHandler<'_, H>
+where
+    H: CapabilityControlHandler<C>,
+{
+    fn handle(
+        &mut self,
+        context: &C,
+        request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault> {
+        // The caller must dispatch only after authorization. Digest the complete
+        // typed envelope so a request ID cannot be reused for another action.
+        let request_bytes = serde_json::to_vec(request).map_err(|_| BrokerFault::InvalidRequest)?;
+        match self
+            .journal
+            .begin(self.trusted_scope, &request.request_id, &request_bytes)
+        {
+            Ok(O1ReceiptBegin::Execute(token)) => {
+                let result = self.inner.handle(context, request);
+                let response = CapabilityControlResponse {
+                    schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+                    request_id: request.request_id.clone(),
+                    result: result.clone(),
+                };
+                let response_bytes = match serialize_o1_response(&response) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        // The inner handler may already have performed an effect.
+                        // Keep Pending so recovery must reconcile instead of retrying it.
+                        self.disposition = O1ReceiptDisposition::Unresolved;
+                        return Err(BrokerFault::Uncertain);
+                    }
+                };
+                match self.journal.complete(&token, &response_bytes) {
+                    Ok(()) => {
+                        self.disposition = O1ReceiptDisposition::Executed;
+                        self.response_bytes = Some(response_bytes);
+                        result
+                    }
+                    Err(_) => {
+                        self.disposition = O1ReceiptDisposition::Unresolved;
+                        Err(BrokerFault::Uncertain)
+                    }
+                }
+            }
+            Ok(O1ReceiptBegin::Replay(response_bytes)) => {
+                let response: CapabilityControlResponse =
+                    serde_json::from_slice(&response_bytes)
+                        .map_err(|_| BrokerFault::BackendUnavailable)?;
+                response
+                    .validate_for(request)
+                    .map_err(|_| BrokerFault::BackendUnavailable)?;
+                self.disposition = O1ReceiptDisposition::Replayed;
+                self.response_bytes = Some(response_bytes);
+                response.result
+            }
+            Ok(O1ReceiptBegin::Unresolved(_)) => {
+                self.disposition = O1ReceiptDisposition::Unresolved;
+                Err(BrokerFault::Uncertain)
+            }
+            Ok(O1ReceiptBegin::Conflict) => {
+                self.disposition = O1ReceiptDisposition::Conflict;
+                Err(BrokerFault::Conflict)
+            }
+            Err(error) => {
+                self.disposition = O1ReceiptDisposition::Unresolved;
+                Err(match error {
+                    O1ReceiptError::Full => BrokerFault::ResourceExhausted,
+                    O1ReceiptError::InvalidInput => BrokerFault::InvalidRequest,
+                    _ => BrokerFault::Uncertain,
+                })
+            }
+        }
+    }
+}
+
+fn serialize_o1_response(response: &CapabilityControlResponse) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(response)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "serialize O1 response"))?;
+    if bytes.is_empty() || bytes.len() > MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "O1 response exceeds frame limit",
+        ));
+    }
+    Ok(bytes)
+}
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_SCOPE_BYTES: usize = 4096;
@@ -431,6 +560,10 @@ fn open_lock(path: &Path) -> Result<File, O1ReceiptError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability_control_protocol::{
+        CapabilityControlOperation, CapabilityDispatchTarget,
+    };
+    use std::cell::Cell;
     use std::sync::atomic::AtomicU64;
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -462,6 +595,123 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    struct CountingHandler(Cell<usize>);
+
+    impl CapabilityControlHandler<()> for CountingHandler {
+        fn handle(
+            &mut self,
+            _context: &(),
+            request: &CapabilityControlRequest,
+        ) -> Result<StrictJson, BrokerFault> {
+            self.0.set(self.0.get() + 1);
+            Ok(StrictJson(
+                serde_json::json!({ "request_id": request.request_id }),
+            ))
+        }
+    }
+
+    struct OversizedResponseHandler;
+
+    impl CapabilityControlHandler<()> for OversizedResponseHandler {
+        fn handle(
+            &mut self,
+            _context: &(),
+            _request: &CapabilityControlRequest,
+        ) -> Result<StrictJson, BrokerFault> {
+            Ok(StrictJson(serde_json::json!({
+                "large": "x".repeat(MAX_CAPABILITY_CONTROL_FRAME_BYTES)
+            })))
+        }
+    }
+
+    fn control_request(request_id: &str, dispatch_id: &str) -> CapabilityControlRequest {
+        CapabilityControlRequest {
+            schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: request_id.into(),
+            operation: CapabilityControlOperation::Start,
+            payload: CapabilityDispatchTarget {
+                dispatch_id: dispatch_id.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn endpoint_handler_executes_once_and_replays_exact_terminal_bytes() {
+        let directory = TestDir::new();
+        let path = directory.journal_path();
+        let request = control_request("req-handler", "dispatch-a");
+        let mut inner = CountingHandler(Cell::new(0));
+        let first_bytes = {
+            let mut journal = O1EndpointReceiptJournal::open(&path).unwrap();
+            let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+            assert!(handler.handle(&(), &request).is_ok());
+            assert_eq!(handler.disposition, O1ReceiptDisposition::Executed);
+            handler.response_bytes.clone().unwrap()
+        };
+        assert_eq!(inner.0.get(), 1);
+
+        let mut journal = O1EndpointReceiptJournal::open(path).unwrap();
+        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+        assert!(handler.handle(&(), &request).is_ok());
+        assert_eq!(handler.disposition, O1ReceiptDisposition::Replayed);
+        assert_eq!(
+            handler.response_bytes.as_deref(),
+            Some(first_bytes.as_slice())
+        );
+        assert_eq!(inner.0.get(), 1);
+    }
+
+    #[test]
+    fn endpoint_handler_conflicts_and_reopened_pending_never_execute() {
+        let directory = TestDir::new();
+        let path = directory.journal_path();
+        let request = control_request("req-handler", "dispatch-a");
+        let changed = control_request("req-handler", "dispatch-b");
+        let mut inner = CountingHandler(Cell::new(0));
+        {
+            let mut journal = O1EndpointReceiptJournal::open(&path).unwrap();
+            let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+            assert!(handler.handle(&(), &request).is_ok());
+        }
+        let mut journal = O1EndpointReceiptJournal::open(path).unwrap();
+        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+        assert_eq!(handler.handle(&(), &changed), Err(BrokerFault::Conflict));
+        assert_eq!(handler.disposition, O1ReceiptDisposition::Conflict);
+        drop(handler);
+        assert_eq!(inner.0.get(), 1);
+
+        let pending_request = control_request("req-pending-handler", "dispatch-a");
+        let pending_bytes = serde_json::to_vec(&pending_request).unwrap();
+        let O1ReceiptBegin::Execute(_) = journal
+            .begin(b"trusted", &pending_request.request_id, &pending_bytes)
+            .unwrap()
+        else {
+            panic!("new request must enter Pending")
+        };
+        drop(journal);
+        let mut journal = O1EndpointReceiptJournal::open(directory.journal_path()).unwrap();
+        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+        assert_eq!(
+            handler.handle(&(), &pending_request),
+            Err(BrokerFault::Uncertain)
+        );
+        assert_eq!(handler.disposition, O1ReceiptDisposition::Unresolved);
+        assert_eq!(inner.0.get(), 1);
+    }
+
+    #[test]
+    fn endpoint_handler_keeps_pending_when_response_cannot_be_serialized() {
+        let directory = TestDir::new();
+        let mut journal = O1EndpointReceiptJournal::open(directory.journal_path()).unwrap();
+        let mut inner = OversizedResponseHandler;
+        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+        let request = control_request("req-oversized", "dispatch-a");
+
+        assert_eq!(handler.handle(&(), &request), Err(BrokerFault::Uncertain));
+        assert_eq!(handler.disposition, O1ReceiptDisposition::Unresolved);
+        assert_eq!(handler.journal.pending_count(), 1);
     }
 
     #[test]
