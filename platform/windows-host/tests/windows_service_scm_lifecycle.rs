@@ -8622,7 +8622,8 @@ fn run_ozmafs_logical_byte_capacity_case(
             != after_commits["item_head"]["revision"]
     {
         return Err(format!(
-            "signed SCM stale-CAS conflict differed from vector: {conflict_response}"
+            "signed SCM stale-CAS conflict differed from captured head: response={conflict_response}, committed_responses={commit_responses:?}, captured_head={}",
+            after_commits["item_head"]
         ));
     }
     let after_conflict = read_ozmafs_logical_byte_capacity_state(
