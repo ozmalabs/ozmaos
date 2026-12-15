@@ -5332,6 +5332,27 @@ not included. SDK commits `669f83e`, `f91e702`, and `8f39739` are pushed on
 the candidate branch, not merged to its pin. Production publisher enrollment,
 key custody/rotation and anti-rollback remain open.
 
+### A6 trial-outcome vector increment (2026-12-16)
+
+Added a shared ML-DSA-65 v2 trial-outcome vector at
+`docs/test-vectors/trial-outcome-ml-dsa-65-v2.json` and SDK
+`conformance/golden/trial-outcome-ml-dsa-65-v2.json`. The files are byte
+identical (SHA-256
+`5b7b2902f6410b9d72e1a6b1b7562af2f36b5d58422f40ddb2e818942cc621b5`). Both
+consumers independently reconstruct the `OZMAOS-TRIAL-OUTCOME\0v2\0` message,
+check its digest, and verify the actual signature under the
+`trial-outcome` / `core-trial-outcome-v2` domain and the
+`ml-dsa-65-v1` / suite-byte-2 mapping. The OzmaOS test uses
+`TrialOutcomeAttestation::signing_message()` and rejects payload tampering and
+a core-generation domain-prefix substitution. The SDK test uses its own
+`DomainTrust` for trial outcomes, rejects tampered bytes and a wrong profile,
+and confirms the separate, empty controller-capability trust store does not
+accept the trial-outcome profile. The deterministic signing seed is not
+included. Focused OzmaOS and SDK tests pass with AWS-LC and RustCrypto, along
+with formatting and diff checks. This proves one additional domain vector; it
+does not complete vectors for all six domains or establish production trial
+health authority.
+
 ### Signed SCM file-entry capacity boundary (2026-12-16)
 
 Added a feature-gated service configuration override for small owner/global

@@ -899,6 +899,60 @@ mod tests {
         outcome
     }
 
+    #[derive(Deserialize)]
+    struct TrialOutcomeVector {
+        format: u32,
+        signing_domain: String,
+        profile: String,
+        algorithm: String,
+        registry_id: String,
+        suite_byte: u8,
+        public_key_hex: String,
+        outcome: TrialOutcomeAttestation,
+        expected_signed_message_sha256: String,
+    }
+
+    #[test]
+    fn shared_ml_dsa_trial_outcome_a6_vector_verifies_and_is_domain_separated() {
+        let vector: TrialOutcomeVector = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/trial-outcome-ml-dsa-65-v2.json"
+        ))
+        .unwrap();
+        assert_eq!(vector.format, 1);
+        assert_eq!(vector.signing_domain, "trial-outcome");
+        assert_eq!(vector.profile, ML_DSA_65_TRIAL_OUTCOME_PROFILE_ID);
+        assert_eq!(vector.algorithm, "ml-dsa-65-v1");
+        assert_eq!(vector.registry_id, "ml-dsa-65");
+        assert_eq!(vector.suite_byte, 2);
+
+        let public_key = decode_hex_bytes(&vector.public_key_hex).unwrap();
+        let message = vector.outcome.signing_message().unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&message)),
+            vector.expected_signed_message_sha256
+        );
+        vector.outcome.verify_with_ml_dsa_key(&public_key).unwrap();
+
+        let mut tampered = vector.outcome.clone();
+        tampered.boot_attempt_id.push_str("-tampered");
+        assert!(matches!(
+            tampered.verify_with_ml_dsa_key(&public_key),
+            Err(UpdateError::InvalidTrialOutcome)
+        ));
+
+        let core_generation_prefix = b"OZMAOS-CORE-GENERATION\0v2\0";
+        let trial_outcome_prefix = b"OZMAOS-TRIAL-OUTCOME\0v2\0";
+        assert!(message.starts_with(trial_outcome_prefix));
+        let mut wrong_domain_message = core_generation_prefix.to_vec();
+        wrong_domain_message.extend_from_slice(&message[trial_outcome_prefix.len()..]);
+        assert!(UnparsedPublicKey::new(&ML_DSA_65, &public_key)
+            .verify(
+                &wrong_domain_message,
+                &decode_hex_bytes(&vector.outcome.signature_hex).unwrap()
+            )
+            .is_err());
+    }
+
     #[test]
     fn trial_is_durable_and_commit_or_rollback_is_explicit() {
         let (path, dir, key) = setup("durable");
