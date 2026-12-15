@@ -18,7 +18,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-COUNT = re.compile(r"^running (\d+) tests?$", re.MULTILINE)
+COUNT = re.compile(
+    r"^running (\d+) tests?$|^Ran (\d+) tests?(?:\s+in\b.*)?$",
+    re.MULTILINE,
+)
 
 
 def run(label: str, command: list[str]) -> dict[str, object]:
@@ -26,7 +29,17 @@ def run(label: str, command: list[str]) -> dict[str, object]:
     result = subprocess.run(
         command,
         cwd=ROOT,
-        env=os.environ.copy(),
+        env={
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(
+                part
+                for part in (
+                    str(ROOT / "providers"),
+                    os.environ.get("PYTHONPATH", ""),
+                )
+                if part
+            ),
+        },
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -36,7 +49,7 @@ def run(label: str, command: list[str]) -> dict[str, object]:
         print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
     if result.returncode:
         raise SystemExit(f"{label}: command exited with {result.returncode}")
-    selected = sum(int(count) for count in COUNT.findall(result.stdout))
+    selected = sum(int(count) for groups in COUNT.findall(result.stdout) for count in groups if count)
     if selected != 1:
         raise SystemExit(f"{label}: expected one selected test, got {selected}")
     return {
@@ -73,6 +86,14 @@ def main() -> int:
             [
                 "cargo", "test", "-p", "ozmad", "--features", "sqlite-provider",
                 "--lib", "file_entry_move_matches_shared_vector_across_rust_stores_and_reopen",
+            ],
+        ),
+        run(
+            "Shared move/replacement vector across Python SQLite reference",
+            [
+                sys.executable, "-m", "unittest",
+                "providers.test_sqlite_reference.SqliteReferenceTests.test_shared_file_entry_move_vector_matches_after_reopen",
+                "-v",
             ],
         ),
     ]

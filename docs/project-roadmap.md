@@ -4276,12 +4276,18 @@ conflict, owner isolation, stale cursor invalidation, feed/snapshot
 consistency, and interruption after entry mutation followed by reopen rollback
 and replacement retry. The checked-in
 [`file-entry-move-v1.json`](test-vectors/file-entry-move-v1.json) is consumed
-by both Core stores and the Windows SQLite provider for shared observable
-outcomes. These selectors pass locally, including under Wine, and Windows GNU
-test compilation passes. This is API/provider-level development
-evidence; the signed SCM route has no move operation, native hosted validation
-is pending, and physical power-loss durability and the full 2C provider matrix
-remain open.
+by both Core stores, the Python SQLite portability reference, and the Windows
+SQLite provider for shared observable outcomes. Core and Python selectors pass
+locally, and the Windows selectors pass under Wine; Windows GNU test
+compilation passes. This is API/provider-level development
+evidence. The native Windows host-boundary step in workflow `49505511418` on
+`2fbcd8e` completed successfully with the shared-vector selector included; the
+full native Windows SDK job, including service configuration, SCM lifecycle,
+and report validation, passed. The separate Core local-check job found a
+Clippy warning in the new Rust vector decoder. It is fixed, and
+`OZMA_CHECK_MUSL=1 scripts/check.sh` passes on the corrected worktree. A hosted
+rerun of that fix is pending. The signed SCM route has no move operation, and
+physical power-loss durability and the full 2C provider matrix remain open.
 
 ### 2C signed item-create interruption slice (2026-12-15)
 

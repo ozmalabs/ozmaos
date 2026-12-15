@@ -37,12 +37,53 @@ class RequestIdConflict(StoreError):
     pass
 
 
+class EntryPathExists(StoreError):
+    pass
+
+
+class EntryNotFound(StoreError):
+    pass
+
+
 @dataclass(frozen=True)
 class PutReceipt:
     request_id: str
     revision: int
     digest: str
     replayed: bool = False
+
+
+@dataclass(frozen=True)
+class FileEntry:
+    entry_id: int
+    path: str
+    item: str
+    item_revision: int
+
+
+@dataclass(frozen=True)
+class FileEntryChange:
+    sequence: int
+    kind: str
+    entry_id: int
+    old_path: str | None
+    path: str
+    item: str
+    item_revision: int
+    replaced_entry_id: int | None
+
+
+def _entry_path(value: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value.encode("utf-8")) > 4096
+        or value == "/"
+        or not value.startswith("/")
+        or any(ord(char) < 0x20 or char == "\\" for char in value)
+        or any(part in ("", ".", "..") or len(part.encode("utf-8")) > 255 for part in value[1:].split("/"))
+    ):
+        raise StoreError("file-entry path must be canonical")
+    return value
 
 
 def _identifier(value: str) -> str:
@@ -89,6 +130,26 @@ class SqliteItemStore:
               payload_bytes INTEGER NOT NULL,
               result_revision INTEGER NOT NULL,
               PRIMARY KEY(owner,request_id)
+            );
+            CREATE TABLE IF NOT EXISTS file_entries (
+              entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              owner TEXT NOT NULL,
+              path TEXT NOT NULL,
+              item TEXT NOT NULL,
+              UNIQUE(owner,path),
+              FOREIGN KEY(owner,item) REFERENCES heads(owner,item)
+            );
+            CREATE TABLE IF NOT EXISTS file_entry_changes (
+              owner TEXT NOT NULL,
+              sequence INTEGER NOT NULL,
+              kind TEXT NOT NULL,
+              entry_id INTEGER NOT NULL,
+              old_path TEXT,
+              path TEXT NOT NULL,
+              item TEXT NOT NULL,
+              item_revision INTEGER NOT NULL,
+              replaced_entry_id INTEGER,
+              PRIMARY KEY(owner,sequence)
             );
             """
         )
@@ -184,3 +245,111 @@ class SqliteItemStore:
             if self.db.in_transaction:
                 self.db.execute("ROLLBACK")
             raise
+
+    def create_file_entry(self, owner: str, path: str, item: str) -> FileEntry:
+        owner, item = _identifier(owner), _identifier(item)
+        path = _entry_path(path)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            revision = self.head(owner, item)
+            if revision == 0:
+                raise EntryNotFound("file-entry item has no head")
+            self.db.execute(
+                "INSERT INTO file_entries(owner,path,item) VALUES(?,?,?)",
+                (owner, path, item),
+            )
+            entry_id = int(self.db.execute("SELECT last_insert_rowid()").fetchone()[0])
+            sequence = int(self.db.execute(
+                "SELECT coalesce(max(sequence),0)+1 FROM file_entry_changes WHERE owner=?",
+                (owner,),
+            ).fetchone()[0])
+            self.db.execute(
+                "INSERT INTO file_entry_changes(owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id) "
+                "VALUES(?,?,'created',?,NULL,?,?,?,NULL)",
+                (owner, sequence, entry_id, path, item, revision),
+            )
+            self.db.execute("COMMIT")
+            return FileEntry(entry_id, path, item, revision)
+        except sqlite3.IntegrityError as error:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise EntryPathExists("file-entry path already exists") from error
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def move_file_entry(self, owner: str, source: str, target: str, replace: bool) -> FileEntry:
+        owner = _identifier(owner)
+        source, target = _entry_path(source), _entry_path(target)
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            row = self.db.execute(
+                "SELECT e.entry_id,e.item,h.revision FROM file_entries e "
+                "JOIN heads h ON h.owner=e.owner AND h.item=e.item "
+                "WHERE e.owner=? AND e.path=?",
+                (owner, source),
+            ).fetchone()
+            if row is None:
+                raise EntryNotFound("file-entry source not found")
+            entry_id, item, revision = int(row[0]), str(row[1]), int(row[2])
+            if source == target:
+                self.db.execute("COMMIT")
+                return FileEntry(entry_id, source, item, revision)
+            destination = self.db.execute(
+                "SELECT entry_id FROM file_entries WHERE owner=? AND path=?",
+                (owner, target),
+            ).fetchone()
+            replaced_entry_id = int(destination[0]) if destination else None
+            if replaced_entry_id is not None and not replace:
+                raise EntryPathExists("file-entry destination already exists")
+            if replaced_entry_id is not None:
+                self.db.execute(
+                    "DELETE FROM file_entries WHERE owner=? AND entry_id=?",
+                    (owner, replaced_entry_id),
+                )
+            self.db.execute(
+                "UPDATE file_entries SET path=? WHERE owner=? AND entry_id=?",
+                (target, owner, entry_id),
+            )
+            sequence = int(self.db.execute(
+                "SELECT coalesce(max(sequence),0)+1 FROM file_entry_changes WHERE owner=?",
+                (owner,),
+            ).fetchone()[0])
+            self.db.execute(
+                "INSERT INTO file_entry_changes(owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                (owner, sequence, "replaced" if replaced_entry_id is not None else "moved",
+                 entry_id, source, target, item, revision, replaced_entry_id),
+            )
+            self.db.execute("COMMIT")
+            return FileEntry(entry_id, target, item, revision)
+        except BaseException:
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
+            raise
+
+    def file_entry_snapshot(self, owner: str) -> list[FileEntry]:
+        owner = _identifier(owner)
+        rows = self.db.execute(
+            "SELECT e.entry_id,e.path,e.item,h.revision FROM file_entries e "
+            "JOIN heads h ON h.owner=e.owner AND h.item=e.item "
+            "WHERE e.owner=? ORDER BY e.path",
+            (owner,),
+        ).fetchall()
+        return [FileEntry(int(row[0]), str(row[1]), str(row[2]), int(row[3])) for row in rows]
+
+    def file_entry_feed(self, owner: str) -> list[FileEntryChange]:
+        owner = _identifier(owner)
+        rows = self.db.execute(
+            "SELECT sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id "
+            "FROM file_entry_changes WHERE owner=? ORDER BY sequence",
+            (owner,),
+        ).fetchall()
+        return [
+            FileEntryChange(
+                int(row[0]), str(row[1]), int(row[2]), row[3], str(row[4]),
+                str(row[5]), int(row[6]), int(row[7]) if row[7] is not None else None,
+            )
+            for row in rows
+        ]

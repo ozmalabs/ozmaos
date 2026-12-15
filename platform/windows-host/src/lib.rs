@@ -4652,8 +4652,11 @@ mod sqlite_private_settings_tests {
         let owner = vector["scope"]["owner"].as_str().unwrap();
         let other_owner = vector["scope"]["other_owner"].as_str().unwrap();
         let decode = |hex: &str| {
+            assert_eq!(hex.len() % 2, 0, "file-entry vector hex must be even");
             hex.as_bytes()
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
                 .collect::<Vec<_>>()
         };

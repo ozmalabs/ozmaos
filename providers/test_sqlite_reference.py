@@ -4,7 +4,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from sqlite_reference import Conflict, RequestIdConflict, SqliteItemStore, StoreError
+from sqlite_reference import (
+    Conflict,
+    EntryNotFound,
+    EntryPathExists,
+    RequestIdConflict,
+    SqliteItemStore,
+    StoreError,
+)
 
 
 class SqliteReferenceTests(unittest.TestCase):
@@ -152,6 +159,68 @@ class SqliteReferenceTests(unittest.TestCase):
             )
             self.assertTrue(original.replayed)
             self.assertEqual(original.revision, expected["revision"])
+
+    def test_shared_file_entry_move_vector_matches_after_reopen(self):
+        vector_path = (
+            Path(__file__).resolve().parents[1]
+            / "docs/test-vectors/file-entry-move-v1.json"
+        )
+        vector = json.loads(vector_path.read_text(encoding="utf-8"))
+        self.assertEqual(vector["vector_version"], 1)
+        with SqliteItemStore(self.path) as store:
+            for seed in vector["seeds"]:
+                owner, item = seed["owner"], seed["item"]
+                store.put(
+                    owner,
+                    item,
+                    f"move-seed-{owner}-{item}",
+                    0,
+                    bytes.fromhex(seed["payload_hex"]),
+                )
+                store.create_file_entry(owner, seed["path"], item)
+
+            for operation in vector["operations"]:
+                self.assertEqual(operation["kind"], "move")
+                args = (
+                    operation["owner"],
+                    operation["from"],
+                    operation["to"],
+                    operation["replace"],
+                )
+                if operation["result"] == "conflict":
+                    with self.assertRaises(EntryPathExists):
+                        store.move_file_entry(*args)
+                elif operation["result"] == "not_found":
+                    with self.assertRaises(EntryNotFound):
+                        store.move_file_entry(*args)
+                else:
+                    self.assertEqual(store.move_file_entry(*args).path, operation["to"])
+
+        with SqliteItemStore(self.path) as reopened:
+            for owner, key in (
+                (vector["scope"]["owner"], "alice_entries"),
+                (vector["scope"]["other_owner"], "bob_entries"),
+            ):
+                self.assertEqual(
+                    [
+                        {"path": entry.path, "item": entry.item}
+                        for entry in reopened.file_entry_snapshot(owner)
+                    ],
+                    vector["expected"][key],
+                )
+            self.assertEqual(
+                [
+                    {
+                        "kind": change.kind,
+                        "old_path": change.old_path,
+                        "path": change.path,
+                        "item": change.item,
+                        "replaced": change.replaced_entry_id is not None,
+                    }
+                    for change in reopened.file_entry_feed(vector["scope"]["owner"])
+                ],
+                vector["expected"]["alice_changes"],
+            )
 
 
 if __name__ == "__main__":

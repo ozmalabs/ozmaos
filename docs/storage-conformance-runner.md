@@ -61,9 +61,11 @@ vectors, plus sequenced-log append behavior:
     process exit, then successful replacement retry. Both selectors are
     runnable under Wine on non-Windows hosts.
 18. The shared `file-entry-move-v1.json` vector is replayed against Core
-    `LocalItemStore`, Core `SqliteItemStore`, and the Windows SQLite provider.
-    It compares observable entries and change-feed events across conflict,
-    missing-source, same-path, replacement, owner-isolation, and reopen cases.
+    `LocalItemStore`, Core `SqliteItemStore`, the Python SQLite portability
+    reference, and the Windows SQLite provider. It compares observable entries
+    and change-feed events across conflict, missing-source, same-path,
+    replacement, owner-isolation, and reopen cases. The Windows selector is
+    in the native Windows branch of this runner and the full host test suite.
 
 The runner rejects a successful test command if its output shows that the
 selector matched zero tests. Pass `--report PATH` to write a JSON report with
