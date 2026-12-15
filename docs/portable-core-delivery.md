@@ -2168,11 +2168,18 @@ It records 36 cases/57 stages, `failure=null`, `cleanup=passed`, and
 `qualification=none`. This is full-workflow development evidence for that
 commit, not 2C qualification.
 
-The next local SCM increment adds the existing 12-byte logical payload vector
-to signed `OzmaFsPut`: two commits reach the configured logical ceiling, exact
-replay succeeds at the ceiling and after restart, a stale-CAS receipt charges
-only its payload, and a quota receipt replays after restart without changing
-revision/head state. The feature-gated test limit is removed by restoring the
-original config bytes. The Windows GNU integration target compiles and all 81
-SCM report-validator tests pass locally. Native hosted evidence for this new
-case is still pending; keep 2C `in_progress` and qualification `none`.
+The signed SCM `OzmaFsPut` path now exercises the shared 12-byte logical
+capacity vector. Hosted run `49446354268` on `df66327b92e4a6eb8e14ce05a2484fd3bee6e95c`
+completed successfully across all six workflow jobs, including Core QEMU and
+native Windows SCM lifecycle/report validation on Windows Server 2025
+Datacenter build 26100. The SCM report records 37 cases/58 stages,
+`failure=null`, `cleanup=passed`, and `qualification=none`. Its SHA-256 is
+`ae00eb5c252de0df26d7dd84b7d7521d01e2fc9f69f0fe187b518997c6938932`; artifact
+digest is `sha256:07bbeedb025eb4986d641fd458b7ff98790af5ee430d3a05543948e6a3a423aa`.
+The signed case reached the exact logical limit, replayed a committed Put at
+capacity and after restart, charged the stale-CAS receipt, denied the overflow
+Put, replayed the quota receipt after restart, and restored the baseline item,
+receipt, and service-config state. The Windows GNU integration target compiles
+and all 81 SCM report-validator tests pass locally. This is full-workflow
+development evidence, not 2C qualification; keep 2C `in_progress` and
+qualification `none`.
