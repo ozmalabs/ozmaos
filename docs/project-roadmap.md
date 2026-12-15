@@ -4372,11 +4372,19 @@ but strict report validation failed. The emitted `administrative_identity`
 summary still listed the old operation set and omitted operation 14 even
 though the signed catalog fixture had the grant. The downloaded report SHA-256
 is `1307e734705fcd73755d26146e53f22a373e8044d154a808ba1598dea895f424`.
-After correcting the report builder's summary, the 82-case validator suite
-passes and the report validates when its stale summary field is corrected to
-match the signed catalog. A fresh native Windows SCM run is required to close
-this extension's hosted evidence; the prior artifact itself remains failed
-validation and qualification stays `none`.
+After correcting the report builder's summary, hosted workflow `49524168828`
+on `07bf0c2e262d98c22a952676e193179d669e1b93` passed the native Windows SCM
+lifecycle and strict report validation. Its report SHA-256 is
+`4e57bdcbc0d2363f5e2a6d20fed75a7f7cc50bfaacf475bb964f45519a2de7f5`; the
+report records `failure=null`, `cleanup=passed`, and `qualification=none`.
+The committed-feed case observed the interrupted write with no new feed row,
+then exact retry and replay with one owner-local record at sequence 5,
+revision 10, digest
+`4a48319e826738dcbf0f6fcb0beebd4e457db4ee98d5fd02114508205afb7572`, and 17
+bytes. The cursor was empty after replay; a foreign owner saw only its own
+records, and the content-aware snapshot cursor invalidated after the update.
+This closes hosted evidence for this extension on the recorded Windows Server
+2025 runner, not the broader 2C provider matrix or qualification.
 
 ### 2C.6 pre-sidecar-identity unsafe WAL replacement check (2026-12-15)
 
