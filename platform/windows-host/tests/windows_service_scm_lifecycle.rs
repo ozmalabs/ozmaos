@@ -452,6 +452,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "start_and_running",
         "pipe_settings_and_ozmafs_put",
         "file_entry_service_restart",
+        "ozmafs_item_create_interrupted_write_recovery",
         "file_entry_interrupted_write_recovery",
         "file_entry_cursor_authorization",
         "stale_peer_authorization",
@@ -2097,6 +2098,15 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "ozma_fs_entry_feed",
             json!({"cursor":null,"limit":1}),
         )?;
+        let item_create_case = exercise_scm_interrupted_item_create(
+            fixture,
+            &ozmafs_database,
+            &file_entry_state.owner,
+        )?;
+        evidence.cases.insert(
+            "ozmafs_item_create_interrupted_write_recovery".into(),
+            item_create_case,
+        );
         let (interrupted_write_case, content_revision_put, recovered_after_interrupted_put_pid) =
             exercise_scm_interrupted_item_put(
                 fixture,
@@ -5835,6 +5845,197 @@ fn read_scm_ozmafs_recovery_snapshot(
         "change_rows_sha256":digest(&json!(changes))?,
         "item_head":head,
         "request_receipt_present":request_receipt_present
+    }))
+}
+
+fn exercise_scm_interrupted_item_create(
+    fixture: &mut Fixture,
+    database: &Path,
+    owner: &str,
+) -> Result<Value, String> {
+    const ITEM: &str = "scm-item-create-crash";
+    const BYTES: &[u8] = b"scm-item-create-crash";
+    let payload = json!({"item":ITEM,"bytes":BYTES,"expected_revision":0});
+    let request_id = request_id_for("ozma_fs_put", &payload)?;
+    let payload_sha256 = hex(&Sha256::digest(
+        serde_json::to_vec(&payload)
+            .map_err(|error| format!("serialize interrupted create payload: {error}"))?,
+    ));
+    let state_before = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    if state_before["integrity_check"] != "ok"
+        || state_before["foreign_key_violations"] != 0
+        || state_before["item_head"] != Value::Null
+        || state_before["request_receipt_present"] != false
+    {
+        return Err(format!(
+            "invalid interrupted create baseline: {state_before}"
+        ));
+    }
+    let missing_before = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_get",
+        json!({"item":ITEM,"revision":null}),
+    )
+    .expect_err("new signed-create target must not exist before the cut");
+    if !missing_before.contains("not_found") {
+        return Err(format!(
+            "missing create target returned wrong error: {missing_before}"
+        ));
+    }
+
+    let status_before = query_status(&fixture.service_name)
+        .map_err(|error| format!("query service before create crash cut: {error}"))?;
+    let service_pid_before_cut = status_before
+        .process_id
+        .ok_or("service status omitted PID before create crash cut")?;
+    let original_config = fs::read(&fixture.config_path)
+        .map_err(|error| format!("read config before create crash cut: {error}"))?;
+    let mut crash_config: Value = serde_json::from_slice(&original_config)
+        .map_err(|error| format!("parse config before create crash cut: {error}"))?;
+    crash_config["diagnostic_crash_after_ozmafs_item_head"] = json!({"owner":owner,"item":ITEM});
+    crash_config["service"]["recovery"]["actions"] = json!([
+        {"action":"restart","delay_millis":3600000}
+    ]);
+    let crash_config_bytes = serde_json::to_vec_pretty(&crash_config)
+        .map_err(|error| format!("serialize create crash config: {error}"))?;
+
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    fs::write(&fixture.config_path, &crash_config_bytes)
+        .map_err(|error| format!("write create crash config: {error}"))?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_at_cut = wait_running(
+        &fixture.service_name,
+        Some(service_pid_before_cut),
+        Duration::from_secs(45),
+    )?;
+    let transport_error = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload.clone())
+        .expect_err("test failpoint must terminate before create receipt commit");
+    if !is_peer_authorization_transport_denial(&transport_error) {
+        return Err(format!(
+            "interrupted signed create did not lose pipe response: {transport_error}"
+        ));
+    }
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    let state_after_crash = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    if state_after_crash != state_before {
+        return Err(format!("interrupted create changed durable state: before={state_before}; after={state_after_crash}"));
+    }
+
+    fs::write(&fixture.config_path, &original_config)
+        .map_err(|error| format!("restore config after create crash: {error}"))?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_after_recovery = wait_running(
+        &fixture.service_name,
+        Some(service_pid_at_cut),
+        Duration::from_secs(45),
+    )?;
+    let missing_after = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_get",
+        json!({"item":ITEM,"revision":null}),
+    )
+    .expect_err("rolled-back create must remain absent after service restart");
+    if !missing_after.contains("not_found") {
+        return Err(format!(
+            "rolled-back create returned wrong error: {missing_after}"
+        ));
+    }
+    let state_before_retry = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    if state_before_retry != state_before {
+        return Err(format!(
+            "restart changed create state before exact retry: {state_before_retry}"
+        ));
+    }
+    let retry = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload.clone())?;
+    expect_request_id(&retry, "ozma_fs_put", &payload)?;
+    expect_item_outcome(&retry)?;
+    let state_after_retry = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    let replay = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload.clone())?;
+    expect_request_id(&replay, "ozma_fs_put", &payload)?;
+    expect_item_outcome(&replay)?;
+    let state_after_replay = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    let created_item = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_get",
+        json!({"item":ITEM,"revision":null}),
+    )?;
+    if state_after_retry["item_head"]["revision"] != 1
+        || state_after_retry["revision_count"].as_u64()
+            != state_before["revision_count"].as_u64().map(|n| n + 1)
+        || state_after_retry["head_count"].as_u64()
+            != state_before["head_count"].as_u64().map(|n| n + 1)
+        || state_after_retry["receipt_count"].as_u64()
+            != state_before["receipt_count"].as_u64().map(|n| n + 1)
+        || state_after_retry["entry_count"] != state_before["entry_count"]
+        || state_after_retry["change_count"] != state_before["change_count"]
+        || state_after_retry["entry_rows_sha256"] != state_before["entry_rows_sha256"]
+        || state_after_retry["change_rows_sha256"] != state_before["change_rows_sha256"]
+        || !state_after_retry["request_receipt_present"]
+            .as_bool()
+            .unwrap_or(false)
+        || state_after_replay != state_after_retry
+        || retry != replay
+        || created_item["revision"] != 1
+        || created_item["bytes"] != json!(BYTES)
+    {
+        return Err(format!("signed create retry/replay was not atomic: before={state_before}; after={state_after_retry}; replay={state_after_replay}; retry={retry}; replay_response={replay}; item={created_item}"));
+    }
+    let mut cleanup_connection = Connection::open(database)
+        .map_err(|error| format!("open database to clean temporary created item: {error}"))?;
+    let cleanup = cleanup_connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| format!("begin temporary created item cleanup: {error}"))?;
+    cleanup
+        .execute(
+            "DELETE FROM receipts WHERE owner=?1 AND item=?2",
+            params![owner, ITEM],
+        )
+        .map_err(|error| format!("delete temporary created item receipt: {error}"))?;
+    cleanup
+        .execute(
+            "DELETE FROM heads WHERE owner=?1 AND item=?2",
+            params![owner, ITEM],
+        )
+        .map_err(|error| format!("delete temporary created item head: {error}"))?;
+    cleanup
+        .execute(
+            "DELETE FROM revisions WHERE owner=?1 AND item=?2",
+            params![owner, ITEM],
+        )
+        .map_err(|error| format!("delete temporary created item revisions: {error}"))?;
+    cleanup
+        .commit()
+        .map_err(|error| format!("commit temporary created item cleanup: {error}"))?;
+    let state_after_cleanup =
+        read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    if state_after_cleanup != state_before {
+        return Err(format!("temporary created item cleanup did not restore baseline: before={state_before}; after={state_after_cleanup}"));
+    }
+    Ok(json!({
+            "status":"passed",
+            "owner":owner,
+            "item":ITEM,
+            "cut_point":"item_put_after_head",
+            "request_id":request_id,
+            "payload":payload,
+            "payload_sha256":payload_sha256,
+            "crash_config_sha256":hex(&Sha256::digest(&crash_config_bytes)),
+            "transport_error":transport_error,
+            "missing_before":missing_before,
+            "missing_after_crash":missing_after,
+            "service_pid_before_cut":service_pid_before_cut,
+            "service_pid_at_cut":service_pid_at_cut,
+            "service_pid_after_recovery":service_pid_after_recovery,
+            "state_before":state_before,
+            "state_after_crash":state_after_crash,
+            "state_before_retry":state_before_retry,
+            "state_after_retry":state_after_retry,
+            "state_after_exact_replay":state_after_replay,
+        "state_after_cleanup":state_after_cleanup,
+            "retry":retry,
+            "replay":replay,
+            "created_item":created_item
     }))
 }
 

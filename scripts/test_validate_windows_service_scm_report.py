@@ -395,6 +395,38 @@ CASES["file_entry_interrupted_write_recovery"] = {
     "put_retry": {"request_id": _crash_request_id, "outcome": "committed", "revision": 4},
     "put_exact_replay": {"request_id": _crash_request_id, "outcome": "committed", "revision": 4},
 }
+_create_item = "scm-item-create-crash"
+_create_bytes = list(b"scm-item-create-crash")
+_create_payload = {"item": _create_item, "bytes": _create_bytes, "expected_revision": 0}
+_create_request_id = hashlib.sha256(json.dumps(["ozma_fs_put", _create_payload], separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+_create_payload_hash = hashlib.sha256(json.dumps(_create_payload, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+_create_before = {
+    "owner": FILE_ENTRY_OWNER, "item": _create_item, "integrity_check": "ok", "foreign_key_violations": 0,
+    "revision_count": 4, "revision_rows_sha256": "1" * 64, "head_count": 4, "head_rows_sha256": "2" * 64,
+    "receipt_count": 3, "receipt_rows_sha256": "3" * 64, "entry_count": 2, "entry_rows_sha256": "4" * 64,
+    "change_count": 2, "change_rows_sha256": "5" * 64, "item_head": None, "request_receipt_present": False,
+}
+_create_committed = {
+    **_create_before, "revision_count": 5, "revision_rows_sha256": "6" * 64, "head_count": 5,
+    "head_rows_sha256": "7" * 64, "receipt_count": 4, "receipt_rows_sha256": "8" * 64,
+    "item_head": {"revision": 1, "digest": hashlib.sha256(bytes(_create_bytes)).hexdigest(),
+                   "payload_sha256": hashlib.sha256(bytes(_create_bytes)).hexdigest(), "payload_bytes": len(_create_bytes)},
+    "request_receipt_present": True,
+}
+CASES["ozmafs_item_create_interrupted_write_recovery"] = {
+    "status": "passed", "owner": FILE_ENTRY_OWNER, "item": _create_item,
+    "cut_point": "item_put_after_head", "request_id": _create_request_id, "payload": _create_payload,
+    "payload_sha256": _create_payload_hash, "crash_config_sha256": "9" * 64,
+    "transport_error": "pipe disconnected after process termination", "missing_before": "not_found",
+    "missing_after_crash": "not_found", "service_pid_before_cut": 21, "service_pid_at_cut": 22,
+    "service_pid_after_recovery": 23, "state_before": _create_before,
+    "state_after_crash": deepcopy(_create_before), "state_before_retry": deepcopy(_create_before),
+    "state_after_retry": _create_committed, "state_after_exact_replay": deepcopy(_create_committed),
+    "state_after_cleanup": deepcopy(_create_before),
+    "retry": {"request_id": _create_request_id, "outcome": "committed", "revision": 1},
+    "replay": {"request_id": _create_request_id, "outcome": "committed", "revision": 1},
+    "created_item": {"revision": 1, "bytes": _create_bytes},
+}
 CASES["file_entry_cursor_authorization"] = {
     "status": "passed",
     "owner": FILE_ENTRY_OWNER,
@@ -1557,6 +1589,24 @@ class WindowsServiceReportTests(unittest.TestCase):
             with self.subTest(mutation=name):
                 value = report()
                 mutate(value["cases"]["file_entry_interrupted_write_recovery"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_ozmafs_item_create_interruption_rejects_weakened_evidence(self) -> None:
+        mutations = (
+            ("wrong_request", lambda c: c.__setitem__("request_id", "f" * 64)),
+            ("rollback", lambda c: c["state_after_crash"].__setitem__("head_count", 99)),
+            ("not_absent", lambda c: c.__setitem__("missing_after_crash", "accepted")),
+            ("no_head", lambda c: c["state_after_retry"].__setitem__("head_count", c["state_before"]["head_count"])),
+            ("extra_entry", lambda c: c["state_after_retry"].__setitem__("entry_count", c["state_before"]["entry_count"] + 1)),
+            ("unstable_replay", lambda c: c["replay"].__setitem__("revision", 2)),
+            ("cleanup", lambda c: c["state_after_cleanup"].__setitem__("head_count", 99)),
+            ("same_pid", lambda c: c.__setitem__("service_pid_after_recovery", c["service_pid_at_cut"])),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"]["ozmafs_item_create_interrupted_write_recovery"])
                 with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 

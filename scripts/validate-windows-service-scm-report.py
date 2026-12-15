@@ -23,6 +23,7 @@ REQUIRED_CASES = {
     "start_and_running",
     "pipe_settings_and_ozmafs_put",
     "file_entry_service_restart",
+    "ozmafs_item_create_interrupted_write_recovery",
     "file_entry_interrupted_write_recovery",
     "file_entry_cursor_authorization",
     "stale_peer_authorization",
@@ -760,6 +761,70 @@ def validate_file_entry_interrupted_write_recovery(value: Any) -> None:
             "snapshot sequences must reflect only a content revision")
     require(isinstance(retry_entries, list) and len(retry_entries) == 1 and retry_entries[0].get("path") == path and retry_entries[0].get("item") == item and retry_entries[0].get("item_revision") == revision,
             "snapshot must show the mapped entry at the committed revision")
+
+
+def validate_ozmafs_item_create_interrupted_write_recovery(value: Any) -> None:
+    def require(condition: bool, message: str) -> None:
+        if not condition:
+            raise ValueError(f"ozmafs_item_create_interrupted_write_recovery {message}")
+
+    owner = "windows-scm-integration-owner"
+    item = "scm-item-create-crash"
+    require(isinstance(value, dict) and value.get("status") == "passed", "must report passed")
+    require(value.get("owner") == owner and value.get("item") == item, "wrong owner or item")
+    require(value.get("cut_point") == "item_put_after_head", "wrong transaction cut point")
+    payload = value.get("payload")
+    require(payload == {"item": item, "bytes": list(b"scm-item-create-crash"), "expected_revision": 0},
+            "must retain the exact new-item Put payload")
+    expected_request = hashlib.sha256(json.dumps(["ozma_fs_put", payload], separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    expected_payload_digest = hashlib.sha256(json.dumps(payload, separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    require(value.get("request_id") == expected_request, "request ID does not bind the create payload")
+    require(value.get("payload_sha256") == expected_payload_digest and SHA256_RE.fullmatch(str(value.get("crash_config_sha256", ""))),
+            "payload or crash configuration digest is invalid")
+    require(isinstance(value.get("transport_error"), str) and value["transport_error"], "must record lost signed response")
+    require("not_found" in str(value.get("missing_before")) and "not_found" in str(value.get("missing_after_crash")),
+            "new item must be absent before the cut and after rollback")
+    pids = [value.get(key) for key in ("service_pid_before_cut", "service_pid_at_cut", "service_pid_after_recovery")]
+    require(all(type(pid) is int and pid > 0 for pid in pids) and len(set(pids)) == 3,
+            "must prove distinct service processes around crash and recovery")
+    before, crashed, before_retry, committed, replayed, cleaned = (
+        value.get(key) for key in ("state_before", "state_after_crash", "state_before_retry", "state_after_retry", "state_after_exact_replay", "state_after_cleanup")
+    )
+    require(all(isinstance(state, dict) for state in (before, crashed, before_retry, committed, replayed, cleaned)),
+            "must include all database snapshots")
+    required = {"owner", "item", "integrity_check", "foreign_key_violations", "revision_count", "revision_rows_sha256", "head_count", "head_rows_sha256", "receipt_count", "receipt_rows_sha256", "entry_count", "entry_rows_sha256", "change_count", "change_rows_sha256", "item_head", "request_receipt_present"}
+    for state in (before, crashed, before_retry, committed, replayed):
+        require(required <= state.keys() and state["owner"] == owner and state["item"] == item,
+                "database snapshot is incomplete or incorrectly scoped")
+        require(state["integrity_check"] == "ok" and state["foreign_key_violations"] == 0,
+                "database integrity evidence is invalid")
+        require(all(type(state[key]) is int and state[key] >= 0 for key in ("revision_count", "head_count", "receipt_count", "entry_count", "change_count")),
+                "database counts are invalid")
+        require(all(isinstance(state[key], str) and SHA256_RE.fullmatch(state[key]) for key in ("revision_rows_sha256", "head_rows_sha256", "receipt_rows_sha256", "entry_rows_sha256", "change_rows_sha256")),
+                "database row digests are invalid")
+    require(before["item_head"] is None and before["request_receipt_present"] is False
+            and crashed == before and before_retry == before,
+            "crash and restart must roll back the entire create transaction")
+    require(committed["request_receipt_present"] is True
+            and committed["revision_count"] == before["revision_count"] + 1
+            and committed["head_count"] == before["head_count"] + 1
+            and committed["receipt_count"] == before["receipt_count"] + 1,
+            "exact retry must create one revision, head, and receipt")
+    require(all(committed[key] == before[key] for key in ("entry_count", "change_count", "entry_rows_sha256", "change_rows_sha256")),
+            "item create must not mutate file-entry rows")
+    require(committed["item_head"] == {"revision": 1, "digest": hashlib.sha256(bytes(payload["bytes"])).hexdigest(),
+                                       "payload_sha256": hashlib.sha256(bytes(payload["bytes"])).hexdigest(),
+                                       "payload_bytes": len(payload["bytes"])},
+            "committed head does not match the created item")
+    require(replayed == committed, "exact replay must leave all durable state unchanged")
+    require(cleaned == before, "temporary created item cleanup must restore the baseline")
+    retry, replay = value.get("retry"), value.get("replay")
+    require(isinstance(retry, dict) and retry == replay and retry.get("outcome") == "committed"
+            and retry.get("revision") == 1 and retry.get("request_id") == expected_request,
+            "retry response must be stable and identify revision 1")
+    created = value.get("created_item")
+    require(isinstance(created, dict) and created.get("revision") == 1 and created.get("bytes") == payload["bytes"],
+            "signed Get must expose the committed created item")
 
 
 def validate_file_entry_cursor_authorization(value: Any, restart_case: Any = None) -> None:
@@ -2769,6 +2834,9 @@ def validate(report: Any) -> None:
     )
     validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
     validate_file_entry_service_restart(cases["file_entry_service_restart"])
+    validate_ozmafs_item_create_interrupted_write_recovery(
+        cases["ozmafs_item_create_interrupted_write_recovery"]
+    )
     validate_file_entry_interrupted_write_recovery(cases["file_entry_interrupted_write_recovery"])
     validate_file_entry_cursor_authorization(
         cases["file_entry_cursor_authorization"], cases["file_entry_service_restart"]

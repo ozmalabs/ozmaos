@@ -4205,3 +4205,17 @@ resolution, and the complete interrupted-reply/restart lifecycle remain open.
 OzmaOS reuses `ResourceLease`, `FenceCommand`, and `FenceAcknowledgement`, but
 has no generic exclusive lease handoff record; require old-owner fencing and a
 drain acknowledgement before delivering replacement authority.
+
+### 2C signed item-create interruption slice (2026-12-15)
+
+The installed Windows SCM lifecycle harness now adds an `ozma_fs_put` create
+case for a previously absent item. It terminates the service after the item
+head write but before receipt commit, verifies the item remains absent and all
+database rows/digests return to baseline after restart, retries the exact
+signed request once, confirms stable replay, then deletes the temporary item
+and receipt and verifies exact baseline restoration. The strict SCM report
+validator requires the new evidence and includes mutation tests. Locally,
+formatting, all 82 report-validator tests, and the Windows GNU SCM harness
+compile pass. Native Windows SCM execution for this change is pending CI; the
+existing content-update interruption remains independently covered. Keep 2C
+`in_progress` and qualification `none` until hosted native evidence is reviewed.
