@@ -8614,6 +8614,12 @@ fn run_ozmafs_logical_byte_capacity_case(
         "expected_revision":conflict_revision
     });
     let conflict_request_id = request_id_for("ozma_fs_put", &conflict_payload)?;
+    let before_conflict = read_scm_ozmafs_recovery_snapshot(
+        &database,
+        &signed_scope.owner,
+        &byte_item,
+        &conflict_request_id,
+    )?;
     let conflict_response =
         pipe_request(&fixture.pipe_name, "ozma_fs_put", conflict_payload.clone())?;
     if conflict_response["outcome"] != "conflict"
@@ -8622,8 +8628,10 @@ fn run_ozmafs_logical_byte_capacity_case(
             != after_commits["item_head"]["revision"]
     {
         return Err(format!(
-            "signed SCM stale-CAS conflict differed from captured head: response={conflict_response}, committed_responses={commit_responses:?}, captured_head={}",
-            after_commits["item_head"]
+            "signed SCM stale-CAS conflict differed from captured head: response={conflict_response}, committed_responses={commit_responses:?}, captured_head={}, before_conflict_head={}, prior_receipt_present={}",
+            after_commits["item_head"],
+            before_conflict["item_head"],
+            before_conflict["request_receipt_present"]
         ));
     }
     let after_conflict = read_ozmafs_logical_byte_capacity_state(
