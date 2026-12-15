@@ -810,6 +810,9 @@ def validate_ozmafs_item_create_interrupted_write_recovery(value: Any) -> None:
             and committed["head_count"] == before["head_count"] + 1
             and committed["receipt_count"] == before["receipt_count"] + 1,
             "exact retry must create one revision, head, and receipt")
+    require(all(committed[key] != before[key] for key in (
+        "revision_rows_sha256", "head_rows_sha256", "receipt_rows_sha256"
+    )), "revision, head, and receipt table digests must reflect the new rows")
     require(all(committed[key] == before[key] for key in ("entry_count", "change_count", "entry_rows_sha256", "change_rows_sha256")),
             "item create must not mutate file-entry rows")
     require(committed["item_head"] == {"revision": 1, "digest": hashlib.sha256(bytes(payload["bytes"])).hexdigest(),
