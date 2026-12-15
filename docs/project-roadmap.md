@@ -5270,6 +5270,26 @@ evidence from local-only to hosted Core/QEMU validation. It does not run the
 controller adapter or joined P2 acceptance, and does not close full 2C or
 overall project acceptance.
 
+**O1 trust-composition audit:** `CapabilityControlAuthorizer` is still only a
+trait contract. Its docs require binding Unix peer credentials to a trusted
+controller and resolving authority from trusted state, while
+`CapabilityControlHandler` requires effectful implementations to enforce both
+controller scope and provider grant. The development lifecycle context is
+constructible only through an internal verified-policy constructor, but there
+is no production resolver that parses the candidate ABI 1.1 identity and
+`context.provider_grant`, verifies the grant issuer/audience/bindings, and
+produces a handler context. The receipt wrapper is correctly downstream of
+authorization and cannot fill that gap; its opaque scope bytes are caller
+supplied. `main` still leaves `mesh_workloads` unset and has no O1 listener.
+No small production implementation is safe until the SDK candidate grant
+envelope and issuer verification/key provisioning are jointly settled. Next
+bounded slice: freeze the candidate typed provider-grant envelope and issuer
+trust interface, then implement verifier tests for missing, forged, misbound,
+expired, and wrong-effect grants before composing the resolver into the
+existing single mutable runtime owner. This is greenfield ABI work: old wire
+forms remain rejected, with no compatibility fallback. No source change is
+claimed by this audit.
+
 ### A6 portable-app publisher vector increment (2026-12-16)
 
 Added a real ML-DSA-65 v3 portable-app publisher vector at
