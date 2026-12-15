@@ -2415,6 +2415,9 @@ def validate_ozmafs_logical_byte_capacity(value: Any, dashboard_session: Any) ->
         or not valid_state(after_cleanup, item=item, receipt_present=False)
     ):
         raise ValueError("ozmafs_logical_byte_capacity contains an invalid state snapshot")
+    exact_head = exact.get("item_head")
+    if not isinstance(exact_head, dict) or type(exact_head.get("revision")) is not int or exact_head["revision"] <= 0:
+        raise ValueError("ozmafs_logical_byte_capacity must report the committed target head")
 
     first_commit, second_commit = commits
     first_payload = {
@@ -2425,7 +2428,7 @@ def validate_ozmafs_logical_byte_capacity(value: Any, dashboard_session: Any) ->
     second_payload = {
         "item": item,
         "bytes": list(bytes.fromhex(second_commit["payload_hex"])),
-        "expected_revision": second_commit["expected_revision"],
+        "expected_revision": None,
     }
     conflict_payload = {
         "item": item,
@@ -2440,7 +2443,9 @@ def validate_ozmafs_logical_byte_capacity(value: Any, dashboard_session: Any) ->
     }
     if (
         first_payload["expected_revision"] != 0
-        or second_payload["expected_revision"] != 1
+        or first_commit["expected_revision"] != 0
+        or second_commit["expected_revision"] != 1
+        or conflict_vector["expected_revision"] != 0
         or len(first_payload["bytes"]) != 3
         or len(second_payload["bytes"]) != 3
         or conflict_payload["expected_revision"] != 0
@@ -2455,12 +2460,23 @@ def validate_ozmafs_logical_byte_capacity(value: Any, dashboard_session: Any) ->
     commit_responses = value.get("commit_responses")
     if not isinstance(commit_requests, list) or len(commit_requests) != 2 or not isinstance(commit_responses, list) or len(commit_responses) != 2:
         raise ValueError("ozmafs_logical_byte_capacity must report two signed commits")
+    first_response = commit_responses[0]
+    if (
+        not isinstance(first_response, dict)
+        or first_response.keys() != {"request_id", "revision", "outcome"}
+        or type(first_response.get("revision")) is not int
+        or first_response["revision"] <= 0
+        or first_response.get("outcome") != "committed"
+    ):
+        raise ValueError("ozmafs_logical_byte_capacity first commit response is invalid")
+    second_payload["expected_revision"] = first_response["revision"]
     expected_commit_responses = []
     expected_ids = []
     for index, (candidate, payload) in enumerate(zip(commit_requests, expected_payloads)):
         request_id = _workload_request_id("ozma_fs_put", payload)
         expected_ids.append(request_id)
-        response = {"request_id": request_id, "revision": index + 1, "outcome": "committed"}
+        revision = first_response["revision"] if index == 0 else exact_head["revision"]
+        response = {"request_id": request_id, "revision": revision, "outcome": "committed"}
         expected_commit_responses.append(response)
         if not isinstance(candidate, dict) or candidate.keys() != {"payload", "request_id"} or candidate.get("payload") != payload or candidate.get("request_id") != request_id:
             raise ValueError("ozmafs_logical_byte_capacity commit inputs or derived request IDs do not match the vector")
@@ -2472,7 +2488,7 @@ def validate_ozmafs_logical_byte_capacity(value: Any, dashboard_session: Any) ->
     expected_conflict = {
         "request_id": conflict_id,
         "revision": None,
-        "outcome": {"conflict": {"current_revision": 2}},
+        "outcome": {"conflict": {"current_revision": exact_head["revision"]}},
     }
     if (
         not isinstance(conflict_request, dict)
@@ -2511,7 +2527,7 @@ def validate_ozmafs_logical_byte_capacity(value: Any, dashboard_session: Any) ->
         or exact["logical_charged_bytes_owner"] > expected_limit
         or exact["head_count"] != baseline["head_count"] + (1 if baseline["item_head"] is None else 0)
         or exact["item_head"] != {
-            "revision": 2,
+            "revision": commit_responses[1].get("revision") if isinstance(commit_responses[1], dict) else None,
             "digest": hashlib.sha256(bytes(second_payload["bytes"])).hexdigest(),
             "payload_sha256": hashlib.sha256(bytes(second_payload["bytes"])).hexdigest(),
             "payload_bytes": 3,

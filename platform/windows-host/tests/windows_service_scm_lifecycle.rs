@@ -8619,7 +8619,7 @@ fn run_ozmafs_logical_byte_capacity_case(
     if conflict_response["outcome"] != "conflict"
         || conflict_response["revision"].as_u64().is_some()
         || conflict_response["outcome"]["conflict"]["current_revision"]
-            != commit_responses[1]["revision"]
+            != after_commits["item_head"]["revision"]
     {
         return Err(format!(
             "signed SCM stale-CAS conflict differed from vector: {conflict_response}"
