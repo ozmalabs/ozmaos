@@ -1003,7 +1003,7 @@ impl SqliteItemStore {
             validate_id(request_id)?;
             Some((
                 request_id,
-                sqlite_file_entry_fingerprint("create", owner, &[&path, item], replace),
+                sqlite_file_entry_fingerprint("create", owner, &[path, item], replace),
             ))
         } else {
             None
@@ -1150,7 +1150,7 @@ impl SqliteItemStore {
             validate_id(request_id)?;
             Some((
                 request_id,
-                sqlite_file_entry_fingerprint("move", owner, &[&from, &to], replace),
+                sqlite_file_entry_fingerprint("move", owner, &[from, to], replace),
             ))
         } else {
             None

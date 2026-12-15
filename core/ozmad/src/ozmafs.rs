@@ -740,7 +740,7 @@ impl LocalItemStore {
         let path = canonical_entry_path(path)?;
         let request_fingerprint = if let Some(request_id) = request_id {
             validate_id(request_id, "request id")?;
-            let digest = file_entry_request_fingerprint("create", owner, &[&path, item], replace);
+            let digest = file_entry_request_fingerprint("create", owner, &[path, item], replace);
             if let Some(receipt) = self.file_entry_mutation_receipt(owner, request_id, &digest)? {
                 return Ok(receipt);
             }
@@ -868,7 +868,7 @@ impl LocalItemStore {
         let to = canonical_entry_path(to)?;
         let request_fingerprint = if let Some(request_id) = request_id {
             validate_id(request_id, "request id")?;
-            let digest = file_entry_request_fingerprint("move", owner, &[&from, &to], replace);
+            let digest = file_entry_request_fingerprint("move", owner, &[from, to], replace);
             if let Some(receipt) = self.file_entry_mutation_receipt(owner, request_id, &digest)? {
                 return Ok(receipt);
             }
