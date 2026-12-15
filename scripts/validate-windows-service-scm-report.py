@@ -701,10 +701,12 @@ def validate_file_entry_mutation_receipts(value: Any, restart_case: Any = None) 
     create_payload = {"item": "scm-entry-a", "path": "/scm/mutation-created", "replace": False}
     move_payload = {"from": "/scm/mutation-created", "to": "/scm/mutation-moved", "replace": False}
     create_id = hashlib.sha256(json.dumps(
-        ("ozma_fs_entry_create", create_payload), separators=(",", ":"), ensure_ascii=False
+        ("ozma_fs_entry_create", create_payload), separators=(",", ":"),
+        ensure_ascii=False, sort_keys=True,
     ).encode("utf-8")).hexdigest()
     move_id = hashlib.sha256(json.dumps(
-        ("ozma_fs_entry_move", move_payload), separators=(",", ":"), ensure_ascii=False
+        ("ozma_fs_entry_move", move_payload), separators=(",", ":"),
+        ensure_ascii=False, sort_keys=True,
     ).encode("utf-8")).hexdigest()
     require(value.get("create_payload") == create_payload and value.get("create_request_id") == create_id
             and value.get("move_payload") == move_payload and value.get("move_request_id") == move_id,
@@ -1511,7 +1513,7 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         "org.ozma.workload.submit", "org.ozma.workload.get", "org.ozma.workload.stop",
         "org.ozma.log.append", "org.ozma.log.read",
     ]
-    expected_admin_operations = [2, 3, 4, 5, 6, 7, 8, 14, 20, 21, 22, 35, 36, 37]
+    expected_admin_operations = [2, 3, 4, 5, 6, 7, 8, 14, 20, 21, 22, 35, 36, 37, 46, 47]
     if admin_identity.get("granted_capabilities") != expected_admin_capabilities or admin_identity.get("allowed_operations") != expected_admin_operations:
         raise ValueError("administrative session must retain the explicit SCM fixture grants separately")
     binding = value.get("catalog_entry_binding")

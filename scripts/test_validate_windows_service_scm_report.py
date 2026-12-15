@@ -96,7 +96,7 @@ CASES["dashboard_service_session"] = {
             "org.ozma.workload.submit", "org.ozma.workload.get", "org.ozma.workload.stop",
             "org.ozma.log.append", "org.ozma.log.read",
         ],
-        "allowed_operations": [2, 3, 4, 5, 6, 7, 8, 14, 20, 21, 22, 35, 36, 37],
+        "allowed_operations": [2, 3, 4, 5, 6, 7, 8, 14, 20, 21, 22, 35, 36, 37, 46, 47],
     },
     "app_instance": _dashboard_app_instance,
     "session": _dashboard_session,
@@ -352,10 +352,12 @@ CASES["file_entry_service_restart"] = {
 _mutation_create_payload = {"item": "scm-entry-a", "path": "/scm/mutation-created", "replace": False}
 _mutation_move_payload = {"from": "/scm/mutation-created", "to": "/scm/mutation-moved", "replace": False}
 _mutation_create_id = hashlib.sha256(json.dumps(
-    ("ozma_fs_entry_create", _mutation_create_payload), separators=(",", ":"), ensure_ascii=False
+    ("ozma_fs_entry_create", _mutation_create_payload), separators=(",", ":"),
+    ensure_ascii=False, sort_keys=True,
 ).encode("utf-8")).hexdigest()
 _mutation_move_id = hashlib.sha256(json.dumps(
-    ("ozma_fs_entry_move", _mutation_move_payload), separators=(",", ":"), ensure_ascii=False
+    ("ozma_fs_entry_move", _mutation_move_payload), separators=(",", ":"),
+    ensure_ascii=False, sort_keys=True,
 ).encode("utf-8")).hexdigest()
 _mutation_created = {"entry_id": 7, "path": "/scm/mutation-created", "item": "scm-entry-a", "item_revision": 8}
 _mutation_moved = {**_mutation_created, "path": "/scm/mutation-moved"}
