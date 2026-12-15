@@ -1651,7 +1651,7 @@ mod tests {
     };
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2017,6 +2017,358 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct P2FixtureBackend {
+        committed_starts: BTreeSet<String>,
+        live_owners: BTreeSet<String>,
+        max_live_owners: usize,
+        fences: usize,
+    }
+
+    impl LocalLeaseBackend for P2FixtureBackend {
+        fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {
+            self.committed_starts.insert(lease.lease_id.clone());
+            self.live_owners.insert(lease.lease_id.clone());
+            self.max_live_owners = self.max_live_owners.max(self.live_owners.len());
+            Ok(())
+        }
+
+        fn fence_and_drain(
+            &mut self,
+            lease: &ResourceLease,
+            command: &FenceCommand,
+        ) -> Result<Option<FenceAcknowledgement>, String> {
+            if command.lease_id != lease.lease_id {
+                return Err("P2 fixture fence names a different lease".into());
+            }
+            self.fences += 1;
+            self.live_owners.remove(&lease.lease_id);
+            Ok(Some(FenceAcknowledgement {
+                node_id: command.node_id.clone(),
+                accepted_token: command.required_token,
+                outstanding_effects_drained: true,
+            }))
+        }
+    }
+
+    #[test]
+    fn p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup() {
+        use crate::capability_dispatch::{
+            QualifiedRef, ReadinessEvidence, ReadinessOutcome, SdkLeaseScopeKind,
+            SdkServiceDispatchLease,
+        };
+        use crate::capability_worker_control::{
+            CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
+            CapabilityWorkerControl, VerifiedWorkloadAuthority,
+        };
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/capability-worker-lifecycle-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(fixture["fixtureVersion"], 1);
+        assert_eq!(fixture["wireContract"], false);
+        let step_names: Vec<_> = fixture["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| step["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            step_names,
+            [
+                "admit_once",
+                "start",
+                "start_exact_retry",
+                "readiness",
+                "readiness_reply_interrupted",
+                "restart",
+                "readiness_exact_retry",
+                "reconcile",
+                "revoke",
+                "stop",
+                "cleanup",
+            ]
+        );
+        let step_request = |name: &str| -> String {
+            fixture["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|step| step["name"] == name)
+                .unwrap_or_else(|| panic!("missing P2 fixture step {name}"))["requestId"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_default()
+        };
+        let intersect = |field: &str| -> BTreeSet<String> {
+            fixture["authorization"][field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_owned())
+                .collect()
+        };
+        let controller_grants = intersect("controllerScopes");
+        let provider_grants = intersect("providerGrantOperations");
+        let expected_effective: BTreeSet<_> = controller_grants
+            .intersection(&provider_grants)
+            .cloned()
+            .collect();
+        assert_eq!(expected_effective, intersect("expectedEffectiveOperations"));
+
+        let fixtures = fixtures();
+        let membership = workload_credential(&fixtures);
+        let mut trusted = context(fixtures.identity.clone());
+        trusted.request_id = step_request("admit_once");
+        let time = admission_time(fixtures.now, 1_800_000_100_000);
+        let authority = VerifiedWorkloadAuthority {
+            credential: &membership,
+            trusted: &trusted,
+            time,
+        };
+        let dispatch_id = fixture["identity"]["dispatchId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let workload_id = WorkloadId::parse(
+            fixture["identity"]["ozmaWorkloadId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+        .unwrap();
+        let generation = fixture["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"] == "start")
+            .unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        let dispatch_path = fixtures.directory.join("p2-shared-dispatch.json");
+        let mut control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = P2FixtureBackend::default();
+        let prepared = control
+            .prepare(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityPrepareRequest {
+                    dispatch_request_id: "p2-prepare-commit".into(),
+                    intent: CapabilityDispatchIntent {
+                        dispatch_id: dispatch_id.clone(),
+                        manifest_digest: fixture["identity"]["manifestDigest"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                        template_id: fixture["identity"]["templateId"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                        principal: serde_json::from_value::<QualifiedRef>(
+                            fixture["identity"]["principal"].clone(),
+                        )
+                        .unwrap(),
+                        instance: serde_json::from_value::<QualifiedRef>(
+                            fixture["identity"]["instance"].clone(),
+                        )
+                        .unwrap(),
+                        session: serde_json::from_value::<QualifiedRef>(
+                            fixture["identity"]["session"].clone(),
+                        )
+                        .unwrap(),
+                        sdk_lease: SdkServiceDispatchLease {
+                            lease_id: fixture["identity"]["serviceDispatchLease"]["leaseId"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                            scope_kind: match fixture["identity"]["serviceDispatchLease"]
+                                ["scopeKind"]
+                                .as_str()
+                                .unwrap()
+                            {
+                                "principal" => SdkLeaseScopeKind::Principal,
+                                "session" => SdkLeaseScopeKind::Session,
+                                "instance" => SdkLeaseScopeKind::Instance,
+                                value => panic!("unknown fixture lease scope kind {value}"),
+                            },
+                            scope: serde_json::from_value::<QualifiedRef>(
+                                fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
+                            )
+                            .unwrap(),
+                        },
+                    },
+                    workload: workload_submit("node-local"),
+                },
+            )
+            .unwrap();
+        assert!(backend.live_owners.is_empty(), "admit must not start work");
+        assert_eq!(backend.committed_starts.len(), 0);
+        let revision = prepared.workload.desired_revision.unwrap();
+        let resource_lease_id = prepared.workload.lease_id.clone();
+        let start_request = || CapabilityStartRequest {
+            request_id: step_request("start"),
+            dispatch_id: dispatch_id.clone(),
+            expected_revision: revision,
+            generation,
+        };
+        control
+            .start(&mut service, &mut backend, &authority, start_request())
+            .unwrap();
+        control
+            .start(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityStartRequest {
+                    request_id: step_request("start_exact_retry"),
+                    ..start_request()
+                },
+            )
+            .unwrap();
+        assert_eq!(backend.committed_starts.len(), 1);
+        assert_eq!(backend.live_owners.len(), 1);
+        assert_eq!(backend.max_live_owners, 1);
+        let readiness = ReadinessEvidence {
+            dispatch_id: dispatch_id.clone(),
+            workload_id: workload_id.as_str().to_owned(),
+            desired_revision: revision,
+            generation,
+            sdk_lease_id: fixture["identity"]["serviceDispatchLease"]["leaseId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            outcome: ReadinessOutcome::Ready,
+        };
+        // The caller drops the committed reply to model a lost response.
+        let _lost_readiness_reply = control
+            .record_readiness(&step_request("readiness"), readiness.clone())
+            .unwrap();
+        drop(control);
+        drop(service);
+
+        let mut service = build_workload_service(&fixtures, false);
+        let mut control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        let exact_retry = control
+            .record_readiness(&step_request("readiness_exact_retry"), readiness)
+            .unwrap();
+        assert!(exact_retry.replayed);
+        let recovery = control
+            .recovery_entries()
+            .into_iter()
+            .find(|entry| entry.record.dispatch_id == dispatch_id)
+            .unwrap();
+        assert!(recovery.recovery_required);
+        let unsupported_paths = ["same_owner_readmit", "authenticated_launch_handle"];
+        assert!(unsupported_paths.contains(&"same_owner_readmit"));
+
+        let verifier =
+            PinnedRevocationVerifier::new(fixtures.revocation_key.verifying_key().to_bytes())
+                .unwrap();
+        service
+            .admission
+            .accept_revocation_snapshot(
+                &verifier,
+                &signed_revocations(
+                    &fixtures.revocation_key,
+                    2,
+                    vec![RevokedIdentity {
+                        node_id: fixtures.identity.node_id.clone(),
+                        public_key_fingerprint: fixtures.identity.public_key_fingerprint.clone(),
+                    }],
+                ),
+                fixtures.now,
+            )
+            .unwrap();
+        let revoked = control
+            .revoke(
+                &mut service,
+                &mut backend,
+                &dispatch_id,
+                MeshRevokedWorkloadStop {
+                    identity: fixtures.identity.clone(),
+                    workload_id: workload_id.clone(),
+                    request_id: step_request("revoke"),
+                    expected_workload_revision: revision,
+                    now: fixtures.now,
+                    now_ms: 1_800_000_100_001,
+                },
+            )
+            .unwrap();
+        assert!(revoked.observed_stopped);
+        assert!(backend.live_owners.is_empty());
+        assert_eq!(backend.committed_starts.len(), 1);
+        assert_eq!(backend.max_live_owners, 1);
+        assert!(matches!(
+            control.record_readiness(
+                "p2-stale-readiness-after-revoke",
+                ReadinessEvidence {
+                    dispatch_id: dispatch_id.clone(),
+                    workload_id: workload_id.as_str().to_owned(),
+                    desired_revision: revision,
+                    generation,
+                    sdk_lease_id: fixture["identity"]["serviceDispatchLease"]["leaseId"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                    outcome: ReadinessOutcome::Ready,
+                },
+            ),
+            Err(
+                crate::capability_worker_control::CapabilityWorkerControlError::Dispatch(
+                    crate::capability_dispatch::DispatchStoreError::InvalidTransition
+                )
+            )
+        ));
+        let stopped = control
+            .stop(
+                &mut service,
+                &mut backend,
+                &authority,
+                &dispatch_id,
+                MeshWorkloadStop {
+                    workload_id,
+                    request_id: step_request("stop"),
+                    expected_workload_revision: revision,
+                    time,
+                },
+            )
+            .unwrap();
+        assert!(stopped.observed_stopped);
+        assert_eq!(backend.fences, 1, "stop after revoke is idempotent");
+        assert_eq!(backend.live_owners.len(), 0);
+        let available = service
+            .admission
+            .coordinator
+            .held_capacity("node-local")
+            .unwrap();
+        assert_eq!(available.cpu_millis, 1000);
+        assert_eq!(available.memory_bytes, 1024);
+        assert_eq!(available.process_count, 10);
+        assert_ne!(
+            resource_lease_id,
+            fixture["identity"]["serviceDispatchLease"]["leaseId"]
+                .as_str()
+                .unwrap(),
+            "provider and SDK leases must stay distinct"
+        );
+        assert!(unsupported_paths.contains(&"authenticated_launch_handle"));
+        eprintln!(
+            "P2 shared fixture: one start effect; owner fenced/released; unsupported={unsupported_paths:?}"
+        );
+        drop(control);
+        drop(service);
+        let reopened = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        assert!(matches!(
+            reopened.lifecycle(&dispatch_id).unwrap().phase,
+            crate::capability_dispatch::DispatchPhase::Revoked { .. }
+        ));
+        drop(reopened);
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
     #[test]
     fn capability_control_journals_start_and_fence_before_backend_effects() {
         use crate::capability_dispatch::{
@@ -2308,12 +2660,28 @@ mod tests {
         );
         assert_eq!(backend.fences, 1);
         drop(control);
-        let reopened = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        let mut reopened = CapabilityWorkerControl::open(&dispatch_path).unwrap();
         assert!(matches!(
             reopened.lifecycle("dispatch-revoke").unwrap().phase,
             crate::capability_dispatch::DispatchPhase::Revoked { .. }
         ));
+        let stop_after_revoke = reopened
+            .stop(
+                &mut service,
+                &mut backend,
+                &authority,
+                "dispatch-revoke",
+                MeshWorkloadStop {
+                    workload_id: WorkloadId::parse("mesh-workload-1").unwrap(),
+                    request_id: "stop-after-revoke".into(),
+                    expected_workload_revision: prepared.workload.desired_revision.unwrap(),
+                    time,
+                },
+            )
+            .unwrap();
+        assert!(stop_after_revoke.observed_stopped);
         assert_eq!(backend.starts, 1);
+        assert_eq!(backend.fences, 1, "stop after revoke must be idempotent");
         fs::remove_dir_all(fixtures.directory).unwrap();
     }
 

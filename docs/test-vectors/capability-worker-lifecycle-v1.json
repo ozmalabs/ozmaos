@@ -1,0 +1,121 @@
+{
+  "fixtureId": "ozma-capability-worker-lifecycle-v1",
+  "fixtureVersion": 1,
+  "classification": "development-conformance-candidate",
+  "purpose": "Shared P2 lifecycle sequence for the controller local adapter and Ozmad development backend.",
+  "wireContract": false,
+  "sdkEvidencePin": "549db9beb5949d2d99e502ddca838de88d7c43fd",
+  "identity": {
+    "principal": {
+      "mesh": "mesh-a",
+      "id": "user-1"
+    },
+    "instance": {
+      "mesh": "mesh-a",
+      "id": "instance-1"
+    },
+    "session": {
+      "mesh": "mesh-a",
+      "id": "session-1"
+    },
+    "dispatchId": "dispatch-p2-grid",
+    "manifestDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "templateId": "grid.read",
+    "serviceDispatchLease": {
+      "leaseId": "sdk-lease-p2-grid",
+      "scopeKind": "session",
+      "scope": {
+        "mesh": "mesh-a",
+        "id": "session-1"
+      }
+    },
+    "identityWireStatus": "development-only-qualified-reference; A44-QREF is still pending joint review",
+    "ozmaWorkloadId": "mesh-workload-1"
+  },
+  "authorization": {
+    "controllerScopes": [
+      "grid.read"
+    ],
+    "providerGrantOperations": [
+      "grid.read"
+    ],
+    "expectedEffectiveOperations": [
+      "grid.read"
+    ],
+    "grantStatus": "synthetic-test-authority; not a signed provider-grant vector"
+  },
+  "faultInjection": {
+    "step": "readiness_reply_interrupted",
+    "cut": "after_dispatch_journal_commit_before_reply",
+    "retry": "exact_same_request_id_and_content_after_reopen"
+  },
+  "steps": [
+    {
+      "name": "admit_once",
+      "requestId": "p2-admit-1"
+    },
+    {
+      "name": "start",
+      "requestId": "p2-start-1",
+      "generation": 7
+    },
+    {
+      "name": "start_exact_retry",
+      "requestId": "p2-start-1"
+    },
+    {
+      "name": "readiness",
+      "requestId": "p2-ready-1",
+      "generation": 7
+    },
+    {
+      "name": "readiness_reply_interrupted",
+      "requestId": "p2-ready-1"
+    },
+    {
+      "name": "restart",
+      "mode": "reopen_provider_and_controller_state"
+    },
+    {
+      "name": "readiness_exact_retry",
+      "requestId": "p2-ready-1"
+    },
+    {
+      "name": "reconcile",
+      "outcomes": [
+        "readmit_same_owner",
+        "fence_and_report_unavailable"
+      ]
+    },
+    {
+      "name": "revoke",
+      "requestId": "p2-revoke-1"
+    },
+    {
+      "name": "stop",
+      "requestId": "p2-stop-1"
+    },
+    {
+      "name": "cleanup",
+      "verify": [
+        "owner_gone",
+        "lease_released",
+        "no_live_handles"
+      ]
+    }
+  ],
+  "assertions": {
+    "maximumLiveOwners": 1,
+    "committedStartEffects": 1,
+    "effectiveOperationsMustBeSubsetOfBothGrantSets": true,
+    "staleWorkerHandleAcceptedAfterRevokeOrFence": false,
+    "serviceDispatchLeaseAndProviderResourceLeaseMustRemainDistinct": true,
+    "unsupportedPathsMustBeReported": true
+  },
+  "providerSpecificBindings": {
+    "ozmadResourceLeaseId": "reported-by-adapter",
+    "ozmadResourceFencingEpoch": "reported-by-adapter",
+    "controllerHostLeaseId": "reported-by-adapter",
+    "note": "Provider lease records are correlated in evidence and must not be substituted for the SDK service-dispatch lease."
+  }
+}

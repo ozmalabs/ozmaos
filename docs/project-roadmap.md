@@ -285,25 +285,26 @@ current authorization, and fencing token before linking desired state. This
 avoids taking a second reservation for one dispatch. The dispatch store also
 exposes a bounded deterministic recovery snapshot over all persisted dispatches
 with lifecycle state and a `recovery_required` marker; this is enumeration for
-reconciliation, not permission to restart or adopt. Neither primitive solves
-the remaining cross-store crash saga. `LocalLeaseCoordinator` now exposes its
+reconciliation, not permission to restart or adopt. These primitives do not
+solve the remaining cross-store crash saga. `LocalLeaseCoordinator` exposes its
 fence protocol in three durable/effect phases: `begin_fence` persists and
 returns the exact command, `fence_and_drain` performs the backend effect
 without releasing capacity, and `confirm_fence` releases capacity only after
 the exact drained acknowledgement. Its existing `stop` composes those phases.
-An O1 coordinator can now persist its own matching fence intent between
-`begin_fence` and `fence_and_drain`; the end-to-end coordinator is still open.
+`CapabilityWorkerControl` persists the matching dispatch fence intent between
+`begin_fence` and `fence_and_drain`, then records the exact drained
+acknowledgement before capacity release.
 
 The development-only `CapabilityWorkerControl` composition now consumes these
 stages in process. It prepares the dispatch against the exact reserved lease,
 records start intent before `start_prepared`, binds process observation to the
 recorded lease/revision/generation, and journals stop or revoke intent and the
 matching drained fence acknowledgement before capacity release. Three focused
-`capability_control_*` tests observe the dispatch journal inside
-backend callbacks: prepare has no start effect, an exact retry starts once,
+coordinator tests and one fixture-driven P2 test observe the dispatch journal
+inside backend callbacks: prepare has no start effect, an exact retry starts once,
 readiness is recorded, stop and revoke fence intents precede backend effects,
 and terminal stopped/revoked records survive dispatch-journal reopen. An
-an interrupted start persists `Uncertain` and blocks a second start after
+interrupted start persists `Uncertain` and blocks a second start after
 reopen. Recovery can now proceed by an authorized stop: if fence/drain is
 pending, both dispatch and resource journals reopen held, and only the exact
 original stop request can resume the same fence command; capacity is released
@@ -312,8 +313,17 @@ reconciliation path, not adoption/readmission. A terminal dispatch also rejects
 old readiness evidence, but no launch handle is minted, delivered, or
 authenticated yet. Authenticated broker transport, signed artifact and
 provider-grant resolution, launch-handle delivery, successful readmission,
-stale-handle rejection, and the full shared lifecycle fixture still need
-evidence.
+stale-handle rejection, and execution of the fixture by Kiro's host adapter
+still need evidence. The current OzmaOS-only fixture result is recorded in
+[`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
+The development P2 sequence is captured in
+[`capability-worker-lifecycle-v1.json`](test-vectors/capability-worker-lifecycle-v1.json)
+(SHA-256 `e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69`).
+It is a candidate shared fixture for Kiro's host adapter and Ozmad, not an SDK
+wire contract; it uses synthetic test grants and calls out the A44 identity
+proposal as pending. The live controller plan specified no fixture path or
+schema, so joint review of this candidate and its evidence output format is
+still needed.
 The module remains behind `cfg(test|qemu-smoke)` and production `main` does
 not install it; keep broker composition fail-closed. Kiro owns the controller
 `WorkloadBackend` adapter, while OzmaOS owns this versioned authenticated

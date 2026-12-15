@@ -389,7 +389,7 @@ impl CapabilityWorkerControl {
             self.dispatches
                 .lifecycle(dispatch_id)
                 .map(|value| value.phase),
-            Some(DispatchPhase::Stopped { .. })
+            Some(DispatchPhase::Stopped { .. } | DispatchPhase::Revoked { .. })
         ) {
             return terminal_stop_reply(service, &record.ozma_workload_id);
         }
