@@ -546,21 +546,21 @@ mod config_impl {
         #[cfg(not(feature = "scm-test-failpoints"))]
         #[test]
         fn default_service_config_rejects_scm_crash_failpoint_field() {
-            let config = config("").replace(
+            let crash_config = config("").replace(
                 "\"launches\":[]",
                 "\"launches\":[],\"diagnostic_crash_after_ozmafs_item_head\":{\"owner\":\"scm-owner\",\"item\":\"scm-entry-a\"}",
             );
-            let error = serde_json::from_str::<ServiceConfig>(&config)
+            let error = serde_json::from_str::<ServiceConfig>(&crash_config)
                 .expect_err("default service builds must reject test-only crash fields");
             assert!(error
                 .to_string()
                 .contains("diagnostic_crash_after_ozmafs_item_head"));
 
-            let config = config("").replace(
+            let quota_config = config("").replace(
                 "\"launches\":[]",
                 "\"launches\":[],\"diagnostic_ozmafs_logical_payload_limit_bytes\":12",
             );
-            let error = serde_json::from_str::<ServiceConfig>(&config)
+            let error = serde_json::from_str::<ServiceConfig>(&quota_config)
                 .expect_err("normal service builds must reject test-only quota fields");
             assert!(error
                 .to_string()

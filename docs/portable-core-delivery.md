@@ -2157,15 +2157,16 @@ The report records 36 cases/57 stages, `failure=null`, `cleanup=passed`, and
 content-update interruption cases. This is full-workflow development evidence
 for that commit, not 2C qualification.
 
-Run `49427274718` on `eed1dff8e3579aafb6442456eaa1940b37f0c1cd` is still in
-progress in Core QEMU, while all other jobs have completed successfully. Its
-native Windows job passed the SCM lifecycle and report validation on Windows
-Server 2025 Datacenter build 26100. The report SHA-256 is
+Run `49427274718` on `eed1dff8e3579aafb6442456eaa1940b37f0c1cd` completed
+successfully across all six jobs, including Core QEMU and native Windows SCM
+lifecycle/report validation on Windows Server 2025 Datacenter build 26100.
+The SCM report SHA-256 is
 `491ea4cd64daa42d80cc42050c255ca59736cd1e0f2cda208418bc0c6c48d30e`; artifact
 digest is
 `sha256:5b8253b47ed77d9c4ec51aae43cbff8f1e40d4d25309ff7aabdb1bb4b583648b`.
 It records 36 cases/57 stages, `failure=null`, `cleanup=passed`, and
-`qualification=none`. The full-workflow result remains pending.
+`qualification=none`. This is full-workflow development evidence for that
+commit, not 2C qualification.
 
 The next local SCM increment adds the existing 12-byte logical payload vector
 to signed `OzmaFsPut`: two commits reach the configured logical ceiling, exact
