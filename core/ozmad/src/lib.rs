@@ -22,6 +22,8 @@ pub mod capability_control_lifecycle;
 #[cfg(any(test, feature = "qemu-smoke"))]
 pub mod capability_control_observe;
 pub mod capability_control_protocol;
+#[cfg(all(unix, any(test, feature = "qemu-smoke")))]
+pub mod capability_control_receipts;
 pub mod capability_dispatch;
 #[cfg(any(test, feature = "qemu-smoke"))]
 pub mod capability_launch;

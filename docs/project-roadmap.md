@@ -58,12 +58,16 @@ follow from this review.
 
 ## Delivery priority and scope freeze (2026-12-12)
 
-The full OzmaOS completion objective remains active. To close gates reliably,
-keep active implementation work on **2C native Windows Core services**. The
+The full OzmaOS completion objective remains active. Keep **2C native Windows
+Core services** as the primary implementation lane. The December 16 controller
+handoff also reactivates the bounded O1/P2 cross-tree integration lane; it is
+separate development work and does not displace 2C or qualify the runtime. The
 hosted guest-tested 2B development gate passed in run `48875592364`; its
-production trust and kernel-path qualification remain open. Run `scripts/preflight.sh` before each
-push and the full `scripts/check.sh` before declaring a gate passed. All other
-unfinished ledger entries are `ready` or `blocked`, not active work.
+production trust and kernel-path qualification remain open. Provisional kernel
+and image inputs remain acceptable for transitive development gates. Run
+`scripts/preflight.sh` before each push and the full `scripts/check.sh` before
+declaring a gate passed. The ledger is authoritative for queued and explicitly
+reactivated work.
 
 ### PQC alignment steering (2026-12-15)
 
@@ -4754,6 +4758,17 @@ there is no generic SDK lease delivery or hot-swap handoff record. For the
 OzmaOS target, ozmad must own spawn, restart, containment, adoption and launch
 delivery; controller integration should observe and use host fence-generation
 and readmit hooks.
+
+An opt-in cgroup-v2 QEMU run now passes the shared P2 lifecycle vector through
+OzmaOS `NativeProcessBackend` and the authenticated worker channel. The closed
+development report records hard cgroup containment, one live owner and start
+effect, authenticated readiness replay, unsupported same-owner readmission
+with no replacement, one fence, late-readiness denial, and cleanup; report
+SHA-256 `3fc91ec54f093398b69c51fb46c9993d866ecb33facb4e8baa82ddbe20c377e6`.
+This does not call Kiro's controller adapter or a production O1 endpoint and
+does not establish Ozmad restart adoption. The detailed report, fixture digest
+and remaining limitations are in
+[`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
 
 **A4 field map:** joint review remains pending in SDK worktree
 `/applications/data/projects/ozma-wt/sdk-a44`, branch

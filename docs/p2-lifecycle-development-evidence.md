@@ -31,6 +31,28 @@ provider grants, durable outer O1 request receipts, successful same-owner
 readmission after an Ozmad restart, or hard process-tree containment. Keep the
 joined P2 gate open and preserve those gaps in its result.
 
+## Internal O1 receipt journal scaffold (2026-12-16)
+
+The Unix cfg(test/qemu-smoke)-only
+[`capability_control_receipts.rs`](../core/ozmad/src/capability_control_receipts.rs)
+adds a low-level single-writer journal, not endpoint composition. A future
+trusted authorizer supplies opaque scope bytes; the journal stores only their
+domain-separated digest and keys receipts by that scope digest plus request ID.
+It hashes the complete serialized request bytes. A fresh call returns an
+execute token only after Pending is atomically written and synchronized. An
+exact completed request replays the saved serialized response; a changed body
+under the same scope and request ID conflicts. Reopening a Pending request
+returns Unresolved and never invokes a handler or re-executes an effect.
+
+`cargo test -p ozmad capability_control_receipts::tests -- --nocapture` passes
+six focused cases cover terminal replay after reopen, changed-body conflict,
+unresolved Pending after reopen, isolation between opaque scopes, single-writer
+lock enforcement, and an explicit caller reconciliation that completes a
+reopened Pending token before exact retry replay. This scaffold does not
+authenticate those scopes, call a handler, perform reconciliation, wire a
+listener, or establish production durability or recovery policy. Do not count
+it as the O1 outer receipt gate or joined P2.
+
 - Shared candidate fixture: `docs/test-vectors/capability-worker-lifecycle-v1.json`
 - Fixture SHA-256: `e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69`
 - OzmaOS test: `cargo test -p ozmad p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup -- --nocapture`
@@ -91,23 +113,30 @@ channel, and the shared fixture above. The candidate kernel was
 `/tmp/ozmaos-3b-explicit-algorithm-policy-20261215/inputs/provisional-vmlinuz`
 (SHA-256 `83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd`).
 The existing cgroup-v2, native-backend, and trusted-launcher checks passed in
-the guest. P2 reached `prepare=committed,spawned=0`, then did not reach worker
-readiness. A diagnostic rerun used a separate directory owned by the allocated
-workload UID. The `--p2-worker` main marker and worker-entrypoint marker were
-both written; the worker then reported `Broken pipe (os error 32)` during its
-channel exchange, and the backend observed `ProcessExited`. The earlier
-root-owned, mode-0711 marker directory was not writable by the worker, so that
-attempt's missing marker was inconclusive. The guest run failed and emitted
-no closed boot report. Do not count this as P2 QEMU evidence or a joined
-controller gate pass.
+the guest. Stage-specific breadcrumbs localized earlier failures to
+single-writer dispatch journal ownership: the worker channel handler tried to
+open the journal before the controller released it, then retained its handle
+while waiting for revoke, and the stale-readiness check reopened it before
+dropping the controller handle. The probe now signals controller-handle
+release before readiness handling, drops the handler handle after committing
+readiness, and releases the controller handle before reopening for the late
+readiness denial check. These are probe lifecycle fixes; they do not weaken
+peer authentication, launch-handle checks, or cgroup enforcement.
 
-The failed attempts exposed and fixed an empty-revocation-journal setup bug,
-a report-file read race, readiness sampling before process startup, and the
-worker socket's parent-directory permissions. The current blocker is the
-worker channel closing during the hello exchange before readiness is recorded.
-The validator's five focused unit cases pass, and the
-QEMU smoke target compiles with `qemu-smoke`; neither substitutes for a guest
-pass.
+The final opt-in run passed with command
+`OZMA_QEMU_BOOT_SECONDS=90 scripts/qemu-cgroup-v2-smoke.sh --p2 /tmp/ozmaos-3b-explicit-algorithm-policy-20261215/inputs/provisional-vmlinuz /tmp/ozmaos-p2-cgroup-qemu-verified`.
+Its closed development report is
+`/tmp/ozmaos-p2-cgroup-qemu-verified/boot-report.json`, SHA-256
+`3fc91ec54f093398b69c51fb46c9993d866ecb33facb4e8baa82ddbe20c377e6`; guest
+log SHA-256 is
+`3bfd5b51f0aeaf8626d8cf940a33c6c2a2f54c3f4c57c44407a2575fe4c1b3ae`.
+The shared fixture digest is
+`e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69`. The
+report records hard cgroup process-tree containment, one live owner and one
+start effect, authenticated readiness with exact interrupted-reply replay,
+no replacement after unsupported same-owner readmission, one fence, denied
+late readiness, zero active sessions, and cgroup removal after cleanup.
+Qualification remains `none`.
 
 O1 remains a cross-tree blocker: the controller `ozma-capability` workload
 trait has no Ozmad-backed implementation in the reviewed P1 tree. This guest
@@ -115,4 +144,6 @@ probe exercises the OzmaOS native backend directly and does not call the
 controller's local adapter or an O1 backend. Preserve separate P2 gates for
 controller adapter composition, production provider-grant authentication,
 same-owner Ozmad restart adoption, and hard containment outside this
-development cgroup guest.
+development cgroup guest. This QEMU result still does not run Kiro's local
+adapter or a production O1 endpoint and does not prove Ozmad process restart
+adoption.

@@ -382,6 +382,8 @@ impl LocalLeaseBackend for NativeLeaseAdapter {
 
 struct ReadinessHandler {
     dispatch_path: PathBuf,
+    debug_directory: PathBuf,
+    control_closed_rx: Mutex<mpsc::Receiver<()>>,
     request_id: String,
     expected_revision: u64,
     expected_uid: u32,
@@ -399,10 +401,42 @@ impl CapabilityWorkerChannelHandler for ReadinessHandler {
         registry: Arc<Mutex<CapabilityLaunchRegistry>>,
         shutdown: Arc<AtomicBool>,
     ) {
+        if let Err(error) = self
+            .control_closed_rx
+            .lock()
+            .map_err(|_| io::Error::other("control-close signal lock poisoned"))
+            .and_then(|receiver| {
+                receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("control-close signal: {error}"),
+                        )
+                    })
+            })
+        {
+            let _ = fs::write(
+                self.debug_directory.join("server-error"),
+                format!("wait_control_close: {error}"),
+            );
+            return;
+        }
+        let _ = fs::write(self.debug_directory.join("server-stage"), "handler_open");
         let mut control = match CapabilityWorkerControl::open(&self.dispatch_path) {
             Ok(value) => value,
-            Err(_) => return,
+            Err(error) => {
+                let _ = fs::write(
+                    self.debug_directory.join("server-error"),
+                    format!("handler_open: {error}"),
+                );
+                return;
+            }
         };
+        let _ = fs::write(
+            self.debug_directory.join("server-stage"),
+            "readiness_receive",
+        );
         let result = capability_worker_channel::receive_and_record_readiness(
             stream,
             Duration::from_secs(5),
@@ -412,9 +446,29 @@ impl CapabilityWorkerChannelHandler for ReadinessHandler {
             &self.request_id,
             &mut control,
         );
-        let Ok((peer, mutation)) = result else { return };
-        let Ok(process_status) = read_frame(stream) else {
-            return;
+        let (peer, mutation) = match result {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = fs::write(
+                    self.debug_directory.join("server-error"),
+                    format!("readiness_receive: {error}"),
+                );
+                return;
+            }
+        };
+        let _ = fs::write(
+            self.debug_directory.join("server-stage"),
+            "process_status_read",
+        );
+        let process_status = match read_frame(stream) {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = fs::write(
+                    self.debug_directory.join("server-error"),
+                    format!("process_status_read: {error}"),
+                );
+                return;
+            }
         };
         let cgroup = process_status["cgroup"].as_str().unwrap_or_default();
         let status_is_valid = process_status["uid"].as_u64() == Some(self.expected_uid as u64)
@@ -423,6 +477,10 @@ impl CapabilityWorkerChannelHandler for ReadinessHandler {
             && process_status["cap_eff"].as_str() == Some("0000000000000000")
             && process_status["cap_prm"].as_str() == Some("0000000000000000")
             && cgroup.rsplit('/').next() == Some(self.expected_cgroup_leaf.as_str());
+        // The journal lock is needed only through the durable readiness
+        // mutation. Release it before waiting for revoke so controller-side
+        // observation and replay can reopen the dispatch store concurrently.
+        drop(control);
         if self
             .result_tx
             .send((peer.pid, mutation.replayed, status_is_valid))
@@ -430,6 +488,7 @@ impl CapabilityWorkerChannelHandler for ReadinessHandler {
         {
             return;
         }
+        let _ = fs::write(self.debug_directory.join("server-stage"), "ready_reported");
         while !shutdown.load(Ordering::Acquire)
             && !self.closed.load(Ordering::Acquire)
             && registry
@@ -448,6 +507,7 @@ pub fn worker_entrypoint() -> io::Result<()> {
     }
     let result = worker_entrypoint_inner();
     if let Err(error) = &result {
+        eprintln!("p2-cgroup-worker-error={error}");
         if let Ok(directory) = std::env::var("P2_WORKER_DEBUG_DIR") {
             let _ = fs::write(
                 Path::new(&directory).join("worker-error"),
@@ -459,23 +519,30 @@ pub fn worker_entrypoint() -> io::Result<()> {
 }
 
 fn worker_entrypoint_inner() -> io::Result<()> {
+    worker_stage("read_launch_environment");
     let socket = std::env::var(crate::workload::LaunchSecret::SOCKET_ENV)
         .map_err(|_| invalid("launch socket env"))?;
     let handle = std::env::var(crate::workload::LaunchSecret::HANDLE_ENV)
         .map_err(|_| invalid("launch handle env"))?;
     let evidence = std::env::var("P2_WORKER_READINESS").map_err(|_| invalid("readiness env"))?;
-    let mut stream = UnixStream::connect(socket)?;
+    worker_stage("connect");
+    let mut stream = UnixStream::connect(socket).map_err(|error| stage_error("connect", error))?;
+    worker_stage("hello_write");
     write_frame(
         &mut stream,
         &json!({"schema_version":1,"launch_handle":handle}),
-    )?;
-    let response = read_frame(&mut stream)?;
+    )
+    .map_err(|error| stage_error("hello_write", error))?;
+    worker_stage("hello_reply_read");
+    let response =
+        read_frame(&mut stream).map_err(|error| stage_error("hello_reply_read", error))?;
     if response["accepted"] != true {
         return Err(invalid("worker hello rejected"));
     }
     let evidence: serde_json::Value =
         serde_json::from_str(&evidence).map_err(|_| invalid("readiness JSON"))?;
-    write_frame(&mut stream, &evidence)?;
+    worker_stage("readiness_write");
+    write_frame(&mut stream, &evidence).map_err(|error| stage_error("readiness_write", error))?;
     let status = fs::read_to_string("/proc/self/status")?;
     let no_new_privs = status_field(&status, "NoNewPrivs:")?
         .parse::<u64>()
@@ -491,9 +558,16 @@ fn worker_entrypoint_inner() -> io::Result<()> {
         "cap_prm": cap_prm,
         "cgroup": cgroup.trim(),
     });
-    write_frame(&mut stream, &process_status)?;
+    worker_stage("process_status_write");
+    write_frame(&mut stream, &process_status)
+        .map_err(|error| stage_error("process_status_write", error))?;
+    worker_stage("wait_for_revoke_close");
     let mut byte = [0; 1];
-    if stream.read(&mut byte)? != 0 {
+    if stream
+        .read(&mut byte)
+        .map_err(|error| stage_error("wait_for_revoke_close", error))?
+        != 0
+    {
         return Err(invalid("worker session did not close after revoke"));
     }
     Ok(())
@@ -504,8 +578,22 @@ fn write_frame(stream: &mut UnixStream, value: &serde_json::Value) -> io::Result
     if body.is_empty() || body.len() > 4096 {
         return Err(invalid("worker frame bounds"));
     }
-    stream.write_all(&(body.len() as u32).to_be_bytes())?;
-    stream.write_all(&body)
+    stream
+        .write_all(&(body.len() as u32).to_be_bytes())
+        .map_err(|error| stage_error("frame_length_write", error))?;
+    stream
+        .write_all(&body)
+        .map_err(|error| stage_error("frame_body_write", error))
+}
+
+fn stage_error(stage: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{stage}: {error}"))
+}
+
+fn worker_stage(stage: &str) {
+    if let Ok(directory) = std::env::var("P2_WORKER_DEBUG_DIR") {
+        let _ = fs::write(Path::new(&directory).join("worker-stage"), stage);
+    }
 }
 
 fn read_frame(stream: &mut UnixStream) -> io::Result<serde_json::Value> {
@@ -773,8 +861,11 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     let worker_closed = Arc::clone(&closed);
     let dispatch_path = directory.join("dispatch.json");
     let (readiness_tx, readiness_rx) = mpsc::channel();
+    let (control_closed_tx, control_closed_rx) = mpsc::channel();
     let readiness_handler = Arc::new(ReadinessHandler {
         dispatch_path: dispatch_path.clone(),
+        debug_directory: debug_directory.clone(),
+        control_closed_rx: Mutex::new(control_closed_rx),
         request_id: fixture_request(&fixture, "readiness"),
         expected_revision: 1,
         expected_uid: workload_identity.uid,
@@ -908,6 +999,10 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     }
     // Wait until the authenticated worker has delivered readiness before
     // sampling cgroup.events; process creation is asynchronous to start().
+    drop(control);
+    control_closed_tx
+        .send(())
+        .map_err(|_| invalid("readiness handler closed before dispatch journal release"))?;
     let ready = readiness_rx
         .recv_timeout(Duration::from_secs(8))
         .map_err(|error| {
@@ -915,14 +1010,21 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
             let worker_started = debug_directory.join("worker-started").exists();
             let worker_error = fs::read_to_string(debug_directory.join("worker-error"))
                 .unwrap_or_else(|_| "no worker error breadcrumb".into());
+            let worker_stage = fs::read_to_string(debug_directory.join("worker-stage"))
+                .unwrap_or_else(|_| "no worker stage breadcrumb".into());
+            let server_stage = fs::read_to_string(debug_directory.join("server-stage"))
+                .unwrap_or_else(|_| "no server stage breadcrumb".into());
+            let server_error = fs::read_to_string(debug_directory.join("server-error"))
+                .unwrap_or_else(|_| "no server error breadcrumb".into());
             let observation = native
                 .lock()
                 .ok()
                 .and_then(|mut backend| backend.inspect(&workload_id).ok());
             io::Error::other(format!(
-                "{error}; process={observation:?}; worker_main={worker_main}; worker_started={worker_started}; worker={worker_error}"
+                "{error}; process={observation:?}; worker_main={worker_main}; worker_started={worker_started}; worker_stage={worker_stage}; worker={worker_error}; server_stage={server_stage}; server={server_error}"
             ))
         })?;
+    let control = CapabilityWorkerControl::open(&dispatch_path).map_err(io::Error::other)?;
     if ready.0 == 0 || !ready.2 {
         return Err(invalid("worker peer identity/privilege report mismatch"));
     }
@@ -1039,6 +1141,9 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     if cgroup_path.exists() {
         return Err(invalid("workload cgroup remains after cleanup"));
     }
+    // The dispatch store is single-writer. Reopen it for the late-readiness
+    // denial only after releasing the controller's current handle.
+    drop(control);
     let mut late_control =
         CapabilityWorkerControl::open(&dispatch_path).map_err(io::Error::other)?;
     let late = late_control.record_readiness("p2-qemu-late-readiness", readiness);
@@ -1061,7 +1166,6 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         .join()
         .map_err(|_| invalid("worker listener panicked"))??;
     drop(late_control);
-    drop(control);
     drop(service);
     drop(backend);
     drop(native);
