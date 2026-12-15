@@ -8349,7 +8349,7 @@ fn read_ozmafs_logical_byte_capacity_state(
 fn remove_ozmafs_logical_byte_capacity_rows(
     database: &Path,
     owner: &str,
-    overflow_item: &str,
+    item: &str,
     requests: &[String],
 ) -> Result<Value, String> {
     let mut connection = Connection::open(database)
@@ -8362,14 +8362,14 @@ fn remove_ozmafs_logical_byte_capacity_rows(
         .map_err(|error| format!("begin OzmaFS byte-cap cleanup: {error}"))?;
     let heads_removed = transaction
         .execute(
-            "DELETE FROM heads WHERE owner=?1 AND item IN (?2,?3)",
-            params![owner, SCM_OZMAFS_BYTE_CAP_ITEM, overflow_item],
+            "DELETE FROM heads WHERE owner=?1 AND item=?2",
+            params![owner, item],
         )
         .map_err(|error| format!("remove byte-cap fixture heads: {error}"))?;
     let revisions_removed = transaction
         .execute(
-            "DELETE FROM revisions WHERE owner=?1 AND item IN (?2,?3)",
-            params![owner, SCM_OZMAFS_BYTE_CAP_ITEM, overflow_item],
+            "DELETE FROM revisions WHERE owner=?1 AND item=?2",
+            params![owner, item],
         )
         .map_err(|error| format!("remove byte-cap fixture revisions: {error}"))?;
     let mut receipts_removed = 0usize;
@@ -8400,6 +8400,10 @@ fn run_ozmafs_logical_byte_capacity_case(
     fixture: &mut Fixture,
     signed_scope: &AppSessionContext,
 ) -> Result<Value, String> {
+    let byte_item = format!(
+        "{SCM_OZMAFS_BYTE_CAP_ITEM}-{}",
+        fixture.service_name.to_string_lossy()
+    );
     let original_config_bytes = fs::read(&fixture.config_path)
         .map_err(|error| format!("read original service config for byte-cap fixture: {error}"))?;
     let original_config: Value = serde_json::from_slice(&original_config_bytes)
@@ -8427,7 +8431,7 @@ fn run_ozmafs_logical_byte_capacity_case(
     }
     let database = fixture.root.join("state/ozmafs.sqlite");
     let first_payload = json!({
-        "item":SCM_OZMAFS_BYTE_CAP_ITEM,
+        "item":byte_item,
         "bytes":[97,98,99],
         "expected_revision":0
     });
@@ -8435,9 +8439,14 @@ fn run_ozmafs_logical_byte_capacity_case(
     let baseline = read_ozmafs_logical_byte_capacity_state(
         &database,
         &signed_scope.owner,
-        SCM_OZMAFS_BYTE_CAP_ITEM,
+        &byte_item,
         &first_request_id,
     )?;
+    if !baseline["item_head"].is_null() || baseline["request_receipt_present"] != false {
+        return Err(format!(
+            "unique SCM byte-capacity item unexpectedly exists before the case: {baseline}"
+        ));
+    }
     let base_revision = baseline["item_head"]["revision"].as_u64().unwrap_or(0);
     let baseline_charge = baseline["logical_charged_bytes"]
         .as_u64()
@@ -8487,6 +8496,7 @@ fn run_ozmafs_logical_byte_capacity_case(
     };
     let mut commit_requests = Vec::new();
     let mut commit_responses = Vec::new();
+    let mut next_expected_revision = base_revision;
     for commit in vector["commits"]
         .as_array()
         .ok_or("shared byte-capacity commits must be an array")?
@@ -8494,13 +8504,15 @@ fn run_ozmafs_logical_byte_capacity_case(
         let vector_revision = commit["expected_revision"]
             .as_u64()
             .ok_or("commit omitted expected revision")?;
-        let expected_revision = base_revision
-            .checked_add(vector_revision)
-            .ok_or("SCM byte-capacity expected revision overflowed")?;
+        if vector_revision != commit_requests.len() as u64 {
+            return Err(
+                "shared byte-capacity vector commit revisions are not sequential from zero".into(),
+            );
+        }
         let payload = json!({
-            "item":SCM_OZMAFS_BYTE_CAP_ITEM,
+            "item":byte_item,
             "bytes":decode(commit["payload_hex"].as_str().ok_or("commit omitted payload hex")?)?,
-            "expected_revision":expected_revision
+            "expected_revision":next_expected_revision
         });
         let request_id = request_id_for("ozma_fs_put", &payload)?;
         let response = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload.clone())?;
@@ -8509,13 +8521,16 @@ fn run_ozmafs_logical_byte_capacity_case(
                 "signed SCM byte-capacity commit failed: {response}"
             ));
         }
+        next_expected_revision = response["revision"]
+            .as_u64()
+            .ok_or("committed SCM byte-capacity response omitted revision")?;
         commit_requests.push(json!({"payload":payload,"request_id":request_id}));
         commit_responses.push(response);
     }
     let after_commits = read_ozmafs_logical_byte_capacity_state(
         &database,
         &signed_scope.owner,
-        SCM_OZMAFS_BYTE_CAP_ITEM,
+        &byte_item,
         &first_request_id,
     )?;
     if after_commits["logical_charged_bytes"] != logical_limit
@@ -8550,7 +8565,7 @@ fn run_ozmafs_logical_byte_capacity_case(
     let after_committed_replay = read_ozmafs_logical_byte_capacity_state(
         &database,
         &signed_scope.owner,
-        SCM_OZMAFS_BYTE_CAP_ITEM,
+        &byte_item,
         commit_requests[1]["request_id"]
             .as_str()
             .ok_or("second commit omitted its request ID")?,
@@ -8571,7 +8586,7 @@ fn run_ozmafs_logical_byte_capacity_case(
         )
         .ok_or("SCM byte-capacity conflict revision overflowed")?;
     let conflict_payload = json!({
-        "item":SCM_OZMAFS_BYTE_CAP_ITEM,
+        "item":byte_item,
         "bytes":decode(conflict_vector["payload_hex"].as_str().ok_or("conflict omitted payload hex")?)?,
         "expected_revision":conflict_revision
     });
@@ -8590,7 +8605,7 @@ fn run_ozmafs_logical_byte_capacity_case(
     let after_conflict = read_ozmafs_logical_byte_capacity_state(
         &database,
         &signed_scope.owner,
-        SCM_OZMAFS_BYTE_CAP_ITEM,
+        &byte_item,
         &conflict_request_id,
     )?;
     if after_conflict["revision_rows_sha256"] != after_commits["revision_rows_sha256"]
@@ -8627,7 +8642,7 @@ fn run_ozmafs_logical_byte_capacity_case(
     let after_quota = read_ozmafs_logical_byte_capacity_state(
         &database,
         &signed_scope.owner,
-        SCM_OZMAFS_BYTE_CAP_ITEM,
+        &byte_item,
         &overflow_request_id,
     )?;
     if after_quota["revision_rows_sha256"] != after_conflict["revision_rows_sha256"]
@@ -8663,7 +8678,7 @@ fn run_ozmafs_logical_byte_capacity_case(
     let after_replay = read_ozmafs_logical_byte_capacity_state(
         &database,
         &signed_scope.owner,
-        SCM_OZMAFS_BYTE_CAP_ITEM,
+        &byte_item,
         &overflow_request_id,
     )?;
     if overflow_replay != overflow_response || after_replay != after_quota {
@@ -8679,7 +8694,7 @@ fn run_ozmafs_logical_byte_capacity_case(
     let state_after_committed_replay_after_restart = read_ozmafs_logical_byte_capacity_state(
         &database,
         &signed_scope.owner,
-        SCM_OZMAFS_BYTE_CAP_ITEM,
+        &byte_item,
         commit_requests[1]["request_id"]
             .as_str()
             .ok_or("second commit omitted its request ID")?,
@@ -8703,7 +8718,7 @@ fn run_ozmafs_logical_byte_capacity_case(
     let cleanup_rows = remove_ozmafs_logical_byte_capacity_rows(
         &database,
         &signed_scope.owner,
-        overflow_item,
+        &byte_item,
         &[
             first_request_id.clone(),
             conflict_request_id.clone(),
@@ -8736,7 +8751,7 @@ fn run_ozmafs_logical_byte_capacity_case(
     let after_cleanup = read_ozmafs_logical_byte_capacity_state(
         &database,
         &signed_scope.owner,
-        SCM_OZMAFS_BYTE_CAP_ITEM,
+        &byte_item,
         &first_request_id,
     )?;
     if after_cleanup["revision_rows_sha256"] != baseline["revision_rows_sha256"]
