@@ -82,13 +82,17 @@ validation passed for both with provisional kernel inputs. Clean workflow
 `49531188401` on `38533f2` passed both guest runs and report validation:
 Ed25519 report SHA-256 `c784a63bd3dae0336033875fe15bbef185918794e15adf6d4f16a8a764f184e4`,
 ML-DSA report SHA-256 `bd98ec5d5c0a9b62e2c75a03f05fae56a3c7a4436f753353947d353f5cdcb7c1`.
-The Core/QEMU job also passed. The native Windows SCM job failed on both
-attempts in `file_entry_cursor_authorization_matrix` with a service-control
-I/O error; cleanup passed. The underlying Win32 error and exact start/stop
-substage are not exposed yet, so this remains an unresolved SCM failure, not a
-transient retry. This advances the development selector only; a strict
-root-owned generation-trust parser now exists, but production boot selection
-has no caller for it and remains open.
+The Core/QEMU job also passed. The first two native Windows SCM attempts failed
+in the file-entry authorization area with service-control errors. Added
+diagnostics now retain raw Win32 codes and tag the relevant start/stop stages.
+Hosted run `49539085828` passed the native SCM lifecycle and report validator,
+but `49539859921` later hit a 30-second stop timeout at
+`settings_receipt_capacity_stop_and_seed`, before that matrix. The service and
+CLI currently use the same timeout even though the runtime deadline begins
+after SCM dispatch, so a boundary race is plausible; post-timeout SCM state is
+being captured for confirmation. This advances the development selector only;
+a strict root-owned generation-trust parser now exists, but production boot
+selection has no caller for it and remains open.
 
 ### Controller A6 publisher-signing reconciliation (2026-12-15)
 
