@@ -1363,6 +1363,23 @@ fn snapshot_settings_database_path(
     path: &Path,
     allow_missing_leaf: bool,
 ) -> Result<SettingsDatabasePathSnapshot, PrivateSettingsBackendError> {
+    snapshot_settings_database_path_inner(path, allow_missing_leaf, || {})
+}
+
+#[cfg(test)]
+fn snapshot_settings_database_path_with_hook(
+    path: &Path,
+    allow_missing_leaf: bool,
+    before_first_sidecar_open: impl FnOnce(),
+) -> Result<SettingsDatabasePathSnapshot, PrivateSettingsBackendError> {
+    snapshot_settings_database_path_inner(path, allow_missing_leaf, before_first_sidecar_open)
+}
+
+fn snapshot_settings_database_path_inner(
+    path: &Path,
+    allow_missing_leaf: bool,
+    before_first_sidecar_open: impl FnOnce(),
+) -> Result<SettingsDatabasePathSnapshot, PrivateSettingsBackendError> {
     use std::path::Component;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
@@ -1449,6 +1466,9 @@ fn snapshot_settings_database_path(
         });
     }
     let mut sidecars = Vec::with_capacity(2);
+    // Test hook at the actual pre-acquisition boundary: the main database
+    // path has been checked, but neither WAL nor SHM has an identity handle.
+    before_first_sidecar_open();
     for suffix in ["-wal", "-shm"] {
         let mut name = path.as_os_str().to_os_string();
         name.push(suffix);
@@ -10006,6 +10026,86 @@ mod sqlite_private_settings_tests {
         );
         drop(reopened);
         drop(reopened_lease);
+    }
+
+    #[test]
+    fn sqlite_pre_acquisition_unsafe_wal_replacement_fails_closed_and_preserves_original() {
+        let directory = TestDirectory::new();
+        let fixture_database = directory.path().join("pre-acquire-fixture.sqlite");
+        let database = directory.path().join("pre-acquire-target.sqlite");
+        {
+            let fixture = Connection::open(&fixture_database).unwrap();
+            fixture
+                .execute_batch(
+                    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; \
+                     CREATE TABLE sidecar_recovery(value TEXT);",
+                )
+                .unwrap();
+            fixture
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+        fs::copy(&fixture_database, &database).unwrap();
+
+        // Produce a committed WAL against the exact database image copied
+        // above. Copying the WAL preserves a real pending commit for recovery
+        // while leaving the target WAL unopened before the injected cut.
+        let fixture = Connection::open(&fixture_database).unwrap();
+        fixture
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint=0; \
+                 INSERT INTO sidecar_recovery(value) VALUES('recoverable');",
+            )
+            .unwrap();
+        let fixture_wal = PathBuf::from(format!("{}-wal", fixture_database.display()));
+        let wal = PathBuf::from(format!("{}-wal", database.display()));
+        let parked_wal = PathBuf::from(format!("{}-wal.parked", database.display()));
+        let committed_wal = fs::read(&fixture_wal).unwrap();
+        assert!(!committed_wal.is_empty(), "expected committed fixture WAL");
+        fs::copy(&fixture_wal, &wal).unwrap();
+        assert_eq!(fs::read(&wal).unwrap(), committed_wal);
+
+        // The hook runs after database path validation and before the first
+        // WAL/SHM identity handle is opened. Replace the WAL with an unsafe
+        // directory to verify this pre-acquisition case fails closed.
+        let result = snapshot_settings_database_path_with_hook(&database, false, || {
+            assert_eq!(fs::read(&wal).unwrap(), committed_wal);
+            fs::rename(&wal, &parked_wal).unwrap();
+            fs::create_dir(&wal).unwrap();
+        });
+        assert!(matches!(
+            result,
+            Err(PrivateSettingsBackendError::Denied)
+                | Err(PrivateSettingsBackendError::CorruptState)
+        ));
+        assert!(
+            wal.is_dir(),
+            "the unsafe replacement was unexpectedly removed"
+        );
+        assert_eq!(fs::read(&parked_wal).unwrap(), committed_wal);
+
+        fs::remove_dir(&wal).unwrap();
+        fs::rename(&parked_wal, &wal).unwrap();
+        let (lease, existed) = pin_sqlite_database_path(&database, false).unwrap();
+        assert!(existed);
+        let reopened = Connection::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            reopened
+                .query_row("SELECT value FROM sidecar_recovery", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap(),
+            "recoverable"
+        );
+        drop(reopened);
+        drop(lease);
+        drop(fixture);
     }
 
     #[test]

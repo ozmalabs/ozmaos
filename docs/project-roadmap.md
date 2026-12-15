@@ -4354,3 +4354,17 @@ validator now checks these fields and mutation cases. The validator suite
 passes 82 tests, the feature-enabled Windows GNU lifecycle target compiles,
 formatting and preflight pass. Native Windows lifecycle/report evidence for
 this increment is pending; no 2C gate or qualification status changes.
+
+### 2C.6 pre-sidecar-identity unsafe WAL replacement check (2026-12-15)
+
+The Windows SQLite path snapshot now has a test-only cut immediately before
+the first WAL/SHM identity handle is opened. A regression replaces a populated,
+committed WAL with a directory at that boundary and requires the provider to
+fail closed without deleting the substitute or changing the parked WAL. After
+restoring the original WAL, SQLite reopens with integrity intact and reads the
+committed value. The focused selector passes under Wine and the Windows GNU
+target compiles. This proves rejection of this unsafe replacement shape only;
+it does not detect a correctly owned, ACL-valid replacement by a same-trust
+writer. A handle-relative SQLite VFS or an explicit exclusion of such writers
+is still required for a broader claim. Native Windows CI is pending; 2C and
+qualification remain open.
