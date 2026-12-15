@@ -5269,3 +5269,21 @@ StatusRead matrix all passed. This updates the QEMU marker-shutdown latency
 evidence from local-only to hosted Core/QEMU validation. It does not run the
 controller adapter or joined P2 acceptance, and does not close full 2C or
 overall project acceptance.
+
+### A6 portable-app publisher vector increment (2026-12-16)
+
+Added a real ML-DSA-65 v3 portable-app publisher vector at
+`docs/test-vectors/portable-app-publisher-ml-dsa-65-v3.json`. The OzmaOS test
+reconstructs the canonical signed bytes, checks the expected message digest,
+verifies the signature, checks the `ml-dsa-65-v1` alias / suite-byte-2 mapping,
+and rejects app-ID tampering. SDK branch `controller-migration/a5-shared-crates`
+consumes a byte-identical copy (SHA-256
+`3d98fc78628fb58bd07d1eb769ceb0c184432b444f0ee2e73dc233ed39f39ca7`). Its
+`DomainTrust::verify_profile` path checks the registered signing domain/profile,
+algorithm policy, trust key, validity windows and signature while leaving the
+profile message builder with the owning format. Both SDK crypto backends pass
+the vector; the full SDK crypto-suite tests pass with AWS-LC and RustCrypto,
+and all 14 OzmaOS portable-app tests pass. The deterministic signing seed is
+not included. SDK commits `669f83e`, `f91e702`, and `8f39739` are pushed on
+the candidate branch, not merged to its pin. Production publisher enrollment, key
+custody/rotation and anti-rollback remain open.

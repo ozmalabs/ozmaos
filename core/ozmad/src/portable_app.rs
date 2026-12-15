@@ -1001,6 +1001,15 @@ mod tests {
         }
     }
 
+    fn decode_hex_vector(value: &str) -> Vec<u8> {
+        assert_eq!(value.len() % 2, 0);
+        value
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
     #[test]
     fn negotiates_required_and_optional_capabilities_with_host_limits() {
         let result = manifest()
@@ -1229,6 +1238,83 @@ mod tests {
             ),
             Err(ManifestError::InvalidSignature)
         );
+    }
+
+    #[test]
+    fn ml_dsa_publisher_matches_crypto_suite_a6_vector() {
+        #[derive(Deserialize)]
+        struct VectorEnvelope {
+            envelope_version: u32,
+            app_id: String,
+            executable_sha256_hex: String,
+            signer_fingerprint_hex: String,
+            manifest: PortableAppManifest,
+            manifest_bytes_hex: String,
+            signer_key_id: String,
+            signature_hex: String,
+        }
+
+        #[derive(Deserialize)]
+        struct Vector {
+            algorithm: String,
+            registry_id: String,
+            suite_byte: u8,
+            signing_domain: String,
+            profile: String,
+            public_key_hex: String,
+            envelope: VectorEnvelope,
+            expected_signed_message_sha256: String,
+        }
+
+        let vector: Vector = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/portable-app-publisher-ml-dsa-65-v3.json"
+        ))
+        .unwrap();
+        assert_eq!(vector.algorithm, "ml-dsa-65-v1");
+        assert_eq!(vector.registry_id, "ml-dsa-65");
+        assert_eq!(vector.suite_byte, 2);
+        assert_eq!(
+            vector.signing_domain,
+            "OZMAOS-PORTABLE-APP-MANIFEST\\0v3\\0"
+        );
+        assert_eq!(vector.profile, ML_DSA_MANIFEST_PROFILE_ID);
+
+        let executable_sha256: [u8; 32] = decode_hex_vector(&vector.envelope.executable_sha256_hex)
+            .try_into()
+            .unwrap();
+        let signer_fingerprint: [u8; 32] =
+            decode_hex_vector(&vector.envelope.signer_fingerprint_hex)
+                .try_into()
+                .unwrap();
+        let manifest_bytes = canonical_manifest_bytes(&vector.envelope.manifest).unwrap();
+        assert_eq!(
+            decode_hex_vector(&vector.envelope.manifest_bytes_hex),
+            manifest_bytes
+        );
+        let envelope = SignedManifestEnvelope {
+            envelope_version: vector.envelope.envelope_version,
+            app_id: vector.envelope.app_id,
+            executable_sha256,
+            signer_fingerprint,
+            nonce: [0; 32],
+            manifest_bytes,
+            signature: decode_hex_vector(&vector.envelope.signature_hex),
+            signature_algorithm: Some(vector.algorithm.clone()),
+            signer_key_id: Some(vector.envelope.signer_key_id),
+        };
+        let message_digest = Sha256::digest(envelope.signed_message());
+        assert_eq!(
+            decode_hex_vector(&vector.expected_signed_message_sha256),
+            message_digest.as_slice()
+        );
+
+        let trust = ManifestTrustKey::from_algorithm_hex(&vector.algorithm, &vector.public_key_hex)
+            .unwrap();
+        trust.verify(&envelope).unwrap();
+
+        let mut changed = envelope;
+        changed.app_id.push_str(".wrong-domain");
+        assert_eq!(trust.verify(&changed), Err(ManifestError::InvalidSignature));
     }
 
     #[test]
