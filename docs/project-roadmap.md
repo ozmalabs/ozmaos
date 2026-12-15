@@ -101,11 +101,18 @@ harness tags the receipt-capacity restart and captures SCM state after a
 failed start. Hosted run `49546967002` on `83e4599` then completed successfully
 across all six workflow jobs: Core QEMU, native Windows SCM lifecycle/report
 validation, and the SDK build/test jobs. It predates the latest report-binding
-and readiness-protocol commits; their hosted runs `49551238830` and
-`49551943713` were queued at the latest check. This advances development
-evidence only;
+and readiness-protocol commits; hosted runs `49551943713` and `49552195870`
+remain in progress. This advances development evidence only;
 a strict root-owned generation-trust parser now exists, but production boot
 selection has no caller for it and remains open.
+
+The full local `scripts/check.sh` gate passed on `b9fd397`: selector and
+contract conformance, the full Rust unit suite, workspace Clippy, release and
+musl builds, SQLite provider checks, and feature-gated QEMU helper builds.
+Those helper builds were not guest executions. Hosted runs
+`49551943713` (`26395ac`) and `49552195870` (`b9fd397`) remain in progress;
+their Core QEMU and native Windows jobs are not yet terminal, so this local
+pass does not substitute for them or qualify 2C.
 
 ### Controller A6 publisher-signing reconciliation (2026-12-15)
 
