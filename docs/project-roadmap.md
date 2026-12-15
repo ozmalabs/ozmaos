@@ -117,6 +117,16 @@ still in progress: its native Windows SCM lifecycle and report-validation
 steps failed, while the Core QEMU job has not completed. These hosted results
 do not qualify 2C.
 
+Run `49554120123`'s uploaded schema-v2 SCM report was inspected: SHA-256
+`788e75062675b92968e2e39863753a87978c214cc2aa53c1a9985caa68e13c18`.
+The failure is localized to `file_entry_cursor_authorization_matrix`: after
+the test requests service stop, it edits the catalog and starts immediately;
+SCM returned Win32 1056 (`ERROR_SERVICE_ALREADY_RUNNING`). Cleanup passed and
+qualification remains none. The report validator's missing-case failure is a
+consequence of that early stop. Add a bounded stopped-state wait between each
+stop and the corresponding catalog edit/restart, then rerun the native SCM
+matrix.
+
 The native Windows SCM job from run `49551943713` (`26395ac`) has now
 completed. Its schema-v2 report validates at
 `/tmp/ozmaos-495519-scm/ozmaos-windows-service-scm.json`, SHA-256
@@ -4558,3 +4568,39 @@ not SDK service-dispatch lease records. They do not yet define generic worker
 lease delivery or a hot-swap handoff record. Require the old worker's fence
 and drain acknowledgement before issuing new authority; generic exclusive
 lease epoch delivery/enforcement and handoff remain open.
+
+### O1 observe handler increment (2026-12-16)
+
+Added the development-gated `CapabilityObserveHandler` in
+[`capability_control_observe.rs`](../core/ozmad/src/capability_control_observe.rs).
+It accepts only an `observe` request whose dispatch ID matches an
+authorizer-provided context, then reads the dispatch/workload observation and
+returns process state, application readiness and `recovery_required` as
+separate fields. The three focused selectors pass; the mismatch case asserts
+that the observer is never called. This is the first effectful connection
+between the versioned O1 handler trait and `CapabilityWorkerControl`, limited
+to a read-only operation. The module is compiled only for tests or
+`qemu-smoke`; it does not establish a controller identity policy, durable
+endpoint receipts, provider grants, mutating lifecycle handlers or production
+socket composition. Kiro's adapter and joined P2 remain outstanding.
+
+### Native SCM stop/start race follow-up (2026-12-16)
+
+The hosted report from run `49554120123` identified an SCM lifecycle race in
+`file_entry_cursor_authorization_matrix` (report SHA-256
+`788e75062675b92968e2e39863753a87978c214cc2aa53c1a9985caa68e13c18`). Two
+catalog-variant transitions issued `start` immediately after `stop`; SCM
+returned Win32 1056 (`ERROR_SERVICE_ALREADY_RUNNING`). Added bounded
+`wait_stopped` calls before both catalog edits/restarts. The Windows GNU SCM
+test target compiles with `--no-run`; native Windows execution of the fix is
+pending. The report's early failure skipped later cases; cleanup passed and
+qualification remains none.
+
+The follow-up local `scripts/check.sh` passed on the current worktree with the
+O1 observe increment and the SCM wait fix: preflight, conformance and full
+Rust suites, Clippy, release and musl builds, SQLite checks and feature-gated
+helper builds. The Windows GNU SCM test target separately compiled with
+`--no-run`; it does not execute SCM lifecycle behavior. Hosted run
+`49557991966` on `5648948` has Core local conformance passed, while Core/QEMU
+and native Windows remain in progress; it predates the SCM fix. Native Windows
+validation of the fix is still required, and 2C remains open.

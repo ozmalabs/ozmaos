@@ -17,6 +17,8 @@ pub mod broker_listener;
 pub mod broker_runtime;
 pub mod broker_services;
 pub mod broker_settings;
+#[cfg(any(test, feature = "qemu-smoke"))]
+pub mod capability_control_observe;
 pub mod capability_control_protocol;
 pub mod capability_dispatch;
 #[cfg(any(test, feature = "qemu-smoke"))]

@@ -1981,6 +1981,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             None,
         )?;
         run_service_cli_at_stage(fixture, "stop", "stop_before_foreign_owner_catalog")?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
         fs::write(&catalog_path, &foreign_catalog)
             .map_err(|error| format!("write foreign-owner signed catalog: {error}"))?;
         run_service_cli_at_stage(fixture, "start", "start_with_foreign_owner_catalog")?;
@@ -2032,6 +2033,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             return Err("foreign-owner fixture did not produce resumable cursors".into());
         }
         run_service_cli_at_stage(fixture, "stop", "stop_before_restore_owner_catalog")?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
         fs::write(&catalog_path, &original_catalog)
             .map_err(|error| format!("restore owner catalog for cursor rejection: {error}"))?;
         run_service_cli_at_stage(fixture, "start", "start_after_restore_owner_catalog")?;
