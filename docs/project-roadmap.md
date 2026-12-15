@@ -251,6 +251,16 @@ stop retry through fence/drain, native-process restart to `Lost`, and held
 capacity through restart until drain acknowledgement (5/5). These are local
 model tests, not a joined P2 result.
 
+The initial O1 provider-side scaffold is now in
+[`capability_dispatch.rs`](../core/ozmad/src/capability_dispatch.rs): strict
+version-1 dispatch record types preserve qualified principal, instance and
+session, SDK lease identity and scope, Ozma workload ID, and Ozma resource
+lease ID as separate fields. Its focused tests reject unqualified and
+`legacy:<sub>` references and unknown versions/fields. This is only an
+in-memory schema/validation model; there is not yet a durable journal,
+authenticated broker operation, manifest/grant resolution, launch delivery,
+readiness, or joined lifecycle implementation.
+
 ### A4 field-map review: identity, provider grants, and leases (2026-12-15)
 
 The `sdk-a44` `Pending joint review` section proposes qualified
@@ -268,6 +278,18 @@ in-flight effect. The draft also needs one wire spelling: its prose says
 `context.provider_grant`, while the JSON sketch uses `providerGrant` and
 `expires_at`. An absent grant must never mean allow for a provider-backed
 operation.
+
+The controller plan's A4 field-map table predates A4.4 and needs a joint
+update before it is treated as the complete mapping. Its statement that the
+exclusive SDK lease scope is the instance ID must be separated from shared
+session/principal scopes, the worker-delivered SDK lease ID, Ozma's resource
+reservation ID, and the resource fencing epoch. Qualified identity is already
+permitted by the pinned SDK's lease-scope schema; the pending A44-QREF change
+is specifically about capability-wire principal/session context and must not
+rewrite pinned semantics. The P1 fixture principal `legacy:<sub>` should be an
+explicit rejection vector in addition to the ambiguous text forms already
+listed in the draft. These are coordination findings, not edits to the
+controller plan or SDK candidate.
 
 OzmaOS already has reusable lease and fencing machinery, but not a directly
 reusable `service-dispatch/1` record. [`ResourceLease`](../core/ozmad/src/model/resource_graph_lease.rs)

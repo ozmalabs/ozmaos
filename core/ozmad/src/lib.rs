@@ -17,6 +17,7 @@ pub mod broker_listener;
 pub mod broker_runtime;
 pub mod broker_services;
 pub mod broker_settings;
+pub mod capability_dispatch;
 pub mod cgroup_v2;
 pub mod development_selector;
 pub mod document_docx;
