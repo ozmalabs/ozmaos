@@ -4967,6 +4967,26 @@ snapshot, retry after service recovery, then create/move receipt replay after
 another restart and exact change-feed sequences. Its strict report validator
 requires the evidence, and 87 validator tests pass, including malformed and
 missing mutation evidence. Rust Windows GNU compile checks, Python bytecode
-compilation, and `git diff --check` pass. A native Windows run has not yet
-executed this new case; it is development integration coverage and does not
-close 2C or change qualification from none.
+compilation, and `git diff --check` pass. This remains development integration
+coverage and does not close 2C or change qualification from none.
+
+Hosted run `49629133284` on `dfdce6c` executed the new mutation lifecycle on
+Windows Server 2025. Its report has SHA-256
+`15f2903ff29da532dbf675cff531f0b442519f05f6896bb32781b8b19b422eb6`; the
+mutation case itself reports `passed`, with the injected cut leaving the
+three-entry/three-change baseline unchanged, then one create and one move
+committed and exact replays after service restart. The report records
+`failure=null`, `cleanup=passed`, and `qualification=none`. Hosted validation
+rejected the report because its then-current expectations omitted the newly
+granted operation codes and did not canonicalize JSON object keys when
+recomputing request IDs. The corrected validator accepts this retained report
+locally and its 87 mutation tests pass. Run `49633391565` is exercising the
+corrected validator on the same native Windows path and passed both SCM
+lifecycle and strict report-validation steps. Its report SHA-256 is
+`629ff27d84450068b42546d1a8327ab80441afd7e3d4ce1ae306756e2d1d0932`; the
+mutation case records the same rollback, one create, one move, and exact replay
+invariant, with `failure=null`, `cleanup=passed`, and `qualification=none`. The
+full workflow's unrelated `core` job remains in progress. The complete local
+`scripts/check.sh` now also passes: 664 Ozmad tests, workspace Clippy, musl
+release build, and feature-gated helper builds. Keep the overall workflow and
+full 2C gate open until the remaining project acceptance jobs complete.
