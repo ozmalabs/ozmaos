@@ -1300,7 +1300,9 @@ static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1659,6 +1661,226 @@ exec /bin/sleep "$@" 2>> "$log"
         assert!(!backend
             .is_live_direct_worker(&running.id, launched_pid)
             .unwrap());
+    }
+
+    struct ReadinessWorkerHandler(mpsc::Sender<(u32, String)>);
+
+    impl crate::capability_worker_channel::CapabilityWorkerChannelHandler for ReadinessWorkerHandler {
+        fn serve(
+            &self,
+            stream: &mut UnixStream,
+            session: &crate::capability_launch::CapabilityWorkerSession,
+            registry: Arc<Mutex<crate::capability_launch::CapabilityLaunchRegistry>>,
+            shutdown: Arc<AtomicBool>,
+        ) {
+            use std::io::Read;
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(state) = registry.lock() else {
+                return;
+            };
+            let Ok(peer) = crate::capability_worker_channel::require_active_worker_session(
+                stream, &state, session,
+            ) else {
+                return;
+            };
+            drop(state);
+
+            let mut prefix = [0; 4];
+            if stream.read_exact(&mut prefix).is_err() {
+                return;
+            }
+            let length = u32::from_be_bytes(prefix) as usize;
+            if length == 0 || length > 4096 {
+                return;
+            }
+            let mut body = vec![0; length];
+            if stream.read_exact(&mut body).is_err()
+                || serde_json::from_slice::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|value| value.get("ready").and_then(|value| value.as_bool()))
+                    != Some(true)
+            {
+                return;
+            }
+            let Ok(binding) = crate::capability_worker_channel::with_authenticated_worker_effect(
+                stream,
+                &mut registry.lock().unwrap(),
+                session,
+                |binding| binding.workload_id.clone(),
+            ) else {
+                return;
+            };
+            let _ = self.0.send((peer.pid, binding));
+        }
+    }
+
+    fn write_worker_frame(stream: &mut UnixStream, value: &serde_json::Value) {
+        let body = serde_json::to_vec(value).unwrap();
+        stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&body).unwrap();
+    }
+
+    fn read_worker_frame(stream: &mut UnixStream) -> serde_json::Value {
+        use std::io::Read;
+        let mut prefix = [0; 4];
+        stream.read_exact(&mut prefix).unwrap();
+        let length = u32::from_be_bytes(prefix) as usize;
+        assert!((1..=4096).contains(&length));
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// The test binary can run itself as the registered worker. Without the
+    /// launch environment it is a no-op in the parent test suite.
+    #[test]
+    fn capability_worker_child_connects_and_reports_ready() {
+        let (Ok(socket), Ok(handle)) = (
+            std::env::var(crate::workload::LaunchSecret::SOCKET_ENV),
+            std::env::var(crate::workload::LaunchSecret::HANDLE_ENV),
+        ) else {
+            return;
+        };
+        let mut stream = UnixStream::connect(socket).unwrap();
+        write_worker_frame(
+            &mut stream,
+            &serde_json::json!({"schema_version": 1, "launch_handle": handle}),
+        );
+        assert_eq!(read_worker_frame(&mut stream)["accepted"], true);
+        write_worker_frame(&mut stream, &serde_json::json!({"ready": true}));
+    }
+
+    #[test]
+    fn launched_child_authenticates_handle_and_reports_bound_readiness() {
+        let (journal, _fixture_executable, _fixture_digest) = fixture();
+        let directory = journal.parent().unwrap().to_path_buf();
+        let socket_path = directory.join("capability-worker.sock");
+        let listener =
+            crate::broker_listener::BrokerListener::bind(&socket_path, Duration::from_secs(2))
+                .unwrap();
+
+        let executable = directory.join("worker-test-executable");
+        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o555)).unwrap();
+        let digest = digest_file(&executable).unwrap();
+        let mut artifacts = ArtifactRegistry::new(unsafe { libc::geteuid() });
+        artifacts
+            .register(
+                RegisteredArtifact::new(
+                    digest.clone(),
+                    executable,
+                    vec![
+                        "--exact".into(),
+                        "native_process::tests::capability_worker_child_connects_and_reports_ready"
+                            .into(),
+                        "--nocapture".into(),
+                    ],
+                    BTreeMap::new(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let backend = Arc::new(Mutex::new(test_backend(journal.clone(), artifacts)));
+        let registry = Arc::new(Mutex::new(
+            crate::capability_launch::CapabilityLaunchRegistry::new(
+                socket_path.to_string_lossy().into_owned(),
+            )
+            .unwrap(),
+        ));
+        let workload_id = WorkloadId::parse("capability-worker-e2e").unwrap();
+        let binding = crate::capability_launch::CapabilityLaunchBinding {
+            dispatch_id: "dispatch-worker-e2e".into(),
+            generation: 1,
+            workload_id: workload_id.as_str().into(),
+            sdk_lease_id: "sdk-lease-e2e".into(),
+            resource_lease_id: "resource-lease-e2e".into(),
+            resource_fencing_epoch: 3,
+        };
+        let secret = registry.lock().unwrap().mint(binding.clone()).unwrap();
+        let raw_handle = secret
+            .environment()
+            .into_iter()
+            .find(|(key, _)| *key == crate::workload::LaunchSecret::HANDLE_ENV)
+            .unwrap()
+            .1
+            .to_owned();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = Arc::clone(&shutdown);
+        let worker_registry = Arc::clone(&registry);
+        let worker_backend = Arc::clone(&backend);
+        let worker = std::thread::spawn(move || {
+            listener.run_capability_workers(
+                worker_shutdown,
+                worker_registry,
+                Arc::new(move || {
+                    crate::capability_worker_channel::NativeProcessWorkerPeerPolicy::new(
+                        Arc::clone(&worker_backend),
+                    )
+                }),
+                Arc::new(ReadinessWorkerHandler(ready_tx)),
+                Duration::from_secs(2),
+                2,
+            )
+        });
+
+        // A same-UID sibling cannot spend the one-use handle intended for the
+        // child. Rejection leaves the handle available for the real process.
+        let mut sibling = UnixStream::connect(&socket_path).unwrap();
+        write_worker_frame(
+            &mut sibling,
+            &serde_json::json!({"schema_version": 1, "launch_handle": raw_handle}),
+        );
+        assert_eq!(read_worker_frame(&mut sibling)["accepted"], false);
+        assert_eq!(registry.lock().unwrap().pending_handles(), 1);
+
+        let workload = WorkloadDesired {
+            id: workload_id.clone(),
+            revision: 1,
+            backend: BackendKind::NativeProcess,
+            phase: DesiredPhase::Running,
+            artifact_digest: digest,
+            requirements: Default::default(),
+            admission_reservation_id: None,
+        };
+        {
+            let mut backend = backend.lock().unwrap();
+            backend.prepare_launch(&workload_id, secret).unwrap();
+            backend.apply(&workload).unwrap();
+        }
+
+        let (peer_pid, readiness_workload) = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(readiness_workload, workload_id.as_str());
+        assert!(backend
+            .lock()
+            .unwrap()
+            .is_live_direct_worker(&workload_id, peer_pid)
+            .unwrap());
+        assert_eq!(registry.lock().unwrap().pending_handles(), 0);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while registry.lock().unwrap().active_sessions() != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(registry.lock().unwrap().active_sessions(), 0);
+
+        backend
+            .lock()
+            .unwrap()
+            .apply(&WorkloadDesired {
+                revision: 2,
+                phase: DesiredPhase::Stopped,
+                ..workload
+            })
+            .unwrap();
+        shutdown.store(true, Ordering::Release);
+        worker.join().unwrap().unwrap();
+        drop(registry);
+        drop(backend);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

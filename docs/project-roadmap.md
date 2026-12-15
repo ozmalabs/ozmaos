@@ -293,6 +293,17 @@ readiness, same-owner re-adoption, or authenticated handle delivery. The
 concrete O1 ownership remains Kiro for the `WorkloadBackend` adapter and
 OzmaOS for this provider API and joined P2 run.
 
+A focused native-process integration test now exercises the lower launch path:
+a same-UID sibling submits the valid handle and receives generic denial without
+consuming it; the actual child started by `NativeProcessBackend` receives the
+one-shot environment handle, authenticates through the bounded listener as the
+exact live direct child, sends readiness on that session, and is then stopped
+and cleaned up. The handler records readiness only after checking the session
+and binding the effect to the authenticated workload. This is stronger local
+launch-channel evidence, but the test constructs its dispatch binding directly;
+it does not run `CapabilityWorkerControl`, `MeshWorkloadService`, provider
+grant resolution, lost-reply recovery, or the shared P2 lifecycle fixture.
+
 ### Joint A4/A6 review response (2026-12-15)
 
 OzmaOS accepts the direction of the SDK `sdk-a44` A44-QREF and
