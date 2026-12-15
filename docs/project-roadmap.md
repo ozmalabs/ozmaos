@@ -5012,45 +5012,40 @@ hooks.
 text and draft schema at SDK candidate `controller-migration/a44-contract`
 (`3a38e61`); neither proposal is normative or present in wire 1.1. QREF's
 `{mesh,id}` identity is the right direction and matches the qualified
-references in pinned `service-dispatch/1` at `549db9b`. Keep the proposed
-new-minor negotiation and reject ambiguous legacy IDs before effects. Before
-freeze, decide whether `mesh` is a mesh ID or key fingerprint and define the
-qualified identity of cross-mesh node principals. The legacy fallback must
-never pass a foreign-mesh identity to an older capability. Provider grants
-must be independently verified at the provider effect boundary in addition to
-controller scopes. A context-carried grant is evidence/reference, not authority
-by itself: bind it to trusted issuer/integrity, principal, instance and
-generation, request, operation/object, and expiry; define object naming,
-per-request versus per-session evaluation, and revocation of in-flight effects.
-Use one canonical wire spelling and place it in both schema and vectors before
-promotion. Preserve SDK evidence pins `549db9b` and `cb78be1`; the lease
+references in pinned `service-dispatch/1` at `549db9b`. The A4 wire contract
+has not shipped, so do not add compatibility fallbacks for deployed legacy
+identity forms. Define the qualified form as canonical in the candidate ABI
+minor and reject peers that do not negotiate that form. Preserve SDK evidence
+pins `549db9b` and `cb78be1`; they are historical evidence, and their lease
 identity difference remains unresolved pending versioned fixtures and
-two-consumer evidence. Further schema review found that A44-QREF tightens the
-pinned `service-dispatch/1` `{mesh,id}` constraints (pinned fields are nonempty
-text; the candidate adds mesh/id length and grammar limits) and its qualified
-`id` schema still permits strings that the prose calls ambiguous legacy IDs.
-Align constraints or explicitly version the narrowing, and distinguish
-qualified IDs from legacy-string rejection. Name the new negotiated minor:
-changing principal and session field shapes is non-additive under the closed
-wire schemas, so 1.1 must retain local-mesh legacy encoding and reject foreign
-mesh identities before dispatch. `on_behalf_of` is a request-ID string in the
-wire schema, not a principal; validate its referenced request/generation and
-carry qualified caller identity from that context. Keep capability `caller`
-identity distinct from the end-user principal. Bind principal and session to
-their authenticated issuers, and only migrate old unqualified state when
-provenance establishes it was local; otherwise fail closed.
+two-consumer evidence. Further schema review found that A44-QREF narrows the
+pinned `service-dispatch/1` `{mesh,id}` constraints. That narrowing is
+acceptable for the unpublished candidate, but the SDK schema, prose and
+vectors must agree on one canonical grammar. OzmaOS currently validates both
+components as nonempty ASCII alphanumeric plus `._-`, up to 128 bytes; decide
+whether to adopt that grammar or another single documented rule. Define `mesh`
+as the stable mesh ID of the authority that authenticated the principal, and
+settle how cross-mesh node principals are represented. Use one principal shape
+(`{kind, ref: {mesh, id}}`) consistently across HTTP, RPC, events and caller
+contexts; distinguish capability `caller` from end-user principal. `session`
+uses the same qualified reference. `on_behalf_of` is a request-ID string, not
+a principal: resolve it to the referenced request/generation and carry the
+qualified caller from that trusted context.
 
 The provider-grant draft is not yet wired into both HTTP and RPC context
-schemas. Canonicalize the field spelling and define exact operation and object
-identifiers, including whether missing/empty object lists permit object-free
-operations only. Treat the grant as an opaque/unforgeable provider-minted
-reference or authenticated envelope, bound to provider audience, caller,
-capability instance/generation, dispatch/session, request, and downstream
-operation/object. Recheck at the effect boundary; specify expiry, revocation
-linearization and in-flight uncertain outcomes, retry behavior, and
-provider-unavailable fail-closed behavior. Add vectors for cross-mesh identity
-collisions and delegation, old-minor denial, forged or misbound/expired grants,
-object and operation mismatch, revocation races, provider outage, replay, and
+schemas. Use the canonical field `context.provider_grant` consistently in
+HTTP, RPC, and any event/stream path that can cause effects. Define exact
+operation and object identifiers, including whether missing/empty object lists
+permit object-free operations only. Treat the grant as an opaque/unforgeable
+provider-minted reference or authenticated envelope, bound to provider
+audience, caller/session, dispatch, capability instance/generation, request,
+downstream operation/object, and expiry. Controller scopes and provider grant
+must both authorize each effect; the provider independently verifies the grant
+at the effect boundary. Specify revocation linearization and in-flight
+`uncertain` outcomes, retry behavior, and provider-unavailable fail-closed
+behavior. Add vectors for cross-mesh identity collisions and delegation,
+unsupported-version rejection, forged or misbound/expired grants, object and
+operation mismatch, revocation races, provider outage, replay, and
 changed-content conflict before promotion.
 
 **OzmaOS lease reuse.** `ResourceLease`, `FenceCommand`, and
