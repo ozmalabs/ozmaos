@@ -3698,10 +3698,13 @@ portable `request_id_conflict` outcome and unchanged state. The shared storage
 runner passed 48 checks with one native-Windows-only group skipped; report
 `/tmp/ozmaos-storage-request-id-conflict-20261215.json` SHA-256 is
 `6955efeb5ebdcf6f87d48967035823a33999a321b1981b32435654c5279968a5`. The
-Windows GNU selector also passed under Wine. Native Windows CI confirmation is
-pending. This provider test does not exercise same-ID changed content through
-the signed pipe, whose request ID is derived from operation and payload. Keep
-2C `in_progress`, qualification `none`, and the broader provider and durability
+Windows GNU selector also passed under Wine. Hosted native Windows run
+`49420081591` on `9a95c47` logged
+`sqlite_private_settings_tests::windows_storage_provider_rejects_changed_request_id_body_after_reopen`
+passing in the unfiltered host-boundary suite. This confirms the Windows SQLite
+provider cell. It does not exercise same-ID changed content through the signed
+pipe, whose request ID is derived from operation and payload. Keep 2C
+`in_progress`, qualification `none`, and the broader provider and durability
 gaps open.
 
 ### Core file-entry process-interruption recovery (2026-12-15)

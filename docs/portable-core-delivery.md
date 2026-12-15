@@ -41,20 +41,38 @@ Windows SQLite also prove latest-receipt replay after reopen; the Windows
 memory provider must report its declared volatile reset. This completes one
 bounded cross-provider slice only; it does not close the full provider matrix,
 change legacy operation 20, or define receipt expiry/retention behavior.
-The local shared-vector increment now passes in Core and in Wine for both
-Windows providers; the Windows GNU test targets compile. The storage runner
-reports 35 passed checks and one Windows-native-only skip on Linux. Native
-hosted Windows execution is still required, and the full 2C matrix remains open.
+The local shared-vector increment passes in Core and in Wine for both Windows
+providers; the Windows GNU test targets compile. The storage runner reports
+35 passed checks and one Windows-native-only skip on Linux. Hosted run
+`49420081591` on `9a95c47` also passed the native Windows host suite, which
+logged both `windows_memory_sequenced_log_matches_shared_vector_and_volatile_reopen`
+and `windows_logs::sqlite::tests::sqlite_sequenced_log_matches_shared_vector_across_reopen`.
+The run's Core job was cancelled after this Windows job passed; no Core result
+is claimed for that run. These are native development results for the two
+Windows provider cells; the full 2C matrix remains open.
+
+The changed-request-ID-body storage vector now has native Windows execution as
+well. Run `49420081591` logged
+`sqlite_private_settings_tests::windows_storage_provider_rejects_changed_request_id_body_after_reopen`
+passing in the native Windows host suite. The vector still runs through Core
+LocalItemStore, Core SQLite, Python SQLite reference, and Windows SQLite in the
+local shared runner; the native selector confirms the Windows SQLite cell.
+Request-ID conflict remains a provider-level assertion: the installed SCM
+request ID is derived from operation and payload, so it cannot express this
+same-ID/changed-body input. Keep the broader provider matrix open.
 
 The current file-entry snapshot conformance increment adds the shared
 `file-entry-snapshot-v1.json` vector. Core `LocalItemStore`, Core
 `SqliteItemStore`, and Windows `SqliteFileEntryReadProvider` consume it to
 check owner isolation, canonical bounded paging, cursor scope rejection,
 cursor continuity across provider reopen, and invalidation after an item
-revision changes. The focused Windows GNU selector passes under Wine. This is
-provider-level development evidence only: it does not exercise the authorized
-SCM route, native Windows semantics, sidecar path races, interruption during
-file-entry writes, or the full 2C matrix; qualification remains `none`.
+revision changes. The focused Windows GNU selector passes under Wine. Hosted native Windows run
+`49420081591` on `9a95c47` also logged
+`sqlite_private_settings_tests::file_entry_snapshot_matches_shared_vector_after_reopen`
+passing in the unfiltered host-boundary suite. This confirms the Windows
+provider vector cell; it does not exercise the authorized SCM route, sidecar
+path races, interruption during file-entry writes, or the full 2C matrix.
+Qualification remains `none`.
 
 The shared `file-entry-change-capacity-v1.json` vector adds independent
 per-owner and global feed-capacity cases across Core LocalItemStore, Core
@@ -680,7 +698,10 @@ binary SHA-256 is
 report confirms head 3, append sequence 4, restart replay, head 4 after restart,
 stale conflict, three typed quota failures, retained drop counts and matching
 NDJSON digest. This is native development evidence for the recorded runner,
-not qualification; 2C remains `in_progress`.
+not qualification; 2C remains `in_progress`. A subsequent native Windows host
+suite in run `49420081591` also logged the two sequenced-log shared-vector
+selectors passing for Windows memory and SQLite; that run's full Core job was
+cancelled as superseded after the Windows job completed.
 
 The SCM log fixture now composes the legacy receipt-cap migration with the
 installed service. After the normal append and restart-replay checks, it stops
