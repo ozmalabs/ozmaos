@@ -3066,7 +3066,7 @@
       "id": "windows-scm-ozmafs-receipt-capacity",
       "stage": 2,
       "owner": "windows-host",
-      "status": "in_progress",
+      "status": "completed",
       "evidence": "native-host-tested",
       "prerequisites": [],
       "evidence_paths": [
