@@ -3199,6 +3199,29 @@
         "The signed SCM content-update recovery case now also checks existing C ABI operation 14 (ozma_fs_committed_feed): owner-local feed sequence is captured after the interrupted-create test; the interrupted Put leaves the feed empty at that cursor; exact retry adds exactly one record with the committed revision, content digest, and 17-byte length; repeat reads are stable and the returned cursor is empty. A signed foreign-owner feed is checked for isolation. The entry-change feed stays unchanged while the content-aware snapshot cursor invalidates. Strict report validation now covers these observations and mutation cases (82 tests pass); the Windows GNU SCM test target compiles and scripts/preflight.sh passes. Hosted native Windows evidence for this increment is pending; retain 2C in_progress and qualification none.",
         "Hosted Windows run 49517401088 on 1c24443 reached the committed-feed assertion and failed with Denied. The report showed the Dashboard session had operation 14 and org.ozma.fs.read, but the assertion runs after the Dashboard session is stopped and the test restores/restarts the original admin catalog. That catalog granted org.ozma.fs.read but omitted operation 14, so the pipe correctly denied the admin caller before reaching CoreRuntimeServices. Operation 14 is now added to that signed test catalog grant, and the strict report validator fixture/expectation reflects both Dashboard and admin grants (82 tests pass). The implementation also adds the previously missing target-neutral route and bounded owner-scoped SQLite provider. Core runtime-services tests passed 34/34; focused Windows Named Pipe tests passed under Wine (owner isolation, denied missing operation/read grants, invalid cursor, unavailable provider); P2 child-launch/readiness fixture passed 1/1; Windows GNU SCM target compiles; scripts/preflight.sh passed on rerun, including formatting, pinned digests, contract references, build families, and 9 mesh contract selectors. Native Windows SCM run 49524168828 on 07bf0c2 passed lifecycle and strict report validation; report SHA-256 4e57bdcbc0d2363f5e2a6d20fed75a7f7cc50bfaacf475bb964f45519a2de7f5, failure=null, cleanup=passed, qualification=none. The committed-feed recovery observed no row after interrupted write, then one owner-local sequence-5 record on exact retry/replay (revision 10, 17 bytes, digest 4a48319e826738dcbf0f6fcb0beebd4e457db4ee98d5fd02114508205afb7572); foreign-owner isolation and snapshot-cursor invalidation passed. This is native Windows development evidence only; broader 2C gates and qualification remain open."
       ]
+    },
+    {
+      "id": "controller-p2-a4-a6-reconciliation",
+      "stage": 2,
+      "owner": "ozmaos-controller-coordination",
+      "status": "in_progress",
+      "evidence": "reviewed",
+      "prerequisites": ["local-broker-authority", "a6-portable-app-publisher-signing"],
+      "evidence_paths": [
+        "docs/project-roadmap.md",
+        "docs/p2-lifecycle-development-evidence.md",
+        "core/ozmad/src/workload.rs",
+        "core/ozmad/src/capability_control_lifecycle.rs",
+        "core/ozmad/src/model/resource_graph_lease.rs",
+        "core/ozmad/src/capability_dispatch.rs",
+        "/applications/data/projects/ozmadev/docs/ozma-reconciliation.md"
+      ],
+      "limitations": [
+        "Kiro reports P1 joined grid parity and rollback passed on controller-migration/p1-grid 733d4ab04; evidence remains externally maintained at /applications/data/projects/ozma-wt/ozma-p1/ozma-controller/gate/P1-RESULTS.md. P2 ownership: Kiro builds the controller WorkloadBackend adapter and joined run; OzmaOS owns the authenticated provider API/composition.",
+        "P2 currently has only test/QEMU in-process CapabilityWorkerControl and MeshWorkloadService behind WorkloadBackend. Prepare, Reconcile and Revoke composition, production authentication and verified provider grants, durable outer receipts, same-owner adoption after ozmad restart, and hard process-tree containment are unsupported. Ozma ResourceLease/FenceCommand records may back OS reservation/fence-drain by explicit mapping; preserve distinct SDK lease identity. They do not deliver SDK lease authority or define generic hot-swap handoff.",
+        "SDK A4 qualified {mesh,id} principal/session references and provider grant in request context are pending joint review and remain non-normative. Require cross-mesh identity, ambiguity, dispatch-bound grant, expiry/revocation and replay vectors; preserve pins 549db9b and cb78be1 and their lease identity difference.",
+        "A6 keeps six signing domains separate. ml-dsa-65-v1 maps to canonical ml-dsa-65/suite byte 2, but shared identifiers do not establish signed-byte interoperability. Shared real per-domain positive and wrong-domain vectors remain absent; enrollment, membership, revocation, status and peer-wire remain out of scope."
+      ]
     }
   ]
 }

@@ -866,6 +866,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ozmaos-status-read-shared"
           install -m 0755 target/x86_64-unknown-linux-musl/release/ozmad \
             "$RUNNER_TEMP/ozmaos-status-read-shared/ozmad"
+          # Artifact upload does not preserve symlinks in the candidate rootfs.
+          # Keep the validated candidate tree as a tar archive across jobs.
+          tar -C "$RUNNER_TEMP/ozmaos-status-read-shared" -czf \
+            "$RUNNER_TEMP/ozmaos-status-read-shared/candidate.tar.gz" candidate
       - name: Upload shared StatusRead candidate inputs
         uses: actions/upload-artifact@v4
         with:
@@ -922,6 +926,8 @@ jobs:
         with:
           name: ozmaos-status-read-shared-inputs
           path: ${{ runner.temp }}/ozmaos-status-read-shared
+      - name: Restore shared candidate tree with symlinks
+        run: tar -xzf "$RUNNER_TEMP/ozmaos-status-read-shared/candidate.tar.gz" -C "$RUNNER_TEMP/ozmaos-status-read-shared"
       - name: Run isolated signed app StatusRead case
         env:
           OZMA_QEMU_BOOT_SECONDS: '60'

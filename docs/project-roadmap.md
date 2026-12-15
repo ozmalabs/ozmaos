@@ -4714,3 +4714,60 @@ signed-revocation path. Production peer-to-controller authentication, verified
 provider grants, durable outer O1 receipts, same-owner readmission after
 Ozmad restart and hard process-tree containment remain unproved. See
 [`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
+
+### Kiro reconciliation handoff: P2, A4 and A6 (2026-12-16)
+
+P1's joined grid pilot passed on Kiro's `controller-migration/p1-grid`
+revision `733d4ab04`: 42 fixture steps matched across legacy Python, Python
+worker and Rust worker through one Rust edge; denied access and node
+registration compatibility passed. The 4,813-request Rust → Python → legacy
+rollback retained all 1,288 committed claims with one live owner at each
+sample; grid availability was interrupted for 1.3–1.7 seconds per switch.
+This remains Kiro's evidence at
+`/applications/data/projects/ozma-wt/ozma-p1/ozma-controller/gate/P1-RESULTS.md`.
+The conventional-host supervisor is `ozma-capability-workload` at
+`54a346847`; its journaled single owner, held-before-exec spawn, restart fence
+and enforcement report are useful host-side evidence, not OzmaOS workload
+containment.
+
+**P2/O1 ownership and surface:** Kiro should build the controller's
+`WorkloadBackend` adapter and run the joined lifecycle fixture; OzmaOS owns the
+versioned authenticated local provider contract and its development/production
+composition. The current callable development surface is the in-process
+`CapabilityWorkerControl` coordinator and `MeshWorkloadService` behind
+[`WorkloadBackend`](../core/ozmad/src/workload.rs). Reuse Ozma's
+`ResourceLeaseRequest`/`ResourceLease` and `FenceCommand`/acknowledgement for
+OS-side reservation and fence/drain only, with an explicit mapping. Keep SDK
+lease identity separate. `CapabilityDispatchRecord` already carries distinct
+SDK lease ID/scope, Ozma workload ID, resource lease ID and fencing epoch.
+There is no public ozmad socket endpoint for this controller API today.
+Prepare, Reconcile and Revoke composition, production peer authentication and
+provider-grant verification, durable outer O1 receipts, same-owner adoption
+after ozmad restart, and hard process-tree containment remain unsupported.
+Worker launch currently receives a per-use secret through `prepare_launch`;
+there is no generic SDK lease delivery or hot-swap handoff record. For the
+OzmaOS target, ozmad must own spawn, restart, containment, adoption and launch
+delivery; controller integration should observe and use host fence-generation
+and readmit hooks.
+
+**A4 field map:** joint review remains pending in SDK worktree
+`/applications/data/projects/ozma-wt/sdk-a44`, branch
+`controller-migration/a44-contract`. The proposed qualified `{mesh,id}`
+principal/session references and request-context provider grant are not yet
+normative or carried by ABI 1.1. Require cross-mesh equal-local-ID and
+ambiguous-legacy-text vectors, and bind provider grant to authenticated
+dispatch, operation, scope, expiry/revocation and replay semantics. Both
+controller scope and provider grant must authorize every effect. A4.4 lease
+delivery, exclusive-lease fencing epochs and hot-swap handoff remain SDK
+contract gaps; current OzmaOS lease/fence records are internal building blocks,
+not worker authority delivery or a generic handoff contract. Preserve SDK pins
+`549db9b` and `cb78be1` and explicitly retain their lease-identity difference.
+
+**A6:** preserve six independent signing domains and trust policies. OzmaOS
+and the SDK both map `ml-dsa-65-v1` to canonical `ml-dsa-65` / suite byte 2,
+but this does not prove signed-byte interoperability. Keep publisher,
+controller-capability, component, device-update, core-generation and
+trial-outcome trust separate. Enrollment, membership, revocation, status and
+peer-wire changes remain out of scope. Shared per-domain positive and
+wrong-domain vectors are still required; do not transfer portable-app catalog
+trust to controller capabilities.
