@@ -63,6 +63,12 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
                 "active_sessions_after_revoke": 0,
                 "cgroup_populated_after_cleanup": False,
                 "cgroup_removed_after_cleanup": True,
+                "o1_transport": {
+                    "transport": "UnixStream::pair + serve_one_with_timeout",
+                    "authorization": "peer-bound synthetic fixture allowlist",
+                    "operations": ["start", "start-retry", "observe", "stop", "cancel"],
+                    "qualification": "none",
+                },
                 "qualification": "none",
             },
         }
@@ -104,6 +110,20 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
         self.log.write_text("changed\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "size mismatch|digest mismatch"):
             validate(self.value, self.report_path)
+
+    def test_rejects_missing_o1_transport_marker(self):
+        value = copy.deepcopy(self.value)
+        value["guest_markers"].remove(
+            "p2-cgroup-o1-transport=unix-pair,serve-one,peer-bound-synthetic,allowlist=start,start-retry,observe,stop,cancel"
+        )
+        with self.assertRaisesRegex(ValueError, "marker set"):
+            validate(value, self.report_path)
+
+    def test_rejects_o1_transport_scope_downgrade(self):
+        value = copy.deepcopy(self.value)
+        value["capability_p2"]["o1_transport"]["transport"] = "direct handler call"
+        with self.assertRaisesRegex(ValueError, "lifecycle/containment"):
+            validate(value, self.report_path)
 
 
 if __name__ == "__main__":

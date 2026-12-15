@@ -164,9 +164,7 @@
       "owner": "resource-runtime",
       "status": "ready",
       "evidence": "guest-tested",
-      "prerequisites": [
-        "local-broker-authority"
-      ],
+      "prerequisites": ["local-broker-authority"],
       "evidence_paths": [
         "core/ozmad/src/admission.rs",
         "core/ozmad/src/cgroup_v2.rs",
@@ -469,9 +467,7 @@
       "owner": "sdk-runtime",
       "status": "ready",
       "evidence": "model-tested",
-      "prerequisites": [
-        "local-broker-authority"
-      ],
+      "prerequisites": ["local-broker-authority"],
       "evidence_paths": [
         "docs/sdk-and-native-apps.md",
         "sdk/c-abi/src/windows_pipe_provider.rs",
@@ -2421,9 +2417,7 @@
       "owner": "build-family-owner",
       "status": "ready",
       "evidence": "cross-target-compiled",
-      "prerequisites": [
-        "local-broker-authority"
-      ],
+      "prerequisites": ["local-broker-authority"],
       "evidence_paths": [
         "docs/sdk-and-native-apps.md",
         "sdk/c-abi/Cargo.toml",
@@ -3221,7 +3215,7 @@
         "SDK A4 qualified {mesh,id} principal/session references and provider grant in request context are pending joint review and remain non-normative. Require cross-mesh identity, ambiguity, dispatch-bound grant, expiry/revocation and replay vectors; preserve pins 549db9b and cb78be1 and their lease identity difference.",
         "A6 keeps six signing domains separate. ml-dsa-65-v1 maps to canonical ml-dsa-65/suite byte 2, but shared identifiers do not establish signed-byte interoperability. Shared real per-domain positive and wrong-domain vectors remain absent; enrollment, membership, revocation, status and peer-wire remain out of scope.",
         "2026-12-16 internal O1 receipt journal scaffold: Unix-only cfg(test|qemu-smoke) `capability_control_receipts.rs` hashes caller-supplied opaque trusted scope bytes and the full serialized request, persists Pending before returning Execute, returns exact terminal response bytes after reopen, conflicts on changed body under the same scope/request ID, and exposes reopened Pending as Unresolved without auto-reexecution. Six focused tests pass, including single-writer lock enforcement and explicit caller reconciliation of a reopened Pending token before replay. No endpoint/authorizer wiring, automatic Pending recovery, production durability claim, or joined P2 coverage is added.",
-        "P2 opt-in cgroup-v2 QEMU development pass: report SHA-256 3fc91ec54f093398b69c51fb46c9993d866ecb33facb4e8baa82ddbe20c377e6 with fixture SHA-256 e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69. `NativeProcessBackend` plus the authenticated worker channel demonstrated hard cgroup containment, one owner and start effect, exact readiness replay, no replacement after unsupported same-owner readmission, fencing, late-readiness denial and cleanup. This did not use Kiro’s controller adapter or a production O1 endpoint; Ozmad restart adoption and joined P2 remain open."
+        "P2 opt-in cgroup-v2 QEMU development pass: report SHA-256 52b5cf8863893e8794dda7e4c4a95e331da3eb3f5067dbef580089865e29c7fc with fixture SHA-256 e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69. `NativeProcessBackend` and the authenticated worker channel demonstrated hard cgroup containment, one owner and start effect, exact readiness replay, no replacement after unsupported same-owner readmission, fencing, late-readiness denial, and cleanup. Start, exact start retry, Observe, Stop and Cancel also passed through the versioned O1 framed Unix-stream handler using `UnixStream::pair` and a peer-bound synthetic fixture allowlist. This did not use Kiro’s controller adapter or a production O1 endpoint; Ozmad restart adoption and joined P2 remain open. The full `scripts/check.sh` and `scripts/preflight.sh` pass at this revision."
       ]
     },
     {

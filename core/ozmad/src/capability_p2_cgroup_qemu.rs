@@ -2,13 +2,15 @@
 //! backend. Synthetic membership and revocation keys are development fixtures;
 //! this does not provide the controller O1 endpoint or production authority.
 
+use crate::broker::{BrokerFault, PeerCredentials};
 use crate::broker_listener::BrokerListener;
 use crate::capability_control_lifecycle::{
     AuthorizedCapabilityLifecycle, CapabilityLifecycleHandler,
 };
 use crate::capability_control_protocol::{
-    CapabilityControlHandler, CapabilityControlOperation, CapabilityControlRequest,
-    CapabilityDispatchTarget, CAPABILITY_CONTROL_SCHEMA_VERSION,
+    self, CapabilityControlAuthorizer, CapabilityControlOperation, CapabilityControlRequest,
+    CapabilityControlResponse, CapabilityDispatchTarget, CAPABILITY_CONTROL_SCHEMA_VERSION,
+    MAX_CAPABILITY_CONTROL_FRAME_BYTES,
 };
 use crate::capability_dispatch::{
     QualifiedRef, ReadinessEvidence, ReadinessOutcome, SdkLeaseScopeKind, SdkServiceDispatchLease,
@@ -48,13 +50,14 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const START_SCOPE: &str = "mesh.lease.start";
 const STOP_SCOPE: &str = "mesh.lease.stop";
@@ -628,69 +631,84 @@ fn fixture_request(fixture: &serde_json::Value, step: &str) -> String {
         .to_owned()
 }
 
-fn authorize(
-    operation: CapabilityControlOperation,
-    dispatch_id: &str,
-    request_id: &str,
+struct FixtureO1Authorizer {
+    expected_peer: PeerCredentials,
+    allowed: BTreeMap<String, CapabilityControlOperation>,
+    dispatch_id: String,
     generation: u64,
     credential: SignedMembershipCredential,
     trusted: TrustedMeshLeaseContext,
     time: LocalAdmissionTime,
-) -> AuthorizedCapabilityLifecycle {
-    AuthorizedCapabilityLifecycle::from_verified_policy(
-        operation,
-        dispatch_id,
-        request_id,
-        generation,
-        credential,
-        trusted,
-        time,
-    )
-    .expect("trusted development policy context")
 }
 
-fn invoke_handler<B: LocalLeaseBackend>(
-    control: &mut CapabilityWorkerControl,
-    service: &mut MeshWorkloadService,
-    backend: &mut B,
-    launches: &mut CapabilityLaunchRegistry,
-    operation: CapabilityControlOperation,
-    dispatch_id: &str,
-    request_id: &str,
-    generation: u64,
-    credential: SignedMembershipCredential,
-    trusted: TrustedMeshLeaseContext,
-    time: LocalAdmissionTime,
-) -> serde_json::Value {
-    let authorized = authorize(
-        operation,
-        dispatch_id,
-        request_id,
-        generation,
-        credential,
-        trusted,
-        time,
-    );
-    let request = CapabilityControlRequest {
-        schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
-        request_id: request_id.to_owned(),
-        operation,
-        payload: CapabilityDispatchTarget {
-            dispatch_id: dispatch_id.to_owned(),
-        },
-    };
-    let mut handler = CapabilityLifecycleHandler::new(control, service, backend, launches);
-    let response = handler
-        .handle(&authorized, &request)
-        .expect("P2 lifecycle handler request");
-    serde_json::from_value(response.0).expect("valid lifecycle response")
+impl CapabilityControlAuthorizer for FixtureO1Authorizer {
+    type Context = AuthorizedCapabilityLifecycle;
+
+    fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault> {
+        if peer == self.expected_peer && self.credential.identity == self.trusted.identity {
+            Ok(())
+        } else {
+            Err(BrokerFault::Denied)
+        }
+    }
+
+    fn authorize(
+        &mut self,
+        peer: PeerCredentials,
+        request: &CapabilityControlRequest,
+    ) -> Result<Self::Context, BrokerFault> {
+        if peer != self.expected_peer
+            || request.payload.dispatch_id != self.dispatch_id
+            || self.allowed.get(&request.request_id) != Some(&request.operation)
+        {
+            return Err(BrokerFault::Denied);
+        }
+        AuthorizedCapabilityLifecycle::from_verified_policy(
+            request.operation,
+            self.dispatch_id.clone(),
+            request.request_id.clone(),
+            self.generation,
+            self.credential.clone(),
+            self.trusted.clone(),
+            self.time,
+        )
+    }
 }
 
-fn invoke_handler_shared<B: LocalLeaseBackend>(
+fn fixture_o1_allowlist(
+    fixture: &serde_json::Value,
+) -> BTreeMap<String, CapabilityControlOperation> {
+    [
+        (
+            fixture_request(fixture, "start"),
+            CapabilityControlOperation::Start,
+        ),
+        (
+            fixture_request(fixture, "start_exact_retry"),
+            CapabilityControlOperation::Start,
+        ),
+        (
+            "p2-qemu-observe-ready".into(),
+            CapabilityControlOperation::Observe,
+        ),
+        (
+            fixture_request(fixture, "stop"),
+            CapabilityControlOperation::Stop,
+        ),
+        (
+            "p2-qemu-cancel-after-stop".into(),
+            CapabilityControlOperation::Cancel,
+        ),
+    ]
+    .into()
+}
+
+fn invoke_o1_transport<B: LocalLeaseBackend>(
     control: &mut CapabilityWorkerControl,
     service: &mut MeshWorkloadService,
     backend: &mut B,
     launches: &Arc<Mutex<CapabilityLaunchRegistry>>,
+    allowed: &BTreeMap<String, CapabilityControlOperation>,
     operation: CapabilityControlOperation,
     dispatch_id: &str,
     request_id: &str,
@@ -699,20 +717,161 @@ fn invoke_handler_shared<B: LocalLeaseBackend>(
     trusted: TrustedMeshLeaseContext,
     time: LocalAdmissionTime,
 ) -> io::Result<serde_json::Value> {
-    let mut registry = launches.lock().map_err(|_| invalid("launch lock"))?;
-    Ok(invoke_handler(
-        control,
-        service,
-        backend,
-        &mut registry,
+    let request = CapabilityControlRequest {
+        schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+        request_id: request_id.to_owned(),
         operation,
-        dispatch_id,
-        request_id,
+        payload: CapabilityDispatchTarget {
+            dispatch_id: dispatch_id.to_owned(),
+        },
+    };
+    let (mut client, mut server) = UnixStream::pair()?;
+    let expected_peer = PeerCredentials {
+        pid: unsafe { libc::getpid() } as u32,
+        uid: unsafe { libc::geteuid() },
+        gid: unsafe { libc::getegid() },
+    };
+    let actual_peer = crate::broker::peer_credentials(server.as_raw_fd())?;
+    if actual_peer != expected_peer {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socketpair peer is not the expected fixture process",
+        ));
+    }
+    let mut authorizer = FixtureO1Authorizer {
+        expected_peer,
+        allowed: allowed.clone(),
+        dispatch_id: dispatch_id.to_owned(),
         generation,
         credential,
         trusted,
         time,
-    ))
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    crate::broker::write_json_frame_until(
+        &mut client,
+        &request,
+        deadline,
+        MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
+    )?;
+    let mut registry = launches.lock().map_err(|_| invalid("launch lock"))?;
+    let mut handler = CapabilityLifecycleHandler::new(control, service, backend, &mut registry);
+    capability_control_protocol::serve_one_with_timeout(
+        &mut server,
+        Duration::from_secs(5),
+        &mut authorizer,
+        &mut handler,
+    )?;
+    drop(handler);
+    drop(registry);
+    let response: CapabilityControlResponse = crate::broker::read_json_frame_until(
+        &mut client,
+        deadline,
+        MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
+    )?;
+    response.validate_for(&request).map_err(|fault| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid O1 response: {fault:?}"),
+        )
+    })?;
+    match response.result {
+        Ok(value) => Ok(value.0),
+        Err(fault) => Err(io::Error::other(format!("O1 handler fault: {fault:?}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer() -> PeerCredentials {
+        PeerCredentials {
+            pid: unsafe { libc::getpid() } as u32,
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+        }
+    }
+
+    fn request(
+        request_id: &str,
+        operation: CapabilityControlOperation,
+        dispatch_id: &str,
+    ) -> CapabilityControlRequest {
+        CapabilityControlRequest {
+            schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: request_id.into(),
+            operation,
+            payload: CapabilityDispatchTarget {
+                dispatch_id: dispatch_id.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn fixture_o1_authorizer_binds_peer_identity_dispatch_and_allowlist() {
+        let authority = create_authority(PathBuf::from("unused-p2-test-state"));
+        let trusted = trusted_context(authority.identity.clone(), &"a".repeat(64));
+        let mut authorizer = FixtureO1Authorizer {
+            expected_peer: peer(),
+            allowed: [
+                ("p2-start-1".into(), CapabilityControlOperation::Start),
+                ("p2-observe-1".into(), CapabilityControlOperation::Observe),
+                ("p2-stop-1".into(), CapabilityControlOperation::Stop),
+                ("p2-cancel-1".into(), CapabilityControlOperation::Cancel),
+            ]
+            .into(),
+            dispatch_id: "dispatch-p2-grid".into(),
+            generation: 7,
+            credential: signed_credential(&authority.membership_key, &authority.identity),
+            trusted,
+            time: LocalAdmissionTime {
+                now: authority.now,
+                now_ms: authority.now_ms,
+                max_observation_age_ms: 10_000,
+            },
+        };
+        let good_peer = peer();
+        assert!(authorizer.preflight(good_peer).is_ok());
+        assert!(authorizer
+            .preflight(PeerCredentials {
+                pid: good_peer.pid.wrapping_add(1),
+                ..good_peer
+            })
+            .is_err());
+        assert!(authorizer
+            .authorize(
+                good_peer,
+                &request(
+                    "p2-start-1",
+                    CapabilityControlOperation::Start,
+                    "dispatch-p2-grid"
+                ),
+            )
+            .is_ok());
+        for request in [
+            request(
+                "unlisted",
+                CapabilityControlOperation::Start,
+                "dispatch-p2-grid",
+            ),
+            request(
+                "p2-start-1",
+                CapabilityControlOperation::Cancel,
+                "dispatch-p2-grid",
+            ),
+            request(
+                "p2-start-1",
+                CapabilityControlOperation::Start,
+                "dispatch-other",
+            ),
+        ] {
+            assert!(matches!(
+                authorizer.authorize(good_peer, &request),
+                Err(BrokerFault::Denied)
+            ));
+        }
+    }
 }
 
 /// Run the P2 lifecycle vector against a real cgroup-backed NativeProcessBackend.
@@ -959,13 +1118,15 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     eprintln!("p2-cgroup-fixture-sha256={fixture_digest}");
     eprintln!("p2-cgroup-capability=ProcessTreeContainment:hard");
     eprintln!("p2-cgroup-prepare=committed,spawned=0");
+    let o1_allowlist = fixture_o1_allowlist(&fixture);
 
     let start_id = fixture_request(&fixture, "start");
-    let started = invoke_handler_shared(
+    let started = invoke_o1_transport(
         &mut control,
         &mut service,
         &mut backend,
         &launches,
+        &o1_allowlist,
         CapabilityControlOperation::Start,
         &dispatch_id,
         &start_id,
@@ -978,11 +1139,12 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         return Err(invalid("start effect not reported"));
     }
     let retry_id = fixture_request(&fixture, "start_exact_retry");
-    let retried = invoke_handler_shared(
+    let retried = invoke_o1_transport(
         &mut control,
         &mut service,
         &mut backend,
         &launches,
+        &o1_allowlist,
         CapabilityControlOperation::Start,
         &dispatch_id,
         &retry_id,
@@ -1055,11 +1217,12 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         return Err(invalid("interrupted readiness reply was not replayed"));
     }
     let observe_id = "p2-qemu-observe-ready";
-    let observation = invoke_handler_shared(
+    let observation = invoke_o1_transport(
         &mut control,
         &mut service,
         &mut backend,
         &launches,
+        &o1_allowlist,
         CapabilityControlOperation::Observe,
         &dispatch_id,
         observe_id,
@@ -1122,11 +1285,12 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         return Err(invalid("revocation did not fence one owner exactly once"));
     }
     let stop_id = fixture_request(&fixture, "stop");
-    let stop_result = invoke_handler_shared(
+    let stop_result = invoke_o1_transport(
         &mut control,
         &mut service,
         &mut backend,
         &launches,
+        &o1_allowlist,
         CapabilityControlOperation::Stop,
         &dispatch_id,
         &stop_id,
@@ -1138,6 +1302,24 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     if stop_result["effect"]["observed_stopped"] != true || backend.fences != 1 {
         return Err(invalid("stop after revoke was not idempotent"));
     }
+    let cancel_result = invoke_o1_transport(
+        &mut control,
+        &mut service,
+        &mut backend,
+        &launches,
+        &o1_allowlist,
+        CapabilityControlOperation::Cancel,
+        &dispatch_id,
+        "p2-qemu-cancel-after-stop",
+        generation,
+        membership.clone(),
+        trusted.clone(),
+        time,
+    )?;
+    if cancel_result["effect"]["observed_stopped"] != true || backend.fences != 1 {
+        return Err(invalid("cancel after stop was not idempotent"));
+    }
+    eprintln!("p2-cgroup-o1-transport=unix-pair,serve-one,peer-bound-synthetic,allowlist=start,start-retry,observe,stop,cancel");
     if cgroup_path.exists() {
         return Err(invalid("workload cgroup remains after cleanup"));
     }

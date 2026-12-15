@@ -123,7 +123,7 @@ readiness, and releases the controller handle before reopening for the late
 readiness denial check. These are probe lifecycle fixes; they do not weaken
 peer authentication, launch-handle checks, or cgroup enforcement.
 
-The final opt-in run passed with command
+An earlier opt-in run of the native-backend lifecycle probe passed with command
 `OZMA_QEMU_BOOT_SECONDS=90 scripts/qemu-cgroup-v2-smoke.sh --p2 /tmp/ozmaos-3b-explicit-algorithm-policy-20261215/inputs/provisional-vmlinuz /tmp/ozmaos-p2-cgroup-qemu-verified`.
 Its closed development report is
 `/tmp/ozmaos-p2-cgroup-qemu-verified/boot-report.json`, SHA-256
@@ -147,3 +147,42 @@ same-owner Ozmad restart adoption, and hard containment outside this
 development cgroup guest. This QEMU result still does not run Kiro's local
 adapter or a production O1 endpoint and does not prove Ozmad process restart
 adoption.
+
+### O1 framed transport increment (2026-12-16)
+
+The QEMU-only P2 probe now routes Start, exact Start retry, post-readiness
+Observe, Stop, and Cancel through `capability_control_protocol::serve_one_with_timeout`
+over `UnixStream::pair`, using the existing `CapabilityLifecycleHandler`.
+Its test authorizer binds the kernel PID/UID/GID to the expected fixture
+process and maps that peer to fixed membership/trusted context for the fixture
+dispatch. It accepts only the exact fixture request IDs and operations;
+identity, grants, generation, and authority are never read from request JSON.
+The independent authenticated worker socket path is unchanged. The closed
+development report now records this exact transport and authorization scope,
+and its validator rejects a missing marker or a downgraded transport claim.
+
+Focused local validation passed: the fixture authorizer test, eight report
+validator tests, the `qemu-smoke` build used by the guest runner, shell syntax,
+`scripts/preflight.sh`, full `scripts/check.sh`, and `git diff --check`. The
+first targeted guest attempt stopped in the
+pre-existing cgroup smoke sequence before any P2 marker with
+`cgroup-v2-smoke-error=natural workload exit was not observed`. Its log
+`/tmp/ozmaos-p2-o1-transport-20261216/qemu.log` has SHA-256
+`54aeda7500ec2bcd20d09f9bf7ba9f1c2cd3db049657b10cf4f40739a7233167`; no
+closed report was produced.
+
+A single retry passed using
+`OZMA_QEMU_BOOT_SECONDS=90 scripts/qemu-cgroup-v2-smoke.sh --p2 /tmp/ozmaos-3b-explicit-algorithm-policy-20261215/inputs/provisional-vmlinuz /tmp/ozmaos-p2-o1-transport-20261216-r2`.
+The closed report
+`/tmp/ozmaos-p2-o1-transport-20261216-r2/boot-report.json` has SHA-256
+`52b5cf8863893e8794dda7e4c4a95e331da3eb3f5067dbef580089865e29c7fc`; its
+guest log SHA-256 is
+`b5f97f03a411e15cd93f86c8f904dd4ec614c9a6804018137c33bdb9a3f03e64`. The
+report validates the O1 framed transport marker and closed field together
+with the cgroup lifecycle observations above. Qualification remains `none`.
+
+The socketpair test and synthetic authorizer exercise transport framing and
+handler composition only. They do not provide a production listener, trusted
+controller identity, provider-grant verification, durable outer O1 receipt
+composition, Kiro's controller adapter, or joined P2 acceptance. Keep
+qualification `none` and these gates open.

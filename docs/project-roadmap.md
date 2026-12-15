@@ -4760,14 +4760,17 @@ delivery; controller integration should observe and use host fence-generation
 and readmit hooks.
 
 An opt-in cgroup-v2 QEMU run now passes the shared P2 lifecycle vector through
-OzmaOS `NativeProcessBackend` and the authenticated worker channel. The closed
-development report records hard cgroup containment, one live owner and start
-effect, authenticated readiness replay, unsupported same-owner readmission
-with no replacement, one fence, late-readiness denial, and cleanup; report
-SHA-256 `3fc91ec54f093398b69c51fb46c9993d866ecb33facb4e8baa82ddbe20c377e6`.
-This does not call Kiro's controller adapter or a production O1 endpoint and
-does not establish Ozmad restart adoption. The detailed report, fixture digest
-and remaining limitations are in
+OzmaOS `NativeProcessBackend`, the authenticated worker channel, and the
+versioned O1 framed transport for Start, exact retry, Observe, Stop, and Cancel.
+The transport test uses `UnixStream::pair` with a fixture-only peer-bound
+authorizer. The closed development report records hard cgroup containment, one
+live owner and start effect, authenticated readiness replay, unsupported
+same-owner readmission with no replacement, one fence, late-readiness denial,
+and cleanup; report SHA-256
+`52b5cf8863893e8794dda7e4c4a95e331da3eb3f5067dbef580089865e29c7fc`. This does
+not call Kiro's controller adapter or a production O1 endpoint and does not
+establish Ozmad restart adoption. The detailed report, fixture digest and
+remaining limitations are in
 [`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
 
 **A4 field map:** joint review remains pending in SDK worktree

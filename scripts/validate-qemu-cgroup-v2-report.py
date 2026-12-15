@@ -27,6 +27,7 @@ P2_MARKERS = [
     "p2-cgroup-prepare=committed,spawned=0",
     "p2-cgroup-start=one-owner,one-effect,populated-1",
     "p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0",
+    "p2-cgroup-o1-transport=unix-pair,serve-one,peer-bound-synthetic,allowlist=start,start-retry,observe,stop,cancel",
     "p2-cgroup-readmit=unsupported,replacement-starts=0",
     "p2-cgroup-revoke-stop=one-fence,late-readiness-denied,active-sessions=0",
     "p2-cgroup-cleanup=populated-0,cgroup-removed",
@@ -104,6 +105,12 @@ def validate(value: Any, report_path: pathlib.Path) -> None:
             "active_sessions_after_revoke": 0,
             "cgroup_populated_after_cleanup": False,
             "cgroup_removed_after_cleanup": True,
+            "o1_transport": {
+                "transport": "UnixStream::pair + serve_one_with_timeout",
+                "authorization": "peer-bound synthetic fixture allowlist",
+                "operations": ["start", "start-retry", "observe", "stop", "cancel"],
+                "qualification": "none",
+            },
             "qualification": "none",
         }
         require(p2 == expected_p2, "P2 report does not preserve required lifecycle/containment findings")
