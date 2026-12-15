@@ -2159,6 +2159,24 @@ mod tests {
             control.lifecycle("dispatch-1").unwrap().phase,
             crate::capability_dispatch::DispatchPhase::Stopped { accepted_epoch: 2 }
         );
+        assert!(matches!(
+            control.record_readiness(
+                "stale-ready-after-stop",
+                ReadinessEvidence {
+                    dispatch_id: "dispatch-1".into(),
+                    workload_id: "mesh-workload-1".into(),
+                    desired_revision: revision,
+                    generation: 7,
+                    sdk_lease_id: "sdk-lease-1".into(),
+                    outcome: ReadinessOutcome::Ready,
+                },
+            ),
+            Err(
+                crate::capability_worker_control::CapabilityWorkerControlError::Dispatch(
+                    crate::capability_dispatch::DispatchStoreError::InvalidTransition
+                )
+            )
+        ));
 
         drop(control);
         let reopened = CapabilityWorkerControl::open(&dispatch_path).unwrap();
