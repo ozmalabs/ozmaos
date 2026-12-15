@@ -22,7 +22,9 @@ use crate::membership_credential::{
     SignedMembershipCredential,
 };
 use crate::placement_model::{rank_candidates, NodeCapacity, ResourceVector};
-use crate::resource_graph_lease::{ResourceLease, ResourceLeaseRequest};
+use crate::resource_graph_lease::{
+    FenceAcknowledgement, FenceCommand, ResourceLease, ResourceLeaseRequest,
+};
 use crate::workload::{
     BackendKind, DesiredPhase, FailureCode, LocalWorkloadStore, MutationDisposition, ObservedPhase,
     WorkloadError, WorkloadId, WorkloadObserved, WorkloadOwnerId, WorkloadRequirements,
@@ -480,6 +482,71 @@ impl MeshLocalAdmission {
         credential: &SignedMembershipCredential,
         trusted: &TrustedMeshLeaseStopContext<'_>,
     ) -> Result<StopDisposition, MeshLocalAdmissionError> {
+        let command = self.begin_stop_fence(credential, trusted)?;
+        let Some(acknowledgement) =
+            self.perform_stop_fence(backend, credential, trusted, &command)?
+        else {
+            return Ok(StopDisposition::PendingFenceOrDrain);
+        };
+        if self.confirm_fence(&command, &acknowledgement)? {
+            Ok(StopDisposition::Released)
+        } else {
+            Ok(StopDisposition::PendingFenceOrDrain)
+        }
+    }
+
+    /// Persist the exact lease fencing command without performing the backend
+    /// effect. An O1 coordinator can record the same required epoch in its
+    /// dispatch journal before calling `perform_stop_fence`.
+    pub fn begin_stop_fence(
+        &mut self,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseStopContext<'_>,
+    ) -> Result<FenceCommand, MeshLocalAdmissionError> {
+        self.authorize_stop_lease(credential, trusted)?;
+        let (_, command) = self
+            .coordinator
+            .begin_fence(trusted.lease_id, trusted.now_ms)?;
+        Ok(command)
+    }
+
+    /// Recheck membership and lease binding at the effect boundary, then ask
+    /// the backend to fence and drain the exact persisted command. A missing
+    /// acknowledgement leaves the resource lease held.
+    pub fn perform_stop_fence<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseStopContext<'_>,
+        command: &FenceCommand,
+    ) -> Result<Option<FenceAcknowledgement>, MeshLocalAdmissionError> {
+        self.authorize_stop_lease(credential, trusted)?;
+        if command.lease_id != trusted.lease_id {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch);
+        }
+        self.coordinator
+            .fence_and_drain(backend, command)
+            .map_err(Into::into)
+    }
+
+    /// Confirm a previously persisted dispatch fence acknowledgement and
+    /// release the resource reservation only when it matches the exact lease
+    /// command and reports all effects drained.
+    pub fn confirm_fence(
+        &mut self,
+        command: &FenceCommand,
+        acknowledgement: &FenceAcknowledgement,
+    ) -> Result<bool, MeshLocalAdmissionError> {
+        self.coordinator
+            .confirm_fence(command, acknowledgement)
+            .map_err(Into::into)
+    }
+
+    fn authorize_stop_lease(
+        &mut self,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseStopContext<'_>,
+    ) -> Result<ResourceLease, MeshLocalAdmissionError> {
         self.verify_scope(credential, trusted.identity, STOP_SCOPE, trusted.now)?;
         let lease = self
             .coordinator
@@ -494,8 +561,35 @@ impl MeshLocalAdmission {
         if !lease.permitted_operations.contains("stop") {
             return Err(MeshLocalAdmissionError::ScopeDenied);
         }
+        Ok(lease.clone())
+    }
+
+    pub fn begin_revoked_lease_fence(
+        &mut self,
+        identity: &EnrollmentIdentity,
+        lease_id: &str,
+        now: SystemTime,
+        now_ms: u64,
+    ) -> Result<FenceCommand, MeshLocalAdmissionError> {
+        self.validate_revoked_lease(identity, lease_id, now)?;
+        let (_, command) = self.coordinator.begin_fence(lease_id, now_ms)?;
+        Ok(command)
+    }
+
+    pub fn perform_revoked_lease_fence<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        identity: &EnrollmentIdentity,
+        lease_id: &str,
+        now: SystemTime,
+        command: &FenceCommand,
+    ) -> Result<Option<FenceAcknowledgement>, MeshLocalAdmissionError> {
+        self.validate_revoked_lease(identity, lease_id, now)?;
+        if command.lease_id != lease_id {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch);
+        }
         self.coordinator
-            .stop(backend, trusted.lease_id, trusted.now_ms)
+            .fence_and_drain(backend, command)
             .map_err(Into::into)
     }
 
@@ -662,6 +756,14 @@ pub struct MeshWorkloadStopReply {
     pub desired_revision: u64,
     pub disposition: StopDisposition,
     pub observed_stopped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshWorkloadStopIntent {
+    pub workload_id: WorkloadId,
+    pub lease_id: String,
+    pub desired_revision: u64,
+    pub owner: WorkloadOwnerId,
 }
 
 #[derive(Serialize)]
@@ -968,6 +1070,79 @@ impl MeshWorkloadService {
         trusted: &TrustedMeshLeaseContext,
         request: MeshWorkloadStop,
     ) -> Result<MeshWorkloadStopReply, MeshWorkloadError> {
+        let time = request.time;
+        let intent = self.prepare_stop_intent(credential, trusted, request)?;
+        if self
+            .workloads
+            .snapshot()
+            .observed(&intent.workload_id)
+            .is_some_and(|observed| {
+                observed.phase == ObservedPhase::Stopped
+                    && observed.applied_revision == Some(intent.desired_revision)
+            })
+        {
+            return Ok(MeshWorkloadStopReply {
+                desired_revision: intent.desired_revision,
+                disposition: StopDisposition::Released,
+                observed_stopped: true,
+            });
+        }
+        let command = self.begin_stop_fence(credential, trusted, &intent, time)?;
+        let acknowledgement =
+            match self.perform_stop_fence(backend, credential, trusted, &intent, &command, time) {
+                Ok(acknowledgement) => acknowledgement,
+                Err(error) => {
+                    self.mark_stop_uncertain(&intent.workload_id, intent.desired_revision)?;
+                    return Err(error);
+                }
+            };
+        self.confirm_stop_fence(&intent, &command, acknowledgement)
+    }
+
+    /// Commit durable stopped desired state after rechecking the trusted
+    /// membership scope, but do not begin fencing. O1 callers persist their
+    /// dispatch stop intent before invoking this method.
+    /// Check authorization, ownership, lease binding and CAS revision without
+    /// mutating desired state. O1 uses this before recording its own intent.
+    pub fn preflight_stop_intent(
+        &mut self,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        workload_id: &WorkloadId,
+        expected_workload_revision: u64,
+        time: LocalAdmissionTime,
+    ) -> Result<(), MeshWorkloadError> {
+        let snapshot = self.workloads.snapshot();
+        if snapshot.owner(workload_id) != Some(&trusted.owner) {
+            return Err(WorkloadError::AccessDenied.into());
+        }
+        let desired = snapshot
+            .desired(workload_id)
+            .ok_or(WorkloadError::MissingWorkload)?;
+        let lease_id = desired
+            .admission_reservation_id
+            .as_deref()
+            .ok_or(WorkloadError::AdmissionReservationRequired)?;
+        if desired.revision != expected_workload_revision {
+            return Err(MeshWorkloadError::RevisionConflict);
+        }
+        let context = TrustedMeshLeaseStopContext {
+            identity: &trusted.identity,
+            owner: &trusted.owner,
+            lease_id,
+            now: time.now,
+            now_ms: time.now_ms,
+        };
+        self.admission.authorize_stop_lease(credential, &context)?;
+        Ok(())
+    }
+
+    pub fn prepare_stop_intent(
+        &mut self,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        request: MeshWorkloadStop,
+    ) -> Result<MeshWorkloadStopIntent, MeshWorkloadError> {
         let MeshWorkloadStop {
             workload_id,
             request_id,
@@ -986,6 +1161,15 @@ impl MeshWorkloadService {
             .admission_reservation_id
             .clone()
             .ok_or(WorkloadError::AdmissionReservationRequired)?;
+        let stop_context = TrustedMeshLeaseStopContext {
+            identity: &trusted.identity,
+            owner: &trusted.owner,
+            lease_id: &reservation_id,
+            now: time.now,
+            now_ms: time.now_ms,
+        };
+        self.admission
+            .authorize_stop_lease(credential, &stop_context)?;
         let canonical = serde_json::to_vec(&(
             trusted.owner.as_str(),
             request_id.as_str(),
@@ -1013,49 +1197,264 @@ impl MeshWorkloadService {
         if stopped.phase != DesiredPhase::Stopped {
             return Err(WorkloadError::NotConverged.into());
         }
-        let existing_observation = self.workloads.snapshot().observed(&workload_id).cloned();
-        if existing_observation.as_ref().is_some_and(|observed| {
-            observed.phase == ObservedPhase::Stopped
-                && observed.applied_revision == Some(stopped.revision)
-        }) {
-            return Ok(MeshWorkloadStopReply {
-                desired_revision: stopped.revision,
-                disposition: StopDisposition::Released,
-                observed_stopped: true,
-            });
-        }
-        let stop_context = TrustedMeshLeaseStopContext {
+        Ok(MeshWorkloadStopIntent {
+            workload_id,
+            lease_id: reservation_id,
+            desired_revision: stopped.revision,
+            owner: trusted.owner.clone(),
+        })
+    }
+
+    pub fn begin_stop_fence(
+        &mut self,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        intent: &MeshWorkloadStopIntent,
+        time: LocalAdmissionTime,
+    ) -> Result<FenceCommand, MeshWorkloadError> {
+        self.validate_stop_intent(intent, trusted)?;
+        let context = TrustedMeshLeaseStopContext {
             identity: &trusted.identity,
             owner: &trusted.owner,
-            lease_id: &reservation_id,
+            lease_id: &intent.lease_id,
             now: time.now,
             now_ms: time.now_ms,
         };
-        let disposition = match self.admission.stop(backend, credential, &stop_context) {
-            Ok(disposition) => disposition,
-            Err(error) => {
-                self.mark_stop_uncertain(&workload_id, stopped.revision)?;
-                return Err(error.into());
-            }
+        self.admission
+            .begin_stop_fence(credential, &context)
+            .map_err(Into::into)
+    }
+
+    pub fn perform_stop_fence<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        intent: &MeshWorkloadStopIntent,
+        command: &FenceCommand,
+        time: LocalAdmissionTime,
+    ) -> Result<Option<FenceAcknowledgement>, MeshWorkloadError> {
+        self.validate_stop_intent(intent, trusted)?;
+        let context = TrustedMeshLeaseStopContext {
+            identity: &trusted.identity,
+            owner: &trusted.owner,
+            lease_id: &intent.lease_id,
+            now: time.now,
+            now_ms: time.now_ms,
         };
-        let observed_stopped = disposition == StopDisposition::Released;
-        if observed_stopped {
+        self.admission
+            .perform_stop_fence(backend, credential, &context, command)
+            .map_err(Into::into)
+    }
+
+    /// Confirm only after an O1 caller has persisted the matching acknowledgement.
+    /// `None` or a rejected acknowledgement keeps the workload reservation held.
+    pub fn confirm_stop_fence(
+        &mut self,
+        intent: &MeshWorkloadStopIntent,
+        command: &FenceCommand,
+        acknowledgement: Option<FenceAcknowledgement>,
+    ) -> Result<MeshWorkloadStopReply, MeshWorkloadError> {
+        if command.lease_id != intent.lease_id {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch.into());
+        }
+        let released = if let Some(acknowledgement) = acknowledgement.as_ref() {
+            self.admission.confirm_fence(command, acknowledgement)?
+        } else {
+            false
+        };
+        if released {
             self.workloads.set_observed(
-                &workload_id,
+                &intent.workload_id,
                 WorkloadObserved {
                     phase: ObservedPhase::Stopped,
-                    applied_revision: Some(stopped.revision),
+                    applied_revision: Some(intent.desired_revision),
                     failure: None,
                 },
             )?;
         } else {
-            self.mark_stop_uncertain(&workload_id, stopped.revision)?;
+            self.mark_stop_uncertain(&intent.workload_id, intent.desired_revision)?;
         }
         Ok(MeshWorkloadStopReply {
-            desired_revision: stopped.revision,
-            disposition,
-            observed_stopped,
+            desired_revision: intent.desired_revision,
+            disposition: if released {
+                StopDisposition::Released
+            } else {
+                StopDisposition::PendingFenceOrDrain
+            },
+            observed_stopped: released,
         })
+    }
+
+    fn validate_stop_intent(
+        &self,
+        intent: &MeshWorkloadStopIntent,
+        trusted: &TrustedMeshLeaseContext,
+    ) -> Result<(), MeshWorkloadError> {
+        let snapshot = self.workloads.snapshot();
+        let desired = snapshot
+            .desired(&intent.workload_id)
+            .ok_or(WorkloadError::MissingWorkload)?;
+        if intent.owner != trusted.owner
+            || snapshot.owner(&intent.workload_id) != Some(&intent.owner)
+            || desired.phase != DesiredPhase::Stopped
+            || desired.revision != intent.desired_revision
+            || desired.admission_reservation_id.as_deref() != Some(intent.lease_id.as_str())
+        {
+            return Err(MeshWorkloadError::RevisionConflict);
+        }
+        Ok(())
+    }
+
+    /// Commit stopped desired state for a revoked workload without invoking
+    /// any backend effect. The signed revocation snapshot and exact lease are
+    /// checked before the mutation; callers must persist their dispatch revoke
+    /// intent before invoking this method.
+    /// Validate signed revocation, exact node identity, owner, lease and CAS
+    /// revision without mutating desired state.
+    pub fn preflight_revoked_stop_intent(
+        &mut self,
+        request: &MeshRevokedWorkloadStop,
+    ) -> Result<(), MeshWorkloadError> {
+        let snapshot = self.workloads.snapshot();
+        let owner = snapshot
+            .owner(&request.workload_id)
+            .ok_or(WorkloadError::MissingWorkload)?;
+        let desired = snapshot
+            .desired(&request.workload_id)
+            .ok_or(WorkloadError::MissingWorkload)?;
+        let lease_id = desired
+            .admission_reservation_id
+            .as_deref()
+            .ok_or(WorkloadError::AdmissionReservationRequired)?;
+        if desired.revision != request.expected_workload_revision {
+            return Err(MeshWorkloadError::RevisionConflict);
+        }
+        self.admission.validate_revoked_workload_lease(
+            &request.identity,
+            lease_id,
+            owner,
+            &desired.artifact_digest,
+            request.now,
+        )?;
+        Ok(())
+    }
+
+    pub fn prepare_revoked_stop_intent(
+        &mut self,
+        request: MeshRevokedWorkloadStop,
+    ) -> Result<MeshWorkloadStopIntent, MeshWorkloadError> {
+        let snapshot = self.workloads.snapshot();
+        let owner = snapshot
+            .owner(&request.workload_id)
+            .cloned()
+            .ok_or(WorkloadError::MissingWorkload)?;
+        let desired = snapshot
+            .desired(&request.workload_id)
+            .cloned()
+            .ok_or(WorkloadError::MissingWorkload)?;
+        let lease_id = desired
+            .admission_reservation_id
+            .clone()
+            .ok_or(WorkloadError::AdmissionReservationRequired)?;
+        self.admission.validate_revoked_workload_lease(
+            &request.identity,
+            &lease_id,
+            &owner,
+            &desired.artifact_digest,
+            request.now,
+        )?;
+        let canonical = serde_json::to_vec(&(
+            "revoked-node-stop-v1",
+            owner.as_str(),
+            request.request_id.as_str(),
+            request.workload_id.as_str(),
+            request.expected_workload_revision,
+            request.identity.node_id.0.as_str(),
+            request.identity.public_key_fingerprint.0.as_str(),
+        ))
+        .map_err(|_| WorkloadError::Invalid("revoked mesh workload stop encoding"))?;
+        let mutation = self.workloads.stop_idempotent(WorkloadStopMutation {
+            owner: owner.clone(),
+            request_id: request.request_id,
+            request_digest: hex(&Sha256::digest(canonical)),
+            id: request.workload_id.clone(),
+            expected_workload_revision: request.expected_workload_revision,
+        })?;
+        if mutation.result.disposition == MutationDisposition::Conflict {
+            return Err(MeshWorkloadError::RevisionConflict);
+        }
+        let stopped = self
+            .workloads
+            .snapshot()
+            .desired(&request.workload_id)
+            .cloned()
+            .ok_or(WorkloadError::MissingWorkload)?;
+        if stopped.phase != DesiredPhase::Stopped
+            || stopped.admission_reservation_id.as_deref() != Some(lease_id.as_str())
+        {
+            return Err(WorkloadError::NotConverged.into());
+        }
+        Ok(MeshWorkloadStopIntent {
+            workload_id: request.workload_id,
+            lease_id,
+            desired_revision: stopped.revision,
+            owner,
+        })
+    }
+
+    pub fn begin_revoked_stop_fence(
+        &mut self,
+        identity: &EnrollmentIdentity,
+        intent: &MeshWorkloadStopIntent,
+        now: SystemTime,
+        now_ms: u64,
+    ) -> Result<FenceCommand, MeshWorkloadError> {
+        self.validate_revoked_stop_intent(identity, intent, now)?;
+        self.admission
+            .begin_revoked_lease_fence(identity, &intent.lease_id, now, now_ms)
+            .map_err(Into::into)
+    }
+
+    pub fn perform_revoked_stop_fence<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        identity: &EnrollmentIdentity,
+        intent: &MeshWorkloadStopIntent,
+        command: &FenceCommand,
+        now: SystemTime,
+    ) -> Result<Option<FenceAcknowledgement>, MeshWorkloadError> {
+        self.validate_revoked_stop_intent(identity, intent, now)?;
+        self.admission
+            .perform_revoked_lease_fence(backend, identity, &intent.lease_id, now, command)
+            .map_err(Into::into)
+    }
+
+    fn validate_revoked_stop_intent(
+        &mut self,
+        identity: &EnrollmentIdentity,
+        intent: &MeshWorkloadStopIntent,
+        now: SystemTime,
+    ) -> Result<(), MeshWorkloadError> {
+        let snapshot = self.workloads.snapshot();
+        let desired = snapshot
+            .desired(&intent.workload_id)
+            .ok_or(WorkloadError::MissingWorkload)?;
+        if snapshot.owner(&intent.workload_id) != Some(&intent.owner)
+            || desired.phase != DesiredPhase::Stopped
+            || desired.revision != intent.desired_revision
+            || desired.admission_reservation_id.as_deref() != Some(intent.lease_id.as_str())
+        {
+            return Err(MeshWorkloadError::RevisionConflict);
+        }
+        self.admission.validate_revoked_workload_lease(
+            identity,
+            &intent.lease_id,
+            &intent.owner,
+            &desired.artifact_digest,
+            now,
+        )?;
+        Ok(())
     }
 
     /// Commit stopped intent for a revoked node's workload, then use the
@@ -1575,6 +1974,437 @@ mod tests {
             backend: crate::workload::BackendKind::Wasm,
             artifact_digest: "a".repeat(64),
         }
+    }
+
+    struct JournalCheckingBackend {
+        dispatch_path: std::path::PathBuf,
+        observed_start_intent: bool,
+        observed_fence_intent: bool,
+        starts: usize,
+        fences: usize,
+    }
+
+    impl JournalCheckingBackend {
+        fn phase(&self) -> String {
+            let bytes = fs::read(&self.dispatch_path).unwrap();
+            let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            snapshot["lifecycles"][0]["lifecycle"]["phase"]["phase"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    }
+
+    impl LocalLeaseBackend for JournalCheckingBackend {
+        fn start(&mut self, _lease: &ResourceLease) -> Result<(), String> {
+            self.starts += 1;
+            self.observed_start_intent |= self.phase() == "start_intent";
+            Ok(())
+        }
+
+        fn fence_and_drain(
+            &mut self,
+            _lease: &ResourceLease,
+            command: &FenceCommand,
+        ) -> Result<Option<FenceAcknowledgement>, String> {
+            self.fences += 1;
+            self.observed_fence_intent |= self.phase() == "fence_intent";
+            Ok(Some(FenceAcknowledgement {
+                node_id: command.node_id.clone(),
+                accepted_token: command.required_token,
+                outstanding_effects_drained: true,
+            }))
+        }
+    }
+
+    #[test]
+    fn capability_control_journals_start_and_fence_before_backend_effects() {
+        use crate::capability_dispatch::{
+            QualifiedRef, ReadinessEvidence, ReadinessOutcome, SdkLeaseScopeKind,
+            SdkServiceDispatchLease,
+        };
+        use crate::capability_worker_control::{
+            CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
+            CapabilityWorkerControl, VerifiedWorkloadAuthority,
+        };
+
+        let fixtures = fixtures();
+        let membership = signed_credential(
+            &fixtures.membership_key,
+            &fixtures.identity,
+            &["mesh.lease.start", "mesh.lease.stop"],
+        );
+        let mut trusted = context(fixtures.identity.clone());
+        trusted.request_id = "workload-submit-1".into();
+        let time = LocalAdmissionTime {
+            now: fixtures.now,
+            now_ms: 1_800_000_100_000,
+            max_observation_age_ms: 10_000,
+        };
+        let authority = VerifiedWorkloadAuthority {
+            credential: &membership,
+            trusted: &trusted,
+            time,
+        };
+        let dispatch_path = fixtures.directory.join("capability-dispatch.json");
+        let mut control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = JournalCheckingBackend {
+            dispatch_path: dispatch_path.clone(),
+            observed_start_intent: false,
+            observed_fence_intent: false,
+            starts: 0,
+            fences: 0,
+        };
+        let submit = workload_submit("node-local");
+        let intent = CapabilityDispatchIntent {
+            dispatch_id: "dispatch-1".into(),
+            manifest_digest: "c".repeat(64),
+            template_id: "grid.read".into(),
+            principal: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "user-1".into(),
+            },
+            instance: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "instance-1".into(),
+            },
+            session: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "session-1".into(),
+            },
+            sdk_lease: SdkServiceDispatchLease {
+                lease_id: "sdk-lease-1".into(),
+                scope_kind: SdkLeaseScopeKind::Session,
+                scope: QualifiedRef {
+                    mesh: "mesh-a".into(),
+                    id: "session-1".into(),
+                },
+            },
+        };
+        let prepared = control
+            .prepare(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityPrepareRequest {
+                    dispatch_request_id: "dispatch-prepare-1".into(),
+                    intent,
+                    workload: submit,
+                },
+            )
+            .unwrap();
+        assert_eq!(backend.starts, 0, "prepare must not execute the workload");
+        let revision = prepared.workload.desired_revision.unwrap();
+        assert_eq!(
+            control.lifecycle("dispatch-1").unwrap().phase,
+            crate::capability_dispatch::DispatchPhase::Prepared
+        );
+
+        let start = || CapabilityStartRequest {
+            request_id: "start-1".into(),
+            dispatch_id: "dispatch-1".into(),
+            expected_revision: revision,
+            generation: 7,
+        };
+        control
+            .start(&mut service, &mut backend, &authority, start())
+            .unwrap();
+        control
+            .start(&mut service, &mut backend, &authority, start())
+            .unwrap();
+        assert_eq!(
+            backend.starts, 1,
+            "exact retry must have one backend effect"
+        );
+        assert!(
+            backend.observed_start_intent,
+            "start intent must be durable before backend start"
+        );
+        control
+            .record_readiness(
+                "ready-1",
+                ReadinessEvidence {
+                    dispatch_id: "dispatch-1".into(),
+                    workload_id: "mesh-workload-1".into(),
+                    desired_revision: revision,
+                    generation: 7,
+                    sdk_lease_id: "sdk-lease-1".into(),
+                    outcome: ReadinessOutcome::Ready,
+                },
+            )
+            .unwrap();
+
+        let stopped = control
+            .stop(
+                &mut service,
+                &mut backend,
+                &authority,
+                "dispatch-1",
+                MeshWorkloadStop {
+                    workload_id: WorkloadId::parse("mesh-workload-1").unwrap(),
+                    request_id: "stop-1".into(),
+                    expected_workload_revision: revision,
+                    time,
+                },
+            )
+            .unwrap();
+        assert!(stopped.observed_stopped);
+        assert!(
+            backend.observed_fence_intent,
+            "fence intent must be durable before backend drain"
+        );
+        assert_eq!(backend.fences, 1);
+        assert_eq!(
+            control.lifecycle("dispatch-1").unwrap().phase,
+            crate::capability_dispatch::DispatchPhase::Stopped { accepted_epoch: 2 }
+        );
+
+        drop(control);
+        let reopened = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        assert!(matches!(
+            reopened.lifecycle("dispatch-1").unwrap().phase,
+            crate::capability_dispatch::DispatchPhase::Stopped { .. }
+        ));
+        assert_eq!(backend.starts, 1);
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn capability_control_revoke_journals_intent_before_fence_and_reopens_terminal() {
+        use crate::capability_dispatch::{
+            QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease,
+        };
+        use crate::capability_worker_control::{
+            CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
+            CapabilityWorkerControl, VerifiedWorkloadAuthority,
+        };
+
+        let fixtures = fixtures();
+        let membership = workload_credential(&fixtures);
+        let mut trusted = context(fixtures.identity.clone());
+        trusted.request_id = "workload-submit-1".into();
+        let time = admission_time(fixtures.now, 1_800_000_100_000);
+        let authority = VerifiedWorkloadAuthority {
+            credential: &membership,
+            trusted: &trusted,
+            time,
+        };
+        let dispatch_path = fixtures.directory.join("capability-revoke-dispatch.json");
+        let mut control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = JournalCheckingBackend {
+            dispatch_path: dispatch_path.clone(),
+            observed_start_intent: false,
+            observed_fence_intent: false,
+            starts: 0,
+            fences: 0,
+        };
+        let prepared = control
+            .prepare(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityPrepareRequest {
+                    dispatch_request_id: "dispatch-prepare-1".into(),
+                    intent: CapabilityDispatchIntent {
+                        dispatch_id: "dispatch-revoke".into(),
+                        manifest_digest: "d".repeat(64),
+                        template_id: "grid.read".into(),
+                        principal: QualifiedRef {
+                            mesh: "mesh-a".into(),
+                            id: "user-1".into(),
+                        },
+                        instance: QualifiedRef {
+                            mesh: "mesh-a".into(),
+                            id: "instance-1".into(),
+                        },
+                        session: QualifiedRef {
+                            mesh: "mesh-a".into(),
+                            id: "session-1".into(),
+                        },
+                        sdk_lease: SdkServiceDispatchLease {
+                            lease_id: "sdk-lease-revoke".into(),
+                            scope_kind: SdkLeaseScopeKind::Session,
+                            scope: QualifiedRef {
+                                mesh: "mesh-a".into(),
+                                id: "session-1".into(),
+                            },
+                        },
+                    },
+                    workload: workload_submit("node-local"),
+                },
+            )
+            .unwrap();
+        control
+            .start(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityStartRequest {
+                    request_id: "start-revoke".into(),
+                    dispatch_id: "dispatch-revoke".into(),
+                    expected_revision: prepared.workload.desired_revision.unwrap(),
+                    generation: 9,
+                },
+            )
+            .unwrap();
+        let verifier =
+            PinnedRevocationVerifier::new(fixtures.revocation_key.verifying_key().to_bytes())
+                .unwrap();
+        service
+            .admission
+            .accept_revocation_snapshot(
+                &verifier,
+                &signed_revocations(
+                    &fixtures.revocation_key,
+                    2,
+                    vec![RevokedIdentity {
+                        node_id: fixtures.identity.node_id.clone(),
+                        public_key_fingerprint: fixtures.identity.public_key_fingerprint.clone(),
+                    }],
+                ),
+                fixtures.now,
+            )
+            .unwrap();
+
+        let revoked = control
+            .revoke(
+                &mut service,
+                &mut backend,
+                "dispatch-revoke",
+                MeshRevokedWorkloadStop {
+                    identity: fixtures.identity.clone(),
+                    workload_id: WorkloadId::parse("mesh-workload-1").unwrap(),
+                    request_id: "revoke-1".into(),
+                    expected_workload_revision: prepared.workload.desired_revision.unwrap(),
+                    now: fixtures.now,
+                    now_ms: 1_800_000_100_001,
+                },
+            )
+            .unwrap();
+        assert!(revoked.observed_stopped);
+        assert!(
+            backend.observed_fence_intent,
+            "fence intent must precede revoked-workload drain"
+        );
+        assert_eq!(backend.fences, 1);
+        drop(control);
+        let reopened = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        assert!(matches!(
+            reopened.lifecycle("dispatch-revoke").unwrap().phase,
+            crate::capability_dispatch::DispatchPhase::Revoked { .. }
+        ));
+        assert_eq!(backend.starts, 1);
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn capability_control_interrupted_start_reopens_uncertain_and_blocks_retry() {
+        use crate::capability_dispatch::{
+            QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease,
+        };
+        use crate::capability_worker_control::{
+            CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
+            CapabilityWorkerControl, CapabilityWorkerControlError, VerifiedWorkloadAuthority,
+        };
+
+        let fixtures = fixtures();
+        let membership = workload_credential(&fixtures);
+        let mut trusted = context(fixtures.identity.clone());
+        trusted.request_id = "workload-submit-1".into();
+        let time = admission_time(fixtures.now, 1_800_000_100_000);
+        let authority = VerifiedWorkloadAuthority {
+            credential: &membership,
+            trusted: &trusted,
+            time,
+        };
+        let dispatch_path = fixtures
+            .directory
+            .join("capability-uncertain-dispatch.json");
+        let mut control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend {
+            fail_start_after_effect_once: true,
+            ..FakeCgroupBackend::default()
+        };
+        let prepared = control
+            .prepare(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityPrepareRequest {
+                    dispatch_request_id: "dispatch-prepare-1".into(),
+                    intent: CapabilityDispatchIntent {
+                        dispatch_id: "dispatch-uncertain".into(),
+                        manifest_digest: "e".repeat(64),
+                        template_id: "grid.read".into(),
+                        principal: QualifiedRef {
+                            mesh: "mesh-a".into(),
+                            id: "user-1".into(),
+                        },
+                        instance: QualifiedRef {
+                            mesh: "mesh-a".into(),
+                            id: "instance-1".into(),
+                        },
+                        session: QualifiedRef {
+                            mesh: "mesh-a".into(),
+                            id: "session-1".into(),
+                        },
+                        sdk_lease: SdkServiceDispatchLease {
+                            lease_id: "sdk-lease-uncertain".into(),
+                            scope_kind: SdkLeaseScopeKind::Session,
+                            scope: QualifiedRef {
+                                mesh: "mesh-a".into(),
+                                id: "session-1".into(),
+                            },
+                        },
+                    },
+                    workload: workload_submit("node-local"),
+                },
+            )
+            .unwrap();
+        let start = CapabilityStartRequest {
+            request_id: "start-uncertain".into(),
+            dispatch_id: "dispatch-uncertain".into(),
+            expected_revision: prepared.workload.desired_revision.unwrap(),
+            generation: 10,
+        };
+        assert!(matches!(
+            control.start(&mut service, &mut backend, &authority, start),
+            Err(CapabilityWorkerControlError::StartUncertain { .. })
+        ));
+        assert_eq!(
+            backend.started.len(),
+            1,
+            "backend effect occurred before lost acknowledgement"
+        );
+        drop(control);
+        let mut reopened = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        assert!(matches!(
+            reopened.lifecycle("dispatch-uncertain").unwrap().phase,
+            crate::capability_dispatch::DispatchPhase::Uncertain { .. }
+        ));
+        assert!(matches!(
+            reopened.start(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityStartRequest {
+                    request_id: "start-retry-after-reopen".into(),
+                    dispatch_id: "dispatch-uncertain".into(),
+                    expected_revision: prepared.workload.desired_revision.unwrap(),
+                    generation: 10,
+                },
+            ),
+            Err(CapabilityWorkerControlError::RecoveryRequired)
+        ));
+        assert_eq!(
+            backend.started.len(),
+            1,
+            "reopen must block a blind second start"
+        );
+        fs::remove_dir_all(fixtures.directory).unwrap();
     }
 
     #[test]
@@ -2488,6 +3318,99 @@ mod tests {
         assert_eq!(desired.phase, DesiredPhase::Stopped);
         assert_eq!(observed.phase, ObservedPhase::Stopped);
         assert_eq!(observed.applied_revision, Some(desired.revision));
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn staged_mesh_stop_exposes_fence_command_before_effect_and_confirmation() {
+        let fixtures = fixtures();
+        let credential = workload_credential(&fixtures);
+        let trusted = context(fixtures.identity.clone());
+        let time = admission_time(fixtures.now, 1_800_000_100_000);
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend::default();
+        let prepared = service
+            .prepare(
+                &mut backend,
+                &credential,
+                &trusted,
+                workload_submit("node-local"),
+                time,
+            )
+            .unwrap();
+        let id = WorkloadId::parse("mesh-workload-1").unwrap();
+        let running_revision = prepared.desired_revision.unwrap();
+        service
+            .start_prepared(
+                &mut backend,
+                &credential,
+                &trusted,
+                &id,
+                running_revision,
+                time,
+            )
+            .unwrap();
+
+        let intent = service
+            .prepare_stop_intent(
+                &credential,
+                &trusted,
+                MeshWorkloadStop {
+                    workload_id: id.clone(),
+                    request_id: "stop-staged".into(),
+                    expected_workload_revision: running_revision,
+                    time,
+                },
+            )
+            .unwrap();
+        assert_eq!(intent.lease_id, prepared.lease_id);
+        assert_eq!(intent.desired_revision, running_revision + 1);
+        assert_eq!(backend.started.len(), 1);
+        assert_eq!(backend.started[0].lease_id, intent.lease_id);
+
+        let command = service
+            .begin_stop_fence(&credential, &trusted, &intent, time)
+            .unwrap();
+        assert_eq!(command.lease_id, intent.lease_id);
+        assert!(command.required_token > command.previous_token);
+        assert_eq!(backend.started.len(), 1);
+        assert_eq!(backend.started[0].lease_id, intent.lease_id);
+        assert!(backend.stop_commands.is_empty());
+        assert_eq!(
+            service.held_capacity("node-local"),
+            Some(ResourceVector {
+                cpu_millis: 600,
+                memory_bytes: 512,
+                process_count: 6,
+            })
+        );
+
+        let acknowledgement = service
+            .perform_stop_fence(&mut backend, &credential, &trusted, &intent, &command, time)
+            .unwrap()
+            .unwrap();
+        assert_eq!(acknowledgement.accepted_token, command.required_token);
+        assert_eq!(backend.stop_commands.len(), 1);
+        assert_eq!(backend.stop_commands[0], command);
+        assert_eq!(
+            service.held_capacity("node-local"),
+            Some(ResourceVector {
+                cpu_millis: 600,
+                memory_bytes: 512,
+                process_count: 6,
+            }),
+            "backend acknowledgement alone cannot release capacity"
+        );
+
+        let completed = service
+            .confirm_stop_fence(&intent, &command, Some(acknowledgement))
+            .unwrap();
+        assert_eq!(completed.disposition, StopDisposition::Released);
+        assert!(completed.observed_stopped);
+        assert_eq!(
+            service.workloads().snapshot().observed(&id).unwrap().phase,
+            ObservedPhase::Stopped
+        );
         fs::remove_dir_all(fixtures.directory).unwrap();
     }
 

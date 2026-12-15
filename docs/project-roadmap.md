@@ -294,6 +294,28 @@ the exact drained acknowledgement. Its existing `stop` composes those phases.
 An O1 coordinator can now persist its own matching fence intent between
 `begin_fence` and `fence_and_drain`; the end-to-end coordinator is still open.
 
+The development-only `CapabilityWorkerControl` composition now consumes these
+stages in process. It prepares the dispatch against the exact reserved lease,
+records start intent before `start_prepared`, binds process observation to the
+recorded lease/revision/generation, and journals stop or revoke intent and the
+matching drained fence acknowledgement before capacity release. Three focused
+`capability_control_*` tests observe the dispatch journal inside
+backend callbacks: prepare has no start effect, an exact retry starts once,
+readiness is recorded, stop and revoke fence intents precede backend effects,
+and terminal stopped/revoked records survive dispatch-journal reopen. An
+interrupted start persists `Uncertain` and blocks a second start after reopen.
+This is a useful ordering result, not full P2: authenticated broker transport,
+signed artifact and provider-grant resolution, launch-handle delivery,
+successful readmission, stale-handle rejection, and the full shared lifecycle
+fixture still need evidence.
+The module remains behind `cfg(test|qemu-smoke)` and production `main` does
+not install it; keep broker composition fail-closed. Kiro owns the controller
+`WorkloadBackend` adapter, while OzmaOS owns this versioned authenticated
+provider boundary. The existing Ozmad lease/fence records are reusable for
+OS-side resource reservation and monotonic fencing through an explicit
+versioned mapping; they do not replace or flatten the SDK service-dispatch
+lease.
+
 Transport integration is a separate gate: `contracts/broker` has a closed
 operation enum on global protocol v1, and production `main` currently passes
 `mesh_workloads: None`. Keep production fail-closed until O1 has the durable

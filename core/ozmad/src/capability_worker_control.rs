@@ -1,0 +1,782 @@
+//! Development-only in-process coordinator for O1 capability workload stages.
+//!
+//! This module is not a broker handler and is not composed by production
+//! `main`. Callers must supply membership credentials and trusted workload
+//! context obtained from an authenticated policy path; this module does not
+//! derive principal/session identity or provider grants from request data.
+//!
+//! Preparation commits Ozmad's local workload/resource reservation before it
+//! stores the dispatch mapping. A crash in that interval leaves a held,
+//! idempotently recoverable local reservation, but no process is started. The
+//! exact retry must use the same local and dispatch request identities. Start
+//! intent is durable before execution, and any ambiguous start is moved to
+//! uncertainty; this module never blindly retries a start after reopen.
+//!
+//! Stop/revoke orchestration persists dispatch intent and the exact drained
+//! acknowledgement around Ozmad's staged fence APIs. A staged stop that has
+//! not received a drain acknowledgement keeps its reservation held.
+
+use crate::capability_dispatch::{
+    CapabilityDispatchRecord, CapabilityDispatchStore, DispatchLifecycle, DispatchMutationReply,
+    DispatchPhase, DispatchPrepareReply, DispatchRecordError, DispatchRecoveryEntry,
+    DispatchStoreError, QualifiedRef, ReadinessEvidence, SdkServiceDispatchLease,
+};
+use crate::enrollment::EnrollmentIdentity;
+use crate::local_lease_coordinator::LocalLeaseBackend;
+use crate::membership_credential::SignedMembershipCredential;
+use crate::mesh_local_admission::{
+    LocalAdmissionTime, MeshRevokedWorkloadStop, MeshWorkloadError, MeshWorkloadPrepareReply,
+    MeshWorkloadService, MeshWorkloadStartReply, MeshWorkloadStop, MeshWorkloadStopIntent,
+    MeshWorkloadStopReply, MeshWorkloadSubmit, TrustedMeshLeaseContext,
+};
+use crate::resource_graph_lease::FenceAcknowledgement;
+use crate::workload::MutationDisposition;
+use std::path::Path;
+
+#[derive(Debug)]
+pub enum CapabilityWorkerControlError {
+    Dispatch(DispatchStoreError),
+    Workload(MeshWorkloadError),
+    InvalidIntent,
+    DispatchConflict,
+    UnknownDispatch,
+    RecoveryRequired,
+    LifecycleConflict,
+    /// The start request may have taken effect. The caller must inspect/readmit
+    /// the same generation or fence it before attempting another start.
+    StartUncertain {
+        workload: MeshWorkloadError,
+        journal: Option<DispatchStoreError>,
+    },
+    /// Process start returned successfully, but observation could not be
+    /// durably committed. The dispatch remains non-startable until recovery.
+    ObservationUncertain {
+        journal: DispatchStoreError,
+        recovery_journal: Option<DispatchStoreError>,
+    },
+    FenceOutcomeUncertain {
+        workload: Option<MeshWorkloadError>,
+        journal: Option<DispatchStoreError>,
+    },
+}
+
+impl std::fmt::Display for CapabilityWorkerControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dispatch(error) => write!(f, "capability dispatch store failed: {error}"),
+            Self::Workload(error) => write!(f, "capability workload operation failed: {error}"),
+            Self::InvalidIntent => f.write_str("capability workload intent did not match"),
+            Self::DispatchConflict => f.write_str("capability dispatch was already committed"),
+            Self::UnknownDispatch => f.write_str("capability dispatch was not found"),
+            Self::RecoveryRequired => {
+                f.write_str("capability dispatch requires inspect/readmit or fence recovery")
+            }
+            Self::LifecycleConflict => f.write_str("capability dispatch lifecycle conflicts"),
+            Self::StartUncertain { workload, journal } => {
+                write!(f, "capability workload start is uncertain: {workload}")?;
+                if let Some(error) = journal {
+                    write!(f, "; uncertainty journal failed: {error}")?;
+                }
+                Ok(())
+            }
+            Self::ObservationUncertain {
+                journal,
+                recovery_journal,
+            } => {
+                write!(f, "process observation was not durably recorded: {journal}")?;
+                if let Some(error) = recovery_journal {
+                    write!(f, "; uncertainty journal failed: {error}")?;
+                }
+                Ok(())
+            }
+            Self::FenceOutcomeUncertain { workload, journal } => {
+                f.write_str("capability workload fence outcome is uncertain")?;
+                if let Some(error) = workload {
+                    write!(f, "; workload coordinator: {error}")?;
+                }
+                if let Some(error) = journal {
+                    write!(f, "; dispatch journal: {error}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for CapabilityWorkerControlError {}
+
+impl From<DispatchStoreError> for CapabilityWorkerControlError {
+    fn from(value: DispatchStoreError) -> Self {
+        Self::Dispatch(value)
+    }
+}
+
+impl From<MeshWorkloadError> for CapabilityWorkerControlError {
+    fn from(value: MeshWorkloadError) -> Self {
+        Self::Workload(value)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityPrepareReply {
+    pub dispatch: DispatchPrepareReply,
+    pub workload: MeshWorkloadPrepareReply,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityStartReply {
+    pub workload: MeshWorkloadStartReply,
+    pub lifecycle: Option<DispatchMutationReply>,
+    pub replayed_observation: bool,
+}
+
+/// Authority input assembled by an in-process trusted policy. It must not be
+/// constructed from broker payload fields.
+pub struct VerifiedWorkloadAuthority<'a> {
+    pub credential: &'a SignedMembershipCredential,
+    pub trusted: &'a TrustedMeshLeaseContext,
+    pub time: LocalAdmissionTime,
+}
+
+pub struct CapabilityPrepareRequest {
+    pub dispatch_request_id: String,
+    pub intent: CapabilityDispatchIntent,
+    pub workload: MeshWorkloadSubmit,
+}
+
+pub struct CapabilityStartRequest {
+    pub request_id: String,
+    pub dispatch_id: String,
+    pub expected_revision: u64,
+    pub generation: u64,
+}
+
+/// Input whose identity fields have already been resolved by a trusted
+/// controller/provider policy. Ozmad fills the local workload and resource
+/// lease identities from its own successful preparation result.
+#[derive(Debug, Clone)]
+pub struct CapabilityDispatchIntent {
+    pub dispatch_id: String,
+    pub manifest_digest: String,
+    pub template_id: String,
+    pub principal: QualifiedRef,
+    pub instance: QualifiedRef,
+    pub session: QualifiedRef,
+    pub sdk_lease: SdkServiceDispatchLease,
+}
+
+/// In-process O1 development coordinator. It owns the dispatch journal; the
+/// workload service and backend are passed per operation so they remain under
+/// the caller's existing supervisor lifetime and lock ownership.
+pub struct CapabilityWorkerControl {
+    dispatches: CapabilityDispatchStore,
+}
+
+impl CapabilityWorkerControl {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, DispatchStoreError> {
+        Ok(Self {
+            dispatches: CapabilityDispatchStore::open(path)?,
+        })
+    }
+
+    pub fn recovery_entries(&self) -> Vec<DispatchRecoveryEntry> {
+        self.dispatches.recovery_entries()
+    }
+
+    pub fn lifecycle(&self, dispatch_id: &str) -> Option<&DispatchLifecycle> {
+        self.dispatches.lifecycle(dispatch_id)
+    }
+
+    /// Commit one workload preparation, then bind its exact Ozmad lease to the
+    /// versioned dispatch record. This path never starts a process. A mapping
+    /// persistence failure therefore leaves work prepared but not executing.
+    pub fn prepare<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService,
+        backend: &mut B,
+        authority: &VerifiedWorkloadAuthority<'_>,
+        request: CapabilityPrepareRequest,
+    ) -> Result<CapabilityPrepareReply, CapabilityWorkerControlError> {
+        validate_request_id(&request.dispatch_request_id)?;
+        validate_dispatch_intent(&request.intent, &request.workload)?;
+
+        let workload = service.prepare(
+            backend,
+            authority.credential,
+            authority.trusted,
+            request.workload.clone(),
+            authority.time,
+        )?;
+        if workload.disposition == MutationDisposition::Conflict {
+            return Err(CapabilityWorkerControlError::Workload(
+                MeshWorkloadError::RevisionConflict,
+            ));
+        }
+        let fencing_epoch = workload.fencing_token;
+        let record = CapabilityDispatchRecord {
+            schema_version: 2,
+            dispatch_id: request.intent.dispatch_id,
+            manifest_digest: request.intent.manifest_digest,
+            template_id: request.intent.template_id,
+            principal: request.intent.principal,
+            instance: request.intent.instance,
+            session: request.intent.session,
+            sdk_lease: request.intent.sdk_lease,
+            ozma_workload_id: request.workload.workload_id.as_str().to_owned(),
+            ozma_resource_lease_id: workload.lease_id.clone(),
+            ozma_resource_fencing_epoch: fencing_epoch,
+        };
+        let dispatch = self
+            .dispatches
+            .prepare(&request.dispatch_request_id, record)?;
+        Ok(CapabilityPrepareReply { dispatch, workload })
+    }
+
+    /// Start only a current-process prepared dispatch. On reopen every
+    /// nonterminal lifecycle is held for recovery. `generation` is supplied
+    /// by the already-authorized caller and bound into process observation.
+    pub fn start<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService,
+        backend: &mut B,
+        authority: &VerifiedWorkloadAuthority<'_>,
+        request: CapabilityStartRequest,
+    ) -> Result<CapabilityStartReply, CapabilityWorkerControlError> {
+        ensure_startable(&self.dispatches, &request.dispatch_id)?;
+        let record = self
+            .dispatches
+            .get(&request.dispatch_id)
+            .cloned()
+            .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
+        let lifecycle = self
+            .dispatches
+            .lifecycle(&request.dispatch_id)
+            .cloned()
+            .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
+        if request.expected_revision == 0 || request.generation == 0 {
+            return Err(CapabilityWorkerControlError::InvalidIntent);
+        }
+        validate_request_id(&request.request_id)?;
+        let replayed_observation = match lifecycle.phase {
+            DispatchPhase::Prepared => {
+                self.dispatches.record_start_intent(
+                    &request.request_id,
+                    &request.dispatch_id,
+                    record.ozma_resource_fencing_epoch,
+                )?;
+                false
+            }
+            DispatchPhase::ProcessObserved {
+                desired_revision,
+                generation: observed_generation,
+                ..
+            } if desired_revision == request.expected_revision
+                && observed_generation == request.generation =>
+            {
+                true
+            }
+            _ => return Err(CapabilityWorkerControlError::LifecycleConflict),
+        };
+
+        let workload_id = crate::workload::WorkloadId::parse(record.ozma_workload_id.clone())
+            .map_err(|_| CapabilityWorkerControlError::InvalidIntent)?;
+        let started = match service.start_prepared(
+            backend,
+            authority.credential,
+            authority.trusted,
+            &workload_id,
+            request.expected_revision,
+            authority.time,
+        ) {
+            Ok(started) => started,
+            Err(workload) => {
+                let journal = self
+                    .dispatches
+                    .record_uncertain(
+                        &format!("{}.uncertain", request.request_id),
+                        &request.dispatch_id,
+                    )
+                    .err();
+                return Err(CapabilityWorkerControlError::StartUncertain { workload, journal });
+            }
+        };
+
+        if started.lease_id != record.ozma_resource_lease_id
+            || started.fencing_token != record.ozma_resource_fencing_epoch
+            || started.desired_revision != request.expected_revision
+        {
+            let journal = self
+                .dispatches
+                .record_uncertain(
+                    &format!("{}.binding-uncertain", request.request_id),
+                    &request.dispatch_id,
+                )
+                .err();
+            return Err(CapabilityWorkerControlError::StartUncertain {
+                workload: MeshWorkloadError::UncertainBackend,
+                journal,
+            });
+        }
+
+        let lifecycle = if replayed_observation {
+            None
+        } else {
+            match self.dispatches.record_process_observed(
+                &format!("{}.observed", request.request_id),
+                &request.dispatch_id,
+                started.desired_revision,
+                request.generation,
+            ) {
+                Ok(reply) => Some(reply),
+                Err(journal) => {
+                    let recovery_journal = self
+                        .dispatches
+                        .record_uncertain(
+                            &format!("{}.observation-uncertain", request.request_id),
+                            &request.dispatch_id,
+                        )
+                        .err();
+                    return Err(CapabilityWorkerControlError::ObservationUncertain {
+                        journal,
+                        recovery_journal,
+                    });
+                }
+            }
+        };
+
+        Ok(CapabilityStartReply {
+            workload: started,
+            lifecycle,
+            replayed_observation,
+        })
+    }
+
+    /// Record readiness supplied by an authenticated worker/provider channel.
+    /// This method validates identity and generation binding in the journal;
+    /// it does not authenticate the evidence source itself.
+    pub fn record_readiness(
+        &mut self,
+        request_id: &str,
+        evidence: ReadinessEvidence,
+    ) -> Result<DispatchMutationReply, CapabilityWorkerControlError> {
+        self.dispatches
+            .record_readiness(request_id, evidence)
+            .map_err(Into::into)
+    }
+
+    /// Stop an admitted capability by persisting dispatch stop/fence evidence
+    /// around the exact staged Ozmad fence operation. The dispatch ack is
+    /// durable before `confirm_stop_fence` releases capacity.
+    pub fn stop<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService,
+        backend: &mut B,
+        authority: &VerifiedWorkloadAuthority<'_>,
+        dispatch_id: &str,
+        request: MeshWorkloadStop,
+    ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
+        validate_request_id(&request.request_id)?;
+        let record = self
+            .dispatches
+            .get(dispatch_id)
+            .cloned()
+            .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
+        if request.workload_id.as_str() != record.ozma_workload_id {
+            return Err(CapabilityWorkerControlError::InvalidIntent);
+        }
+        let request_id = request.request_id.clone();
+        if matches!(
+            self.dispatches
+                .lifecycle(dispatch_id)
+                .map(|value| value.phase),
+            Some(DispatchPhase::Stopped { .. })
+        ) {
+            return terminal_stop_reply(service, &record.ozma_workload_id);
+        }
+
+        service.preflight_stop_intent(
+            authority.credential,
+            authority.trusted,
+            &request.workload_id,
+            request.expected_workload_revision,
+            request.time,
+        )?;
+        self.dispatches
+            .record_stop_intent(&format!("{request_id}.dispatch-stop"), dispatch_id)?;
+        let intent =
+            service.prepare_stop_intent(authority.credential, authority.trusted, request)?;
+        self.complete_authorized_stop(
+            service,
+            backend,
+            authority,
+            dispatch_id,
+            &request_id,
+            intent,
+        )
+    }
+
+    /// Emergency revoke path. The lower layer validates the signed revocation
+    /// snapshot and exact lease at both preparation and fencing boundaries.
+    pub fn revoke<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService,
+        backend: &mut B,
+        dispatch_id: &str,
+        request: MeshRevokedWorkloadStop,
+    ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
+        validate_request_id(&request.request_id)?;
+        let record = self
+            .dispatches
+            .get(dispatch_id)
+            .cloned()
+            .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
+        if request.workload_id.as_str() != record.ozma_workload_id {
+            return Err(CapabilityWorkerControlError::InvalidIntent);
+        }
+        let request_id = request.request_id.clone();
+        if matches!(
+            self.dispatches
+                .lifecycle(dispatch_id)
+                .map(|value| value.phase),
+            Some(DispatchPhase::Revoked { .. })
+        ) {
+            return terminal_stop_reply(service, &record.ozma_workload_id);
+        }
+
+        service.preflight_revoked_stop_intent(&request)?;
+        self.dispatches
+            .record_revocation_intent(&format!("{request_id}.dispatch-revoke"), dispatch_id)?;
+        let identity = request.identity.clone();
+        let now = request.now;
+        let now_ms = request.now_ms;
+        let intent = service.prepare_revoked_stop_intent(request)?;
+        self.complete_revoked_stop(
+            service,
+            backend,
+            RevokedStopCompletion {
+                identity: &identity,
+                now,
+                now_ms,
+                dispatch_id,
+                request_id: &request_id,
+                intent,
+            },
+        )
+    }
+
+    fn complete_authorized_stop<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService,
+        backend: &mut B,
+        authority: &VerifiedWorkloadAuthority<'_>,
+        dispatch_id: &str,
+        request_id: &str,
+        intent: MeshWorkloadStopIntent,
+    ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
+        let time = authority.time;
+        let command =
+            service.begin_stop_fence(authority.credential, authority.trusted, &intent, time)?;
+        let phase = self
+            .dispatches
+            .lifecycle(dispatch_id)
+            .map(|lifecycle| lifecycle.phase)
+            .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
+        let ack = match phase {
+            DispatchPhase::Fenced { accepted_epoch, .. } => Some(FenceAcknowledgement {
+                node_id: command.node_id.clone(),
+                accepted_token: accepted_epoch,
+                outstanding_effects_drained: true,
+            }),
+            DispatchPhase::FenceIntent { required_epoch, .. }
+                if required_epoch == command.required_token =>
+            {
+                match service.perform_stop_fence(
+                    backend,
+                    authority.credential,
+                    authority.trusted,
+                    &intent,
+                    &command,
+                    time,
+                )? {
+                    Some(ack) => {
+                        self.dispatches.record_fence_acknowledgement(
+                            &format!("{request_id}.dispatch-fence-ack"),
+                            dispatch_id,
+                            ack.accepted_token,
+                            ack.outstanding_effects_drained,
+                        )?;
+                        Some(ack)
+                    }
+                    None => None,
+                }
+            }
+            DispatchPhase::StopIntent { .. } => {
+                self.dispatches.record_fence_intent(
+                    &format!("{request_id}.dispatch-fence-intent"),
+                    dispatch_id,
+                    command.required_token,
+                )?;
+                match service.perform_stop_fence(
+                    backend,
+                    authority.credential,
+                    authority.trusted,
+                    &intent,
+                    &command,
+                    time,
+                )? {
+                    Some(ack) => {
+                        self.dispatches.record_fence_acknowledgement(
+                            &format!("{request_id}.dispatch-fence-ack"),
+                            dispatch_id,
+                            ack.accepted_token,
+                            ack.outstanding_effects_drained,
+                        )?;
+                        Some(ack)
+                    }
+                    None => None,
+                }
+            }
+            _ => return Err(CapabilityWorkerControlError::LifecycleConflict),
+        };
+        let reply = service.confirm_stop_fence(&intent, &command, ack)?;
+        if reply.observed_stopped {
+            self.dispatches
+                .record_stopped(&format!("{request_id}.dispatch-stopped"), dispatch_id)?;
+        }
+        Ok(reply)
+    }
+
+    fn complete_revoked_stop<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService,
+        backend: &mut B,
+        completion: RevokedStopCompletion<'_>,
+    ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
+        let RevokedStopCompletion {
+            identity,
+            now,
+            now_ms,
+            dispatch_id,
+            request_id,
+            intent,
+        } = completion;
+        let command = service.begin_revoked_stop_fence(identity, &intent, now, now_ms)?;
+        let phase = self
+            .dispatches
+            .lifecycle(dispatch_id)
+            .map(|lifecycle| lifecycle.phase)
+            .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
+        let ack = match phase {
+            DispatchPhase::Fenced { accepted_epoch, .. } => Some(FenceAcknowledgement {
+                node_id: command.node_id.clone(),
+                accepted_token: accepted_epoch,
+                outstanding_effects_drained: true,
+            }),
+            DispatchPhase::FenceIntent { required_epoch, .. }
+                if required_epoch == command.required_token =>
+            {
+                match service
+                    .perform_revoked_stop_fence(backend, identity, &intent, &command, now)?
+                {
+                    Some(ack) => {
+                        self.dispatches.record_fence_acknowledgement(
+                            &format!("{request_id}.dispatch-fence-ack"),
+                            dispatch_id,
+                            ack.accepted_token,
+                            ack.outstanding_effects_drained,
+                        )?;
+                        Some(ack)
+                    }
+                    None => None,
+                }
+            }
+            DispatchPhase::RevocationIntent { .. } => {
+                self.dispatches.record_fence_intent(
+                    &format!("{request_id}.dispatch-fence-intent"),
+                    dispatch_id,
+                    command.required_token,
+                )?;
+                match service
+                    .perform_revoked_stop_fence(backend, identity, &intent, &command, now)?
+                {
+                    Some(ack) => {
+                        self.dispatches.record_fence_acknowledgement(
+                            &format!("{request_id}.dispatch-fence-ack"),
+                            dispatch_id,
+                            ack.accepted_token,
+                            ack.outstanding_effects_drained,
+                        )?;
+                        Some(ack)
+                    }
+                    None => None,
+                }
+            }
+            _ => return Err(CapabilityWorkerControlError::LifecycleConflict),
+        };
+        let reply = service.confirm_stop_fence(&intent, &command, ack)?;
+        if reply.observed_stopped {
+            self.dispatches
+                .record_revoked(&format!("{request_id}.dispatch-revoked"), dispatch_id)?;
+        }
+        Ok(reply)
+    }
+}
+
+struct RevokedStopCompletion<'a> {
+    identity: &'a EnrollmentIdentity,
+    now: std::time::SystemTime,
+    now_ms: u64,
+    dispatch_id: &'a str,
+    request_id: &'a str,
+    intent: MeshWorkloadStopIntent,
+}
+
+fn terminal_stop_reply(
+    service: &MeshWorkloadService,
+    workload_id: &str,
+) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
+    let id = crate::workload::WorkloadId::parse(workload_id.to_owned())
+        .map_err(|_| CapabilityWorkerControlError::InvalidIntent)?;
+    let snapshot = service.workloads().snapshot();
+    let desired = snapshot
+        .desired(&id)
+        .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
+    Ok(MeshWorkloadStopReply {
+        desired_revision: desired.revision,
+        disposition: crate::local_lease_coordinator::StopDisposition::Released,
+        observed_stopped: true,
+    })
+}
+
+fn ensure_startable(
+    dispatches: &CapabilityDispatchStore,
+    dispatch_id: &str,
+) -> Result<(), CapabilityWorkerControlError> {
+    if dispatches.recovery_required(dispatch_id) {
+        return Err(CapabilityWorkerControlError::RecoveryRequired);
+    }
+    Ok(())
+}
+
+fn validate_request_id(value: &str) -> Result<(), CapabilityWorkerControlError> {
+    if value.is_empty()
+        || value.len() > 100
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    {
+        return Err(CapabilityWorkerControlError::InvalidIntent);
+    }
+    Ok(())
+}
+
+fn validate_dispatch_intent(
+    intent: &CapabilityDispatchIntent,
+    request: &MeshWorkloadSubmit,
+) -> Result<(), CapabilityWorkerControlError> {
+    if request.workload_id.as_str().is_empty() || request.artifact_digest.is_empty() {
+        return Err(CapabilityWorkerControlError::InvalidIntent);
+    }
+    let preview = CapabilityDispatchRecord {
+        schema_version: 2,
+        dispatch_id: intent.dispatch_id.clone(),
+        manifest_digest: intent.manifest_digest.clone(),
+        template_id: intent.template_id.clone(),
+        principal: intent.principal.clone(),
+        instance: intent.instance.clone(),
+        session: intent.session.clone(),
+        sdk_lease: intent.sdk_lease.clone(),
+        ozma_workload_id: request.workload_id.as_str().to_owned(),
+        ozma_resource_lease_id: "lease-pending".into(),
+        ozma_resource_fencing_epoch: 1,
+    };
+    preview
+        .validate()
+        .map_err(|_: DispatchRecordError| CapabilityWorkerControlError::InvalidIntent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capability_dispatch::{
+        DispatchPhase, QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease,
+    };
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+    fn private_dir() -> PathBuf {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ozma-capability-worker-control-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        path
+    }
+
+    fn record() -> CapabilityDispatchRecord {
+        CapabilityDispatchRecord {
+            schema_version: 2,
+            dispatch_id: "dispatch-1".into(),
+            manifest_digest: "a".repeat(64),
+            template_id: "grid.read".into(),
+            principal: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "user-1".into(),
+            },
+            instance: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "instance-1".into(),
+            },
+            session: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "session-1".into(),
+            },
+            sdk_lease: SdkServiceDispatchLease {
+                lease_id: "sdk-lease-1".into(),
+                scope_kind: SdkLeaseScopeKind::Session,
+                scope: QualifiedRef {
+                    mesh: "mesh-a".into(),
+                    id: "session-1".into(),
+                },
+            },
+            ozma_workload_id: "workload-1".into(),
+            ozma_resource_lease_id: "resource-lease-1".into(),
+            ozma_resource_fencing_epoch: 1,
+        }
+    }
+
+    #[test]
+    fn reopened_active_dispatch_is_listed_and_start_gate_refuses_it() {
+        let directory = private_dir();
+        let path = directory.join("dispatch.json");
+        let mut store = CapabilityDispatchStore::open(&path).unwrap();
+        store.prepare("prepare-1", record()).unwrap();
+        store
+            .record_start_intent("start-1", "dispatch-1", 1)
+            .unwrap();
+        drop(store);
+
+        let control = CapabilityWorkerControl::open(&path).unwrap();
+        let entries = control.recovery_entries();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].recovery_required);
+        assert!(matches!(
+            entries[0].lifecycle.phase,
+            DispatchPhase::StartIntent { .. }
+        ));
+        assert!(matches!(
+            ensure_startable(&control.dispatches, "dispatch-1"),
+            Err(CapabilityWorkerControlError::RecoveryRequired)
+        ));
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
