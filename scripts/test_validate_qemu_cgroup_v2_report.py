@@ -51,6 +51,10 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
                 "fixture_sha256": self.fixture_digest,
                 "process_tree_containment": "hard",
                 "prepare_spawned": False,
+                "o1_capabilities": {
+                    "trusted_artifact_verification": "hard",
+                    "process_tree_containment": "hard",
+                },
                 "start_live_owners": 1,
                 "start_effects": 1,
                 "cgroup_populated_during_run": True,
@@ -66,7 +70,7 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
                 "o1_transport": {
                     "transport": "UnixStream::pair + QEMU-only receipt-aware serve path",
                     "authorization": "peer-bound synthetic fixture allowlist",
-                    "operations": ["prepare", "start", "observe", "reconcile", "revoke", "stop", "cancel"],
+                    "operations": ["capabilities", "prepare", "start", "observe", "reconcile", "revoke", "stop", "cancel"],
                     "qualification": "none",
                 },
                 "o1_receipts": {
@@ -130,7 +134,7 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
     def test_rejects_missing_o1_transport_marker(self):
         value = copy.deepcopy(self.value)
         value["guest_markers"].remove(
-            "p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=prepare,start,observe,reconcile,revoke,stop,cancel"
+            "p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=capabilities,prepare,start,observe,reconcile,revoke,stop,cancel"
         )
         with self.assertRaisesRegex(ValueError, "marker set"):
             validate(value, self.report_path)
@@ -149,6 +153,12 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
             "p2-cgroup-o1-prepare=trusted-intent,committed,spawned=0"
         )
         with self.assertRaisesRegex(ValueError, "marker set"):
+            validate(value, self.report_path)
+
+    def test_rejects_missing_o1_capability_report(self):
+        value = copy.deepcopy(self.value)
+        value["capability_p2"]["o1_capabilities"]["process_tree_containment"] = "unsupported"
+        with self.assertRaisesRegex(ValueError, "lifecycle/containment"):
             validate(value, self.report_path)
 
     def test_rejects_o1_transport_scope_downgrade(self):

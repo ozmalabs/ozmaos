@@ -12,11 +12,17 @@ use crate::resource_graph_lease::{
     ResourceGraphJournalError, ResourceLease, ResourceLeaseError, ResourceLeaseRequest,
 };
 use crate::workload::{
-    effective_requirements, BackendKind, DesiredPhase, LaunchSecret, ObservedPhase,
-    WorkloadBackend, WorkloadDesired, WorkloadId, WorkloadRequirements,
+    effective_requirements, BackendCapabilities, BackendKind, DesiredPhase, LaunchSecret,
+    ObservedPhase, WorkloadBackend, WorkloadDesired, WorkloadId, WorkloadRequirements,
 };
 
 pub trait LocalLeaseBackend {
+    /// Enforcement actually provided by the selected local workload backend.
+    /// Empty defaults fail closed for hard requirements.
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::default()
+    }
+
     /// Deliver one-shot worker launch authority before the exact workload
     /// revision is started. Test adapters may model delivery; production
     /// adapters must pass it to their process backend without persistence.
@@ -77,6 +83,10 @@ impl<'a> NativeProcessLeaseBackend<'a> {
 }
 
 impl LocalLeaseBackend for NativeProcessLeaseBackend<'_> {
+    fn capabilities(&self) -> BackendCapabilities {
+        self.backend.capabilities()
+    }
+
     fn prepare_launch(&mut self, id: &WorkloadId, secret: LaunchSecret) -> Result<(), String> {
         self.backend
             .prepare_launch(id, secret)

@@ -166,15 +166,14 @@ fn create_authority(directory: PathBuf) -> TestAuthority {
         node_id: NodeId("node-local".into()),
         public_key_fingerprint: PublicKeyFingerprint("sha256:p2-qemu-development-key".into()),
     };
-    let authority = TestAuthority {
+    TestAuthority {
         directory,
         membership_key: SigningKey::from_bytes(&[101; 32]),
         revocation_key: SigningKey::from_bytes(&[102; 32]),
         identity,
         now: UNIX_EPOCH + Duration::from_secs(1_800_000_100),
         now_ms: 1_800_000_100_000,
-    };
-    authority
+    }
 }
 
 fn workload_service(authority: &TestAuthority, revoked: bool) -> MeshWorkloadService {
@@ -271,6 +270,13 @@ struct NativeLeaseAdapter {
 }
 
 impl LocalLeaseBackend for NativeLeaseAdapter {
+    fn capabilities(&self) -> crate::workload::BackendCapabilities {
+        self.backend
+            .lock()
+            .map(|backend| backend.capabilities())
+            .unwrap_or_default()
+    }
+
     fn prepare_launch(
         &mut self,
         id: &WorkloadId,
@@ -695,6 +701,10 @@ fn fixture_o1_allowlist(
     let mut allowed = BTreeMap::<String, Vec<CapabilityControlOperation>>::new();
     for (request_id, operation) in [
         (
+            "p2-capabilities-1".into(),
+            CapabilityControlOperation::Capabilities,
+        ),
+        (
             fixture_request(fixture, "admit_once"),
             CapabilityControlOperation::Prepare,
         ),
@@ -760,6 +770,7 @@ struct O1TransportOutcome {
     received_response_bytes: Option<Vec<u8>>,
 }
 
+#[allow(clippy::too_many_arguments)] // Fixture wiring keeps every trusted input explicit.
 fn invoke_o1_transport<B: LocalLeaseBackend>(
     control: &mut CapabilityWorkerControl,
     service: &mut MeshWorkloadService,
@@ -795,6 +806,7 @@ fn invoke_o1_transport<B: LocalLeaseBackend>(
     )
 }
 
+#[allow(clippy::too_many_arguments)] // Fixture wiring keeps every trusted input explicit.
 fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
     control: &mut CapabilityWorkerControl,
     service: &mut MeshWorkloadService,
@@ -850,27 +862,27 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
         deadline,
         MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
     )?;
-    let mut receipt_journal = O1EndpointReceiptJournal::open(receipt_path)
-        .map_err(|error| io::Error::other(format!("open O1 receipt journal: {error}")))?;
-    let mut registry = launches.lock().map_err(|_| invalid("launch lock"))?;
-    let mut handler = CapabilityLifecycleHandler::new(control, service, backend, &mut registry);
-    let mut receipt_handler = O1ReceiptHandler::new(
-        &mut handler,
-        &mut receipt_journal,
-        SYNTHETIC_O1_RECEIPT_SCOPE,
-    );
-    capability_control_protocol::serve_one_with_timeout(
-        &mut server,
-        Duration::from_secs(5),
-        &mut authorizer,
-        &mut receipt_handler,
-    )?;
-    let disposition = receipt_handler.disposition;
-    let receipt_response_bytes = receipt_handler.response_bytes.take();
-    drop(receipt_handler);
-    drop(handler);
-    drop(registry);
-    drop(receipt_journal);
+    let (disposition, receipt_response_bytes) = {
+        let mut receipt_journal = O1EndpointReceiptJournal::open(receipt_path)
+            .map_err(|error| io::Error::other(format!("open O1 receipt journal: {error}")))?;
+        let mut registry = launches.lock().map_err(|_| invalid("launch lock"))?;
+        let mut handler = CapabilityLifecycleHandler::new(control, service, backend, &mut registry);
+        let mut receipt_handler = O1ReceiptHandler::new(
+            &mut handler,
+            &mut receipt_journal,
+            SYNTHETIC_O1_RECEIPT_SCOPE,
+        );
+        capability_control_protocol::serve_one_with_timeout(
+            &mut server,
+            Duration::from_secs(5),
+            &mut authorizer,
+            &mut receipt_handler,
+        )?;
+        (
+            receipt_handler.disposition,
+            receipt_handler.response_bytes.take(),
+        )
+    };
     if drop_reply {
         return Ok(O1TransportOutcome {
             disposition,
@@ -1062,6 +1074,7 @@ fn read_o1_bytes_until(
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)] // The executable runner follows its shared fixture tests.
 mod tests {
     use super::*;
 
@@ -1449,6 +1462,32 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
             artifact_digest: digest.clone(),
         },
     };
+    let capabilities_result = invoke_o1_transport(
+        &mut control,
+        &mut service,
+        &mut backend,
+        &launches,
+        &o1_allowlist,
+        &o1_receipt_path,
+        CapabilityControlOperation::Capabilities,
+        &dispatch_id,
+        "p2-capabilities-1",
+        generation,
+        membership.clone(),
+        trusted.clone(),
+        time,
+        false,
+    )?;
+    let capabilities = o1_success(&capabilities_result)?;
+    if capabilities["enforcement"]["trusted_artifact_verification"] != "hard"
+        || capabilities["enforcement"]["process_tree_containment"] != "hard"
+    {
+        return Err(invalid(
+            "O1 capability report does not reflect hard cgroup enforcement",
+        ));
+    }
+    eprintln!("p2-cgroup-o1-capabilities=trusted_artifact_verification:hard,process_tree_containment:hard");
+
     let prepare_result = invoke_o1_transport_with_prepare(
         &mut control,
         &mut service,
@@ -1895,7 +1934,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     if cancel_value["effect"]["observed_stopped"] != true || backend.fences != 1 {
         return Err(invalid("cancel after stop was not idempotent"));
     }
-    eprintln!("p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=prepare,start,observe,reconcile,revoke,stop,cancel");
+    eprintln!("p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=capabilities,prepare,start,observe,reconcile,revoke,stop,cancel");
     if cgroup_path.exists() {
         return Err(invalid("workload cgroup remains after cleanup"));
     }

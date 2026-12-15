@@ -94,10 +94,11 @@ if [[ "$P2_ENABLED" -eq 1 ]]; then
   markers+=(
     'p2-cgroup-capability=ProcessTreeContainment:hard'
     'p2-cgroup-prepare=committed,spawned=0'
+    'p2-cgroup-o1-capabilities=trusted_artifact_verification:hard,process_tree_containment:hard'
     'p2-cgroup-o1-prepare=trusted-intent,committed,spawned=0'
     'p2-cgroup-start=one-owner,one-effect,populated-1'
     'p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0'
-    'p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=prepare,start,observe,reconcile,revoke,stop,cancel'
+    'p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=capabilities,prepare,start,observe,reconcile,revoke,stop,cancel'
     'p2-cgroup-o1-receipts=auth-before-receipt,pending-durable,reopen-unresolved,changed-typed-request-conflict,reply-dropped,reopened-exact-response-replay,outer-receipt-replays=1,inner-workload-start-effects=1,owners=1'
     'p2-cgroup-o1-reconcile=recovery-required,readmission-unsupported,replacement-starts=0'
     'p2-cgroup-o1-revoke=signed-snapshot,fence-drain,observed-stopped'
@@ -159,10 +160,11 @@ if p2_enabled:
     guest_markers += [
         'p2-cgroup-capability=ProcessTreeContainment:hard',
         'p2-cgroup-prepare=committed,spawned=0',
+        'p2-cgroup-o1-capabilities=trusted_artifact_verification:hard,process_tree_containment:hard',
         'p2-cgroup-o1-prepare=trusted-intent,committed,spawned=0',
         'p2-cgroup-start=one-owner,one-effect,populated-1',
         'p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0',
-        'p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=prepare,start,observe,reconcile,revoke,stop,cancel',
+        'p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=capabilities,prepare,start,observe,reconcile,revoke,stop,cancel',
         'p2-cgroup-o1-receipts=auth-before-receipt,pending-durable,reopen-unresolved,changed-typed-request-conflict,reply-dropped,reopened-exact-response-replay,outer-receipt-replays=1,inner-workload-start-effects=1,owners=1',
         'p2-cgroup-o1-reconcile=recovery-required,readmission-unsupported,replacement-starts=0',
         'p2-cgroup-o1-revoke=signed-snapshot,fence-drain,observed-stopped',
@@ -189,6 +191,10 @@ if p2_enabled:
         'fixture_sha256': fixture_digest,
         'process_tree_containment': 'hard',
         'prepare_spawned': False,
+        'o1_capabilities': {
+            'trusted_artifact_verification': 'hard',
+            'process_tree_containment': 'hard',
+        },
         'start_live_owners': 1,
         'start_effects': 1,
         'cgroup_populated_during_run': True,
@@ -204,7 +210,7 @@ if p2_enabled:
         'o1_transport': {
             'transport': 'UnixStream::pair + QEMU-only receipt-aware serve path',
             'authorization': 'peer-bound synthetic fixture allowlist',
-            'operations': ['prepare', 'start', 'observe', 'reconcile', 'revoke', 'stop', 'cancel'],
+            'operations': ['capabilities', 'prepare', 'start', 'observe', 'reconcile', 'revoke', 'stop', 'cancel'],
             'qualification': 'none',
         },
         'o1_receipts': {

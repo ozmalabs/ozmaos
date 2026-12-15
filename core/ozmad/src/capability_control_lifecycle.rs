@@ -55,7 +55,8 @@ impl AuthorizedCapabilityLifecycle {
         let request_id = request_id.into();
         if !matches!(
             operation,
-            CapabilityControlOperation::Start
+            CapabilityControlOperation::Capabilities
+                | CapabilityControlOperation::Start
                 | CapabilityControlOperation::Prepare
                 | CapabilityControlOperation::Observe
                 | CapabilityControlOperation::Stop
@@ -146,6 +147,7 @@ impl<B: LocalLeaseBackend> CapabilityControlHandler<AuthorizedCapabilityLifecycl
             return Err(BrokerFault::Denied);
         }
         match authorized.operation {
+            CapabilityControlOperation::Capabilities => self.capabilities(),
             CapabilityControlOperation::Prepare => self.prepare(authorized),
             CapabilityControlOperation::Observe => self.observe(authorized),
             CapabilityControlOperation::Reconcile => self.reconcile(authorized),
@@ -159,6 +161,12 @@ impl<B: LocalLeaseBackend> CapabilityControlHandler<AuthorizedCapabilityLifecycl
 }
 
 impl<B: LocalLeaseBackend> CapabilityLifecycleHandler<'_, B> {
+    fn capabilities(&self) -> Result<StrictJson, BrokerFault> {
+        serde_json::to_value(self.backend.capabilities())
+            .map(StrictJson)
+            .map_err(|_| BrokerFault::BackendUnavailable)
+    }
+
     fn prepare(
         &mut self,
         authorized: &AuthorizedCapabilityLifecycle,

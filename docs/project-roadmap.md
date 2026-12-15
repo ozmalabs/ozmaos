@@ -255,7 +255,7 @@ dispatch result or qualification is claimed; see the A4 row in
 | Caller and grants | The QEMU O1 framed-transport probe binds kernel PID/UID/GID to a fixture-only allowlist and fixed test context. Existing local broker paths bind peer credentials and app/session context. | Production controller identity and authenticated provider grant are not composed. Verify both controller scope and provider grant at every effect boundary, including revocation/in-flight-effect behavior. |
 | Manifest to instance and lease | `CapabilityDispatchRecord` keeps dispatch, SDK lease ID/scope, workload ID, `ResourceLease` ID and fencing epoch distinct. The shared P2 fixture supplies those records synthetically. | No controller capability-manifest/dispatch-template resolver or joined mapping to controller instance and qualified `{mesh,id}` identity. A44 QREF/provider-grant proposals remain non-normative. |
 | Lease delivery and launch | QEMU/native P2 gives a one-use launch secret to the exact authenticated child; `ResourceLease` and fence records reserve and drain OS resources. | No worker-delivered SDK lease authority/epoch or effect-bound epoch enforcement. A one-use launch secret is not a service lease. Hot-swap needs old-owner fence plus exact drain acknowledgement before next-owner grant; Ozmad has no generic handoff record. |
-| Dispatch to mutation | O1 framed `UnixStream::pair` exercises Start, exact Start retry, Observe, Reconcile, Revoke, Stop and Cancel against the development lifecycle handler. Its QEMU-only receipt wrapper persists Pending and the terminal response; a dropped Start reply replays the exact saved response after journal reopen with one inner start effect and one owner. Reconcile reports recovery without readmission/replacement; Revoke uses signed revocation and fence/drain. The fixture-only authorizer is synthetic. | Prepare/admit and provider-grant resolution are not O1-handler composed; the transport and receipt journal are not a production endpoint. Production receipt policy/durability and Kiro's `WorkloadBackend` adapter remain separate gates. |
+| Dispatch to mutation | O1 framed `UnixStream::pair` exercises Capabilities, Prepare, Start/exact retry, Observe, Reconcile, Revoke, Stop and Cancel against the development lifecycle handler. Prepare receives a trusted fixture-resolved `CapabilityPrepareRequest` out of band, commits the desired revision/resource lease with no spawn, and persists through the QEMU receipt wrapper. A dropped Start reply replays the exact terminal response after journal reopen with one inner start effect and one owner. Reconcile reports recovery without readmission/replacement; Revoke uses signed revocation and fence/drain. The fixture-only authorizer and grant are synthetic. | Production manifest/admission and provider-grant resolution, receipt policy/durability, production endpoint installation, actual Ozmad Supervisor restart adoption, and Kiro's `WorkloadBackend` adapter remain separate gates. |
 | Mutation to observed state and cleanup | Authenticated worker readiness is bound to exact child/dispatch/generation/lease and replayed after journal reopen. Revoke, fence/drain, late-readiness denial and cgroup cleanup are covered; same-owner readmission returns `RecoveryRequired` without replacement. | No controller event/state correlation through the Kiro adapter, no Ozmad Supervisor restart adoption, and no proof of stale-handle rejection across the joined production boundary. Hard containment is proven only in the opt-in cgroup guest. |
 
 These layers establish OS backend behavior, not end-to-end A4. Keep
@@ -5072,3 +5072,20 @@ lifecycle, strict report validation, and all signed-app matrix jobs passed. The
 retained SCM report is documented above. Do not infer 2C completion from the
 SCM result; keep 2C and the overall project gate open until the remaining
 acceptance lanes finish.
+
+**O1 capabilities query increment.** Added the `capabilities` operation to
+the versioned O1 protocol and development handler to match the controller
+backend's `capabilities()` requirement. Its default report is unsupported;
+the native lease adapter delegates to `NativeProcessBackend`'s actual
+enforcement declarations. The QEMU P2 probe queries capabilities through the
+framed, receipt-aware handler before Prepare and verifies trusted artifact
+verification and process-tree containment are both hard. The report validator
+requires the operation and rejects a downgraded report. Report
+`/tmp/ozmaos-p2-o1-capabilities-20261216-r3/boot-report.json` SHA-256
+`6a21cfa1cd3dd45021890ec635829724fa01be5b764ac2e60c9c3d42787d3bbc`; guest
+log SHA-256 `ea6001342b5e34d5fd23a9dc958b7fd0366c3c49ef0103fcfd6e9ac348a39161`;
+fixture SHA-256 `545bde19801149c67da641cdcbe1d743b6b202d5fd2308f2228e8dc6e6c1dfbc`.
+The first run exposed a required-marker ordering mismatch, corrected before the
+passing rerun. This remains test/QEMU-only evidence with synthetic authority;
+it does not install O1 in production, run Kiro's adapter, or establish actual
+Supervisor restart adoption or joined P2.

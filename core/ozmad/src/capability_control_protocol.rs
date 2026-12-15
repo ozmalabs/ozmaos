@@ -23,6 +23,8 @@ const MAX_REQUEST_ID_BYTES: usize = 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityControlOperation {
+    /// Return the selected provider's current enforcement declarations.
+    Capabilities,
     Prepare,
     Start,
     Observe,
@@ -213,6 +215,15 @@ mod tests {
 
         let oversized = request(&"x".repeat(MAX_REQUEST_ID_BYTES + 1));
         assert_eq!(oversized.validate(), Err(BrokerFault::InvalidRequest));
+
+        let capabilities = CapabilityControlRequest {
+            operation: CapabilityControlOperation::Capabilities,
+            ..request("d1")
+        };
+        assert_eq!(
+            serde_json::to_value(capabilities).unwrap()["operation"],
+            "capabilities"
+        );
     }
 
     #[test]

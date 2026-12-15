@@ -275,6 +275,37 @@ changed the fixture digest above, and the rerun passed.
 This is still OzmaOS-only development evidence. The peer allowlist and
 authority are synthetic; the receipt scope is synthetic; the QEMU guest kept
 the provider process alive while reopening state, so it does not prove actual
-Ozmad process restart/adoption. O1 Prepare, production listener/authorizer and
-receipt policy, verified A4 provider grants, and Kiro's controller
-`WorkloadBackend` adapter remain open. Do not mark joined P2 complete.
+Ozmad process restart/adoption. Production O1 admission resolution for Prepare,
+listener/authorizer and receipt policy, verified A4 provider grants, and Kiro's
+controller `WorkloadBackend` adapter remain open. Do not mark joined P2 complete.
+
+### O1 backend capability report (2026-12-16)
+
+Added the versioned O1 `capabilities` operation so the controller adapter can
+query the selected provider's enforcement report before dispatch. The
+`LocalLeaseBackend` capability report defaults to all unsupported; the native
+lease adapter delegates to the actual `NativeProcessBackend` declaration. The
+QEMU P2 path verifies `trusted_artifact_verification=hard` and
+`process_tree_containment=hard` before Prepare, then records `capabilities` in
+the O1 operation set. The query is dispatched through the same strict framed
+handler and receipt wrapper as lifecycle calls; request selectors carry no
+authority.
+
+Validation: report-validator tests passed 13/13; the shared fake-backend P2
+selector passed 1/1; `cargo check -p ozmad --features qemu-smoke` passed. The
+first guest run executed the capability query but its report failed the strict
+marker-order check; the corrected report contract and rerun passed:
+`OZMA_QEMU_BOOT_SECONDS=90 scripts/qemu-cgroup-v2-smoke.sh --p2
+/tmp/ozmaos-3b-explicit-algorithm-policy-20261215/inputs/provisional-vmlinuz
+/tmp/ozmaos-p2-o1-capabilities-20261216-r3`. The closed report SHA-256 is
+`6a21cfa1cd3dd45021890ec635829724fa01be5b764ac2e60c9c3d42787d3bbc`, guest
+log SHA-256 is
+`ea6001342b5e34d5fd23a9dc958b7fd0366c3c49ef0103fcfd6e9ac348a39161`, and the
+fixture SHA-256 is
+`545bde19801149c67da641cdcbe1d743b6b202d5fd2308f2228e8dc6e6c1dfbc`.
+Qualification remains `none`.
+
+This makes the provider capability report available to Kiro's adapter; it
+does not run that adapter. The QEMU peer/grant authority and receipt scope
+remain synthetic, and actual Supervisor restart adoption, production O1
+composition, and joined P2 remain open.
