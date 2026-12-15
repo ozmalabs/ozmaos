@@ -90,7 +90,15 @@ but `49539859921` later hit a 30-second stop timeout at
 `settings_receipt_capacity_stop_and_seed`, before that matrix. The service and
 CLI currently use the same timeout even though the runtime deadline begins
 after SCM dispatch, so a boundary race is plausible; post-timeout SCM state is
-being captured for confirmation. This advances the development selector only;
+being captured for confirmation. Run `49542242947` then returned raw Win32
+1056 (`ERROR_SERVICE_ALREADY_RUNNING`) from `StartServiceW`; that run lacked
+restart-stage attribution. Run `49543362162` passed the Windows SCM lifecycle
+and strict report validation across 58 stages, including the authorization
+matrix; report SHA-256 is
+`826e0c305ddc4a617f74b748861f560c1e2b474209a7880ba9dd81b063b1da09`, with
+`failure=null`, `cleanup=passed`, and `qualification=none`. The follow-up
+harness tags the receipt-capacity restart and captures SCM state after a
+failed start. This advances the development selector only;
 a strict root-owned generation-trust parser now exists, but production boot
 selection has no caller for it and remains open.
 
@@ -4428,9 +4436,13 @@ SHA-256 is `f2759a290984e13fe35705dae50c8be7958718d49fa729ca9ca6daac7a0be83a`,
 with `failure=null`, `cleanup=passed`, and `qualification=none`. A subsequent
 run `49539859921` failed earlier at a service stop timeout before reaching the
 authorization matrix; this intermittent stop/shutdown timeout remains under
-investigation. The checked-in diagnostics now report raw Win32 errors and
-substage names where applicable, but this timeout supplied no Win32 error.
-2C and qualification remain open.
+investigation. Run `49542242947` also exposed `StartServiceW` error 1056 (the
+service is already running), but did not retain the exact restart substage or
+post-error state. The next harness revision adds those fields. 2C and
+qualification remain open. A later run `49543362162` passed all 58 stages,
+including the authorization matrix, with report SHA-256
+`826e0c305ddc4a617f74b748861f560c1e2b474209a7880ba9dd81b063b1da09`.
+Intermittent SCM behavior remains under observation.
 
 ### Controller migration coordination update (2026-12-15)
 

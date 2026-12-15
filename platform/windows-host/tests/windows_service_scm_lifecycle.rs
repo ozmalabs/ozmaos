@@ -1793,7 +1793,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         }
 
         set_stage(&mut evidence, "settings_receipt_capacity_restart");
-        run_service_cli(fixture, "start")?;
+        run_service_cli_at_stage(fixture, "start", "settings_receipt_capacity_restart")?;
         let settings_capacity_pid_after = wait_running(
             &fixture.service_name,
             Some(restart_pid),
