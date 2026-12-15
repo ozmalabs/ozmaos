@@ -4836,3 +4836,28 @@ post-restart Dashboard WorkloadGet bound to the staged executable digest;
 integration fixture with a test-only observed provider; the production manager
 path and all non-Dashboard calls are unchanged. Keep 2C in progress and
 qualification none.
+
+### Hosted candidate module closure and SCM lifecycle follow-up (2026-12-16)
+
+Hosted run `49602755384` on `359ef75` passed the Core/QEMU job, Core local
+conformance, all nine signed-app StatusRead matrix cases, and the strict matrix
+aggregator. Its version-4 provisional QUIC candidate report records the
+selected guest modules `e1000.ko`, `udp_tunnel.ko`, and `ip6_udp_tunnel.ko` in
+the closed artifact set and binds their hashes in build provenance. The report
+SHA-256 is
+`07eff3725b5d4b26877a9e5ec267af5953e1a87945a9e818a2edb30024e83883` under
+`/tmp/ozmaos-quic-candidate-496027/`. The candidate remains development-only;
+the hosted run as a whole failed in the native Windows SCM lifecycle and does
+not close 2C.
+
+That SCM report reached `file_entry_cursor_authorization_matrix` and failed
+with `service CLI stop timed out`; its partial committed-feed evidence shows
+no row after the interrupted Put and exactly one owner-local sequence-5 row
+after retry, with matching revision, digest and byte count, plus a foreign-owner
+page. Cleanup passed, but the strict report rejected the overall lifecycle.
+Run `49600061419` on `d97e428` had earlier failed at the same matrix with
+`ERROR_SERVICE_ALREADY_RUNNING`. The following change waits for `Stopped`
+before catalog edits and labels the affected stop/start transitions; the
+timeout's cause remains unknown until a native rerun. Keep the 2C recovery case
+and qualification open. Runs `49606854914` and `49607480372` are the native
+reruns for this harness change and its formatting correction.
