@@ -154,7 +154,8 @@ markers=(
   'ozmaos-dev-initramfs: starting ozmad (development image)'
   'ozmad: supervisor role=forked-child'
   'ozmad: reconcile generation=1 desired_workloads=0 workload_backend=unconfigured'
-  'ozmad-app-host: catalog validation passed; autostart launch returned success app_id=org.ozmaos.qemu-app-host-smoke'
+  'ozmad-app-host: catalog validation passed; autostart launch returned success'
+  'org.ozmaos.qemu-app-host-smoke pid='
   'ozmad-broker: owner-UID read-only health socket ready; app access follows catalog and session policy'
 )
 for marker in "${markers[@]}"; do
