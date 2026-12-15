@@ -98,7 +98,12 @@ matrix; report SHA-256 is
 `826e0c305ddc4a617f74b748861f560c1e2b474209a7880ba9dd81b063b1da09`, with
 `failure=null`, `cleanup=passed`, and `qualification=none`. The follow-up
 harness tags the receipt-capacity restart and captures SCM state after a
-failed start. This advances the development selector only;
+failed start. Hosted run `49546967002` on `83e4599` then completed successfully
+across all six workflow jobs: Core QEMU, native Windows SCM lifecycle/report
+validation, and the SDK build/test jobs. It predates the latest report-binding
+and readiness-protocol commits; their hosted runs `49551238830` and
+`49551943713` were queued at the latest check. This advances development
+evidence only;
 a strict root-owned generation-trust parser now exists, but production boot
 selection has no caller for it and remains open.
 
