@@ -78,10 +78,16 @@ scope, compatibility requirements, and the next migration steps in
 ready until the plan and ledger are updated with evidence for each slice.
 The 3A development bootcount QEMU runner now accepts explicit Ed25519 v1 or
 ML-DSA-65 v1 generation trust; local four-phase runs and report file-closure
-validation passed for both with provisional kernel inputs. The runs were made
-from a dirty worktree, so clean-commit and hosted evidence are pending. This
-advances the development selector only; production boot selection and
-root-owned trust policy remain open.
+validation passed for both with provisional kernel inputs. Clean workflow
+`49531188401` on `38533f2` passed both guest runs and report validation:
+Ed25519 report SHA-256 `c784a63bd3dae0336033875fe15bbef185918794e15adf6d4f16a8a764f184e4`,
+ML-DSA report SHA-256 `bd98ec5d5c0a9b62e2c75a03f05fae56a3c7a4436f753353947d353f5cdcb7c1`.
+The Core/QEMU job also passed. The native Windows SCM job failed on both
+attempts in `file_entry_cursor_authorization_matrix` with a service-control
+I/O error; cleanup passed. The underlying Win32 error and exact start/stop
+substage are not exposed yet, so this remains an unresolved SCM failure, not a
+transient retry. This advances the development selector only; production boot
+selection and root-owned trust policy remain open.
 
 ### Controller A6 publisher-signing reconciliation (2026-12-15)
 
@@ -233,9 +239,13 @@ or foreign-mesh identities before effects. The provider grant should be
 checked at the provider effect boundary in addition to controller scope. The
 draft still needs agreement on canonical field spelling (`provider_grant` vs
 `providerGrant`), trusted issuer/integrity, principal/instance/generation/
-request binding, object syntax, expiry, and in-flight revocation. Both remain
-draft; keep pins `549db9b` and `cb78be1` unchanged pending reviewed fixtures
-and two-consumer results.
+request binding, object syntax, expiry, and in-flight revocation. Unsigned
+grant metadata copied into worker context is insufficient; specify an opaque
+or authenticated provider-issued capability bound to dispatch, provider,
+principal/session, operations/objects, audience, expiry and request, with
+provider-side effect-boundary verification. Both remain draft; keep pins
+`549db9b` and `cb78be1` unchanged pending reviewed fixtures and two-consumer
+results.
 
 **A6 signing review:** SDK candidate `92d81b1` aligns the explicit
 `ml-dsa-65-v1` spelling with registry `ml-dsa-65` suite byte 2. Preserve six

@@ -54,12 +54,19 @@ same selected generation trust when seeding and reopening the recovery
 journal. Report version 2 records the algorithm and ML-DSA `core-gen-` key ID;
 its validator matches both seed and recovery guest logs to that trust record.
 Local four-phase runs passed for both profiles with the provisional kernel.
-Those initial reports were generated from a dirty development tree; rerun on a
-clean commit and hosted evidence are still pending. This wires the development
-boot selector, not the production boot chain. There are no production callers
-of the Ed25519 `slot_stager::stage_generation` wrapper; ML-DSA staging remains
-available only through the explicit `GenerationEnvelope` plus
-`GenerationTrustKey` API and its focused test.
+Clean hosted workflow `49531188401` on `38533f2378f1430156865b3d5070eab2788c1021`
+also passed both guest runs and report file-closure validators. Ed25519 report
+SHA-256 is `c784a63bd3dae0336033875fe15bbef185918794e15adf6d4f16a8a764f184e4`;
+ML-DSA report SHA-256 is
+`bd98ec5d5c0a9b62e2c75a03f05fae56a3c7a4436f753353947d353f5cdcb7c1` and it
+records key ID
+`core-gen-3c0c693a14b7ad8fcc0272eacce507b514d865a06e8058087130f50ff43cc09b`.
+Both reports bind the same provisional kernel digest and record a clean
+worktree. This wires the development boot selector, not the production boot
+chain. There are no production callers of the Ed25519
+`slot_stager::stage_generation` wrapper; ML-DSA staging remains available only
+through the explicit `GenerationEnvelope` plus `GenerationTrustKey` API and
+its focused test.
 
 Portable-app publisher envelopes now have a separate ML-DSA-65 v3 signing
 domain and profile (`OZMAOS-PORTABLE-APP-MANIFEST`,
