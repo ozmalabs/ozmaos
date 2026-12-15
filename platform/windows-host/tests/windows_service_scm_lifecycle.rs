@@ -5816,13 +5816,6 @@ fn read_scm_ozmafs_recovery_snapshot(
         )
         .optional()
         .map_err(|error| format!("read target OzmaFS item head: {error}"))?;
-    let max_revision: u64 = connection
-        .query_row(
-            "SELECT COALESCE(MAX(revision),0) FROM revisions",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| format!("read maximum OzmaFS revision: {error}"))?;
     let request_receipt_present: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM receipts WHERE owner=?1 AND request_id=?2)",
@@ -5841,7 +5834,6 @@ fn read_scm_ozmafs_recovery_snapshot(
         "integrity_check":integrity_check,
         "foreign_key_violations":foreign_key_violations,
         "revision_count":revisions.len(),
-        "max_revision":max_revision,
         "revision_rows_sha256":digest(&json!(revisions))?,
         "head_count":heads.len(),
         "head_rows_sha256":digest(&json!(heads))?,
@@ -5854,6 +5846,20 @@ fn read_scm_ozmafs_recovery_snapshot(
         "item_head":head,
         "request_receipt_present":request_receipt_present
     }))
+}
+
+fn include_scm_max_revision(database: &Path, state: &mut Value) -> Result<(), String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open database for max revision evidence: {error}"))?;
+    let max_revision = connection
+        .query_row(
+            "SELECT COALESCE(MAX(revision),0) FROM revisions",
+            [],
+            |row| row.get::<_, u64>(0),
+        )
+        .map_err(|error| format!("read maximum OzmaFS revision: {error}"))?;
+    state["max_revision"] = json!(max_revision);
+    Ok(())
 }
 
 fn exercise_scm_interrupted_item_create(
@@ -5869,7 +5875,8 @@ fn exercise_scm_interrupted_item_create(
         serde_json::to_vec(&payload)
             .map_err(|error| format!("serialize interrupted create payload: {error}"))?,
     ));
-    let state_before = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    let mut state_before = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    include_scm_max_revision(database, &mut state_before)?;
     if state_before["integrity_check"] != "ok"
         || state_before["foreign_key_violations"] != 0
         || state_before["item_head"] != Value::Null
@@ -5925,7 +5932,9 @@ fn exercise_scm_interrupted_item_create(
         ));
     }
     wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
-    let state_after_crash = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    let mut state_after_crash =
+        read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    include_scm_max_revision(database, &mut state_after_crash)?;
     if state_after_crash != state_before {
         return Err(format!("interrupted create changed durable state: before={state_before}; after={state_after_crash}"));
     }
@@ -5949,7 +5958,9 @@ fn exercise_scm_interrupted_item_create(
             "rolled-back create returned wrong error: {missing_after}"
         ));
     }
-    let state_before_retry = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    let mut state_before_retry =
+        read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    include_scm_max_revision(database, &mut state_before_retry)?;
     if state_before_retry != state_before {
         return Err(format!(
             "restart changed create state before exact retry: {state_before_retry}"
@@ -5958,11 +5969,15 @@ fn exercise_scm_interrupted_item_create(
     let retry = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload.clone())?;
     expect_request_id(&retry, "ozma_fs_put", &payload)?;
     expect_item_outcome(&retry)?;
-    let state_after_retry = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    let mut state_after_retry =
+        read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    include_scm_max_revision(database, &mut state_after_retry)?;
     let replay = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload.clone())?;
     expect_request_id(&replay, "ozma_fs_put", &payload)?;
     expect_item_outcome(&replay)?;
-    let state_after_replay = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    let mut state_after_replay =
+        read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    include_scm_max_revision(database, &mut state_after_replay)?;
     let created_revision = retry["revision"]
         .as_u64()
         .ok_or("signed create retry omitted committed revision")?;
@@ -6023,8 +6038,9 @@ fn exercise_scm_interrupted_item_create(
     cleanup
         .commit()
         .map_err(|error| format!("commit temporary created item cleanup: {error}"))?;
-    let state_after_cleanup =
+    let mut state_after_cleanup =
         read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    include_scm_max_revision(database, &mut state_after_cleanup)?;
     if state_after_cleanup != state_before {
         return Err(format!("temporary created item cleanup did not restore baseline: before={state_before}; after={state_after_cleanup}"));
     }

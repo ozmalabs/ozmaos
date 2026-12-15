@@ -4219,9 +4219,15 @@ formatting, all 82 report-validator tests, and the Windows GNU SCM harness
 compile pass. Hosted run `49491207827` reached the new Windows SCM case and
 proved rollback/restart/retry/replay, but the harness failed because it
 assumed a newly created item's global revision was `1`; the actual monotonic
-revision was `10`. The harness and validator now bind the created revision to
-the pre-cut global maximum, and require the full database baseline to be
-restored after scoped cleanup. Native validation of that correction is pending
-the latest hosted run. The existing content-update interruption remains
+revision was `10`. The harness and validator now bind the created revision to the pre-cut global
+maximum, and require the full database baseline to be restored after scoped
+cleanup. Hosted run `49493407543` passed the Windows SCM lifecycle case, but
+report validation found that a shared snapshot helper had added `max_revision`
+to other exact-schema cases and that Windows CRLF conversion changed the
+embedded capacity-vector digest. The snapshot now adds `max_revision` only to
+this create case, and `.gitattributes` pins the shared vector to LF so its
+digest is portable. A normalized copy of the retained report passes the
+validator after those two corrections; native validation of the committed
+correction is pending. The existing content-update interruption remains
 independently covered. Keep 2C `in_progress` and qualification `none` until
 hosted native evidence is reviewed.
