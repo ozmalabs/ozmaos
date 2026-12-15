@@ -1597,6 +1597,24 @@ exec /bin/sleep "$@" 2>> "$log"
                 LaunchSecret::new("/run/ozmad/capability.sock".into(), handle.into()).unwrap(),
             )
             .unwrap();
+        assert!(backend
+            .prepare_launch(
+                &running.id,
+                LaunchSecret::new(
+                    "/run/ozmad/capability.sock".into(),
+                    "duplicate-handle".into(),
+                )
+                .unwrap(),
+            )
+            .is_err());
+        backend.cancel_launch(&running.id).unwrap();
+        assert!(!backend.pending_launches.contains_key(&running.id));
+        backend
+            .prepare_launch(
+                &running.id,
+                LaunchSecret::new("/run/ozmad/capability.sock".into(), handle.into()).unwrap(),
+            )
+            .unwrap();
         backend.apply(&running).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(2);

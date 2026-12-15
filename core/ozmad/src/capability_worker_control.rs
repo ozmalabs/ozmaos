@@ -294,6 +294,7 @@ impl CapabilityWorkerControl {
         };
         if let Some(launch_secret) = request.launch_secret {
             if let Err(workload) = backend.prepare_launch(&workload_id, launch_secret) {
+                let cleanup = backend.cancel_launch(&workload_id).err();
                 let journal = self
                     .dispatches
                     .record_uncertain(
@@ -303,7 +304,12 @@ impl CapabilityWorkerControl {
                     .err();
                 return Err(CapabilityWorkerControlError::StartUncertain {
                     workload: MeshWorkloadError::Workload(crate::workload::WorkloadError::Backend(
-                        workload,
+                        match cleanup {
+                            Some(cleanup) => format!(
+                                "launch preparation failed: {workload}; pending-secret cleanup failed: {cleanup}"
+                            ),
+                            None => format!("launch preparation failed: {workload}"),
+                        },
                     )),
                     journal,
                 });
@@ -319,7 +325,7 @@ impl CapabilityWorkerControl {
         ) {
             Ok(started) => started,
             Err(workload) => {
-                let _ = backend.cancel_launch(&workload_id);
+                let cleanup = backend.cancel_launch(&workload_id).err();
                 let journal = self
                     .dispatches
                     .record_uncertain(
@@ -327,7 +333,17 @@ impl CapabilityWorkerControl {
                         &request.dispatch_id,
                     )
                     .err();
-                return Err(CapabilityWorkerControlError::StartUncertain { workload, journal });
+                return Err(CapabilityWorkerControlError::StartUncertain {
+                    workload: match cleanup {
+                        Some(cleanup) => MeshWorkloadError::Workload(
+                            crate::workload::WorkloadError::Backend(format!(
+                                "start failed: {workload}; pending-secret cleanup failed: {cleanup}"
+                            )),
+                        ),
+                        None => workload,
+                    },
+                    journal,
+                });
             }
         };
 

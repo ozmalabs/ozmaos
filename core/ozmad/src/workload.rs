@@ -291,7 +291,8 @@ impl LaunchSecret {
 
     pub fn new(socket: String, handle: String) -> Result<Self, WorkloadError> {
         if socket.is_empty()
-            || socket.len() > 4096
+            || socket.len() > 107
+            || !Path::new(&socket).is_absolute()
             || socket.contains('\0')
             || handle.is_empty()
             || handle.len() > 4096
@@ -1309,6 +1310,18 @@ mod tests {
 
     fn id(value: &str) -> WorkloadId {
         WorkloadId::parse(value).unwrap()
+    }
+
+    #[test]
+    fn launch_secret_bounds_socket_and_redacts_handle_debug() {
+        assert!(LaunchSecret::new("relative.sock".into(), "token".into()).is_err());
+        assert!(LaunchSecret::new(format!("/{}", "s".repeat(108)), "token".into(),).is_err());
+        assert!(LaunchSecret::new("/run/ozmad.sock".into(), "bad\0token".into()).is_err());
+
+        let secret = LaunchSecret::new("/run/ozmad.sock".into(), "sensitive-token".into()).unwrap();
+        let debug = format!("{secret:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("sensitive-token"));
     }
 
     #[derive(Default)]
