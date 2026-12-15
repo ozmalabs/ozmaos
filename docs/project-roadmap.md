@@ -262,9 +262,11 @@ These layers establish OS backend behavior, not end-to-end A4. Keep
 challenge-nonce consumption for portable-app publisher proofs separate from
 controller request-ID receipt replay; neither vector family substitutes for
 the other. The live controller A4.3/A4.4 material still marks qualified
-identity and provider grants for joint review. Preserve the SDK pins below
-until reviewed, versioned fixtures and both-consumer results resolve the
-lease-identity mismatch.
+identity and provider grants for joint review. Keep the SDK pins below as
+historical evidence of the lease-identity divergence. They do not impose a
+deployed-wire compatibility requirement because the capability contract is
+unpublished. Select one canonical candidate contract and run each consumer
+against it before promotion; see the 2026-12-16 Kiro handoff review below.
 
 ### Controller P1 result and O1/P2 ownership (2026-12-15)
 
@@ -289,11 +291,11 @@ result exists.
 `/applications/data/projects/ozma-wt/sdk-a44` at
 `3a38e61f5967b5671a7fe7a5151eb6781922d480` labels A44-QREF and
 A44-PROVIDER-GRANT as non-normative proposals, absent from schemas and 1.1
-frames. QREF is directionally sound for negotiated new-minor qualified
-`{mesh,id}` principal/session references. Resolve whether `mesh` means mesh
-ID or key fingerprint and define cross-mesh node principals; an old-minor
-text fallback may name only local-mesh identities and must reject ambiguous
-or foreign-mesh identities before effects. The provider grant should be
+frames. QREF is directionally sound for qualified `{mesh,id}` principal and
+session references. Resolve whether `mesh` means mesh ID or key fingerprint
+and define cross-mesh node principals. Since the contract is unpublished,
+make qualified identity canonical in the candidate ABI minor and reject peers
+that do not negotiate it; do not add a legacy text fallback. The provider grant should be
 checked at the provider effect boundary in addition to controller scope. The
 draft still needs agreement on canonical field spelling (`provider_grant` vs
 `providerGrant`), trusted issuer/integrity, principal/instance/generation/
@@ -479,9 +481,10 @@ adapter calls a new versioned, authenticated `CapabilityWorkerControl` API
 implemented by OzmaOS over the existing in-process coordinator,
 `MeshWorkloadBrokerService`, `MeshWorkloadService`, and
 `LocalLeaseCoordinator`. Those current components are development seams, not
-the authenticated provider API. Preserve the SDK pins `549db9b` and
-`cb78be1`; do not flatten their lease identity difference or promote the
-candidate schemas before both consumers run reviewed vectors.
+the authenticated provider API. Preserve pins `549db9b` and `cb78be1` as
+historical evidence; their lease identity difference is not a deployed-wire
+compatibility requirement. Promote the selected candidate after both
+consumers pass its reviewed conformance vectors.
 
 **Field-map follow-up:** the SDK draft's lease-delivery row is not yet
 represented by an interoperable A4 record. OzmaOS currently persists the SDK
@@ -744,8 +747,9 @@ dispatch, principal/session, instance/generation, request, audience,
 operation/object and expiry; the field map should call these unresolved
 requirements, not existing draft fields. The current proposal's casing is
 also inconsistent (`context.provider_grant` in prose and `providerGrant` in
-JSON). Keep pins `549db9b` and `cb78be1` unchanged until this is settled with
-versioned fixtures and both-consumer evidence.
+JSON). Keep pins `549db9b` and `cb78be1` as historical evidence only. Settle
+the candidate with versioned fixtures and conformance runs by both consumers;
+no deployed-wire compatibility gate applies.
 
 OzmaOS already has reusable lease and fencing machinery, but not a directly
 reusable `service-dispatch/1` record. [`ResourceLease`](../core/ozmad/src/model/resource_graph_lease.rs)
@@ -797,15 +801,16 @@ suite byte `2`. Preserve existing signed bytes and profile-specific framing;
 the six signing domains remain separate. Shared SDK/OzmaOS positive and
 negative publisher vectors are still needed for interoperability.
 
-Keep both SDK evidence pins unchanged while the schema conflict is reviewed:
+Keep both SDK evidence pins for provenance while documenting the schema
+divergence:
 Ozma's `sdk/` gitlink is `549db9beb5949d2d99e502ddca838de88d7c43fd` and
 standalone SDK `origin/main` evidence is `cb78be13565a06178239a2aeb1fd95b9e2354758`
 (`git rev-list --left-right --count 549db9b...cb78be1` is `4 / 79`). The
 former uses qualified `{mesh,id}` session/principal lease scopes and rejects
 ambiguous unqualified text; the latter's service-dispatch draft uses text
-domain scope and adds `hostMesh`. Do not flatten either pin into the other.
-Require versioned fixtures and both-consumer evidence before changing lease
-identity semantics.
+domain scope and adds `hostMesh`. Neither pin is the deployed wire contract.
+Choose candidate lease semantics directly, specify them in versioned
+fixtures, and validate both consumers before promotion.
 
 The new [OzmaDS integration and rollout plan](ozmads-implementation-plan.md)
 is planned work and does not supersede this 2C scope freeze. Its D0–D13 order
@@ -4613,15 +4618,16 @@ stop/cleanup fixture runs through that adapter and provider.
 
 **Joint A4 review:** SDK `sdk-a44` A44-QREF and A44-PROVIDER-GRANT are
 candidate-only proposals, absent from normative schemas, validators and ABI
-1.1 frames. Preserve pin `549db9b` and standalone pin `cb78be1`; do not flatten
-qualified `{mesh,id}` session/principal identity. Before promotion, settle
-mesh ID versus key fingerprint, cross-mesh node identity and evidence-based
-legacy-text migration. Provider grants must remain distinct from controller
+1.1 frames. Preserve pins `549db9b` and `cb78be1` as historical evidence; the
+unpublished contract has no deployed-wire compatibility requirement. Make
+qualified `{mesh,id}` session/principal identity canonical in the candidate.
+Before promotion, settle mesh ID versus key fingerprint and cross-mesh node
+identity; no legacy-text migration is needed. Provider grants must remain distinct from controller
 scopes and be bound to trusted issuer, principal/session, capability,
 request, operation/object and expiry; define substitution resistance,
 per-request/session semantics and in-flight revocation, with revalidation at
 the provider effect boundary. Add positive/negative vectors and consumer
-compatibility evidence.
+conformance evidence.
 
 **A6 signing review:** retain six separate signing domains and trust policies
 for component releases, device updates, portable-app publishers, core
@@ -4742,8 +4748,10 @@ controller capabilities. Enrollment, membership, revocation, status and
 peer-wire remain out of scope. Shared identifiers do not establish signed-byte
 interoperability or trust transfer; real per-domain positive and wrong-domain
 negative signer/verifier vectors remain required. Preserve evidence pins
-`549db9b` and `cb78be1`; do not flatten their lease-identity difference or
-promote candidate schemas before versioned fixtures and both-consumer evidence.
+`549db9b` and `cb78be1` as historical references, not compatibility gates for
+the unpublished candidate. Keep the service-dispatch lease identity distinct
+from Ozma workload/resource lease IDs and fencing epochs; validate the chosen
+candidate mapping with versioned fixtures and both consumers.
 
 ### O1 lifecycle handler integration (2026-12-16)
 
@@ -4768,6 +4776,15 @@ provider grants, production receipt policy/durability, same-owner readmission
 after Ozmad restart, and containment outside the opt-in cgroup guest remain
 unproved. See
 [`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
+
+The production O1 integration must serialize its typed requests and captured
+peer credentials through the existing runtime owner. `main` does not install
+O1, while a standalone lifecycle listener with its own coordinator/backend
+would create a second mutable workload owner. Keep authorization, receipt
+begin/finish, and lifecycle effects on the existing owner; next add a bounded
+request-forwarding seam and tests for denial, ordering, and revocation races.
+Do not enable mutating operations until candidate A4 identity and provider
+grant verification are defined.
 
 ### Kiro reconciliation handoff: P2, A4 and A6 (2026-12-16)
 
@@ -4830,14 +4847,16 @@ remaining limitations are in
 `/applications/data/projects/ozma-wt/sdk-a44`, branch
 `controller-migration/a44-contract`; joint agreement remains pending. The
 proposed qualified `{mesh,id}` principal/session references and request-context
-provider grant are not yet normative or carried by ABI 1.1. Require cross-mesh equal-local-ID and
-ambiguous-legacy-text vectors, and bind provider grant to authenticated
+provider grant are not yet normative or carried by ABI 1.1. Make qualified
+identity canonical in the unpublished candidate and test cross-mesh equal-ID
+collisions; no legacy compatibility path is needed. Bind provider grant to authenticated
 dispatch, operation, scope, expiry/revocation and replay semantics. Both
 controller scope and provider grant must authorize every effect. A4.4 lease
 delivery, exclusive-lease fencing epochs and hot-swap handoff remain SDK
 contract gaps; current OzmaOS lease/fence records are internal building blocks,
 not worker authority delivery or a generic handoff contract. Preserve SDK pins
-`549db9b` and `cb78be1` and explicitly retain their lease-identity difference.
+`549db9b` and `cb78be1` as historical evidence and keep their lease identities
+distinct from OzmaOS workload/resource lease IDs and fencing epochs.
 
 **A6:** preserve six independent signing domains and trust policies. OzmaOS
 and the SDK both map `ml-dsa-65-v1` to canonical `ml-dsa-65` / suite byte 2,
@@ -5013,12 +5032,12 @@ text and draft schema at SDK candidate `controller-migration/a44-contract`
 (`3a38e61`); neither proposal is normative or present in wire 1.1. QREF's
 `{mesh,id}` identity is the right direction and matches the qualified
 references in pinned `service-dispatch/1` at `549db9b`. The A4 wire contract
-has not shipped, so do not add compatibility fallbacks for deployed legacy
-identity forms. Define the qualified form as canonical in the candidate ABI
-minor and reject peers that do not negotiate that form. Preserve SDK evidence
-pins `549db9b` and `cb78be1`; they are historical evidence, and their lease
-identity difference remains unresolved pending versioned fixtures and
-two-consumer evidence. Further schema review found that A44-QREF narrows the
+has not shipped, so the candidate can define qualified identity as canonical
+without legacy compatibility fallbacks; reject peers that do not negotiate
+that form. Preserve SDK evidence pins `549db9b` and `cb78be1` as historical
+references. Their lease-identity difference documents competing inputs; it
+does not require wire compatibility. Resolve candidate semantics with
+versioned fixtures and conformance runs by both consumers. Further schema review found that A44-QREF narrows the
 pinned `service-dispatch/1` `{mesh,id}` constraints. That narrowing is
 acceptable for the unpublished candidate, but the SDK schema, prose and
 vectors must agree on one canonical grammar. OzmaOS currently validates both
