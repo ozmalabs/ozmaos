@@ -1,6 +1,7 @@
 //! Versioned identity mapping for controller capability dispatches.
 //!
-//! This is a data-model scaffold, not a transport or lifecycle implementation.
+//! This is a durable dispatch and lifecycle-evidence model, not a transport,
+//! authorization policy, or workload-effect implementation.
 //! In particular, SDK service-dispatch lease identity and OzmaOS resource
 //! reservation identity are separate fields and must not be substituted.
 
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_ID_BYTES: usize = 128;
-const DISPATCH_STORE_VERSION: u32 = 1;
+const DISPATCH_STORE_VERSION: u32 = 2;
 const MAX_DISPATCH_STORE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DISPATCH_RECORDS: usize = 4096;
 const MAX_DISPATCH_RECEIPTS: usize = 8192;
@@ -89,6 +90,14 @@ impl CapabilityDispatchRecord {
         self.instance.validate()?;
         self.session.validate()?;
         self.sdk_lease.validate()?;
+        let expected_scope = match self.sdk_lease.scope_kind {
+            SdkLeaseScopeKind::Principal => &self.principal,
+            SdkLeaseScopeKind::Session => &self.session,
+            SdkLeaseScopeKind::Instance => &self.instance,
+        };
+        if &self.sdk_lease.scope != expected_scope {
+            return Err(DispatchRecordError::Invalid("SDK lease scope binding"));
+        }
         WorkloadId::parse(self.ozma_workload_id.clone())
             .map_err(|_| DispatchRecordError::Invalid("Ozma workload id"))?;
         validate_component(&self.ozma_resource_lease_id, "Ozma resource lease id")
@@ -124,6 +133,11 @@ pub enum DispatchStoreError {
     RequestIdReuse,
     DispatchIdConflict,
     RevisionExhausted,
+    DispatchNotFound,
+    InvalidTransition,
+    InvalidEvidence,
+    FenceEpochMismatch,
+    EffectsNotDrained,
 }
 
 impl std::fmt::Display for DispatchStoreError {
@@ -142,6 +156,17 @@ impl std::fmt::Display for DispatchStoreError {
             Self::RequestIdReuse => f.write_str("capability dispatch request ID was reused"),
             Self::DispatchIdConflict => f.write_str("capability dispatch ID already exists"),
             Self::RevisionExhausted => f.write_str("capability dispatch store revision exhausted"),
+            Self::DispatchNotFound => f.write_str("capability dispatch was not found"),
+            Self::InvalidTransition => {
+                f.write_str("invalid capability dispatch lifecycle transition")
+            }
+            Self::InvalidEvidence => {
+                f.write_str("capability dispatch evidence does not match identity")
+            }
+            Self::FenceEpochMismatch => {
+                f.write_str("capability dispatch fence epoch did not match")
+            }
+            Self::EffectsNotDrained => f.write_str("capability dispatch effects are not drained"),
         }
     }
 }
@@ -161,6 +186,8 @@ struct DispatchRequestKey {
     principal_id: String,
     instance_mesh: String,
     instance_id: String,
+    session_mesh: String,
+    session_id: String,
     request_id: String,
 }
 
@@ -169,8 +196,140 @@ struct DispatchRequestKey {
 struct DispatchReceipt {
     key: DispatchRequestKey,
     request_digest: String,
+    request: DispatchRequestBody,
     dispatch_id: String,
     revision: u64,
+    lifecycle_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum DispatchRequestBody {
+    Prepare {
+        record: Box<CapabilityDispatchRecord>,
+    },
+    StartIntent {
+        dispatch_id: String,
+        resource_fencing_epoch: u64,
+    },
+    ProcessObserved {
+        dispatch_id: String,
+        desired_revision: u64,
+        generation: u64,
+    },
+    Readiness {
+        evidence: ReadinessEvidence,
+    },
+    Uncertain {
+        dispatch_id: String,
+    },
+    StopIntent {
+        dispatch_id: String,
+    },
+    RevocationIntent {
+        dispatch_id: String,
+    },
+    FenceIntent {
+        dispatch_id: String,
+        required_epoch: u64,
+    },
+    FenceAcknowledged {
+        dispatch_id: String,
+        accepted_epoch: u64,
+        effects_drained: bool,
+    },
+    Stopped {
+        dispatch_id: String,
+    },
+    Revoked {
+        dispatch_id: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadinessOutcome {
+    Ready,
+    Failed,
+}
+
+/// A provider readiness assertion, explicitly bound to the exact dispatch and
+/// generation. The store records it; the caller must authenticate the source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadinessEvidence {
+    pub dispatch_id: String,
+    pub workload_id: String,
+    pub desired_revision: u64,
+    pub generation: u64,
+    pub sdk_lease_id: String,
+    pub outcome: ReadinessOutcome,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FencePurpose {
+    UncertainStart,
+    Stop,
+    Revocation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DispatchPhase {
+    Prepared,
+    StartIntent {
+        resource_fencing_epoch: u64,
+    },
+    ProcessObserved {
+        resource_fencing_epoch: u64,
+        desired_revision: u64,
+        generation: u64,
+    },
+    Uncertain {
+        resource_fencing_epoch: u64,
+    },
+    StopIntent {
+        resource_fencing_epoch: u64,
+    },
+    RevocationIntent {
+        resource_fencing_epoch: u64,
+    },
+    FenceIntent {
+        previous_epoch: u64,
+        required_epoch: u64,
+        purpose: FencePurpose,
+    },
+    Fenced {
+        previous_epoch: u64,
+        accepted_epoch: u64,
+        purpose: FencePurpose,
+    },
+    Stopped {
+        accepted_epoch: u64,
+    },
+    Revoked {
+        accepted_epoch: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchLifecycle {
+    pub revision: u64,
+    pub phase: DispatchPhase,
+    /// Readiness is separate from process observation. `None` means unknown.
+    pub readiness: Option<ReadinessEvidence>,
+}
+
+impl Default for DispatchLifecycle {
+    fn default() -> Self {
+        Self {
+            revision: 0,
+            phase: DispatchPhase::Prepared,
+            readiness: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,11 +338,20 @@ struct PersistedDispatchSnapshot {
     format_version: u32,
     revision: u64,
     records: Vec<CapabilityDispatchRecord>,
+    lifecycles: Vec<StoredDispatchLifecycle>,
     receipts: Vec<DispatchReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredDispatchLifecycle {
+    dispatch_id: String,
+    lifecycle: DispatchLifecycle,
 }
 
 type DispatchRecords = BTreeMap<String, CapabilityDispatchRecord>;
 type DispatchReceipts = BTreeMap<DispatchRequestKey, DispatchReceipt>;
+type DispatchLifecycles = BTreeMap<String, DispatchLifecycle>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DispatchPrepareReply {
@@ -191,14 +359,23 @@ pub struct DispatchPrepareReply {
     pub replayed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchMutationReply {
+    pub revision: u64,
+    pub lifecycle_revision: u64,
+    pub replayed: bool,
+}
+
 /// Single-writer, process-crash durable store for the controller-to-Ozmad
-/// identity mapping. This stores prepared mappings only; it does not perform
-/// launch, readiness, readmission, authorization, or lease effects.
+/// identity mappings and lifecycle intents/evidence. It does not perform
+/// launch, readiness probing, readmission, authorization, or lease effects.
 pub struct CapabilityDispatchStore {
     path: PathBuf,
     revision: u64,
     records: DispatchRecords,
+    lifecycles: DispatchLifecycles,
     receipts: DispatchReceipts,
+    recovery_required: BTreeSet<String>,
     #[cfg(unix)]
     _lock: File,
 }
@@ -213,7 +390,7 @@ impl CapabilityDispatchStore {
         #[cfg(unix)]
         let lock = open_dispatch_store_lock(&path)?;
 
-        let (revision, records, receipts) = match open_dispatch_store_file(&path) {
+        let (revision, records, lifecycles, receipts) = match open_dispatch_store_file(&path) {
             Ok(file) => {
                 validate_dispatch_store_file(&file)?;
                 let metadata = file.metadata()?;
@@ -228,20 +405,27 @@ impl CapabilityDispatchStore {
                 }
                 let persisted: PersistedDispatchSnapshot =
                     serde_json::from_slice(&bytes).map_err(|_| DispatchStoreError::Corrupt)?;
-                let (records, receipts) = validate_dispatch_snapshot(&persisted)?;
-                (persisted.revision, records, receipts)
+                let (records, lifecycles, receipts) = validate_dispatch_snapshot(&persisted)?;
+                (persisted.revision, records, lifecycles, receipts)
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                (0, BTreeMap::new(), BTreeMap::new())
+                (0, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
             }
             Err(error) => return Err(error.into()),
         };
+        let recovery_required = lifecycles
+            .iter()
+            .filter(|(_, lifecycle)| lifecycle_requires_recovery(&lifecycle.phase))
+            .map(|(id, _)| id.clone())
+            .collect();
 
         Ok(Self {
             path,
             revision,
             records,
+            lifecycles,
             receipts,
+            recovery_required,
             #[cfg(unix)]
             _lock: lock,
         })
@@ -253,6 +437,17 @@ impl CapabilityDispatchStore {
 
     pub fn get(&self, dispatch_id: &str) -> Option<&CapabilityDispatchRecord> {
         self.records.get(dispatch_id)
+    }
+
+    pub fn lifecycle(&self, dispatch_id: &str) -> Option<&DispatchLifecycle> {
+        self.lifecycles.get(dispatch_id)
+    }
+
+    /// True after reopening with active or unfinished work. Callers must inspect
+    /// or re-adopt that exact owner, or fence it; they may not trust stale
+    /// process/readiness observations or retry start from persisted state alone.
+    pub fn recovery_required(&self, dispatch_id: &str) -> bool {
+        self.recovery_required.contains(dispatch_id)
     }
 
     /// Persist one prepared identity mapping before any provider-side effect.
@@ -268,21 +463,21 @@ impl CapabilityDispatchStore {
             .validate()
             .map_err(DispatchStoreError::InvalidRecord)?;
         validate_request_id(request_id).map_err(|_| DispatchStoreError::InvalidRequestId)?;
-        let key = DispatchRequestKey {
-            principal_mesh: record.principal.mesh.clone(),
-            principal_id: record.principal.id.clone(),
-            instance_mesh: record.instance.mesh.clone(),
-            instance_id: record.instance.id.clone(),
-            request_id: request_id.to_owned(),
+        let key = dispatch_request_key(request_id, &record);
+        let request = DispatchRequestBody::Prepare {
+            record: Box::new(record.clone()),
         };
-        let request_digest = dispatch_request_digest(request_id, &record)?;
+        let request_digest = dispatch_mutation_digest(request_id, &request)?;
         if let Some(receipt) = self.receipts.get(&key) {
-            if receipt.request_digest != request_digest {
+            if receipt.request_digest != request_digest || receipt.request != request {
                 return Err(DispatchStoreError::RequestIdReuse);
             }
-            if let PersistOutcome::RenamedBeforeDirectorySync(error) =
-                self.persist(self.revision, &self.records, &self.receipts)?
-            {
+            if let PersistOutcome::RenamedBeforeDirectorySync(error) = self.persist(
+                self.revision,
+                &self.records,
+                &self.lifecycles,
+                &self.receipts,
+            )? {
                 return Err(DispatchStoreError::DurabilityUncertain(error));
             }
             return Ok(DispatchPrepareReply {
@@ -305,16 +500,22 @@ impl CapabilityDispatchStore {
         let receipt = DispatchReceipt {
             key: key.clone(),
             request_digest,
+            request,
             dispatch_id: record.dispatch_id.clone(),
             revision,
+            lifecycle_revision: 0,
         };
         let mut records = self.records.clone();
+        let mut lifecycles = self.lifecycles.clone();
         let mut receipts = self.receipts.clone();
-        records.insert(record.dispatch_id.clone(), record);
+        let dispatch_id = record.dispatch_id.clone();
+        records.insert(dispatch_id.clone(), record);
+        lifecycles.insert(dispatch_id, DispatchLifecycle::default());
         receipts.insert(key, receipt);
-        let persist_outcome = self.persist(revision, &records, &receipts)?;
+        let persist_outcome = self.persist(revision, &records, &lifecycles, &receipts)?;
         self.revision = revision;
         self.records = records;
+        self.lifecycles = lifecycles;
         self.receipts = receipts;
         if let PersistOutcome::RenamedBeforeDirectorySync(error) = persist_outcome {
             return Err(DispatchStoreError::DurabilityUncertain(error));
@@ -325,16 +526,427 @@ impl CapabilityDispatchStore {
         })
     }
 
+    /// Persist start intent before invoking any workload backend. After reopen,
+    /// a remaining `StartIntent` is ambiguous and must be inspected/fenced.
+    pub fn record_start_intent(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+        resource_fencing_epoch: u64,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        if resource_fencing_epoch == 0 {
+            return Err(DispatchStoreError::InvalidEvidence);
+        }
+        let body = DispatchRequestBody::StartIntent {
+            dispatch_id: dispatch_id.to_owned(),
+            resource_fencing_epoch,
+        };
+        self.mutate(request_id, dispatch_id, body, |lifecycle, _record| {
+            if lifecycle.phase != DispatchPhase::Prepared {
+                return Err(DispatchStoreError::InvalidTransition);
+            }
+            lifecycle.phase = DispatchPhase::StartIntent {
+                resource_fencing_epoch,
+            };
+            Ok(())
+        })
+    }
+
+    /// Record backend process observation. This is deliberately not readiness.
+    pub fn record_process_observed(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+        desired_revision: u64,
+        generation: u64,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        let body = DispatchRequestBody::ProcessObserved {
+            dispatch_id: dispatch_id.to_owned(),
+            desired_revision,
+            generation,
+        };
+        self.mutate(request_id, dispatch_id, body, |lifecycle, _record| {
+            if desired_revision == 0 || generation == 0 {
+                return Err(DispatchStoreError::InvalidEvidence);
+            }
+            let resource_fencing_epoch = match lifecycle.phase {
+                DispatchPhase::StartIntent {
+                    resource_fencing_epoch,
+                } => resource_fencing_epoch,
+                _ => return Err(DispatchStoreError::InvalidTransition),
+            };
+            lifecycle.phase = DispatchPhase::ProcessObserved {
+                resource_fencing_epoch,
+                desired_revision,
+                generation,
+            };
+            Ok(())
+        })
+    }
+
+    /// Store a separately authenticated application readiness assertion after
+    /// checking it names this exact dispatch, workload, revision, generation,
+    /// and SDK lease. Process observation alone never populates readiness.
+    pub fn record_readiness(
+        &mut self,
+        request_id: &str,
+        evidence: ReadinessEvidence,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        let dispatch_id = evidence.dispatch_id.clone();
+        let body = DispatchRequestBody::Readiness {
+            evidence: evidence.clone(),
+        };
+        self.mutate(request_id, &dispatch_id, body, |lifecycle, record| {
+            let (desired_revision, generation) = match lifecycle.phase {
+                DispatchPhase::ProcessObserved {
+                    desired_revision,
+                    generation,
+                    ..
+                } => (desired_revision, generation),
+                _ => return Err(DispatchStoreError::InvalidTransition),
+            };
+            if evidence.dispatch_id != record.dispatch_id
+                || evidence.workload_id != record.ozma_workload_id
+                || evidence.sdk_lease_id != record.sdk_lease.lease_id
+                || evidence.desired_revision != desired_revision
+                || evidence.generation != generation
+            {
+                return Err(DispatchStoreError::InvalidEvidence);
+            }
+            lifecycle.readiness = Some(evidence);
+            Ok(())
+        })
+    }
+
+    /// Resolve an interrupted or otherwise ambiguous start to a state that
+    /// cannot be restarted until it is fenced or exact process evidence arrives.
+    pub fn record_uncertain(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        let body = DispatchRequestBody::Uncertain {
+            dispatch_id: dispatch_id.to_owned(),
+        };
+        self.mutate(request_id, dispatch_id, body, |lifecycle, _record| {
+            let resource_fencing_epoch = match lifecycle.phase {
+                DispatchPhase::StartIntent {
+                    resource_fencing_epoch,
+                }
+                | DispatchPhase::ProcessObserved {
+                    resource_fencing_epoch,
+                    ..
+                } => resource_fencing_epoch,
+                _ => return Err(DispatchStoreError::InvalidTransition),
+            };
+            lifecycle.phase = DispatchPhase::Uncertain {
+                resource_fencing_epoch,
+            };
+            lifecycle.readiness = None;
+            Ok(())
+        })
+    }
+
+    /// Persist stop intent before cleanup begins.
+    pub fn record_stop_intent(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        let body = DispatchRequestBody::StopIntent {
+            dispatch_id: dispatch_id.to_owned(),
+        };
+        self.mutate(request_id, dispatch_id, body, |lifecycle, _record| {
+            let resource_fencing_epoch = match lifecycle.phase {
+                DispatchPhase::StartIntent {
+                    resource_fencing_epoch,
+                }
+                | DispatchPhase::ProcessObserved {
+                    resource_fencing_epoch,
+                    ..
+                }
+                | DispatchPhase::Uncertain {
+                    resource_fencing_epoch,
+                } => resource_fencing_epoch,
+                _ => return Err(DispatchStoreError::InvalidTransition),
+            };
+            lifecycle.phase = DispatchPhase::StopIntent {
+                resource_fencing_epoch,
+            };
+            lifecycle.readiness = None;
+            Ok(())
+        })
+    }
+
+    /// Persist trusted-revocation intent before cleanup begins. This method
+    /// records the decision only; its caller must supply trusted authority.
+    pub fn record_revocation_intent(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        let body = DispatchRequestBody::RevocationIntent {
+            dispatch_id: dispatch_id.to_owned(),
+        };
+        self.mutate(request_id, dispatch_id, body, |lifecycle, _record| {
+            if matches!(
+                lifecycle.phase,
+                DispatchPhase::Stopped { .. } | DispatchPhase::Revoked { .. }
+            ) {
+                return Err(DispatchStoreError::InvalidTransition);
+            }
+            let resource_fencing_epoch = lifecycle_resource_epoch(&lifecycle.phase);
+            lifecycle.phase = DispatchPhase::RevocationIntent {
+                resource_fencing_epoch,
+            };
+            lifecycle.readiness = None;
+            Ok(())
+        })
+    }
+
+    /// Persist a newer fencing epoch before asking the provider to fence/drain.
+    pub fn record_fence_intent(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+        required_epoch: u64,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        let body = DispatchRequestBody::FenceIntent {
+            dispatch_id: dispatch_id.to_owned(),
+            required_epoch,
+        };
+        self.mutate(request_id, dispatch_id, body, |lifecycle, _record| {
+            let (previous_epoch, purpose) = match lifecycle.phase {
+                DispatchPhase::StartIntent {
+                    resource_fencing_epoch,
+                }
+                | DispatchPhase::Uncertain {
+                    resource_fencing_epoch,
+                } => (resource_fencing_epoch, FencePurpose::UncertainStart),
+                DispatchPhase::StopIntent {
+                    resource_fencing_epoch,
+                } => (resource_fencing_epoch, FencePurpose::Stop),
+                DispatchPhase::RevocationIntent {
+                    resource_fencing_epoch,
+                } => (resource_fencing_epoch, FencePurpose::Revocation),
+                _ => return Err(DispatchStoreError::InvalidTransition),
+            };
+            if required_epoch == 0 || required_epoch <= previous_epoch {
+                return Err(DispatchStoreError::FenceEpochMismatch);
+            }
+            lifecycle.phase = DispatchPhase::FenceIntent {
+                previous_epoch,
+                required_epoch,
+                purpose,
+            };
+            Ok(())
+        })
+    }
+
+    /// Accept only an acknowledgement for the exact requested fencing epoch
+    /// with all outstanding effects drained.
+    pub fn record_fence_acknowledgement(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+        accepted_epoch: u64,
+        effects_drained: bool,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        let body = DispatchRequestBody::FenceAcknowledged {
+            dispatch_id: dispatch_id.to_owned(),
+            accepted_epoch,
+            effects_drained,
+        };
+        self.mutate(request_id, dispatch_id, body, |lifecycle, _record| {
+            let (previous_epoch, required_epoch, purpose) = match lifecycle.phase {
+                DispatchPhase::FenceIntent {
+                    previous_epoch,
+                    required_epoch,
+                    purpose,
+                } => (previous_epoch, required_epoch, purpose),
+                _ => return Err(DispatchStoreError::InvalidTransition),
+            };
+            if accepted_epoch != required_epoch || accepted_epoch <= previous_epoch {
+                return Err(DispatchStoreError::FenceEpochMismatch);
+            }
+            if !effects_drained {
+                return Err(DispatchStoreError::EffectsNotDrained);
+            }
+            lifecycle.phase = DispatchPhase::Fenced {
+                previous_epoch,
+                accepted_epoch,
+                purpose,
+            };
+            Ok(())
+        })
+    }
+
+    pub fn record_stopped(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        self.finish_fence(request_id, dispatch_id, false)
+    }
+
+    pub fn record_revoked(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        self.finish_fence(request_id, dispatch_id, true)
+    }
+
+    fn finish_fence(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+        revoked: bool,
+    ) -> Result<DispatchMutationReply, DispatchStoreError> {
+        let body = if revoked {
+            DispatchRequestBody::Revoked {
+                dispatch_id: dispatch_id.to_owned(),
+            }
+        } else {
+            DispatchRequestBody::Stopped {
+                dispatch_id: dispatch_id.to_owned(),
+            }
+        };
+        self.mutate(request_id, dispatch_id, body, |lifecycle, _record| {
+            let (accepted_epoch, purpose) = match lifecycle.phase {
+                DispatchPhase::Fenced {
+                    accepted_epoch,
+                    purpose,
+                    ..
+                } => (accepted_epoch, purpose),
+                _ => return Err(DispatchStoreError::InvalidTransition),
+            };
+            match (revoked, purpose) {
+                (true, FencePurpose::Revocation) => {
+                    lifecycle.phase = DispatchPhase::Revoked { accepted_epoch };
+                }
+                (false, FencePurpose::Stop | FencePurpose::UncertainStart) => {
+                    lifecycle.phase = DispatchPhase::Stopped { accepted_epoch };
+                }
+                _ => return Err(DispatchStoreError::InvalidTransition),
+            }
+            Ok(())
+        })
+    }
+
+    fn mutate<F>(
+        &mut self,
+        request_id: &str,
+        dispatch_id: &str,
+        request: DispatchRequestBody,
+        transition: F,
+    ) -> Result<DispatchMutationReply, DispatchStoreError>
+    where
+        F: FnOnce(
+            &mut DispatchLifecycle,
+            &CapabilityDispatchRecord,
+        ) -> Result<(), DispatchStoreError>,
+    {
+        validate_request_id(request_id).map_err(|_| DispatchStoreError::InvalidRequestId)?;
+        let record = self
+            .records
+            .get(dispatch_id)
+            .ok_or(DispatchStoreError::DispatchNotFound)?;
+        let key = dispatch_request_key(request_id, record);
+        let request_digest = dispatch_mutation_digest(request_id, &request)?;
+        if let Some(receipt) = self.receipts.get(&key) {
+            if receipt.request_digest != request_digest || receipt.request != request {
+                return Err(DispatchStoreError::RequestIdReuse);
+            }
+            if let PersistOutcome::RenamedBeforeDirectorySync(error) = self.persist(
+                self.revision,
+                &self.records,
+                &self.lifecycles,
+                &self.receipts,
+            )? {
+                return Err(DispatchStoreError::DurabilityUncertain(error));
+            }
+            return Ok(DispatchMutationReply {
+                revision: receipt.revision,
+                lifecycle_revision: receipt.lifecycle_revision,
+                replayed: true,
+            });
+        }
+        if matches!(request, DispatchRequestBody::Prepare { .. }) {
+            return Err(DispatchStoreError::RequestIdReuse);
+        }
+        let mut lifecycles = self.lifecycles.clone();
+        let lifecycle = lifecycles
+            .get_mut(dispatch_id)
+            .ok_or(DispatchStoreError::Corrupt)?;
+        let record = self
+            .records
+            .get(dispatch_id)
+            .ok_or(DispatchStoreError::Corrupt)?;
+        let mut lifecycle_candidate = lifecycle.clone();
+        // Readiness validation also needs the immutable record. Other transitions
+        // ignore it, but share the same persisted-receipt path.
+        transition(&mut lifecycle_candidate, record)?;
+        lifecycle_candidate.revision = lifecycle_candidate
+            .revision
+            .checked_add(1)
+            .ok_or(DispatchStoreError::RevisionExhausted)?;
+        let lifecycle_revision = lifecycle_candidate.revision;
+        *lifecycle = lifecycle_candidate;
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(DispatchStoreError::RevisionExhausted)?;
+        let receipt = DispatchReceipt {
+            key: key.clone(),
+            request_digest,
+            request: request.clone(),
+            dispatch_id: dispatch_id.to_owned(),
+            revision,
+            lifecycle_revision,
+        };
+        let mut receipts = self.receipts.clone();
+        receipts.insert(key, receipt);
+        let persist_outcome = self.persist(revision, &self.records, &lifecycles, &receipts)?;
+        self.revision = revision;
+        self.lifecycles = lifecycles;
+        self.receipts = receipts;
+        if matches!(
+            self.lifecycles
+                .get(dispatch_id)
+                .map(|lifecycle| lifecycle.phase),
+            Some(DispatchPhase::Stopped { .. } | DispatchPhase::Revoked { .. })
+        ) {
+            self.recovery_required.remove(dispatch_id);
+        }
+        if let PersistOutcome::RenamedBeforeDirectorySync(error) = persist_outcome {
+            return Err(DispatchStoreError::DurabilityUncertain(error));
+        }
+        Ok(DispatchMutationReply {
+            revision,
+            lifecycle_revision,
+            replayed: false,
+        })
+    }
+
     fn persist(
         &self,
         revision: u64,
         records: &DispatchRecords,
+        lifecycles: &DispatchLifecycles,
         receipts: &DispatchReceipts,
     ) -> Result<PersistOutcome, DispatchStoreError> {
         let persisted = PersistedDispatchSnapshot {
             format_version: DISPATCH_STORE_VERSION,
             revision,
             records: records.values().cloned().collect(),
+            lifecycles: lifecycles
+                .iter()
+                .map(|(dispatch_id, lifecycle)| StoredDispatchLifecycle {
+                    dispatch_id: dispatch_id.clone(),
+                    lifecycle: lifecycle.clone(),
+                })
+                .collect(),
             receipts: receipts.values().cloned().collect(),
         };
         let bytes = serde_json::to_vec(&persisted).map_err(|_| DispatchStoreError::Corrupt)?;
@@ -372,24 +984,81 @@ impl CapabilityDispatchStore {
     }
 }
 
+fn dispatch_request_key(request_id: &str, record: &CapabilityDispatchRecord) -> DispatchRequestKey {
+    DispatchRequestKey {
+        principal_mesh: record.principal.mesh.clone(),
+        principal_id: record.principal.id.clone(),
+        instance_mesh: record.instance.mesh.clone(),
+        instance_id: record.instance.id.clone(),
+        session_mesh: record.session.mesh.clone(),
+        session_id: record.session.id.clone(),
+        request_id: request_id.to_owned(),
+    }
+}
+
 fn dispatch_request_digest(
     request_id: &str,
-    record: &CapabilityDispatchRecord,
+    request: &DispatchRequestBody,
 ) -> Result<String, DispatchStoreError> {
     #[derive(Serialize)]
-    struct TypedPrepare<'a> {
-        operation: &'static str,
+    struct TypedRequest<'a> {
         request_id: &'a str,
-        record: &'a CapabilityDispatchRecord,
+        request: &'a DispatchRequestBody,
     }
-    let bytes = serde_json::to_vec(&TypedPrepare {
-        operation: "prepare",
+    let bytes = serde_json::to_vec(&TypedRequest {
         request_id,
-        record,
+        request,
     })
     .map_err(|_| DispatchStoreError::Corrupt)?;
     let digest = Sha256::digest(bytes);
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn dispatch_mutation_digest(
+    request_id: &str,
+    request: &DispatchRequestBody,
+) -> Result<String, DispatchStoreError> {
+    dispatch_request_digest(request_id, request)
+}
+
+fn lifecycle_resource_epoch(phase: &DispatchPhase) -> u64 {
+    match phase {
+        DispatchPhase::Prepared => 0,
+        DispatchPhase::StartIntent {
+            resource_fencing_epoch,
+        }
+        | DispatchPhase::Uncertain {
+            resource_fencing_epoch,
+        }
+        | DispatchPhase::StopIntent {
+            resource_fencing_epoch,
+        }
+        | DispatchPhase::RevocationIntent {
+            resource_fencing_epoch,
+        }
+        | DispatchPhase::ProcessObserved {
+            resource_fencing_epoch,
+            ..
+        } => *resource_fencing_epoch,
+        DispatchPhase::FenceIntent { required_epoch, .. }
+        | DispatchPhase::Fenced {
+            accepted_epoch: required_epoch,
+            ..
+        }
+        | DispatchPhase::Stopped {
+            accepted_epoch: required_epoch,
+        }
+        | DispatchPhase::Revoked {
+            accepted_epoch: required_epoch,
+        } => *required_epoch,
+    }
+}
+
+fn lifecycle_requires_recovery(phase: &DispatchPhase) -> bool {
+    !matches!(
+        phase,
+        DispatchPhase::Prepared | DispatchPhase::Stopped { .. } | DispatchPhase::Revoked { .. }
+    )
 }
 
 fn validate_request_id(request_id: &str) -> Result<(), DispatchStoreError> {
@@ -411,11 +1080,12 @@ enum PersistOutcome {
 
 fn validate_dispatch_snapshot(
     persisted: &PersistedDispatchSnapshot,
-) -> Result<(DispatchRecords, DispatchReceipts), DispatchStoreError> {
+) -> Result<(DispatchRecords, DispatchLifecycles, DispatchReceipts), DispatchStoreError> {
     if persisted.format_version != DISPATCH_STORE_VERSION
         || persisted.records.len() > MAX_DISPATCH_RECORDS
+        || persisted.lifecycles.len() > MAX_DISPATCH_RECORDS
         || persisted.receipts.len() > MAX_DISPATCH_RECEIPTS
-        || persisted.records.len() != persisted.receipts.len()
+        || persisted.records.len() != persisted.lifecycles.len()
     {
         return Err(DispatchStoreError::Corrupt);
     }
@@ -429,8 +1099,21 @@ fn validate_dispatch_snapshot(
             return Err(DispatchStoreError::Corrupt);
         }
     }
+    let mut lifecycles = BTreeMap::new();
+    for stored in &persisted.lifecycles {
+        let record = records
+            .get(&stored.dispatch_id)
+            .ok_or(DispatchStoreError::Corrupt)?;
+        validate_lifecycle(record, &stored.lifecycle)?;
+        if lifecycles
+            .insert(stored.dispatch_id.clone(), stored.lifecycle.clone())
+            .is_some()
+        {
+            return Err(DispatchStoreError::Corrupt);
+        }
+    }
     let mut receipts = BTreeMap::new();
-    let mut receipt_dispatch_ids = BTreeSet::new();
+    let mut prepared_dispatch_ids = BTreeSet::new();
     for receipt in &persisted.receipts {
         validate_request_id(&receipt.key.request_id).map_err(|_| DispatchStoreError::Corrupt)?;
         validate_component(&receipt.key.principal_mesh, "principal mesh")
@@ -441,11 +1124,14 @@ fn validate_dispatch_snapshot(
             .map_err(|_| DispatchStoreError::Corrupt)?;
         validate_component(&receipt.key.instance_id, "instance id")
             .map_err(|_| DispatchStoreError::Corrupt)?;
+        validate_component(&receipt.key.session_mesh, "session mesh")
+            .map_err(|_| DispatchStoreError::Corrupt)?;
+        validate_component(&receipt.key.session_id, "session id")
+            .map_err(|_| DispatchStoreError::Corrupt)?;
         validate_digest(&receipt.request_digest).map_err(|_| DispatchStoreError::Corrupt)?;
         if receipt.revision == 0
             || receipt.revision > persisted.revision
             || !records.contains_key(&receipt.dispatch_id)
-            || !receipt_dispatch_ids.insert(receipt.dispatch_id.clone())
             || receipts
                 .insert(receipt.key.clone(), receipt.clone())
                 .is_some()
@@ -459,17 +1145,134 @@ fn validate_dispatch_snapshot(
             || receipt.key.principal_id != record.principal.id
             || receipt.key.instance_mesh != record.instance.mesh
             || receipt.key.instance_id != record.instance.id
+            || receipt.key.session_mesh != record.session.mesh
+            || receipt.key.session_id != record.session.id
         {
             return Err(DispatchStoreError::Corrupt);
         }
-        if dispatch_request_digest(&receipt.key.request_id, record)? != receipt.request_digest {
+        let lifecycle = lifecycles
+            .get(&receipt.dispatch_id)
+            .ok_or(DispatchStoreError::Corrupt)?;
+        if receipt.lifecycle_revision > lifecycle.revision
+            || matches!(receipt.request, DispatchRequestBody::Prepare { .. })
+                != (receipt.lifecycle_revision == 0)
+            || request_dispatch_id(&receipt.request) != receipt.dispatch_id
+        {
+            return Err(DispatchStoreError::Corrupt);
+        }
+        if let DispatchRequestBody::Prepare { record: prepared } = &receipt.request {
+            if prepared.as_ref() != record
+                || !prepared_dispatch_ids.insert(receipt.dispatch_id.clone())
+            {
+                return Err(DispatchStoreError::Corrupt);
+            }
+        }
+        let computed_digest = dispatch_request_digest(&receipt.key.request_id, &receipt.request)?;
+        if computed_digest != receipt.request_digest {
             return Err(DispatchStoreError::Corrupt);
         }
     }
-    if persisted.revision < records.len() as u64 {
+    if prepared_dispatch_ids.len() != records.len() {
         return Err(DispatchStoreError::Corrupt);
     }
-    Ok((records, receipts))
+    if persisted.revision
+        < records.len() as u64 + lifecycles.values().map(|l| l.revision).sum::<u64>()
+    {
+        return Err(DispatchStoreError::Corrupt);
+    }
+    Ok((records, lifecycles, receipts))
+}
+
+fn request_dispatch_id(request: &DispatchRequestBody) -> &str {
+    match request {
+        DispatchRequestBody::Prepare { record } => &record.dispatch_id,
+        DispatchRequestBody::Readiness { evidence } => &evidence.dispatch_id,
+        DispatchRequestBody::StartIntent { dispatch_id, .. }
+        | DispatchRequestBody::ProcessObserved { dispatch_id, .. }
+        | DispatchRequestBody::Uncertain { dispatch_id }
+        | DispatchRequestBody::StopIntent { dispatch_id }
+        | DispatchRequestBody::RevocationIntent { dispatch_id }
+        | DispatchRequestBody::FenceIntent { dispatch_id, .. }
+        | DispatchRequestBody::FenceAcknowledged { dispatch_id, .. }
+        | DispatchRequestBody::Stopped { dispatch_id }
+        | DispatchRequestBody::Revoked { dispatch_id } => dispatch_id,
+    }
+}
+
+fn validate_lifecycle(
+    record: &CapabilityDispatchRecord,
+    lifecycle: &DispatchLifecycle,
+) -> Result<(), DispatchStoreError> {
+    let valid = match lifecycle.phase {
+        DispatchPhase::Prepared => lifecycle.revision == 0 && lifecycle.readiness.is_none(),
+        DispatchPhase::StartIntent {
+            resource_fencing_epoch,
+        } => lifecycle.revision > 0 && resource_fencing_epoch > 0 && lifecycle.readiness.is_none(),
+        DispatchPhase::ProcessObserved {
+            resource_fencing_epoch,
+            desired_revision,
+            generation,
+        } => {
+            lifecycle.revision > 0
+                && resource_fencing_epoch > 0
+                && desired_revision > 0
+                && generation > 0
+                && lifecycle
+                    .readiness
+                    .as_ref()
+                    .is_none_or(|e| readiness_matches(record, e, desired_revision, generation))
+        }
+        DispatchPhase::Uncertain {
+            resource_fencing_epoch,
+        }
+        | DispatchPhase::StopIntent {
+            resource_fencing_epoch,
+        }
+        | DispatchPhase::RevocationIntent {
+            resource_fencing_epoch,
+        } => {
+            lifecycle.revision > 0
+                && lifecycle.readiness.is_none()
+                && (resource_fencing_epoch > 0
+                    || matches!(lifecycle.phase, DispatchPhase::RevocationIntent { .. }))
+        }
+        DispatchPhase::FenceIntent {
+            previous_epoch,
+            required_epoch,
+            ..
+        }
+        | DispatchPhase::Fenced {
+            previous_epoch,
+            accepted_epoch: required_epoch,
+            ..
+        } => {
+            lifecycle.revision > 0
+                && lifecycle.readiness.is_none()
+                && required_epoch > previous_epoch
+                && required_epoch > 0
+        }
+        DispatchPhase::Stopped { accepted_epoch } | DispatchPhase::Revoked { accepted_epoch } => {
+            lifecycle.revision > 0 && lifecycle.readiness.is_none() && accepted_epoch > 0
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(DispatchStoreError::Corrupt)
+    }
+}
+
+fn readiness_matches(
+    record: &CapabilityDispatchRecord,
+    evidence: &ReadinessEvidence,
+    desired_revision: u64,
+    generation: u64,
+) -> bool {
+    evidence.dispatch_id == record.dispatch_id
+        && evidence.workload_id == record.ozma_workload_id
+        && evidence.sdk_lease_id == record.sdk_lease.lease_id
+        && evidence.desired_revision == desired_revision
+        && evidence.generation == generation
 }
 
 fn validate_dispatch_store_parent(path: &Path) -> Result<(), DispatchStoreError> {
@@ -608,6 +1411,23 @@ mod tests {
         }
     }
 
+    fn prepared_store(path: &Path) -> CapabilityDispatchStore {
+        let mut store = CapabilityDispatchStore::open(path).unwrap();
+        store.prepare("prepare-1", record()).unwrap();
+        store
+    }
+
+    fn ready_evidence(outcome: ReadinessOutcome) -> ReadinessEvidence {
+        ReadinessEvidence {
+            dispatch_id: "dispatch-1".into(),
+            workload_id: "workload-1".into(),
+            desired_revision: 3,
+            generation: 7,
+            sdk_lease_id: "sdk-lease-1".into(),
+            outcome,
+        }
+    }
+
     #[test]
     fn keeps_sdk_and_ozma_lease_identities_separate() {
         let record = record();
@@ -644,6 +1464,13 @@ mod tests {
         assert_eq!(
             scope.validate(),
             Err(DispatchRecordError::Invalid("qualified id"))
+        );
+
+        let mut misbound = record();
+        misbound.sdk_lease.scope_kind = SdkLeaseScopeKind::Principal;
+        assert_eq!(
+            misbound.validate(),
+            Err(DispatchRecordError::Invalid("SDK lease scope binding"))
         );
     }
 
@@ -695,6 +1522,209 @@ mod tests {
         ));
         assert_eq!(store.revision(), 1);
         drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn receipt_scope_keeps_qualified_session_and_mesh_identity() {
+        let dir = fixture_dir();
+        let path = dir.join("dispatch.json");
+        let mut store = CapabilityDispatchStore::open(&path).unwrap();
+        store.prepare("same-request", record()).unwrap();
+
+        let mut another_session = record();
+        another_session.dispatch_id = "dispatch-session-2".into();
+        another_session.session.id = "session-2".into();
+        another_session.sdk_lease.scope.id = "session-2".into();
+        let session_reply = store.prepare("same-request", another_session).unwrap();
+        assert!(!session_reply.replayed);
+
+        let mut another_mesh = record();
+        another_mesh.dispatch_id = "dispatch-mesh-b".into();
+        another_mesh.principal.mesh = "mesh-b".into();
+        another_mesh.instance.mesh = "mesh-b".into();
+        another_mesh.session.mesh = "mesh-b".into();
+        another_mesh.sdk_lease.scope.mesh = "mesh-b".into();
+        let mesh_reply = store.prepare("same-request", another_mesh).unwrap();
+        assert!(!mesh_reply.replayed);
+        assert_eq!(store.revision(), 3);
+        drop(store);
+
+        let reopened = CapabilityDispatchStore::open(&path).unwrap();
+        assert!(reopened.get("dispatch-session-2").is_some());
+        assert!(reopened.get("dispatch-mesh-b").is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn process_observation_does_not_imply_readiness_and_readiness_is_identity_bound() {
+        let dir = fixture_dir();
+        let path = dir.join("dispatch.json");
+        let mut store = prepared_store(&path);
+        assert!(matches!(
+            store.record_process_observed("observe-too-early", "dispatch-1", 3, 7),
+            Err(DispatchStoreError::InvalidTransition)
+        ));
+        assert!(matches!(
+            store.record_readiness("ready-too-early", ready_evidence(ReadinessOutcome::Ready)),
+            Err(DispatchStoreError::InvalidTransition)
+        ));
+
+        store
+            .record_start_intent("start-1", "dispatch-1", 8)
+            .unwrap();
+        assert!(!store.recovery_required("dispatch-1"));
+        store
+            .record_process_observed("observe-1", "dispatch-1", 3, 7)
+            .unwrap();
+        assert!(!store.recovery_required("dispatch-1"));
+        let lifecycle = store.lifecycle("dispatch-1").unwrap();
+        assert!(matches!(
+            lifecycle.phase,
+            DispatchPhase::ProcessObserved { .. }
+        ));
+        assert_eq!(lifecycle.readiness, None);
+
+        let mut mismatched = ready_evidence(ReadinessOutcome::Ready);
+        mismatched.generation = 6;
+        assert!(matches!(
+            store.record_readiness("ready-bad", mismatched),
+            Err(DispatchStoreError::InvalidEvidence)
+        ));
+        store
+            .record_readiness("ready-1", ready_evidence(ReadinessOutcome::Ready))
+            .unwrap();
+        assert!(matches!(
+            store.lifecycle("dispatch-1").unwrap().phase,
+            DispatchPhase::ProcessObserved { .. }
+        ));
+        assert_eq!(
+            store.lifecycle("dispatch-1").unwrap().readiness,
+            Some(ready_evidence(ReadinessOutcome::Ready))
+        );
+        drop(store);
+
+        let reopened = CapabilityDispatchStore::open(&path).unwrap();
+        assert!(reopened.recovery_required("dispatch-1"));
+        assert_eq!(
+            reopened.lifecycle("dispatch-1").unwrap().readiness,
+            Some(ready_evidence(ReadinessOutcome::Ready))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unfinished_start_reopens_as_recovery_required_and_requires_fence_before_stop() {
+        let dir = fixture_dir();
+        let path = dir.join("dispatch.json");
+        let mut store = prepared_store(&path);
+        store
+            .record_start_intent("start-1", "dispatch-1", 12)
+            .unwrap();
+        drop(store);
+
+        let mut reopened = CapabilityDispatchStore::open(&path).unwrap();
+        assert!(reopened.recovery_required("dispatch-1"));
+        assert!(matches!(
+            reopened.record_stopped("stop-early", "dispatch-1"),
+            Err(DispatchStoreError::InvalidTransition)
+        ));
+        reopened
+            .record_fence_intent("fence-intent", "dispatch-1", 13)
+            .unwrap();
+        assert!(matches!(
+            reopened.record_fence_acknowledgement("fence-wrong", "dispatch-1", 14, true),
+            Err(DispatchStoreError::FenceEpochMismatch)
+        ));
+        assert!(matches!(
+            reopened.record_fence_acknowledgement("fence-not-drained", "dispatch-1", 13, false),
+            Err(DispatchStoreError::EffectsNotDrained)
+        ));
+        assert!(matches!(
+            reopened.lifecycle("dispatch-1").unwrap().phase,
+            DispatchPhase::FenceIntent {
+                required_epoch: 13,
+                ..
+            }
+        ));
+        reopened
+            .record_fence_acknowledgement("fence-ack", "dispatch-1", 13, true)
+            .unwrap();
+        assert!(matches!(
+            reopened.lifecycle("dispatch-1").unwrap().phase,
+            DispatchPhase::Fenced {
+                accepted_epoch: 13,
+                ..
+            }
+        ));
+        reopened
+            .record_stopped("stop-complete", "dispatch-1")
+            .unwrap();
+        assert!(matches!(
+            reopened.lifecycle("dispatch-1").unwrap().phase,
+            DispatchPhase::Stopped { accepted_epoch: 13 }
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mutation_exact_replay_survives_later_phase_and_changed_body_conflicts() {
+        let dir = fixture_dir();
+        let path = dir.join("dispatch.json");
+        let mut store = prepared_store(&path);
+        let first = store
+            .record_start_intent("start-1", "dispatch-1", 4)
+            .unwrap();
+        store
+            .record_process_observed("observe-1", "dispatch-1", 3, 7)
+            .unwrap();
+        let replay = store
+            .record_start_intent("start-1", "dispatch-1", 4)
+            .unwrap();
+        assert!(replay.replayed);
+        assert_eq!(replay.lifecycle_revision, first.lifecycle_revision);
+        assert!(matches!(
+            store.record_start_intent("start-1", "dispatch-1", 5),
+            Err(DispatchStoreError::RequestIdReuse)
+        ));
+        drop(store);
+        let reopened = CapabilityDispatchStore::open(&path).unwrap();
+        assert!(matches!(
+            reopened.lifecycle("dispatch-1").unwrap().phase,
+            DispatchPhase::ProcessObserved { generation: 7, .. }
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stop_and_revoke_terminal_states_require_fence_and_drain() {
+        let dir = fixture_dir();
+        let path = dir.join("dispatch.json");
+        let mut store = prepared_store(&path);
+        assert!(matches!(
+            store.record_stop_intent("stop-prepared", "dispatch-1"),
+            Err(DispatchStoreError::InvalidTransition)
+        ));
+        store
+            .record_revocation_intent("revoke-1", "dispatch-1")
+            .unwrap();
+        assert!(matches!(
+            store.record_revoked("revoke-early", "dispatch-1"),
+            Err(DispatchStoreError::InvalidTransition)
+        ));
+        store
+            .record_fence_intent("revoke-fence", "dispatch-1", 1)
+            .unwrap();
+        store
+            .record_fence_acknowledgement("revoke-ack", "dispatch-1", 1, true)
+            .unwrap();
+        store
+            .record_revoked("revoke-complete", "dispatch-1")
+            .unwrap();
+        assert!(matches!(
+            store.lifecycle("dispatch-1").unwrap().phase,
+            DispatchPhase::Revoked { accepted_epoch: 1 }
+        ));
         fs::remove_dir_all(dir).unwrap();
     }
 

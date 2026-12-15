@@ -253,14 +253,19 @@ model tests, not a joined P2 result.
 
 The O1 provider-side scaffold is in
 [`capability_dispatch.rs`](../core/ozmad/src/capability_dispatch.rs). Its
-bounded schema-v1 store atomically persists prepared dispatch mappings and
-scoped replay receipts, with a private single-writer lock on Unix. It preserves
-qualified principal, instance and session, SDK lease identity and scope, Ozma
-workload ID, and Ozma resource lease ID separately. Nine focused tests pass for
-identity validation, exact replay after reopen, changed-content conflict,
-corrupt and unsafe paths, symlink refusal, and writer locking. This remains a
-record store only: no authenticated broker operation, manifest/grant
-resolution, launch delivery, readiness, or joined lifecycle is implemented.
+bounded schema-v2 store atomically persists prepared dispatch mappings,
+scoped replay receipts, and lifecycle intent/evidence, with a private
+single-writer lock on Unix. The schema-v1 identity record preserves qualified
+principal, instance and session, SDK lease identity and scope, Ozma workload
+ID, and Ozma resource lease ID separately. Lifecycle state distinguishes
+start intent, process observation, application readiness, uncertain recovery,
+stop/revocation intent, fencing, and drained terminal states. Reopened
+nonterminal work requires inspection or fencing; exact newer fence epoch and
+drained effects are required before stop/revoke completion. Fourteen focused
+tests cover those transitions, replay, identity scope, and unsafe/corrupt
+storage. This is still a persisted model only: no authenticated broker
+operation, verified manifest/grant resolution, launch delivery, actual
+readmission, or joined P2 lifecycle is implemented.
 
 Transport integration is a separate gate: `contracts/broker` has a closed
 operation enum on global protocol v1, and production `main` currently passes
