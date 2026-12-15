@@ -251,6 +251,52 @@ stop retry through fence/drain, native-process restart to `Lost`, and held
 capacity through restart until drain acknowledgement (5/5). These are local
 model tests, not a joined P2 result.
 
+### Joint A4/A6 review response (2026-12-15)
+
+OzmaOS accepts the direction of the SDK `sdk-a44` A44-QREF and
+A44-PROVIDER-GRANT proposals for joint review, with the following contract
+conditions before either is frozen:
+
+- Qualified principal and session references must preserve `{mesh,id}` all
+  the way through capability context. Define whether `mesh` is a stable mesh
+  ID or key fingerprint, and define qualified cross-mesh node principals.
+  Negotiate the new wire minor explicitly; reject ambiguous legacy text before
+  effects. This does not change the pinned `service-dispatch/1` lease identity
+  semantics at `549db9b`, which already permit qualified scopes.
+- Provider grants must be verified authority, not caller claims. Bind each
+  grant to issuer, principal, capability instance/generation, request,
+  permitted operations/objects, and expiry. Decide per-request versus
+  per-session evaluation and define revocation for in-flight effects and
+  canonical object naming. Align the prose `context.provider_grant` spelling
+  with the draft JSON `providerGrant` before publishing a wire schema. An
+  effect requires both controller scope and provider grant.
+- Keep four lease identities distinct in the dispatch record: SDK service
+  lease, Ozma resource reservation, worker-delivered lease authority, and the
+  Ozma fencing epoch. `ResourceLease`, `FenceCommand`, and
+  `FenceAcknowledgement` are reusable OzmaOS persistence/fencing records;
+  they are not replacements for SDK lease records. The development
+  coordinator preserves this mapping and holds capacity until a matching
+  newer-token drain acknowledgement. It does not yet deliver worker grants,
+  establish external enforcement, or perform an A4.4 hot-swap handoff.
+- The A6 review accepts common algorithm IDs and explicit mapping of
+  `ml-dsa-65-v1` to suite byte `2`, while retaining six independent signing
+  domains and trust policies: component releases, device updates,
+  portable-app publishers, core generations, trial outcomes, and controller
+  capabilities. Enrollment, membership, revocation, status, and peer-wire
+  formats remain outside this review. Shared suite identifiers do not imply
+  shared signed bytes, keys, or trust. Require real per-domain signer/verifier
+  vectors, including wrong-domain rejection, before claiming interoperability.
+
+The O1 ownership decision is unchanged: OzmaOS builds the provider surface;
+Kiro builds the controller adapter and owns the controller side of P2. The
+adapter calls a new versioned, authenticated `CapabilityWorkerControl` API
+implemented by OzmaOS over the existing in-process coordinator,
+`MeshWorkloadBrokerService`, `MeshWorkloadService`, and
+`LocalLeaseCoordinator`. Those current components are development seams, not
+the authenticated provider API. Preserve the SDK pins `549db9b` and
+`cb78be1`; do not flatten their lease identity difference or promote the
+candidate schemas before both consumers run reviewed vectors.
+
 The O1 provider-side scaffold is in
 [`capability_dispatch.rs`](../core/ozmad/src/capability_dispatch.rs). Its
 bounded schema-v2 store atomically persists prepared dispatch mappings,
