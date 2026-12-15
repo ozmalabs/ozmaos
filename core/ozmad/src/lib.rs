@@ -47,6 +47,7 @@ pub mod forced_kernel_status;
 pub mod forced_kernel_status_broker;
 pub mod generation;
 pub mod generation_management;
+pub mod generation_trust_policy;
 #[path = "model/git_graph.rs"]
 pub mod git_graph;
 pub mod git_loose_object;

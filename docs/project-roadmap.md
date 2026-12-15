@@ -86,8 +86,9 @@ The Core/QEMU job also passed. The native Windows SCM job failed on both
 attempts in `file_entry_cursor_authorization_matrix` with a service-control
 I/O error; cleanup passed. The underlying Win32 error and exact start/stop
 substage are not exposed yet, so this remains an unresolved SCM failure, not a
-transient retry. This advances the development selector only; production boot
-selection and root-owned trust policy remain open.
+transient retry. This advances the development selector only; a strict
+root-owned generation-trust parser now exists, but production boot selection
+has no caller for it and remains open.
 
 ### Controller A6 publisher-signing reconciliation (2026-12-15)
 

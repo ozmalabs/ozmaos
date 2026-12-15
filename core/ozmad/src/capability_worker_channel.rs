@@ -6,11 +6,12 @@
 //! the same open socket and is invalidated on fence or dispatch revocation.
 
 use crate::broker::{self, PeerCredentials};
-use crate::capability_dispatch::ReadinessEvidence;
+use crate::capability_dispatch::{DispatchMutationReply, ReadinessEvidence};
 use crate::capability_launch::{
     CapabilityLaunchBinding, CapabilityLaunchRegistry, CapabilityWorkerPeerPolicy,
     CapabilityWorkerSession,
 };
+use crate::capability_worker_control::{CapabilityWorkerControl, CapabilityWorkerControlError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -300,6 +301,31 @@ pub fn receive_bound_readiness(
     session: &CapabilityWorkerSession,
     expected_desired_revision: u64,
 ) -> io::Result<(PeerCredentials, ReadinessEvidence)> {
+    let (peer, evidence, ()) = receive_bound_readiness_with(
+        stream,
+        timeout,
+        registry,
+        session,
+        expected_desired_revision,
+        |_, _| Ok(()),
+    )?;
+    Ok((peer, evidence))
+}
+
+/// Receive and handle readiness while holding the launch registry's active
+/// session gate. A revoke cannot race between the final session check and the
+/// caller's durable lifecycle mutation. The callback must use a request ID
+/// resolved by trusted provider state and should persist the exact evidence.
+/// Keep the callback bounded because revocation waits for it to finish.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn receive_bound_readiness_with<T>(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    registry: &Arc<Mutex<CapabilityLaunchRegistry>>,
+    session: &CapabilityWorkerSession,
+    expected_desired_revision: u64,
+    persist: impl FnOnce(&CapabilityLaunchBinding, &ReadinessEvidence) -> io::Result<T>,
+) -> io::Result<(PeerCredentials, ReadinessEvidence, T)> {
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
@@ -341,21 +367,53 @@ pub fn receive_bound_readiness(
         ));
     }
 
-    let still_bound = with_authenticated_worker_effect(
+    let persisted = with_authenticated_worker_effect(
         stream,
         &mut registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
         session,
-        |current| current == expected_binding,
+        |current| {
+            if current != expected_binding {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "worker binding changed during readiness report",
+                ));
+            }
+            persist(current, &evidence)
+        },
+    )??;
+    Ok((peer, evidence, persisted))
+}
+
+/// Receive readiness from a live worker and durably record it in the
+/// capability dispatch journal before releasing the active-session gate.
+/// `request_id` and `expected_desired_revision` must come from trusted O1
+/// dispatch resolution; never accept either as worker-supplied authority.
+/// This is a composition primitive, not an installed O1 endpoint.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn receive_and_record_readiness(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    registry: &Arc<Mutex<CapabilityLaunchRegistry>>,
+    session: &CapabilityWorkerSession,
+    expected_desired_revision: u64,
+    request_id: &str,
+    control: &mut CapabilityWorkerControl,
+) -> io::Result<(PeerCredentials, DispatchMutationReply)> {
+    let (peer, _evidence, reply) = receive_bound_readiness_with(
+        stream,
+        timeout,
+        registry,
+        session,
+        expected_desired_revision,
+        |_, evidence| {
+            control
+                .record_readiness(request_id, evidence.clone())
+                .map_err(|error: CapabilityWorkerControlError| io::Error::other(error.to_string()))
+        },
     )?;
-    if !still_bound {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "worker binding changed during readiness report",
-        ));
-    }
-    Ok((peer, evidence))
+    Ok((peer, reply))
 }
 
 #[cfg(test)]
@@ -551,11 +609,24 @@ mod tests {
 
         wrong.desired_revision = 9;
         write_json_frame(&mut client, &wrong);
-        let (peer, evidence) =
-            receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9)
-                .unwrap();
+        let callback_registry = Arc::clone(&registry);
+        let (peer, evidence, persisted) = receive_bound_readiness_with(
+            &mut server,
+            Duration::from_secs(1),
+            &registry,
+            &session,
+            9,
+            |current, actual| {
+                assert_eq!(current, &binding);
+                assert_eq!(actual, &wrong);
+                assert!(callback_registry.try_lock().is_err());
+                Ok(actual.clone())
+            },
+        )
+        .unwrap();
         assert_eq!(peer.uid, unsafe { libc::geteuid() });
         assert_eq!(evidence, wrong);
+        assert_eq!(persisted, wrong);
     }
 
     #[test]

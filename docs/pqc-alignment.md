@@ -33,6 +33,19 @@ an ML-DSA candidate through copy verification into A/B trial selection. The
 `stage_generation` compatibility helper is Ed25519-only; there are no
 non-test slot-staging callers in this checkout.
 
+`generation_trust_policy::CoreGenerationTrustPolicy` now provides a production-
+usable parser for a root-owned `/etc/ozma/core-generation-trust.json` trust
+record. Format 1 requires `algorithm`, `key_id`, and `public_key_hex`; the
+algorithm is exactly `ed25519-v1` or `ml-dsa-65-v1`. The loader checks the
+trusted parent, regular-file type, owner-only mode, single link, size bound,
+key encoding/length, and `core-gen-<sha256(public-key)>` ID before returning a
+typed `GenerationTrustKey`. It is an API and trust-record contract only: no
+production call site loads it or calls `stage_signed_generation_envelope`.
+Production integration still needs a trusted provisioning and rotation path,
+anti-rollback state, a separate configured trial-outcome authority, locked
+update orchestration with durable boot metadata publication, and platform
+boot selection/appraisal. The slot stager alone cannot provide those guarantees.
+
 The joined 3B QEMU fallback path now has a root-owned `signature_algorithm`
 selector for its development update journal. Its ML-DSA profile signs the
 active, recovery, and trial generation descriptors with one deterministic test
