@@ -5204,10 +5204,18 @@ snapshots, old/new path observations, and retry evidence.
 
 Local verification passed: focused mutation validator 1/1, full SCM report
 validator 87/87, Windows GNU lifecycle-test compilation, Wine file-entry
-provider selector 1/1, rustfmt, and diff checks. Native Windows SCM execution
-of this new case is pending. This is process-crash development evidence, not a
-partial-write or power-loss claim; 2C remains in progress and qualification
-remains none.
+provider selector 1/1, rustfmt, and diff checks. Hosted run `49659491289` on
+`59fff1e` passed both the native Windows SCM lifecycle and strict report
+validation on Windows Server 2025 Datacenter build 26100. The retained report
+`/tmp/ozmaos-run-496594-scm/ozmaos-windows-service-scm.json` has SHA-256
+`1ddad32adc6551da8095712b105f42491f4ed76e8dada78ec8562959db26dac4`; artifact
+zip SHA-256 is `f9ba0f26005737a65076fc40e53a0ccf8b0dc1f23bf972135f1ab424b521f8c1`.
+It records `failure=null`, `cleanup=passed`, and `qualification=none`; the Move
+cut/recovery/retry/replay case passed. The run's overall conclusion is red only
+because the Core local check rejected the ledger's now-corrected status spelling
+(`completed` instead of the schema's `passed`). This is process-crash
+development evidence, not a partial-write or power-loss claim; overall 2C
+remains in progress and qualification remains none.
 
 ### Secure Boot QEMU marker shutdown for lower feedback latency (2026-12-16)
 
@@ -5223,9 +5231,10 @@ checkpoint that could skip or carry state across Secure Boot cases.
 A local same-host comparison used the same kernel
 (SHA-256 `83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd`),
 OVMF, and 15-second deadline. The pre-change helper took 85.34 seconds; the
-marker-stop helper took 68.33 seconds, a 17.01-second (19.9%) reduction. The
-three positive boots reported 11, 10, and 10 seconds; invalid-image checks
-still use their full deadline. Both runs passed all firmware and guest marker
-checks. Reports are under `/tmp/ozmaos-secureboot-slots-baseline-15s-20261216`
-and `/tmp/ozmaos-secureboot-slots-marker-timed-20261216`. Hosted end-to-end
+committed helper at `c1c7b52d8d4b5fb107e5b5409d922305c03ae1b2` took 69.89
+seconds, a 15.45-second (18.1%) reduction. The three positive boots reported
+11, 12, and 12 seconds; invalid-image checks still use their full deadline.
+Both runs passed all firmware and guest marker checks. Reports are under
+`/tmp/ozmaos-secureboot-slots-baseline-15s-20261216` and
+`/tmp/ozmaos-secureboot-slots-marker-c1c7b52-20261216`. Hosted end-to-end
 latency impact is pending the current Core workflow.
