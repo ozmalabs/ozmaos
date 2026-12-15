@@ -41,6 +41,7 @@ REQUIRED_CASES = {
     "ozmafs_revision_capacity",
     "ozmafs_item_capacity",
     "ozmafs_receipt_capacity",
+    "ozmafs_logical_byte_capacity",
     "durable_receipts_after_hard_crash",
     "ace_journal_crash_recovery",
     "service_stop_workload_drain",
@@ -2276,6 +2277,279 @@ def validate_ozmafs_receipt_capacity(value: Any, dashboard_session: Any) -> None
         raise ValueError("ozmafs_receipt_capacity must show exact replay at capacity, nonpersisted ResourceExhausted retries, later first commit, and baseline restoration")
 
 
+def validate_ozmafs_logical_byte_capacity(value: Any, dashboard_session: Any) -> None:
+    """Require signed SCM evidence for logical payload and retained-receipt byte accounting."""
+    expected_keys = {
+        "status", "vector_sha256", "signed_scope", "logical_limit", "baseline_state",
+        "initial_config_sha256", "test_config_sha256", "test_config_matches_limit", "restored_config_sha256",
+        "restored_config_has_no_test_limit", "service_pid_before", "service_pid_at_limit",
+        "service_pid_after_replay_restart", "service_pid_after_cleanup", "commit_requests",
+        "commit_responses", "state_at_exact_limit", "committed_replay",
+        "state_after_committed_replay", "conflict_request", "state_after_conflict",
+        "overflow_request", "state_after_quota_receipt", "quota_receipt_replay_after_restart",
+        "state_after_replay", "committed_replay_after_restart",
+        "state_after_committed_replay_after_restart", "cleanup_rows", "state_after_cleanup",
+    }
+    if not isinstance(value, dict) or value.keys() != expected_keys or value.get("status") != "passed":
+        raise ValueError("ozmafs_logical_byte_capacity must include its exact passed evidence shape")
+    admin = dashboard_session.get("administrative_identity") if isinstance(dashboard_session, dict) else None
+    if not isinstance(admin, dict):
+        raise ValueError("ozmafs_logical_byte_capacity requires the signed administrative session scope")
+    expected_scope = {
+        "owner": admin.get("owner"),
+        "app_instance": admin.get("app_instance"),
+        "session": admin.get("session"),
+    }
+    vector_path = PROJECT_ROOT / "docs/test-vectors/ozmafs-byte-capacity-v1.json"
+    vector_bytes = vector_path.read_bytes()
+    if value.get("vector_sha256") != hashlib.sha256(vector_bytes).hexdigest():
+        raise ValueError("ozmafs_logical_byte_capacity must bind the current shared byte-capacity vector")
+    vector = json.loads(vector_bytes)
+    commits = vector.get("commits")
+    conflict_vector = vector.get("conflict_put")
+    overflow_vector = vector.get("overflow_put")
+    if (
+        vector.get("vector_version") != 1
+        or vector.get("logical_byte_limit") != 12
+        or not isinstance(commits, list)
+        or len(commits) != 2
+        or vector.get("exact_replay_after_reopen") is not True
+        or not isinstance(conflict_vector, dict)
+        or not isinstance(overflow_vector, dict)
+    ):
+        raise ValueError("ozmafs_logical_byte_capacity vector semantics changed")
+
+    baseline = value.get("baseline_state")
+    exact = value.get("state_at_exact_limit")
+    after_conflict = value.get("state_after_conflict")
+    after_quota = value.get("state_after_quota_receipt")
+    after_cleanup = value.get("state_after_cleanup")
+    state_fields = {
+        "owner", "item", "integrity_check", "foreign_key_violations", "revision_count",
+        "revision_rows_sha256", "head_count", "head_rows_sha256", "receipt_count",
+        "receipt_rows_sha256", "entry_count", "entry_rows_sha256", "change_count",
+        "change_rows_sha256", "item_head", "request_receipt_present",
+        "revision_payload_bytes", "receipt_payload_bytes", "logical_charged_bytes",
+        "revision_payload_bytes_owner", "receipt_payload_bytes_owner", "logical_charged_bytes_owner",
+    }
+    digest_fields = {
+        "revision_rows_sha256", "head_rows_sha256", "receipt_rows_sha256",
+        "entry_rows_sha256", "change_rows_sha256",
+    }
+
+    def valid_state(candidate: Any, *, item: str, receipt_present: bool) -> bool:
+        if not isinstance(candidate, dict) or candidate.keys() != state_fields:
+            return False
+        if (
+            candidate.get("owner") != expected_scope["owner"]
+            or candidate.get("item") != item
+            or candidate.get("integrity_check") != "ok"
+            or candidate.get("foreign_key_violations") != 0
+            or type(candidate.get("request_receipt_present")) is not bool
+            or candidate.get("request_receipt_present") is not receipt_present
+            or any(type(candidate.get(field)) is not int or candidate[field] < 0 for field in (
+                "revision_count", "head_count", "receipt_count", "entry_count", "change_count",
+                "revision_payload_bytes", "receipt_payload_bytes", "logical_charged_bytes",
+                "revision_payload_bytes_owner", "receipt_payload_bytes_owner", "logical_charged_bytes_owner",
+            ))
+            or any(not isinstance(candidate.get(field), str) or not SHA256_RE.fullmatch(candidate[field]) for field in digest_fields)
+            or candidate["logical_charged_bytes"] != candidate["revision_payload_bytes"] + candidate["receipt_payload_bytes"]
+            or candidate["logical_charged_bytes_owner"] != candidate["revision_payload_bytes_owner"] + candidate["receipt_payload_bytes_owner"]
+            or candidate["logical_charged_bytes_owner"] > candidate["logical_charged_bytes"]
+            or candidate["revision_payload_bytes_owner"] > candidate["revision_payload_bytes"]
+            or candidate["receipt_payload_bytes_owner"] > candidate["receipt_payload_bytes"]
+        ):
+            return False
+        head = candidate.get("item_head")
+        return head is None or (
+            isinstance(head, dict)
+            and head.keys() == {"revision", "digest", "payload_sha256", "payload_bytes"}
+            and type(head.get("revision")) is int
+            and head["revision"] > 0
+            and type(head.get("payload_bytes")) is int
+            and head["payload_bytes"] >= 0
+            and isinstance(head.get("digest"), str)
+            and SHA256_RE.fullmatch(head["digest"])
+            and isinstance(head.get("payload_sha256"), str)
+            and SHA256_RE.fullmatch(head["payload_sha256"])
+        )
+
+    if (
+        value.get("signed_scope") != expected_scope
+        or value.get("test_config_matches_limit") is not True
+        or value.get("restored_config_has_no_test_limit") is not True
+        or any(not isinstance(value.get(field), str) or not SHA256_RE.fullmatch(value[field]) for field in (
+            "initial_config_sha256", "test_config_sha256", "restored_config_sha256",
+        ))
+        or value.get("restored_config_sha256") != value.get("initial_config_sha256")
+        or any(type(value.get(field)) is not int or value[field] <= 0 for field in (
+            "service_pid_before", "service_pid_at_limit", "service_pid_after_replay_restart",
+            "service_pid_after_cleanup",
+        ))
+        or len({value[field] for field in (
+            "service_pid_before", "service_pid_at_limit", "service_pid_after_replay_restart",
+            "service_pid_after_cleanup",
+        )}) != 4
+        or not isinstance(baseline, dict)
+        or not isinstance(exact, dict)
+        or not isinstance(after_conflict, dict)
+        or not isinstance(after_quota, dict)
+        or not isinstance(after_cleanup, dict)
+    ):
+        raise ValueError("ozmafs_logical_byte_capacity must bind signed scope, test-only limit, and distinct service restarts")
+
+    if not isinstance(baseline.get("item"), str) or not baseline["item"].startswith("scm-byte-capacity-"):
+        raise ValueError("ozmafs_logical_byte_capacity must use a scoped synthetic item")
+    item = baseline["item"]
+    state_names = (
+        "baseline_state", "state_at_exact_limit", "state_after_committed_replay",
+        "state_after_conflict", "state_after_quota_receipt", "state_after_replay",
+        "state_after_committed_replay_after_restart", "state_after_cleanup",
+    )
+    states = {name: value.get(name) for name in state_names}
+    if (
+        not valid_state(baseline, item=item, receipt_present=False)
+        or any(not valid_state(states[name], item=item, receipt_present=True) for name in state_names[1:-1])
+        or not valid_state(after_cleanup, item=item, receipt_present=False)
+    ):
+        raise ValueError("ozmafs_logical_byte_capacity contains an invalid state snapshot")
+
+    first_commit, second_commit = commits
+    first_payload = {
+        "item": item,
+        "bytes": list(bytes.fromhex(first_commit["payload_hex"])),
+        "expected_revision": first_commit["expected_revision"],
+    }
+    second_payload = {
+        "item": item,
+        "bytes": list(bytes.fromhex(second_commit["payload_hex"])),
+        "expected_revision": second_commit["expected_revision"],
+    }
+    conflict_payload = {
+        "item": item,
+        "bytes": list(bytes.fromhex(conflict_vector["payload_hex"])),
+        "expected_revision": conflict_vector["expected_revision"],
+    }
+    overflow_item = overflow_vector.get("item")
+    overflow_payload = {
+        "item": overflow_item,
+        "bytes": list(bytes.fromhex(overflow_vector["payload_hex"])),
+        "expected_revision": overflow_vector["expected_revision"],
+    }
+    if (
+        first_payload["expected_revision"] != 0
+        or second_payload["expected_revision"] != 1
+        or len(first_payload["bytes"]) != 3
+        or len(second_payload["bytes"]) != 3
+        or conflict_payload["expected_revision"] != 0
+        or overflow_payload["expected_revision"] != 0
+        or not isinstance(overflow_item, str)
+        or overflow_item == item
+    ):
+        raise ValueError("ozmafs_logical_byte_capacity vector contains unsupported operation inputs")
+
+    expected_payloads = [first_payload, second_payload]
+    commit_requests = value.get("commit_requests")
+    commit_responses = value.get("commit_responses")
+    if not isinstance(commit_requests, list) or len(commit_requests) != 2 or not isinstance(commit_responses, list) or len(commit_responses) != 2:
+        raise ValueError("ozmafs_logical_byte_capacity must report two signed commits")
+    expected_commit_responses = []
+    expected_ids = []
+    for index, (candidate, payload) in enumerate(zip(commit_requests, expected_payloads)):
+        request_id = _workload_request_id("ozma_fs_put", payload)
+        expected_ids.append(request_id)
+        response = {"request_id": request_id, "revision": index + 1, "outcome": "committed"}
+        expected_commit_responses.append(response)
+        if not isinstance(candidate, dict) or candidate.keys() != {"payload", "request_id"} or candidate.get("payload") != payload or candidate.get("request_id") != request_id:
+            raise ValueError("ozmafs_logical_byte_capacity commit inputs or derived request IDs do not match the vector")
+        if commit_responses[index] != response:
+            raise ValueError("ozmafs_logical_byte_capacity must retain both committed responses")
+
+    conflict_id = _workload_request_id("ozma_fs_put", conflict_payload)
+    conflict_request = value.get("conflict_request")
+    expected_conflict = {
+        "request_id": conflict_id,
+        "revision": None,
+        "outcome": {"conflict": {"current_revision": 2}},
+    }
+    if (
+        not isinstance(conflict_request, dict)
+        or conflict_request.keys() != {"payload", "request_id", "response"}
+        or conflict_request.get("payload") != conflict_payload
+        or conflict_request.get("request_id") != conflict_id
+        or conflict_request.get("response") != expected_conflict
+    ):
+        raise ValueError("ozmafs_logical_byte_capacity must bind the vector stale-CAS receipt")
+    overflow_id = _workload_request_id("ozma_fs_put", overflow_payload)
+    overflow_request = value.get("overflow_request")
+    expected_overflow = {"request_id": overflow_id, "revision": None, "outcome": "quota_exceeded"}
+    if (
+        not isinstance(overflow_request, dict)
+        or overflow_request.keys() != {"payload", "request_id", "response"}
+        or overflow_request.get("payload") != overflow_payload
+        or overflow_request.get("request_id") != overflow_id
+        or overflow_request.get("response") != expected_overflow
+        or value.get("quota_receipt_replay_after_restart") != expected_overflow
+    ):
+        raise ValueError("ozmafs_logical_byte_capacity must bind the terminal quota receipt and exact replay")
+
+    baseline_charge = baseline["logical_charged_bytes"]
+    expected_limit = baseline_charge + vector["logical_byte_limit"]
+    if (
+        value.get("logical_limit") != expected_limit
+        or expected_limit > 64 * 1024 * 1024
+        or exact["logical_charged_bytes"] != expected_limit
+        or exact["revision_count"] != baseline["revision_count"] + 2
+        or exact["receipt_count"] != baseline["receipt_count"] + 2
+        or exact["revision_payload_bytes"] != baseline["revision_payload_bytes"] + 6
+        or exact["revision_payload_bytes_owner"] != baseline["revision_payload_bytes_owner"] + 6
+        or exact["receipt_payload_bytes"] != baseline["receipt_payload_bytes"] + 6
+        or exact["receipt_payload_bytes_owner"] != baseline["receipt_payload_bytes_owner"] + 6
+        or exact["logical_charged_bytes_owner"] != baseline["logical_charged_bytes_owner"] + 12
+        or exact["logical_charged_bytes_owner"] > expected_limit
+        or exact["head_count"] != baseline["head_count"] + (1 if baseline["item_head"] is None else 0)
+        or exact["item_head"] != {
+            "revision": 2,
+            "digest": hashlib.sha256(bytes(second_payload["bytes"])).hexdigest(),
+            "payload_sha256": hashlib.sha256(bytes(second_payload["bytes"])).hexdigest(),
+            "payload_bytes": 3,
+        }
+        or states["state_after_committed_replay"] != exact
+        or value.get("committed_replay") != expected_commit_responses[1]
+        or states["state_after_conflict"]["revision_count"] != exact["revision_count"]
+        or states["state_after_conflict"]["head_count"] != exact["head_count"]
+        or states["state_after_conflict"]["revision_rows_sha256"] != exact["revision_rows_sha256"]
+        or states["state_after_conflict"]["head_rows_sha256"] != exact["head_rows_sha256"]
+        or states["state_after_conflict"]["receipt_count"] != exact["receipt_count"] + 1
+        or states["state_after_conflict"]["receipt_payload_bytes"] != exact["receipt_payload_bytes"] + len(conflict_payload["bytes"])
+        or states["state_after_conflict"]["receipt_payload_bytes_owner"] != exact["receipt_payload_bytes_owner"] + len(conflict_payload["bytes"])
+        or states["state_after_conflict"]["logical_charged_bytes"] != exact["logical_charged_bytes"] + len(conflict_payload["bytes"])
+        or states["state_after_conflict"]["logical_charged_bytes_owner"] != exact["logical_charged_bytes_owner"] + len(conflict_payload["bytes"])
+        or states["state_after_quota_receipt"]["revision_count"] != exact["revision_count"]
+        or states["state_after_quota_receipt"]["head_count"] != exact["head_count"]
+        or states["state_after_quota_receipt"]["revision_rows_sha256"] != exact["revision_rows_sha256"]
+        or states["state_after_quota_receipt"]["head_rows_sha256"] != exact["head_rows_sha256"]
+        or states["state_after_quota_receipt"]["receipt_count"] != states["state_after_conflict"]["receipt_count"] + 1
+        or states["state_after_quota_receipt"]["receipt_payload_bytes"] != states["state_after_conflict"]["receipt_payload_bytes"] + len(overflow_payload["bytes"])
+        or states["state_after_quota_receipt"]["receipt_payload_bytes_owner"] != states["state_after_conflict"]["receipt_payload_bytes_owner"] + len(overflow_payload["bytes"])
+        or states["state_after_quota_receipt"]["logical_charged_bytes"] != states["state_after_conflict"]["logical_charged_bytes"] + len(overflow_payload["bytes"])
+        or states["state_after_quota_receipt"]["logical_charged_bytes_owner"] != states["state_after_conflict"]["logical_charged_bytes_owner"] + len(overflow_payload["bytes"])
+        or states["state_after_replay"] != states["state_after_quota_receipt"]
+        or value.get("committed_replay_after_restart") != expected_commit_responses[1]
+        or states["state_after_committed_replay_after_restart"] != states["state_after_quota_receipt"]
+        or states["state_after_cleanup"] != baseline
+    ):
+        raise ValueError("ozmafs_logical_byte_capacity must prove exact-limit replay, non-mutating revision/head state, durable quota replay, and exact cleanup")
+
+    cleanup = value.get("cleanup_rows")
+    if not isinstance(cleanup, dict) or cleanup != {
+        "heads_removed": 1 if baseline["item_head"] is None else 0,
+        "revisions_removed": 2,
+        "receipts_removed": 4,
+    }:
+        raise ValueError("ozmafs_logical_byte_capacity cleanup did not remove exactly its scoped rows")
+
+
 def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_root: str) -> None:
     if not isinstance(value, dict) or value.get("status") != "passed":
         raise ValueError("dashboard_service_restart_replay must report passed")
@@ -2871,6 +3145,10 @@ def validate(report: Any) -> None:
     )
     validate_ozmafs_receipt_capacity(
         cases["ozmafs_receipt_capacity"],
+        cases["dashboard_service_session"],
+    )
+    validate_ozmafs_logical_byte_capacity(
+        cases["ozmafs_logical_byte_capacity"],
         cases["dashboard_service_session"],
     )
     crash_receipts = cases["durable_receipts_after_hard_crash"]

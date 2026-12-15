@@ -1114,6 +1114,85 @@ CASES["ozmafs_receipt_capacity"] = {
     "state_after_cleanup": deepcopy(_receipt_baseline),
 }
 
+_byte_vector = json.loads((VALIDATOR.PROJECT_ROOT / "docs/test-vectors/ozmafs-byte-capacity-v1.json").read_text())
+_byte_item = "scm-byte-capacity-item"
+_byte_first_payload = {"item": _byte_item, "bytes": list(bytes.fromhex(_byte_vector["commits"][0]["payload_hex"])), "expected_revision": 0}
+_byte_second_payload = {"item": _byte_item, "bytes": list(bytes.fromhex(_byte_vector["commits"][1]["payload_hex"])), "expected_revision": 1}
+_byte_conflict_payload = {"item": _byte_item, "bytes": list(bytes.fromhex(_byte_vector["conflict_put"]["payload_hex"])), "expected_revision": 0}
+_byte_overflow_payload = {"item": _byte_vector["overflow_put"]["item"], "bytes": list(bytes.fromhex(_byte_vector["overflow_put"]["payload_hex"])), "expected_revision": 0}
+_byte_first_id = VALIDATOR._workload_request_id("ozma_fs_put", _byte_first_payload)
+_byte_second_id = VALIDATOR._workload_request_id("ozma_fs_put", _byte_second_payload)
+_byte_conflict_id = VALIDATOR._workload_request_id("ozma_fs_put", _byte_conflict_payload)
+_byte_overflow_id = VALIDATOR._workload_request_id("ozma_fs_put", _byte_overflow_payload)
+_byte_owner = "windows-scm-integration-owner"
+
+
+def _byte_state(*, revision_count: int, head_count: int, receipt_count: int, revision_bytes: int, receipt_bytes: int, revision_digest: str, head_digest: str, receipt_digest: str, item_head: dict | None, receipt_present: bool) -> dict:
+    return {
+        "owner": _byte_owner, "item": _byte_item, "integrity_check": "ok", "foreign_key_violations": 0,
+        "revision_count": revision_count, "revision_rows_sha256": revision_digest,
+        "head_count": head_count, "head_rows_sha256": head_digest,
+        "receipt_count": receipt_count, "receipt_rows_sha256": receipt_digest,
+        "entry_count": 2, "entry_rows_sha256": "d" * 64,
+        "change_count": 4, "change_rows_sha256": "e" * 64,
+        "item_head": deepcopy(item_head), "request_receipt_present": receipt_present,
+        "revision_payload_bytes": revision_bytes, "receipt_payload_bytes": receipt_bytes,
+        "logical_charged_bytes": revision_bytes + receipt_bytes,
+        "revision_payload_bytes_owner": revision_bytes - 10,
+        "receipt_payload_bytes_owner": receipt_bytes - 20,
+        "logical_charged_bytes_owner": revision_bytes + receipt_bytes - 30,
+    }
+
+
+_byte_baseline = _byte_state(revision_count=3, head_count=2, receipt_count=5, revision_bytes=100, receipt_bytes=200, revision_digest="a" * 64, head_digest="b" * 64, receipt_digest="c" * 64, item_head=None, receipt_present=False)
+_byte_committed_head = {
+    "revision": 2,
+    "digest": hashlib.sha256(bytes(_byte_second_payload["bytes"])).hexdigest(),
+    "payload_sha256": hashlib.sha256(bytes(_byte_second_payload["bytes"])).hexdigest(),
+    "payload_bytes": 3,
+}
+_byte_at_limit = _byte_state(revision_count=5, head_count=3, receipt_count=7, revision_bytes=106, receipt_bytes=206, revision_digest="1" * 64, head_digest="2" * 64, receipt_digest="3" * 64, item_head=_byte_committed_head, receipt_present=True)
+_byte_after_conflict = _byte_state(revision_count=5, head_count=3, receipt_count=8, revision_bytes=106, receipt_bytes=208, revision_digest="1" * 64, head_digest="2" * 64, receipt_digest="4" * 64, item_head=_byte_committed_head, receipt_present=True)
+_byte_after_quota = _byte_state(revision_count=5, head_count=3, receipt_count=9, revision_bytes=106, receipt_bytes=209, revision_digest="1" * 64, head_digest="2" * 64, receipt_digest="5" * 64, item_head=_byte_committed_head, receipt_present=True)
+_byte_commit_responses = [
+    {"request_id": _byte_first_id, "revision": 1, "outcome": "committed"},
+    {"request_id": _byte_second_id, "revision": 2, "outcome": "committed"},
+]
+_byte_quota_response = {"request_id": _byte_overflow_id, "revision": None, "outcome": "quota_exceeded"}
+CASES["ozmafs_logical_byte_capacity"] = {
+    "status": "passed",
+    "vector_sha256": hashlib.sha256((VALIDATOR.PROJECT_ROOT / "docs/test-vectors/ozmafs-byte-capacity-v1.json").read_bytes()).hexdigest(),
+    "signed_scope": {"owner": _byte_owner, "app_instance": "windows-scm-integration-instance", "session": "windows-scm-integration-session"},
+    "logical_limit": 312,
+    "baseline_state": deepcopy(_byte_baseline),
+    "initial_config_sha256": HASH,
+    "test_config_sha256": HASH, "test_config_matches_limit": True,
+    "restored_config_sha256": HASH, "restored_config_has_no_test_limit": True,
+    "service_pid_before": 20, "service_pid_at_limit": 21,
+    "service_pid_after_replay_restart": 22, "service_pid_after_cleanup": 23,
+    "commit_requests": [
+        {"payload": deepcopy(_byte_first_payload), "request_id": _byte_first_id},
+        {"payload": deepcopy(_byte_second_payload), "request_id": _byte_second_id},
+    ],
+    "commit_responses": deepcopy(_byte_commit_responses),
+    "state_at_exact_limit": deepcopy(_byte_at_limit),
+    "committed_replay": deepcopy(_byte_commit_responses[1]),
+    "state_after_committed_replay": deepcopy(_byte_at_limit),
+    "conflict_request": {
+        "payload": deepcopy(_byte_conflict_payload), "request_id": _byte_conflict_id,
+        "response": {"request_id": _byte_conflict_id, "revision": None, "outcome": {"conflict": {"current_revision": 2}}},
+    },
+    "state_after_conflict": deepcopy(_byte_after_conflict),
+    "overflow_request": {"payload": deepcopy(_byte_overflow_payload), "request_id": _byte_overflow_id, "response": deepcopy(_byte_quota_response)},
+    "state_after_quota_receipt": deepcopy(_byte_after_quota),
+    "quota_receipt_replay_after_restart": deepcopy(_byte_quota_response),
+    "state_after_replay": deepcopy(_byte_after_quota),
+    "committed_replay_after_restart": deepcopy(_byte_commit_responses[1]),
+    "state_after_committed_replay_after_restart": deepcopy(_byte_after_quota),
+    "cleanup_rows": {"heads_removed": 1, "revisions_removed": 2, "receipts_removed": 4},
+    "state_after_cleanup": deepcopy(_byte_baseline),
+}
+
 CASES["durable_receipts_after_hard_crash"] = {
     "status": "passed",
     "settings": {
@@ -2000,6 +2079,38 @@ class WindowsServiceReportTests(unittest.TestCase):
             with self.subTest(mutation=name):
                 value = report()
                 mutate(value["cases"] if name == "missing_case" else value["cases"]["ozmafs_receipt_capacity"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_ozmafs_logical_byte_capacity_requires_signed_replay_and_exact_cleanup(self) -> None:
+        VALIDATOR.validate(report())
+        mutations = (
+            ("missing_case", lambda c: c.pop("ozmafs_logical_byte_capacity")),
+            ("wrong_vector", lambda c: c.__setitem__("vector_sha256", "f" * 64)),
+            ("scope", lambda c: c["signed_scope"].__setitem__("owner", "other-owner")),
+            ("missing_test_limit", lambda c: c.__setitem__("test_config_matches_limit", False)),
+            ("config_not_restored", lambda c: c.__setitem__("restored_config_sha256", "f" * 64)),
+            ("wrong_limit", lambda c: c.__setitem__("logical_limit", c["logical_limit"] + 1)),
+            ("commit_request", lambda c: c["commit_requests"][0]["payload"].__setitem__("expected_revision", 1)),
+            ("exact_replay_response", lambda c: c["committed_replay"].__setitem__("revision", 3)),
+            ("exact_replay_mutation", lambda c: c["state_after_committed_replay"].__setitem__("receipt_count", c["state_after_committed_replay"]["receipt_count"] + 1)),
+            ("conflict_response", lambda c: c["conflict_request"]["response"]["outcome"]["conflict"].__setitem__("current_revision", 1)),
+            ("conflict_mutated_head", lambda c: c["state_after_conflict"].__setitem__("head_rows_sha256", "f" * 64)),
+            ("quota_response", lambda c: c["overflow_request"]["response"].__setitem__("outcome", "committed")),
+            ("quota_state_revision_mutation", lambda c: c["state_after_quota_receipt"].__setitem__("revision_count", c["state_after_quota_receipt"]["revision_count"] + 1)),
+            ("quota_replay", lambda c: c["quota_receipt_replay_after_restart"].__setitem__("request_id", "f" * 64)),
+            ("post_restart_committed_replay", lambda c: c["committed_replay_after_restart"].__setitem__("outcome", "quota_exceeded")),
+            ("cleanup", lambda c: c["cleanup_rows"].__setitem__("receipts_removed", 3)),
+            ("not_restored", lambda c: c["state_after_cleanup"].__setitem__("receipt_count", 99)),
+            ("bad_integrity", lambda c: c["state_after_replay"].__setitem__("integrity_check", "corrupt")),
+            ("owner_charge_over_total", lambda c: c["state_at_exact_limit"].__setitem__("logical_charged_bytes_owner", c["state_at_exact_limit"]["logical_charged_bytes"] + 1)),
+            ("pid_reused", lambda c: c.__setitem__("service_pid_after_cleanup", c["service_pid_at_limit"])),
+            ("extra_field", lambda c: c.__setitem__("unexpected", True)),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                mutate(value["cases"] if name == "missing_case" else value["cases"]["ozmafs_logical_byte_capacity"])
                 with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 

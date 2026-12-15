@@ -94,14 +94,29 @@ production publisher enrollment or key custody; see the A6 ledger row and
 The controller migration plan reports its SDK A6 crypto-agility work passed
 (`ce14ae4`…`92d81b1`), including internal known-answer, downgrade, and
 six-domain tests. Its A4.3 acceptance still requires agreement between A4 and
-A6 vectors. In the reviewed SDK evidence trees (`549db9b` and `cb78be1`), no
-shared fixture or consumer run demonstrates the mapping from OzmaOS's
-`ml-dsa-65-v1` selector and suite byte to the controller registry. Therefore
-cross-project interoperability remains unverified. OzmaOS's
+A6 vectors. Code review confirms that OzmaOS and the controller both map
+`ml-dsa-65-v1` to suite byte `2` (`core/ozmad/src/generation.rs`,
+`core/ozmad/src/portable_app.rs`, and `ozma-component/src/signing.rs`). This
+identifier mapping is also declared in the A4.3 SDK candidate `87ddfe8`:
+`spec/crypto/algorithms-v1.json` maps alias `ml-dsa-65-v1` to registry ID
+`ml-dsa-65`, code `2`, and declares distinct `portable-app-publisher`,
+`core-generation`, `trial-outcome`, and `controller-capability` domains. That
+candidate is not either preserved SDK pin, and no two-consumer run demonstrates
+vector interoperability. The formats intentionally frame their signed
+messages differently: OzmaOS generation, trial-outcome, and portable-app
+profiles each have distinct domains and fields, while the controller helper
+uses its own domain-separated v2 frame. The candidate's crypto-policy fixture
+uses deterministic placeholder signature bytes to test policy and framing;
+the ML-DSA known-answer vectors are separate. These do not replace positive
+and negative per-domain vectors using real ML-DSA signatures. Joint acceptance
+should run the algorithm KAT and alias checks, then separate signer/verifier
+vectors for each signing domain, including wrong-domain rejection and publisher
+replay after catalog reopen. OzmaOS's
 `portable-app-manifest-v3` is a separate profile; controller capabilities use
 SDK algorithm IDs and verifier policy. Reconcile identifiers and fixture
-inputs without reusing portable-app catalog trust for controller capability
-manifests. Preserve separate signing domains and trust records.
+inputs according to each profile without forcing identical signed bytes or
+reusing portable-app catalog trust for controller capability manifests.
+Preserve separate signing domains and trust records.
 
 ### Controller A4 dispatch-to-workload pilot (2026-12-15)
 

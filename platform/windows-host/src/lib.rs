@@ -12270,6 +12270,22 @@ impl<F: FileEntryReadProvider> CoreServicesRuntimeBridge<SqlitePrivateSettingsBa
 }
 
 impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, SqliteFileEntryReadProvider> {
+    /// Apply a deliberately small logical byte quota for the installed SCM
+    /// integration fixture. This host-private seam is compiled only with the
+    /// debug-only SCM failpoint feature; normal services retain the fixed
+    /// production limit and public SDK contracts.
+    #[cfg(feature = "scm-test-failpoints")]
+    pub fn with_scm_test_ozmafs_logical_payload_limit(
+        mut self,
+        limit_bytes: u64,
+    ) -> Result<Self, PipeBrokerFault> {
+        if limit_bytes == 0 || limit_bytes > WINDOWS_OZMAFS_MAX_STORE_BYTES {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
+        self.file_entries.logical_payload_limit = limit_bytes;
+        Ok(self)
+    }
+
     /// Open one shared durable OzmaFS database for item Get/Put and
     /// file-entry reads, separate from the private settings database.
     pub fn open_sqlite_with_ozmafs(

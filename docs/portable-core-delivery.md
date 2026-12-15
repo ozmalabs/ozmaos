@@ -2145,3 +2145,33 @@ record or receipt, then removed its 4,093 scoped seed rows and restored the
 baseline table digests and SQLite integrity. This is native development
 evidence, not qualification; keep 2C `in_progress` for the remaining provider
 matrix and declared deferrals.
+
+Hosted run `49423942116` on `be329b2f255b5713c9f3ed3554b9e30b1a6550ab`
+completed successfully across all six jobs, including the full Core QEMU
+workflow and the native Windows SCM lifecycle/report validator. Its SCM report
+SHA-256 is `bb4193fb66395139cf7698de46adf09c529708ff47cd16f7af5d6c4d829e4329`,
+and the artifact digest is
+`sha256:10035ed8352a61ea21a7c8a82f8d8e26d16ff0651c1d378411d736d18c6cb5ff`.
+The report records 36 cases/57 stages, `failure=null`, `cleanup=passed`, and
+`qualification=none`; it includes the record-cap and signed file-entry
+content-update interruption cases. This is full-workflow development evidence
+for that commit, not 2C qualification.
+
+Run `49427274718` on `eed1dff8e3579aafb6442456eaa1940b37f0c1cd` is still in
+progress in Core QEMU, while all other jobs have completed successfully. Its
+native Windows job passed the SCM lifecycle and report validation on Windows
+Server 2025 Datacenter build 26100. The report SHA-256 is
+`491ea4cd64daa42d80cc42050c255ca59736cd1e0f2cda208418bc0c6c48d30e`; artifact
+digest is
+`sha256:5b8253b47ed77d9c4ec51aae43cbff8f1e40d4d25309ff7aabdb1bb4b583648b`.
+It records 36 cases/57 stages, `failure=null`, `cleanup=passed`, and
+`qualification=none`. The full-workflow result remains pending.
+
+The next local SCM increment adds the existing 12-byte logical payload vector
+to signed `OzmaFsPut`: two commits reach the configured logical ceiling, exact
+replay succeeds at the ceiling and after restart, a stale-CAS receipt charges
+only its payload, and a quota receipt replays after restart without changing
+revision/head state. The feature-gated test limit is removed by restoring the
+original config bytes. The Windows GNU integration target compiles and all 81
+SCM report-validator tests pass locally. Native hosted evidence for this new
+case is still pending; keep 2C `in_progress` and qualification `none`.

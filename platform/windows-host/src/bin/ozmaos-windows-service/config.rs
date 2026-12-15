@@ -50,6 +50,11 @@ mod config_impl {
         #[cfg(feature = "scm-test-failpoints")]
         #[serde(default)]
         pub diagnostic_crash_after_ozmafs_item_head: Option<OzmafsCrashTarget>,
+        /// Low logical byte quota for the installed SCM capacity fixture.
+        /// This field is absent from normal and release service builds.
+        #[cfg(feature = "scm-test-failpoints")]
+        #[serde(default)]
+        pub diagnostic_ozmafs_logical_payload_limit_bytes: Option<u64>,
     }
 
     #[derive(Clone, Debug, Deserialize)]
@@ -266,6 +271,12 @@ mod config_impl {
                     return Err(
                         "diagnostic_crash_after_ozmafs_item_head owner and item must be bounded identifiers".into(),
                     );
+                }
+            }
+            #[cfg(feature = "scm-test-failpoints")]
+            if let Some(limit) = self.diagnostic_ozmafs_logical_payload_limit_bytes {
+                if !cfg!(debug_assertions) || limit == 0 || limit > 64 * 1024 * 1024 {
+                    return Err("diagnostic OzmaFS logical payload limit is invalid".into());
                 }
             }
             if self.service.name.is_empty()
@@ -544,6 +555,16 @@ mod config_impl {
             assert!(error
                 .to_string()
                 .contains("diagnostic_crash_after_ozmafs_item_head"));
+
+            let config = config("").replace(
+                "\"launches\":[]",
+                "\"launches\":[],\"diagnostic_ozmafs_logical_payload_limit_bytes\":12",
+            );
+            let error = serde_json::from_str::<ServiceConfig>(&config)
+                .expect_err("normal service builds must reject test-only quota fields");
+            assert!(error
+                .to_string()
+                .contains("diagnostic_ozmafs_logical_payload_limit_bytes"));
         }
 
         #[cfg(feature = "scm-test-failpoints")]
@@ -560,6 +581,25 @@ mod config_impl {
                 .expect("SCM target should be selected");
             assert_eq!(target.owner, "scm-owner");
             assert_eq!(target.item, "scm-entry-a");
+        }
+
+        #[cfg(feature = "scm-test-failpoints")]
+        #[test]
+        fn scm_test_logical_payload_limit_is_explicit_and_bounded() {
+            let config = config("").replace(
+                "\"launches\":[]",
+                "\"launches\":[],\"diagnostic_ozmafs_logical_payload_limit_bytes\":12",
+            );
+            let parsed: ServiceConfig = serde_json::from_str(&config)
+                .expect("feature build parses explicit low test quota");
+            assert_eq!(
+                parsed.diagnostic_ozmafs_logical_payload_limit_bytes,
+                Some(12)
+            );
+            assert!(
+                parsed.validate().is_err(),
+                "empty launch table remains invalid"
+            );
         }
 
         #[test]
