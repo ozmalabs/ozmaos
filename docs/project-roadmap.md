@@ -278,6 +278,22 @@ idempotent start retry, and uncertain interrupted-start recovery without
 relaunch. This is a useful Ozmad adapter seam for O1, not the authenticated
 `CapabilityWorkerControl` surface or launch-handle delivery; P2 remains open.
 
+The O1 preparation seam now also supports `prepare_with_reserved_lease`,
+which reuses the exact caller-authorized `ResourceLease` and validates its
+owner, request, workload and policy digests, claim, operation set, target,
+current authorization, and fencing token before linking desired state. This
+avoids taking a second reservation for one dispatch. The dispatch store also
+exposes a bounded deterministic recovery snapshot over all persisted dispatches
+with lifecycle state and a `recovery_required` marker; this is enumeration for
+reconciliation, not permission to restart or adopt. Neither primitive solves
+the remaining cross-store crash saga. `LocalLeaseCoordinator` now exposes its
+fence protocol in three durable/effect phases: `begin_fence` persists and
+returns the exact command, `fence_and_drain` performs the backend effect
+without releasing capacity, and `confirm_fence` releases capacity only after
+the exact drained acknowledgement. Its existing `stop` composes those phases.
+An O1 coordinator can now persist its own matching fence intent between
+`begin_fence` and `fence_and_drain`; the end-to-end coordinator is still open.
+
 Transport integration is a separate gate: `contracts/broker` has a closed
 operation enum on global protocol v1, and production `main` currently passes
 `mesh_workloads: None`. Keep production fail-closed until O1 has the durable

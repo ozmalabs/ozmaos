@@ -143,6 +143,7 @@ impl MeshLocalAdmission {
         trusted: &TrustedMeshLeaseContext,
         lease_id: &str,
         now: SystemTime,
+        now_ms: u64,
     ) -> Result<&ResourceLease, MeshLocalAdmissionError> {
         validate_trusted_context(trusted)?;
         self.verify_scope(credential, &trusted.identity, START_SCOPE, now)?;
@@ -154,6 +155,21 @@ impl MeshLocalAdmission {
             .lease(lease_id)
             .ok_or(MeshLocalAdmissionError::LeaseBindingMismatch)?;
         self.validate_lease_binding(lease, trusted)?;
+        if lease.request_id != trusted.request_id
+            || lease.claim != trusted.claim
+            || lease.permitted_operations != trusted.permitted_operations
+        {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch);
+        }
+        if !self.coordinator.authorize(
+            lease_id,
+            &lease.node_id,
+            lease.fencing_token,
+            "start",
+            now_ms,
+        ) {
+            return Err(MeshLocalAdmissionError::ScopeDenied);
+        }
         Ok(lease)
     }
     pub fn new(
@@ -536,6 +552,23 @@ fn validate_trusted_context(
     Ok(())
 }
 
+fn validate_mesh_workload_intent(
+    trusted: &TrustedMeshLeaseContext,
+    request: &MeshWorkloadSubmit,
+) -> Result<(), MeshWorkloadError> {
+    validate_trusted_context(trusted)?;
+    if trusted.owner.as_str().is_empty()
+        || trusted.workload_digest != request.artifact_digest
+        || !request
+            .artifact_digest
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(MeshLocalAdmissionError::InvalidTrustedContext.into());
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum MeshWorkloadError {
     Admission(MeshLocalAdmissionError),
@@ -689,21 +722,74 @@ impl MeshWorkloadService {
         request: MeshWorkloadSubmit,
         time: LocalAdmissionTime,
     ) -> Result<MeshWorkloadPrepareReply, MeshWorkloadError> {
-        if trusted.owner.as_str().is_empty()
-            || trusted.workload_digest != request.artifact_digest
-            || !request
-                .artifact_digest
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err(MeshLocalAdmissionError::InvalidTrustedContext.into());
-        }
+        validate_mesh_workload_intent(trusted, &request)?;
         let lease = self.admission.reserve_selected_local_target(
             &request.selected_node_id,
             credential,
             trusted,
             time,
         )?;
+        let prepared = match self.commit_reserved_lease(trusted, request, &lease) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                self.release_unlinked(
+                    backend,
+                    credential,
+                    trusted,
+                    &lease.lease_id,
+                    time.now,
+                    time.now_ms,
+                )?;
+                return Err(error);
+            }
+        };
+        if prepared.disposition == MutationDisposition::Conflict {
+            self.release_unlinked(
+                backend,
+                credential,
+                trusted,
+                &lease.lease_id,
+                time.now,
+                time.now_ms,
+            )?;
+        }
+        Ok(prepared)
+    }
+
+    /// Link desired workload state to an existing authorized ResourceLease.
+    /// The lease is reloaded from the coordinator and revalidated against the
+    /// trusted caller, workload digest, target node, operation grant, and
+    /// current time before the desired-state mutation. This API does not
+    /// release the reservation on conflict or failure: O1 callers may already
+    /// have durably recorded the dispatch mapping and must reconcile the saga.
+    pub fn prepare_with_reserved_lease<B: LocalLeaseBackend>(
+        &mut self,
+        _backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        lease_id: &str,
+        request: MeshWorkloadSubmit,
+        time: LocalAdmissionTime,
+    ) -> Result<MeshWorkloadPrepareReply, MeshWorkloadError> {
+        validate_mesh_workload_intent(trusted, &request)?;
+        let lease = self
+            .admission
+            .verify_reserved(credential, trusted, lease_id, time.now, time.now_ms)?
+            .clone();
+        if request.selected_node_id != lease.node_id
+            || request.artifact_digest != lease.workload_digest
+        {
+            return Err(MeshLocalAdmissionError::LeaseBindingMismatch.into());
+        }
+        self.commit_reserved_lease(trusted, request, &lease)
+    }
+
+    fn commit_reserved_lease(
+        &mut self,
+        trusted: &TrustedMeshLeaseContext,
+        request: MeshWorkloadSubmit,
+        lease: &ResourceLease,
+    ) -> Result<MeshWorkloadPrepareReply, MeshWorkloadError> {
         let intent = MeshSubmitDigest {
             owner: trusted.owner.as_str(),
             request_id: &request.request_id,
@@ -727,32 +813,11 @@ impl MeshWorkloadService {
             requirements: WorkloadRequirements::default(),
             admission_reservation_id: Some(lease.lease_id.clone()),
         };
-        let reply = match self.workloads.submit_idempotent(mutation) {
-            Ok(reply) => reply,
-            Err(error) => {
-                self.release_unlinked(
-                    backend,
-                    credential,
-                    trusted,
-                    &lease.lease_id,
-                    time.now,
-                    time.now_ms,
-                )?;
-                return Err(error.into());
-            }
-        };
+        let reply = self.workloads.submit_idempotent(mutation)?;
         if reply.result.disposition == MutationDisposition::Conflict {
-            self.release_unlinked(
-                backend,
-                credential,
-                trusted,
-                &lease.lease_id,
-                time.now,
-                time.now_ms,
-            )?;
             return Ok(MeshWorkloadPrepareReply {
-                lease_id: lease.lease_id,
-                node_id: lease.node_id,
+                lease_id: lease.lease_id.clone(),
+                node_id: lease.node_id.clone(),
                 fencing_token: lease.fencing_token,
                 disposition: MutationDisposition::Conflict,
                 desired_revision: reply.result.workload_revision,
@@ -773,8 +838,8 @@ impl MeshWorkloadService {
         }
 
         Ok(MeshWorkloadPrepareReply {
-            lease_id: lease.lease_id,
-            node_id: lease.node_id,
+            lease_id: lease.lease_id.clone(),
+            node_id: lease.node_id.clone(),
             fencing_token: lease.fencing_token,
             disposition: reply.result.disposition,
             desired_revision: reply.result.workload_revision,
@@ -850,7 +915,7 @@ impl MeshWorkloadService {
         }) {
             let lease = self
                 .admission
-                .verify_reserved(credential, trusted, &lease_id, time.now)?
+                .verify_reserved(credential, trusted, &lease_id, time.now, time.now_ms)?
                 .clone();
             return Ok(MeshWorkloadStartReply {
                 lease_id,
@@ -2236,6 +2301,74 @@ mod tests {
         assert!(replay.running);
         assert_eq!(replay.lease_id, first.lease_id);
         assert_eq!(backend.started.len(), 1);
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn mesh_workload_prepare_reuses_only_the_exact_authorized_reserved_lease() {
+        let fixtures = fixtures();
+        let credential = workload_credential(&fixtures);
+        let trusted = context(fixtures.identity.clone());
+        let time = admission_time(fixtures.now, 1_800_000_100_000);
+        let mut service = build_workload_service(&fixtures, false);
+        let mut backend = FakeCgroupBackend::default();
+        let lease = service
+            .admission
+            .reserve_selected_local_target("node-local", &credential, &trusted, time)
+            .unwrap();
+
+        assert!(matches!(
+            service.prepare_with_reserved_lease(
+                &mut backend,
+                &credential,
+                &trusted,
+                "missing-lease",
+                workload_submit("node-local"),
+                time,
+            ),
+            Err(MeshWorkloadError::Admission(
+                MeshLocalAdmissionError::LeaseBindingMismatch
+            ))
+        ));
+        assert!(matches!(
+            service.prepare_with_reserved_lease(
+                &mut backend,
+                &credential,
+                &trusted,
+                &lease.lease_id,
+                workload_submit("node-remote"),
+                time,
+            ),
+            Err(MeshWorkloadError::Admission(
+                MeshLocalAdmissionError::LeaseBindingMismatch
+            ))
+        ));
+        let id = WorkloadId::parse("mesh-workload-1").unwrap();
+        assert_eq!(service.workloads().snapshot().revision(), 0);
+        assert!(service.workloads().snapshot().desired(&id).is_none());
+        assert!(backend.started.is_empty());
+
+        let prepared = service
+            .prepare_with_reserved_lease(
+                &mut backend,
+                &credential,
+                &trusted,
+                &lease.lease_id,
+                workload_submit("node-local"),
+                time,
+            )
+            .unwrap();
+        assert_eq!(prepared.disposition, MutationDisposition::DesiredCommitted);
+        assert_eq!(prepared.lease_id, lease.lease_id);
+        assert_eq!(prepared.node_id, lease.node_id);
+        assert_eq!(prepared.fencing_token, lease.fencing_token);
+        let desired = service.workloads().snapshot().desired(&id).unwrap();
+        assert_eq!(
+            desired.admission_reservation_id.as_deref(),
+            Some(lease.lease_id.as_str())
+        );
+        assert_eq!(desired.revision, prepared.desired_revision.unwrap());
+        assert!(backend.started.is_empty());
         fs::remove_dir_all(fixtures.directory).unwrap();
     }
 

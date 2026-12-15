@@ -261,23 +261,75 @@ impl LocalLeaseCoordinator {
         lease_id: &str,
         now_ms: u64,
     ) -> Result<StopDisposition, LocalLeaseCoordinatorError> {
+        let (_, command) = self.begin_fence(lease_id, now_ms)?;
+        let Some(acknowledgement) = self.fence_and_drain(backend, &command)? else {
+            return Ok(StopDisposition::PendingFenceOrDrain);
+        };
+        if self.confirm_fence(&command, &acknowledgement)? {
+            Ok(StopDisposition::Released)
+        } else {
+            Ok(StopDisposition::PendingFenceOrDrain)
+        }
+    }
+
+    /// Durably begin a fence and return the exact prior lease plus command.
+    /// Callers coordinating an external dispatch journal can persist their
+    /// matching fence intent after this method and before calling
+    /// `fence_and_drain`.
+    pub fn begin_fence(
+        &mut self,
+        lease_id: &str,
+        now_ms: u64,
+    ) -> Result<(ResourceLease, FenceCommand), LocalLeaseCoordinatorError> {
         let command = self.leases.begin_fence(lease_id, now_ms)?;
         let lease = self.leases.lease(lease_id).cloned().ok_or({
             LocalLeaseCoordinatorError::Journal(ResourceGraphJournalError::Model(
                 ResourceLeaseError::LeaseNotFound,
             ))
         })?;
-        let Some(acknowledgement) = backend
-            .fence_and_drain(&lease, &command)
-            .map_err(LocalLeaseCoordinatorError::Backend)?
-        else {
-            return Ok(StopDisposition::PendingFenceOrDrain);
-        };
-        if self.leases.confirm_fence(&command, &acknowledgement)? {
-            Ok(StopDisposition::Released)
-        } else {
-            Ok(StopDisposition::PendingFenceOrDrain)
+        Ok((lease, command))
+    }
+
+    /// Invoke the backend effect for an exact previously journaled fence
+    /// command. This does not confirm the fence or release capacity.
+    pub fn fence_and_drain<B: LocalLeaseBackend>(
+        &self,
+        backend: &mut B,
+        command: &FenceCommand,
+    ) -> Result<Option<FenceAcknowledgement>, LocalLeaseCoordinatorError> {
+        let lease = self.leases.lease(&command.lease_id).cloned().ok_or(
+            LocalLeaseCoordinatorError::Journal(ResourceGraphJournalError::Model(
+                ResourceLeaseError::LeaseNotFound,
+            )),
+        )?;
+        if lease.node_id != command.node_id
+            || lease.fencing_token != command.previous_token
+            || !matches!(
+                &lease.phase,
+                crate::resource_graph_lease::LeasePhase::Fencing { required_token }
+                    | crate::resource_graph_lease::LeasePhase::Released {
+                        fenced_at_token: required_token,
+                    }
+                    if *required_token == command.required_token
+            )
+        {
+            return Err(LocalLeaseCoordinatorError::LeaseNotActive);
         }
+        backend
+            .fence_and_drain(&lease, command)
+            .map_err(LocalLeaseCoordinatorError::Backend)
+    }
+
+    /// Durably accept an exact newer fence acknowledgement. This is the only
+    /// staged API that releases the held resource reservation.
+    pub fn confirm_fence(
+        &mut self,
+        command: &FenceCommand,
+        acknowledgement: &FenceAcknowledgement,
+    ) -> Result<bool, LocalLeaseCoordinatorError> {
+        self.leases
+            .confirm_fence(command, acknowledgement)
+            .map_err(Into::into)
     }
 
     pub fn authorize(
@@ -501,6 +553,57 @@ mod tests {
             Some(capacity(1000, 1024, 10))
         );
         drop(coordinator);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn staged_fence_keeps_journal_intent_separate_from_backend_effect_and_release() {
+        let directory = temp_dir();
+        let journal_path = directory.join("leases.json");
+        let mut backend = FakeBackend::default();
+        let mut coordinator = LocalLeaseCoordinator::new(open_graph(&journal_path));
+        let lease = coordinator
+            .submit(&mut backend, request(), 10, 100)
+            .unwrap();
+
+        let (fencing_lease, command) = coordinator.begin_fence(&lease.lease_id, 110).unwrap();
+        assert_eq!(fencing_lease.lease_id, lease.lease_id);
+        assert!(matches!(
+            fencing_lease.phase,
+            LeasePhase::Fencing { required_token } if required_token == command.required_token
+        ));
+        assert!(backend.fence_calls.is_empty());
+        assert_eq!(
+            coordinator.held_capacity("node-a"),
+            Some(capacity(600, 512, 6))
+        );
+
+        let acknowledgement = coordinator
+            .fence_and_drain(&mut backend, &command)
+            .unwrap()
+            .unwrap();
+        assert_eq!(backend.fence_calls.len(), 1);
+        assert_eq!(backend.fence_calls[0], command);
+        assert_eq!(
+            coordinator.held_capacity("node-a"),
+            Some(capacity(600, 512, 6)),
+            "backend acknowledgement alone must not release the reservation"
+        );
+        assert!(coordinator
+            .confirm_fence(&command, &acknowledgement)
+            .unwrap());
+        assert_eq!(
+            coordinator.held_capacity("node-a"),
+            Some(capacity(1000, 1024, 10))
+        );
+        assert_eq!(
+            coordinator
+                .stop(&mut backend, &lease.lease_id, 110)
+                .unwrap(),
+            StopDisposition::Released,
+            "exact retry after release must preserve stop idempotency"
+        );
+        assert_eq!(backend.fence_calls.len(), 2);
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -373,6 +373,15 @@ pub struct DispatchMutationReply {
     pub replayed: bool,
 }
 
+/// Stable snapshot item for startup reconciliation. Entries are returned in
+/// dispatch ID order and remain bounded by the store's record limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRecoveryEntry {
+    pub record: CapabilityDispatchRecord,
+    pub lifecycle: DispatchLifecycle,
+    pub recovery_required: bool,
+}
+
 /// Single-writer, process-crash durable store for the controller-to-Ozmad
 /// identity mappings and lifecycle intents/evidence. It does not perform
 /// launch, readiness probing, readmission, authorization, or lease effects.
@@ -455,6 +464,25 @@ impl CapabilityDispatchStore {
     /// process/readiness observations or retry start from persisted state alone.
     pub fn recovery_required(&self, dispatch_id: &str) -> bool {
         self.recovery_required.contains(dispatch_id)
+    }
+
+    /// Enumerate every persisted dispatch in deterministic order so startup
+    /// reconciliation does not depend on an external caller retaining IDs.
+    /// Lifecycle state is returned with the recovery bit; it is evidence for
+    /// reconciliation, never authorization to adopt or restart a workload.
+    pub fn recovery_entries(&self) -> Vec<DispatchRecoveryEntry> {
+        self.records
+            .iter()
+            .filter_map(|(dispatch_id, record)| {
+                self.lifecycles
+                    .get(dispatch_id)
+                    .map(|lifecycle| DispatchRecoveryEntry {
+                        record: record.clone(),
+                        lifecycle: lifecycle.clone(),
+                        recovery_required: self.recovery_required.contains(dispatch_id),
+                    })
+            })
+            .collect()
     }
 
     /// Persist one prepared identity mapping before any provider-side effect.
@@ -1436,6 +1464,49 @@ mod tests {
         let mut store = CapabilityDispatchStore::open(path).unwrap();
         store.prepare("prepare-1", record()).unwrap();
         store
+    }
+
+    #[test]
+    fn recovery_entries_are_ordered_and_mark_reopened_nonterminal_state() {
+        let dir = fixture_dir();
+        let path = dir.join("dispatch.json");
+        let mut store = CapabilityDispatchStore::open(&path).unwrap();
+
+        let mut later = record();
+        later.dispatch_id = "dispatch-z".into();
+        later.ozma_workload_id = "workload-z".into();
+        later.ozma_resource_lease_id = "resource-lease-z".into();
+        later.sdk_lease.lease_id = "sdk-lease-z".into();
+        store.prepare("prepare-z", later).unwrap();
+
+        let mut earlier = record();
+        earlier.dispatch_id = "dispatch-a".into();
+        earlier.ozma_workload_id = "workload-a".into();
+        earlier.ozma_resource_lease_id = "resource-lease-a".into();
+        earlier.sdk_lease.lease_id = "sdk-lease-a".into();
+        store.prepare("prepare-a", earlier).unwrap();
+        store
+            .record_start_intent("start-a", "dispatch-a", 12)
+            .unwrap();
+        drop(store);
+
+        let reopened = CapabilityDispatchStore::open(&path).unwrap();
+        let entries = reopened.recovery_entries();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.record.dispatch_id.as_str())
+                .collect::<Vec<_>>(),
+            ["dispatch-a", "dispatch-z"]
+        );
+        assert!(entries[0].recovery_required);
+        assert!(matches!(
+            entries[0].lifecycle.phase,
+            DispatchPhase::StartIntent { .. }
+        ));
+        assert!(!entries[1].recovery_required);
+        assert_eq!(entries[1].lifecycle.phase, DispatchPhase::Prepared);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn ready_evidence(outcome: ReadinessOutcome) -> ReadinessEvidence {
