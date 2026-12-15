@@ -11,6 +11,7 @@ KERNEL="${OZMA_QEMU_KERNEL:-}"
 QEMU="${QEMU_SYSTEM_X86_64:-qemu-system-x86_64}"
 OUT="${OZMA_BOOTCOUNT_OUT:-$(mktemp -d /tmp/ozmaos-bootcount.XXXXXX)}"
 BOOT_SECONDS="${OZMA_QEMU_BOOT_SECONDS:-6}"
+GENERATION_ALGORITHM="${OZMA_BOOTCOUNT_GENERATION_ALGORITHM:-ed25519-v1}"
 TARGET="x86_64-unknown-linux-musl"
 OVMF_CODE="${OZMA_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd}"
 OVMF_VARS_TEMPLATE="${OZMA_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd}"
@@ -21,6 +22,11 @@ UKIFY="${OZMA_UKIFY:-/tmp/ozmaos-uki-tools/extracted/usr/bin/ukify}"
 UKI_STUB="${OZMA_UKI_STUB:-/tmp/ozmaos-uki-tools/extracted/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
 SYSTEMD_BOOT="${OZMA_SYSTEMD_BOOT:-/tmp/ozmaos-uki-tools/extracted/usr/lib/systemd/boot/efi/systemd-bootx64.efi}"
 PEFILE_PATH="${OZMA_PEFILE_PATH:-/tmp/ozmaos-uki-tools/extracted/usr/lib/python3/dist-packages}"
+
+case "$GENERATION_ALGORITHM" in
+  ed25519-v1|ml-dsa-65-v1) ;;
+  *) echo "unsupported OZMA_BOOTCOUNT_GENERATION_ALGORITHM: $GENERATION_ALGORITHM" >&2; exit 2 ;;
+esac
 
 if [[ -z "$KERNEL" || ! -r "$KERNEL" ]]; then
   echo "Set OZMA_QEMU_KERNEL to a readable provisional Linux kernel." >&2
@@ -137,10 +143,18 @@ mount -t ext4 /dev/vdb /state || { echo state-disk-mount-failed; exec /bin/ozmad
 chmod 0700 /state
 /bin/settings-smoke $phase || { echo settings-phase-failed=$phase; exec /bin/ozmad; }
 if [ "$phase" = verify ]; then
-  /bin/update-selector-smoke reject /state/update-journal.json recovery-after-bootcount-fallback || { echo update-selector-outcome-failed; exec /bin/ozmad; }
+  if [ "$GENERATION_ALGORITHM" = "ml-dsa-65-v1" ]; then
+    /bin/update-selector-smoke --ml-dsa-65 reject /state/update-journal.json recovery-after-bootcount-fallback || { echo update-selector-outcome-failed; exec /bin/ozmad; }
+  else
+    /bin/update-selector-smoke reject /state/update-journal.json recovery-after-bootcount-fallback || { echo update-selector-outcome-failed; exec /bin/ozmad; }
+  fi
 fi
 if [ "$phase" = active ] && [ ! -e /state/update-journal.json ]; then
-  /bin/update-selector-smoke /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
+  if [ "$GENERATION_ALGORITHM" = "ml-dsa-65-v1" ]; then
+    /bin/update-selector-smoke --ml-dsa-65 /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
+  else
+    /bin/update-selector-smoke /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
+  fi
 fi
 printf '%s\n' "$phase" >> /boot/bootcount-phases.log
 sync
@@ -263,6 +277,11 @@ boot_once() {
 boot_once seed A 'settings-seed=committed revision=1 value=0x05' active
 grep -Fq 'update-selector-trial=selected' "$OUT/seed.qemu.log"
 grep -Fq 'update-selector-oneshot=selected entry=ozma-b*.efi' "$OUT/seed.qemu.log"
+if [[ "$GENERATION_ALGORITHM" == "ml-dsa-65-v1" ]]; then
+  grep -Eq '^update-selector-algorithm=ml-dsa-65-v1 generation-key-id=core-gen-[0-9a-f]{64}' "$OUT/seed.qemu.log"
+else
+  grep -Fq 'update-selector-algorithm=ed25519-v1' "$OUT/seed.qemu.log"
+fi
 mcopy -o -i "$ESP_FS" ::/loader/loader.conf "$OUT/loader-after-seed.conf"
 grep -Fq 'default ozma-a.efi' "$OUT/loader-after-seed.conf"
 boot_once trial1 B 'settings-trial-commit=durable reply=discarded' $'active\ntrial-write'
@@ -282,6 +301,11 @@ printf 'default ozma-recovery.efi\ntimeout 0\nconsole-mode keep\n' > "$OUT/loade
 mcopy -o -i "$ESP_FS" "$OUT/loader-recovery.conf" ::/loader/loader.conf
 boot_once recovery recovery 'settings-recovery-verified revision=2 value=0x06 receipt=trial-r2' $'active\ntrial-write\nactive\nverify'
 grep -Fq 'update-selector-trial-outcome=recorded decision=health_rejected generation=trial-B journal-revision=3 attempt=recovery-after-bootcount-fallback trial-cleared=yes receipt-reopened=yes' "$OUT/recovery.qemu.log"
+if [[ "$GENERATION_ALGORITHM" == "ml-dsa-65-v1" ]]; then
+  grep -Eq '^update-selector-algorithm=ml-dsa-65-v1 generation-key-id=core-gen-[0-9a-f]{64}' "$OUT/recovery.qemu.log"
+else
+  grep -Fq 'update-selector-algorithm=ed25519-v1' "$OUT/recovery.qemu.log"
+fi
 
 echo 'result=passed Secure Boot trial counter/fallback, synthetic signed trial rejection receipt, and private-settings commit/readback development check'
 echo 'claim=synthetic host binding and test-only trial outcome signer; no authenticated Ozma app runtime, trusted health appraisal, production boot authority, revocation policy, full 3A qualification, or production key use'
@@ -313,7 +337,9 @@ echo "loader_after_seed_sha256=$(sha256sum "$OUT/loader-after-seed.conf" | cut -
 python3 - "$ROOT" "$OUT" "$KERNEL" "$QEMU" "$OVMF_CODE" "$OVMF_VARS_TEMPLATE" "$SB_CERT" "$SYSTEMD_BOOT" "$UKI_STUB" "$OZMAD" "$SETTINGS_HELPER" "$SELECTOR_HELPER" <<'PY'
 import hashlib
 import json
+import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -363,14 +389,39 @@ artifact_names = [
     "recovery.qemu.log",
 ]
 artifacts = {name: file_record(out / name) for name in artifact_names}
+generation_algorithm = os.environ.get("OZMA_BOOTCOUNT_GENERATION_ALGORITHM", "ed25519-v1")
+algorithm_lines = {
+    line for name in ("seed.qemu.log", "recovery.qemu.log")
+    for line in (out / name).read_text(encoding="utf-8", errors="replace").splitlines()
+    if line.startswith("update-selector-algorithm=")
+}
+if generation_algorithm == "ml-dsa-65-v1":
+    if len(algorithm_lines) != 1:
+        raise SystemExit("seed/recovery selector generation algorithm records differ")
+    algorithm_line = next(iter(algorithm_lines))
+    match = re.fullmatch(
+        r"update-selector-algorithm=ml-dsa-65-v1 generation-key-id=(core-gen-[0-9a-f]{64})",
+        algorithm_line,
+    )
+    if match is None:
+        raise SystemExit("ML-DSA selector did not record an algorithm-tagged key ID")
+    generation_key_id = match.group(1)
+else:
+    if algorithm_lines != {"update-selector-algorithm=ed25519-v1"}:
+        raise SystemExit("Ed25519 selector profile is not explicit in seed/recovery logs")
+    generation_key_id = None
 qemu_path = pathlib.Path(subprocess.run(["which", str(qemu)], check=True, text=True,
                                         stdout=subprocess.PIPE).stdout.strip())
 report = {
-    "report_version": 1,
+    "report_version": 2,
     "classification": "development-qemu-secureboot-trial-recovery",
     "evidence_level": "guest-tested",
     "qualification": "none",
     "result": "passed",
+    "generation_trust": {
+        "algorithm": generation_algorithm,
+        "signer_key_id": generation_key_id,
+    },
     "source": {
         "revision": subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
                                     text=True, stdout=subprocess.PIPE).stdout.strip(),

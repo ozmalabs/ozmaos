@@ -76,6 +76,12 @@ production qualification, or claims that all Ozmad trust paths are PQC. Track
 scope, compatibility requirements, and the next migration steps in
 [`pqc-alignment.md`](pqc-alignment.md). Keep the remaining Ozmad feature gates
 ready until the plan and ledger are updated with evidence for each slice.
+The 3A development bootcount QEMU runner now accepts explicit Ed25519 v1 or
+ML-DSA-65 v1 generation trust; local four-phase runs and report file-closure
+validation passed for both with provisional kernel inputs. The runs were made
+from a dirty worktree, so clean-commit and hosted evidence are pending. This
+advances the development selector only; production boot selection and
+root-owned trust policy remain open.
 
 ### Controller A6 publisher-signing reconciliation (2026-12-15)
 
@@ -4385,6 +4391,10 @@ bytes. The cursor was empty after replay; a foreign owner saw only its own
 records, and the content-aware snapshot cursor invalidated after the update.
 This closes hosted evidence for this extension on the recorded Windows Server
 2025 runner, not the broader 2C provider matrix or qualification.
+The complete Rust Core workflow `49524168828` on `07bf0c2` also succeeded
+across Core/QEMU, local conformance, Windows SCM, Windows and macOS SDK tests,
+Dashboard Named Pipe build, and partial family SDK conformance. It predates the
+current 3A algorithm-profile edits; those require their own clean commit run.
 
 ### 2C.6 pre-sidecar-identity unsafe WAL replacement check (2026-12-15)
 

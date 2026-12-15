@@ -377,6 +377,8 @@ jobs:
           OZMA_QEMU_KERNEL: ${{ runner.temp }}/ozmaos-provisional-vmlinuz
           OZMA_QEMU_BOOT_SECONDS: '60'
           OZMA_BOOTCOUNT_OUT: ${{ runner.temp }}/ozmaos-qemu-bootcount-trial
+          OZMA_BOOTCOUNT_PQC_OUT: ${{ runner.temp }}/ozmaos-qemu-bootcount-trial-pqc
+          OZMA_BOOTCOUNT_GENERATION_ALGORITHM: ed25519-v1
           OZMA_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd
           OZMA_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd
           OZMA_SECUREBOOT_TEST_KEY: /usr/share/ovmf/PkKek-1-snakeoil.key
@@ -399,6 +401,13 @@ jobs:
           scripts/qemu-bootcount-trial-dev.sh
           python3 scripts/validate-qemu-bootcount-report.py \
             "$OZMA_BOOTCOUNT_OUT/bootcount-trial-report.json" \
+            --verify-files
+          mkdir -p "$OZMA_BOOTCOUNT_PQC_OUT"
+          OZMA_BOOTCOUNT_OUT="$OZMA_BOOTCOUNT_PQC_OUT" \
+          OZMA_BOOTCOUNT_GENERATION_ALGORITHM=ml-dsa-65-v1 \
+          scripts/qemu-bootcount-trial-dev.sh
+          python3 scripts/validate-qemu-bootcount-report.py \
+            "$OZMA_BOOTCOUNT_PQC_OUT/bootcount-trial-report.json" \
             --verify-files
       - name: Exercise joined 3B settings and fallback appraisal in QEMU
         env:
@@ -883,6 +892,14 @@ jobs:
         with:
           name: ozmaos-3a-qemu-trial-recovery-development-evidence
           path: ${{ runner.temp }}/ozmaos-qemu-bootcount-trial/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload 3A ML-DSA trial and recovery development evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ozmaos-3a-qemu-trial-recovery-ml-dsa-development-evidence
+          path: ${{ runner.temp }}/ozmaos-qemu-bootcount-trial-pqc/
           if-no-files-found: warn
           retention-days: 7
       - name: Upload joined 3B settings and fallback claim evidence

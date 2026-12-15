@@ -29,8 +29,9 @@ and approval. Version 2 outcome signatures have a separate domain/profile and
 and retain their serialized shape. The new trust type can explicitly permit
 Ed25519, ML-DSA-65, or both during migration.
 The host-side slot stager also has an explicit envelope API and a test carries
-an ML-DSA candidate through copy verification into A/B trial selection. Current
-staging callers still use the Ed25519 compatibility API.
+an ML-DSA candidate through copy verification into A/B trial selection. The
+`stage_generation` compatibility helper is Ed25519-only; there are no
+non-test slot-staging callers in this checkout.
 
 The joined 3B QEMU fallback path now has a root-owned `signature_algorithm`
 selector for its development update journal. Its ML-DSA profile signs the
@@ -42,8 +43,23 @@ receives its expected outcome algorithm from the root-owned signed app catalog
 and verifies the outcome with a separate pinned test key; it rejects algorithm
 mismatch before issuing the synthetic boot claim. The guest run passed on a
 provisional kernel and remains a synthetic health rejection, not production
-health authority. The legacy bootcount QEMU selector remains Ed25519; normal
-boot selection and current slot-staging callers are still not PQC-required.
+health authority. The bootcount QEMU selector remains Ed25519 by default;
+normal production boot selection and slot-staging integration are not yet
+PQC-required.
+
+The 3A bootcount QEMU runner now takes an explicit
+`OZMA_BOOTCOUNT_GENERATION_ALGORITHM` policy (`ed25519-v1` or
+`ml-dsa-65-v1`), defaults explicitly to the legacy profile, and applies the
+same selected generation trust when seeding and reopening the recovery
+journal. Report version 2 records the algorithm and ML-DSA `core-gen-` key ID;
+its validator matches both seed and recovery guest logs to that trust record.
+Local four-phase runs passed for both profiles with the provisional kernel.
+Those initial reports were generated from a dirty development tree; rerun on a
+clean commit and hosted evidence are still pending. This wires the development
+boot selector, not the production boot chain. There are no production callers
+of the Ed25519 `slot_stager::stage_generation` wrapper; ML-DSA staging remains
+available only through the explicit `GenerationEnvelope` plus
+`GenerationTrustKey` API and its focused test.
 
 Portable-app publisher envelopes now have a separate ML-DSA-65 v3 signing
 domain and profile (`OZMAOS-PORTABLE-APP-MANIFEST`,
@@ -71,9 +87,10 @@ and TLS 1.2-only peers. Existing constructors retain their prior TLS defaults;
 the PQC profile is not selected by runtime policy yet.
 
 This does not yet make the complete boot or update path PQC-required. Normal
-boot selection and current staging callers still use the Ed25519 path. The
-existing QEMU health-outcome caller also remains on Ed25519 despite the new
-ML-DSA-65 v2 model API. Enrollment, revocation, membership, node identity,
+production boot selection and any future production staging integration still
+need a root-owned trust policy. The existing QEMU health-outcome caller also
+remains on Ed25519 in the legacy profile despite the new ML-DSA-65 v2 model API.
+Enrollment, revocation, membership, node identity,
 status evidence, release catalog publishers, and several other trust boundaries
 also remain Ed25519. No production trust provisioning, key custody, rotation,
 or anti-rollback policy is defined here.
@@ -97,9 +114,11 @@ authentication controls when enabling the opt-in hybrid profile.
 
 ## Remaining increments
 
-1. Wire algorithm-tagged trust into normal boot selection and current slot
-   staging callers; add explicit legacy policy and retained vectors. The
-   optional startup intent hook alone does not change boot selection.
+1. Carry algorithm-tagged trust into production boot selection and slot
+   staging; add an explicit root-owned legacy policy and retained vectors.
+   The 3A development selector now exercises both explicit profiles, but the
+   optional startup intent hook and development QEMU path do not change
+   production boot selection.
 2. Wire the v2 trial-outcome signer into runtime/QEMU trust configuration and
    retain an explicit legacy overlap policy.
 3. Reconcile the portable-app v3 vectors with controller A6 and add shared

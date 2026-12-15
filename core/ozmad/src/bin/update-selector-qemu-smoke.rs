@@ -51,6 +51,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if use_ml_dsa {
         return initialize_ml_dsa_trial(esp, Path::new(&args[1]));
     }
+    println!("update-selector-algorithm=ed25519-v1");
     let key = SigningKey::from_bytes(&[0x5a; 32]);
     let active = signed_intent(esp, "ozma-A.efi", "active-A", &key)?;
     let recovery = signed_intent(esp, "ozma-A.efi", "recovery-A", &key)?;
@@ -156,6 +157,14 @@ fn record_synthetic_rejection(
     } else {
         UpdateTrust::ed25519(key.verifying_key().to_bytes())
     };
+    if use_ml_dsa {
+        println!(
+            "update-selector-algorithm=ml-dsa-65-v1 generation-key-id={}",
+            PqcGenerationIntent::signer_key_id(generation_key.public_key().as_ref())
+        );
+    } else {
+        println!("update-selector-algorithm=ed25519-v1");
+    }
     let mut transaction = UpdateTransaction::open_with_trust(journal, owner, trust.clone())?;
     let trial = transaction
         .development_candidate_descriptors()?

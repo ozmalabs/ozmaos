@@ -11,10 +11,11 @@ from pathlib import Path
 from typing import Any
 
 DIGEST = re.compile(r"^[0-9a-f]{64}$")
-REPORT_KEYS = {
+REPORT_KEYS_V1 = {
     "report_version", "classification", "evidence_level", "qualification", "result",
     "source", "environment", "inputs", "artifacts", "phase_results", "limitations",
 }
+REPORT_KEYS_V2 = REPORT_KEYS_V1 | {"generation_trust"}
 INPUT_KEYS = {
     "kernel", "ovmf_code", "ovmf_vars_template", "secure_boot_test_certificate",
     "systemd_boot_source", "uki_stub", "pefile_module", "ordlookup_init",
@@ -70,8 +71,26 @@ def validate_file_record(
 
 
 def validate(report: Any) -> dict[str, Any]:
-    report = exact_keys(report, REPORT_KEYS, "report")
-    require(report["report_version"] == 1, "unsupported report_version")
+    require(isinstance(report, dict), "report must be an object")
+    version = report.get("report_version")
+    require(isinstance(version, int) and not isinstance(version, bool),
+            "report_version must be an integer")
+    if version == 1:
+        report = exact_keys(report, REPORT_KEYS_V1, "report")
+    elif version == 2:
+        report = exact_keys(report, REPORT_KEYS_V2, "report")
+        trust = exact_keys(report["generation_trust"], {"algorithm", "signer_key_id"}, "generation_trust")
+        if trust["algorithm"] == "ed25519-v1":
+            require(trust["signer_key_id"] is None,
+                    "Ed25519 v1 must not claim an algorithm-tagged signer key ID")
+        elif trust["algorithm"] == "ml-dsa-65-v1":
+            require(isinstance(trust["signer_key_id"], str)
+                    and re.fullmatch(r"core-gen-[0-9a-f]{64}", trust["signer_key_id"]) is not None,
+                    "ML-DSA generation trust must carry a core-gen key ID")
+        else:
+            raise ValueError("unsupported generation algorithm policy")
+    else:
+        raise ValueError("unsupported report_version")
     require(report["classification"] == "development-qemu-secureboot-trial-recovery",
             "unexpected report classification")
     require(report["evidence_level"] == "guest-tested", "report must identify guest-tested evidence")
@@ -136,6 +155,34 @@ def verify_files(report: dict[str, Any], report_dir: Path | None = None) -> None
                 hasher.update(chunk)
         digest = hasher.hexdigest()
         require(digest == record["sha256"], f"evidence file digest differs: {path}")
+
+    if report["report_version"] == 2:
+        expected_trust = report["generation_trust"]
+        algorithm_lines: list[str] = []
+        for name in ("seed.qemu.log", "recovery.qemu.log"):
+            record = report["artifacts"][name]
+            path = Path(record["path"])
+            if not path.is_absolute() and report_dir is not None:
+                path = report_dir / path
+            lines = [
+                line for line in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if line.startswith("update-selector-algorithm=")
+            ]
+            require(len(lines) == 1, f"{name} must contain one explicit generation algorithm record")
+            algorithm_lines.extend(lines)
+        require(algorithm_lines[0] == algorithm_lines[1],
+                "seed and recovery generation algorithm records differ")
+        line = algorithm_lines[0]
+        if expected_trust["algorithm"] == "ed25519-v1":
+            require(line == "update-selector-algorithm=ed25519-v1",
+                    "Ed25519 generation policy differs from guest selector evidence")
+        else:
+            match = re.fullmatch(
+                r"update-selector-algorithm=ml-dsa-65-v1 generation-key-id=(core-gen-[0-9a-f]{64})",
+                line,
+            )
+            require(match is not None and match.group(1) == expected_trust["signer_key_id"],
+                    "ML-DSA generation trust differs from guest selector evidence")
 
 
 def main() -> int:
