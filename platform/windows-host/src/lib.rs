@@ -13755,6 +13755,35 @@ impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, SqliteFileEntryRead
         Ok(self)
     }
 
+    /// Override the Windows file-entry quotas only for the debug-only SCM
+    /// capacity fixture. Normal services use the fixed provider limits.
+    #[cfg(feature = "scm-test-failpoints")]
+    pub fn with_scm_test_ozmafs_file_entry_limits(
+        mut self,
+        owner_entries: u64,
+        global_entries: u64,
+        owner_changes: u64,
+        global_changes: u64,
+    ) -> Result<Self, PipeBrokerFault> {
+        if !cfg!(debug_assertions)
+            || owner_entries == 0
+            || global_entries == 0
+            || owner_entries > global_entries
+            || global_entries > WINDOWS_OZMAFS_MAX_FILE_ENTRIES
+            || owner_changes == 0
+            || global_changes == 0
+            || owner_changes > global_changes
+            || global_changes > WINDOWS_OZMAFS_MAX_FILE_ENTRY_CHANGES
+        {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
+        self.file_entries.file_entry_owner_limit = owner_entries;
+        self.file_entries.file_entry_global_limit = global_entries;
+        self.file_entries.file_entry_change_owner_limit = owner_changes;
+        self.file_entries.file_entry_change_global_limit = global_changes;
+        Ok(self)
+    }
+
     /// Open one shared durable OzmaFS database for item Get/Put and
     /// file-entry reads, separate from the private settings database.
     pub fn open_sqlite_with_ozmafs(

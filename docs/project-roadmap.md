@@ -5285,5 +5285,19 @@ profile message builder with the owning format. Both SDK crypto backends pass
 the vector; the full SDK crypto-suite tests pass with AWS-LC and RustCrypto,
 and all 14 OzmaOS portable-app tests pass. The deterministic signing seed is
 not included. SDK commits `669f83e`, `f91e702`, and `8f39739` are pushed on
-the candidate branch, not merged to its pin. Production publisher enrollment, key
-custody/rotation and anti-rollback remain open.
+the candidate branch, not merged to its pin. Production publisher enrollment,
+key custody/rotation and anti-rollback remain open.
+
+### Signed SCM file-entry capacity boundary (2026-12-16)
+
+Added a feature-gated service configuration override for small owner/global
+file-entry and change-feed limits. The native SCM lifecycle fixture now runs
+signed Create and Move denials once with each global pool full and once with
+each owner pool full. It requires `resource_exhausted`, unchanged hashes and
+row counts for every SQLite table before/after denial and after restoring the
+normal config, valid SQLite integrity/foreign keys, and a fresh service PID for
+each configuration. Normal service configs reject the diagnostic fields; the
+`scm-test-failpoints` feature is compile-time forbidden in release builds.
+Windows GNU checks with and without the feature, Wine config tests, and the
+strict report validator (88 tests) pass. Native SCM execution is pending a
+hosted Windows run; this does not close the broader 2C matrix or qualification.

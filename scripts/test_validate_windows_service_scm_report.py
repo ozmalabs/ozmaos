@@ -437,6 +437,53 @@ CASES["file_entry_mutation_receipts"] = {
     },
     "exact_replays_added_no_rows": True,
 }
+_file_entry_capacity_state = {
+    "integrity_check": "ok",
+    "foreign_key_violations": 0,
+    "tables": {
+        "file_entries": {"row_count": 4, "rows_sha256": "1" * 64},
+        "file_entry_changes": {"row_count": 6, "rows_sha256": "2" * 64},
+        "file_entry_mutation_receipts": {"row_count": 2, "rows_sha256": "3" * 64},
+        "revisions": {"row_count": 8, "rows_sha256": "4" * 64},
+        "heads": {"row_count": 4, "rows_sha256": "5" * 64},
+        "receipts": {"row_count": 7, "rows_sha256": "6" * 64},
+        "committed_feed": {"row_count": 4, "rows_sha256": "7" * 64},
+        "sqlite_sequence": {"row_count": 3, "rows_sha256": "8" * 64},
+    },
+}
+CASES["file_entry_capacity_boundary"] = {
+    "status": "passed", "owner": FILE_ENTRY_OWNER,
+    "owner_counts": {"entries": 3, "global_entries": 4, "changes": 5, "global_changes": 6},
+    "global_limit_phase": {
+        "scope": "global",
+        "limits": {
+            "owner_entries": 4, "global_entries": 4,
+            "owner_changes": 6, "global_changes": 6,
+        },
+        "create_fault": "resource_exhausted", "move_fault": "resource_exhausted",
+        "state_before": deepcopy(_file_entry_capacity_state),
+        "state_after_denials": deepcopy(_file_entry_capacity_state),
+        "state_after_restore": deepcopy(_file_entry_capacity_state),
+        "service_pid_before": 20, "service_pid_with_capacity": 21,
+        "service_pid_after_restore": 22, "capacity_override_restored": True,
+    },
+    "owner_limit_phase": {
+        "scope": "owner",
+        "limits": {
+            "owner_entries": 3, "global_entries": 5,
+            "owner_changes": 5, "global_changes": 7,
+        },
+        "create_fault": "resource_exhausted", "move_fault": "resource_exhausted",
+        "state_before": deepcopy(_file_entry_capacity_state),
+        "state_after_denials": deepcopy(_file_entry_capacity_state),
+        "state_after_restore": deepcopy(_file_entry_capacity_state),
+        "service_pid_before": 22, "service_pid_with_capacity": 23,
+        "service_pid_after_restore": 24, "capacity_override_restored": True,
+    },
+    "service_pid_before": 20,
+    "service_pid_after_capacity_restore": 24,
+    "capacity_override_restored": True,
+}
 _crash_payload = {"item": "scm-entry-a", "bytes": list(b"scm-entry-a-crash"), "expected_revision": 3}
 _crash_request_id = hashlib.sha256(json.dumps(["ozma_fs_put", _crash_payload], separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 _crash_payload_hash = hashlib.sha256(json.dumps(_crash_payload, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
@@ -1870,6 +1917,32 @@ class WindowsServiceReportTests(unittest.TestCase):
                     mutate(value)
                 else:
                     mutate(value["cases"]["file_entry_mutation_receipts"])
+                with self.assertRaises(ValueError):
+                    VALIDATOR.validate(value)
+
+    def test_file_entry_capacity_boundary_requires_signed_denials_and_full_state_stability(self) -> None:
+        VALIDATOR.validate_file_entry_capacity_boundary(
+            deepcopy(CASES["file_entry_capacity_boundary"])
+        )
+        mutations = (
+            ("case_omitted", lambda value: value["cases"].pop("file_entry_capacity_boundary")),
+            ("wrong_create_fault", lambda case: case["global_limit_phase"].__setitem__("create_fault", "allowed")),
+            ("wrong_move_fault", lambda case: case["owner_limit_phase"].__setitem__("move_fault", "unavailable")),
+            ("owner_limit_not_full", lambda case: case["owner_limit_phase"]["limits"].__setitem__("owner_entries", 2)),
+            ("global_has_no_headroom", lambda case: case["owner_limit_phase"]["limits"].__setitem__("global_entries", 3)),
+            ("partial_file_entry_rows", lambda case: case["global_limit_phase"]["state_after_denials"]["tables"]["file_entries"].__setitem__("rows_sha256", "f" * 64)),
+            ("mutation_receipt_inserted", lambda case: case["owner_limit_phase"]["state_after_denials"]["tables"]["file_entry_mutation_receipts"].__setitem__("row_count", 3)),
+            ("integrity_failure", lambda case: case["owner_limit_phase"]["state_after_restore"].__setitem__("integrity_check", "corrupt")),
+            ("override_not_restored", lambda case: case.__setitem__("capacity_override_restored", False)),
+            ("service_process_reused", lambda case: case["owner_limit_phase"].__setitem__("service_pid_after_restore", case["owner_limit_phase"]["service_pid_with_capacity"])),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                if name == "case_omitted":
+                    mutate(value)
+                else:
+                    mutate(value["cases"]["file_entry_capacity_boundary"])
                 with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 

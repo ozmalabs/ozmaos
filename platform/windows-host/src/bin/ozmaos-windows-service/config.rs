@@ -60,6 +60,11 @@ mod config_impl {
         #[cfg(feature = "scm-test-failpoints")]
         #[serde(default)]
         pub diagnostic_ozmafs_logical_payload_limit_bytes: Option<u64>,
+        /// Small owner/global file-entry limits for the installed SCM quota
+        /// fixture. This field is absent from normal and release service builds.
+        #[cfg(feature = "scm-test-failpoints")]
+        #[serde(default)]
+        pub diagnostic_ozmafs_file_entry_limits: Option<OzmafsFileEntryLimits>,
         /// Enables the host-owned observed-only Dashboard self-workload
         /// fixture. This field is compiled only into SCM test services.
         #[cfg(feature = "scm-test-failpoints")]
@@ -84,6 +89,16 @@ mod config_impl {
     pub struct OzmafsCrashTarget {
         pub owner: String,
         pub item: String,
+    }
+
+    #[cfg(feature = "scm-test-failpoints")]
+    #[derive(Clone, Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct OzmafsFileEntryLimits {
+        pub owner_entries: u64,
+        pub global_entries: u64,
+        pub owner_changes: u64,
+        pub global_changes: u64,
     }
 
     #[derive(Clone, Debug, Deserialize)]
@@ -307,6 +322,21 @@ mod config_impl {
             if let Some(limit) = self.diagnostic_ozmafs_logical_payload_limit_bytes {
                 if !cfg!(debug_assertions) || limit == 0 || limit > 64 * 1024 * 1024 {
                     return Err("diagnostic OzmaFS logical payload limit is invalid".into());
+                }
+            }
+            #[cfg(feature = "scm-test-failpoints")]
+            if let Some(limits) = &self.diagnostic_ozmafs_file_entry_limits {
+                if !cfg!(debug_assertions)
+                    || limits.owner_entries == 0
+                    || limits.global_entries == 0
+                    || limits.owner_entries > limits.global_entries
+                    || limits.global_entries > 16_384
+                    || limits.owner_changes == 0
+                    || limits.global_changes == 0
+                    || limits.owner_changes > limits.global_changes
+                    || limits.global_changes > 65_536
+                {
+                    return Err("diagnostic OzmaFS file-entry limits are invalid".into());
                 }
             }
             if self.service.name.is_empty()
@@ -605,16 +635,26 @@ mod config_impl {
             assert!(error
                 .to_string()
                 .contains("diagnostic_ozmafs_logical_payload_limit_bytes"));
+
+            let entry_quota_config = config("").replace(
+                "\"launches\":[]",
+                "\"launches\":[],\"diagnostic_ozmafs_file_entry_limits\":{\"owner_entries\":2,\"global_entries\":8,\"owner_changes\":2,\"global_changes\":8}",
+            );
+            let error = serde_json::from_str::<ServiceConfig>(&entry_quota_config)
+                .expect_err("normal service builds must reject test-only file-entry quota fields");
+            assert!(error
+                .to_string()
+                .contains("diagnostic_ozmafs_file_entry_limits"));
         }
 
         #[cfg(feature = "scm-test-failpoints")]
         #[test]
         fn scm_test_crash_target_is_scoped_to_owner_and_item() {
-            let config = config("").replace(
+            let base_config = config("").replace(
                 "\"launches\":[]",
                 "\"launches\":[],\"diagnostic_crash_after_ozmafs_item_head\":{\"owner\":\"scm-owner\",\"item\":\"scm-entry-a\"}",
             );
-            let parsed: ServiceConfig = serde_json::from_str(&config)
+            let parsed: ServiceConfig = serde_json::from_str(&base_config)
                 .expect("feature build parses the explicit scoped SCM failpoint");
             let target = parsed
                 .diagnostic_crash_after_ozmafs_item_head
@@ -652,6 +692,42 @@ mod config_impl {
                 parsed.validate().is_err(),
                 "empty launch table remains invalid"
             );
+        }
+
+        #[cfg(feature = "scm-test-failpoints")]
+        #[test]
+        fn scm_test_file_entry_limits_are_explicit_and_bounded() {
+            let entry_config = config("").replace(
+                "\"launches\":[]",
+                "\"launches\":[],\"diagnostic_ozmafs_file_entry_limits\":{\"owner_entries\":2,\"global_entries\":8,\"owner_changes\":3,\"global_changes\":12}",
+            );
+            let parsed: ServiceConfig = serde_json::from_str(&entry_config)
+                .expect("feature build parses explicit file-entry quota fixture");
+            let limits = parsed
+                .diagnostic_ozmafs_file_entry_limits
+                .expect("file-entry quota fixture is selected");
+            assert_eq!(limits.owner_entries, 2);
+            assert_eq!(limits.global_entries, 8);
+            assert_eq!(limits.owner_changes, 3);
+            assert_eq!(limits.global_changes, 12);
+
+            for invalid in [
+                "{\"owner_entries\":0,\"global_entries\":8,\"owner_changes\":3,\"global_changes\":12}",
+                "{\"owner_entries\":9,\"global_entries\":8,\"owner_changes\":3,\"global_changes\":12}",
+                "{\"owner_entries\":2,\"global_entries\":8,\"owner_changes\":13,\"global_changes\":12}",
+                "{\"owner_entries\":2,\"global_entries\":16385,\"owner_changes\":3,\"global_changes\":12}",
+            ] {
+                let invalid_config = config("").replace(
+                    "\"launches\":[]",
+                    &format!("\"launches\":[],\"diagnostic_ozmafs_file_entry_limits\":{invalid}"),
+                );
+                let parsed: ServiceConfig = serde_json::from_str(&invalid_config)
+                    .expect("invalid values still have a valid test-only config shape");
+                assert!(parsed
+                    .validate()
+                    .expect_err("unsafe test limits must fail validation")
+                    .contains("diagnostic OzmaFS file-entry limits are invalid"));
+            }
         }
 
         #[test]

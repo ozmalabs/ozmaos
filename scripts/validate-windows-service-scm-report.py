@@ -24,6 +24,7 @@ REQUIRED_CASES = {
     "pipe_settings_and_ozmafs_put",
     "file_entry_service_restart",
     "file_entry_mutation_receipts",
+    "file_entry_capacity_boundary",
     "ozmafs_item_create_interrupted_write_recovery",
     "file_entry_interrupted_write_recovery",
     "file_entry_cursor_authorization",
@@ -841,6 +842,116 @@ def validate_file_entry_mutation_receipts(value: Any, restart_case: Any = None) 
                 "item": "scm-entry-a", "item_revision": created_revision,
                 "replaced_entry_id": None,
             }, "signed feed must expose exactly one create and one move event")
+
+
+def validate_file_entry_capacity_boundary(value: Any) -> None:
+    required_keys = {
+        "status", "owner", "owner_counts", "global_limit_phase", "owner_limit_phase",
+        "service_pid_before", "service_pid_after_capacity_restore", "capacity_override_restored",
+    }
+
+    def require(condition: bool, message: str) -> None:
+        if not condition:
+            raise ValueError(f"file_entry_capacity_boundary {message}")
+
+    def state(candidate: Any) -> dict[str, Any]:
+        require(isinstance(candidate, dict)
+                and candidate.keys() == {"integrity_check", "foreign_key_violations", "tables"},
+                "full database snapshot has the wrong shape")
+        require(candidate.get("integrity_check") == "ok"
+                and candidate.get("foreign_key_violations") == 0,
+                "full database snapshot must pass integrity and foreign-key checks")
+        tables = candidate.get("tables")
+        required_tables = {"file_entries", "file_entry_changes", "file_entry_mutation_receipts"}
+        require(isinstance(tables, dict) and required_tables <= tables.keys(),
+                "full database snapshot omitted file-entry mutation tables")
+        for name, table in tables.items():
+            require(isinstance(table, dict)
+                    and table.keys() == {"row_count", "rows_sha256"}
+                    and type(table.get("row_count")) is int
+                    and table["row_count"] >= 0
+                    and isinstance(table.get("rows_sha256"), str)
+                    and SHA256_RE.fullmatch(table["rows_sha256"]) is not None,
+                    f"table snapshot {name!r} has invalid count/digest")
+        return candidate
+
+    require(isinstance(value, dict) and value.keys() == required_keys
+            and value.get("status") == "passed"
+            and value.get("owner") == "windows-scm-integration-owner",
+            "case must have the strict passed shape")
+    owner_counts = value.get("owner_counts")
+    count_keys = {"entries", "global_entries", "changes", "global_changes"}
+    require(isinstance(owner_counts, dict) and owner_counts.keys() == count_keys
+            and all(type(owner_counts.get(key)) is int and owner_counts[key] > 0 for key in count_keys)
+            and owner_counts["entries"] < owner_counts["global_entries"]
+            and owner_counts["changes"] < owner_counts["global_changes"],
+            "owner baseline must have headroom in both global pools")
+
+    pids = [value.get("service_pid_before")]
+    states: list[dict[str, Any]] = []
+    for phase_name, expected_scope in (("global_limit_phase", "global"), ("owner_limit_phase", "owner")):
+        phase = value.get(phase_name)
+        phase_keys = {
+            "scope", "limits", "create_fault", "move_fault", "state_before",
+            "state_after_denials", "state_after_restore", "service_pid_before",
+            "service_pid_with_capacity", "service_pid_after_restore", "capacity_override_restored",
+        }
+        require(isinstance(phase, dict) and phase.keys() == phase_keys
+                and phase.get("scope") == expected_scope,
+                f"{phase_name} has the wrong shape or scope")
+        limits = phase.get("limits")
+        require(isinstance(limits, dict)
+                and limits.keys() == {"owner_entries", "global_entries", "owner_changes", "global_changes"}
+                and all(type(limits.get(key)) is int and limits[key] > 0
+                        for key in ("owner_entries", "global_entries", "owner_changes", "global_changes")),
+                f"{phase_name} limits have the wrong shape")
+        if expected_scope == "global":
+            require(limits == {
+                "owner_entries": owner_counts["global_entries"],
+                "global_entries": owner_counts["global_entries"],
+                "owner_changes": owner_counts["global_changes"],
+                "global_changes": owner_counts["global_changes"],
+            }, "global phase must fill each global quota while preserving owner headroom")
+        else:
+            require(limits == {
+                "owner_entries": owner_counts["entries"],
+                "global_entries": owner_counts["global_entries"] + 1,
+                "owner_changes": owner_counts["changes"],
+                "global_changes": owner_counts["global_changes"] + 1,
+            }, "owner phase must fill the owner quotas while preserving global headroom")
+        require(phase.get("create_fault") == "resource_exhausted"
+                and phase.get("move_fault") == "resource_exhausted",
+                f"signed create and move must return ResourceExhausted in the {expected_scope} phase")
+        phase_states = [state(phase.get(key)) for key in (
+            "state_before", "state_after_denials", "state_after_restore"
+        )]
+        require(phase_states[0] == phase_states[1] == phase_states[2],
+                f"{expected_scope} capacity denials or config restore changed database rows")
+        if expected_scope == "global":
+            require(phase_states[0]["tables"]["file_entries"]["row_count"]
+                    == owner_counts["global_entries"]
+                    and phase_states[0]["tables"]["file_entry_changes"]["row_count"]
+                    == owner_counts["global_changes"],
+                    "global phase baseline counts must exactly fill both global limits")
+        states.append(phase_states[0])
+        phase_pids = [phase.get(key) for key in (
+            "service_pid_before", "service_pid_with_capacity", "service_pid_after_restore"
+        )]
+        require(all(type(pid) is int and pid > 0 for pid in phase_pids)
+                and phase_pids[0] == pids[-1]
+                and len(set(phase_pids)) == 3,
+                f"{expected_scope} override and restoration must use distinct service processes")
+        pids.extend(phase_pids[1:])
+        require(phase.get("capacity_override_restored") is True,
+                f"{expected_scope} phase must restore the normal service config")
+    require(states[0] == states[1], "global and owner phases must use the same persisted baseline")
+    require(type(value.get("service_pid_after_capacity_restore")) is int
+            and value["service_pid_after_capacity_restore"] == pids[-1],
+            "final service PID must match the restored owner-limit phase")
+    require(len(set(pids)) == len(pids),
+            "each temporary capacity configuration must run in a distinct service process")
+    require(value.get("capacity_override_restored") is True,
+            "normal service configuration must be restored")
 
 
 def validate_file_entry_interrupted_write_recovery(value: Any) -> None:
@@ -3142,6 +3253,7 @@ def validate(report: Any) -> None:
     validate_file_entry_mutation_receipts(
         cases["file_entry_mutation_receipts"], cases["file_entry_service_restart"]
     )
+    validate_file_entry_capacity_boundary(cases["file_entry_capacity_boundary"])
     validate_ozmafs_item_create_interrupted_write_recovery(
         cases["ozmafs_item_create_interrupted_write_recovery"]
     )

@@ -2501,6 +2501,16 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         evidence
             .cases
             .insert("file_entry_mutation_receipts".into(), mutation_case);
+        set_stage(&mut evidence, "file_entry_capacity_boundary");
+        let capacity_case =
+            exercise_scm_file_entry_capacity_boundary(fixture, &ozmafs_database, restart_pid)?;
+        restart_pid = capacity_case["service_pid_after_capacity_restore"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or("file-entry capacity report omitted service PID after restoring limits")?;
+        evidence
+            .cases
+            .insert("file_entry_capacity_boundary".into(), capacity_case);
         set_stage(&mut evidence, "restart_logs_receipt_and_tail");
         let log_replay = pipe_request(&fixture.pipe_name, "ozma_log_append", log_append.clone())?;
         if log_replay["replayed"] != true
@@ -6993,6 +7003,294 @@ fn exercise_scm_file_entry_mutation_receipts(
         "move_replay_after_restart":move_replay_after_restart,
         "feed_after_restart":feed_after_restart,
         "exact_replays_added_no_rows":true
+    }))
+}
+
+fn exercise_scm_file_entry_capacity_boundary(
+    fixture: &mut Fixture,
+    database: &Path,
+    service_pid_before: u32,
+) -> Result<Value, String> {
+    let owner = SCM_FILE_ENTRY_OWNER;
+    let owner_counts = query_scm_file_entry_capacity_counts(database, owner)?;
+    if owner_counts.owner_entries == 0
+        || owner_counts.owner_changes == 0
+        || owner_counts.owner_entries >= owner_counts.global_entries
+        || owner_counts.owner_changes >= owner_counts.global_changes
+    {
+        return Err(format!(
+            "file-entry capacity fixture requires an existing owner baseline with global headroom: {owner_counts:?}"
+        ));
+    }
+    let before = query_scm_file_entry_capacity_snapshot(database)?;
+    let original_config = fs::read(&fixture.config_path)
+        .map_err(|error| format!("read config before file-entry capacity fixture: {error}"))?;
+    let (global_phase, service_pid_after_global_restore) = run_scm_file_entry_capacity_phase(
+        fixture,
+        database,
+        &original_config,
+        service_pid_before,
+        &before,
+        ScmFileEntryCapacityLimits {
+            owner_entries: owner_counts.global_entries,
+            global_entries: owner_counts.global_entries,
+            owner_changes: owner_counts.global_changes,
+            global_changes: owner_counts.global_changes,
+        },
+        "global",
+    )?;
+    let (owner_phase, service_pid_after_capacity_restore) = run_scm_file_entry_capacity_phase(
+        fixture,
+        database,
+        &original_config,
+        service_pid_after_global_restore,
+        &before,
+        ScmFileEntryCapacityLimits {
+            owner_entries: owner_counts.owner_entries,
+            global_entries: owner_counts.global_entries + 1,
+            owner_changes: owner_counts.owner_changes,
+            global_changes: owner_counts.global_changes + 1,
+        },
+        "owner",
+    )?;
+
+    Ok(json!({
+        "status":"passed",
+        "owner":owner,
+        "owner_counts":{
+            "entries":owner_counts.owner_entries,
+            "global_entries":owner_counts.global_entries,
+            "changes":owner_counts.owner_changes,
+            "global_changes":owner_counts.global_changes
+        },
+        "global_limit_phase":global_phase,
+        "owner_limit_phase":owner_phase,
+        "service_pid_before":service_pid_before,
+        "service_pid_after_capacity_restore":service_pid_after_capacity_restore,
+        "capacity_override_restored":true
+    }))
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScmFileEntryCapacityLimits {
+    owner_entries: u64,
+    global_entries: u64,
+    owner_changes: u64,
+    global_changes: u64,
+}
+
+fn run_scm_file_entry_capacity_phase(
+    fixture: &mut Fixture,
+    database: &Path,
+    original_config: &[u8],
+    service_pid_before: u32,
+    state_before: &Value,
+    limits: ScmFileEntryCapacityLimits,
+    scope: &str,
+) -> Result<(Value, u32), String> {
+    let mut capacity_config: Value = serde_json::from_slice(original_config)
+        .map_err(|error| format!("parse config for {scope} file-entry capacity phase: {error}"))?;
+    capacity_config["diagnostic_ozmafs_file_entry_limits"] = json!({
+        "owner_entries":limits.owner_entries,
+        "global_entries":limits.global_entries,
+        "owner_changes":limits.owner_changes,
+        "global_changes":limits.global_changes
+    });
+    let capacity_config_bytes = serde_json::to_vec_pretty(&capacity_config)
+        .map_err(|error| format!("serialize {scope} file-entry capacity config: {error}"))?;
+
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    fs::write(&fixture.config_path, capacity_config_bytes)
+        .map_err(|error| format!("write {scope} file-entry capacity config: {error}"))?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_with_capacity = wait_running(
+        &fixture.service_name,
+        Some(service_pid_before),
+        Duration::from_secs(45),
+    )?;
+
+    let create_error = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_create",
+        json!({
+            "item":SCM_FILE_ENTRY_A_ITEM,
+            "path":format!("/scm/capacity-denied-{scope}-create"),
+            "replace":false
+        }),
+    );
+    let move_error = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_move",
+        json!({
+            "from":"/scm/mutation-moved",
+            "to":format!("/scm/capacity-denied-{scope}-move"),
+            "replace":false
+        }),
+    );
+    let state_after_denials = query_scm_file_entry_capacity_snapshot(database)?;
+
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    fs::write(&fixture.config_path, original_config)
+        .map_err(|error| format!("restore config after {scope} capacity fixture: {error}"))?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_after_restore = wait_running(
+        &fixture.service_name,
+        Some(service_pid_with_capacity),
+        Duration::from_secs(45),
+    )?;
+    let state_after_restore = query_scm_file_entry_capacity_snapshot(database)?;
+
+    let expected_fault = r#"{"Err":"resource_exhausted"}"#;
+    let create_error = create_error
+        .err()
+        .ok_or_else(|| format!("signed create unexpectedly succeeded at the {scope} cap"))?;
+    let move_error = move_error
+        .err()
+        .ok_or_else(|| format!("signed move unexpectedly succeeded at the {scope} change cap"))?;
+    if !create_error.contains(expected_fault)
+        || !move_error.contains(expected_fault)
+        || state_before != &state_after_denials
+        || state_before != &state_after_restore
+    {
+        return Err(format!(
+            "signed {scope} capacity denials were not atomic: create={create_error}; move={move_error}; before={state_before}; after_denials={state_after_denials}; after_restore={state_after_restore}"
+        ));
+    }
+
+    Ok((
+        json!({
+            "scope":scope,
+            "limits":{
+                "owner_entries":limits.owner_entries,
+                "global_entries":limits.global_entries,
+                "owner_changes":limits.owner_changes,
+                "global_changes":limits.global_changes
+            },
+            "create_fault":"resource_exhausted",
+            "move_fault":"resource_exhausted",
+            "state_before":state_before,
+            "state_after_denials":state_after_denials,
+            "state_after_restore":state_after_restore,
+            "service_pid_before":service_pid_before,
+            "service_pid_with_capacity":service_pid_with_capacity,
+            "service_pid_after_restore":service_pid_after_restore,
+            "capacity_override_restored":true
+        }),
+        service_pid_after_restore,
+    ))
+}
+
+#[derive(Debug)]
+struct ScmFileEntryCapacityCounts {
+    owner_entries: u64,
+    global_entries: u64,
+    owner_changes: u64,
+    global_changes: u64,
+}
+
+fn query_scm_file_entry_capacity_counts(
+    database: &Path,
+    owner: &str,
+) -> Result<ScmFileEntryCapacityCounts, String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open file-entry capacity counts: {error}"))?;
+    let owner_entries = connection
+        .query_row(
+            "SELECT count(*) FROM file_entries WHERE owner=?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count owner file entries: {error}"))?;
+    let owner_changes = connection
+        .query_row(
+            "SELECT count(*) FROM file_entry_changes WHERE owner=?1",
+            [owner],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count owner file-entry changes: {error}"))?;
+    let global_entries = connection
+        .query_row("SELECT count(*) FROM file_entries", [], |row| row.get(0))
+        .map_err(|error| format!("count global file entries: {error}"))?;
+    let global_changes = connection
+        .query_row("SELECT count(*) FROM file_entry_changes", [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| format!("count global file-entry changes: {error}"))?;
+    Ok(ScmFileEntryCapacityCounts {
+        owner_entries,
+        global_entries,
+        owner_changes,
+        global_changes,
+    })
+}
+
+fn query_scm_file_entry_capacity_snapshot(database: &Path) -> Result<Value, String> {
+    use rusqlite::types::ValueRef;
+
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open full file-entry capacity snapshot: {error}"))?;
+    let integrity_check: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| format!("check file-entry capacity database integrity: {error}"))?;
+    let foreign_key_violations = connection
+        .prepare("PRAGMA foreign_key_check")
+        .map_err(|error| format!("prepare file-entry capacity foreign-key check: {error}"))?
+        .query_map([], |_| Ok(()))
+        .map_err(|error| format!("query file-entry capacity foreign-key check: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("read file-entry capacity foreign-key check: {error}"))?
+        .len();
+    let table_names = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        .map_err(|error| format!("prepare file-entry capacity table list: {error}"))?
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(|error| format!("query file-entry capacity table list: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("read file-entry capacity table list: {error}"))?;
+    let mut tables = serde_json::Map::new();
+    for name in table_names {
+        let escaped = name.replace('"', "\"\"");
+        let mut statement = connection
+            .prepare(&format!("SELECT * FROM \"{escaped}\""))
+            .map_err(|error| format!("prepare full file-entry capacity table {name}: {error}"))?;
+        let width = statement.column_count();
+        let rows = statement
+            .query_map([], |row| {
+                let mut values = Vec::with_capacity(width);
+                for index in 0..width {
+                    let value = match row.get_ref(index)? {
+                        ValueRef::Null => Value::Null,
+                        ValueRef::Integer(value) => json!(value),
+                        ValueRef::Real(value) => json!(value),
+                        ValueRef::Text(value) => json!(String::from_utf8_lossy(value).into_owned()),
+                        ValueRef::Blob(value) => json!(hex(value)),
+                    };
+                    values.push(value);
+                }
+                Ok(Value::Array(values))
+            })
+            .map_err(|error| format!("query full file-entry capacity table {name}: {error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read full file-entry capacity table {name}: {error}"))?;
+        let mut rows = rows;
+        rows.sort_by_key(Value::to_string);
+        let rows = Value::Array(rows);
+        let serialized = serde_json::to_vec(&rows)
+            .map_err(|error| format!("serialize file-entry capacity table {name}: {error}"))?;
+        tables.insert(
+            name,
+            json!({
+                "row_count":rows.as_array().map(Vec::len).unwrap_or_default(),
+                "rows_sha256":hex(&Sha256::digest(serialized))
+            }),
+        );
+    }
+    Ok(json!({
+        "integrity_check":integrity_check,
+        "foreign_key_violations":foreign_key_violations,
+        "tables":Value::Object(tables)
     }))
 }
 

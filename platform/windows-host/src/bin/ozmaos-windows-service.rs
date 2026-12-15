@@ -198,6 +198,21 @@ mod windows_main {
             } else {
                 bridge
             };
+            #[cfg(feature = "scm-test-failpoints")]
+            let bridge = if let Some(limits) = &self.config.diagnostic_ozmafs_file_entry_limits {
+                bridge
+                    .with_scm_test_ozmafs_file_entry_limits(
+                        limits.owner_entries,
+                        limits.global_entries,
+                        limits.owner_changes,
+                        limits.global_changes,
+                    )
+                    .map_err(|error| {
+                        format!("SCM test OzmaFS file-entry limits rejected: {error:?}")
+                    })?
+            } else {
+                bridge
+            };
             let bridge = match &self.config.status_source {
                 Some(StatusSourceSpec::SimulatedDevelopment {
                     profile,
