@@ -2201,11 +2201,22 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             ));
         }
 
-        run_service_cli(fixture, "stop")?;
+        run_service_cli_at_stage(
+            fixture,
+            "stop",
+            "stop_before_foreign_owner_committed_feed_catalog",
+        )?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(30)).map_err(|error| {
+            format!("SCM substage wait_before_foreign_owner_committed_feed_catalog: {error}")
+        })?;
         fs::write(&catalog_path, &foreign_catalog).map_err(|error| {
             format!("write foreign-owner catalog for committed-feed isolation: {error}")
         })?;
-        run_service_cli(fixture, "start")?;
+        run_service_cli_at_stage(
+            fixture,
+            "start",
+            "start_foreign_owner_committed_feed_catalog",
+        )?;
         let foreign_feed_service_pid = wait_running(
             &fixture.service_name,
             Some(restart_pid),
@@ -2234,11 +2245,22 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "file_entry_interrupted_write_recovery".into(),
             interrupted_write_case.clone(),
         );
-        run_service_cli(fixture, "stop")?;
+        run_service_cli_at_stage(
+            fixture,
+            "stop",
+            "stop_before_restore_owner_committed_feed_catalog",
+        )?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(30)).map_err(|error| {
+            format!("SCM substage wait_before_restore_owner_committed_feed_catalog: {error}")
+        })?;
         fs::write(&catalog_path, &original_catalog).map_err(|error| {
             format!("restore owner catalog after committed-feed isolation: {error}")
         })?;
-        run_service_cli(fixture, "start")?;
+        run_service_cli_at_stage(
+            fixture,
+            "start",
+            "start_restored_owner_committed_feed_catalog",
+        )?;
         restart_pid = wait_running(
             &fixture.service_name,
             Some(foreign_feed_service_pid),
@@ -2325,10 +2347,17 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             Some("org.ozma.fs.read"),
         )?;
         let revoked_catalog_sha256 = hex(&Sha256::digest(&revoked_catalog));
-        run_service_cli(fixture, "stop")?;
+        run_service_cli_at_stage(
+            fixture,
+            "stop",
+            "stop_before_file_entry_read_grant_revocation",
+        )?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(30)).map_err(|error| {
+            format!("SCM substage wait_before_file_entry_read_grant_revocation: {error}")
+        })?;
         fs::write(&catalog_path, &revoked_catalog)
             .map_err(|error| format!("write read-revoked signed catalog: {error}"))?;
-        run_service_cli(fixture, "start")?;
+        run_service_cli_at_stage(fixture, "start", "start_file_entry_read_grant_revoked")?;
         let service_pid_without_read = wait_running(
             &fixture.service_name,
             Some(restart_pid),
@@ -2356,11 +2385,22 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "catalog read-grant revocation did not deny without effects: feed={revoked_feed_denial}; snapshot={revoked_snapshot_denial}; before={authorization_baseline:?}; after={counts_after_revocation:?}"
             ));
         }
-        run_service_cli(fixture, "stop")?;
+        run_service_cli_at_stage(
+            fixture,
+            "stop",
+            "stop_before_restore_file_entry_read_grant",
+        )?;
+        wait_stopped(&fixture.service_name, Duration::from_secs(30)).map_err(|error| {
+            format!("SCM substage wait_before_restore_file_entry_read_grant: {error}")
+        })?;
         fs::write(&catalog_path, &original_catalog).map_err(|error| {
             format!("restore original signed catalog after revocation: {error}")
         })?;
-        run_service_cli(fixture, "start")?;
+        run_service_cli_at_stage(
+            fixture,
+            "start",
+            "start_restored_file_entry_read_grant",
+        )?;
         let service_pid_after_catalog_restore = wait_running(
             &fixture.service_name,
             Some(service_pid_without_read),
