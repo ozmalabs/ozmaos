@@ -53,10 +53,14 @@ signed message. Runtime trust is selected by the root-owned catalog's
 `signer_algorithm`; it does not inherit generation or trial-outcome trust.
 Ed25519 v1/v2 envelopes remain on their original verification paths. Regression
 vectors cover wrong key, downgrade, tampering, catalog algorithm selection,
-and durable replay rejection after journal reopen. The development signing CLI
-does not provide production key custody or publisher enrollment. This is an
-OzmaOS-side A6 contribution pending joint controller review; it does not imply
-that controller capability signatures are trusted by the app catalog.
+and durable replay rejection after journal reopen. A focused ML-DSA regression
+also reopens the journal under the same trust key, accepts a fresh host
+challenge with the unchanged signed envelope, and rejects replay of that
+challenge. This is model-level publisher challenge replay evidence. The
+development signing CLI does not provide production key custody or publisher
+enrollment. This is an OzmaOS-side A6 contribution pending joint controller
+review; it does not imply that controller capability signatures are trusted by
+the app catalog.
 
 OzmaFS also has opt-in `new_pqc_required` constructors for its remote
 object-origin and HTTP-item transports. They preserve platform certificate
@@ -98,7 +102,10 @@ authentication controls when enabling the opt-in hybrid profile.
 2. Wire the v2 trial-outcome signer into runtime/QEMU trust configuration and
    retain an explicit legacy overlap policy.
 3. Reconcile the portable-app v3 vectors with controller A6 and add shared
-   positive/negative fixtures without transferring trust between domains.
+   positive/negative fixtures without transferring trust between domains. The
+   OzmaOS fresh-challenge-after-reopen publisher vector passes; controller
+   request-ID receipt replay and cross-domain signer/verifier interoperability
+   remain separate and open.
    Migrate release/catalog publisher envelopes separately, preserving signer
    identity, authorization, and explicit Ed25519 overlap.
 4. Review enrollment, membership, revocation, and status contracts with peer

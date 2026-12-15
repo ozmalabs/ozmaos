@@ -1280,6 +1280,75 @@ mod tests {
     }
 
     #[test]
+    fn ml_dsa_reusable_signature_accepts_fresh_challenge_after_reopen() {
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[68; 32]).unwrap();
+        let trust = ManifestTrustKey::MlDsa65(key.public_key().as_ref().to_vec());
+        let binary = [69; 32];
+        let envelope = SignedManifestEnvelope::sign_reusable_ml_dsa65_for_development(
+            &manifest(),
+            binary,
+            &key,
+        )
+        .unwrap();
+        let signature = envelope.signature.clone();
+        let directory = replay_dir();
+        let path = directory.join("pqc-fresh-challenge-replay.json");
+        let host = host(&["org.ozma.status.read"]);
+        let initial_challenge = [70; 32];
+        let initial_proof =
+            ManifestChallengeProof::for_host_challenge(&envelope, initial_challenge);
+        {
+            let mut guard =
+                ReplayGuard::open_durable_with_trust(&path, unsafe { libc::geteuid() }, &trust, 4)
+                    .unwrap();
+            envelope
+                .verify_reusable_and_negotiate_with_trust(
+                    binary,
+                    initial_proof,
+                    initial_challenge,
+                    &trust,
+                    &host,
+                    &mut guard,
+                )
+                .unwrap();
+        }
+
+        // Reopen under the same publisher trust. The installation signature
+        // stays fixed while a newly issued host challenge is accepted once.
+        let mut reopened = crate::test_support::retry_fork_inherited_lock(
+            || ReplayGuard::open_durable_with_trust(&path, unsafe { libc::geteuid() }, &trust, 4),
+            |error| matches!(error, ManifestError::ReplayGuardUnavailable),
+        )
+        .unwrap();
+        let fresh_challenge = [71; 32];
+        let fresh_proof = ManifestChallengeProof::for_host_challenge(&envelope, fresh_challenge);
+        envelope
+            .verify_reusable_and_negotiate_with_trust(
+                binary,
+                fresh_proof,
+                fresh_challenge,
+                &trust,
+                &host,
+                &mut reopened,
+            )
+            .unwrap();
+        assert_eq!(envelope.signature, signature);
+        assert_eq!(
+            envelope.verify_reusable_and_negotiate_with_trust(
+                binary,
+                fresh_proof,
+                fresh_challenge,
+                &trust,
+                &host,
+                &mut reopened,
+            ),
+            Err(ManifestError::Replay)
+        );
+        drop(reopened);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn reusable_static_signature_accepts_fresh_challenges_across_reopens() {
         let key = SigningKey::from_bytes(&[42; 32]);
         let signer = key.verifying_key();

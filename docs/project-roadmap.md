@@ -84,8 +84,10 @@ dedicated signed domain/profile, explicit algorithm and key ID, signer
 fingerprint, executable digest, and canonical manifest. The root-owned runtime
 catalog selects the publisher algorithm; Ed25519 v1/v2 remain explicit legacy
 paths. Vectors exercise wrong key, downgrade, tampering, catalog selection,
-and rejection of a consumed host challenge after replay-journal reopen. This is
-the OzmaOS side of A6 and awaits joint
+and rejection of a consumed host challenge after replay-journal reopen. A
+focused ML-DSA regression also proves the same signed envelope accepts a fresh
+host challenge after journal reopen, then rejects replay of that challenge.
+This is the OzmaOS side of A6 and awaits joint
 controller fixture review. Component releases, generation descriptors,
 portable-app publishers, trial outcomes, and controller capabilities retain
 separate domains and trust policies. Development key generation is not
@@ -118,8 +120,10 @@ vectors for each signing domain, including wrong-domain rejection. The ML-DSA
 v3 publisher signature is reusable across fresh host challenges; the durable
 journal consumes challenge nonces, binds them to the signer fingerprint, and
 re-verifies accepted envelopes after reopen. Existing negative evidence rejects
-reuse of a consumed challenge. A positive ML-DSA fresh-challenge-after-reopen
-vector is still open. These challenge-proof replay cases are separate from
+reuse of a consumed challenge. The focused
+`ml_dsa_reusable_signature_accepts_fresh_challenge_after_reopen` test passes,
+proving fresh-challenge acceptance after reopen and rejection of that
+challenge's replay. These challenge-proof replay cases are separate from
 controller request-ID receipt replay and do not demonstrate a controller
 publisher replay journal. OzmaOS's
 `portable-app-manifest-v3` is a separate profile; controller capabilities use
@@ -158,6 +162,21 @@ and stale-context fencing remain open. The joined 3B settings/generation
 path is separate and does not prove workload dispatch. No native-host A4
 dispatch result or qualification is claimed; see the A4 row in
 [`work-ledger.json`](work-ledger.json).
+
+| A4 path element | OzmaOS evidence | Remaining controller integration |
+|---|---|---|
+| Caller and grants | Socket peer credentials and server-minted app/session context; operation and capability grants are checked out-of-band and intersected with local policy. | Map controller principal/session and provider grants without trusting claimed payload context; prove revocation of minted handles and close the authorization/handler race. |
+| Manifest to instance and lease | Not represented by the OS workload payload. That payload identifies workload, expected store revision, backend, and artifact digest. | Export a capability manifest and dispatch template; bind their selected operation to one instance and lease, including the SDK's qualified `{mesh,id}` identity. |
+| Dispatch to mutation | Authenticated handler model proves commit-then-lost-reply exact receipt replay, changed-content conflict, and no second backend apply; revocation-before-authorization leaves state unchanged. | Exercise the joined controller dispatch through the actual Unix broker transport, including timeout after commit and provider unavailable. |
+| Mutation to observed state | Provisional QEMU signed-app path proves configured Submit → Running → Stop → Stopped, plus missing-config and conflicting-storage denial. Model/process-reopen tests cover saga recovery. | Correlate controller observed state/events with the same dispatch/instance/lease record; add QEMU replay/recovery, stale-context fencing, native-host evidence, and lifecycle cleanup. |
+
+These layers establish OS backend behavior, not end-to-end A4. Keep
+challenge-nonce consumption for portable-app publisher proofs separate from
+controller request-ID receipt replay; neither vector family substitutes for
+the other. The live controller A4.3/A4.4 material still marks qualified
+identity and provider grants for joint review. Preserve the SDK pins below
+until reviewed, versioned fixtures and both-consumer results resolve the
+lease-identity mismatch.
 
 Keep both SDK evidence pins unchanged while the schema conflict is reviewed:
 Ozma's `sdk/` gitlink is `549db9beb5949d2d99e502ddca838de88d7c43fd` and
