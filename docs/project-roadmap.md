@@ -4786,11 +4786,15 @@ single-consumer queue now forwards peer credentials, typed requests and an
 absolute deadline; its transport adapter returns a typed reply. Expired queued
 requests are rejected before authorization/effects, and focused tests cover
 FIFO ordering, backpressure, denial, disconnect, expiry and the forwarded
-socket path. This queue is not yet polled by the runtime owner. Effects already
+socket path. `BrokerListener::run_with_ready_and_owner_work` now offers a
+no-op-default hook that polls one bounded O1 item before each broker-v1 accept,
+using the same mutable authorizer and handler; a focused integration test
+checks O1/broker ordering through one handler and shutdown. The production
+`run_local_runtime_listener` does not supply this hook or compose an O1
+authorizer/handler, so there is still no installed endpoint. Effects already
 started when a caller times out still require durable receipts and
-reconciliation. Do not install mutating operations until the existing runtime
-loop polls the queue and candidate A4 identity, provider-grant verification,
-and receipt policy are defined.
+reconciliation. Do not install mutating operations until production composition
+supplies trusted A4 identity/provider-grant verification and receipt policy.
 
 ### Kiro reconciliation handoff: P2, A4 and A6 (2026-12-16)
 

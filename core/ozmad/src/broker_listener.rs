@@ -271,8 +271,37 @@ impl BrokerListener {
         H: RequestHandler<A::Context>,
         F: FnOnce() -> io::Result<()>,
     {
+        self.run_with_ready_and_owner_work(shutdown, authorizer, handler, ready, |_, _| Ok(()))
+    }
+
+    /// Serve broker-v1 requests while polling bounded work owned by this same
+    /// serialized runtime thread. `owner_work` runs once per loop iteration,
+    /// before accepting the next broker client, and must be nonblocking and
+    /// bounded (for example, one `CapabilityControlRequestOwner` item with a
+    /// zero timeout). It receives the exact authorizer and handler instances
+    /// used for broker-v1, allowing a combined handler to share mutable state
+    /// without creating a second runtime/backend owner. It is not called after
+    /// shutdown has been observed.
+    pub fn run_with_ready_and_owner_work<A, H, F, W>(
+        &self,
+        shutdown: &AtomicBool,
+        authorizer: &mut A,
+        handler: &mut H,
+        ready: F,
+        mut owner_work: W,
+    ) -> io::Result<()>
+    where
+        A: RequestAuthorizer,
+        H: RequestHandler<A::Context>,
+        F: FnOnce() -> io::Result<()>,
+        W: FnMut(&mut A, &mut H) -> io::Result<()>,
+    {
         ready()?;
         while !shutdown.load(Ordering::Acquire) {
+            owner_work(authorizer, handler)?;
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
                     self.serve_client(&mut stream, authorizer, handler);
@@ -468,6 +497,79 @@ mod tests {
     impl RequestHandler<()> for MustNotRun {
         fn handle(&mut self, _: &(), _: &BrokerRequest) -> Result<Value, BrokerFault> {
             panic!("denied request reached handler")
+        }
+    }
+
+    struct AllowCurrentUid;
+
+    impl RequestAuthorizer for AllowCurrentUid {
+        type Context = PeerCredentials;
+
+        fn authorize(
+            &mut self,
+            peer: PeerCredentials,
+            _: &BrokerRequest,
+        ) -> Result<Self::Context, BrokerFault> {
+            if peer.uid == unsafe { libc::geteuid() } {
+                Ok(peer)
+            } else {
+                Err(BrokerFault::Denied)
+            }
+        }
+    }
+
+    struct SharedRuntimeHandler(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl RequestHandler<PeerCredentials> for SharedRuntimeHandler {
+        fn handle(
+            &mut self,
+            _: &PeerCredentials,
+            request: &BrokerRequest,
+        ) -> Result<Value, BrokerFault> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("broker:{}", request.request_id));
+            Ok(json!({"accepted": true}))
+        }
+    }
+
+    impl crate::capability_control_protocol::CapabilityControlHandler<PeerCredentials>
+        for SharedRuntimeHandler
+    {
+        fn handle(
+            &mut self,
+            _: &PeerCredentials,
+            request: &crate::capability_control_protocol::CapabilityControlRequest,
+        ) -> Result<crate::broker::StrictJson, BrokerFault> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("o1:{}", request.request_id));
+            Ok(crate::broker::StrictJson(json!({"accepted": true})))
+        }
+    }
+
+    struct AllowO1CurrentUid;
+
+    impl crate::capability_control_protocol::CapabilityControlAuthorizer for AllowO1CurrentUid {
+        type Context = PeerCredentials;
+
+        fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault> {
+            if peer.uid == unsafe { libc::geteuid() } {
+                Ok(())
+            } else {
+                Err(BrokerFault::Denied)
+            }
+        }
+
+        fn authorize(
+            &mut self,
+            peer: PeerCredentials,
+            _: &crate::capability_control_protocol::CapabilityControlRequest,
+        ) -> Result<Self::Context, BrokerFault> {
+            self.preflight(peer)?;
+            Ok(peer)
         }
     }
 
@@ -796,6 +898,113 @@ mod tests {
 
         shutdown.store(true, Ordering::Release);
         server.join().unwrap();
+        drop(listener);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn owner_work_and_broker_requests_share_one_serial_handler_instance() {
+        use crate::capability_control_protocol::{
+            bounded_runtime_forwarder, CapabilityControlOperation, CapabilityControlRequest,
+            CapabilityDispatchTarget,
+        };
+
+        let dir = private_dir("owner-work");
+        let path = dir.join("broker.sock");
+        let listener = Arc::new(BrokerListener::bind(&path, Duration::from_secs(1)).unwrap());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (forwarder, mut owner) = bounded_runtime_forwarder(2).unwrap();
+        let peer = PeerCredentials {
+            pid: std::process::id(),
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+        };
+        let o1_reply = forwarder
+            .try_submit(
+                peer,
+                CapabilityControlRequest {
+                    schema_version:
+                        crate::capability_control_protocol::CAPABILITY_CONTROL_SCHEMA_VERSION,
+                    request_id: "owner-work-o1".into(),
+                    operation: CapabilityControlOperation::Observe,
+                    payload: CapabilityDispatchTarget {
+                        dispatch_id: "dispatch-1".into(),
+                    },
+                },
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let run_listener = Arc::clone(&listener);
+        let run_shutdown = Arc::clone(&shutdown);
+        let run_records = Arc::clone(&records);
+        let server = thread::spawn(move || {
+            let mut broker_authorizer = AllowCurrentUid;
+            let mut o1_authorizer = AllowO1CurrentUid;
+            let mut handler = SharedRuntimeHandler(run_records);
+            run_listener
+                .run_with_ready_and_owner_work(
+                    &run_shutdown,
+                    &mut broker_authorizer,
+                    &mut handler,
+                    || {
+                        ready_tx.send(()).map_err(|_| {
+                            io::Error::new(io::ErrorKind::BrokenPipe, "ready receiver closed")
+                        })
+                    },
+                    |_, handler| {
+                        match owner.handle_next(Duration::ZERO, &mut o1_authorizer, handler) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::BrokenPipe,
+                                    "O1 owner queue disconnected",
+                                ));
+                            }
+                        }
+                        let saw_both = {
+                            let records = handler.0.lock().unwrap();
+                            records.iter().any(|entry| entry == "o1:owner-work-o1")
+                                && records.iter().any(|entry| entry == "broker:request-1")
+                        };
+                        if saw_both {
+                            run_shutdown.store(true, Ordering::Release);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        });
+
+        ready_rx.recv().unwrap();
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        send_request(&mut client);
+        let mut prefix = [0_u8; 4];
+        client.read_exact(&mut prefix).unwrap();
+        let mut response = vec![0; u32::from_be_bytes(prefix) as usize];
+        client.read_exact(&mut response).unwrap();
+        let response: Value = serde_json::from_slice(&response).unwrap();
+        assert_eq!(response["result"]["Ok"]["accepted"], true);
+
+        let o1_response = o1_reply.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(o1_response.request_id, "owner-work-o1");
+        assert_eq!(
+            o1_response.result,
+            Ok(crate::broker::StrictJson(json!({"accepted": true})))
+        );
+        server.join().unwrap();
+        assert_eq!(
+            &*records.lock().unwrap(),
+            &["o1:owner-work-o1", "broker:request-1"]
+        );
+
+        drop(client);
         drop(listener);
         fs::remove_dir_all(dir).unwrap();
     }
