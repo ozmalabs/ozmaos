@@ -3227,7 +3227,7 @@
       "stage": 2,
       "owner": "windows-native-host",
       "status": "in_progress",
-      "evidence": "model-tested",
+      "evidence": "native-host-tested",
       "prerequisites": ["local-broker-authority"],
       "evidence_paths": [
         "apps/core-dashboard-cli/dashboard.c",
@@ -3241,7 +3241,7 @@
       ],
       "limitations": [
         "The manifest-bound Dashboard SCM child now performs WorkloadGet(dashboard-self); its client validates the executable digest, Running desired/observed state and absence of process-selection fields. Strict report tests require operation 3 and the optional manifest grant and cover missing grant/operation, failed call and altered identity. The SCM-only provider hook is compiled behind scm-test-failpoints, is rejected in non-debug service builds, binds to the verified Dashboard session and live pipe peer, and emits observed-only development state. All other WorkloadGet requests retain the native manager route.",
-        "Focused validator suite passed 86 tests; Windows GNU SCM target and service binary compile; the focused provider test passed under Wine; Dashboard C client cross-compiles with warnings denied. Native Windows hosted SCM run is pending. This is development fixture evidence only; 2C remains in progress and qualification none."
+        "Focused validator suite passed 86 tests; Windows GNU SCM target and service binary compile; the focused provider test passed under Wine; Dashboard C client cross-compiles with warnings denied. Hosted native Windows SCM run 49577257455 on 963341e passed the strict report validator on Windows Server 2025 Datacenter build 26100: 38 cases, 58 stages, failure=null, cleanup=passed, qualification=none. Report SHA-256 e9c469665c8c9959485ec92853c698785d62942f77ab02b6dffb4e8472ba30fc, retained as artifact ozmaos-windows-service-scm-lifecycle. Dashboard WorkloadGet passed before and after service restart, bound to the staged executable digest and observed-only server-owned identity. This remains development integration evidence; 2C stays in progress and qualification none."
       ]
     }
   ]

@@ -6,8 +6,13 @@ umask 022
 # performs PID1 bootstrap, resource-limit and privilege-drop checks. This does
 # not qualify another kernel, filesystem/network isolation, or a production SKU.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+P2_ENABLED=0
+if [[ "${1:-}" == '--p2' ]]; then
+  P2_ENABLED=1
+  shift
+fi
 if [[ "$#" -ne 2 ]]; then
-  echo 'Usage: scripts/qemu-cgroup-v2-smoke.sh PROVISIONAL_KERNEL OUTPUT_DIR' >&2
+  echo 'Usage: scripts/qemu-cgroup-v2-smoke.sh [--p2] PROVISIONAL_KERNEL OUTPUT_DIR' >&2
   exit 2
 fi
 KERNEL="$(realpath "$1")"
@@ -50,11 +55,15 @@ find "$ROOTFS" -exec touch -h -d '@0' {} +
 gzip --no-name --best --stdout "$OUT/initramfs.cpio" > "$OUT/initramfs.cpio.gz"
 
 QEMU_LOG="$OUT/qemu.log"
+KERNEL_CMDLINE='console=ttyS0 panic=-1 rdinit=/init'
+if [[ "$P2_ENABLED" -eq 1 ]]; then
+  KERNEL_CMDLINE="$KERNEL_CMDLINE ozma.p2=1"
+fi
 set +e
 timeout "${BOOT_SECONDS}s" "$QEMU" \
   -machine q35,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
   -kernel "$KERNEL" -initrd "$OUT/initramfs.cpio.gz" \
-  -append 'console=ttyS0 panic=-1 rdinit=/init' -nographic -no-reboot \
+  -append "$KERNEL_CMDLINE" -nographic -no-reboot \
   > "$QEMU_LOG" 2>&1
 QEMU_STATUS=$?
 set -e
@@ -81,6 +90,18 @@ markers=(
   'cgroup-v2-trusted-launcher=fd-exec,identity-drop,session-grants,stop-natural-cleanup=passed'
   'cgroup-v2-smoke-result=passed qualification=none'
 )
+if [[ "$P2_ENABLED" -eq 1 ]]; then
+  markers+=(
+    'p2-cgroup-capability=ProcessTreeContainment:hard'
+    'p2-cgroup-prepare=committed,spawned=0'
+    'p2-cgroup-start=one-owner,one-effect,populated-1'
+    'p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0'
+    'p2-cgroup-readmit=unsupported,replacement-starts=0'
+    'p2-cgroup-revoke-stop=one-fence,late-readiness-denied,active-sessions=0'
+    'p2-cgroup-cleanup=populated-0,cgroup-removed'
+    'p2-cgroup-result=passed'
+  )
+fi
 for marker in "${markers[@]}"; do
   if ! grep -Fq "$marker" "$QEMU_LOG"; then
     echo "guest cgroup log missing marker: $marker" >&2
@@ -89,7 +110,7 @@ for marker in "${markers[@]}"; do
   fi
 done
 
-python3 - "$OUT" "$KERNEL" "$PROBE" "$QEMU" "$BOOT_SECONDS" "$0" <<'PY'
+python3 - "$OUT" "$KERNEL" "$PROBE" "$QEMU" "$BOOT_SECONDS" "$0" "$P2_ENABLED" <<'PY'
 import hashlib
 import json
 import pathlib
@@ -99,6 +120,7 @@ import sys
 out, kernel, probe, qemu = map(pathlib.Path, sys.argv[1:5])
 seconds = int(sys.argv[5])
 runner = pathlib.Path(sys.argv[6])
+p2_enabled = sys.argv[7] == '1'
 out, kernel, probe, qemu, runner = [p.resolve() for p in (out, kernel, probe, qemu, runner)]
 def digest(path):
     h = hashlib.sha256()
@@ -109,6 +131,37 @@ def digest(path):
 qemu_version = subprocess.run([str(qemu), '--version'], check=True, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout.splitlines()[0]
 log = out / 'qemu.log'
+fixture_digest = None
+if p2_enabled:
+    for line in log.read_text(encoding='utf-8', errors='replace').splitlines():
+        marker = 'p2-cgroup-fixture-sha256='
+        if marker in line:
+            fixture_digest = line.split(marker, 1)[1].strip()
+            break
+    if fixture_digest is None:
+        raise SystemExit('missing P2 fixture digest marker')
+guest_markers = [
+    'cgroup-v2-root=mounted controllers-enabled=cpu,memory,pids',
+    'cgroup-v2-limits=cpu,memory,pids applied cgroup.kill=available',
+    'cgroup-v2-pre-exec-placement=passed',
+    'cgroup-v2-privilege-drop=uid:65534,gid:65534,nnp:1,caps:0',
+    'cgroup-v2-escape=denied',
+    'cgroup-v2-pids-limit=denied-extra-fork',
+    'cgroup-v2-descendant-cleanup=populated-0',
+    'cgroup-v2-native-backend=fd-exec,uid-drop,start-stop-natural-exit-cleanup=passed',
+    'cgroup-v2-trusted-launcher=fd-exec,identity-drop,session-grants,stop-natural-cleanup=passed',
+]
+if p2_enabled:
+    guest_markers += [
+        'p2-cgroup-capability=ProcessTreeContainment:hard',
+        'p2-cgroup-prepare=committed,spawned=0',
+        'p2-cgroup-start=one-owner,one-effect,populated-1',
+        'p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0',
+        'p2-cgroup-readmit=unsupported,replacement-starts=0',
+        'p2-cgroup-revoke-stop=one-fence,late-readiness-denied,active-sessions=0',
+        'p2-cgroup-cleanup=populated-0,cgroup-removed',
+        'p2-cgroup-result=passed',
+    ]
 report = {
     'report_version': 1,
     'classification': 'development-only',
@@ -121,21 +174,31 @@ report = {
     'qemu': {'path': str(qemu), 'sha256': digest(qemu), 'version': qemu_version},
     'observation_timeout_seconds': seconds,
     'guest_log': {'path': log.name, 'size_bytes': log.stat().st_size, 'sha256': digest(log)},
-    'guest_markers': [
-        'cgroup-v2-root=mounted controllers-enabled=cpu,memory,pids',
-        'cgroup-v2-limits=cpu,memory,pids applied cgroup.kill=available',
-        'cgroup-v2-pre-exec-placement=passed',
-        'cgroup-v2-privilege-drop=uid:65534,gid:65534,nnp:1,caps:0',
-        'cgroup-v2-escape=denied',
-        'cgroup-v2-pids-limit=denied-extra-fork',
-        'cgroup-v2-descendant-cleanup=populated-0',
-        'cgroup-v2-native-backend=fd-exec,uid-drop,start-stop-natural-exit-cleanup=passed',
-        'cgroup-v2-trusted-launcher=fd-exec,identity-drop,session-grants,stop-natural-cleanup=passed',
-    ],
+    'guest_markers': guest_markers,
 }
+if p2_enabled:
+    report['capability_p2'] = {
+        'fixture_sha256': fixture_digest,
+        'process_tree_containment': 'hard',
+        'prepare_spawned': False,
+        'start_live_owners': 1,
+        'start_effects': 1,
+        'cgroup_populated_during_run': True,
+        'worker_readiness_authenticated': True,
+        'interrupted_readiness_replayed': True,
+        'readmit_after_restart': 'unsupported',
+        'replacement_after_readmit_attempt': False,
+        'fences': 1,
+        'late_readiness_denied': True,
+        'active_sessions_after_revoke': 0,
+        'cgroup_populated_after_cleanup': False,
+        'cgroup_removed_after_cleanup': True,
+        'qualification': 'none',
+    }
 path = out / 'boot-report.json'
 path.write_text(json.dumps(report, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+subprocess.run([sys.executable, str(pathlib.Path(sys.argv[6]).with_name('validate-qemu-cgroup-v2-report.py')), str(path)], check=True)
 print(f"guest_log_sha256={report['guest_log']['sha256']}")
 print(f"boot_report_sha256={digest(path)}")
-print('result=passed provisional-kernel cgroup v2 QEMU probe; qualification=none')
+print('result=passed provisional-kernel cgroup v2 QEMU probe' + (' + P2' if p2_enabled else '') + '; qualification=none')
 PY

@@ -35,6 +35,12 @@ fn main() {
     let mode = env::args().nth(1);
     let result = match mode.as_deref() {
         Some("--workload") => run_workload(),
+        Some("--p2-worker") => {
+            if let Some(directory) = env::args().nth(2) {
+                let _ = fs::write(Path::new(&directory).join("worker-main"), "main");
+            }
+            ozmad::capability_p2_cgroup_qemu::worker_entrypoint()
+        }
         Some("--native-probe-worker") => run_native_probe_worker(),
         Some("--launcher-stop-worker") => run_trusted_launcher_worker(Duration::from_secs(10)),
         Some("--launcher-natural-worker") => {
@@ -210,6 +216,12 @@ fn run_init() -> io::Result<()> {
     println!("cgroup-v2-descendant-cleanup=populated-0");
     run_native_backend_probe(&workload_root)?;
     run_trusted_launcher_probe(&workload_root)?;
+    let p2_enabled = fs::read_to_string("/proc/cmdline")?
+        .split_whitespace()
+        .any(|argument| argument == "ozma.p2=1");
+    if p2_enabled {
+        ozmad::capability_p2_cgroup_qemu::run(&workload_root, &env::current_exe()?)?;
+    }
     println!("cgroup-v2-smoke-result=passed qualification=none");
     Ok(())
 }
@@ -857,7 +869,15 @@ fn wait_for_file(path: &Path, timeout: Duration) -> io::Result<String> {
     let deadline = Instant::now() + timeout;
     loop {
         match fs::read_to_string(path) {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                if !value.is_empty() {
+                    return Ok(value);
+                }
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "empty report file"));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound && Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(10));
             }

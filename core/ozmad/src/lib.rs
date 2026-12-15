@@ -25,6 +25,8 @@ pub mod capability_control_protocol;
 pub mod capability_dispatch;
 #[cfg(any(test, feature = "qemu-smoke"))]
 pub mod capability_launch;
+#[cfg(feature = "qemu-smoke")]
+pub mod capability_p2_cgroup_qemu;
 #[cfg(any(test, feature = "qemu-smoke"))]
 pub mod capability_worker_channel;
 #[cfg(any(test, feature = "qemu-smoke"))]

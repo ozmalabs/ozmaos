@@ -53,6 +53,8 @@ python3 -m unittest scripts/test_run_image_recovery_conformance.py -v
 
 echo '== Validate QEMU trial/fallback/recovery report schema =='
 python3 -m unittest scripts/test_validate_qemu_bootcount_report.py -v
+echo '== Validate QEMU cgroup v2 and P2 containment lifecycle report =='
+python3 -m unittest scripts/test_validate_qemu_cgroup_v2_report.py -v
 
 echo '== Validate provisional 2K kernel/module/helper payload manifest =='
 python3 -m unittest scripts/test_kernel_payload_manifest.py -v

@@ -4798,7 +4798,14 @@ executable digest and observed-only result. Mutation coverage rejects missing
 grant/operation, failed calls and altered workload identity. Focused validator
 suite passes 86 tests; Windows GNU SCM lifecycle target and service binary
 compile; the focused provider test passes under Wine; Dashboard C client
-cross-compiles with warnings denied. Native Windows hosted SCM evidence is
-pending. This remains an SCM development fixture; the native production
-manager path and all non-Dashboard calls are unchanged. Keep 2C in progress
-and qualification none until a hosted native run validates the report.
+cross-compiles with warnings denied. Hosted run `49577257455` on
+`963341e98e223b8480ac414db85b45aba34cc594` passed the native Windows SCM
+lifecycle and strict report validator on Windows Server 2025 Datacenter build
+26100. The report covers 38 cases and 58 stages, including initial and
+post-restart Dashboard WorkloadGet bound to the staged executable digest;
+`failure=null`, `cleanup=passed`, `qualification=none`. Report SHA-256 is
+`e9c469665c8c9959485ec92853c698785d62942f77ab02b6dffb4e8472ba30fc` in the
+`ozmaos-windows-service-scm-lifecycle` artifact. This remains an SCM
+integration fixture with a test-only observed provider; the production manager
+path and all non-Dashboard calls are unchanged. Keep 2C in progress and
+qualification none.

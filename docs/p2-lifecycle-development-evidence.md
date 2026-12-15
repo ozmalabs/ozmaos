@@ -82,3 +82,37 @@ Unsupported or not established:
 - controller adapter and production O1 workload backend are not composed, so this does not establish the joined P2 gate;
 - Ozmad Supervisor restart/readmission is not covered by the NativeProcessBackend integration; and
 - the fixture is a development candidate, not an SDK wire contract. A44 identity and provider-grant proposals remain pending joint review.
+
+## Cgroup-backed QEMU attempt (2026-12-16)
+
+The P2 probe is now wired into the existing QEMU cgroup-v2 smoke runner using
+`NativeProcessBackend::open_with_cgroups`, the authenticated Unix worker
+channel, and the shared fixture above. The candidate kernel was
+`/tmp/ozmaos-3b-explicit-algorithm-policy-20261215/inputs/provisional-vmlinuz`
+(SHA-256 `83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd`).
+The existing cgroup-v2, native-backend, and trusted-launcher checks passed in
+the guest. P2 reached `prepare=committed,spawned=0`, then did not reach worker
+readiness. A diagnostic rerun used a separate directory owned by the allocated
+workload UID. The `--p2-worker` main marker and worker-entrypoint marker were
+both written; the worker then reported `Broken pipe (os error 32)` during its
+channel exchange, and the backend observed `ProcessExited`. The earlier
+root-owned, mode-0711 marker directory was not writable by the worker, so that
+attempt's missing marker was inconclusive. The guest run failed and emitted
+no closed boot report. Do not count this as P2 QEMU evidence or a joined
+controller gate pass.
+
+The failed attempts exposed and fixed an empty-revocation-journal setup bug,
+a report-file read race, readiness sampling before process startup, and the
+worker socket's parent-directory permissions. The current blocker is the
+worker channel closing during the hello exchange before readiness is recorded.
+The validator's five focused unit cases pass, and the
+QEMU smoke target compiles with `qemu-smoke`; neither substitutes for a guest
+pass.
+
+O1 remains a cross-tree blocker: the controller `ozma-capability` workload
+trait has no Ozmad-backed implementation in the reviewed P1 tree. This guest
+probe exercises the OzmaOS native backend directly and does not call the
+controller's local adapter or an O1 backend. Preserve separate P2 gates for
+controller adapter composition, production provider-grant authentication,
+same-owner Ozmad restart adoption, and hard containment outside this
+development cgroup guest.
