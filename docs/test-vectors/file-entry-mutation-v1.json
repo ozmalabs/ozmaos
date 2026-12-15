@@ -1,0 +1,135 @@
+{
+  "vector_id": "ozmaos-file-entry-mutation-v1",
+  "vector_version": 1,
+  "scope": {
+    "owner": "alice",
+    "other_owner": "bob"
+  },
+  "seeds": [
+    {
+      "owner": "alice",
+      "item": "doc",
+      "revision": 1,
+      "payload_hex": "646f632d7631",
+      "entry_path": "/source"
+    },
+    {
+      "owner": "bob",
+      "item": "foreign",
+      "revision": 2,
+      "payload_hex": "666f726569676e2d7631",
+      "entry_path": "/private"
+    }
+  ],
+  "operations": [
+    {
+      "kind": "create",
+      "owner": "alice",
+      "request_id": "1000000000000000000000000000000000000000000000000000000000000000",
+      "path": "/created",
+      "item": "doc",
+      "replace": false,
+      "outcome": "created",
+      "reopen_before": false
+    },
+    {
+      "kind": "create",
+      "owner": "alice",
+      "request_id": "1000000000000000000000000000000000000000000000000000000000000000",
+      "path": "/created",
+      "item": "doc",
+      "replace": false,
+      "outcome": "replay",
+      "reopen_before": true
+    },
+    {
+      "kind": "create",
+      "owner": "alice",
+      "request_id": "1000000000000000000000000000000000000000000000000000000000000000",
+      "path": "/changed",
+      "item": "doc",
+      "replace": false,
+      "outcome": "conflict",
+      "reopen_before": false
+    },
+    {
+      "kind": "create",
+      "owner": "bob",
+      "request_id": "1000000000000000000000000000000000000000000000000000000000000000",
+      "path": "/bob-created",
+      "item": "foreign",
+      "replace": false,
+      "outcome": "created",
+      "reopen_before": false
+    },
+    {
+      "kind": "move",
+      "owner": "alice",
+      "request_id": "2000000000000000000000000000000000000000000000000000000000000000",
+      "from": "/created",
+      "to": "/moved",
+      "replace": false,
+      "outcome": "moved",
+      "reopen_before": false
+    },
+    {
+      "kind": "move",
+      "owner": "alice",
+      "request_id": "2000000000000000000000000000000000000000000000000000000000000000",
+      "from": "/created",
+      "to": "/moved",
+      "replace": false,
+      "outcome": "replay",
+      "reopen_before": true
+    },
+    {
+      "kind": "move",
+      "owner": "alice",
+      "request_id": "2000000000000000000000000000000000000000000000000000000000000000",
+      "from": "/created",
+      "to": "/other",
+      "replace": false,
+      "outcome": "conflict",
+      "reopen_before": false
+    },
+    {
+      "kind": "move",
+      "owner": "alice",
+      "request_id": "3000000000000000000000000000000000000000000000000000000000000000",
+      "from": "/moved",
+      "to": "/moved",
+      "replace": false,
+      "outcome": "no_op",
+      "reopen_before": false
+    },
+    {
+      "kind": "move",
+      "owner": "alice",
+      "request_id": "3000000000000000000000000000000000000000000000000000000000000000",
+      "from": "/moved",
+      "to": "/moved",
+      "replace": false,
+      "outcome": "replay",
+      "reopen_before": true
+    }
+  ],
+  "expected": {
+    "alice_entries": [
+      {"path": "/moved", "item": "doc", "item_revision": 1},
+      {"path": "/source", "item": "doc", "item_revision": 1}
+    ],
+    "bob_entries": [
+      {"path": "/bob-created", "item": "foreign", "item_revision": 2},
+      {"path": "/private", "item": "foreign", "item_revision": 2}
+    ],
+    "alice_changes": [
+      {"kind": "created", "old_path": null, "path": "/source", "item": "doc"},
+      {"kind": "created", "old_path": null, "path": "/created", "item": "doc"},
+      {"kind": "moved", "old_path": "/created", "path": "/moved", "item": "doc"}
+    ],
+    "bob_changes": [
+      {"kind": "created", "old_path": null, "path": "/private", "item": "foreign"},
+      {"kind": "created", "old_path": null, "path": "/bob-created", "item": "foreign"}
+    ]
+  }
+}

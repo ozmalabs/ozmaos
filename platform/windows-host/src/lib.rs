@@ -50,6 +50,8 @@ pub use service_control::{
 };
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
@@ -4911,6 +4913,136 @@ mod sqlite_private_settings_tests {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(projected_changes, vector["expected"]["alice_changes"]);
+    }
+
+    #[test]
+    fn windows_file_entry_mutation_receipts_match_shared_vector_after_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/file-entry-mutation-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let other_owner = vector["scope"]["other_owner"].as_str().unwrap();
+        let decode = |hex: &str| {
+            assert_eq!(hex.len() % 2, 0, "mutation vector hex must be even");
+            hex.as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let directory = TestDirectory::new();
+        let database = directory.path().join("mutation-vector.sqlite");
+        let mut provider = Some(SqliteFileEntryReadProvider::open(&database).unwrap());
+        for seed in vector["seeds"].as_array().unwrap() {
+            let seeded = provider
+                .as_mut()
+                .unwrap()
+                .seed_file_entry(
+                    seed["owner"].as_str().unwrap(),
+                    seed["entry_path"].as_str().unwrap(),
+                    seed["item"].as_str().unwrap(),
+                    &decode(seed["payload_hex"].as_str().unwrap()),
+                )
+                .unwrap();
+            assert_eq!(seeded.item_revision, seed["revision"].as_u64().unwrap());
+        }
+
+        let mut responses = BTreeMap::<(String, String), FileEntry>::new();
+        for operation in vector["operations"].as_array().unwrap() {
+            if operation["reopen_before"] == true {
+                drop(provider.take());
+                provider = Some(SqliteFileEntryReadProvider::open(&database).unwrap());
+            }
+            let operation_owner = operation["owner"].as_str().unwrap();
+            let request_id = operation["request_id"].as_str().unwrap();
+            let result = match operation["kind"].as_str().unwrap() {
+                "create" => FileEntryMutationProvider::create(
+                    provider.as_mut().unwrap(),
+                    operation_owner,
+                    request_id,
+                    &FileEntryCreateRequest {
+                        item: operation["item"].as_str().unwrap().to_owned(),
+                        path: operation["path"].as_str().unwrap().to_owned(),
+                        replace: operation["replace"].as_bool().unwrap(),
+                    },
+                ),
+                "move" => FileEntryMutationProvider::move_entry(
+                    provider.as_mut().unwrap(),
+                    operation_owner,
+                    request_id,
+                    &FileEntryMoveRequest {
+                        from: operation["from"].as_str().unwrap().to_owned(),
+                        to: operation["to"].as_str().unwrap().to_owned(),
+                        replace: operation["replace"].as_bool().unwrap(),
+                    },
+                ),
+                unknown => panic!("unknown file-entry mutation kind {unknown}"),
+            };
+            let key = (operation_owner.to_owned(), request_id.to_owned());
+            match operation["outcome"].as_str().unwrap() {
+                "conflict" => assert_eq!(result, Err(PipeBrokerFault::Conflict)),
+                "replay" => {
+                    let replay = result.unwrap();
+                    let committed = responses.get(&key).expect("replay has a prior effect");
+                    assert_eq!(
+                        serde_json::to_vec(&replay).unwrap(),
+                        serde_json::to_vec(committed).unwrap(),
+                        "replay must return the exact original response"
+                    );
+                }
+                "created" | "moved" | "no_op" => {
+                    assert!(responses.insert(key, result.unwrap()).is_none());
+                }
+                unknown => panic!("unknown mutation vector outcome {unknown}"),
+            }
+        }
+        drop(provider.take());
+        provider = Some(SqliteFileEntryReadProvider::open(&database).unwrap());
+        let provider = provider.as_mut().unwrap();
+        let project_entries = |entries: &[FileEntry]| {
+            serde_json::Value::Array(
+                entries
+                    .iter()
+                    .map(|entry| {
+                        serde_json::json!({
+                            "path": entry.path,
+                            "item": entry.item,
+                            "item_revision": entry.item_revision,
+                        })
+                    })
+                    .collect(),
+            )
+        };
+        for (entry_owner, entry_key, change_key) in [
+            (owner, "alice_entries", "alice_changes"),
+            (other_owner, "bob_entries", "bob_changes"),
+        ] {
+            assert_eq!(
+                project_entries(&provider.snapshot(entry_owner, None, 128).unwrap().entries),
+                vector["expected"][entry_key]
+            );
+            let changes = provider.feed(entry_owner, None, 128).unwrap();
+            assert_eq!(
+                serde_json::Value::Array(
+                    changes
+                        .entries
+                        .iter()
+                        .map(|change| {
+                            serde_json::json!({
+                                "kind": serde_json::to_value(change.kind).unwrap(),
+                                "old_path": change.old_path,
+                                "path": change.path,
+                                "item": change.item,
+                            })
+                        })
+                        .collect(),
+                ),
+                vector["expected"][change_key]
+            );
+        }
     }
 
     #[test]

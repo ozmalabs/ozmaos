@@ -14,6 +14,171 @@ BYTE_CAPACITY_VECTOR = ROOT / "docs/test-vectors/ozmafs-byte-capacity-v1.json"
 FILE_ENTRY_CHANGE_CAPACITY_VECTOR = ROOT / "docs/test-vectors/file-entry-change-capacity-v1.json"
 FILE_ENTRY_CAPACITY_VECTOR = ROOT / "docs/test-vectors/file-entry-capacity-v1.json"
 REQUEST_ID_CONFLICT_VECTOR = ROOT / "docs/test-vectors/storage-request-id-conflict-v1.json"
+FILE_ENTRY_MUTATION_VECTOR = ROOT / "docs/test-vectors/file-entry-mutation-v1.json"
+
+
+def validate_file_entry_mutation(value: dict[str, object]) -> None:
+    if set(value) != {"vector_id", "vector_version", "scope", "seeds", "operations", "expected"}:
+        raise ValueError("file-entry mutation vector has unexpected fields")
+    if value.get("vector_id") != "ozmaos-file-entry-mutation-v1" or value.get("vector_version") != 1:
+        raise ValueError("unsupported file-entry mutation vector identity or version")
+    scope = value.get("scope")
+    if not isinstance(scope, dict) or set(scope) != {"owner", "other_owner"}:
+        raise ValueError("invalid file-entry mutation scope")
+    owner, other_owner = scope.get("owner"), scope.get("other_owner")
+    if not all(isinstance(item, str) and item for item in (owner, other_owner)) or owner == other_owner:
+        raise ValueError("file-entry mutation owners must be distinct non-empty strings")
+
+    def valid_path(path: object) -> bool:
+        if not isinstance(path, str) or len(path.encode("utf-8")) > 4096 or path == "/" or not path.startswith("/"):
+            return False
+        if any(ord(char) < 32 or ord(char) == 127 or char == "\\" for char in path):
+            return False
+        return all(component and component not in {".", ".."} and len(component.encode("utf-8")) <= 255
+                   for component in path[1:].split("/"))
+
+    seeds = value.get("seeds")
+    if not isinstance(seeds, list) or len(seeds) != 2:
+        raise ValueError("file-entry mutation vector must have exactly two seeds")
+    item_owners: dict[str, str] = {}
+    item_revisions: dict[str, int] = {}
+    entries: dict[str, dict[str, str]] = {owner: {}, other_owner: {}}
+    changes: dict[str, list[dict[str, object]]] = {owner: [], other_owner: []}
+    for seed in seeds:
+        if not isinstance(seed, dict) or set(seed) != {"owner", "item", "revision", "payload_hex", "entry_path"}:
+            raise ValueError("invalid file-entry mutation seed fields")
+        seed_owner, item, payload, path = (
+            seed.get("owner"), seed.get("item"), seed.get("payload_hex"), seed.get("entry_path")
+        )
+        if seed_owner not in {owner, other_owner} or not isinstance(item, str) or not item:
+            raise ValueError("invalid file-entry mutation seed owner or item")
+        if (
+            item in item_owners
+            or seed.get("revision") != len(item_revisions) + 1
+            or not isinstance(seed.get("revision"), int)
+            or isinstance(seed.get("revision"), bool)
+            or not isinstance(payload, str)
+            or not payload
+            or len(payload) % 2
+        ):
+            raise ValueError("duplicate seed item or invalid payload hex")
+        try:
+            bytes.fromhex(payload)
+        except ValueError as error:
+            raise ValueError("invalid file-entry mutation seed payload") from error
+        if not valid_path(path) or path in entries[seed_owner]:
+            raise ValueError("seed entry path must be canonical and unique for its owner")
+        item_owners[item] = seed_owner
+        item_revisions[item] = seed["revision"]
+        entries[seed_owner][path] = item
+        changes[seed_owner].append({"kind": "created", "old_path": None, "path": path, "item": item})
+
+    operations = value.get("operations")
+    if not isinstance(operations, list) or len(operations) != 9:
+        raise ValueError("file-entry mutation vector must include the nine replay/conflict cases")
+    receipts: dict[tuple[str, str], tuple[str, tuple[object, ...]]] = {}
+    outcomes: list[tuple[str, str, str, str]] = []
+    for operation in operations:
+        if not isinstance(operation, dict):
+            raise ValueError("file-entry mutation operation must be an object")
+        kind = operation.get("kind")
+        expected_fields = (
+            {"kind", "owner", "request_id", "path", "item", "replace", "outcome", "reopen_before"}
+            if kind == "create" else
+            {"kind", "owner", "request_id", "from", "to", "replace", "outcome", "reopen_before"}
+            if kind == "move" else set()
+        )
+        if not expected_fields or set(operation) != expected_fields:
+            raise ValueError("file-entry mutation operation has unknown kind or fields")
+        op_owner, request_id = operation.get("owner"), operation.get("request_id")
+        if op_owner not in {owner, other_owner} or not isinstance(request_id, str) or len(request_id) != 64:
+            raise ValueError("invalid file-entry mutation operation owner or request ID")
+        if not all(char in "0123456789abcdef" for char in request_id):
+            raise ValueError("file-entry mutation request ID must be a lowercase SHA-256 identity")
+        if not isinstance(operation.get("replace"), bool) or not isinstance(operation.get("reopen_before"), bool):
+            raise ValueError("replace and reopen_before must be booleans")
+        result = operation.get("outcome")
+        if result not in {"created", "moved", "no_op", "replay", "conflict"}:
+            raise ValueError("unsupported file-entry mutation outcome")
+        if kind == "create":
+            path, item = operation.get("path"), operation.get("item")
+            if not valid_path(path) or not isinstance(item, str) or item_owners.get(item) != op_owner:
+                raise ValueError("create must use a canonical path and an item owned by the caller")
+            body = (kind, path, item, operation["replace"])
+        else:
+            source, destination = operation.get("from"), operation.get("to")
+            if not valid_path(source) or not valid_path(destination):
+                raise ValueError("move paths must be canonical")
+            body = (kind, source, destination, operation["replace"])
+
+        key = (op_owner, request_id)
+        prior = receipts.get(key)
+        if prior is not None:
+            expected_outcome = "replay" if prior == (kind, body) else "conflict"
+            if result != expected_outcome:
+                raise ValueError("reused owner/request ID must replay exact body or conflict")
+            if result == "replay" and operation["reopen_before"] is not True:
+                raise ValueError("exact replay must be tested after provider reopen")
+            if result == "conflict":
+                outcomes.append((kind, op_owner, request_id, result))
+                continue
+            outcomes.append((kind, op_owner, request_id, result))
+            continue
+        if result in {"replay", "conflict"} or operation["reopen_before"]:
+            raise ValueError("first execution cannot be replay/conflict or require reopen")
+        if kind == "create":
+            path, item = operation["path"], operation["item"]
+            if path in entries[op_owner]:
+                raise ValueError("successful create path must not already exist")
+            if result != "created":
+                raise ValueError("first successful create must be marked created")
+            entries[op_owner][path] = item
+            changes[op_owner].append({"kind": "created", "old_path": None, "path": path, "item": item})
+        else:
+            source, destination = operation["from"], operation["to"]
+            if source not in entries[op_owner]:
+                raise ValueError("successful move source must exist in owner scope")
+            item = entries[op_owner][source]
+            if source == destination:
+                if result != "no_op":
+                    raise ValueError("same-path move must be a no-op")
+            else:
+                if destination in entries[op_owner] or result != "moved":
+                    raise ValueError("vector move must target an unused path and be marked moved")
+                del entries[op_owner][source]
+                entries[op_owner][destination] = item
+                changes[op_owner].append({"kind": "moved", "old_path": source, "path": destination, "item": item})
+        receipts[key] = (kind, body)
+        outcomes.append((kind, op_owner, request_id, result))
+
+    expected_sequence = [
+        ("create", owner, "1" + "0" * 63, "created"),
+        ("create", owner, "1" + "0" * 63, "replay"),
+        ("create", owner, "1" + "0" * 63, "conflict"),
+        ("create", other_owner, "1" + "0" * 63, "created"),
+        ("move", owner, "2" + "0" * 63, "moved"),
+        ("move", owner, "2" + "0" * 63, "replay"),
+        ("move", owner, "2" + "0" * 63, "conflict"),
+        ("move", owner, "3" + "0" * 63, "no_op"),
+        ("move", owner, "3" + "0" * 63, "replay"),
+    ]
+    if outcomes != expected_sequence:
+        raise ValueError("file-entry mutation vector does not exercise the required owner/replay sequence")
+    expected = value.get("expected")
+    if not isinstance(expected, dict) or set(expected) != {"alice_entries", "bob_entries", "alice_changes", "bob_changes"}:
+        raise ValueError("invalid file-entry mutation expected projection")
+    projected_entries = {}
+    for scope_owner, name in ((owner, "alice_entries"), (other_owner, "bob_entries")):
+        projected_entries[name] = [
+            {"path": path, "item": item, "item_revision": item_revisions[item]}
+            for path, item in sorted(entries[scope_owner].items())
+        ]
+    projected_changes = {"alice_changes": changes[owner], "bob_changes": changes[other_owner]}
+    if expected != projected_entries | projected_changes:
+        raise ValueError(
+            "file-entry mutation expected state must match operations; "
+            f"expected={expected!r}; computed={projected_entries | projected_changes!r}"
+        )
 
 
 def validate_file_entry_change_capacity(value: dict[str, object]) -> None:
@@ -408,6 +573,11 @@ try:
     validate_file_entry_capacity(entry_capacity_value)
 except (ValueError, TypeError) as error:
     raise SystemExit(f"{FILE_ENTRY_CAPACITY_VECTOR.relative_to(ROOT)}: {error}") from error
+file_entry_mutation_value = json.loads(FILE_ENTRY_MUTATION_VECTOR.read_text(encoding="utf-8"))
+try:
+    validate_file_entry_mutation(file_entry_mutation_value)
+except (ValueError, TypeError) as error:
+    raise SystemExit(f"{FILE_ENTRY_MUTATION_VECTOR.relative_to(ROOT)}: {error}") from error
 value = json.loads(VECTOR.read_text(encoding="utf-8"))
 if set(value) != {"vector_version", "process_reopen_before_replay", "scope", "initial", "put", "replay", "stale_put"}:
     raise SystemExit(f"{VECTOR.relative_to(ROOT)}: unexpected fields")
@@ -459,6 +629,7 @@ print(f"{CAPACITY_VECTOR.relative_to(ROOT)}: exact replay, denial, reopen, recla
 print(f"{BYTE_CAPACITY_VECTOR.relative_to(ROOT)}: exact logical capacity, terminal receipt, and reopen replay valid")
 print(f"{FILE_ENTRY_CHANGE_CAPACITY_VECTOR.relative_to(ROOT)}: per-owner/global feed capacity and non-mutating denials valid")
 print(f"{FILE_ENTRY_CAPACITY_VECTOR.relative_to(ROOT)}: per-owner/global entry capacity and non-mutating denials valid")
+print(f"{FILE_ENTRY_MUTATION_VECTOR.relative_to(ROOT)}: owner-scoped create/move receipts, exact replay, conflicts and no-op state valid")
 
 request_conflict = json.loads(REQUEST_ID_CONFLICT_VECTOR.read_text(encoding="utf-8"))
 if set(request_conflict) != {

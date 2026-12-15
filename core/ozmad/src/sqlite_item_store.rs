@@ -4,6 +4,8 @@
 //! and index routes. Its optional process-local open-lease manager is a
 //! separate trusted composition. WAL/FULL are not a power-loss claim.
 
+#[cfg(test)]
+use crate::ozmafs::LocalItemStore;
 use crate::ozmafs::{
     canonical_entry_path, FeedEntry, FeedPage, ItemChange, ItemValue, ObserveBatch,
     ObserveLeaseRequest, OpenLeaseRequest, OpenLeaseToken, OpenMode, PutReceipt, ReceiptOutcome,
@@ -2134,6 +2136,236 @@ mod tests {
         ))
     }
 
+    enum FileEntryMutationVectorStore {
+        Local {
+            root: PathBuf,
+            store: Option<LocalItemStore>,
+        },
+        Sqlite {
+            database: PathBuf,
+            store: Option<SqliteItemStore>,
+        },
+    }
+
+    impl FileEntryMutationVectorStore {
+        fn local(root: PathBuf) -> Self {
+            private_dir(&root);
+            Self::Local {
+                store: Some(LocalItemStore::open(&root).unwrap()),
+                root,
+            }
+        }
+
+        fn sqlite(database: PathBuf) -> Self {
+            private_dir(database.parent().unwrap());
+            Self::Sqlite {
+                store: Some(SqliteItemStore::open(&database).unwrap()),
+                database,
+            }
+        }
+
+        fn seed(&mut self, owner: &str, item: &str, path: &str, payload: &[u8]) -> u64 {
+            let request_id = format!("mutation-seed-{owner}-{item}");
+            match self {
+                Self::Local { store, .. } => {
+                    let store = store.as_mut().unwrap();
+                    let revision = store
+                        .put(owner, item, &request_id, 0, payload)
+                        .unwrap()
+                        .revision
+                        .unwrap();
+                    store.create_file_entry(owner, path, item, false).unwrap();
+                    revision
+                }
+                Self::Sqlite { store, .. } => {
+                    let store = store.as_mut().unwrap();
+                    let revision = store
+                        .put(owner, item, &request_id, 0, payload)
+                        .unwrap()
+                        .revision
+                        .unwrap();
+                    store.create_file_entry(owner, path, item, false).unwrap();
+                    revision
+                }
+            }
+        }
+
+        fn reopen(&mut self) {
+            match self {
+                Self::Local { root, store } => {
+                    drop(store.take());
+                    *store = Some(LocalItemStore::open(root).unwrap());
+                }
+                Self::Sqlite { database, store } => {
+                    drop(store.take());
+                    *store = Some(SqliteItemStore::open(database).unwrap());
+                }
+            }
+        }
+
+        fn apply(&mut self, operation: &serde_json::Value) -> Result<FileEntry, StoreError> {
+            let owner = operation["owner"].as_str().unwrap();
+            let request_id = operation["request_id"].as_str().unwrap();
+            let kind = operation["kind"].as_str().unwrap();
+            let apply = |store: &mut dyn FileEntryMutationRequestStore| match kind {
+                "create" => store.create(
+                    owner,
+                    request_id,
+                    operation["path"].as_str().unwrap(),
+                    operation["item"].as_str().unwrap(),
+                    operation["replace"].as_bool().unwrap(),
+                ),
+                "move" => store.move_entry(
+                    owner,
+                    request_id,
+                    operation["from"].as_str().unwrap(),
+                    operation["to"].as_str().unwrap(),
+                    operation["replace"].as_bool().unwrap(),
+                ),
+                unknown => panic!("unknown file-entry mutation kind {unknown}"),
+            };
+            match self {
+                Self::Local { store, .. } => apply(store.as_mut().unwrap()),
+                Self::Sqlite { store, .. } => apply(store.as_mut().unwrap()),
+            }
+        }
+
+        fn entries(&mut self, owner: &str) -> serde_json::Value {
+            let entries = match self {
+                Self::Local { store, .. } => {
+                    store
+                        .as_mut()
+                        .unwrap()
+                        .file_entry_snapshot(owner, None, 128)
+                        .unwrap()
+                        .entries
+                }
+                Self::Sqlite { store, .. } => {
+                    store
+                        .as_mut()
+                        .unwrap()
+                        .file_entry_snapshot(owner, None, 128)
+                        .unwrap()
+                        .entries
+                }
+            };
+            serde_json::Value::Array(
+                entries
+                    .iter()
+                    .map(|entry| {
+                        serde_json::json!({
+                            "path": entry.path,
+                            "item": entry.item,
+                            "item_revision": entry.item_revision,
+                        })
+                    })
+                    .collect(),
+            )
+        }
+
+        fn changes(&mut self, owner: &str) -> serde_json::Value {
+            let changes = match self {
+                Self::Local { store, .. } => {
+                    store
+                        .as_mut()
+                        .unwrap()
+                        .file_entry_feed(owner, None, 128)
+                        .unwrap()
+                        .entries
+                }
+                Self::Sqlite { store, .. } => {
+                    store
+                        .as_mut()
+                        .unwrap()
+                        .file_entry_feed(owner, None, 128)
+                        .unwrap()
+                        .entries
+                }
+            };
+            serde_json::Value::Array(
+                changes
+                    .iter()
+                    .map(|change| {
+                        serde_json::json!({
+                            "kind": serde_json::to_value(change.kind).unwrap(),
+                            "old_path": change.old_path,
+                            "path": change.path,
+                            "item": change.item,
+                        })
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    trait FileEntryMutationRequestStore {
+        fn create(
+            &mut self,
+            owner: &str,
+            request_id: &str,
+            path: &str,
+            item: &str,
+            replace: bool,
+        ) -> Result<FileEntry, StoreError>;
+
+        fn move_entry(
+            &mut self,
+            owner: &str,
+            request_id: &str,
+            from: &str,
+            to: &str,
+            replace: bool,
+        ) -> Result<FileEntry, StoreError>;
+    }
+
+    impl FileEntryMutationRequestStore for LocalItemStore {
+        fn create(
+            &mut self,
+            owner: &str,
+            request_id: &str,
+            path: &str,
+            item: &str,
+            replace: bool,
+        ) -> Result<FileEntry, StoreError> {
+            self.create_file_entry_with_request(owner, request_id, path, item, replace)
+        }
+
+        fn move_entry(
+            &mut self,
+            owner: &str,
+            request_id: &str,
+            from: &str,
+            to: &str,
+            replace: bool,
+        ) -> Result<FileEntry, StoreError> {
+            self.move_file_entry_with_request(owner, request_id, from, to, replace)
+        }
+    }
+
+    impl FileEntryMutationRequestStore for SqliteItemStore {
+        fn create(
+            &mut self,
+            owner: &str,
+            request_id: &str,
+            path: &str,
+            item: &str,
+            replace: bool,
+        ) -> Result<FileEntry, StoreError> {
+            self.create_file_entry_with_request(owner, request_id, path, item, replace)
+        }
+
+        fn move_entry(
+            &mut self,
+            owner: &str,
+            request_id: &str,
+            from: &str,
+            to: &str,
+            replace: bool,
+        ) -> Result<FileEntry, StoreError> {
+            self.move_file_entry_with_request(owner, request_id, from, to, replace)
+        }
+    }
+
     const SQLITE_CRASH_CHILD_DB: &str = "OZMA_SQLITE_CRASH_CHILD_DB";
     const SQLITE_FILE_ENTRY_CRASH_DB: &str = "OZMA_SQLITE_FILE_ENTRY_CRASH_DB";
     const SQLITE_FILE_ENTRY_CRASH_OPERATION: &str = "OZMA_SQLITE_FILE_ENTRY_CRASH_OPERATION";
@@ -3693,6 +3925,84 @@ mod tests {
         );
         drop(reopened);
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn file_entry_mutation_receipts_match_shared_vector_across_rust_stores() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/file-entry-mutation-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let other_owner = vector["scope"]["other_owner"].as_str().unwrap();
+
+        let local_root = path("mutation-local");
+        let sqlite_root = path("mutation-sqlite");
+        for mut store in [
+            FileEntryMutationVectorStore::local(local_root.clone()),
+            FileEntryMutationVectorStore::sqlite(sqlite_root.join("items.sqlite")),
+        ] {
+            for seed in vector["seeds"].as_array().unwrap() {
+                let owner = seed["owner"].as_str().unwrap();
+                let item = seed["item"].as_str().unwrap();
+                let payload = seed["payload_hex"].as_str().unwrap();
+                assert_eq!(payload.len() % 2, 0);
+                let payload = payload
+                    .as_bytes()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    store.seed(owner, item, seed["entry_path"].as_str().unwrap(), &payload),
+                    seed["revision"].as_u64().unwrap()
+                );
+            }
+
+            let mut responses = BTreeMap::<(String, String), FileEntry>::new();
+            for operation in vector["operations"].as_array().unwrap() {
+                if operation["reopen_before"] == true {
+                    store.reopen();
+                }
+                let key = (
+                    operation["owner"].as_str().unwrap().to_owned(),
+                    operation["request_id"].as_str().unwrap().to_owned(),
+                );
+                let outcome = operation["outcome"].as_str().unwrap();
+                let result = store.apply(operation);
+                if outcome == "conflict" {
+                    assert_eq!(result, Err(StoreError::RequestIdConflict));
+                } else {
+                    let response = result.unwrap();
+                    if outcome == "replay" {
+                        let committed = responses.get(&key).expect("replay has a prior effect");
+                        assert_eq!(
+                            serde_json::to_vec(&response).unwrap(),
+                            serde_json::to_vec(committed).unwrap(),
+                            "replay must return the exact original response"
+                        );
+                    } else {
+                        assert!(matches!(outcome, "created" | "moved" | "no_op"));
+                        assert!(responses.insert(key, response).is_none());
+                    }
+                }
+            }
+
+            assert_eq!(store.entries(owner), vector["expected"]["alice_entries"]);
+            assert_eq!(
+                store.entries(other_owner),
+                vector["expected"]["bob_entries"]
+            );
+            assert_eq!(store.changes(owner), vector["expected"]["alice_changes"]);
+            assert_eq!(
+                store.changes(other_owner),
+                vector["expected"]["bob_changes"]
+            );
+        }
+        fs::remove_dir_all(local_root).unwrap();
+        fs::remove_dir_all(sqlite_root).unwrap();
     }
 
     #[test]

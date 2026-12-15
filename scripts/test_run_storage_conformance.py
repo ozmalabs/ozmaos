@@ -44,6 +44,32 @@ class SelectorCountTests(unittest.TestCase):
         self.assertIn('"docs/test-vectors/file-entry-feed-v1.json"', source)
         self.assertIn('"platform/windows-host/src/lib.rs"', source)
 
+    def test_runner_executes_and_hashes_shared_file_entry_mutation_vector(self):
+        source = SCRIPT.read_text(encoding="utf-8")
+        for selector in (
+            "file_entry_mutation_receipts_match_shared_vector_across_rust_stores",
+            "windows_file_entry_mutation_receipts_match_shared_vector_after_reopen",
+        ):
+            self.assertIn(selector, source)
+        self.assertIn('"docs/test-vectors/file-entry-mutation-v1.json"', source)
+
+    def test_file_entry_mutation_vector_rejects_semantic_mutations(self):
+        vector_path = Path(__file__).parents[1] / "docs/test-vectors/file-entry-mutation-v1.json"
+        vector = json.loads(vector_path.read_text(encoding="utf-8"))
+        for mutate in (
+            lambda v: v["operations"][1].__setitem__("reopen_before", False),
+            lambda v: v["operations"][2].__setitem__("outcome", "replay"),
+            lambda v: v["operations"][3].__setitem__("request_id", "different-id"),
+            lambda v: v["operations"][5].__setitem__("to", "/changed"),
+            lambda v: v["expected"]["alice_changes"].append(
+                {"kind": "moved", "old_path": "/moved", "path": "/moved", "item": "doc"}
+            ),
+        ):
+            candidate = copy.deepcopy(vector)
+            mutate(candidate)
+            with self.assertRaises(ValueError):
+                VECTOR_VALIDATOR.validate_file_entry_mutation(candidate)
+
     def test_runner_registers_file_entry_change_capacity_consumers_and_hashes_vector(self):
         source = SCRIPT.read_text(encoding="utf-8")
         for selector in (

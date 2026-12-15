@@ -192,6 +192,20 @@ def main() -> int:
             "cargo",
         ),
         (
+            "owner-scoped file-entry create/move receipts replay exactly across LocalItemStore and SQLite",
+            [
+                "cargo",
+                "test",
+                "-p",
+                "ozmad",
+                "--features",
+                "sqlite-provider",
+                "--lib",
+                "file_entry_mutation_receipts_match_shared_vector_across_rust_stores",
+            ],
+            "cargo",
+        ),
+        (
             "Core LocalItemStore enforces shared file-entry change feed capacity vector",
             ["cargo", "test", "-p", "ozmad", "--lib", "file_entry_change_capacity_matches_shared_vector_without_partial_state"],
             "cargo",
@@ -448,6 +462,7 @@ def main() -> int:
             ("Windows SQLite OzmaFS provider enforces shared logical byte capacity vector", "windows_ozmafs_logical_byte_capacity_matches_shared_vector_after_reopen"),
             ("Windows SQLite provider enforces shared file-entry change feed capacity vector", "windows_file_entry_change_capacity_matches_shared_vector_without_partial_state"),
             ("Windows SQLite provider enforces shared file-entry row capacity vector", "windows_file_entry_capacity_matches_shared_vector_without_partial_state"),
+            ("Windows SQLite file-entry create/move receipts replay exactly against the shared vector", "windows_file_entry_mutation_receipts_match_shared_vector_after_reopen"),
             ("Windows SQLite file-entry move recovers atomically after interruption", "interrupted_file_entry_move_reopens_atomically_and_exact_retry_commits_once"),
             ("Windows SQLite file-entry move preserves owner and replacement semantics", "windows_file_entry_move_matches_owner_and_replacement_semantics"),
             ("Windows SQLite file-entry move matches the shared vector after reopen", "windows_file_entry_move_matches_shared_vector_after_reopen"),
@@ -492,7 +507,7 @@ def main() -> int:
         )
     if os.name != "nt":
         records.append({
-            "label": "Windows memory/SQLite sequenced-log, receipt, byte, file-entry change, and row capacity shared-vector selectors",
+            "label": "Windows memory/SQLite sequenced-log, receipt, byte, file-entry mutation/change, and row capacity shared-vector selectors",
             "result": "skipped",
             "reason": "these native Windows providers are executed by the Windows host test suite",
         })
@@ -533,6 +548,9 @@ def main() -> int:
             ).hexdigest(),
             "docs/test-vectors/file-entry-capacity-v1.json": hashlib.sha256(
                 (ROOT / "docs/test-vectors/file-entry-capacity-v1.json").read_bytes()
+            ).hexdigest(),
+            "docs/test-vectors/file-entry-mutation-v1.json": hashlib.sha256(
+                (ROOT / "docs/test-vectors/file-entry-mutation-v1.json").read_bytes()
             ).hexdigest(),
             "providers/sqlite_reference.py": hashlib.sha256(
                 (ROOT / "providers/sqlite_reference.py").read_bytes()

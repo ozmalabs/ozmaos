@@ -5084,3 +5084,26 @@ The first run exposed a required-marker ordering mismatch, corrected before the
 passing rerun. This remains test/QEMU-only evidence with synthetic authority;
 it does not install O1 in production, run Kiro's adapter, or establish actual
 Supervisor restart adoption or joined P2.
+
+### Shared file-entry mutation provider vector (2026-12-16)
+
+Added `docs/test-vectors/file-entry-mutation-v1.json` and wired it to Core
+`LocalItemStore`, Core SQLite, and the Windows SQLite provider. It covers
+owner-scoped request IDs, create/move receipts, exact response replay after
+reopen, changed-body conflict, and a no-op move that leaves the feed unchanged.
+The shared vector validator rejects semantic mutations; the storage runner
+hashes the vector and executes the Core consumers. The full storage runner
+passed 49 checks with one Windows-native provider group skipped. The Windows
+SQLite selector passed separately under Wine, which does not establish native
+Windows behavior. `scripts/check.sh` also passed, including the full Rust
+suite, Clippy, release and musl builds, and guest-helper builds.
+
+The retained storage report
+`/tmp/ozmaos-storage-file-entry-mutation-20261216.json` has SHA-256
+`fcc086aacffe28c12d45892da75f532a66f81f03941178c9843da55ab2595cc7`; it
+binds vector SHA-256
+`2dc5f6a743e74559467b2255140d658e86ab96e8dd83e920defeadda99391d28`.
+The Windows host test harness now contains the same vector consumer and is
+included in the native host boundary suite. Hosted native verification is
+pending; this remains provider development evidence and does not close 2C or
+claim physical power-loss durability.
