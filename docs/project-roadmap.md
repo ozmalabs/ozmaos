@@ -5236,5 +5236,35 @@ seconds, a 15.45-second (18.1%) reduction. The three positive boots reported
 11, 12, and 12 seconds; invalid-image checks still use their full deadline.
 Both runs passed all firmware and guest marker checks. Reports are under
 `/tmp/ozmaos-secureboot-slots-baseline-15s-20261216` and
-`/tmp/ozmaos-secureboot-slots-marker-c1c7b52-20261216`. Hosted end-to-end
-latency impact is pending the current Core workflow.
+`/tmp/ozmaos-secureboot-slots-marker-c1c7b52-20261216`. Hosted Rust Core
+validation is recorded below.
+
+### A4 unpublished contract steering and CI refresh (2026-12-16)
+
+The A4 ABI 1.1 and provider-grant work is not deployed. Treat the candidate as
+a greenfield contract: no old-wire compatibility target or migration fallback
+is required. Historical SDK pins `549db9b` and `cb78be1` remain evidence only;
+their lease-identity difference does not constrain the new wire format. The
+candidate's qualified principal/session references and independently checked
+provider grants are intentional required forms. This does not change the
+fail-closed requirement: absent or invalid identity/grant evidence cannot
+authorize an operation. Keep cross-consumer conformance focused on the same
+new canonical schema, rather than on accepting old wire forms.
+
+The SDK candidate `controller-migration/a44-contract` now includes the
+provider-grant envelope on HTTP, RPC and effect-capable event deliveries,
+stable event delivery IDs, provider audience selection and replay/uncertain
+effect rules. Its focused suite passes 72 tests (767 schema subtests). Direct
+provider effects from HTTP/RPC stream frames are explicitly unsupported. The
+candidate remains pending joint review and is not merged into the pinned SDK.
+Production O1 remains fail-closed until trusted controller identity and
+provider-grant verification are composed into its runtime owner; Kiro still
+owns the controller adapter and joined P2 fixture.
+
+Hosted Rust Core run `49664948763` on `6a4fa6fc86b161ed68098a422429c4307d8d97d0`
+completed successfully: Core/QEMU, Core local conformance, Core Dashboard
+Windows Named Pipe build, native macOS and Windows SDK jobs, and the signed app
+StatusRead matrix all passed. This updates the QEMU marker-shutdown latency
+evidence from local-only to hosted Core/QEMU validation. It does not run the
+controller adapter or joined P2 acceptance, and does not close full 2C or
+overall project acceptance.
