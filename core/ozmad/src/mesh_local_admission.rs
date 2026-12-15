@@ -1655,6 +1655,7 @@ mod tests {
         DurableResourceGraphLeaseModel, FenceAcknowledgement, FenceCommand,
         ResourceBudgetObservation,
     };
+    use crate::workload::WorkloadBackend;
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
@@ -2155,6 +2156,150 @@ mod tests {
         }
     }
 
+    /// P2 composition adapter that sends the admitted workload into the real
+    /// NativeProcessBackend while keeping controller lease identity separate
+    /// from the Ozma resource-lease ID. Test-only launch bypass is enabled on
+    /// the wrapped backend; this adapter therefore provides no hard
+    /// process-tree containment claim.
+    struct P2NativeProcessBackend {
+        backend: Arc<Mutex<crate::native_process::NativeProcessBackend>>,
+        workload_id: WorkloadId,
+        artifact_digest: String,
+        starts: usize,
+        fences: usize,
+        live_owners: BTreeSet<String>,
+        max_live_owners: usize,
+        resource_lease_id: Option<String>,
+    }
+
+    impl LocalLeaseBackend for P2NativeProcessBackend {
+        fn prepare_launch(
+            &mut self,
+            id: &WorkloadId,
+            secret: crate::workload::LaunchSecret,
+        ) -> Result<(), String> {
+            if id != &self.workload_id {
+                return Err("P2 native adapter received a different workload ID".into());
+            }
+            self.backend
+                .lock()
+                .map_err(|_| "P2 native backend lock poisoned")?
+                .prepare_launch(id, secret)
+                .map_err(|error| error.to_string())
+        }
+
+        fn cancel_launch(&mut self, id: &WorkloadId) -> Result<(), String> {
+            self.backend
+                .lock()
+                .map_err(|_| "P2 native backend lock poisoned")?
+                .cancel_launch(id)
+                .map_err(|error| error.to_string())
+        }
+
+        fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {
+            if lease.workload_digest != self.artifact_digest
+                || self
+                    .resource_lease_id
+                    .as_ref()
+                    .is_some_and(|lease_id| lease_id != &lease.lease_id)
+            {
+                return Err("P2 native start does not match the prepared lease".into());
+            }
+            if self
+                .live_owners
+                .iter()
+                .any(|owner| owner != &lease.lease_id)
+            {
+                return Err("P2 native backend already has a different live owner".into());
+            }
+            if self.live_owners.contains(&lease.lease_id) {
+                let observed = self
+                    .backend
+                    .lock()
+                    .map_err(|_| "P2 native backend lock poisoned")?
+                    .inspect(&self.workload_id)
+                    .map_err(|error| error.to_string())?;
+                if observed.phase == crate::workload::ObservedPhase::Running
+                    && observed.applied_revision == Some(lease.fencing_token)
+                {
+                    return Ok(());
+                }
+                return Err("P2 native owner is not at its committed running revision".into());
+            }
+            self.resource_lease_id = Some(lease.lease_id.clone());
+            let desired = crate::workload::WorkloadDesired {
+                id: self.workload_id.clone(),
+                revision: lease.fencing_token,
+                backend: crate::workload::BackendKind::NativeProcess,
+                phase: crate::workload::DesiredPhase::Running,
+                artifact_digest: self.artifact_digest.clone(),
+                requirements: Default::default(),
+                admission_reservation_id: Some(lease.lease_id.clone()),
+            };
+            let mut backend = self
+                .backend
+                .lock()
+                .map_err(|_| "P2 native backend lock poisoned")?;
+            backend.apply(&desired).map_err(|error| error.to_string())?;
+            let observed = backend
+                .inspect(&self.workload_id)
+                .map_err(|error| error.to_string())?;
+            if observed.phase != crate::workload::ObservedPhase::Running
+                || observed.applied_revision != Some(desired.revision)
+            {
+                return Err("P2 native child was not observed running".into());
+            }
+            self.starts += 1;
+            self.live_owners.insert(lease.lease_id.clone());
+            self.max_live_owners = self.max_live_owners.max(self.live_owners.len());
+            Ok(())
+        }
+
+        fn fence_and_drain(
+            &mut self,
+            lease: &ResourceLease,
+            command: &FenceCommand,
+        ) -> Result<Option<FenceAcknowledgement>, String> {
+            if self.resource_lease_id.as_deref() != Some(lease.lease_id.as_str())
+                || command.lease_id != lease.lease_id
+                || command.node_id != lease.node_id
+                || command.previous_token != lease.fencing_token
+                || command.required_token <= command.previous_token
+            {
+                return Err("P2 native fence does not match the started lease".into());
+            }
+            let desired = crate::workload::WorkloadDesired {
+                id: self.workload_id.clone(),
+                revision: command.required_token,
+                backend: crate::workload::BackendKind::NativeProcess,
+                phase: crate::workload::DesiredPhase::Stopped,
+                artifact_digest: self.artifact_digest.clone(),
+                requirements: Default::default(),
+                admission_reservation_id: Some(lease.lease_id.clone()),
+            };
+            let mut backend = self
+                .backend
+                .lock()
+                .map_err(|_| "P2 native backend lock poisoned")?;
+            backend.apply(&desired).map_err(|error| error.to_string())?;
+            let observed = backend
+                .inspect(&self.workload_id)
+                .map_err(|error| error.to_string())?;
+            if observed.phase != crate::workload::ObservedPhase::Stopped
+                || observed.applied_revision != Some(command.required_token)
+            {
+                return Ok(None);
+            }
+            self.fences += 1;
+            self.live_owners.remove(&lease.lease_id);
+            Ok(Some(FenceAcknowledgement {
+                node_id: command.node_id.clone(),
+                accepted_token: command.required_token,
+                outstanding_effects_drained: true,
+            }))
+        }
+    }
+
     #[derive(Debug)]
     struct P2WorkerReadiness {
         peer_pid: u32,
@@ -2287,7 +2432,8 @@ mod tests {
         let (Ok(socket), Ok(handle), Ok(readiness)) = (
             std::env::var(crate::workload::LaunchSecret::SOCKET_ENV),
             std::env::var(crate::workload::LaunchSecret::HANDLE_ENV),
-            std::env::var("OZMA_P2_WORKER_READINESS"),
+            std::env::var("P2_WORKER_READINESS")
+                .or_else(|_| std::env::var("OZMA_P2_WORKER_READINESS")),
         ) else {
             return;
         };
@@ -2482,7 +2628,7 @@ mod tests {
             outcome: ReadinessOutcome::Ready,
         };
         backend.worker_env = vec![(
-            "OZMA_P2_WORKER_READINESS".into(),
+            "P2_WORKER_READINESS".into(),
             serde_json::to_string(&readiness).unwrap(),
         )];
         let listener =
@@ -2736,6 +2882,427 @@ mod tests {
         eprintln!(
             "P2 shared fixture: one start effect; owner fenced/released; unsupported={unsupported_paths:?}"
         );
+        drop(control);
+        drop(service);
+        let reopened = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        assert!(matches!(
+            reopened.lifecycle(&dispatch_id).unwrap().phase,
+            crate::capability_dispatch::DispatchPhase::Revoked { .. }
+        ));
+        drop(reopened);
+        worker_shutdown.store(true, Ordering::Release);
+        worker_server.join().unwrap().unwrap();
+        fs::remove_dir_all(fixtures.directory).unwrap();
+    }
+
+    #[test]
+    fn p2_shared_fixture_runs_with_native_process_and_authenticated_worker_channel() {
+        use crate::capability_dispatch::{
+            QualifiedRef, ReadinessOutcome, SdkLeaseScopeKind, SdkServiceDispatchLease,
+        };
+        use crate::capability_launch::CapabilityLaunchRegistry;
+        use crate::capability_worker_channel::NativeProcessWorkerPeerPolicy;
+        use crate::capability_worker_control::{
+            CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
+            CapabilityWorkerControl, VerifiedWorkloadAuthority,
+        };
+        use crate::native_process::{ArtifactRegistry, NativeProcessBackend, RegisteredArtifact};
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/capability-worker-lifecycle-v1.json"
+        ))
+        .unwrap();
+        let grant_set = |field: &str| -> BTreeSet<String> {
+            fixture["authorization"][field]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap().to_owned())
+                .collect()
+        };
+        let controller_grants = grant_set("controllerScopes");
+        let provider_grants = grant_set("providerGrantOperations");
+        assert_eq!(
+            controller_grants
+                .intersection(&provider_grants)
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            grant_set("expectedEffectiveOperations")
+        );
+        let step_request = |name: &str| -> String {
+            fixture["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|step| step["name"] == name)
+                .unwrap_or_else(|| panic!("missing P2 fixture step {name}"))["requestId"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_default()
+        };
+        let fixtures = fixtures();
+        let executable = fixtures.directory.join("p2-native-worker-executable");
+        fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o555)).unwrap();
+        let executable_digest = hex(&Sha256::digest(fs::read(&executable).unwrap()));
+        let workload_id = WorkloadId::parse(
+            fixture["identity"]["ozmaWorkloadId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
+        .unwrap();
+        let dispatch_id = fixture["identity"]["dispatchId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let generation = fixture["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["name"] == "start")
+            .unwrap()["generation"]
+            .as_u64()
+            .unwrap();
+        // A new LocalWorkloadStore has revision zero; this shared fixture's
+        // first prepare commits desired revision one.
+        let readiness = ReadinessEvidence {
+            dispatch_id: dispatch_id.clone(),
+            workload_id: workload_id.as_str().to_owned(),
+            desired_revision: 1,
+            generation,
+            sdk_lease_id: fixture["identity"]["serviceDispatchLease"]["leaseId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            outcome: ReadinessOutcome::Ready,
+        };
+        let mut artifacts = ArtifactRegistry::new(unsafe { libc::geteuid() });
+        artifacts
+            .register(
+                RegisteredArtifact::new(
+                    executable_digest.clone(),
+                    executable,
+                    vec![
+                        "--exact".into(),
+                        "mesh_local_admission::tests::p2_fixture_worker_authenticates_and_reports_ready"
+                            .into(),
+                        "--nocapture".into(),
+                    ],
+                    [("P2_WORKER_READINESS".into(), serde_json::to_string(&readiness).unwrap())]
+                        .into(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut native = NativeProcessBackend::open(
+            fixtures.directory.join("p2-native-process-journal.json"),
+            artifacts,
+        )
+        .unwrap();
+        native.allow_uncontained_launch_for_test();
+        assert_eq!(
+            native
+                .capabilities()
+                .enforcement(crate::workload::WorkloadCapability::ProcessTreeContainment),
+            crate::workload::EnforcementLevel::Unsupported,
+            "this test must not claim hard process-tree containment"
+        );
+        let native = Arc::new(Mutex::new(native));
+        let mut backend = P2NativeProcessBackend {
+            backend: Arc::clone(&native),
+            workload_id: workload_id.clone(),
+            artifact_digest: executable_digest.clone(),
+            starts: 0,
+            fences: 0,
+            live_owners: BTreeSet::new(),
+            max_live_owners: 0,
+            resource_lease_id: None,
+        };
+        let membership = workload_credential(&fixtures);
+        let mut trusted = context(fixtures.identity.clone());
+        trusted.request_id = step_request("admit_once");
+        trusted.workload_digest = executable_digest.clone();
+        // Executable verification and the native spawn take longer than the
+        // compact fake-backend fixture's 100 ms admission lease.
+        trusted.ttl_ms = 30_000;
+        let time = admission_time(fixtures.now, 1_800_000_100_000);
+        let authority = VerifiedWorkloadAuthority {
+            credential: &membership,
+            trusted: &trusted,
+            time,
+        };
+        let socket_path = fixtures.directory.join("p2-native-worker.sock");
+        let launch_handles = Arc::new(Mutex::new(
+            CapabilityLaunchRegistry::new(socket_path.to_string_lossy().into_owned()).unwrap(),
+        ));
+        let dispatch_path = fixtures.directory.join("p2-native-dispatch.json");
+        let mut control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        let mut service = build_workload_service(&fixtures, false);
+        let prepared = control
+            .prepare(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityPrepareRequest {
+                    dispatch_request_id: "p2-native-prepare-commit".into(),
+                    intent: CapabilityDispatchIntent {
+                        dispatch_id: dispatch_id.clone(),
+                        manifest_digest: fixture["identity"]["manifestDigest"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                        template_id: fixture["identity"]["templateId"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                        principal: serde_json::from_value::<QualifiedRef>(
+                            fixture["identity"]["principal"].clone(),
+                        )
+                        .unwrap(),
+                        instance: serde_json::from_value::<QualifiedRef>(
+                            fixture["identity"]["instance"].clone(),
+                        )
+                        .unwrap(),
+                        session: serde_json::from_value::<QualifiedRef>(
+                            fixture["identity"]["session"].clone(),
+                        )
+                        .unwrap(),
+                        sdk_lease: SdkServiceDispatchLease {
+                            lease_id: readiness.sdk_lease_id.clone(),
+                            scope_kind: SdkLeaseScopeKind::Session,
+                            scope: serde_json::from_value::<QualifiedRef>(
+                                fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
+                            )
+                            .unwrap(),
+                        },
+                    },
+                    workload: MeshWorkloadSubmit {
+                        selected_node_id: "node-local".into(),
+                        request_id: "workload-submit-1".into(),
+                        expected_store_revision: 0,
+                        workload_id: workload_id.clone(),
+                        backend: crate::workload::BackendKind::NativeProcess,
+                        artifact_digest: executable_digest,
+                    },
+                },
+            )
+            .unwrap();
+        let revision = prepared.workload.desired_revision.unwrap();
+        let resource_lease_id = prepared.workload.lease_id.clone();
+        assert_eq!(revision, readiness.desired_revision);
+        assert!(backend.live_owners.is_empty(), "prepare must not spawn");
+        assert_eq!(backend.starts, 0);
+
+        let listener =
+            crate::broker_listener::BrokerListener::bind(&socket_path, Duration::from_secs(2))
+                .unwrap();
+        let worker_shutdown = Arc::new(AtomicBool::new(false));
+        let worker_server_shutdown = Arc::clone(&worker_shutdown);
+        let worker_registry = Arc::clone(&launch_handles);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (control_closed_tx, control_closed_rx) = mpsc::channel();
+        let worker_handler = Arc::new(P2WorkerReadinessHandler {
+            expected: readiness.clone(),
+            dispatch_path: dispatch_path.clone(),
+            request_id: step_request("readiness"),
+            control_closed_rx: Mutex::new(control_closed_rx),
+            ready_tx,
+        });
+        let policy_backend = Arc::clone(&native);
+        let worker_server = std::thread::spawn(move || {
+            listener.run_capability_workers(
+                worker_server_shutdown,
+                worker_registry,
+                Arc::new(move || NativeProcessWorkerPeerPolicy::new(Arc::clone(&policy_backend))),
+                worker_handler,
+                Duration::from_secs(2),
+                2,
+            )
+        });
+
+        let secret = control
+            .issue_launch_secret(
+                &mut launch_handles.lock().unwrap(),
+                &dispatch_id,
+                generation,
+            )
+            .unwrap();
+        control
+            .start_with_launch_registry(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityStartRequest {
+                    request_id: step_request("start"),
+                    dispatch_id: dispatch_id.clone(),
+                    expected_revision: revision,
+                    generation,
+                    launch_secret: Some(secret),
+                },
+                &mut launch_handles.lock().unwrap(),
+            )
+            .unwrap();
+        control
+            .start_with_launch_registry(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityStartRequest {
+                    request_id: step_request("start_exact_retry"),
+                    dispatch_id: dispatch_id.clone(),
+                    expected_revision: revision,
+                    generation,
+                    launch_secret: None,
+                },
+                &mut launch_handles.lock().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            backend.starts, 1,
+            "exact start retry must not add an effect"
+        );
+        assert_eq!(backend.live_owners.len(), 1);
+        assert_eq!(backend.max_live_owners, 1);
+        let mut competing_lease = service
+            .admission
+            .coordinator
+            .lease(&resource_lease_id)
+            .unwrap()
+            .clone();
+        competing_lease.lease_id = "lease-p2-competing-owner".into();
+        assert!(backend.start(&competing_lease).is_err());
+        assert_eq!(backend.starts, 1, "a different lease cannot add an owner");
+        assert_eq!(backend.live_owners.len(), 1);
+        assert_eq!(backend.max_live_owners, 1);
+
+        drop(control);
+        control_closed_tx.send(()).unwrap();
+        let authenticated_readiness = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(authenticated_readiness.evidence, readiness);
+        assert!(native
+            .lock()
+            .unwrap()
+            .is_live_direct_worker(&workload_id, authenticated_readiness.peer_pid)
+            .unwrap());
+        assert!(!authenticated_readiness.mutation_reply.replayed);
+        drop(service);
+
+        // Model a controller connection/process restart while Ozmad retains
+        // ownership of its live NativeProcessBackend child. A Supervisor
+        // process restart would conservatively lose this child and is outside
+        // this test's readmission claim.
+        let mut service = build_workload_service(&fixtures, false);
+        let mut control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        let exact_retry = control
+            .record_readiness(&step_request("readiness_exact_retry"), readiness.clone())
+            .unwrap();
+        assert!(exact_retry.replayed);
+        let observation = control.observe(&service, &dispatch_id).unwrap();
+        assert_eq!(
+            observation.lifecycle.readiness.unwrap().outcome,
+            ReadinessOutcome::Ready
+        );
+        assert_eq!(
+            observation.process.unwrap().phase,
+            crate::workload::ObservedPhase::Running
+        );
+        let readmit = control.start_with_launch_registry(
+            &mut service,
+            &mut backend,
+            &authority,
+            CapabilityStartRequest {
+                request_id: "p2-native-readmit-unsupported".into(),
+                dispatch_id: dispatch_id.clone(),
+                expected_revision: revision,
+                generation,
+                launch_secret: None,
+            },
+            &mut launch_handles.lock().unwrap(),
+        );
+        assert!(matches!(
+            readmit,
+            Err(crate::capability_worker_control::CapabilityWorkerControlError::RecoveryRequired)
+        ));
+        assert_eq!(backend.starts, 1);
+        assert_eq!(backend.live_owners.len(), 1);
+
+        service
+            .admission
+            .accept_revocation_snapshot(
+                &PinnedRevocationVerifier::new(fixtures.revocation_key.verifying_key().to_bytes())
+                    .unwrap(),
+                &signed_revocations(
+                    &fixtures.revocation_key,
+                    2,
+                    vec![RevokedIdentity {
+                        node_id: fixtures.identity.node_id.clone(),
+                        public_key_fingerprint: fixtures.identity.public_key_fingerprint.clone(),
+                    }],
+                ),
+                fixtures.now,
+            )
+            .unwrap();
+        let revoked = control
+            .revoke_with_launch_registry(
+                &mut service,
+                &mut backend,
+                &dispatch_id,
+                MeshRevokedWorkloadStop {
+                    identity: fixtures.identity.clone(),
+                    workload_id: workload_id.clone(),
+                    request_id: step_request("revoke"),
+                    expected_workload_revision: revision,
+                    now: fixtures.now,
+                    now_ms: 1_800_000_100_001,
+                },
+                &mut launch_handles.lock().unwrap(),
+            )
+            .unwrap();
+        assert!(revoked.observed_stopped);
+        assert!(backend.live_owners.is_empty());
+        assert_eq!(backend.starts, 1);
+        assert_eq!(backend.fences, 1);
+        assert_eq!(backend.max_live_owners, 1);
+        assert_eq!(launch_handles.lock().unwrap().active_sessions(), 0);
+        assert!(matches!(
+            control.record_readiness("p2-native-late-readiness", readiness),
+            Err(
+                crate::capability_worker_control::CapabilityWorkerControlError::Dispatch(
+                    crate::capability_dispatch::DispatchStoreError::InvalidTransition
+                )
+            )
+        ));
+        assert_eq!(
+            native.lock().unwrap().inspect(&workload_id).unwrap().phase,
+            crate::workload::ObservedPhase::Stopped
+        );
+        let stopped = control
+            .stop_with_launch_registry(
+                &mut service,
+                &mut backend,
+                &authority,
+                &dispatch_id,
+                MeshWorkloadStop {
+                    workload_id: workload_id.clone(),
+                    request_id: step_request("stop"),
+                    expected_workload_revision: revision,
+                    time,
+                },
+                &mut launch_handles.lock().unwrap(),
+            )
+            .unwrap();
+        assert!(stopped.observed_stopped);
+        assert_eq!(backend.fences, 1, "stop after revoke is idempotent");
+        let held = service
+            .admission
+            .coordinator
+            .held_capacity("node-local")
+            .unwrap();
+        assert_eq!(held.cpu_millis, 1000);
+        assert_eq!(held.memory_bytes, 1024);
+        assert_eq!(held.process_count, 10);
+
         drop(control);
         drop(service);
         let reopened = CapabilityWorkerControl::open(&dispatch_path).unwrap();

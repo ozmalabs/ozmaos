@@ -109,10 +109,22 @@ selection has no caller for it and remains open.
 The full local `scripts/check.sh` gate passed on `b9fd397`: selector and
 contract conformance, the full Rust unit suite, workspace Clippy, release and
 musl builds, SQLite provider checks, and feature-gated QEMU helper builds.
-Those helper builds were not guest executions. Hosted runs
-`49551943713` (`26395ac`) and `49552195870` (`b9fd397`) remain in progress;
-their Core QEMU and native Windows jobs are not yet terminal, so this local
-pass does not substitute for them or qualify 2C.
+Those helper builds were not guest executions. Hosted run `49552195870`
+(`b9fd397`) has now completed successfully across all six jobs. Hosted run
+`49551943713` (`26395ac`) still has its Core QEMU job in progress; its passed
+native SCM result is recorded below. Run `49554120123` (`7fced96`) is also
+still in progress: its native Windows SCM lifecycle and report-validation
+steps failed, while the Core QEMU job has not completed. These hosted results
+do not qualify 2C.
+
+The native Windows SCM job from run `49551943713` (`26395ac`) has now
+completed. Its schema-v2 report validates at
+`/tmp/ozmaos-495519-scm/ozmaos-windows-service-scm.json`, SHA-256
+`52a7d6e777b27ab13f6d82bf0501231c0214aa33c348e863491c58ee76113d49`; it
+records 38 cases, 58 stages, `failure=null`, `cleanup=passed`, and
+`qualification=none` on Windows Server 2025 Datacenter build 26100. The Core
+QEMU job for that workflow remains in progress; the overall run is not yet
+complete, and this SCM result is development evidence only.
 
 ### Controller A6 publisher-signing reconciliation (2026-12-15)
 
@@ -705,6 +717,23 @@ Production stale-handle rejection, controller adapter execution,
 provider-grant resolution, and a joined lost-reply/restart transport run remain
 open. The existing launch-registry tests do verify that dispatch revocation
 invalidates consumed sessions and pending handles.
+
+The NativeProcessBackend variant now also passes the shared lifecycle fixture
+with `NativeProcessWorkerPeerPolicy` and the authenticated worker channel. It
+binds readiness to the exact live direct child, performs one start effect,
+rejects a competing resource lease, replays readiness after journal reopen,
+and completes revoke, fence/drain, idempotent stop and cleanup. Its test-only
+uncontained launch keeps process-tree containment explicitly unsupported; the
+reopen retains Ozmad's child handle and does not prove Supervisor restart
+adoption. Provider-grant enforcement and the Kiro controller adapter remain
+open, so joined P2 is still not passed. Details and selector are in
+[`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
+
+The A6 review also confirms that the SDK registry's canonical algorithm ID is
+`ml-dsa-65`, while `ml-dsa-65-v1` is the historical envelope alias mapped to
+suite byte `2`. Preserve existing signed bytes and profile-specific framing;
+the six signing domains remain separate. Shared SDK/OzmaOS positive and
+negative publisher vectors are still needed for interoperability.
 
 Keep both SDK evidence pins unchanged while the schema conflict is reviewed:
 Ozma's `sdk/` gitlink is `549db9beb5949d2d99e502ddca838de88d7c43fd` and

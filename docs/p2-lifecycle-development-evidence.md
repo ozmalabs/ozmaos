@@ -7,6 +7,27 @@ Status: **OzmaOS side partial; joined P2 gate remains open.**
 - OzmaOS test: `cargo test -p ozmad p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup -- --nocapture`
 - Result: passed on the development in-process `CapabilityWorkerControl` composition with synthetic membership/provider authority and a fake backend.
 
+A second selector now exercises the same lifecycle vector through
+`NativeProcessBackend` and the authenticated worker channel:
+`cargo test -p ozmad p2_shared_fixture_runs_with_native_process_and_authenticated_worker_channel -- --nocapture`.
+It registers a read-only copy of the test executable as the workload artifact,
+launches the fixture worker through the native process backend, and uses
+`NativeProcessWorkerPeerPolicy` to authenticate the exact live direct child
+PID. It commits and replays start/readiness, reopens admission/workload and
+dispatch journals while retaining the Ozmad backend's live child, rejects
+same-owner readmission as `RecoveryRequired`, revokes the worker session,
+fences and drains the native child, and verifies stop/cleanup. A competing
+resource lease is denied without increasing the unique start count or maximum
+live owner count.
+
+This native backend test explicitly enables the existing test-only uncontained
+launch bypass. `NativeProcessBackend` reports process-tree containment as
+unsupported in this configuration; the test proves exact direct-child binding
+and best-effort process-group cleanup, not hard containment. The simulated
+restart reopens provider/controller journals while the Ozmad process retains
+its child handle; it does not restart Ozmad or recover/adopt a child after
+Supervisor restart.
+
 The test reads the fixture's qualified identities, dispatch lease, request IDs, grant sets, and lifecycle sequence. It prepares once, starts once, and delivers the one-use launch secret to a test child process. The child authenticates over the Unix worker socket; peer policy binds its kernel PID to the exact child and checks dispatch, generation, workload and SDK lease. The authenticated worker channel supplies readiness. The test discards the committed readiness reply, reopens both provider and dispatch journals, replays readiness exactly, and inspects the recovery marker. Because this provider has no safe same-owner readmission protocol, the test records that path as unsupported and reconciles by trusted revocation and fence/drain. It then calls stop idempotently and checks cleanup.
 
 Verified in this development test:
@@ -19,10 +40,16 @@ Verified in this development test:
 - late readiness evidence is rejected after revocation; and
 - stop after revocation is idempotent and does not fence twice.
 
+The NativeProcessBackend variant independently reads the vector's controller
+and provider operation sets and checks that their intersection equals the
+fixture's expected effective set. This is vector consistency evidence only;
+the synthetic grant sets are not resolved or enforced by a signed provider
+grant at the native process effect boundary.
+
 Unsupported or not established:
 
-- controller `NativeProcessBackend` has not run this fixture;
 - no authenticated provider-grant signature or production broker endpoint is exercised (the worker socket is test-only);
 - same-owner process readmission remains unsupported: after journal reopen, the persisted dispatch/workload tuple and process observation cannot restore the volatile authenticated worker session; the fixture now asserts that the exact dispatch/revision/generation start attempt returns `RecoveryRequired` without a second start or owner;
-- controller adapter and production O1 workload backend are not composed, so this does not establish the joined P2 gate; and
+- controller adapter and production O1 workload backend are not composed, so this does not establish the joined P2 gate;
+- Ozmad Supervisor restart/readmission is not covered by the NativeProcessBackend integration; and
 - the fixture is a development candidate, not an SDK wire contract. A44 identity and provider-grant proposals remain pending joint review.

@@ -195,6 +195,13 @@ impl NativeProcessBackend {
         Self::open_with_stop_grace(journal_path, registry, DEFAULT_STOP_GRACE)
     }
 
+    /// Allow uncontained process-group launches in narrowly scoped tests.
+    /// This does not alter the backend's advertised enforcement capabilities.
+    #[cfg(test)]
+    pub(crate) fn allow_uncontained_launch_for_test(&mut self) {
+        self.allow_uncontained_test_launch = true;
+    }
+
     fn open_with_stop_grace(
         journal_path: impl Into<PathBuf>,
         registry: ArtifactRegistry,
