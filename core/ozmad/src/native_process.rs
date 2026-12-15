@@ -294,6 +294,25 @@ impl NativeProcessBackend {
         Ok(backend)
     }
 
+    /// Confirm that `pid` is the still-running direct child retained for this
+    /// workload. Keeping the Child unreaped prevents PID reuse from satisfying
+    /// the check after the process exits. This is suitable for binding a
+    /// worker hello to the exact process Ozmad started; it intentionally does
+    /// not authorize descendants in the same process group or cgroup.
+    pub fn is_live_direct_worker(
+        &mut self,
+        id: &WorkloadId,
+        pid: u32,
+    ) -> Result<bool, WorkloadError> {
+        let Some(active) = self.active.get_mut(id) else {
+            return Ok(false);
+        };
+        if active.child.id() != pid {
+            return Ok(false);
+        }
+        Ok(active.child.try_wait()?.is_none())
+    }
+
     fn persist(&self) -> Result<(), WorkloadError> {
         let persisted = PersistedJournal {
             format: JOURNAL_FORMAT,
@@ -1616,6 +1635,13 @@ exec /bin/sleep "$@" 2>> "$log"
             )
             .unwrap();
         backend.apply(&running).unwrap();
+        let launched_pid = backend.active.get(&running.id).unwrap().child.id();
+        assert!(backend
+            .is_live_direct_worker(&running.id, launched_pid)
+            .unwrap());
+        assert!(!backend
+            .is_live_direct_worker(&running.id, launched_pid.saturating_add(1))
+            .unwrap());
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while !diagnostics.exists() && Instant::now() < deadline {
@@ -1630,6 +1656,9 @@ exec /bin/sleep "$@" 2>> "$log"
         backend
             .apply(&desired(&digest, DesiredPhase::Stopped, 2))
             .unwrap();
+        assert!(!backend
+            .is_live_direct_worker(&running.id, launched_pid)
+            .unwrap());
     }
 
     #[test]

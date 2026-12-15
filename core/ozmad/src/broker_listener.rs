@@ -210,17 +210,13 @@ impl BrokerListener {
                         .name("ozmad-capability-worker".into())
                         .spawn(move || {
                             let mut policy = worker_policy_factory();
-                            let session = {
-                                let mut registry = worker_registry
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                crate::capability_worker_channel::serve_worker_hello(
+                            let session =
+                                crate::capability_worker_channel::serve_worker_hello_shared(
                                     &mut stream,
                                     handshake_timeout,
-                                    &mut registry,
+                                    &worker_registry,
                                     &mut policy,
-                                )
-                            };
+                                );
                             if let Ok(session) = session {
                                 let guard =
                                     crate::capability_worker_channel::WorkerSessionGuard::new(

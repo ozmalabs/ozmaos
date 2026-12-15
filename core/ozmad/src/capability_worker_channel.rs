@@ -7,7 +7,8 @@
 
 use crate::broker::{self, PeerCredentials};
 use crate::capability_launch::{
-    CapabilityLaunchRegistry, CapabilityWorkerPeerPolicy, CapabilityWorkerSession,
+    CapabilityLaunchBinding, CapabilityLaunchRegistry, CapabilityWorkerPeerPolicy,
+    CapabilityWorkerSession,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::io;
@@ -36,6 +37,37 @@ pub trait CapabilityWorkerChannelHandler: Send + Sync + 'static {
         registry: Arc<Mutex<CapabilityLaunchRegistry>>,
         shutdown: Arc<std::sync::atomic::AtomicBool>,
     );
+}
+
+/// Peer policy for the development NativeProcessBackend. It accepts only the
+/// exact live direct child named by the trusted launch binding, not a sibling
+/// process sharing the Supervisor's UID or a descendant that inherited data.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub struct NativeProcessWorkerPeerPolicy {
+    backend: Arc<Mutex<crate::native_process::NativeProcessBackend>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl NativeProcessWorkerPeerPolicy {
+    pub fn new(backend: Arc<Mutex<crate::native_process::NativeProcessBackend>>) -> Self {
+        Self { backend }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl CapabilityWorkerPeerPolicy for NativeProcessWorkerPeerPolicy {
+    fn authorize_peer(&mut self, peer: PeerCredentials, binding: &CapabilityLaunchBinding) -> bool {
+        let Ok(workload_id) = crate::workload::WorkloadId::parse(binding.workload_id.clone())
+        else {
+            return false;
+        };
+        let Ok(mut backend) = self.backend.lock() else {
+            return false;
+        };
+        backend
+            .is_live_direct_worker(&workload_id, peer.pid)
+            .unwrap_or(false)
+    }
 }
 
 /// Closes the registry session on every worker-task exit, including unwind.
@@ -148,6 +180,67 @@ pub fn serve_worker_hello<P: CapabilityWorkerPeerPolicy>(
     if let Err(error) = write_result {
         if let Some(session) = session.as_ref() {
             registry.close_session(session);
+        }
+        return Err(error);
+    }
+    session.ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "worker rejected"))
+}
+
+/// Shared-registry variant used by the concurrent listener. The registry is
+/// locked only to snapshot and then consume the trusted binding; peer policy
+/// runs between those locks so it may inspect the workload backend without
+/// creating a registry/backend lock inversion. Consumption rechecks the exact
+/// binding, so a concurrent revoke or competing hello fails closed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn serve_worker_hello_shared<P: CapabilityWorkerPeerPolicy>(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    registry: &Arc<Mutex<CapabilityLaunchRegistry>>,
+    policy: &mut P,
+) -> io::Result<CapabilityWorkerSession> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "timeout must be positive",
+        ));
+    }
+    let peer = broker::peer_credentials(stream.as_raw_fd())?;
+    let hello: CapabilityWorkerHello =
+        broker::read_sensitive_json_frame_until(stream, deadline, MAX_HANDSHAKE_FRAME_BYTES - 4)?;
+    let binding = if hello.schema_version == CAPABILITY_WORKER_HANDSHAKE_VERSION {
+        registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .binding_for_handle(hello.launch_handle.as_str())
+            .ok()
+    } else {
+        None
+    };
+    let session = binding.and_then(|binding| {
+        if !policy.authorize_peer(peer, &binding) {
+            return None;
+        }
+        registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .consume_authenticated_handle(hello.launch_handle.as_str(), peer, &binding)
+            .ok()
+    });
+    let response = CapabilityWorkerHelloResponse {
+        schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
+        accepted: session.is_some(),
+    };
+    if let Err(error) =
+        broker::write_json_frame_until(stream, &response, deadline, MAX_HANDSHAKE_FRAME_BYTES - 4)
+    {
+        if let Some(session) = session.as_ref() {
+            registry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .close_session(session);
         }
         return Err(error);
     }

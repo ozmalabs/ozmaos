@@ -280,13 +280,18 @@ accepted worker channels with a hard active-task bound, closes the session on
 every task exit, interrupts streams and joins tasks on shutdown. Its focused
 listener integration test passes and confirms disconnect cleanup. The listener
 is still gated to tests/QEMU and is not installed in production `main`; the O1
-control protocol is not composed with it. Test peer policies check current
-credentials, but no production launch policy binds a handle to the recorded
-worker PID/start time or cgroup. The shared P2 fixture still uses a fake
-backend and does not prove a controller-to-Ozmad round trip, readiness,
-same-owner re-adoption, or authenticated handle delivery. The concrete O1
-ownership remains Kiro for the `WorkloadBackend` adapter and OzmaOS for this
-provider API and joined P2 run.
+control protocol is not composed with it. `NativeProcessWorkerPeerPolicy` now
+checks the kernel peer PID against the exact live direct child retained by
+`NativeProcessBackend`, rejecting same-UID siblings and a PID after the child
+has been reaped. The shared-registry hello path runs that backend check between
+registry locks and rechecks the binding when consuming the handle, avoiding a
+backend/registry lock-order race. This policy is development plumbing: no
+production composition binds a trusted dispatch resolver to the launched
+backend, and no cgroup identity check is wired. The shared P2 fixture still
+uses a fake backend and does not prove a controller-to-Ozmad round trip,
+readiness, same-owner re-adoption, or authenticated handle delivery. The
+concrete O1 ownership remains Kiro for the `WorkloadBackend` adapter and
+OzmaOS for this provider API and joined P2 run.
 
 ### Joint A4/A6 review response (2026-12-15)
 

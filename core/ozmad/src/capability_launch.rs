@@ -196,20 +196,39 @@ impl CapabilityLaunchRegistry {
         peer: PeerCredentials,
         policy: &mut impl CapabilityWorkerPeerPolicy,
     ) -> Result<CapabilityWorkerSession, CapabilityLaunchError> {
-        if token.len() != HANDLE_HEX_BYTES || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(CapabilityLaunchError::InvalidHandle);
+        let binding = self.binding_for_handle(token)?;
+        if !policy.authorize_peer(peer, &binding) {
+            return Err(CapabilityLaunchError::PeerDenied);
         }
-        if self.sessions.len() >= MAX_LIVE_SESSIONS {
-            return Err(CapabilityLaunchError::Full);
-        }
-        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        self.consume_authenticated_handle(token, peer, &binding)
+    }
+
+    pub(crate) fn binding_for_handle(
+        &self,
+        token: &str,
+    ) -> Result<CapabilityLaunchBinding, CapabilityLaunchError> {
+        let digest = handle_digest(token)?;
+        self.handles
+            .get(&digest)
+            .cloned()
+            .ok_or(CapabilityLaunchError::InvalidHandle)
+    }
+
+    pub(crate) fn consume_authenticated_handle(
+        &mut self,
+        token: &str,
+        peer: PeerCredentials,
+        expected_binding: &CapabilityLaunchBinding,
+    ) -> Result<CapabilityWorkerSession, CapabilityLaunchError> {
+        let digest = handle_digest(token)?;
         let binding = self
             .handles
             .get(&digest)
             .cloned()
+            .filter(|binding| binding == expected_binding)
             .ok_or(CapabilityLaunchError::InvalidHandle)?;
-        if !policy.authorize_peer(peer, &binding) {
-            return Err(CapabilityLaunchError::PeerDenied);
+        if self.sessions.len() >= MAX_LIVE_SESSIONS {
+            return Err(CapabilityLaunchError::Full);
         }
         let session_key: [u8; 32] = Sha256::digest(random_handle()?.as_bytes()).into();
         if self.sessions.contains_key(&session_key) {
@@ -331,6 +350,13 @@ fn random_handle() -> Result<Zeroizing<String>, CapabilityLaunchError> {
     }
     random.zeroize();
     Ok(encoded)
+}
+
+fn handle_digest(token: &str) -> Result<[u8; 32], CapabilityLaunchError> {
+    if token.len() != HANDLE_HEX_BYTES || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(CapabilityLaunchError::InvalidHandle);
+    }
+    Ok(Sha256::digest(token.as_bytes()).into())
 }
 
 fn valid_id(value: &str) -> bool {
