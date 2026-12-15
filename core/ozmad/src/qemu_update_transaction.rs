@@ -31,8 +31,9 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 #[serde(deny_unknown_fields)]
 struct Config {
     format: u32,
-    #[serde(default)]
-    signature_algorithm: Option<String>,
+    /// Every enabled root policy must name its accepted generation profile.
+    /// Missing values must not silently downgrade a future PQC policy.
+    signature_algorithm: String,
     journal_path: PathBuf,
     report_path: PathBuf,
     expected_active_generation: String,
@@ -69,13 +70,13 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
         .map_err(|_| invalid_data("invalid ML-DSA generation test key"))?;
     let outcome_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &TEST_OUTCOME_SEED)
         .map_err(|_| invalid_data("invalid ML-DSA outcome test key"))?;
-    let trust = match config.signature_algorithm.as_deref() {
-        None | Some("ed25519-v1") => UpdateTrust::ed25519(key.verifying_key().to_bytes()),
-        Some("ml-dsa-65-v1") => UpdateTrust::with_outcome_signer(
+    let trust = match config.signature_algorithm.as_str() {
+        "ed25519-v1" => UpdateTrust::ed25519(key.verifying_key().to_bytes()),
+        "ml-dsa-65-v1" => UpdateTrust::with_outcome_signer(
             GenerationTrustKey::MlDsa65(generation_key.public_key().as_ref().to_vec()),
             TrialOutcomeTrustKey::MlDsa65(outcome_key.public_key().as_ref().to_vec()),
         ),
-        Some(_) => return Err(invalid_data("unsupported update signature algorithm")),
+        _ => return Err(invalid_data("unsupported update signature algorithm")),
     };
     let mut transaction =
         UpdateTransaction::open_with_trust(&config.journal_path, expected_owner_uid, trust.clone())
@@ -103,7 +104,7 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
                 decision: TrialOutcomeDecision::HealthRejected,
                 signature_hex: String::new(),
             };
-            if config.signature_algorithm.as_deref() == Some("ml-dsa-65-v1") {
+            if config.signature_algorithm == "ml-dsa-65-v1" {
                 outcome
                     .sign_with_ml_dsa_seed(&TEST_OUTCOME_SEED)
                     .map_err(invalid_data)?;
@@ -135,14 +136,14 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
         .last_trial_outcome()
         .cloned()
         .ok_or_else(|| invalid_data("reopened update journal has no trial outcome"))?;
-    match config.signature_algorithm.as_deref() {
-        Some("ml-dsa-65-v1") => outcome
+    match config.signature_algorithm.as_str() {
+        "ml-dsa-65-v1" => outcome
             .verify_with_ml_dsa_key(outcome_key.public_key().as_ref())
             .map_err(invalid_data)?,
-        None | Some("ed25519-v1") => outcome
+        "ed25519-v1" => outcome
             .verify_with_pinned_key(&key.verifying_key().to_bytes())
             .map_err(invalid_data)?,
-        Some(_) => return Err(invalid_data("unsupported update signature algorithm")),
+        _ => return Err(invalid_data("unsupported update signature algorithm")),
     }
     if outcome.decision != TrialOutcomeDecision::HealthRejected
         || outcome.generation_id != config.expected_trial_generation
@@ -216,7 +217,11 @@ fn read_config(path: &Path, expected_owner_uid: u32) -> io::Result<Config> {
         return Err(invalid_data("update transaction config exceeds size bound"));
     }
     let config: Config = serde_json::from_slice(&bytes).map_err(invalid_data)?;
-    if config.format != 1
+    if config.format != 2
+        || !matches!(
+            config.signature_algorithm.as_str(),
+            "ed25519-v1" | "ml-dsa-65-v1"
+        )
         || config.journal_path.as_os_str().is_empty()
         || config.report_path.as_os_str().is_empty()
         || config.expected_active_generation.is_empty()
@@ -273,4 +278,48 @@ fn publish_report(path: &Path, owner_uid: u32, bytes: &[u8]) -> io::Result<()> {
 
 fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_policy(contents: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "ozma-update-policy-{}-{}",
+            unsafe { libc::geteuid() },
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = root.join("policy.json");
+        fs::write(&path, contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        (root, path)
+    }
+
+    #[test]
+    fn root_policy_requires_explicit_supported_algorithm_profile() {
+        let owner_uid = unsafe { libc::geteuid() };
+        for contents in [
+            r#"{"format":2,"journal_path":"journal","report_path":"report","expected_active_generation":"a","expected_trial_generation":"b","boot_attempt_id":"attempt"}"#,
+            r#"{"format":2,"signature_algorithm":"future-v1","journal_path":"journal","report_path":"report","expected_active_generation":"a","expected_trial_generation":"b","boot_attempt_id":"attempt"}"#,
+            r#"{"format":1,"signature_algorithm":"ed25519-v1","journal_path":"journal","report_path":"report","expected_active_generation":"a","expected_trial_generation":"b","boot_attempt_id":"attempt"}"#,
+        ] {
+            let (root, path) = write_policy(contents);
+            assert!(read_config(&path, owner_uid).is_err());
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        let (root, path) = write_policy(
+            r#"{"format":2,"signature_algorithm":"ml-dsa-65-v1","journal_path":"journal","report_path":"report","expected_active_generation":"a","expected_trial_generation":"b","boot_attempt_id":"attempt"}"#,
+        );
+        assert_eq!(
+            read_config(&path, owner_uid).unwrap().signature_algorithm,
+            "ml-dsa-65-v1"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

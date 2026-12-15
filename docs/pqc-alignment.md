@@ -47,6 +47,13 @@ health authority. The bootcount QEMU selector remains Ed25519 by default;
 normal production boot selection and slot-staging integration are not yet
 PQC-required.
 
+The qemu-smoke update policy now requires format 2 and an explicit
+`signature_algorithm` (`ed25519-v1` or `ml-dsa-65-v1`). Missing or unknown
+algorithms and the old format are rejected instead of silently selecting the
+Ed25519 compatibility profile. The fixture names `ml-dsa-65-v1`; the focused
+root-policy test passed. This closes downgrade ambiguity in that development
+fixture only; its deterministic test keys are not a production trust source.
+
 The 3A bootcount QEMU runner now takes an explicit
 `OZMA_BOOTCOUNT_GENERATION_ALGORITHM` policy (`ed25519-v1` or
 `ml-dsa-65-v1`), defaults explicitly to the legacy profile, and applies the

@@ -2196,57 +2196,25 @@ mod tests {
             registry: Arc<Mutex<CapabilityLaunchRegistry>>,
             shutdown: Arc<AtomicBool>,
         ) {
-            let Ok(peer) = capability_worker_channel::require_active_worker_session(
+            let Ok((peer, evidence)) = capability_worker_channel::receive_bound_readiness(
                 stream,
-                &registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                Duration::from_secs(2),
+                &registry,
                 session,
+                self.expected.desired_revision,
             ) else {
                 return;
             };
-            let mut prefix = [0; 4];
-            if stream.read_exact(&mut prefix).is_err() {
+            if evidence != self.expected {
                 return;
             }
-            let length = u32::from_be_bytes(prefix) as usize;
-            if length == 0 || length > 4096 {
-                return;
-            }
-            let mut body = vec![0; length];
-            if stream.read_exact(&mut body).is_err() {
-                return;
-            }
-            let Ok(evidence) = serde_json::from_slice::<ReadinessEvidence>(&body) else {
-                return;
-            };
-            let binding = session.binding();
-            if evidence != self.expected
-                || binding.dispatch_id != evidence.dispatch_id
-                || binding.generation != evidence.generation
-                || binding.workload_id != evidence.workload_id
-                || binding.sdk_lease_id != evidence.sdk_lease_id
-            {
-                return;
-            }
-            let Ok(accepted) = capability_worker_channel::with_authenticated_worker_effect(
-                stream,
-                &mut registry
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-                session,
-                |current| current == binding,
-            ) else {
-                return;
-            };
-            if !accepted
-                || self
-                    .ready_tx
-                    .send(P2WorkerReadiness {
-                        peer_pid: peer.pid,
-                        evidence,
-                    })
-                    .is_err()
+            if self
+                .ready_tx
+                .send(P2WorkerReadiness {
+                    peer_pid: peer.pid,
+                    evidence,
+                })
+                .is_err()
             {
                 return;
             }

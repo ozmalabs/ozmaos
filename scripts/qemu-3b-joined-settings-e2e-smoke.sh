@@ -128,7 +128,7 @@ cat > "$OUT/settings-continuity-policy-disabled.json" <<'POLICY'
 POLICY
 chmod 0600 "$OUT/settings-continuity-policy-disabled.json"
 cat > "$OUT/3b-update-transaction.json" <<'UPDATE_CONFIG'
-{"format":1,"signature_algorithm":"ml-dsa-65-v1","journal_path":"/state/update-journal.json","report_path":"/run/ozma/update-transaction-outcome.json","expected_active_generation":"active-A","expected_trial_generation":"trial-B","boot_attempt_id":"qemu-3b-fallback-A-after-B"}
+{"format":2,"signature_algorithm":"ml-dsa-65-v1","journal_path":"/state/update-journal.json","report_path":"/run/ozma/update-transaction-outcome.json","expected_active_generation":"active-A","expected_trial_generation":"trial-B","boot_attempt_id":"qemu-3b-fallback-A-after-B"}
 UPDATE_CONFIG
 chmod 0600 "$OUT/3b-update-transaction.json"
 
@@ -163,7 +163,7 @@ GROUP
 import json, pathlib, sys
 out, public_key, envelope_path, phase = sys.argv[1:]
 update_policy = json.loads(pathlib.Path(out).with_name("3b-update-transaction.json").read_text())
-update_algorithm = update_policy.get("signature_algorithm", "ed25519-v1")
+update_algorithm = update_policy["signature_algorithm"]
 envelope = json.loads(pathlib.Path(envelope_path).read_text())
 scenario = {
     "trial-write": "trial",

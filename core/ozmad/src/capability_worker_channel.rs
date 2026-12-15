@@ -6,6 +6,7 @@
 //! the same open socket and is invalidated on fence or dispatch revocation.
 
 use crate::broker::{self, PeerCredentials};
+use crate::capability_dispatch::ReadinessEvidence;
 use crate::capability_launch::{
     CapabilityLaunchBinding, CapabilityLaunchRegistry, CapabilityWorkerPeerPolicy,
     CapabilityWorkerSession,
@@ -24,6 +25,7 @@ use zeroize::Zeroizing;
 
 pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 1;
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
+const MAX_READINESS_FRAME_BYTES: usize = 4096;
 
 /// One independently served authenticated worker channel. Implementations
 /// must check `require_active_worker_session` before reads and hold the registry
@@ -283,6 +285,79 @@ pub fn with_authenticated_worker_effect<T>(
         .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "worker session revoked"))
 }
 
+/// Receive one bounded readiness assertion from an authenticated worker and
+/// bind it to that worker's live launch session. The session is checked both
+/// before reading and after the frame arrives, so a revoke during a slow read
+/// cannot authorize stale readiness. The caller must still persist the
+/// evidence through the dispatch lifecycle store and supply the desired
+/// revision resolved from trusted dispatch state, never from the worker frame.
+/// The store rejects terminal or mismatched generations.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn receive_bound_readiness(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    registry: &Arc<Mutex<CapabilityLaunchRegistry>>,
+    session: &CapabilityWorkerSession,
+    expected_desired_revision: u64,
+) -> io::Result<(PeerCredentials, ReadinessEvidence)> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "timeout must be positive",
+        ));
+    }
+
+    let peer = require_active_worker_session(
+        stream,
+        &registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        session,
+    )?;
+    let evidence: ReadinessEvidence =
+        broker::read_json_frame_until(stream, deadline, MAX_READINESS_FRAME_BYTES - 4).map_err(
+            |error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::new(io::ErrorKind::TimedOut, "readiness frame deadline elapsed")
+                } else {
+                    error
+                }
+            },
+        )?;
+    let expected_binding = session.binding();
+    if evidence.dispatch_id != expected_binding.dispatch_id
+        || evidence.generation != expected_binding.generation
+        || evidence.workload_id != expected_binding.workload_id
+        || evidence.sdk_lease_id != expected_binding.sdk_lease_id
+        || expected_desired_revision == 0
+        || evidence.desired_revision != expected_desired_revision
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "readiness does not match the authenticated worker",
+        ));
+    }
+
+    let still_bound = with_authenticated_worker_effect(
+        stream,
+        &mut registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        session,
+        |current| current == expected_binding,
+    )?;
+    if !still_bound {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "worker binding changed during readiness report",
+        ));
+    }
+    Ok((peer, evidence))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +394,14 @@ mod tests {
             launch_handle: SecretLaunchHandle(Zeroizing::new(handle.into())),
         })
         .unwrap();
+        stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&body).unwrap();
+    }
+
+    fn write_json_frame<T: Serialize>(stream: &mut UnixStream, value: &T) {
+        let body = serde_json::to_vec(value).unwrap();
         stream
             .write_all(&(body.len() as u32).to_be_bytes())
             .unwrap();
@@ -403,6 +486,76 @@ mod tests {
             with_authenticated_worker_effect(&server, &mut registry, &session, |_| true).is_err()
         );
         assert_eq!(registry.active_sessions(), 0);
+    }
+
+    #[test]
+    fn readiness_receive_is_bounded_and_matches_live_worker_binding() {
+        let binding = CapabilityLaunchBinding {
+            dispatch_id: "dispatch-worker".into(),
+            generation: 5,
+            workload_id: "workload-worker".into(),
+            sdk_lease_id: "sdk-worker".into(),
+            resource_lease_id: "resource-worker".into(),
+            resource_fencing_epoch: 17,
+        };
+        let mut registry = CapabilityLaunchRegistry::new("/run/ozmad/worker.sock".into()).unwrap();
+        let secret = registry.mint(binding.clone()).unwrap();
+        let handle = launch_handle(&secret);
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        write_hello(&mut client, &handle);
+        let session = serve_worker_hello(
+            &mut server,
+            Duration::from_secs(1),
+            &mut registry,
+            &mut CurrentUidPolicy,
+        )
+        .unwrap();
+        assert!(read_response(&mut client).accepted);
+        let registry = Arc::new(Mutex::new(registry));
+
+        let timeout = receive_bound_readiness(
+            &mut server,
+            Duration::from_millis(25),
+            &registry,
+            &session,
+            9,
+        )
+        .unwrap_err();
+        assert_eq!(timeout.kind(), io::ErrorKind::TimedOut);
+
+        let mut wrong = ReadinessEvidence {
+            dispatch_id: "other-dispatch".into(),
+            workload_id: binding.workload_id.clone(),
+            desired_revision: 9,
+            generation: binding.generation,
+            sdk_lease_id: binding.sdk_lease_id.clone(),
+            outcome: crate::capability_dispatch::ReadinessOutcome::Ready,
+        };
+        write_json_frame(&mut client, &wrong);
+        assert_eq!(
+            receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9,)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        wrong.dispatch_id = binding.dispatch_id.clone();
+        wrong.desired_revision = 8;
+        write_json_frame(&mut client, &wrong);
+        assert_eq!(
+            receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9,)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        wrong.desired_revision = 9;
+        write_json_frame(&mut client, &wrong);
+        let (peer, evidence) =
+            receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9)
+                .unwrap();
+        assert_eq!(peer.uid, unsafe { libc::geteuid() });
+        assert_eq!(evidence, wrong);
     }
 
     #[test]
