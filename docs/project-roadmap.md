@@ -591,6 +591,10 @@ with the bounded worker-channel listener and remains plumbing, not an
 O1 identity policy: no trusted controller binding, typed operation payloads,
 durable receipt integration, verified artifact/grant resolver, lifecycle
 handler composition, dedicated production socket, or joined P2 result exists.
+The control operation enum no longer accepts `readiness`: only the separate
+authenticated worker channel can submit readiness evidence, so the controller
+cannot assert that its workload became ready. A negative protocol test checks
+that such a controller request is rejected. The other O1 protocol gaps remain.
 Handlers must reject untrusted claims and resolve authority out of band. Keep
 production fail-closed and do not silently bump the global frame version. The
 pending provider-grant draft is not yet sufficient effect authority because

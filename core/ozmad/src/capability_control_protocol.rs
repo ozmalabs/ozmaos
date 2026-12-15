@@ -26,7 +26,6 @@ pub enum CapabilityControlOperation {
     Prepare,
     Start,
     Observe,
-    Readiness,
     Stop,
     Cancel,
     Reconcile,
@@ -44,7 +43,8 @@ pub struct CapabilityDispatchTarget {
 
 /// Request profile for the dedicated O1 endpoint. Unknown request payload
 /// fields (including authority, grant, and launch-handle claims) are rejected.
-/// Launch secrets must use a separate trusted delivery channel.
+/// Launch secrets and readiness evidence must use their separate authenticated
+/// worker channel; a controller must not assert worker readiness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityControlRequest {
@@ -222,6 +222,9 @@ mod tests {
 
         let unknown = r#"{"schema_version":1,"request_id":"r1","operation":"start","payload":{"dispatch_id":"d1","authority":"claimed"}}"#;
         assert!(serde_json::from_str::<CapabilityControlRequest>(unknown).is_err());
+
+        let claimed_readiness = r#"{"schema_version":1,"request_id":"r1","operation":"readiness","payload":{"dispatch_id":"d1"}}"#;
+        assert!(serde_json::from_str::<CapabilityControlRequest>(claimed_readiness).is_err());
     }
 
     #[test]
