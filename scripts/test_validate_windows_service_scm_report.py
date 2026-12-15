@@ -402,14 +402,14 @@ _create_request_id = hashlib.sha256(json.dumps(["ozma_fs_put", _create_payload],
 _create_payload_hash = hashlib.sha256(json.dumps(_create_payload, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 _create_before = {
     "owner": FILE_ENTRY_OWNER, "item": _create_item, "integrity_check": "ok", "foreign_key_violations": 0,
-    "revision_count": 4, "revision_rows_sha256": "1" * 64, "head_count": 4, "head_rows_sha256": "2" * 64,
+    "revision_count": 4, "max_revision": 9, "revision_rows_sha256": "1" * 64, "head_count": 4, "head_rows_sha256": "2" * 64,
     "receipt_count": 3, "receipt_rows_sha256": "3" * 64, "entry_count": 2, "entry_rows_sha256": "4" * 64,
     "change_count": 2, "change_rows_sha256": "5" * 64, "item_head": None, "request_receipt_present": False,
 }
 _create_committed = {
-    **_create_before, "revision_count": 5, "revision_rows_sha256": "6" * 64, "head_count": 5,
+    **_create_before, "revision_count": 5, "max_revision": 10, "revision_rows_sha256": "6" * 64, "head_count": 5,
     "head_rows_sha256": "7" * 64, "receipt_count": 4, "receipt_rows_sha256": "8" * 64,
-    "item_head": {"revision": 1, "digest": hashlib.sha256(bytes(_create_bytes)).hexdigest(),
+    "item_head": {"revision": 10, "digest": hashlib.sha256(bytes(_create_bytes)).hexdigest(),
                    "payload_sha256": hashlib.sha256(bytes(_create_bytes)).hexdigest(), "payload_bytes": len(_create_bytes)},
     "request_receipt_present": True,
 }
@@ -423,9 +423,9 @@ CASES["ozmafs_item_create_interrupted_write_recovery"] = {
     "state_after_crash": deepcopy(_create_before), "state_before_retry": deepcopy(_create_before),
     "state_after_retry": _create_committed, "state_after_exact_replay": deepcopy(_create_committed),
     "state_after_cleanup": deepcopy(_create_before),
-    "retry": {"request_id": _create_request_id, "outcome": "committed", "revision": 1},
-    "replay": {"request_id": _create_request_id, "outcome": "committed", "revision": 1},
-    "created_item": {"revision": 1, "bytes": _create_bytes},
+    "retry": {"request_id": _create_request_id, "outcome": "committed", "revision": 10},
+    "replay": {"request_id": _create_request_id, "outcome": "committed", "revision": 10},
+    "created_item": {"revision": 10, "bytes": _create_bytes},
 }
 CASES["file_entry_cursor_authorization"] = {
     "status": "passed",

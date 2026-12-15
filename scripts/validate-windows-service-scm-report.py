@@ -792,13 +792,13 @@ def validate_ozmafs_item_create_interrupted_write_recovery(value: Any) -> None:
     )
     require(all(isinstance(state, dict) for state in (before, crashed, before_retry, committed, replayed, cleaned)),
             "must include all database snapshots")
-    required = {"owner", "item", "integrity_check", "foreign_key_violations", "revision_count", "revision_rows_sha256", "head_count", "head_rows_sha256", "receipt_count", "receipt_rows_sha256", "entry_count", "entry_rows_sha256", "change_count", "change_rows_sha256", "item_head", "request_receipt_present"}
+    required = {"owner", "item", "integrity_check", "foreign_key_violations", "revision_count", "max_revision", "revision_rows_sha256", "head_count", "head_rows_sha256", "receipt_count", "receipt_rows_sha256", "entry_count", "entry_rows_sha256", "change_count", "change_rows_sha256", "item_head", "request_receipt_present"}
     for state in (before, crashed, before_retry, committed, replayed):
         require(required <= state.keys() and state["owner"] == owner and state["item"] == item,
                 "database snapshot is incomplete or incorrectly scoped")
         require(state["integrity_check"] == "ok" and state["foreign_key_violations"] == 0,
                 "database integrity evidence is invalid")
-        require(all(type(state[key]) is int and state[key] >= 0 for key in ("revision_count", "head_count", "receipt_count", "entry_count", "change_count")),
+        require(all(type(state[key]) is int and state[key] >= 0 for key in ("revision_count", "max_revision", "head_count", "receipt_count", "entry_count", "change_count")),
                 "database counts are invalid")
         require(all(isinstance(state[key], str) and SHA256_RE.fullmatch(state[key]) for key in ("revision_rows_sha256", "head_rows_sha256", "receipt_rows_sha256", "entry_rows_sha256", "change_rows_sha256")),
                 "database row digests are invalid")
@@ -807,6 +807,7 @@ def validate_ozmafs_item_create_interrupted_write_recovery(value: Any) -> None:
             "crash and restart must roll back the entire create transaction")
     require(committed["request_receipt_present"] is True
             and committed["revision_count"] == before["revision_count"] + 1
+            and committed["max_revision"] == before["max_revision"] + 1
             and committed["head_count"] == before["head_count"] + 1
             and committed["receipt_count"] == before["receipt_count"] + 1,
             "exact retry must create one revision, head, and receipt")
@@ -815,7 +816,7 @@ def validate_ozmafs_item_create_interrupted_write_recovery(value: Any) -> None:
     )), "revision, head, and receipt table digests must reflect the new rows")
     require(all(committed[key] == before[key] for key in ("entry_count", "change_count", "entry_rows_sha256", "change_rows_sha256")),
             "item create must not mutate file-entry rows")
-    require(committed["item_head"] == {"revision": 1, "digest": hashlib.sha256(bytes(payload["bytes"])).hexdigest(),
+    require(committed["item_head"] == {"revision": before["max_revision"] + 1, "digest": hashlib.sha256(bytes(payload["bytes"])).hexdigest(),
                                        "payload_sha256": hashlib.sha256(bytes(payload["bytes"])).hexdigest(),
                                        "payload_bytes": len(payload["bytes"])},
             "committed head does not match the created item")
@@ -823,10 +824,10 @@ def validate_ozmafs_item_create_interrupted_write_recovery(value: Any) -> None:
     require(cleaned == before, "temporary created item cleanup must restore the baseline")
     retry, replay = value.get("retry"), value.get("replay")
     require(isinstance(retry, dict) and retry == replay and retry.get("outcome") == "committed"
-            and retry.get("revision") == 1 and retry.get("request_id") == expected_request,
-            "retry response must be stable and identify revision 1")
+            and retry.get("revision") == before["max_revision"] + 1 and retry.get("request_id") == expected_request,
+            "retry response must be stable and identify the new global revision")
     created = value.get("created_item")
-    require(isinstance(created, dict) and created.get("revision") == 1 and created.get("bytes") == payload["bytes"],
+    require(isinstance(created, dict) and created.get("revision") == before["max_revision"] + 1 and created.get("bytes") == payload["bytes"],
             "signed Get must expose the committed created item")
 
 

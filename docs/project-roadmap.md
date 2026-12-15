@@ -4216,6 +4216,12 @@ signed request once, confirms stable replay, then deletes the temporary item
 and receipt and verifies exact baseline restoration. The strict SCM report
 validator requires the new evidence and includes mutation tests. Locally,
 formatting, all 82 report-validator tests, and the Windows GNU SCM harness
-compile pass. Native Windows SCM execution for this change is pending CI; the
-existing content-update interruption remains independently covered. Keep 2C
-`in_progress` and qualification `none` until hosted native evidence is reviewed.
+compile pass. Hosted run `49491207827` reached the new Windows SCM case and
+proved rollback/restart/retry/replay, but the harness failed because it
+assumed a newly created item's global revision was `1`; the actual monotonic
+revision was `10`. The harness and validator now bind the created revision to
+the pre-cut global maximum, and require the full database baseline to be
+restored after scoped cleanup. Native validation of that correction is pending
+the latest hosted run. The existing content-update interruption remains
+independently covered. Keep 2C `in_progress` and qualification `none` until
+hosted native evidence is reviewed.

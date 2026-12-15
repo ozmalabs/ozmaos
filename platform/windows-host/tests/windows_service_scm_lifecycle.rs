@@ -5816,6 +5816,13 @@ fn read_scm_ozmafs_recovery_snapshot(
         )
         .optional()
         .map_err(|error| format!("read target OzmaFS item head: {error}"))?;
+    let max_revision: u64 = connection
+        .query_row(
+            "SELECT COALESCE(MAX(revision),0) FROM revisions",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("read maximum OzmaFS revision: {error}"))?;
     let request_receipt_present: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM receipts WHERE owner=?1 AND request_id=?2)",
@@ -5834,6 +5841,7 @@ fn read_scm_ozmafs_recovery_snapshot(
         "integrity_check":integrity_check,
         "foreign_key_violations":foreign_key_violations,
         "revision_count":revisions.len(),
+        "max_revision":max_revision,
         "revision_rows_sha256":digest(&json!(revisions))?,
         "head_count":heads.len(),
         "head_rows_sha256":digest(&json!(heads))?,
@@ -5955,12 +5963,20 @@ fn exercise_scm_interrupted_item_create(
     expect_request_id(&replay, "ozma_fs_put", &payload)?;
     expect_item_outcome(&replay)?;
     let state_after_replay = read_scm_ozmafs_recovery_snapshot(database, owner, ITEM, &request_id)?;
+    let created_revision = retry["revision"]
+        .as_u64()
+        .ok_or("signed create retry omitted committed revision")?;
+    let expected_created_revision = state_before["max_revision"]
+        .as_u64()
+        .and_then(|revision| revision.checked_add(1))
+        .ok_or("baseline maximum revision cannot be incremented")?;
     let created_item = pipe_request(
         &fixture.pipe_name,
         "ozma_fs_get",
         json!({"item":ITEM,"revision":null}),
     )?;
-    if state_after_retry["item_head"]["revision"] != 1
+    if created_revision != expected_created_revision
+        || state_after_retry["item_head"]["revision"] != created_revision
         || state_after_retry["revision_count"].as_u64()
             != state_before["revision_count"].as_u64().map(|n| n + 1)
         || state_after_retry["head_count"].as_u64()
@@ -5976,7 +5992,7 @@ fn exercise_scm_interrupted_item_create(
             .unwrap_or(false)
         || state_after_replay != state_after_retry
         || retry != replay
-        || created_item["revision"] != 1
+        || created_item["revision"] != created_revision
         || created_item["bytes"] != json!(BYTES)
     {
         return Err(format!("signed create retry/replay was not atomic: before={state_before}; after={state_after_retry}; replay={state_after_replay}; retry={retry}; replay_response={replay}; item={created_item}"));
