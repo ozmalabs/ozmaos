@@ -5167,3 +5167,25 @@ checks pass. These tests protect a fail-closed internal boundary but do not
 verify controller peer identity, controller scope, provider grants, or
 production composition. Production O1 remains uninstalled until those trusted
 inputs are defined and supplied through the single runtime owner.
+
+### A4 candidate qualified identity update (2026-12-16)
+
+The SDK candidate branch `controller-migration/a44-contract` now makes
+`Principal {kind, ref: {mesh, id}}` and qualified session references normative
+in ABI 1.1. Its canonical reference grammar matches OzmaOS's current grammar:
+nonempty ASCII alphanumeric plus `._-`, up to 128 bytes per component. There is
+no fallback that converts identity to unqualified text; ABI 1.0 rejects
+identity-bearing HTTP/RPC requests. Vectors cover qualified identities,
+identical local IDs across different meshes, and malformed/legacy forms. The
+controller-capability conformance suite passes 69/69. Candidate commit
+`5f8423b` is pushed; preserved pins `549db9b` and `cb78be1` remain unchanged.
+
+Provider grants remain blocked pending joint review of issuer/integrity,
+principal/session and dispatch/instance/generation/request/effect binding,
+operation/object names, expiry, revocation linearization and uncertain outcomes.
+The candidate prose says controller scopes alone do not authorize a
+provider-backed effect, and a missing verified grant cannot authorize it.
+`context.provider_grant` is not yet in the schema, so effectful integrations
+remain blocked. The OzmaOS production O1 endpoint stays fail-closed until a
+trusted controller identity and provider-grant verifier can be composed in the
+single runtime owner.
