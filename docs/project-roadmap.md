@@ -178,6 +178,86 @@ identity and provider grants for joint review. Preserve the SDK pins below
 until reviewed, versioned fixtures and both-consumer results resolve the
 lease-identity mismatch.
 
+### Controller P1 result and O1/P2 ownership (2026-12-15)
+
+Kiro's P1 joined-slice gate passed on `controller-migration/p1-grid` at
+`733d4ab04` (results recorded from the release run at `4859c9dbf`). The same
+Rust edge served the grid through legacy Python, a Python worker, and a Rust
+worker: all 42 fixture steps matched; denied access and node-registration
+compatibility passed. The rollback rehearsal sent 4,813 requests, kept all
+1,288 committed claims, sampled one live owner throughout, and observed
+1.3–1.7 seconds of grid unavailability per switch. See the retained
+[`P1-RESULTS.md`](/applications/data/projects/ozma-wt/ozma-p1/ozma-controller/gate/P1-RESULTS.md).
+This validates the controller host cutover and rollback; it does not test an
+Ozmad workload backend. Its authenticated split-worker path used a core-local
+legacy JWT shim and `legacy:<sub>` principal, so it does not establish
+qualified mesh principal/session identity or production peer authority.
+
+Ownership for the next step: Kiro owns the controller-side O1 adapter behind
+`ozma-capability::workload::WorkloadBackend`; OzmaOS owns the provider surface
+and the joined P2 acceptance run. On OzmaOS, O1 should use the authenticated
+local broker's `MeshWorkloadSubmit`, `MeshWorkloadGet`, and `MeshWorkloadStop`
+operations, implemented by
+[`MeshWorkloadBrokerService`](../core/ozmad/src/mesh_workload_broker.rs) over
+[`MeshWorkloadService`](../core/ozmad/src/mesh_local_admission.rs). It must not
+call `NativeProcessBackend` directly. The broker policy must derive identity,
+owner, membership, selected node, backend, resource claims, and time from the
+authenticated controller peer and trusted local policy. The mesh broker is a
+development composition seam today; production `main` does not install it.
+
+That surface is not yet sufficient for O1/P2. Its submit/get/stop operations
+do not expose backend `capabilities()`, controller-generation `readmit`, a
+revocation cleanup request, or a scoped worker launch-delivery operation.
+`prepare_launch` must cause Ozmad to provision and deliver its own generation
+handle; raw launch secrets must not be added to request JSON. Add a versioned,
+authenticated provider operation/report for these needs, or an equivalent
+typed local adapter contract, before calling the P2 transport slice complete.
+The controller retains its host `fence_generation` and `readmit` lifecycle
+hooks; Ozmad owns spawn, restart, containment, adoption, and launch delivery.
+
+P2 will use the shared lifecycle fixture through both the conventional-host
+supervisor and the Ozmad development backend: admit once, start, observe
+readiness, interrupt a reply, restart, reconcile, revoke, stop, and verify
+cleanup. Acceptance requires one live owner, one committed effect, no
+privilege expansion, and no stale handles; unsupported paths are recorded.
+QEMU process/restart evidence stays development-only. The OzmaOS broker's
+current app-owned Submit/Get/Stop path and the model-level lost-reply test do
+not close this controller-to-provider slice.
+
+### A4 field-map review: identity, provider grants, and leases (2026-12-15)
+
+The `sdk-a44` `Pending joint review` section proposes qualified
+`{mesh,id}` principal/session references (A44-QREF) and `context.provider_grant`
+(A44-PROVIDER-GRANT). The direction is sound: reject ambiguous legacy text
+before effects; negotiate a new minor and never reinterpret old frames; require
+both controller scope and the provider's own grant at the provider effect
+boundary. These remain non-normative proposals outside the pinned schemas.
+Before accepting them, specify whether `mesh` is a stable mesh ID or a key
+fingerprint, qualify cross-mesh node principals, and test equal local IDs on
+different meshes. Provider grants need integrity and issuer binding, principal,
+instance/generation, operation/object scope, expiry and request binding; define
+per-request versus per-session authorization and how revocation affects an
+in-flight effect. The draft also needs one wire spelling: its prose says
+`context.provider_grant`, while the JSON sketch uses `providerGrant` and
+`expires_at`. An absent grant must never mean allow for a provider-backed
+operation.
+
+OzmaOS already has reusable lease and fencing machinery, but not a directly
+reusable `service-dispatch/1` record. [`ResourceLease`](../core/ozmad/src/model/resource_graph_lease.rs)
+binds a request, owner, workload and policy digests, issuer/node, resource
+claim, permitted operations, expiry, fencing token and phase. The local lease
+coordinator persists reservation before start and releases only after a
+matching newer-token fence acknowledgement with effect drain; the mesh workload
+service rechecks membership before reservation and start. These are local
+resource-lease semantics and development evidence, not worker-delivered lease
+bindings or distributed authority. `LocalAdmissionController` reservation IDs
+are capacity holds, not service lease tokens. Reuse the monotonic fencing and
+hold-until-drained rules through a versioned mapping; do not serialize either
+OzmaOS record as the SDK lease. Lease delivery, controller instance/session
+scope, generic exclusive-lease hand-off, and worker-side epoch enforcement
+remain open. No replacement owner may start until the old epoch is fenced and
+drained.
+
 Keep both SDK evidence pins unchanged while the schema conflict is reviewed:
 Ozma's `sdk/` gitlink is `549db9beb5949d2d99e502ddca838de88d7c43fd` and
 standalone SDK `origin/main` evidence is `cb78be13565a06178239a2aeb1fd95b9e2354758`
