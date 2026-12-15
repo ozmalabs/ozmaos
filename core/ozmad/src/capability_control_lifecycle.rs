@@ -394,6 +394,40 @@ impl<B: LocalLeaseBackend> CapabilityLifecycleHandler<'_, B> {
     }
 }
 
+fn encode<T: serde::Serialize>(value: T) -> Result<StrictJson, BrokerFault> {
+    serde_json::to_value(value)
+        .map(StrictJson)
+        .map_err(|_| BrokerFault::BackendUnavailable)
+}
+
+fn map_control_error(error: CapabilityWorkerControlError) -> BrokerFault {
+    match error {
+        CapabilityWorkerControlError::UnknownDispatch => BrokerFault::NotFound,
+        CapabilityWorkerControlError::InvalidIntent
+        | CapabilityWorkerControlError::DispatchConflict
+        | CapabilityWorkerControlError::LifecycleConflict => BrokerFault::Conflict,
+        CapabilityWorkerControlError::RecoveryRequired
+        | CapabilityWorkerControlError::StartUncertain { .. }
+        | CapabilityWorkerControlError::ObservationUncertain { .. }
+        | CapabilityWorkerControlError::FenceOutcomeUncertain { .. } => BrokerFault::Uncertain,
+        CapabilityWorkerControlError::Dispatch(_)
+        | CapabilityWorkerControlError::Workload(_)
+        | CapabilityWorkerControlError::Launch(_) => BrokerFault::BackendUnavailable,
+    }
+}
+
+fn map_launch_error(_: crate::capability_launch::CapabilityLaunchError) -> BrokerFault {
+    BrokerFault::Unavailable
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+}
+
 #[cfg(test)]
 mod authorization_boundary_tests {
     use super::*;
@@ -566,38 +600,4 @@ mod authorization_boundary_tests {
             .with_trusted_prepare_request(prepare_request("request-a", "dispatch-a"))
             .is_err());
     }
-}
-
-fn encode<T: serde::Serialize>(value: T) -> Result<StrictJson, BrokerFault> {
-    serde_json::to_value(value)
-        .map(StrictJson)
-        .map_err(|_| BrokerFault::BackendUnavailable)
-}
-
-fn map_control_error(error: CapabilityWorkerControlError) -> BrokerFault {
-    match error {
-        CapabilityWorkerControlError::UnknownDispatch => BrokerFault::NotFound,
-        CapabilityWorkerControlError::InvalidIntent
-        | CapabilityWorkerControlError::DispatchConflict
-        | CapabilityWorkerControlError::LifecycleConflict => BrokerFault::Conflict,
-        CapabilityWorkerControlError::RecoveryRequired
-        | CapabilityWorkerControlError::StartUncertain { .. }
-        | CapabilityWorkerControlError::ObservationUncertain { .. }
-        | CapabilityWorkerControlError::FenceOutcomeUncertain { .. } => BrokerFault::Uncertain,
-        CapabilityWorkerControlError::Dispatch(_)
-        | CapabilityWorkerControlError::Workload(_)
-        | CapabilityWorkerControlError::Launch(_) => BrokerFault::BackendUnavailable,
-    }
-}
-
-fn map_launch_error(_: crate::capability_launch::CapabilityLaunchError) -> BrokerFault {
-    BrokerFault::Unavailable
-}
-
-fn valid_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }

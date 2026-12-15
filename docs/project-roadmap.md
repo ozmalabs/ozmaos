@@ -5208,3 +5208,24 @@ provider selector 1/1, rustfmt, and diff checks. Native Windows SCM execution
 of this new case is pending. This is process-crash development evidence, not a
 partial-write or power-loss claim; 2C remains in progress and qualification
 remains none.
+
+### Secure Boot QEMU marker shutdown for lower feedback latency (2026-12-16)
+
+The valid A/B/recovery Secure Boot boots now run as separate fresh QEMU
+processes and stop after all existing `secureboot-state`, selected-slot,
+optional kernel-payload, and Core generation-reconcile markers appear.
+`OZMA_QEMU_BOOT_SECONDS` remains the hard marker deadline; early process exit,
+missing markers, and a QEMU process that will not stop are errors. Wrong-signer
+and tampered UKIs retain their timeout-based firmware rejection checks. This
+preserves independent ESP and EFI-variable state rather than reusing a VM
+checkpoint that could skip or carry state across Secure Boot cases.
+
+A local same-host comparison used the same kernel
+(SHA-256 `83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd`),
+OVMF, and 15-second deadline. The pre-change helper took 85.34 seconds; the
+marker-stop helper took 68.33 seconds, a 17.01-second (19.9%) reduction. The
+three positive boots reported 11, 10, and 10 seconds; invalid-image checks
+still use their full deadline. Both runs passed all firmware and guest marker
+checks. Reports are under `/tmp/ozmaos-secureboot-slots-baseline-15s-20261216`
+and `/tmp/ozmaos-secureboot-slots-marker-timed-20261216`. Hosted end-to-end
+latency impact is pending the current Core workflow.

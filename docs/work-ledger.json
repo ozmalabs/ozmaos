@@ -834,7 +834,8 @@
         "scripts/qemu-secureboot-slots-dev.sh"
       ],
       "limitations": [
-        "Development OVMF test key and manually selected ESPs; selector integration is development-only and boot outcome is not journaled"
+        "Development OVMF test key and manually selected ESPs; selector integration is development-only and boot outcome is not journaled",
+        "2026-12-16 RTT improvement: the valid A/B/recovery boots now stop after all firmware/slot/reconcile markers while retaining separate cold QEMU processes, ESPs and EFI variable stores; BOOT_SECONDS remains the hard deadline and invalid UKIs keep their timeout checks. On the same Linux host, kernel SHA-256 83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd, OVMF and 15-second deadline, the pre-change script took 85.34s and the marker-stop script took 68.33s (17.01s / 19.9% less). Positive boot times were A=11s, B=10s, recovery=10s. Report /tmp/ozmaos-secureboot-slots-marker-timed-20261216; baseline /tmp/ozmaos-secureboot-slots-baseline-15s-20261216. Both passed all signed, tampered and boot-marker checks. This is local timing evidence; hosted workflow timing remains pending."
       ]
     },
     {

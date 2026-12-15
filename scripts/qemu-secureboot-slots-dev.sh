@@ -23,6 +23,11 @@ UKIFY="${OZMA_UKIFY:-/tmp/ozmaos-uki-tools/extracted/usr/bin/ukify}"
 UKI_STUB="${OZMA_UKI_STUB:-/tmp/ozmaos-uki-tools/extracted/usr/lib/systemd/boot/efi/linuxx64.efi.stub}"
 PEFILE_PATH="${OZMA_PEFILE_PATH:-/tmp/ozmaos-uki-tools/extracted/usr/lib/python3/dist-packages}"
 
+[[ "$BOOT_SECONDS" =~ ^[1-9][0-9]*$ ]] || {
+  echo 'OZMA_QEMU_BOOT_SECONDS must be a positive integer' >&2
+  exit 2
+}
+
 if [[ -z "$KERNEL" || ! -r "$KERNEL" ]]; then
   echo "Set OZMA_QEMU_KERNEL to a readable provisional Linux kernel." >&2
   exit 2
@@ -143,20 +148,20 @@ make_esp() {
 }
 
 boot_esp() {
-  local name="$1" efi="$2" expect_slot="$3" rc=0
+  local name="$1" efi="$2" expect_slot="$3" rc=0 pid started waited
   local vars="$OUT/$name.vars.fd"
   make_esp "$name" "$efi"
   cp "$OVMF_VARS_TEMPLATE" "$vars"
-  timeout "${BOOT_SECONDS}s" "$QEMU" \
-  -machine q35,smm=on,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
-    -global driver=cfi.pflash01,property=secure,value=on \
-    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" \
-    -drive "if=pflash,format=raw,unit=1,file=$vars" \
-    -drive "if=none,id=esp,format=raw,file=$OUT/$name.esp" \
-    -device virtio-blk-pci,drive=esp \
-    -nographic -no-reboot \
-    > "$OUT/$name.qemu.log" 2>&1 || rc=$?
   if [[ "$expect_slot" == reject ]]; then
+    timeout "${BOOT_SECONDS}s" "$QEMU" \
+      -machine q35,smm=on,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
+      -global driver=cfi.pflash01,property=secure,value=on \
+      -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" \
+      -drive "if=pflash,format=raw,unit=1,file=$vars" \
+      -drive "if=none,id=esp,format=raw,file=$OUT/$name.esp" \
+      -device virtio-blk-pci,drive=esp \
+      -nographic -no-reboot \
+      > "$OUT/$name.qemu.log" 2>&1 || rc=$?
     if grep -Fq 'ozmaos-secureboot-selected-slot=' "$OUT/$name.qemu.log"; then
       echo "$name invalid UKI reached guest init" >&2
       return 1
@@ -169,11 +174,70 @@ boot_esp() {
     grep -Fq 'Access Denied' "$OUT/$name.qemu.log"
     return 0
   fi
-  if [[ "$rc" != 124 ]]; then
-    echo "$name QEMU exited with status $rc; expected observation timeout" >&2
+
+  # Each A/B/recovery boot is a fresh QEMU process with its own ESP and EFI
+  # variables. Stop only after firmware, slot selection, and Core recovery
+  # markers are all visible; BOOT_SECONDS remains the hard marker deadline.
+  "$QEMU" \
+    -machine q35,smm=on,accel=tcg -cpu "${OZMA_QEMU_CPU:-max}" -m "${OZMA_QEMU_MEMORY:-768}" -smp "${OZMA_QEMU_CPUS:-2}" \
+    -global driver=cfi.pflash01,property=secure,value=on \
+    -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE" \
+    -drive "if=pflash,format=raw,unit=1,file=$vars" \
+    -drive "if=none,id=esp,format=raw,file=$OUT/$name.esp" \
+    -device virtio-blk-pci,drive=esp \
+    -nographic -no-reboot \
+    > "$OUT/$name.qemu.log" 2>&1 &
+  pid=$!
+  started=$SECONDS
+  while :; do
+    if grep -Fq 'secureboot-state=1' "$OUT/$name.qemu.log" \
+      && { [[ -z "$KERNEL_MODULE" ]] || grep -Fq 'kernel-payload=present' "$OUT/$name.qemu.log"; } \
+      && grep -Fq "ozmaos-secureboot-selected-slot=$expect_slot" "$OUT/$name.qemu.log" \
+      && grep -Fq 'ozmad: reconcile generation=1' "$OUT/$name.qemu.log"; then
+      break
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" || rc=$?
+      echo "$name QEMU exited with status $rc before all boot markers" >&2
+      cat "$OUT/$name.qemu.log" >&2
+      return 1
+    fi
+    if (( SECONDS - started >= BOOT_SECONDS )); then
+      echo "$name marker deadline expired after ${BOOT_SECONDS}s" >&2
+      cat "$OUT/$name.qemu.log" >&2
+      kill -TERM "$pid" 2>/dev/null || true
+      for ((waited = 0; waited < 20; waited++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+      fi
+      wait "$pid" || true
+      return 1
+    fi
+    sleep 0.1
+  done
+
+  kill -TERM "$pid" 2>/dev/null || true
+  for ((waited = 0; waited < 20; waited++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" || true
+    echo "$name QEMU did not stop after all boot markers" >&2
+    return 1
+  fi
+  wait "$pid" || rc=$?
+  if [[ "$rc" != 0 && "$rc" != 143 ]]; then
+    echo "$name QEMU exited with status $rc after all boot markers" >&2
     cat "$OUT/$name.qemu.log" >&2
     return 1
   fi
+
+  echo "$name QEMU stopped after all boot markers; elapsed=$((SECONDS - started))s; deadline=${BOOT_SECONDS}s; exit_status=$rc"
   grep -Fq 'secureboot-state=1' "$OUT/$name.qemu.log"
   if [[ -n "$KERNEL_MODULE" ]]; then
     grep -Fq 'kernel-payload=present' "$OUT/$name.qemu.log"
