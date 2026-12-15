@@ -280,6 +280,7 @@
         "core/ozmad/src/mesh_local_admission.rs",
         "core/ozmad/src/local_lease_coordinator.rs",
         "core/ozmad/src/model/resource_graph_lease.rs",
+        "core/ozmad/src/capability_dispatch.rs",
         "docs/controller-p1-pilot-evidence.md"
       ],
       "limitations": [
