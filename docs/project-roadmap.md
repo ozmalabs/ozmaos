@@ -192,7 +192,8 @@ worker: all 42 fixture steps matched; denied access and node-registration
 compatibility passed. The rollback rehearsal sent 4,813 requests, kept all
 1,288 committed claims, sampled one live owner throughout, and observed
 1.3–1.7 seconds of grid unavailability per switch. See the retained
-[`P1-RESULTS.md`](/applications/data/projects/ozma-wt/ozma-p1/ozma-controller/gate/P1-RESULTS.md).
+[`controller-p1-pilot-evidence.md`](controller-p1-pilot-evidence.md), which
+pins the source worktree report revision and SHA-256.
 This validates the controller host cutover and rollback; it does not test an
 Ozmad workload backend. Its authenticated split-worker path used a core-local
 legacy JWT shim and `legacy:<sub>` principal, so it does not establish
@@ -200,25 +201,38 @@ qualified mesh principal/session identity or production peer authority.
 
 Ownership for the next step: Kiro owns the controller-side O1 adapter behind
 `ozma-capability::workload::WorkloadBackend`; OzmaOS owns the provider surface
-and the joined P2 acceptance run. On OzmaOS, O1 should use the authenticated
-local broker's `MeshWorkloadSubmit`, `MeshWorkloadGet`, and `MeshWorkloadStop`
-operations, implemented by
-[`MeshWorkloadBrokerService`](../core/ozmad/src/mesh_workload_broker.rs) over
-[`MeshWorkloadService`](../core/ozmad/src/mesh_local_admission.rs). It must not
-call `NativeProcessBackend` directly. The broker policy must derive identity,
-owner, membership, selected node, backend, resource claims, and time from the
-authenticated controller peer and trusted local policy. The mesh broker is a
-development composition seam today; production `main` does not install it.
+and the joined P2 acceptance run. Kiro's controller adapter should call a
+versioned authenticated `CapabilityWorkerControl` surface. It must not call
+`NativeProcessBackend` or treat the existing mesh broker operations as the
+complete O1 protocol. The new surface should persist a versioned dispatch
+record linking capability manifest and template, qualified instance/session,
+SDK lease identity, internal workload ID, and Ozma resource lease without
+flattening those identities.
 
-That surface is not yet sufficient for O1/P2. Its submit/get/stop operations
-do not expose backend `capabilities()`, controller-generation `readmit`, a
-revocation cleanup request, or a scoped worker launch-delivery operation.
-`prepare_launch` must cause Ozmad to provision and deliver its own generation
-handle; raw launch secrets must not be added to request JSON. Add a versioned,
-authenticated provider operation/report for these needs, or an equivalent
-typed local adapter contract, before calling the P2 transport slice complete.
-The controller retains its host `fence_generation` and `readmit` lifecycle
-hooks; Ozmad owns spawn, restart, containment, adoption, and launch delivery.
+The control surface should provide typed prepare, commit/start, observe
+readiness, stop/cancel, readmit-or-fence, and trusted revoke stages. `prepare`
+resolves the signed dispatch to a locally registered artifact and validates
+the principal, grants and backend requirements, and returns a truthful
+`BackendCapabilities` report; commit persists intent and lease/fence state
+before execution; launch handles are minted and delivered by Ozmad, never
+passed as raw request JSON. `observe` distinguishes process state from
+application readiness. Restart either adopts the exact same owned worker with
+a renewed host readmit or records uncertainty and fences/drains before any
+replacement. Revocation persists before effects and releases capacity only
+after exact drain acknowledgement.
+
+Compose this surface over
+[`MeshWorkloadBrokerService`](../core/ozmad/src/mesh_workload_broker.rs),
+[`MeshWorkloadService`](../core/ozmad/src/mesh_local_admission.rs), and
+[`LocalLeaseCoordinator`](../core/ozmad/src/local_lease_coordinator.rs) for
+membership, local admission, desired state, fencing and drain. Those are
+node-local executor/admission components. The mesh broker is a development
+composition seam today; production `main` does not install it. Existing
+`WorkloadObserved::Running` is not application readiness and the native
+process backend conservatively reopens prior running work as `Lost`, not
+readmitted. Controller `CapabilityHost::fence_generation` and `readmit` remain
+host lifecycle hooks; Ozmad owns spawn, restart, containment, adoption, and
+launch delivery.
 
 P2 will use the shared lifecycle fixture through both the conventional-host
 supervisor and the Ozmad development backend: admit once, start, observe
@@ -227,7 +241,15 @@ cleanup. Acceptance requires one live owner, one committed effect, no
 privilege expansion, and no stale handles; unsupported paths are recorded.
 QEMU process/restart evidence stays development-only. The OzmaOS broker's
 current app-owned Submit/Get/Stop path and the model-level lost-reply test do
-not close this controller-to-provider slice.
+not close this controller-to-provider slice. The existing mesh restart,
+fence/drain, and revocation tests are foundations, not O1 acceptance: they do
+not establish application readiness, launch handoff, manifest-to-capability
+mapping, successful readmission, or revocation of an already issued worker
+handle end to end. Focused OzmaOS tests pass for durable desired-before-start
+and exact-replay behavior, lost-start reopen without relaunch, revoked-workload
+stop retry through fence/drain, native-process restart to `Lost`, and held
+capacity through restart until drain acknowledgement (5/5). These are local
+model tests, not a joined P2 result.
 
 ### A4 field-map review: identity, provider grants, and leases (2026-12-15)
 
