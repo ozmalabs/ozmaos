@@ -4781,10 +4781,16 @@ The production O1 integration must serialize its typed requests and captured
 peer credentials through the existing runtime owner. `main` does not install
 O1, while a standalone lifecycle listener with its own coordinator/backend
 would create a second mutable workload owner. Keep authorization, receipt
-begin/finish, and lifecycle effects on the existing owner; next add a bounded
-request-forwarding seam and tests for denial, ordering, and revocation races.
-Do not enable mutating operations until candidate A4 identity and provider
-grant verification are defined.
+begin/finish, and lifecycle effects on the existing owner. A bounded
+single-consumer queue now forwards peer credentials, typed requests and an
+absolute deadline; its transport adapter returns a typed reply. Expired queued
+requests are rejected before authorization/effects, and focused tests cover
+FIFO ordering, backpressure, denial, disconnect, expiry and the forwarded
+socket path. This queue is not yet polled by the runtime owner. Effects already
+started when a caller times out still require durable receipts and
+reconciliation. Do not install mutating operations until the existing runtime
+loop polls the queue and candidate A4 identity, provider-grant verification,
+and receipt policy are defined.
 
 ### Kiro reconciliation handoff: P2, A4 and A6 (2026-12-16)
 
