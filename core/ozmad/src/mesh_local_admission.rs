@@ -2605,6 +2605,30 @@ mod tests {
             .find(|entry| entry.record.dispatch_id == dispatch_id)
             .unwrap();
         assert!(recovery.recovery_required);
+        // A persisted owner tuple is not enough to restore worker authority:
+        // the launch registry/session is volatile and no host readmit proof is
+        // available through this adapter. Keep the existing process held and
+        // fail closed instead of issuing another start for the same identity.
+        let readmit = control.start_with_launch_registry(
+            &mut service,
+            &mut backend,
+            &authority,
+            CapabilityStartRequest {
+                request_id: "p2-readmit-unsupported".into(),
+                dispatch_id: dispatch_id.clone(),
+                expected_revision: revision,
+                generation,
+                launch_secret: None,
+            },
+            &mut launch_handles.lock().unwrap(),
+        );
+        assert!(matches!(
+            readmit,
+            Err(crate::capability_worker_control::CapabilityWorkerControlError::RecoveryRequired)
+        ));
+        assert_eq!(backend.committed_starts.len(), 1);
+        assert_eq!(backend.live_owners.len(), 1);
+        assert_eq!(backend.max_live_owners, 1);
         let unsupported_paths = ["same_owner_readmit"];
         assert!(unsupported_paths.contains(&"same_owner_readmit"));
 

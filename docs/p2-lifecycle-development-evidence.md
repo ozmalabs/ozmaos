@@ -23,6 +23,6 @@ Unsupported or not established:
 
 - controller `NativeProcessBackend` has not run this fixture;
 - no authenticated provider-grant signature or production broker endpoint is exercised (the worker socket is test-only);
-- no same-owner process readmission is implemented or proven;
-- no controller adapter or production O1 workload backend is composed, so this does not establish the joined P2 gate; and
+- same-owner process readmission remains unsupported: after journal reopen, the persisted dispatch/workload tuple and process observation cannot restore the volatile authenticated worker session; the fixture now asserts that the exact dispatch/revision/generation start attempt returns `RecoveryRequired` without a second start or owner;
+- controller adapter and production O1 workload backend are not composed, so this does not establish the joined P2 gate; and
 - the fixture is a development candidate, not an SDK wire contract. A44 identity and provider-grant proposals remain pending joint review.

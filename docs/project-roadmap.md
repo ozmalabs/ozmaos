@@ -630,9 +630,15 @@ and not wired to this path. For A4.4 `overlap: forbid`, keep the new owner
 blocked until the exact old-owner fence and drain acknowledgement. The updated
 P2 development fixture delivers a one-use launch secret to a child over the
 authenticated test worker socket and checks readiness against the exact child
-PID and dispatch bindings. Same-owner re-adoption, production stale-handle
-rejection, controller adapter execution, provider-grant resolution, and a
-joined lost-reply/restart transport run remain open.
+PID and dispatch bindings. The reopen fixture also attempts exact same-owner
+re-adoption and confirms `RecoveryRequired`, one committed start and one live
+owner; dispatch/workload persistence cannot restore the volatile worker
+session. Same-owner re-adoption therefore remains unsupported pending a trusted
+host readmit proof bound to owner, dispatch, generation and both lease IDs.
+Production stale-handle rejection, controller adapter execution,
+provider-grant resolution, and a joined lost-reply/restart transport run remain
+open. The existing launch-registry tests do verify that dispatch revocation
+invalidates consumed sessions and pending handles.
 
 Keep both SDK evidence pins unchanged while the schema conflict is reviewed:
 Ozma's `sdk/` gitlink is `549db9beb5949d2d99e502ddca838de88d7c43fd` and
@@ -4373,3 +4379,52 @@ it does not detect a correctly owned, ACL-valid replacement by a same-trust
 writer. A handle-relative SQLite VFS or an explicit exclusion of such writers
 is still required for a broader claim. Native Windows CI is pending; 2C and
 qualification remain open.
+
+### Controller migration coordination update (2026-12-15)
+
+Kiro's P1 joined-slice gate passed at `733d4ab04`: all 42 fixture steps
+matched across legacy Python, Python worker and Rust worker through the same
+Rust edge; denied access, node registration and the 4,813-request rollback
+rehearsal passed. This is controller evidence and does not close Ozmad P2.
+
+**P2 ownership:** Kiro builds the controller-side `OzmadWorkloadBackend`
+behind `ozma-capability::workload::WorkloadBackend`; OzmaOS builds the
+authenticated provider and owns the joined P2 acceptance run. The proposed
+controller call surface is versioned `CapabilityWorkerControl` (schema v1),
+not `MeshWorkloadBrokerService` as a public controller protocol. The latter
+is a node-local development executor/admission seam. The existing control
+protocol and worker channel are development-only primitives, not a composed
+production endpoint: trusted controller identity, durable request receipts,
+dispatch/grant resolution, lifecycle handlers, and production readiness,
+readmit and revoke composition remain open. The inspected B4 controller
+worktree has no Ozmad adapter or joined lifecycle runner. Keep P2 open until
+the common admit/start/readiness/interrupted-reply/restart/reconcile/revoke/
+stop/cleanup fixture runs through that adapter and provider.
+
+**Joint A4 review:** SDK `sdk-a44` A44-QREF and A44-PROVIDER-GRANT are
+candidate-only proposals, absent from normative schemas, validators and ABI
+1.1 frames. Preserve pin `549db9b` and standalone pin `cb78be1`; do not flatten
+qualified `{mesh,id}` session/principal identity. Before promotion, settle
+mesh ID versus key fingerprint, cross-mesh node identity and evidence-based
+legacy-text migration. Provider grants must remain distinct from controller
+scopes and be bound to trusted issuer, principal/session, capability,
+request, operation/object and expiry; define substitution resistance,
+per-request/session semantics and in-flight revocation, with revalidation at
+the provider effect boundary. Add positive/negative vectors and consumer
+compatibility evidence.
+
+**A6 signing review:** retain six separate signing domains and trust policies
+for component releases, device updates, portable-app publishers, core
+generations, trial outcomes and controller capabilities. The candidate suite
+explicitly maps `ml-dsa-65-v1` to `ml-dsa-65` and suite byte 2. This naming
+alignment is not cross-domain trust or signed-byte interoperability evidence;
+shared vectors and two-consumer validation remain prerequisites. Enrollment,
+membership, revocation, status and peer-wire remain out of scope. Keep both
+SDK pins unchanged.
+
+**Lease reuse:** existing Ozmad `ResourceLease`, `FenceCommand` and
+`FenceAcknowledgement` provide local reservation and fence/drain foundations,
+not SDK service-dispatch lease records. They do not yet define generic worker
+lease delivery or a hot-swap handoff record. Require the old worker's fence
+and drain acknowledgement before issuing new authority; generic exclusive
+lease epoch delivery/enforcement and handoff remain open.
