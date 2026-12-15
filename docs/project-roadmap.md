@@ -405,13 +405,19 @@ lease.
 
 Transport integration is a separate gate: `contracts/broker` has a closed
 operation enum on global protocol v1, and production `main` currently passes
-`mesh_workloads: None`. Keep production fail-closed until O1 has the durable
-store, verified artifact/grant sources, and handler composition. Add a new
-internal versioned request profile and coordinated operation authorization
-when those inputs exist; do not silently bump the global frame version. The
-pending provider-grant draft is not yet sufficient effect authority because
-issuer integrity and binding to principal, instance/generation, and request
-are unresolved.
+`mesh_workloads: None`. A separate `capability_control_protocol` scaffold now
+defines schema version 1, a closed O1 operation enum, bounded request IDs and
+64 KiB envelopes, strict duplicate-key/envelope parsing, and response binding
+to the request ID. It intentionally leaves payloads generic; this does not
+reject claimed authority/grant/handle fields or authenticate callers. Typed
+handlers must reject those claims and resolve authority out of band, and launch
+secrets must travel over a separate trusted delivery channel. There is still
+no authenticated Unix listener, peer-credential policy, handler composition,
+durable request receipt integration, verified artifact/grant resolver, or
+production wiring. Keep production fail-closed and do not silently bump the
+global frame version. The pending provider-grant draft is not yet sufficient
+effect authority because issuer integrity and binding to principal,
+instance/generation, and request are unresolved.
 
 ### A4 field-map review: identity, provider grants, and leases (2026-12-15)
 
@@ -457,7 +463,15 @@ hold-until-drained rules through a versioned mapping; do not serialize either
 OzmaOS record as the SDK lease. Lease delivery, controller instance/session
 scope, generic exclusive-lease hand-off, and worker-side epoch enforcement
 remain open. No replacement owner may start until the old epoch is fenced and
-drained.
+drained. The reusable OS records are `ResourceLease`, `FenceCommand`, and
+`FenceAcknowledgement`, already mapped separately from the SDK lease in the
+capability dispatch record. They do not deliver a bounded lease grant/epoch to
+the worker or enforce it at the effect boundary. Ozmad has no capability lease
+handoff record or operation; the exclusive-volume handoff model is synthetic
+and not wired to this path. For A4.4 `overlap: forbid`, keep the new owner
+blocked until the exact old-owner fence and drain acknowledgement. P2 also
+still lacks authenticated readiness evidence, same-owner re-adoption, stale
+handle rejection after revocation, and an actual lost-reply transport run.
 
 Keep both SDK evidence pins unchanged while the schema conflict is reviewed:
 Ozma's `sdk/` gitlink is `549db9beb5949d2d99e502ddca838de88d7c43fd` and
