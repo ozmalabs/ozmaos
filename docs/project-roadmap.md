@@ -627,9 +627,12 @@ capability dispatch record. They do not deliver a bounded lease grant/epoch to
 the worker or enforce it at the effect boundary. Ozmad has no capability lease
 handoff record or operation; the exclusive-volume handoff model is synthetic
 and not wired to this path. For A4.4 `overlap: forbid`, keep the new owner
-blocked until the exact old-owner fence and drain acknowledgement. P2 also
-still lacks authenticated readiness evidence, same-owner re-adoption, stale
-handle rejection after revocation, and an actual lost-reply transport run.
+blocked until the exact old-owner fence and drain acknowledgement. The updated
+P2 development fixture delivers a one-use launch secret to a child over the
+authenticated test worker socket and checks readiness against the exact child
+PID and dispatch bindings. Same-owner re-adoption, production stale-handle
+rejection, controller adapter execution, provider-grant resolution, and a
+joined lost-reply/restart transport run remain open.
 
 Keep both SDK evidence pins unchanged while the schema conflict is reviewed:
 Ozma's `sdk/` gitlink is `549db9beb5949d2d99e502ddca838de88d7c43fd` and
@@ -4271,9 +4274,11 @@ exact retries preserve an existing worker session. Stop and revoke persist
 their dispatch intent before invalidating pending handles and active sessions,
 then proceed to Ozma workload fencing/stopping. Any O1 handler must use the
 registry-aware composition; the plain in-process methods remain available to
-non-provider callers. This is not an authenticated provider endpoint or joined
-P2 result. Same-owner readmission, controller adapter execution, provider grant
-resolution, and the complete interrupted-reply/restart lifecycle remain open.
+non-provider callers. This is not a production authenticated provider endpoint
+or joined P2 result. Same-owner readmission, controller adapter execution and
+provider grant resolution remain open. The P2 development fixture now exercises
+authenticated test-child launch delivery and worker-channel readiness, in
+addition to interrupted reply, journal reopen, revocation and cleanup.
 OzmaOS reuses `ResourceLease`, `FenceCommand`, and `FenceAcknowledgement`, but
 has no generic exclusive lease handoff record; require old-owner fencing and a
 drain acknowledgement before delivering replacement authority.

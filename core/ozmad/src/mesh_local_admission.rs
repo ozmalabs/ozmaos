@@ -1636,6 +1636,12 @@ impl From<MembershipCredentialError> for MeshLocalAdmissionError {
 mod tests {
     use super::*;
     use crate::broker::RequestHandler;
+    use crate::capability_dispatch::ReadinessEvidence;
+    use crate::capability_launch::{
+        CapabilityLaunchBinding, CapabilityLaunchRegistry, CapabilityWorkerPeerPolicy,
+        CapabilityWorkerSession,
+    };
+    use crate::capability_worker_channel::{self, CapabilityWorkerChannelHandler};
     use crate::enrollment::{NodeId, PublicKeyFingerprint};
     use crate::enrollment_revocation::{
         PinnedRevocationVerifier, RevokedIdentity, SignedRevocationSnapshot,
@@ -1653,8 +1659,12 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
+    use std::io::{Read, Write};
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::os::unix::net::UnixStream;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -2033,24 +2043,73 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
     struct P2FixtureBackend {
         committed_starts: BTreeSet<String>,
         live_owners: BTreeSet<String>,
         max_live_owners: usize,
         fences: usize,
+        launch_secret: Option<crate::workload::LaunchSecret>,
+        expected_worker_pid: Arc<Mutex<Option<u32>>>,
+        child: Option<Child>,
+        worker_env: Vec<(String, String)>,
+    }
+
+    impl Default for P2FixtureBackend {
+        fn default() -> Self {
+            Self {
+                committed_starts: BTreeSet::new(),
+                live_owners: BTreeSet::new(),
+                max_live_owners: 0,
+                fences: 0,
+                launch_secret: None,
+                expected_worker_pid: Arc::new(Mutex::new(None)),
+                child: None,
+                worker_env: Vec::new(),
+            }
+        }
     }
 
     impl LocalLeaseBackend for P2FixtureBackend {
         fn prepare_launch(
             &mut self,
             _id: &crate::workload::WorkloadId,
-            _secret: crate::workload::LaunchSecret,
+            secret: crate::workload::LaunchSecret,
         ) -> Result<(), String> {
+            if self.launch_secret.is_some() {
+                return Err("P2 fixture already has launch authority".into());
+            }
+            self.launch_secret = Some(secret);
             Ok(())
         }
 
         fn start(&mut self, lease: &ResourceLease) -> Result<(), String> {
+            if self.child.is_some() {
+                return Err("P2 fixture worker already has a child".into());
+            }
+            let secret = self
+                .launch_secret
+                .take()
+                .ok_or("P2 fixture start omitted launch authority")?;
+            let executable = std::env::current_exe().map_err(|error| error.to_string())?;
+            let mut command = Command::new(executable);
+            command
+                .args([
+                    "--exact",
+                    "mesh_local_admission::tests::p2_fixture_worker_authenticates_and_reports_ready",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .envs(secret.environment())
+                .envs(self.worker_env.iter().cloned())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = command.spawn().map_err(|error| error.to_string())?;
+            *self
+                .expected_worker_pid
+                .lock()
+                .map_err(|_| "P2 fixture worker PID lock poisoned")? = Some(child.id());
+            self.child = Some(child);
             self.committed_starts.insert(lease.lease_id.clone());
             self.live_owners.insert(lease.lease_id.clone());
             self.max_live_owners = self.max_live_owners.max(self.live_owners.len());
@@ -2066,6 +2125,27 @@ mod tests {
                 return Err("P2 fixture fence names a different lease".into());
             }
             self.fences += 1;
+            if let Some(mut child) = self.child.take() {
+                // Revocation removes the authenticated session before this
+                // fence callback. Give the worker channel a bounded interval
+                // to close cleanly, then terminate a nonresponsive child.
+                let mut exited = false;
+                for _ in 0..50 {
+                    if child
+                        .try_wait()
+                        .map_err(|error| error.to_string())?
+                        .is_some()
+                    {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !exited {
+                    child.kill().map_err(|error| error.to_string())?;
+                }
+                child.wait().map_err(|error| error.to_string())?;
+            }
             self.live_owners.remove(&lease.lease_id);
             Ok(Some(FenceAcknowledgement {
                 node_id: command.node_id.clone(),
@@ -2073,6 +2153,161 @@ mod tests {
                 outstanding_effects_drained: true,
             }))
         }
+    }
+
+    #[derive(Debug)]
+    struct P2WorkerReadiness {
+        peer_pid: u32,
+        evidence: ReadinessEvidence,
+    }
+
+    struct P2WorkerPeerPolicy {
+        expected_pid: Arc<Mutex<Option<u32>>>,
+        expected_dispatch_id: String,
+        expected_generation: u64,
+        expected_workload_id: String,
+        expected_sdk_lease_id: String,
+    }
+
+    impl CapabilityWorkerPeerPolicy for P2WorkerPeerPolicy {
+        fn authorize_peer(
+            &mut self,
+            peer: crate::broker::PeerCredentials,
+            binding: &CapabilityLaunchBinding,
+        ) -> bool {
+            self.expected_pid.lock().ok().and_then(|pid| *pid) == Some(peer.pid)
+                && binding.dispatch_id == self.expected_dispatch_id
+                && binding.generation == self.expected_generation
+                && binding.workload_id == self.expected_workload_id
+                && binding.sdk_lease_id == self.expected_sdk_lease_id
+        }
+    }
+
+    struct P2WorkerReadinessHandler {
+        expected: ReadinessEvidence,
+        ready_tx: mpsc::Sender<P2WorkerReadiness>,
+    }
+
+    impl CapabilityWorkerChannelHandler for P2WorkerReadinessHandler {
+        fn serve(
+            &self,
+            stream: &mut UnixStream,
+            session: &CapabilityWorkerSession,
+            registry: Arc<Mutex<CapabilityLaunchRegistry>>,
+            shutdown: Arc<AtomicBool>,
+        ) {
+            let Ok(peer) = capability_worker_channel::require_active_worker_session(
+                stream,
+                &registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                session,
+            ) else {
+                return;
+            };
+            let mut prefix = [0; 4];
+            if stream.read_exact(&mut prefix).is_err() {
+                return;
+            }
+            let length = u32::from_be_bytes(prefix) as usize;
+            if length == 0 || length > 4096 {
+                return;
+            }
+            let mut body = vec![0; length];
+            if stream.read_exact(&mut body).is_err() {
+                return;
+            }
+            let Ok(evidence) = serde_json::from_slice::<ReadinessEvidence>(&body) else {
+                return;
+            };
+            let binding = session.binding();
+            if evidence != self.expected
+                || binding.dispatch_id != evidence.dispatch_id
+                || binding.generation != evidence.generation
+                || binding.workload_id != evidence.workload_id
+                || binding.sdk_lease_id != evidence.sdk_lease_id
+            {
+                return;
+            }
+            let Ok(accepted) = capability_worker_channel::with_authenticated_worker_effect(
+                stream,
+                &mut registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                session,
+                |current| current == binding,
+            ) else {
+                return;
+            };
+            if !accepted
+                || self
+                    .ready_tx
+                    .send(P2WorkerReadiness {
+                        peer_pid: peer.pid,
+                        evidence,
+                    })
+                    .is_err()
+            {
+                return;
+            }
+
+            // Keep the authenticated channel live so the lifecycle test can
+            // prove that revoke invalidates the session before fencing.
+            while !shutdown.load(Ordering::Acquire) {
+                let active = registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .session_is_active(session, peer);
+                if !active {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn write_p2_worker_frame(stream: &mut UnixStream, value: &serde_json::Value) {
+        let body = serde_json::to_vec(value).unwrap();
+        stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&body).unwrap();
+    }
+
+    fn read_p2_worker_frame(stream: &mut UnixStream) -> serde_json::Value {
+        let mut prefix = [0; 4];
+        stream.read_exact(&mut prefix).unwrap();
+        let length = u32::from_be_bytes(prefix) as usize;
+        assert!((1..=4096).contains(&length));
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    /// The P2 fixture re-executes this test binary as its worker. Without the
+    /// one-use launch environment the parent test harness sees a no-op.
+    #[test]
+    fn p2_fixture_worker_authenticates_and_reports_ready() {
+        let (Ok(socket), Ok(handle), Ok(readiness)) = (
+            std::env::var(crate::workload::LaunchSecret::SOCKET_ENV),
+            std::env::var(crate::workload::LaunchSecret::HANDLE_ENV),
+            std::env::var("OZMA_P2_WORKER_READINESS"),
+        ) else {
+            return;
+        };
+        let evidence: ReadinessEvidence = serde_json::from_str(&readiness).unwrap();
+        // Give the parent a chance to bind the just-spawned PID into the peer
+        // policy before hello authentication is evaluated.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut stream = UnixStream::connect(socket).unwrap();
+        write_p2_worker_frame(
+            &mut stream,
+            &serde_json::json!({"schema_version":1,"launch_handle":handle}),
+        );
+        assert_eq!(read_p2_worker_frame(&mut stream)["accepted"], true);
+        write_p2_worker_frame(&mut stream, &serde_json::to_value(evidence).unwrap());
+        let mut byte = [0; 1];
+        assert_eq!(stream.read(&mut byte).unwrap(), 0, "revoked channel closes");
     }
 
     #[test]
@@ -2171,12 +2406,16 @@ mod tests {
             .unwrap()["generation"]
             .as_u64()
             .unwrap();
-        let mut launch_handles =
-            CapabilityLaunchRegistry::new("/run/ozmad/capability.sock".into()).unwrap();
+        let worker_socket = fixtures.directory.join("p2-capability-worker.sock");
+        let worker_socket_string = worker_socket.to_string_lossy().into_owned();
+        let launch_handles = Arc::new(Mutex::new(
+            CapabilityLaunchRegistry::new(worker_socket_string).unwrap(),
+        ));
         let dispatch_path = fixtures.directory.join("p2-shared-dispatch.json");
         let mut control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
         let mut service = build_workload_service(&fixtures, false);
         let mut backend = P2FixtureBackend::default();
+        let expected_worker_pid = Arc::clone(&backend.expected_worker_pid);
         let prepared = control
             .prepare(
                 &mut service,
@@ -2235,10 +2474,61 @@ mod tests {
         assert_eq!(backend.committed_starts.len(), 0);
         let revision = prepared.workload.desired_revision.unwrap();
         let resource_lease_id = prepared.workload.lease_id.clone();
+        let readiness = ReadinessEvidence {
+            dispatch_id: dispatch_id.clone(),
+            workload_id: workload_id.as_str().to_owned(),
+            desired_revision: revision,
+            generation,
+            sdk_lease_id: fixture["identity"]["serviceDispatchLease"]["leaseId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            outcome: ReadinessOutcome::Ready,
+        };
+        backend.worker_env = vec![(
+            "OZMA_P2_WORKER_READINESS".into(),
+            serde_json::to_string(&readiness).unwrap(),
+        )];
+        let listener =
+            crate::broker_listener::BrokerListener::bind(&worker_socket, Duration::from_secs(2))
+                .unwrap();
+        let worker_shutdown = Arc::new(AtomicBool::new(false));
+        let worker_server_shutdown = Arc::clone(&worker_shutdown);
+        let worker_registry = Arc::clone(&launch_handles);
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let worker_handler = Arc::new(P2WorkerReadinessHandler {
+            expected: readiness.clone(),
+            ready_tx,
+        });
+        let worker_policy_pid = Arc::clone(&expected_worker_pid);
+        let worker_policy_dispatch = dispatch_id.clone();
+        let worker_policy_generation = generation;
+        let worker_policy_workload = workload_id.as_str().to_owned();
+        let worker_policy_sdk_lease = readiness.sdk_lease_id.clone();
+        let worker_server = std::thread::spawn(move || {
+            listener.run_capability_workers(
+                worker_server_shutdown,
+                worker_registry,
+                Arc::new(move || P2WorkerPeerPolicy {
+                    expected_pid: Arc::clone(&worker_policy_pid),
+                    expected_dispatch_id: worker_policy_dispatch.clone(),
+                    expected_generation: worker_policy_generation,
+                    expected_workload_id: worker_policy_workload.clone(),
+                    expected_sdk_lease_id: worker_policy_sdk_lease.clone(),
+                }),
+                worker_handler,
+                Duration::from_secs(2),
+                2,
+            )
+        });
         let launch_secret = control
-            .issue_launch_secret(&mut launch_handles, &dispatch_id, generation)
+            .issue_launch_secret(
+                &mut launch_handles.lock().unwrap(),
+                &dispatch_id,
+                generation,
+            )
             .unwrap();
-        assert_eq!(launch_handles.pending_handles(), 1);
+        assert_eq!(launch_handles.lock().unwrap().pending_handles(), 1);
         control
             .start_with_launch_registry(
                 &mut service,
@@ -2251,7 +2541,7 @@ mod tests {
                     generation,
                     launch_secret: Some(launch_secret),
                 },
-                &mut launch_handles,
+                &mut launch_handles.lock().unwrap(),
             )
             .unwrap();
         control
@@ -2266,24 +2556,20 @@ mod tests {
                     generation,
                     launch_secret: None,
                 },
-                &mut launch_handles,
+                &mut launch_handles.lock().unwrap(),
             )
             .unwrap();
-        assert_eq!(launch_handles.pending_handles(), 1);
+        let authenticated_readiness = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(authenticated_readiness.evidence, readiness);
+        assert_eq!(
+            Some(authenticated_readiness.peer_pid),
+            *expected_worker_pid.lock().unwrap()
+        );
+        assert_eq!(launch_handles.lock().unwrap().pending_handles(), 0);
+        assert_eq!(launch_handles.lock().unwrap().active_sessions(), 1);
         assert_eq!(backend.committed_starts.len(), 1);
         assert_eq!(backend.live_owners.len(), 1);
         assert_eq!(backend.max_live_owners, 1);
-        let readiness = ReadinessEvidence {
-            dispatch_id: dispatch_id.clone(),
-            workload_id: workload_id.as_str().to_owned(),
-            desired_revision: revision,
-            generation,
-            sdk_lease_id: fixture["identity"]["serviceDispatchLease"]["leaseId"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-            outcome: ReadinessOutcome::Ready,
-        };
         // The caller drops the committed reply to model a lost response.
         let _lost_readiness_reply = control
             .record_readiness(&step_request("readiness"), readiness.clone())
@@ -2319,7 +2605,7 @@ mod tests {
             .find(|entry| entry.record.dispatch_id == dispatch_id)
             .unwrap();
         assert!(recovery.recovery_required);
-        let unsupported_paths = ["same_owner_readmit", "authenticated_launch_handle"];
+        let unsupported_paths = ["same_owner_readmit"];
         assert!(unsupported_paths.contains(&"same_owner_readmit"));
 
         let verifier =
@@ -2353,14 +2639,15 @@ mod tests {
                     now: fixtures.now,
                     now_ms: 1_800_000_100_001,
                 },
-                &mut launch_handles,
+                &mut launch_handles.lock().unwrap(),
             )
             .unwrap();
         assert!(revoked.observed_stopped);
         assert!(backend.live_owners.is_empty());
         assert_eq!(backend.committed_starts.len(), 1);
         assert_eq!(backend.max_live_owners, 1);
-        assert_eq!(launch_handles.pending_handles(), 0);
+        assert_eq!(launch_handles.lock().unwrap().pending_handles(), 0);
+        assert_eq!(launch_handles.lock().unwrap().active_sessions(), 0);
         assert!(matches!(
             control.record_readiness(
                 "p2-stale-readiness-after-revoke",
@@ -2394,7 +2681,7 @@ mod tests {
                     expected_workload_revision: revision,
                     time,
                 },
-                &mut launch_handles,
+                &mut launch_handles.lock().unwrap(),
             )
             .unwrap();
         assert!(stopped.observed_stopped);
@@ -2415,7 +2702,7 @@ mod tests {
                 .unwrap(),
             "provider and SDK leases must stay distinct"
         );
-        assert!(unsupported_paths.contains(&"authenticated_launch_handle"));
+        assert_eq!(unsupported_paths, ["same_owner_readmit"]);
         eprintln!(
             "P2 shared fixture: one start effect; owner fenced/released; unsupported={unsupported_paths:?}"
         );
@@ -2427,6 +2714,8 @@ mod tests {
             crate::capability_dispatch::DispatchPhase::Revoked { .. }
         ));
         drop(reopened);
+        worker_shutdown.store(true, Ordering::Release);
+        worker_server.join().unwrap().unwrap();
         fs::remove_dir_all(fixtures.directory).unwrap();
     }
 
