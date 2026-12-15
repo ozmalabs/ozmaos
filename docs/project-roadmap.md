@@ -5290,6 +5290,30 @@ existing single mutable runtime owner. This is greenfield ABI work: old wire
 forms remain rejected, with no compatibility fallback. No source change is
 claimed by this audit.
 
+**A44 provider-grant cryptographic boundary review:** SDK candidate
+`controller-migration/a44-contract` at `89695df` defines `provider_grant` as a
+version-1 list of qualified provider selectors and `pg1_` opaque 32-byte
+random bearer handles. The provider stores a token hash and authorization
+record; it does not receive signed claims in the capability context. The prose
+requires authenticated controller-to-provider issuance, derives claims from
+trusted state, checks freshness and revocation at admission/replay, and has
+strong receipt/retry rules. Therefore no A6 signing domain should be reused
+for the grant token: the token is provider-local online authorization state,
+distinct from controller-capability manifest signatures, portable-app
+publisher signatures, and controller request receipts. The candidate does
+not yet define the authenticated issuance protocol and peer identity mapping,
+token hash/KDF and comparison rules, trusted RNG/entropy and collision
+handling, provider key/bootstrap/rotation lifecycle, canonical encoding of
+the bound claims and effect digest, or the wire/API by which the provider
+checks freshness and serialized revocation. Its vectors validate envelope
+shape/audience selection and replay rules, not an issued token against a real
+provider verifier or crash-durable admission store. Freeze those provider
+interfaces and add issuance, wrong-controller, wrong-claim, expiry, revoked,
+stale-revision, concurrent-revoke/admit, and crash/retry vectors before
+production verifier work. Keep bearer tokens out of logs and bind issuer and
+provider audience to independently authenticated identities. No legacy
+fallback is part of this candidate.
+
 ### A6 portable-app publisher vector increment (2026-12-16)
 
 Added a real ML-DSA-65 v3 portable-app publisher vector at
