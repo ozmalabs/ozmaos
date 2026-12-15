@@ -20,7 +20,8 @@ use crate::capability_worker_control::{
 use crate::local_lease_coordinator::LocalLeaseBackend;
 use crate::membership_credential::SignedMembershipCredential;
 use crate::mesh_local_admission::{
-    LocalAdmissionTime, MeshWorkloadService, MeshWorkloadStop, TrustedMeshLeaseContext,
+    LocalAdmissionTime, MeshRevokedWorkloadStop, MeshWorkloadService, MeshWorkloadStop,
+    TrustedMeshLeaseContext,
 };
 use crate::workload::WorkloadId;
 use serde_json::json;
@@ -57,6 +58,8 @@ impl AuthorizedCapabilityLifecycle {
                 | CapabilityControlOperation::Observe
                 | CapabilityControlOperation::Stop
                 | CapabilityControlOperation::Cancel
+                | CapabilityControlOperation::Reconcile
+                | CapabilityControlOperation::Revoke
         ) || !valid_id(&dispatch_id)
             || !valid_id(&request_id)
             || (operation == CapabilityControlOperation::Start && generation == 0)
@@ -121,16 +124,14 @@ impl<B: LocalLeaseBackend> CapabilityControlHandler<AuthorizedCapabilityLifecycl
         }
         match authorized.operation {
             CapabilityControlOperation::Observe => self.observe(authorized),
+            CapabilityControlOperation::Reconcile => self.reconcile(authorized),
             CapabilityControlOperation::Start => self.start(authorized),
             CapabilityControlOperation::Stop | CapabilityControlOperation::Cancel => {
                 self.stop(authorized)
             }
-            // Reconcile requires an authenticated host readmit proof. Revoke
-            // requires the signed revocation workflow, not controller claims.
-            CapabilityControlOperation::Reconcile | CapabilityControlOperation::Revoke => {
-                Err(BrokerFault::Unsupported)
-            }
+            // Prepare still requires a separately trusted admission intent.
             CapabilityControlOperation::Prepare => Err(BrokerFault::Unsupported),
+            CapabilityControlOperation::Revoke => self.revoke(authorized),
         }
     }
 }
@@ -145,6 +146,30 @@ impl<B: LocalLeaseBackend> CapabilityLifecycleHandler<'_, B> {
             .observe(self.service, &authorized.dispatch_id)
             .ok_or(BrokerFault::NotFound)?;
         encode(observation)
+    }
+
+    fn reconcile(
+        &self,
+        authorized: &AuthorizedCapabilityLifecycle,
+    ) -> Result<StrictJson, BrokerFault> {
+        let observation = self
+            .control
+            .observe(self.service, &authorized.dispatch_id)
+            .ok_or(BrokerFault::NotFound)?;
+        let recovery_required = observation.recovery_required;
+        Ok(StrictJson(json!({
+            "recovery": {
+                "required": recovery_required,
+                "readmission": "unsupported",
+                "next_action": if recovery_required {
+                    "signed_revocation_or_operator_recovery"
+                } else {
+                    "none"
+                },
+                "replacement_started": false,
+            },
+            "observation": observation,
+        })))
     }
 
     fn start(
@@ -233,6 +258,52 @@ impl<B: LocalLeaseBackend> CapabilityLifecycleHandler<'_, B> {
                     request_id: authorized.request_id.clone(),
                     expected_workload_revision: expected_revision,
                     time: authorized.time,
+                },
+                self.launch_registry,
+            )
+            .map_err(map_control_error)?;
+        let observation = self
+            .control
+            .observe(self.service, &authorized.dispatch_id)
+            .ok_or(BrokerFault::Uncertain)?;
+        Ok(StrictJson(json!({
+            "effect": {
+                "observed_stopped": stopped.observed_stopped,
+                "desired_revision": stopped.desired_revision,
+                "disposition": match stopped.disposition {
+                    crate::local_lease_coordinator::StopDisposition::Released => "released",
+                    crate::local_lease_coordinator::StopDisposition::PendingFenceOrDrain => "pending_fence_or_drain",
+                },
+            },
+            "observation": observation,
+        })))
+    }
+
+    fn revoke(
+        &mut self,
+        authorized: &AuthorizedCapabilityLifecycle,
+    ) -> Result<StrictJson, BrokerFault> {
+        let observation = self
+            .control
+            .observe(self.service, &authorized.dispatch_id)
+            .ok_or(BrokerFault::NotFound)?;
+        let expected_workload_revision =
+            observation.desired_revision.ok_or(BrokerFault::Conflict)?;
+        let workload_id = WorkloadId::parse(observation.ozma_workload_id.clone())
+            .map_err(|_| BrokerFault::BackendUnavailable)?;
+        let stopped = self
+            .control
+            .revoke_with_launch_registry(
+                self.service,
+                self.backend,
+                &authorized.dispatch_id,
+                MeshRevokedWorkloadStop {
+                    identity: authorized.trusted.identity.clone(),
+                    workload_id,
+                    request_id: authorized.request_id.clone(),
+                    expected_workload_revision,
+                    now: authorized.time.now,
+                    now_ms: authorized.time.now_ms,
                 },
                 self.launch_registry,
             )

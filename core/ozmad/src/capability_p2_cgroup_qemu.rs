@@ -23,8 +23,8 @@ use crate::capability_worker_channel::{
     self, CapabilityWorkerChannelHandler, NativeProcessWorkerPeerPolicy,
 };
 use crate::capability_worker_control::{
-    CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
-    CapabilityWorkerControl, VerifiedWorkloadAuthority,
+    CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityWorkerControl,
+    VerifiedWorkloadAuthority,
 };
 use crate::cgroup_v2::{CgroupManager, Limits, WorkloadUidAllocator};
 use crate::enrollment::{EnrollmentIdentity, NodeId, PublicKeyFingerprint};
@@ -35,8 +35,8 @@ use crate::enrollment_revocation_anchor::{RevocationAnchorError, RevocationSeque
 use crate::local_lease_coordinator::{LocalLeaseBackend, LocalLeaseCoordinator};
 use crate::membership_credential::{PinnedMembershipVerifier, SignedMembershipCredential};
 use crate::mesh_local_admission::{
-    LocalAdmissionTime, MeshLocalAdmission, MeshRevokedWorkloadStop, MeshWorkloadService,
-    MeshWorkloadSubmit, TrustedMeshLeaseContext,
+    LocalAdmissionTime, MeshLocalAdmission, MeshWorkloadService, MeshWorkloadSubmit,
+    TrustedMeshLeaseContext,
 };
 use crate::placement_model::ResourceVector;
 use crate::resource_graph_lease::{
@@ -704,6 +704,14 @@ fn fixture_o1_allowlist(
             CapabilityControlOperation::Stop,
         ),
         (
+            fixture_request(fixture, "reconcile"),
+            CapabilityControlOperation::Reconcile,
+        ),
+        (
+            fixture_request(fixture, "revoke"),
+            CapabilityControlOperation::Revoke,
+        ),
+        (
             "p2-qemu-cancel-after-stop".into(),
             CapabilityControlOperation::Cancel,
         ),
@@ -1039,10 +1047,24 @@ mod tests {
         let mut authorizer = FixtureO1Authorizer {
             expected_peer: peer(),
             allowed: [
-                ("p2-start-1".into(), CapabilityControlOperation::Start),
-                ("p2-observe-1".into(), CapabilityControlOperation::Observe),
-                ("p2-stop-1".into(), CapabilityControlOperation::Stop),
-                ("p2-cancel-1".into(), CapabilityControlOperation::Cancel),
+                ("p2-start-1".into(), vec![CapabilityControlOperation::Start]),
+                (
+                    "p2-observe-1".into(),
+                    vec![CapabilityControlOperation::Observe],
+                ),
+                ("p2-stop-1".into(), vec![CapabilityControlOperation::Stop]),
+                (
+                    "p2-cancel-1".into(),
+                    vec![CapabilityControlOperation::Cancel],
+                ),
+                (
+                    "p2-reconcile-1".into(),
+                    vec![CapabilityControlOperation::Reconcile],
+                ),
+                (
+                    "p2-revoke-1".into(),
+                    vec![CapabilityControlOperation::Revoke],
+                ),
             ]
             .into(),
             dispatch_id: "dispatch-p2-grid".into(),
@@ -1637,49 +1659,67 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     }
     eprintln!("p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0");
 
-    // Same-owner adoption after a real Ozmad restart remains unsupported; do
-    // not relaunch. The development fixture therefore reconciles via signed
-    // revocation and the existing cgroup fence/drain path.
-    let readmit = control.start_with_launch_registry(
+    // Same-owner adoption after a real Ozmad restart remains unsupported.
+    // O1 Reconcile reports that recovery is required without attempting a
+    // readmission or replacement.
+    let reconcile = invoke_o1_transport(
+        &mut control,
         &mut service,
         &mut backend,
-        &service_authority,
-        CapabilityStartRequest {
-            request_id: "p2-qemu-readmit-unsupported".into(),
-            dispatch_id: dispatch_id.clone(),
-            expected_revision: revision,
-            generation,
-            launch_secret: None,
-        },
-        &mut *launches.lock().map_err(|_| invalid("launch lock"))?,
-    );
-    if !matches!(
-        readmit,
-        Err(crate::capability_worker_control::CapabilityWorkerControlError::RecoveryRequired)
-    ) || backend.starts != 1
+        &launches,
+        &o1_allowlist,
+        &o1_receipt_path,
+        CapabilityControlOperation::Reconcile,
+        &dispatch_id,
+        &fixture_request(&fixture, "reconcile"),
+        generation,
+        membership.clone(),
+        trusted.clone(),
+        time,
+        false,
+    )?;
+    let reconcile_value = o1_success(&reconcile)?;
+    if reconcile.disposition != O1ReceiptDisposition::Executed
+        || reconcile_value["recovery"]["required"] != true
+        || reconcile_value["recovery"]["readmission"] != "unsupported"
+        || reconcile_value["recovery"]["replacement_started"] != false
+        || reconcile_value["observation"]["recovery_required"] != true
+        || backend.starts != 1
+        || backend.max_owners != 1
+        || backend.owners.len() != 1
     {
-        return Err(invalid("unsupported readmission attempted a replacement"));
+        return Err(invalid(
+            "O1 Reconcile did not report recovery without replacement",
+        ));
     }
-    eprintln!("p2-cgroup-readmit=unsupported,replacement-starts=0");
+    eprintln!(
+        "p2-cgroup-o1-reconcile=recovery-required,readmission-unsupported,replacement-starts=0"
+    );
     drop(service);
     let mut service = workload_service(&authority_state, true);
-    let revoke_id = fixture_request(&fixture, "revoke");
-    control
-        .revoke_with_launch_registry(
-            &mut service,
-            &mut backend,
-            &dispatch_id,
-            MeshRevokedWorkloadStop {
-                identity: authority_state.identity.clone(),
-                workload_id: workload_id.clone(),
-                request_id: revoke_id,
-                expected_workload_revision: revision,
-                now: authority_state.now,
-                now_ms: authority_state.now_ms + 1,
-            },
-            &mut *launches.lock().map_err(|_| invalid("launch lock"))?,
-        )
-        .map_err(io::Error::other)?;
+    let revoke = invoke_o1_transport(
+        &mut control,
+        &mut service,
+        &mut backend,
+        &launches,
+        &o1_allowlist,
+        &o1_receipt_path,
+        CapabilityControlOperation::Revoke,
+        &dispatch_id,
+        &fixture_request(&fixture, "revoke"),
+        generation,
+        membership.clone(),
+        trusted.clone(),
+        time,
+        false,
+    )?;
+    let revoke_value = o1_success(&revoke)?;
+    if revoke.disposition != O1ReceiptDisposition::Executed
+        || revoke_value["effect"]["observed_stopped"] != true
+    {
+        return Err(invalid("O1 Revoke did not complete signed fence/drain"));
+    }
+    eprintln!("p2-cgroup-o1-revoke=signed-snapshot,fence-drain,observed-stopped");
     if !backend.owners.is_empty() || backend.starts != 1 || backend.fences != 1 {
         return Err(invalid("revocation did not fence one owner exactly once"));
     }
@@ -1724,7 +1764,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     if cancel_value["effect"]["observed_stopped"] != true || backend.fences != 1 {
         return Err(invalid("cancel after stop was not idempotent"));
     }
-    eprintln!("p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=start,observe,stop,cancel");
+    eprintln!("p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=start,observe,reconcile,revoke,stop,cancel");
     if cgroup_path.exists() {
         return Err(invalid("workload cgroup remains after cleanup"));
     }

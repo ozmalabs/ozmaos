@@ -6,7 +6,7 @@ Status: **OzmaOS side partial; joined P2 gate remains open.**
 
 The test/QEMU-only `CapabilityLifecycleHandler` in
 [`capability_control_lifecycle.rs`](../core/ozmad/src/capability_control_lifecycle.rs)
-now composes O1 start, observe, stop and cancel operations with the existing
+now composes O1 start, observe, reconcile, revoke, stop and cancel operations with the existing
 `CapabilityWorkerControl`, launch registry, workload service, local lease
 backend and authenticated worker channel. Its authorization context is only
 constructible inside the crate from trusted policy inputs and binds operation,
@@ -22,14 +22,15 @@ channel. Both `p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup`
 and `p2_shared_fixture_runs_with_native_process_and_authenticated_worker_channel`
 pass, along with `cargo check -p ozmad --features qemu-smoke`.
 
-This advances handler composition only. `prepare` remains unsupported at this
-boundary because trusted manifest/admission and provider-grant resolution are
-not composed. `reconcile` remains unsupported without a trusted host readmit
-proof; `revoke` remains on the separate signed-revocation path. The fixture
-does not establish production peer-to-controller authentication, verified
-provider grants, durable outer O1 request receipts, successful same-owner
-readmission after an Ozmad restart, or hard process-tree containment. Keep the
-joined P2 gate open and preserve those gaps in its result.
+This advances development handler composition only. `prepare` remains
+unsupported at this boundary because trusted manifest/admission and
+provider-grant resolution are not composed. `reconcile` is read-only: it
+reports recovery required, readmission unsupported, and no replacement
+started. `revoke` now routes through the existing signed-revocation and
+fence/drain path using trusted authorizer context. Neither operation provides
+production peer-to-controller authentication or verified provider grants.
+Same-owner readmission after an actual Ozmad restart and joined controller P2
+remain open.
 
 ## Internal O1 receipt journal scaffold (2026-12-16)
 
@@ -54,7 +55,8 @@ listener, or establish production durability or recovery policy. Do not count
 it as the O1 outer receipt gate or joined P2.
 
 - Shared candidate fixture: `docs/test-vectors/capability-worker-lifecycle-v1.json`
-- Fixture SHA-256: `e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69`
+- Latest fixture SHA-256: `545bde19801149c67da641cdcbe1d743b6b202d5fd2308f2228e8dc6e6c1dfbc`;
+  earlier retained runs use `e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69`.
 - OzmaOS test: `cargo test -p ozmad p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup -- --nocapture`
 - Result: passed on the development in-process `CapabilityWorkerControl` composition with synthetic membership/provider authority and a fake backend.
 
@@ -227,3 +229,38 @@ scope bytes and peer allowlist are synthetic development inputs. This does not
 install a production O1 endpoint, prove provider-grant authentication, run
 Kiro's controller adapter, resolve Pending work automatically, or establish
 same-owner adoption after an Ozmad restart; joined P2 remains open.
+
+### O1 Reconcile and Revoke QEMU increment (2026-12-16)
+
+The shared fixture now has a Reconcile request ID; latest fixture SHA-256 is
+`545bde19801149c67da641cdcbe1d743b6b202d5fd2308f2228e8dc6e6c1dfbc`.
+The QEMU probe routed Reconcile and Revoke through the versioned O1 framed
+handler and receipt wrapper. Reconcile reported `recovery_required`,
+`readmission=unsupported`, and `replacement_started=false`; the run retained
+one start effect and one live owner. Revoke used the fixture's signed
+revocation snapshot, fenced and drained the worker, denied late readiness, and
+left Stop/Cancel idempotent with zero active sessions and no remaining cgroup.
+
+Command:
+`OZMA_QEMU_BOOT_SECONDS=90 scripts/qemu-cgroup-v2-smoke.sh --p2 /tmp/ozmaos-3b-explicit-algorithm-policy-20261215/inputs/provisional-vmlinuz /tmp/ozmaos-p2-o1-reconcile-revoke-20261216`.
+The closed report SHA-256 is
+`c87f6f61df0a399e2ee6918c13f5528570bf6ae83e151ac66802ea412dc055ef`; guest-log
+SHA-256 is
+`7f90cf7b32a61c3f16ae91986b84226d38b4b6d883b19f6eff3cc71ae6dae2aa`. The
+report validator passes. It records hard cgroup process-tree containment for
+this development guest, one live owner/start effect, authenticated worker
+readiness and interrupted-reply replay, O1 outer receipt replay, and cleanup.
+Qualification remains `none`.
+
+Focused validation also passed: QEMU authorizer selector 1/1, both shared P2
+Rust lifecycle selectors 1/1, report-validator suite 11/11, and
+`cargo fmt --check -p ozmad`. An initial guest attempt stopped before lifecycle
+execution because the fixture lacked `p2-reconcile-1`; adding the request ID
+changed the fixture digest above, and the rerun passed.
+
+This is still OzmaOS-only development evidence. The peer allowlist and
+authority are synthetic; the receipt scope is synthetic; the QEMU guest kept
+the provider process alive while reopening state, so it does not prove actual
+Ozmad process restart/adoption. O1 Prepare, production listener/authorizer and
+receipt policy, verified A4 provider grants, and Kiro's controller
+`WorkloadBackend` adapter remain open. Do not mark joined P2 complete.

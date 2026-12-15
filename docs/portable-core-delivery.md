@@ -2197,5 +2197,7 @@ including stop completion before catalog transitions, committed-feed recovery,
 foreign-owner isolation, and cleanup. The strict report validator accepted
 the complete artifact. This verifies the wait-before-transition correction for
 the native host case; it remains development evidence, not 2C qualification.
-The overall workflow remains in progress on Core QEMU, while its native macOS
-job was canceled. Keep 2C `in_progress` and qualification `none`.
+The Core QEMU job and all other completed jobs passed; the native macOS job was
+canceled, so the overall workflow conclusion is failure because that job did
+not complete. This is not a Core QEMU or Windows SCM failure. Keep 2C
+`in_progress` and qualification `none`.

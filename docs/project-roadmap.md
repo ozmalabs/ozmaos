@@ -255,7 +255,7 @@ dispatch result or qualification is claimed; see the A4 row in
 | Caller and grants | The QEMU O1 framed-transport probe binds kernel PID/UID/GID to a fixture-only allowlist and fixed test context. Existing local broker paths bind peer credentials and app/session context. | Production controller identity and authenticated provider grant are not composed. Verify both controller scope and provider grant at every effect boundary, including revocation/in-flight-effect behavior. |
 | Manifest to instance and lease | `CapabilityDispatchRecord` keeps dispatch, SDK lease ID/scope, workload ID, `ResourceLease` ID and fencing epoch distinct. The shared P2 fixture supplies those records synthetically. | No controller capability-manifest/dispatch-template resolver or joined mapping to controller instance and qualified `{mesh,id}` identity. A44 QREF/provider-grant proposals remain non-normative. |
 | Lease delivery and launch | QEMU/native P2 gives a one-use launch secret to the exact authenticated child; `ResourceLease` and fence records reserve and drain OS resources. | No worker-delivered SDK lease authority/epoch or effect-bound epoch enforcement. A one-use launch secret is not a service lease. Hot-swap needs old-owner fence plus exact drain acknowledgement before next-owner grant; Ozmad has no generic handoff record. |
-| Dispatch to mutation | O1 framed `UnixStream::pair` exercises Start, exact Start retry, Observe, Stop and Cancel against the lifecycle handler. Its QEMU-only receipt wrapper persists Pending and the terminal response; a dropped Start reply replays the exact saved response after journal reopen with one inner start effect and one owner. The fixture-only authorizer is synthetic. | Prepare/admit and provider-grant resolution are not O1-handler composed; the transport and receipt journal are not a production endpoint. Production receipt policy/durability and Kiro's `WorkloadBackend` adapter remain separate gates. |
+| Dispatch to mutation | O1 framed `UnixStream::pair` exercises Start, exact Start retry, Observe, Reconcile, Revoke, Stop and Cancel against the development lifecycle handler. Its QEMU-only receipt wrapper persists Pending and the terminal response; a dropped Start reply replays the exact saved response after journal reopen with one inner start effect and one owner. Reconcile reports recovery without readmission/replacement; Revoke uses signed revocation and fence/drain. The fixture-only authorizer is synthetic. | Prepare/admit and provider-grant resolution are not O1-handler composed; the transport and receipt journal are not a production endpoint. Production receipt policy/durability and Kiro's `WorkloadBackend` adapter remain separate gates. |
 | Mutation to observed state and cleanup | Authenticated worker readiness is bound to exact child/dispatch/generation/lease and replayed after journal reopen. Revoke, fence/drain, late-readiness denial and cgroup cleanup are covered; same-owner readmission returns `RecoveryRequired` without replacement. | No controller event/state correlation through the Kiro adapter, no Ozmad Supervisor restart adoption, and no proof of stale-handle rejection across the joined production boundary. Hard containment is proven only in the opt-in cgroup guest. |
 
 These layers establish OS backend behavior, not end-to-end A4. Keep
@@ -546,8 +546,10 @@ The dedicated transport itself is reusable in production builds:
 `BrokerListener::run_capability_control` serves the bounded O1 protocol from
 `capability_control_protocol.rs`. The effectful `CapabilityLifecycleHandler`,
 `CapabilityWorkerControl`, launch registry, and outer receipt journal remain
-test/QEMU-only, and the handler does not implement Prepare, Reconcile, or
-Revoke. `main` opens the ordinary workload store/backend but its runtime
+test/QEMU-only. The development handler now implements read-only Reconcile
+(reporting recovery without adoption or replacement) and signed-revocation
+Revoke through fence/drain; O1 Prepare remains unsupported. `main` opens the
+ordinary workload store/backend but its runtime
 listener is composed with `mesh_workloads: None`; it does not construct the
 O1 authorizer, service, or dispatch resolver.
 
@@ -564,10 +566,12 @@ grant. Keep effectful O1 requests fail-closed until those inputs are resolved.
 The next provider slice is an O1 command path through the existing single-owner
 runtime, first for an already admitted dispatch and with a trusted peer/grant
 resolver plus production-scoped receipts. Admission needs an agreed, trusted
-intent record; restart reconciliation needs an exact host readmit proof; revoke
-must compose the signed revocation and fence/drain workflow. These remain open
-gates; the synthetic QEMU authorizer and `UnixStream::pair` receipt probe do
-not satisfy them.
+intent record; restart reconciliation needs an exact host readmit proof; the
+new signed-revocation handler still needs production authorization and
+composition. These remain open gates; synthetic QEMU authority and the
+`UnixStream::pair` receipt probe do not satisfy them. The latest development
+Reconcile/Revoke result is recorded in
+[`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
 
 The O1 preparation seam now also supports `prepare_with_reserved_lease`,
 which reuses the exact caller-authorized `ResourceLease` and validates its
@@ -607,30 +611,37 @@ after its exact drain acknowledgement. This establishes a fail-closed stop
 reconciliation path, not adoption/readmission. A terminal dispatch also rejects
 old readiness evidence. The native backend now accepts one-shot launch
 authority through `prepare_launch` and passes the socket path and handle to
-the initial child environment without journaling them. Authenticated broker
-transport, handle minting and verification, signed artifact and provider-grant
-resolution, successful readmission, stale-handle rejection, and execution of
-the fixture by Kiro's host adapter still need evidence. The current OzmaOS-only fixture result is recorded in
+the initial child environment without journaling them. The QEMU development
+path now exercises handle delivery, authenticated worker readiness, O1 framed
+Start/Observe/Reconcile/Revoke/Stop/Cancel and receipt replay under a synthetic
+peer policy. Production controller identity, provider-grant and artifact
+resolution, actual Ozmad restart readmission, cross-restart stale-handle
+rejection, and execution by Kiro's host adapter still need evidence. The current
+OzmaOS-only fixture result is recorded in
 [`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
 The development P2 sequence is captured in
-[`capability-worker-lifecycle-v1.json`](test-vectors/capability-worker-lifecycle-v1.json)
-(SHA-256 `e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69`).
-It is a candidate shared fixture for Kiro's host adapter and Ozmad, not an SDK
-wire contract; it uses synthetic test grants and calls out the A44 identity
-proposal as pending. The live controller plan specified no fixture path or
-schema, so joint review of this candidate and its evidence output format is
-still needed.
+[`capability-worker-lifecycle-v1.json`](test-vectors/capability-worker-lifecycle-v1.json).
+Its latest revision adds a request ID for O1 Reconcile; SHA-256 is
+`545bde19801149c67da641cdcbe1d743b6b202d5fd2308f2228e8dc6e6c1dfbc`.
+Earlier evidence uses the preceding fixture digest
+`e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69`. This is
+a candidate shared fixture for Kiro's host adapter and Ozmad, not an SDK wire
+contract; it uses synthetic test grants and calls out the A44 identity proposal
+as pending. Joint review of the fixture and evidence format is still needed.
 The host-side B1 adapter on `controller-migration/b1-capability` (worktree
 HEAD `ab753a4e5`) expects synchronous `capabilities`, `inspect`, `apply`, and
 `prepare_launch`. Ozmad's internal [`WorkloadBackend`](../core/ozmad/src/workload.rs)
 now exposes those methods, with `prepare_launch` failing closed by default and
 the native process backend implementing one-shot local environment delivery.
-The O1 coordinator remains a development-only in-process module, not an
-authenticated RPC or trait adapter, and it does not mint or authenticate
-launch handles. Kiro's adapter has not run the candidate fixture; the trait
+The O1 lifecycle handler remains development-only, not a production
+authenticated RPC or trait adapter. QEMU now exercises Start/Observe,
+read-only Reconcile, signed-revocation Revoke, Stop, and Cancel through the
+framed O1 handler with receipts. Reconcile reports recovery without asserting
+readmission or starting a replacement; same-owner adoption remains
+unsupported. Kiro's adapter has not run the candidate fixture; the trait
 shape alignment is not provider conformance evidence.
-The module remains behind `cfg(test|qemu-smoke)` and production `main` does
-not install it; keep broker composition fail-closed. Kiro owns the controller
+The lifecycle modules remain behind `cfg(test|qemu-smoke)` and production
+`main` does not install them; keep broker composition fail-closed. Kiro owns the controller
 `WorkloadBackend` adapter, while OzmaOS owns this versioned authenticated
 provider boundary. The existing Ozmad lease/fence records are reusable for
 OS-side resource reservation and monotonic fencing through an explicit
@@ -640,14 +651,14 @@ lease.
 The P2 readiness audit found no controller `OzmadWorkloadBackend` adapter or
 joined runner in P1 (`ozma-p1`, `controller-migration/p1-grid`, `733d4ab04`)
 or B1 (`ozma-b1`, `controller-migration/b1-capability`, `ab753a4e5`). B1 has
-the conventional-host supervisor only. The current runnable shared-fixture
-selector is `p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup`
-in `mesh_local_admission.rs`; it exercises the OzmaOS coordinator with a fake
-backend, not the O1 socket/handler or Kiro's local adapter. It passes one start
-effect and cleanup checks but records `same_owner_readmit` and
-`authenticated_launch_handle` unsupported. Do not report the joined P2 gate as
-passed until the adapter invokes the versioned O1 service and the shared
-fixture's full acceptance assertions are covered end to end.
+the conventional-host supervisor only. The selector
+`p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup` in
+`mesh_local_admission.rs` remains a fake-backend coordinator check. Its native
+process companion and the QEMU probe cover the worker channel and development
+O1 handler; they do not call Kiro's local adapter. Readmission after an actual
+Ozmad process restart remains unsupported. Do not report the joined P2 gate as
+passed until the adapter invokes O1 and the fixture's acceptance assertions
+run end to end.
 
 Transport integration is a separate gate: `contracts/broker` has a closed
 operation enum on global protocol v1, and production `main` currently passes
@@ -660,11 +671,12 @@ artifacts from trusted records. The accepted-stream path reads kernel peer
 credentials and runs an O1-specific preflight and authorization interface,
 then dispatches only after authorization;
 `BrokerListener::run_capability_control` can host it on a separate socket
-path without using broker-v1 request types. This transport is not yet composed
-with the bounded worker-channel listener and remains plumbing, not an
-O1 identity policy: no trusted controller binding, typed operation payloads,
-durable receipt integration, verified artifact/grant resolver, lifecycle
-handler composition, dedicated production socket, or joined P2 result exists.
+path without using broker-v1 request types. The QEMU development probe composes
+this transport with the worker channel, lifecycle handler and receipt journal.
+Production still lacks trusted controller binding, a verified artifact/grant
+resolver, composition inside the single-owner runtime, a dedicated production
+socket, and a joined P2 result. The request payload remains a dispatch selector;
+the provider must resolve all authority from trusted state.
 The control operation enum no longer accepts `readiness`: only the separate
 authenticated worker channel can submit readiness evidence, so the controller
 cannot assert that its workload became ready. A negative protocol test checks
@@ -4737,7 +4749,8 @@ promote candidate schemas before versioned fixtures and both-consumer evidence.
 
 The test/QEMU-only
 [`CapabilityLifecycleHandler`](../core/ozmad/src/capability_control_lifecycle.rs)
-now composes O1 start, observe, stop and cancel with the existing coordinator,
+now composes O1 start, observe, read-only reconcile, signed-revocation revoke,
+stop and cancel with the existing coordinator,
 launch registry, local workload service and backend. Its crate-private
 authorization context binds operation, dispatch, request ID, generation,
 signed membership credential, trusted lease context and time. The NativeProcess
@@ -4748,10 +4761,12 @@ and `cargo check -p ozmad --features qemu-smoke` passes.
 
 This does not close P2. `prepare` is unsupported at the handler boundary until
 manifest/admission and provider-grant resolution are composed; `reconcile`
-needs trusted host readmit proof; `revoke` remains on the separate
-signed-revocation path. Production peer-to-controller authentication, verified
+only reports recovery because no trusted host readmit proof is available;
+`revoke` now runs the existing signed-revocation fence/drain path in the
+development handler. Production peer-to-controller authentication, verified
 provider grants, production receipt policy/durability, same-owner readmission
-after Ozmad restart and hard process-tree containment remain unproved. See
+after Ozmad restart, and containment outside the opt-in cgroup guest remain
+unproved. See
 [`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
 
 ### Kiro reconciliation handoff: P2, A4 and A6 (2026-12-16)
@@ -4900,6 +4915,7 @@ records 38 cases, 58 stages, `failure=null`, `cleanup=passed`, and
 `qualification=none`. The `file_entry_cursor_authorization_matrix` now passes,
 including catalog stop/start transitions, committed-feed recovery, foreign
 owner isolation, and cleanup. This confirms the wait-before-transition
-correction for this hosted run. The run is still in progress: its Core QEMU job
-has not completed, and the native macOS job was canceled. Keep 2C in progress
-and qualification none.
+correction for this hosted run. The Core QEMU job and all other completed jobs
+passed; the native macOS job was canceled, so the workflow's overall
+conclusion is failure because that job did not complete. This is not a Core
+QEMU or Windows SCM failure. Keep 2C in progress and qualification none.

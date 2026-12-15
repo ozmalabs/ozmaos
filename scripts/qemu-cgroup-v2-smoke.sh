@@ -96,9 +96,10 @@ if [[ "$P2_ENABLED" -eq 1 ]]; then
     'p2-cgroup-prepare=committed,spawned=0'
     'p2-cgroup-start=one-owner,one-effect,populated-1'
     'p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0'
-    'p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=start,observe,stop,cancel'
+    'p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=start,observe,reconcile,revoke,stop,cancel'
     'p2-cgroup-o1-receipts=auth-before-receipt,pending-durable,reopen-unresolved,changed-typed-request-conflict,reply-dropped,reopened-exact-response-replay,outer-receipt-replays=1,inner-workload-start-effects=1,owners=1'
-    'p2-cgroup-readmit=unsupported,replacement-starts=0'
+    'p2-cgroup-o1-reconcile=recovery-required,readmission-unsupported,replacement-starts=0'
+    'p2-cgroup-o1-revoke=signed-snapshot,fence-drain,observed-stopped'
     'p2-cgroup-revoke-stop=one-fence,late-readiness-denied,active-sessions=0'
     'p2-cgroup-cleanup=populated-0,cgroup-removed'
     'p2-cgroup-result=passed'
@@ -159,9 +160,10 @@ if p2_enabled:
         'p2-cgroup-prepare=committed,spawned=0',
         'p2-cgroup-start=one-owner,one-effect,populated-1',
         'p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0',
-        'p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=start,observe,stop,cancel',
+        'p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=start,observe,reconcile,revoke,stop,cancel',
         'p2-cgroup-o1-receipts=auth-before-receipt,pending-durable,reopen-unresolved,changed-typed-request-conflict,reply-dropped,reopened-exact-response-replay,outer-receipt-replays=1,inner-workload-start-effects=1,owners=1',
-        'p2-cgroup-readmit=unsupported,replacement-starts=0',
+        'p2-cgroup-o1-reconcile=recovery-required,readmission-unsupported,replacement-starts=0',
+        'p2-cgroup-o1-revoke=signed-snapshot,fence-drain,observed-stopped',
         'p2-cgroup-revoke-stop=one-fence,late-readiness-denied,active-sessions=0',
         'p2-cgroup-cleanup=populated-0,cgroup-removed',
         'p2-cgroup-result=passed',
@@ -200,7 +202,7 @@ if p2_enabled:
         'o1_transport': {
             'transport': 'UnixStream::pair + QEMU-only receipt-aware serve path',
             'authorization': 'peer-bound synthetic fixture allowlist',
-            'operations': ['start', 'observe', 'stop', 'cancel'],
+            'operations': ['start', 'observe', 'reconcile', 'revoke', 'stop', 'cancel'],
             'qualification': 'none',
         },
         'o1_receipts': {

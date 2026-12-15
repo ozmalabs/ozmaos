@@ -82,6 +82,7 @@
     },
     {
       "name": "reconcile",
+      "requestId": "p2-reconcile-1",
       "outcomes": [
         "readmit_same_owner",
         "fence_and_report_unavailable"

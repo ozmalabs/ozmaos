@@ -66,7 +66,7 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
                 "o1_transport": {
                     "transport": "UnixStream::pair + QEMU-only receipt-aware serve path",
                     "authorization": "peer-bound synthetic fixture allowlist",
-                    "operations": ["start", "observe", "stop", "cancel"],
+                "operations": ["start", "observe", "reconcile", "revoke", "stop", "cancel"],
                     "qualification": "none",
                 },
                 "o1_receipts": {
@@ -130,7 +130,15 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
     def test_rejects_missing_o1_transport_marker(self):
         value = copy.deepcopy(self.value)
         value["guest_markers"].remove(
-            "p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=start,observe,stop,cancel"
+            "p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=start,observe,reconcile,revoke,stop,cancel"
+        )
+        with self.assertRaisesRegex(ValueError, "marker set"):
+            validate(value, self.report_path)
+
+    def test_rejects_missing_o1_reconcile_marker(self):
+        value = copy.deepcopy(self.value)
+        value["guest_markers"].remove(
+            "p2-cgroup-o1-reconcile=recovery-required,readmission-unsupported,replacement-starts=0"
         )
         with self.assertRaisesRegex(ValueError, "marker set"):
             validate(value, self.report_path)
