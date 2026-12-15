@@ -393,16 +393,45 @@ impl CapabilityWorkerControl {
         ) {
             return terminal_stop_reply(service, &record.ozma_workload_id);
         }
-
-        service.preflight_stop_intent(
-            authority.credential,
-            authority.trusted,
-            &request.workload_id,
-            request.expected_workload_revision,
-            request.time,
-        )?;
-        self.dispatches
-            .record_stop_intent(&format!("{request_id}.dispatch-stop"), dispatch_id)?;
+        let lifecycle_phase = self
+            .dispatches
+            .lifecycle(dispatch_id)
+            .map(|lifecycle| lifecycle.phase)
+            .ok_or(CapabilityWorkerControlError::UnknownDispatch)?;
+        let resuming_stop = matches!(
+            lifecycle_phase,
+            DispatchPhase::StopIntent { .. }
+                | DispatchPhase::FenceIntent {
+                    purpose: crate::capability_dispatch::FencePurpose::Stop,
+                    ..
+                }
+                | DispatchPhase::Fenced {
+                    purpose: crate::capability_dispatch::FencePurpose::Stop,
+                    ..
+                }
+        );
+        if resuming_stop {
+            if !self
+                .dispatches
+                .stop_intent_matches_request(dispatch_id, &request_id)
+            {
+                return Err(CapabilityWorkerControlError::LifecycleConflict);
+            }
+            // prepare_stop_intent rechecks signed membership, current owner,
+            // lease binding, and the exact workload mutation receipt. Skipping
+            // the preflight CAS here is necessary because the original stop
+            // already advanced desired state before the pending fence.
+        } else {
+            service.preflight_stop_intent(
+                authority.credential,
+                authority.trusted,
+                &request.workload_id,
+                request.expected_workload_revision,
+                request.time,
+            )?;
+            self.dispatches
+                .record_stop_intent(&format!("{request_id}.dispatch-stop"), dispatch_id)?;
+        }
         let intent =
             service.prepare_stop_intent(authority.credential, authority.trusted, request)?;
         self.complete_authorized_stop(

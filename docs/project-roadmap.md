@@ -303,8 +303,12 @@ matching drained fence acknowledgement before capacity release. Three focused
 backend callbacks: prepare has no start effect, an exact retry starts once,
 readiness is recorded, stop and revoke fence intents precede backend effects,
 and terminal stopped/revoked records survive dispatch-journal reopen. An
-interrupted start persists `Uncertain` and blocks a second start after reopen.
-This is a useful ordering result, not full P2: authenticated broker transport,
+an interrupted start persists `Uncertain` and blocks a second start after
+reopen. Recovery can now proceed by an authorized stop: if fence/drain is
+pending, both dispatch and resource journals reopen held, and only the exact
+original stop request can resume the same fence command; capacity is released
+after its exact drain acknowledgement. This establishes a fail-closed stop
+reconciliation path, not adoption/readmission. Authenticated broker transport,
 signed artifact and provider-grant resolution, launch-handle delivery,
 successful readmission, stale-handle rejection, and the full shared lifecycle
 fixture still need evidence.

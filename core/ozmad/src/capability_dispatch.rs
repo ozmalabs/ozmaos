@@ -485,6 +485,22 @@ impl CapabilityDispatchStore {
             .collect()
     }
 
+    /// Check the exact caller stop request ID that committed the dispatch
+    /// stop intent. The workload journal separately binds that ID to the
+    /// workload and expected revision in its typed receipt.
+    pub fn stop_intent_matches_request(&self, dispatch_id: &str, request_id: &str) -> bool {
+        let dispatch_request_id = format!("{request_id}.dispatch-stop");
+        self.receipts.values().any(|receipt| {
+            receipt.dispatch_id == dispatch_id
+                && receipt.key.request_id == dispatch_request_id
+                && matches!(
+                    &receipt.request,
+                    DispatchRequestBody::StopIntent { dispatch_id: body_dispatch_id }
+                        if body_dispatch_id == dispatch_id
+                )
+        })
+    }
+
     /// Persist one prepared identity mapping before any provider-side effect.
     /// Exact retries are keyed by qualified principal, qualified instance,
     /// and request ID. A changed body under that key conflicts. The digest is

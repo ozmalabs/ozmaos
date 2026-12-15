@@ -2300,7 +2300,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_control_interrupted_start_reopens_uncertain_and_blocks_retry() {
+    fn capability_control_interrupted_start_reopens_then_authorized_stop_fences_once() {
         use crate::capability_dispatch::{
             QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease,
         };
@@ -2404,6 +2404,204 @@ mod tests {
             1,
             "reopen must block a blind second start"
         );
+
+        let dispatch = reopened
+            .recovery_entries()
+            .into_iter()
+            .find(|entry| entry.record.dispatch_id == "dispatch-uncertain")
+            .expect("uncertain dispatch must be available for recovery");
+        let lease_id = dispatch.record.ozma_resource_lease_id.clone();
+        let available_before = service
+            .admission
+            .coordinator
+            .held_capacity("node-local")
+            .expect("node budget remains available");
+        assert!(available_before.cpu_millis < 1000);
+        assert!(available_before.memory_bytes < 1024);
+        assert!(available_before.process_count < 10);
+        assert_eq!(
+            service
+                .admission
+                .coordinator
+                .lease(&lease_id)
+                .unwrap()
+                .phase,
+            crate::resource_graph_lease::LeasePhase::Active,
+            "uncertain start must retain its reservation before cleanup"
+        );
+
+        backend.stops_pending = 1;
+        let stop_request = MeshWorkloadStop {
+            workload_id: WorkloadId::parse("mesh-workload-1").unwrap(),
+            request_id: "stop-after-uncertain-reopen".into(),
+            expected_workload_revision: prepared.workload.desired_revision.unwrap(),
+            time,
+        };
+        let pending = reopened
+            .stop(
+                &mut service,
+                &mut backend,
+                &authority,
+                "dispatch-uncertain",
+                stop_request.clone(),
+            )
+            .unwrap();
+        assert!(!pending.observed_stopped);
+        assert_eq!(
+            reopened.lifecycle("dispatch-uncertain").unwrap().phase,
+            crate::capability_dispatch::DispatchPhase::FenceIntent {
+                previous_epoch: dispatch.record.ozma_resource_fencing_epoch,
+                required_epoch: dispatch.record.ozma_resource_fencing_epoch + 1,
+                purpose: crate::capability_dispatch::FencePurpose::Stop,
+            }
+        );
+        assert_eq!(backend.started.len(), 1, "recovery must not start again");
+        assert_eq!(backend.stop_commands.len(), 1);
+        let command = backend.stop_commands[0].clone();
+        assert!(command.required_token > dispatch.record.ozma_resource_fencing_epoch);
+        assert_eq!(
+            service
+                .admission
+                .coordinator
+                .lease(&lease_id)
+                .unwrap()
+                .phase,
+            crate::resource_graph_lease::LeasePhase::Fencing {
+                required_token: command.required_token,
+            },
+            "missing drain acknowledgement must keep the resource lease fenced and held"
+        );
+        assert_eq!(
+            service.admission.coordinator.held_capacity("node-local"),
+            Some(available_before),
+            "a pending fence must not release any capacity"
+        );
+
+        drop(service);
+        drop(reopened);
+        let mut service = build_workload_service(&fixtures, false);
+        let mut reopened = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        assert!(matches!(
+            reopened.lifecycle("dispatch-uncertain").unwrap().phase,
+            crate::capability_dispatch::DispatchPhase::FenceIntent {
+                purpose: crate::capability_dispatch::FencePurpose::Stop,
+                ..
+            }
+        ));
+        assert!(
+            reopened
+                .recovery_entries()
+                .into_iter()
+                .find(|entry| entry.record.dispatch_id == "dispatch-uncertain")
+                .unwrap()
+                .recovery_required
+        );
+        assert_eq!(
+            service
+                .admission
+                .coordinator
+                .lease(&lease_id)
+                .unwrap()
+                .phase,
+            crate::resource_graph_lease::LeasePhase::Fencing {
+                required_token: command.required_token,
+            },
+            "resource lease fence intent must survive service reopen"
+        );
+        assert_eq!(
+            service.admission.coordinator.held_capacity("node-local"),
+            Some(available_before),
+            "service reopen must preserve the held reservation"
+        );
+        backend.stops_pending = 0;
+        let request_with_changed_id = MeshWorkloadStop {
+            request_id: "different-stop-request".into(),
+            ..stop_request.clone()
+        };
+        assert!(matches!(
+            reopened.stop(
+                &mut service,
+                &mut backend,
+                &authority,
+                "dispatch-uncertain",
+                request_with_changed_id,
+            ),
+            Err(crate::capability_worker_control::CapabilityWorkerControlError::LifecycleConflict)
+        ));
+        let request_with_changed_revision = MeshWorkloadStop {
+            expected_workload_revision: stop_request.expected_workload_revision + 1,
+            ..stop_request.clone()
+        };
+        assert!(matches!(
+            reopened.stop(
+                &mut service,
+                &mut backend,
+                &authority,
+                "dispatch-uncertain",
+                request_with_changed_revision,
+            ),
+            Err(
+                crate::capability_worker_control::CapabilityWorkerControlError::Workload(
+                    MeshWorkloadError::Workload(crate::workload::WorkloadError::RequestIdReuse)
+                )
+            )
+        ));
+        assert_eq!(backend.stop_commands.len(), 1);
+        let stopped = reopened
+            .stop(
+                &mut service,
+                &mut backend,
+                &authority,
+                "dispatch-uncertain",
+                stop_request,
+            )
+            .unwrap();
+        assert!(stopped.observed_stopped);
+        assert_eq!(backend.started.len(), 1, "resume must not start again");
+        assert_eq!(backend.stop_commands.len(), 2);
+        assert_eq!(
+            backend.stop_commands[1], command,
+            "retry must reuse exact fence"
+        );
+        let lease = service
+            .admission
+            .coordinator
+            .lease(&lease_id)
+            .expect("resource lease remains inspectable after drain");
+        assert_eq!(
+            lease.phase,
+            crate::resource_graph_lease::LeasePhase::Released {
+                fenced_at_token: command.required_token,
+            },
+            "capacity may release only at the exact acknowledged fence epoch"
+        );
+        let available_after = service
+            .admission
+            .coordinator
+            .held_capacity("node-local")
+            .expect("node budget remains available");
+        assert_eq!(
+            available_after.cpu_millis,
+            available_before.cpu_millis + trusted.claim.cpu_millis,
+            "drained fence returns this workload's CPU reservation"
+        );
+        assert_eq!(
+            available_after.memory_bytes,
+            available_before.memory_bytes + trusted.claim.memory_bytes,
+            "drained fence returns this workload's memory reservation"
+        );
+        assert_eq!(
+            available_after.process_count,
+            available_before.process_count + trusted.claim.process_count,
+            "drained fence returns this workload's process reservation"
+        );
+        drop(reopened);
+        let reopened = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        assert!(matches!(
+            reopened.lifecycle("dispatch-uncertain").unwrap().phase,
+            crate::capability_dispatch::DispatchPhase::Stopped { accepted_epoch }
+                if accepted_epoch == command.required_token
+        ));
         fs::remove_dir_all(fixtures.directory).unwrap();
     }
 
