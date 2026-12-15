@@ -8494,6 +8494,29 @@ fn run_ozmafs_logical_byte_capacity_case(
             })
             .collect()
     };
+    let overflow_vector = &vector["overflow_put"];
+    let overflow_item = overflow_vector["item"]
+        .as_str()
+        .ok_or("overflow omitted item")?;
+    let overflow_payload = json!({
+        "item":overflow_item,
+        "bytes":decode(overflow_vector["payload_hex"].as_str().ok_or("overflow omitted payload hex")?)?,
+        "expected_revision":overflow_vector["expected_revision"].as_u64().ok_or("overflow omitted expected revision")?
+    });
+    let overflow_request_id = request_id_for("ozma_fs_put", &overflow_payload)?;
+    let overflow_baseline = read_scm_ozmafs_recovery_snapshot(
+        &database,
+        &signed_scope.owner,
+        overflow_item,
+        &overflow_request_id,
+    )?;
+    if !overflow_baseline["item_head"].is_null()
+        || overflow_baseline["request_receipt_present"] != false
+    {
+        return Err(format!(
+            "shared SCM byte-capacity overflow item unexpectedly exists before the case: {overflow_baseline}"
+        ));
+    }
     let mut commit_requests = Vec::new();
     let mut commit_responses = Vec::new();
     let mut next_expected_revision = base_revision;
@@ -8622,16 +8645,6 @@ fn run_ozmafs_logical_byte_capacity_case(
         return Err("SCM stale-CAS receipt changed item state or charged the wrong bytes".into());
     }
 
-    let overflow_vector = &vector["overflow_put"];
-    let overflow_item = overflow_vector["item"]
-        .as_str()
-        .ok_or("overflow omitted item")?;
-    let overflow_payload = json!({
-        "item":overflow_item,
-        "bytes":decode(overflow_vector["payload_hex"].as_str().ok_or("overflow omitted payload hex")?)?,
-        "expected_revision":overflow_vector["expected_revision"].as_u64().ok_or("overflow omitted expected revision")?
-    });
-    let overflow_request_id = request_id_for("ozma_fs_put", &overflow_payload)?;
     let overflow_response =
         pipe_request(&fixture.pipe_name, "ozma_fs_put", overflow_payload.clone())?;
     if overflow_response["outcome"] != "quota_exceeded"

@@ -2400,6 +2400,8 @@ def validate_ozmafs_logical_byte_capacity(value: Any, dashboard_session: Any) ->
 
     if not isinstance(baseline.get("item"), str) or not baseline["item"].startswith("scm-byte-capacity-"):
         raise ValueError("ozmafs_logical_byte_capacity must use a scoped synthetic item")
+    if baseline.get("item_head") is not None:
+        raise ValueError("ozmafs_logical_byte_capacity target item must be isolated at baseline")
     item = baseline["item"]
     state_names = (
         "baseline_state", "state_at_exact_limit", "state_after_committed_replay",

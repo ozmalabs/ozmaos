@@ -2088,6 +2088,9 @@ class WindowsServiceReportTests(unittest.TestCase):
             ("missing_case", lambda c: c.pop("ozmafs_logical_byte_capacity")),
             ("wrong_vector", lambda c: c.__setitem__("vector_sha256", "f" * 64)),
             ("scope", lambda c: c["signed_scope"].__setitem__("owner", "other-owner")),
+            ("baseline_item_not_isolated", lambda c: c["baseline_state"].__setitem__("item_head", {
+                "revision": 9, "digest": "a" * 64, "payload_sha256": "b" * 64, "payload_bytes": 3,
+            })),
             ("missing_test_limit", lambda c: c.__setitem__("test_config_matches_limit", False)),
             ("config_not_restored", lambda c: c.__setitem__("restored_config_sha256", "f" * 64)),
             ("wrong_limit", lambda c: c.__setitem__("logical_limit", c["logical_limit"] + 1)),
