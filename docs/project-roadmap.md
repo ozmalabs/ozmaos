@@ -4659,9 +4659,10 @@ the separate versioned O1 capability-control protocol, with trusted identity,
 dispatch, artifact and grant resolution. It should not call
 `MeshWorkloadBrokerService` or `NativeProcessBackend` as the controller-facing
 API. Those, `MeshWorkloadService` prepare/start, and `LocalLeaseCoordinator`
-are provider-side implementation seams. Current protocol and observe handler
-remain development-gated; production socket/authorizer, mutating lifecycle
-handlers, durable endpoint receipts and joined adapter execution are absent.
+are provider-side implementation seams. The protocol and partial
+Start/Observe/Stop/Cancel handlers remain development-gated; production
+socket/authorizer and grant resolver, Prepare/Reconcile handler composition,
+durable endpoint receipts and joined adapter execution are absent.
 Controller retains observation plus host `fence_generation`/`readmit` hooks;
 Ozmad owns spawn, restart, containment, adoption and launch delivery. P2 is
 still open: its gate must cover admit once, start, readiness, interrupted
