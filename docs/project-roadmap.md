@@ -4890,3 +4890,16 @@ before catalog edits and labels the affected stop/start transitions; the
 timeout's cause remains unknown until a native rerun. Keep the 2C recovery case
 and qualification open. Runs `49606854914` and `49607480372` are the native
 reruns for this harness change and its formatting correction.
+
+Hosted run `49608843595` on commit `3d5a03dd9128f99313a8b6816623d6578d7b4c47`
+passed the native Windows SDK job, including the SCM lifecycle and strict
+report validator, on Windows Server 2025 Datacenter build 26100. The retained
+`ozmaos-windows-service-scm-lifecycle` report has SHA-256
+`2d6e3d08f5f0ff6d6e53182b5dece0884c4bdf941be3522796b8f685217bda4a`; it
+records 38 cases, 58 stages, `failure=null`, `cleanup=passed`, and
+`qualification=none`. The `file_entry_cursor_authorization_matrix` now passes,
+including catalog stop/start transitions, committed-feed recovery, foreign
+owner isolation, and cleanup. This confirms the wait-before-transition
+correction for this hosted run. The run is still in progress: its Core QEMU job
+has not completed, and the native macOS job was canceled. Keep 2C in progress
+and qualification none.

@@ -2183,3 +2183,19 @@ receipt, and service-config state. The Windows GNU integration target compiles
 and all 81 SCM report-validator tests pass locally. This is full-workflow
 development evidence, not 2C qualification; keep 2C `in_progress` and
 qualification `none`.
+
+### Hosted SCM catalog-transition rerun (2026-12-16)
+
+Hosted run `49608843595` on `3d5a03dd9128f99313a8b6816623d6578d7b4c47`
+passed the native Windows SDK job, including SCM lifecycle and strict report
+validation on Windows Server 2025 Datacenter build 26100. The retained report
+has SHA-256
+`2d6e3d08f5f0ff6d6e53182b5dece0884c4bdf941be3522796b8f685217bda4a`; it
+records 38 cases, 58 stages, `failure=null`, `cleanup=passed`, and
+`qualification=none`. The `file_entry_cursor_authorization_matrix` passed,
+including stop completion before catalog transitions, committed-feed recovery,
+foreign-owner isolation, and cleanup. The strict report validator accepted
+the complete artifact. This verifies the wait-before-transition correction for
+the native host case; it remains development evidence, not 2C qualification.
+The overall workflow remains in progress on Core QEMU, while its native macOS
+job was canceled. Keep 2C `in_progress` and qualification `none`.
