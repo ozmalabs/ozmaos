@@ -1775,7 +1775,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         }
 
         set_stage(&mut evidence, "settings_receipt_capacity_stop_and_seed");
-        run_service_cli(fixture, "stop")?;
+        run_service_cli_at_stage(fixture, "stop", "settings_receipt_capacity_stop_and_seed")?;
         let settings_database = fixture.root.join("state/settings.sqlite");
         let settings_capacity = seed_settings_receipts_to_capacity(
             &settings_database,
@@ -5241,7 +5241,12 @@ fn run_service_cli(fixture: &Fixture, command: &str) -> Result<(), String> {
 }
 
 fn run_service_cli_at_stage(fixture: &Fixture, command: &str, stage: &str) -> Result<(), String> {
-    run_service_cli(fixture, command).map_err(|error| format!("SCM substage {stage}: {error}"))
+    run_service_cli(fixture, command).map_err(|error| {
+        let status = query_status(&fixture.service_name)
+            .map(|status| format!("{status:?}"))
+            .unwrap_or_else(|status_error| format!("unavailable: {status_error}"));
+        format!("SCM substage {stage}: {error}; SCM status after failure: {status}")
+    })
 }
 
 fn output_bounded(command: Command, label: &str, timeout: Duration) -> Result<Output, String> {

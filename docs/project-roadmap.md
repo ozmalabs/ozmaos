@@ -4418,8 +4418,15 @@ committed value. The focused selector passes under Wine and the Windows GNU
 target compiles. This proves rejection of this unsafe replacement shape only;
 it does not detect a correctly owned, ACL-valid replacement by a same-trust
 writer. A handle-relative SQLite VFS or an explicit exclusion of such writers
-is still required for a broader claim. Native Windows CI is pending; 2C and
-qualification remain open.
+is still required for a broader claim. The native Windows GNU and SCM suites
+passed on run `49539085828` (diagnostic commit `0665694`); its SCM report
+SHA-256 is `f2759a290984e13fe35705dae50c8be7958718d49fa729ca9ca6daac7a0be83a`,
+with `failure=null`, `cleanup=passed`, and `qualification=none`. A subsequent
+run `49539859921` failed earlier at a service stop timeout before reaching the
+authorization matrix; this intermittent stop/shutdown timeout remains under
+investigation. The checked-in diagnostics now report raw Win32 errors and
+substage names where applicable, but this timeout supplied no Win32 error.
+2C and qualification remain open.
 
 ### Controller migration coordination update (2026-12-15)
 
