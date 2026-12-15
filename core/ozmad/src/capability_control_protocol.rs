@@ -1,12 +1,20 @@
 //! Separate, versioned envelope for the O1 capability worker control surface.
 //!
 //! This profile deliberately does not add operations to `contracts/broker`
-//! protocol v1. It defines framing-level values only; it does not authenticate
-//! a caller, resolve a signed dispatch, verify provider grants, or authorize an
-//! effect. The authenticated Unix endpoint and handler remain separate work.
+//! protocol v1. It defines independent framing and an accepted-stream serving
+//! path with injectable O1 authorizer/handler traits. It does not provide the
+//! trusted controller identity binding, dispatch/grant resolution, or an
+//! effectful handler; production composition remains separate work.
 
-use crate::broker::{BrokerFault, StrictJson};
+use crate::broker::{self, BrokerFault, PeerCredentials, StrictJson};
 use serde::{Deserialize, Serialize};
+use std::io;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::fd::AsRawFd;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::net::UnixStream;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::{Duration, Instant};
 
 pub const CAPABILITY_CONTROL_SCHEMA_VERSION: u16 = 1;
 pub const MAX_CAPABILITY_CONTROL_FRAME_BYTES: usize = 64 * 1024;
@@ -82,6 +90,84 @@ impl CapabilityControlResponse {
     }
 }
 
+/// O1-specific authorization boundary. Implementations must bind kernel peer
+/// credentials to a trusted controller identity and resolve all authority
+/// from trusted state; peer credentials or JSON claims alone are insufficient.
+pub trait CapabilityControlAuthorizer {
+    type Context;
+
+    fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault>;
+    fn authorize(
+        &mut self,
+        peer: PeerCredentials,
+        request: &CapabilityControlRequest,
+    ) -> Result<Self::Context, BrokerFault>;
+}
+
+/// O1 handler kept separate from broker v1's `RequestHandler<BrokerRequest>`.
+/// Effectful implementations must enforce both controller scope and the
+/// provider-verified grant at the effect boundary.
+pub trait CapabilityControlHandler<C> {
+    fn handle(
+        &mut self,
+        context: &C,
+        request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault>;
+}
+
+/// Serve one O1 request on an accepted Unix stream with an absolute receive
+/// and send deadline. This uses shared bounded framing and peer credentials,
+/// while keeping O1 authorization and its schema independent of broker v1.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn serve_one_with_timeout<A, H>(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    authorizer: &mut A,
+    handler: &mut H,
+) -> io::Result<()>
+where
+    A: CapabilityControlAuthorizer,
+    H: CapabilityControlHandler<A::Context>,
+{
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "timeout must be positive",
+        ));
+    }
+    let peer = broker::peer_credentials(stream.as_raw_fd())?;
+    authorizer
+        .preflight(peer)
+        .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "O1 peer rejected"))?;
+    let request: CapabilityControlRequest =
+        broker::read_json_frame_until(stream, deadline, MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4)?;
+    let request_id = request.request_id.clone();
+    let result = match request.validate() {
+        Ok(()) => match authorizer.authorize(peer, &request) {
+            Ok(context) => handler.handle(&context, &request),
+            Err(fault) => Err(fault),
+        },
+        Err(fault) => Err(fault),
+    };
+    let response = CapabilityControlResponse {
+        schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+        request_id,
+        result,
+    };
+    response
+        .validate_for(&request)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid O1 response"))?;
+    broker::write_json_frame_until(
+        stream,
+        &response,
+        deadline,
+        MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +231,74 @@ mod tests {
         assert_eq!(
             wrong_id.validate_for(&request),
             Err(BrokerFault::InvalidRequest)
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn separate_o1_transport_authorizes_peer_before_handler() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        struct Authorizer;
+        impl CapabilityControlAuthorizer for Authorizer {
+            type Context = u32;
+
+            fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault> {
+                if peer.uid == unsafe { libc::geteuid() } {
+                    Ok(())
+                } else {
+                    Err(BrokerFault::Denied)
+                }
+            }
+
+            fn authorize(
+                &mut self,
+                peer: PeerCredentials,
+                _: &CapabilityControlRequest,
+            ) -> Result<Self::Context, BrokerFault> {
+                Ok(peer.uid)
+            }
+        }
+
+        struct Handler;
+        impl CapabilityControlHandler<u32> for Handler {
+            fn handle(
+                &mut self,
+                uid: &u32,
+                _: &CapabilityControlRequest,
+            ) -> Result<StrictJson, BrokerFault> {
+                Ok(StrictJson(json!({"authorized_uid": uid})))
+            }
+        }
+
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        let request = request(json!({"dispatch_id": "dispatch-1"}));
+        let body = serde_json::to_vec(&request).unwrap();
+        client
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        client.write_all(&body).unwrap();
+
+        serve_one_with_timeout(
+            &mut server,
+            Duration::from_secs(1),
+            &mut Authorizer,
+            &mut Handler,
+        )
+        .unwrap();
+
+        let mut prefix = [0; 4];
+        client.read_exact(&mut prefix).unwrap();
+        let mut body = vec![0; u32::from_be_bytes(prefix) as usize];
+        client.read_exact(&mut body).unwrap();
+        let response: CapabilityControlResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response.request_id, request.request_id);
+        assert_eq!(
+            response.result,
+            Ok(StrictJson(
+                json!({"authorized_uid": unsafe { libc::geteuid() }})
+            ))
         );
     }
 }

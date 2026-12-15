@@ -113,6 +113,39 @@ impl BrokerListener {
         self.run_with_ready(shutdown, authorizer, handler, || Ok(()))
     }
 
+    /// Serve the independent O1 capability-control protocol on this socket.
+    /// Bind this listener to its own socket path; it does not dispatch through
+    /// the global broker-v1 authorizer or handler.
+    pub fn run_capability_control<A, H>(
+        &self,
+        shutdown: &AtomicBool,
+        authorizer: &mut A,
+        handler: &mut H,
+    ) -> io::Result<()>
+    where
+        A: crate::capability_control_protocol::CapabilityControlAuthorizer,
+        H: crate::capability_control_protocol::CapabilityControlHandler<A::Context>,
+    {
+        while !shutdown.load(Ordering::Acquire) {
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = crate::capability_control_protocol::serve_one_with_timeout(
+                        &mut stream,
+                        self.client_timeout,
+                        authorizer,
+                        handler,
+                    );
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Serve requests after invoking `ready` on the request-handling thread.
     /// The socket is already bound, authorization and handler state are ready,
     /// and the accept loop begins immediately after the callback returns.

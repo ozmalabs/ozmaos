@@ -409,14 +409,19 @@ operation enum on global protocol v1, and production `main` currently passes
 defines schema version 1, a closed O1 operation enum, bounded request IDs and
 64 KiB envelopes, strict duplicate-key/envelope parsing, and response binding
 to the request ID. It intentionally leaves payloads generic; this does not
-reject claimed authority/grant/handle fields or authenticate callers. Typed
-handlers must reject those claims and resolve authority out of band, and launch
-secrets must travel over a separate trusted delivery channel. There is still
-no authenticated Unix listener, peer-credential policy, handler composition,
-durable request receipt integration, verified artifact/grant resolver, or
-production wiring. Keep production fail-closed and do not silently bump the
-global frame version. The pending provider-grant draft is not yet sufficient
-effect authority because issuer integrity and binding to principal,
+reject claimed authority/grant/handle fields or establish controller
+identity. The accepted-stream path now reads kernel peer credentials, runs an
+O1-specific preflight and authorization interface, and dispatches only after
+authorization; `BrokerListener::run_capability_control` can host it on a
+separate socket path without using broker-v1 request types. This is transport
+plumbing, not an O1 identity policy: no trusted controller binding, typed
+operation payloads, durable receipt integration, verified artifact/grant
+resolver, lifecycle handler composition, dedicated production socket, or
+joined P2 result exists. Handlers must reject untrusted claims and resolve
+authority out of band; launch secrets must travel over a separate trusted
+worker channel. Keep production fail-closed and do not silently bump the global
+frame version. The pending provider-grant draft is not yet sufficient effect
+authority because issuer integrity and binding to principal,
 instance/generation, and request are unresolved.
 
 ### A4 field-map review: identity, provider grants, and leases (2026-12-15)

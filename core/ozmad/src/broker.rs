@@ -115,7 +115,7 @@ where
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn peer_credentials(fd: std::os::fd::RawFd) -> io::Result<PeerCredentials> {
+pub(crate) fn peer_credentials(fd: std::os::fd::RawFd) -> io::Result<PeerCredentials> {
     ozmaos_unix_peer_credentials::peer_credentials(fd)
 }
 
@@ -137,10 +137,22 @@ fn read_request(stream: &mut impl Read) -> io::Result<BrokerRequest> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_request_until(stream: &mut UnixStream, deadline: Instant) -> io::Result<BrokerRequest> {
+    read_json_frame_until(stream, deadline, MAX_FRAME_BYTES)
+}
+
+/// Read one bounded length-prefixed JSON frame under an absolute I/O deadline.
+/// This is shared transport machinery; callers must keep protocol validation
+/// and authorization specific to their own versioned request types.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn read_json_frame_until<T: serde::de::DeserializeOwned>(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    max_frame_bytes: usize,
+) -> io::Result<T> {
     let mut prefix = [0_u8; 4];
     read_exact_until(stream, &mut prefix, deadline)?;
     let length = u32::from_be_bytes(prefix) as usize;
-    if length == 0 || length > MAX_FRAME_BYTES {
+    if length == 0 || length > max_frame_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "broker frame size is outside limits",
@@ -149,7 +161,7 @@ fn read_request_until(stream: &mut UnixStream, deadline: Instant) -> io::Result<
     let mut frame = vec![0; length];
     read_exact_until(stream, &mut frame, deadline)?;
     serde_json::from_slice(&frame)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid broker request"))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid framed JSON"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -177,12 +189,24 @@ fn write_response_until(
     response: &BrokerResponse,
     deadline: Instant,
 ) -> io::Result<()> {
-    let bytes = serde_json::to_vec(response)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid broker response"))?;
-    if bytes.len() > MAX_FRAME_BYTES {
+    write_json_frame_until(stream, response, deadline, MAX_FRAME_BYTES)
+}
+
+/// Write one bounded length-prefixed JSON frame under an absolute I/O
+/// deadline. Protocol-specific callers validate their response before use.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn write_json_frame_until<T: Serialize>(
+    stream: &mut UnixStream,
+    value: &T,
+    deadline: Instant,
+    max_frame_bytes: usize,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid framed JSON"))?;
+    if bytes.len() > max_frame_bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "broker response exceeds frame limit",
+            "framed JSON exceeds frame limit",
         ));
     }
     let length = u32::try_from(bytes.len())
