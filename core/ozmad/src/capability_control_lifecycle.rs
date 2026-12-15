@@ -394,6 +394,180 @@ impl<B: LocalLeaseBackend> CapabilityLifecycleHandler<'_, B> {
     }
 }
 
+#[cfg(test)]
+mod authorization_boundary_tests {
+    use super::*;
+    use crate::capability_dispatch::{QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease};
+    use crate::capability_worker_control::CapabilityDispatchIntent;
+    use crate::enrollment::{EnrollmentIdentity, NodeId, PublicKeyFingerprint};
+    use crate::membership_credential::SignedMembershipCredential;
+    use crate::mesh_local_admission::MeshWorkloadSubmit;
+    use crate::placement_model::ResourceVector;
+    use crate::workload::{BackendKind, WorkloadId, WorkloadOwnerId};
+    use std::collections::BTreeSet;
+    use std::time::{Duration, SystemTime};
+
+    fn trusted() -> (
+        SignedMembershipCredential,
+        TrustedMeshLeaseContext,
+        LocalAdmissionTime,
+    ) {
+        let identity = EnrollmentIdentity {
+            node_id: NodeId("node-a".into()),
+            public_key_fingerprint: PublicKeyFingerprint("fingerprint-a".into()),
+        };
+        let credential = SignedMembershipCredential {
+            credential_id: "credential-a".into(),
+            identity: identity.clone(),
+            issued_at_unix: 1,
+            expires_at_unix: 2,
+            scopes: BTreeSet::from(["mesh.lease.start".into()]),
+            signature: [0; 64],
+        };
+        let trusted = TrustedMeshLeaseContext {
+            request_id: "request-a".into(),
+            identity,
+            owner: WorkloadOwnerId::parse("owner-a").unwrap(),
+            workload_digest: "digest-a".into(),
+            policy_digest: "policy-a".into(),
+            claim: ResourceVector {
+                cpu_millis: 1,
+                memory_bytes: 1,
+                process_count: 1,
+            },
+            permitted_operations: BTreeSet::from(["mesh.lease.start".into()]),
+            ttl_ms: 1_000,
+        };
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        (
+            credential,
+            trusted,
+            LocalAdmissionTime {
+                now,
+                now_ms: 1_000,
+                max_observation_age_ms: 1_000,
+            },
+        )
+    }
+
+    fn prepare_request(request_id: &str, dispatch_id: &str) -> CapabilityPrepareRequest {
+        let qualified = |id: &str| QualifiedRef {
+            mesh: "mesh-a".into(),
+            id: id.into(),
+        };
+        CapabilityPrepareRequest {
+            dispatch_request_id: request_id.into(),
+            intent: CapabilityDispatchIntent {
+                dispatch_id: dispatch_id.into(),
+                manifest_digest: "manifest-a".into(),
+                template_id: "template-a".into(),
+                principal: qualified("principal-a"),
+                instance: qualified("instance-a"),
+                session: qualified("session-a"),
+                sdk_lease: SdkServiceDispatchLease {
+                    lease_id: "sdk-lease-a".into(),
+                    scope_kind: SdkLeaseScopeKind::Session,
+                    scope: qualified("session-a"),
+                },
+            },
+            workload: MeshWorkloadSubmit {
+                selected_node_id: "node-a".into(),
+                request_id: "workload-a".into(),
+                expected_store_revision: 0,
+                workload_id: WorkloadId::parse("workload-a").unwrap(),
+                backend: BackendKind::NativeProcess,
+                artifact_digest: "digest-a".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn verified_policy_rejects_invalid_operation_ids_and_start_generation() {
+        let (credential, trusted, time) = trusted();
+        assert_eq!(
+            AuthorizedCapabilityLifecycle::from_verified_policy(
+                CapabilityControlOperation::Start,
+                "dispatch-a",
+                "request-a",
+                0,
+                credential.clone(),
+                trusted.clone(),
+                time,
+            )
+            .err(),
+            Some(BrokerFault::InvalidRequest)
+        );
+        assert_eq!(
+            AuthorizedCapabilityLifecycle::from_verified_policy(
+                CapabilityControlOperation::Start,
+                "",
+                "request-a",
+                1,
+                credential.clone(),
+                trusted.clone(),
+                time,
+            )
+            .err(),
+            Some(BrokerFault::InvalidRequest)
+        );
+        let mut invalid_trusted = trusted.clone();
+        invalid_trusted.request_id.clear();
+        assert_eq!(
+            AuthorizedCapabilityLifecycle::from_verified_policy(
+                CapabilityControlOperation::Observe,
+                "dispatch-a",
+                "request-a",
+                0,
+                credential,
+                invalid_trusted,
+                time,
+            )
+            .err(),
+            Some(BrokerFault::InvalidRequest)
+        );
+    }
+
+    #[test]
+    fn prepare_request_must_bind_to_authorized_request_dispatch_and_operation() {
+        let (credential, trusted, time) = trusted();
+        let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
+            CapabilityControlOperation::Prepare,
+            "dispatch-a",
+            "request-a",
+            0,
+            credential.clone(),
+            trusted.clone(),
+            time,
+        )
+        .unwrap();
+        assert!(authorization
+            .clone()
+            .with_trusted_prepare_request(prepare_request("request-b", "dispatch-a"))
+            .is_err());
+        assert!(authorization
+            .clone()
+            .with_trusted_prepare_request(prepare_request("request-a", "dispatch-b"))
+            .is_err());
+        assert!(authorization
+            .with_trusted_prepare_request(prepare_request("request-a", "dispatch-a"))
+            .is_ok());
+
+        let non_prepare = AuthorizedCapabilityLifecycle::from_verified_policy(
+            CapabilityControlOperation::Observe,
+            "dispatch-a",
+            "request-a",
+            0,
+            credential,
+            trusted,
+            time,
+        )
+        .unwrap();
+        assert!(non_prepare
+            .with_trusted_prepare_request(prepare_request("request-a", "dispatch-a"))
+            .is_err());
+    }
+}
+
 fn encode<T: serde::Serialize>(value: T) -> Result<StrictJson, BrokerFault> {
     serde_json::to_value(value)
         .map(StrictJson)

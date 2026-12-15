@@ -5156,3 +5156,14 @@ production O1 authority or establish joined P2. The A4 wire contract is still
 unpublished, so the candidate uses qualified identities as the sole canonical
 form and does not add legacy compatibility fallbacks; historical SDK pins
 remain unchanged.
+
+### O1 lifecycle authorization boundary tests (2026-12-16)
+
+Added focused tests for constructing the internal authorized lifecycle context.
+They reject invalid IDs and zero Start generation, require trusted Prepare data
+to match the authorized request ID and dispatch ID, and reject Prepare data on
+other operations. The qemu-smoke selector passes 2/2; formatting and diff
+checks pass. These tests protect a fail-closed internal boundary but do not
+verify controller peer identity, controller scope, provider grants, or
+production composition. Production O1 remains uninstalled until those trusted
+inputs are defined and supplied through the single runtime owner.
