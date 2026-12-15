@@ -4582,6 +4582,67 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn windows_file_entry_move_matches_owner_and_replacement_semantics() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("move-semantics.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let source = provider
+            .seed_file_entry("alice", "/source", "source", b"source")
+            .unwrap();
+        let destination = provider
+            .seed_file_entry("alice", "/destination", "destination", b"destination")
+            .unwrap();
+        let foreign = provider
+            .seed_file_entry("bob", "/destination", "foreign", b"foreign")
+            .unwrap();
+        let cursor = provider.feed("alice", None, 1).unwrap().next.unwrap();
+
+        assert_eq!(
+            provider.move_file_entry("alice", "/source", "/destination", false),
+            Err(PipeBrokerFault::Conflict)
+        );
+        let unchanged_feed = provider.feed("alice", None, 8).unwrap();
+        assert_eq!(unchanged_feed.entries.len(), 2);
+        assert_eq!(provider.lookup("alice", "/source").unwrap(), source);
+        assert_eq!(
+            provider.move_file_entry("bob", "/source", "/destination", true),
+            Err(PipeBrokerFault::NotFound)
+        );
+
+        let same_path = provider
+            .move_file_entry("alice", "/source", "/source", true)
+            .unwrap();
+        assert_eq!(same_path, source);
+        assert_eq!(provider.feed("alice", None, 8).unwrap().entries.len(), 2);
+
+        let moved = provider
+            .move_file_entry("alice", "/source", "/destination", true)
+            .unwrap();
+        assert_eq!(moved.entry_id, source.entry_id);
+        assert_eq!(moved.item, source.item);
+        assert_eq!(
+            provider.lookup("alice", "/source"),
+            Err(PipeBrokerFault::NotFound)
+        );
+        assert_eq!(provider.lookup("alice", "/destination").unwrap(), moved);
+        assert_eq!(provider.lookup("bob", "/destination").unwrap(), foreign);
+        assert_eq!(
+            provider.feed("alice", Some(&cursor), 1),
+            Err(PipeBrokerFault::InvalidRequest)
+        );
+        let feed = provider.feed("alice", None, 8).unwrap();
+        assert_eq!(feed.entries.len(), 3);
+        let replacement = feed.entries.last().unwrap();
+        assert_eq!(replacement.kind, FileEntryChangeKind::Replaced);
+        assert_eq!(replacement.old_path.as_deref(), Some("/source"));
+        assert_eq!(replacement.replaced_entry_id, Some(destination.entry_id));
+        assert_eq!(
+            provider.snapshot("alice", None, 8).unwrap().entries,
+            [moved]
+        );
+    }
+
+    #[test]
     fn interrupted_item_put_rolls_back_revision_head_and_receipt_after_reopen() {
         let directory = TestDirectory::new();
         let database = directory.path().join("interrupted-put.sqlite");

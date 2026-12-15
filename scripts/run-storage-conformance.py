@@ -449,6 +449,7 @@ def main() -> int:
             ("Windows SQLite provider enforces shared file-entry change feed capacity vector", "windows_file_entry_change_capacity_matches_shared_vector_without_partial_state"),
             ("Windows SQLite provider enforces shared file-entry row capacity vector", "windows_file_entry_capacity_matches_shared_vector_without_partial_state"),
             ("Windows SQLite file-entry move recovers atomically after interruption", "interrupted_file_entry_move_reopens_atomically_and_exact_retry_commits_once"),
+            ("Windows SQLite file-entry move preserves owner and replacement semantics", "windows_file_entry_move_matches_owner_and_replacement_semantics"),
         ):
             checks.append((
                 label,

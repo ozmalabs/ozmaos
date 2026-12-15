@@ -4271,10 +4271,11 @@ drain acknowledgement before delivering replacement authority.
 logical path movement as one SQLite transaction. It preserves the moved entry
 ID, optionally replaces only a destination owned by the same owner, appends
 the corresponding `Moved` or `Replaced` feed record, and leaves the signed
-Windows ABI unchanged. The focused interrupted-replacement test terminates
-after entry mutation, reopens to verify rollback and owner isolation, then
-retries and checks the resulting feed and snapshot. It passes under Wine and
-Windows GNU test compilation passes. This is API/provider-level development
+Windows ABI unchanged. Focused tests check same-path no-op, replace=false
+conflict, owner isolation, stale cursor invalidation, feed/snapshot
+consistency, and interruption after entry mutation followed by reopen rollback
+and replacement retry. They pass under Wine and Windows GNU test compilation
+passes. This is API/provider-level development
 evidence; the signed SCM route has no move operation, native hosted validation
 is pending, and physical power-loss durability and the full 2C provider matrix
 remain open.
