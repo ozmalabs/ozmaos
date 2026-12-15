@@ -5137,3 +5137,22 @@ The Windows host test harness now contains the same vector consumer and is
 included in the native host boundary suite. Hosted native verification is
 pending; this remains provider development evidence and does not close 2C or
 claim physical power-loss durability.
+
+### Reusable O1 receipt handler (2026-12-16)
+
+Extracted the QEMU-only receipt wrapper into
+`capability_control_receipts.rs` as `O1EndpointReceiptHandler` and reused it in
+the cgroup-v2 QEMU P2 path. The wrapper accepts trusted scope from its caller;
+authentication and authorization must happen before invocation. It hashes the
+complete typed request, persists Pending before dispatch, returns exact saved
+response bytes on replay, and leaves Pending with an `Uncertain` result when
+response serialization or journal completion fails after a possible effect.
+Tests cover execute plus exact replay, changed-request conflict, reopened
+Pending without re-execution, and oversized response uncertainty. The nine
+receipt tests pass; the feature-gated peer identity/dispatch/allowlist test
+passes 1/1; formatting and Clippy pass. Commit `fbcd810` is pushed to `main`.
+This remains a receipt primitive and QEMU integration: it does not install
+production O1 authority or establish joined P2. The A4 wire contract is still
+unpublished, so the candidate uses qualified identities as the sole canonical
+form and does not add legacy compatibility fallbacks; historical SDK pins
+remain unchanged.
