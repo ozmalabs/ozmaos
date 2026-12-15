@@ -14,8 +14,8 @@ use crate::capability_control_protocol::{
 use crate::capability_dispatch::DispatchPhase;
 use crate::capability_launch::CapabilityLaunchRegistry;
 use crate::capability_worker_control::{
-    CapabilityStartRequest, CapabilityWorkerControl, CapabilityWorkerControlError,
-    VerifiedWorkloadAuthority,
+    CapabilityPrepareRequest, CapabilityStartRequest, CapabilityWorkerControl,
+    CapabilityWorkerControlError, VerifiedWorkloadAuthority,
 };
 use crate::local_lease_coordinator::LocalLeaseBackend;
 use crate::membership_credential::SignedMembershipCredential;
@@ -37,6 +37,7 @@ pub struct AuthorizedCapabilityLifecycle {
     credential: SignedMembershipCredential,
     trusted: TrustedMeshLeaseContext,
     time: LocalAdmissionTime,
+    prepare_request: Option<CapabilityPrepareRequest>,
 }
 
 impl AuthorizedCapabilityLifecycle {
@@ -55,6 +56,7 @@ impl AuthorizedCapabilityLifecycle {
         if !matches!(
             operation,
             CapabilityControlOperation::Start
+                | CapabilityControlOperation::Prepare
                 | CapabilityControlOperation::Observe
                 | CapabilityControlOperation::Stop
                 | CapabilityControlOperation::Cancel
@@ -77,7 +79,28 @@ impl AuthorizedCapabilityLifecycle {
             credential,
             trusted,
             time,
+            prepare_request: None,
         })
+    }
+
+    /// Attach admission inputs resolved by trusted policy, never from the O1
+    /// request payload. The O1 request ID and dispatch selector bind the
+    /// already-resolved intent to this authorization context.
+    #[allow(dead_code)] // The trusted production resolver is not composed yet.
+    pub(crate) fn with_trusted_prepare_request(
+        mut self,
+        prepare_request: CapabilityPrepareRequest,
+    ) -> Result<Self, BrokerFault> {
+        if self.operation != CapabilityControlOperation::Prepare
+            || prepare_request.dispatch_request_id != self.request_id
+            || prepare_request.dispatch_request_id != self.trusted.request_id
+            || prepare_request.intent.dispatch_id != self.dispatch_id
+            || !valid_id(&prepare_request.workload.request_id)
+        {
+            return Err(BrokerFault::InvalidRequest);
+        }
+        self.prepare_request = Some(prepare_request);
+        Ok(self)
     }
 }
 
@@ -123,20 +146,57 @@ impl<B: LocalLeaseBackend> CapabilityControlHandler<AuthorizedCapabilityLifecycl
             return Err(BrokerFault::Denied);
         }
         match authorized.operation {
+            CapabilityControlOperation::Prepare => self.prepare(authorized),
             CapabilityControlOperation::Observe => self.observe(authorized),
             CapabilityControlOperation::Reconcile => self.reconcile(authorized),
             CapabilityControlOperation::Start => self.start(authorized),
             CapabilityControlOperation::Stop | CapabilityControlOperation::Cancel => {
                 self.stop(authorized)
             }
-            // Prepare still requires a separately trusted admission intent.
-            CapabilityControlOperation::Prepare => Err(BrokerFault::Unsupported),
             CapabilityControlOperation::Revoke => self.revoke(authorized),
         }
     }
 }
 
 impl<B: LocalLeaseBackend> CapabilityLifecycleHandler<'_, B> {
+    fn prepare(
+        &mut self,
+        authorized: &AuthorizedCapabilityLifecycle,
+    ) -> Result<StrictJson, BrokerFault> {
+        let prepare_request = authorized
+            .prepare_request
+            .as_ref()
+            .ok_or(BrokerFault::Denied)?;
+        let authority = VerifiedWorkloadAuthority {
+            credential: &authorized.credential,
+            trusted: &authorized.trusted,
+            time: authorized.time,
+        };
+        let prepared = self
+            .control
+            .prepare(
+                self.service,
+                self.backend,
+                &authority,
+                prepare_request.clone(),
+            )
+            .map_err(map_control_error)?;
+        let observation = self
+            .control
+            .observe(self.service, &authorized.dispatch_id)
+            .ok_or(BrokerFault::Uncertain)?;
+        Ok(StrictJson(json!({
+            "effect": {
+                "prepared": true,
+                "desired_revision": prepared.workload.desired_revision,
+                "resource_lease_id": prepared.workload.lease_id,
+                "resource_fencing_epoch": prepared.workload.fencing_token,
+                "replayed": prepared.dispatch.replayed,
+            },
+            "observation": observation,
+        })))
+    }
+
     fn observe(
         &self,
         authorized: &AuthorizedCapabilityLifecycle,

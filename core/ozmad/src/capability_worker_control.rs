@@ -164,6 +164,7 @@ pub struct VerifiedWorkloadAuthority<'a> {
     pub time: LocalAdmissionTime,
 }
 
+#[derive(Debug, Clone)]
 pub struct CapabilityPrepareRequest {
     pub dispatch_request_id: String,
     pub intent: CapabilityDispatchIntent,

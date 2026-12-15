@@ -4848,6 +4848,39 @@ peer-wire changes remain out of scope. Shared per-domain positive and
 wrong-domain vectors are still required; do not transfer portable-app catalog
 trust to controller capabilities.
 
+**A4.4 lease answer:** current OzmaOS `ResourceLease`, `FenceCommand`, and
+`FenceAcknowledgement` records are reusable for OS resource reservation and
+fence/drain only, through an explicit mapping. They do not carry the SDK service
+lease to workers, bind a worker grant to a dispatch, or define a successor
+handoff. The local lease model does not prove that a real backend enforces its
+fencing token. Keep the next owner blocked until exact old-owner fencing and
+drain are confirmed; preserve SDK lease ID/scope, workload ID, resource lease
+ID, worker authority, and resource epoch as distinct values.
+
+### O1 Prepare and full P2 development fixture (2026-12-16)
+
+The P2 cgroup-v2 QEMU fixture now routes Prepare, Start, Observe, Reconcile,
+Revoke, Stop, and Cancel through the versioned O1 handler. The fixture-only
+trusted resolver supplies the `CapabilityPrepareRequest` out of band and binds
+its request ID to both O1 and trusted admission context. The closed report
+`/tmp/ozmaos-p2-o1-prepare-20261216/boot-report.json` has SHA-256
+`db84cb7dd5b4acfca75779bfebe77933012c1e45711ac4e919cdae32e544d60f`; guest-log
+SHA-256 is
+`e54fed0d9ea0735ada30ac1c1b3bd0c8fe7ed50e0e995911ebbabc3a0f1d16b6`, and the
+shared fixture SHA-256 remains
+`545bde19801149c67da641cdcbe1d743b6b202d5fd2308f2228e8dc6e6c1dfbc`. It records
+Prepare with no spawn, one live owner and one committed start effect,
+authenticated readiness with interrupted-reply replay, exact outer receipt
+replay after journal reopen, changed-request conflict, readmission fail-closed
+without replacement, revoke/fence/drain, late-readiness denial, and cgroup
+cleanup. The report validates with `qualification=none`.
+
+This closes the OzmaOS development-handler slice only. The authorization,
+receipt scope and provider grant are synthetic; production O1 composition,
+provider-grant verification, actual Ozmad restart adoption, and Kiro's
+controller adapter/joined P2 gate remain open. The supported reconcile path
+reports recovery required and does not readmit or start a replacement.
+
 ### Manifest-bound Dashboard WorkloadGet on the installed SCM pipe (2026-12-16)
 
 The signed Dashboard SCM session now selects the manifest's optional

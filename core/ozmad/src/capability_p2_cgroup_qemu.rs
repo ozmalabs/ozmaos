@@ -24,7 +24,6 @@ use crate::capability_worker_channel::{
 };
 use crate::capability_worker_control::{
     CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityWorkerControl,
-    VerifiedWorkloadAuthority,
 };
 use crate::cgroup_v2::{CgroupManager, Limits, WorkloadUidAllocator};
 use crate::enrollment::{EnrollmentIdentity, NodeId, PublicKeyFingerprint};
@@ -643,6 +642,7 @@ struct FixtureO1Authorizer {
     credential: SignedMembershipCredential,
     trusted: TrustedMeshLeaseContext,
     time: LocalAdmissionTime,
+    trusted_prepare: Option<CapabilityPrepareRequest>,
 }
 
 impl CapabilityControlAuthorizer for FixtureO1Authorizer {
@@ -670,7 +670,7 @@ impl CapabilityControlAuthorizer for FixtureO1Authorizer {
         {
             return Err(BrokerFault::Denied);
         }
-        AuthorizedCapabilityLifecycle::from_verified_policy(
+        let authorized = AuthorizedCapabilityLifecycle::from_verified_policy(
             request.operation,
             self.dispatch_id.clone(),
             request.request_id.clone(),
@@ -678,7 +678,14 @@ impl CapabilityControlAuthorizer for FixtureO1Authorizer {
             self.credential.clone(),
             self.trusted.clone(),
             self.time,
-        )
+        )?;
+        if request.operation == CapabilityControlOperation::Prepare {
+            authorized.with_trusted_prepare_request(
+                self.trusted_prepare.clone().ok_or(BrokerFault::Denied)?,
+            )
+        } else {
+            Ok(authorized)
+        }
     }
 }
 
@@ -687,6 +694,10 @@ fn fixture_o1_allowlist(
 ) -> BTreeMap<String, Vec<CapabilityControlOperation>> {
     let mut allowed = BTreeMap::<String, Vec<CapabilityControlOperation>>::new();
     for (request_id, operation) in [
+        (
+            fixture_request(fixture, "admit_once"),
+            CapabilityControlOperation::Prepare,
+        ),
         (
             fixture_request(fixture, "start"),
             CapabilityControlOperation::Start,
@@ -765,6 +776,42 @@ fn invoke_o1_transport<B: LocalLeaseBackend>(
     time: LocalAdmissionTime,
     drop_reply: bool,
 ) -> io::Result<O1TransportOutcome> {
+    invoke_o1_transport_with_prepare(
+        control,
+        service,
+        backend,
+        launches,
+        allowed,
+        receipt_path,
+        operation,
+        dispatch_id,
+        request_id,
+        generation,
+        credential,
+        trusted,
+        time,
+        None,
+        drop_reply,
+    )
+}
+
+fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
+    control: &mut CapabilityWorkerControl,
+    service: &mut MeshWorkloadService,
+    backend: &mut B,
+    launches: &Arc<Mutex<CapabilityLaunchRegistry>>,
+    allowed: &BTreeMap<String, Vec<CapabilityControlOperation>>,
+    receipt_path: &Path,
+    operation: CapabilityControlOperation,
+    dispatch_id: &str,
+    request_id: &str,
+    generation: u64,
+    credential: SignedMembershipCredential,
+    trusted: TrustedMeshLeaseContext,
+    time: LocalAdmissionTime,
+    trusted_prepare: Option<CapabilityPrepareRequest>,
+    drop_reply: bool,
+) -> io::Result<O1TransportOutcome> {
     let request = CapabilityControlRequest {
         schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
         request_id: request_id.to_owned(),
@@ -794,6 +841,7 @@ fn invoke_o1_transport<B: LocalLeaseBackend>(
         credential,
         trusted,
         time,
+        trusted_prepare,
     };
     let deadline = Instant::now() + Duration::from_secs(5);
     crate::broker::write_json_frame_until(
@@ -1043,10 +1091,43 @@ mod tests {
     #[test]
     fn fixture_o1_authorizer_binds_peer_identity_dispatch_and_allowlist() {
         let authority = create_authority(PathBuf::from("unused-p2-test-state"));
-        let trusted = trusted_context(authority.identity.clone(), &"a".repeat(64));
+        let mut trusted = trusted_context(authority.identity.clone(), &"a".repeat(64));
+        trusted.request_id = "p2-prepare-1".into();
+        let qualified_ref = |id: &str| QualifiedRef {
+            mesh: "mesh-a".into(),
+            id: id.into(),
+        };
+        let trusted_prepare = CapabilityPrepareRequest {
+            dispatch_request_id: "p2-prepare-1".into(),
+            intent: CapabilityDispatchIntent {
+                dispatch_id: "dispatch-p2-grid".into(),
+                manifest_digest: "a".repeat(64),
+                template_id: "grid.read".into(),
+                principal: qualified_ref("user-1"),
+                instance: qualified_ref("instance-1"),
+                session: qualified_ref("session-1"),
+                sdk_lease: SdkServiceDispatchLease {
+                    lease_id: "sdk-lease-1".into(),
+                    scope_kind: SdkLeaseScopeKind::Session,
+                    scope: qualified_ref("session-1"),
+                },
+            },
+            workload: MeshWorkloadSubmit {
+                selected_node_id: "node-local".into(),
+                request_id: "workload-submit-1".into(),
+                expected_store_revision: 0,
+                workload_id: WorkloadId::parse("workload-1").unwrap(),
+                backend: BackendKind::NativeProcess,
+                artifact_digest: "b".repeat(64),
+            },
+        };
         let mut authorizer = FixtureO1Authorizer {
             expected_peer: peer(),
             allowed: [
+                (
+                    "p2-prepare-1".into(),
+                    vec![CapabilityControlOperation::Prepare],
+                ),
                 ("p2-start-1".into(), vec![CapabilityControlOperation::Start]),
                 (
                     "p2-observe-1".into(),
@@ -1070,12 +1151,13 @@ mod tests {
             dispatch_id: "dispatch-p2-grid".into(),
             generation: 7,
             credential: signed_credential(&authority.membership_key, &authority.identity),
-            trusted,
+            trusted: trusted.clone(),
             time: LocalAdmissionTime {
                 now: authority.now,
                 now_ms: authority.now_ms,
                 max_observation_age_ms: 10_000,
             },
+            trusted_prepare: Some(trusted_prepare.clone()),
         };
         let good_peer = peer();
         assert!(authorizer.preflight(good_peer).is_ok());
@@ -1095,6 +1177,33 @@ mod tests {
                 ),
             )
             .is_ok());
+        let prepare = request(
+            "p2-prepare-1",
+            CapabilityControlOperation::Prepare,
+            "dispatch-p2-grid",
+        );
+        assert!(authorizer.authorize(good_peer, &prepare).is_ok());
+        let mut mismatched_prepare = trusted_prepare.clone();
+        mismatched_prepare.dispatch_request_id = "p2-other-prepare".into();
+        authorizer.trusted_prepare = Some(mismatched_prepare);
+        assert!(matches!(
+            authorizer.authorize(good_peer, &prepare),
+            Err(BrokerFault::InvalidRequest)
+        ));
+        authorizer.trusted_prepare = Some(trusted_prepare.clone());
+        authorizer.trusted.request_id = "p2-other-prepare".into();
+        assert!(matches!(
+            authorizer.authorize(good_peer, &prepare),
+            Err(BrokerFault::InvalidRequest)
+        ));
+        authorizer.trusted.request_id = "p2-prepare-1".into();
+        let mut mismatched_dispatch = trusted_prepare;
+        mismatched_dispatch.intent.dispatch_id = "dispatch-other".into();
+        authorizer.trusted_prepare = Some(mismatched_dispatch);
+        assert!(matches!(
+            authorizer.authorize(good_peer, &prepare),
+            Err(BrokerFault::InvalidRequest)
+        ));
         for request in [
             request(
                 "unlisted",
@@ -1298,11 +1407,6 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     };
     let mut trusted = trusted_context(authority_state.identity.clone(), &digest);
     trusted.request_id = fixture_request(&fixture, "admit_once");
-    let service_authority = VerifiedWorkloadAuthority {
-        credential: &membership,
-        trusted: &trusted,
-        time,
-    };
     let mut service = workload_service(&authority_state, false);
     let dispatch_path = directory.join("dispatch.json");
     let mut control = CapabilityWorkerControl::open(&dispatch_path).map_err(io::Error::other)?;
@@ -1331,41 +1435,68 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
             .map_err(io::Error::other)?,
         },
     };
-    let prepared = control
-        .prepare(
-            &mut service,
-            &mut backend,
-            &service_authority,
-            CapabilityPrepareRequest {
-                dispatch_request_id: "p2-qemu-prepare-commit".into(),
-                intent,
-                workload: MeshWorkloadSubmit {
-                    selected_node_id: "node-local".into(),
-                    request_id: "workload-submit-1".into(),
-                    expected_store_revision: 0,
-                    workload_id: workload_id.clone(),
-                    backend: BackendKind::NativeProcess,
-                    artifact_digest: digest.clone(),
-                },
-            },
-        )
-        .map_err(io::Error::other)?;
-    let revision = prepared
-        .workload
-        .desired_revision
-        .ok_or_else(|| invalid("prepared revision"))?;
-    let resource_lease_id = prepared.workload.lease_id.clone();
+    let o1_allowlist = fixture_o1_allowlist(&fixture);
+    let o1_receipt_path = directory.join("o1-endpoint-receipts.json");
+    let trusted_prepare = CapabilityPrepareRequest {
+        dispatch_request_id: fixture_request(&fixture, "admit_once"),
+        intent,
+        workload: MeshWorkloadSubmit {
+            selected_node_id: "node-local".into(),
+            request_id: "workload-submit-1".into(),
+            expected_store_revision: 0,
+            workload_id: workload_id.clone(),
+            backend: BackendKind::NativeProcess,
+            artifact_digest: digest.clone(),
+        },
+    };
+    let prepare_result = invoke_o1_transport_with_prepare(
+        &mut control,
+        &mut service,
+        &mut backend,
+        &launches,
+        &o1_allowlist,
+        &o1_receipt_path,
+        CapabilityControlOperation::Prepare,
+        &dispatch_id,
+        &fixture_request(&fixture, "admit_once"),
+        generation,
+        membership.clone(),
+        trusted.clone(),
+        time,
+        Some(trusted_prepare),
+        false,
+    )?;
+    let prepared = o1_success(&prepare_result)?;
+    let revision = prepared["effect"]["desired_revision"]
+        .as_u64()
+        .ok_or_else(|| invalid("O1 prepared revision"))?;
+    let resource_lease_id = prepared["effect"]["resource_lease_id"]
+        .as_str()
+        .ok_or_else(|| invalid("O1 prepared resource lease ID"))?;
     if resource_lease_id == sdk_lease_id {
         return Err(invalid("SDK and Ozma lease identities collapsed"));
     }
-    if revision != 1 || backend.starts != 0 || !backend.owners.is_empty() {
-        return Err(invalid("prepare spawned or changed unexpected revision"));
+    if prepare_result.disposition != O1ReceiptDisposition::Executed
+        || prepared["effect"]["prepared"] != true
+        || prepared["observation"]["desired_revision"] != revision
+        || prepared["observation"]["process"]["phase"] != "absent"
+        || !prepared["observation"]["process"]["applied_revision"].is_null()
+        || revision != 1
+        || backend.starts != 0
+        || !backend.owners.is_empty()
+    {
+        return Err(io::Error::other(format!(
+            "O1 Prepare result did not match expected no-spawn commit: receipt={:?}; response={prepared}; starts={}; owners={:?}; max_owners={}",
+            prepare_result.disposition,
+            backend.starts,
+            backend.owners,
+            backend.max_owners,
+        )));
     }
     eprintln!("p2-cgroup-fixture-sha256={fixture_digest}");
     eprintln!("p2-cgroup-capability=ProcessTreeContainment:hard");
     eprintln!("p2-cgroup-prepare=committed,spawned=0");
-    let o1_allowlist = fixture_o1_allowlist(&fixture);
-    let o1_receipt_path = directory.join("o1-endpoint-receipts.json");
+    eprintln!("p2-cgroup-o1-prepare=trusted-intent,committed,spawned=0");
 
     // Exercise fail-closed journal states before any worker exists. The
     // authorizer still accepts these synthetic test requests; unresolved and
@@ -1764,7 +1895,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     if cancel_value["effect"]["observed_stopped"] != true || backend.fences != 1 {
         return Err(invalid("cancel after stop was not idempotent"));
     }
-    eprintln!("p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=start,observe,reconcile,revoke,stop,cancel");
+    eprintln!("p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=prepare,start,observe,reconcile,revoke,stop,cancel");
     if cgroup_path.exists() {
         return Err(invalid("workload cgroup remains after cleanup"));
     }

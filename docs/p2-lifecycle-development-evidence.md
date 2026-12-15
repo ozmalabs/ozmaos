@@ -6,31 +6,45 @@ Status: **OzmaOS side partial; joined P2 gate remains open.**
 
 The test/QEMU-only `CapabilityLifecycleHandler` in
 [`capability_control_lifecycle.rs`](../core/ozmad/src/capability_control_lifecycle.rs)
-now composes O1 start, observe, reconcile, revoke, stop and cancel operations with the existing
+now composes O1 prepare, start, observe, reconcile, revoke, stop and cancel operations with the existing
 `CapabilityWorkerControl`, launch registry, workload service, local lease
 backend and authenticated worker channel. Its authorization context is only
 constructible inside the crate from trusted policy inputs and binds operation,
 dispatch, request ID, generation, signed membership credential, trusted lease
 context and local time. The request body contributes only the dispatch
 selector. Exact operation, request and dispatch binding is checked again by
-the handler.
+the handler. For Prepare, the authorizer supplies a trusted
+`CapabilityPrepareRequest`; its dispatch request ID must match both the O1
+request ID and trusted admission context, and its intent dispatch ID must
+match the O1 selector. Request JSON never carries admission authority.
 
-The NativeProcessBackend fixture now routes start and exact start retry,
+The cgroup-backed QEMU fixture now routes Prepare, Start/retry, Observe,
+Reconcile, Revoke, Stop and Cancel through this O1 handler and its synthetic
+trusted resolver. Prepare commits revision and lease state with zero starts or
+owners. The NativeProcessBackend fixture routes start and exact start retry,
 post-readiness observation, and stop after revoke through this O1 handler.
 The child still proves its identity separately over the authenticated worker
 channel. Both `p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup`
 and `p2_shared_fixture_runs_with_native_process_and_authenticated_worker_channel`
 pass, along with `cargo check -p ozmad --features qemu-smoke`.
 
-This advances development handler composition only. `prepare` remains
-unsupported at this boundary because trusted manifest/admission and
-provider-grant resolution are not composed. `reconcile` is read-only: it
-reports recovery required, readmission unsupported, and no replacement
-started. `revoke` now routes through the existing signed-revocation and
-fence/drain path using trusted authorizer context. Neither operation provides
-production peer-to-controller authentication or verified provider grants.
-Same-owner readmission after an actual Ozmad restart and joined controller P2
-remain open.
+The final O1 cgroup-v2 QEMU report is
+`/tmp/ozmaos-p2-o1-prepare-20261216/boot-report.json`, SHA-256
+`db84cb7dd5b4acfca75779bfebe77933012c1e45711ac4e919cdae32e544d60f`; guest-log
+SHA-256 `e54fed0d9ea0735ada30ac1c1b3bd0c8fe7ed50e0e995911ebbabc3a0f1d16b6`.
+It records Prepare in the O1 operation list, one live owner and one committed
+start effect, interrupted readiness reply replay, exact outer receipt replay,
+readmission fail-closed without replacement, revoke/fence/drain, late-readiness
+denial, and cgroup cleanup. Report qualification is `none`.
+
+This advances development handler composition only. The Prepare resolver is
+fixture-only; production manifest/admission resolution and provider-grant
+verification remain unsupported. `reconcile` is read-only: it reports
+recovery required, readmission unsupported, and no replacement started.
+`revoke` routes through the existing signed-revocation and fence/drain path
+using trusted authorizer context. These paths do not provide production
+peer-to-controller authentication or verified provider grants. Same-owner
+readmission after an actual Ozmad restart and joined controller P2 remain open.
 
 ## Internal O1 receipt journal scaffold (2026-12-16)
 
