@@ -111,11 +111,12 @@ contract conformance, the full Rust unit suite, workspace Clippy, release and
 musl builds, SQLite provider checks, and feature-gated QEMU helper builds.
 Those helper builds were not guest executions. Hosted run `49552195870`
 (`b9fd397`) has now completed successfully across all six jobs. Hosted run
-`49551943713` (`26395ac`) still has its Core QEMU job in progress; its passed
-native SCM result is recorded below. Run `49554120123` (`7fced96`) is also
-still in progress: its native Windows SCM lifecycle and report-validation
-steps failed, while the Core QEMU job has not completed. These hosted results
-do not qualify 2C.
+`49551943713` (`26395ac`) also completed successfully across all six jobs;
+its passed native SCM result is recorded below. Run `49554120123` (`7fced96`)
+completed with Core/QEMU and all non-Windows jobs passing, but its native
+Windows job failed in the SCM lifecycle. The stop/wait fix is now pushed in
+`748f999`; hosted run `49560599886` is validating it. These hosted results do
+not qualify 2C.
 
 Run `49554120123`'s uploaded schema-v2 SCM report was inspected: SHA-256
 `788e75062675b92968e2e39863753a87978c214cc2aa53c1a9985caa68e13c18`.
@@ -123,18 +124,18 @@ The failure is localized to `file_entry_cursor_authorization_matrix`: after
 the test requests service stop, it edits the catalog and starts immediately;
 SCM returned Win32 1056 (`ERROR_SERVICE_ALREADY_RUNNING`). Cleanup passed and
 qualification remains none. The report validator's missing-case failure is a
-consequence of that early stop. Add a bounded stopped-state wait between each
-stop and the corresponding catalog edit/restart, then rerun the native SCM
-matrix.
+consequence of that early stop. Bounded `wait_stopped` checks now separate
+each stop from the catalog edit/restart in `748f999`; native SCM validation is
+pending in run `49560599886`.
 
 The native Windows SCM job from run `49551943713` (`26395ac`) has now
 completed. Its schema-v2 report validates at
 `/tmp/ozmaos-495519-scm/ozmaos-windows-service-scm.json`, SHA-256
 `52a7d6e777b27ab13f6d82bf0501231c0214aa33c348e863491c58ee76113d49`; it
 records 38 cases, 58 stages, `failure=null`, `cleanup=passed`, and
-`qualification=none` on Windows Server 2025 Datacenter build 26100. The Core
-QEMU job for that workflow remains in progress; the overall run is not yet
-complete, and this SCM result is development evidence only.
+`qualification=none` on Windows Server 2025 Datacenter build 26100. The
+complete workflow passed all six jobs, including Core/QEMU; this remains
+development evidence only and does not qualify 2C.
 
 ### Controller A6 publisher-signing reconciliation (2026-12-15)
 
