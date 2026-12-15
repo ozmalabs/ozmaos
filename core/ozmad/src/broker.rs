@@ -13,6 +13,11 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::time::{Duration, Instant};
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(test, feature = "qemu-smoke")
+))]
+use zeroize::Zeroizing;
 
 pub use ozmaos_broker_contracts::{
     AuthorizedRequestContext, BrokerFault, BrokerRequest, Operation, PeerCredentials,
@@ -162,6 +167,32 @@ pub(crate) fn read_json_frame_until<T: serde::de::DeserializeOwned>(
     read_exact_until(stream, &mut frame, deadline)?;
     serde_json::from_slice(&frame)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid framed JSON"))
+}
+
+/// Read one bounded sensitive JSON frame under an absolute deadline and wipe
+/// the raw frame bytes after deserialization.
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(test, feature = "qemu-smoke")
+))]
+pub(crate) fn read_sensitive_json_frame_until<T: serde::de::DeserializeOwned>(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    max_frame_bytes: usize,
+) -> io::Result<T> {
+    let mut prefix = [0_u8; 4];
+    read_exact_until(stream, &mut prefix, deadline)?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    if length == 0 || length > max_frame_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sensitive frame size is outside limits",
+        ));
+    }
+    let mut frame = Zeroizing::new(vec![0; length]);
+    read_exact_until(stream, &mut frame, deadline)?;
+    serde_json::from_slice(&frame)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid sensitive JSON"))
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

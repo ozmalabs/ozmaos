@@ -2238,13 +2238,7 @@ mod tests {
         let launch_secret = control
             .issue_launch_secret(&mut launch_handles, &dispatch_id, generation)
             .unwrap();
-        let launch_handle = launch_secret
-            .environment()
-            .into_iter()
-            .find(|(name, _)| *name == crate::workload::LaunchSecret::HANDLE_ENV)
-            .unwrap()
-            .1
-            .to_owned();
+        assert_eq!(launch_handles.pending_handles(), 1);
         control
             .start(
                 &mut service,
@@ -2273,22 +2267,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let consumed_launch = launch_handles.consume(&launch_handle).unwrap();
-        assert_eq!(consumed_launch.dispatch_id, dispatch_id);
-        assert_eq!(consumed_launch.generation, generation);
-        assert_eq!(consumed_launch.workload_id, workload_id.as_str());
-        assert_eq!(
-            consumed_launch.sdk_lease_id,
-            fixture["identity"]["serviceDispatchLease"]["leaseId"]
-                .as_str()
-                .unwrap()
-        );
-        assert_eq!(consumed_launch.resource_lease_id, resource_lease_id);
-        assert_eq!(
-            consumed_launch.resource_fencing_epoch,
-            prepared.workload.fencing_token
-        );
-        assert!(launch_handles.consume(&launch_handle).is_err());
+        assert_eq!(launch_handles.pending_handles(), 1);
         assert_eq!(backend.committed_starts.len(), 1);
         assert_eq!(backend.live_owners.len(), 1);
         assert_eq!(backend.max_live_owners, 1);
@@ -2378,6 +2357,8 @@ mod tests {
         assert!(backend.live_owners.is_empty());
         assert_eq!(backend.committed_starts.len(), 1);
         assert_eq!(backend.max_live_owners, 1);
+        assert_eq!(launch_handles.revoke_dispatch(&dispatch_id), Ok(1));
+        assert_eq!(launch_handles.pending_handles(), 0);
         assert!(matches!(
             control.record_readiness(
                 "p2-stale-readiness-after-revoke",

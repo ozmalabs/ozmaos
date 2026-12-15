@@ -1,0 +1,308 @@
+//! Local one-use launch-handle handshake for O1 worker processes.
+//!
+//! The client proves possession of a server-minted handle. Ozmad also obtains
+//! kernel peer credentials and requires a host policy to bind both to the
+//! expected worker. The resulting server-only session must stay attached to
+//! the same open socket and is invalidated on fence or dispatch revocation.
+
+use crate::broker::{self, PeerCredentials};
+use crate::capability_launch::{
+    CapabilityLaunchRegistry, CapabilityWorkerPeerPolicy, CapabilityWorkerSession,
+};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::io;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::fd::AsRawFd;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::net::UnixStream;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::{Arc, Mutex};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 1;
+const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
+
+/// One independently served authenticated worker channel. Implementations
+/// must check `require_active_worker_session` before reads and hold the registry
+/// mutex while `with_authenticated_worker_effect` commits any effect.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub trait CapabilityWorkerChannelHandler: Send + Sync + 'static {
+    fn serve(
+        &self,
+        stream: &mut UnixStream,
+        session: &CapabilityWorkerSession,
+        registry: Arc<Mutex<CapabilityLaunchRegistry>>,
+    );
+}
+
+struct SecretLaunchHandle(Zeroizing<String>);
+
+impl SecretLaunchHandle {
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Debug for SecretLaunchHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
+impl Serialize for SecretLaunchHandle {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretLaunchHandle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|value| Self(Zeroizing::new(value)))
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CapabilityWorkerHello {
+    schema_version: u16,
+    launch_handle: SecretLaunchHandle,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct CapabilityWorkerHelloResponse {
+    schema_version: u16,
+    accepted: bool,
+}
+
+/// Authenticate one already accepted worker stream. A rejected hello receives
+/// only a generic denial; detailed validation errors stay server-side.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn serve_worker_hello<P: CapabilityWorkerPeerPolicy>(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    registry: &mut CapabilityLaunchRegistry,
+    policy: &mut P,
+) -> io::Result<CapabilityWorkerSession> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "timeout must be positive",
+        ));
+    }
+    let peer = broker::peer_credentials(stream.as_raw_fd())?;
+    let hello: CapabilityWorkerHello =
+        broker::read_sensitive_json_frame_until(stream, deadline, MAX_HANDSHAKE_FRAME_BYTES - 4)?;
+    let session = if hello.schema_version == CAPABILITY_WORKER_HANDSHAKE_VERSION {
+        registry
+            .authenticate(hello.launch_handle.as_str(), peer, policy)
+            .ok()
+    } else {
+        None
+    };
+    let accepted = session.is_some();
+    let response = CapabilityWorkerHelloResponse {
+        schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
+        accepted,
+    };
+    let write_result =
+        broker::write_json_frame_until(stream, &response, deadline, MAX_HANDSHAKE_FRAME_BYTES - 4);
+    if let Err(error) = write_result {
+        if let Some(session) = session.as_ref() {
+            registry.close_session(session);
+        }
+        return Err(error);
+    }
+    session.ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "worker rejected"))
+}
+
+/// Recheck the kernel peer and volatile session registry for channel liveness.
+/// Do not use this check alone to authorize an effect; use
+/// `with_authenticated_worker_effect` so revocation can serialize with it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn require_active_worker_session(
+    stream: &UnixStream,
+    registry: &CapabilityLaunchRegistry,
+    session: &CapabilityWorkerSession,
+) -> io::Result<PeerCredentials> {
+    let peer = broker::peer_credentials(stream.as_raw_fd())?;
+    if registry.session_is_active(session, peer) {
+        Ok(peer)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "worker session is revoked or peer changed",
+        ))
+    }
+}
+
+/// Run one effect while the caller holds mutable access to the launch registry.
+/// When the registry is behind `Mutex`, retain that lock for this callback so a
+/// concurrent fence/revoke cannot race past the session check.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn with_authenticated_worker_effect<T>(
+    stream: &UnixStream,
+    registry: &mut CapabilityLaunchRegistry,
+    session: &CapabilityWorkerSession,
+    effect: impl FnOnce(&crate::capability_launch::CapabilityLaunchBinding) -> T,
+) -> io::Result<T> {
+    let peer = broker::peer_credentials(stream.as_raw_fd())?;
+    registry
+        .with_active_session(session, peer, effect)
+        .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "worker session revoked"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capability_launch::{CapabilityLaunchBinding, CapabilityLaunchRegistry};
+    use crate::workload::LaunchSecret;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    struct CurrentUidPolicy;
+
+    impl CapabilityWorkerPeerPolicy for CurrentUidPolicy {
+        fn authorize_peer(
+            &mut self,
+            peer: PeerCredentials,
+            binding: &CapabilityLaunchBinding,
+        ) -> bool {
+            peer.uid == unsafe { libc::geteuid() }
+                && binding.dispatch_id == "dispatch-worker"
+                && binding.generation == 5
+        }
+    }
+
+    fn read_response(stream: &mut UnixStream) -> CapabilityWorkerHelloResponse {
+        let mut prefix = [0; 4];
+        stream.read_exact(&mut prefix).unwrap();
+        let mut body = vec![0; u32::from_be_bytes(prefix) as usize];
+        stream.read_exact(&mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    fn write_hello(stream: &mut UnixStream, handle: &str) {
+        let body = serde_json::to_vec(&CapabilityWorkerHello {
+            schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
+            launch_handle: SecretLaunchHandle(Zeroizing::new(handle.into())),
+        })
+        .unwrap();
+        stream
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(&body).unwrap();
+    }
+
+    fn launch_handle(secret: &LaunchSecret) -> String {
+        secret
+            .environment()
+            .into_iter()
+            .find(|(key, _)| *key == LaunchSecret::HANDLE_ENV)
+            .unwrap()
+            .1
+            .to_owned()
+    }
+
+    #[test]
+    fn hello_binds_handle_to_peer_and_revocation_invalidates_session() {
+        let binding = CapabilityLaunchBinding {
+            dispatch_id: "dispatch-worker".into(),
+            generation: 5,
+            workload_id: "workload-worker".into(),
+            sdk_lease_id: "sdk-worker".into(),
+            resource_lease_id: "resource-worker".into(),
+            resource_fencing_epoch: 17,
+        };
+        let mut registry = CapabilityLaunchRegistry::new("/run/ozmad/worker.sock".into()).unwrap();
+        let secret = registry.mint(binding.clone()).unwrap();
+        let handle = launch_handle(&secret);
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        write_hello(&mut client, &handle);
+
+        let session = serve_worker_hello(
+            &mut server,
+            Duration::from_secs(1),
+            &mut registry,
+            &mut CurrentUidPolicy,
+        )
+        .unwrap();
+        assert_eq!(
+            read_response(&mut client),
+            CapabilityWorkerHelloResponse {
+                schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
+                accepted: true,
+            }
+        );
+        assert_eq!(session.binding(), &binding);
+        assert!(require_active_worker_session(&server, &registry, &session).is_ok());
+        assert_eq!(
+            with_authenticated_worker_effect(&server, &mut registry, &session, |current| {
+                current.resource_fencing_epoch
+            })
+            .unwrap(),
+            binding.resource_fencing_epoch
+        );
+
+        let (mut replay_client, mut replay_server) = UnixStream::pair().unwrap();
+        write_hello(&mut replay_client, &handle);
+        assert_eq!(
+            serve_worker_hello(
+                &mut replay_server,
+                Duration::from_secs(1),
+                &mut registry,
+                &mut CurrentUidPolicy,
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_response(&mut replay_client),
+            CapabilityWorkerHelloResponse {
+                schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
+                accepted: false,
+            }
+        );
+
+        assert_eq!(registry.revoke_dispatch("dispatch-worker"), Ok(1));
+        assert!(require_active_worker_session(&server, &registry, &session).is_err());
+        assert!(
+            with_authenticated_worker_effect(&server, &mut registry, &session, |_| true).is_err()
+        );
+        assert_eq!(registry.active_sessions(), 0);
+    }
+
+    #[test]
+    fn bad_or_replayed_handle_is_denied_without_creating_session() {
+        let mut registry = CapabilityLaunchRegistry::new("/run/ozmad/worker.sock".into()).unwrap();
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        write_hello(&mut client, &"00".repeat(32));
+        assert_eq!(
+            serve_worker_hello(
+                &mut server,
+                Duration::from_secs(1),
+                &mut registry,
+                &mut CurrentUidPolicy,
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            read_response(&mut client),
+            CapabilityWorkerHelloResponse {
+                schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
+                accepted: false,
+            }
+        );
+        assert_eq!(registry.active_sessions(), 0);
+    }
+}

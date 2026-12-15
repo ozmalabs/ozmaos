@@ -58,9 +58,10 @@ also reopens the journal under the same trust key, accepts a fresh host
 challenge with the unchanged signed envelope, and rejects replay of that
 challenge. This is model-level publisher challenge replay evidence. The
 development signing CLI does not provide production key custody or publisher
-enrollment. This is an OzmaOS-side A6 contribution pending joint controller
-review; it does not imply that controller capability signatures are trusted by
-the app catalog.
+enrollment. Joint review with controller A6 confirms domain and algorithm
+alignment but has not produced shared signed-byte interoperability fixtures; it
+does not imply that controller capability signatures are trusted by the app
+catalog.
 
 OzmaFS also has opt-in `new_pqc_required` constructors for its remote
 object-origin and HTTP-item transports. They preserve platform certificate

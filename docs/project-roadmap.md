@@ -87,8 +87,8 @@ paths. Vectors exercise wrong key, downgrade, tampering, catalog selection,
 and rejection of a consumed host challenge after replay-journal reopen. A
 focused ML-DSA regression also proves the same signed envelope accepts a fresh
 host challenge after journal reopen, then rejects replay of that challenge.
-This is the OzmaOS side of A6 and awaits joint
-controller fixture review. Component releases, device-update contracts,
+This is the OzmaOS side of A6, reviewed jointly for domain and algorithm
+alignment; shared signed-byte interoperability fixtures remain open. Component releases, device-update contracts,
 generation descriptors, portable-app publishers, trial outcomes, and
 controller capabilities retain separate domains and trust policies.
 Controller A6 at `controller-migration/a5-shared-crates` (`92d81b1`) reports
@@ -98,6 +98,19 @@ controller SDK coverage; it does not establish a corresponding OzmaOS device
 update profile or transfer its trust. Development key generation is not
 production publisher enrollment or key custody; see the A6 ledger row and
 [`pqc-alignment.md`](pqc-alignment.md).
+
+Joint review confirms alignment for the portable-app publisher, core-generation,
+and trial-outcome domains: OzmaOS has dedicated domain-separated messages and
+its `ml-dsa-65-v1` alias maps to SDK suite ID `ml-dsa-65`, byte `2`. The SDK
+branch reviewed at `92d81b1` has later descendant `3ea013d`; neither is a
+released pin. SDK tests cover KATs, wrong-domain/key, downgrade and tampering,
+while OzmaOS publisher tests cover fresh host challenges and durable replay
+rejection after journal reopen. There is still no shared SDK/OzmaOS publisher
+fixture proving positive and negative interoperability. In particular, the
+controller-capability domain is not trusted by the portable-app catalog, and
+portable-app challenge replay is distinct from controller request-ID receipt
+replay. Keep enrollment, membership, revocation, status and peer-wire formats
+out of this review.
 
 The controller migration plan reports its SDK A6 crypto-agility work passed
 (`ce14ae4`…`92d81b1`), including internal known-answer, downgrade, and
@@ -254,6 +267,22 @@ and exact-replay behavior, lost-start reopen without relaunch, revoked-workload
 stop retry through fence/drain, native-process restart to `Lost`, and held
 capacity through restart until drain acknowledgement (5/5). These are local
 model tests, not a joined P2 result.
+
+The current development increment adds `capability_worker_channel.rs`: a
+versioned accepted-Unix-stream hello consumes a one-use launch handle, checks
+kernel peer credentials through an injected host policy, returns generic
+denial, and creates a revocable session tied to the stream peer. Sensitive
+frame input is zeroized. Session helpers allow the handler to recheck liveness
+and serialize an effect against registry revoke. Focused hello tests (2),
+launch-registry tests (4), and `cargo check -p ozmad --features qemu-smoke`
+pass. This is handshake plumbing only: it is not wired to a bounded listener
+or per-worker task, session close is not composed into worker cleanup, the test
+peer policy checks UID only, and no production launched-worker identity
+(PID/start time, cgroup, or equivalent) is bound. The shared P2 fixture still
+uses a fake backend and does not prove a controller-to-Ozmad round trip,
+readiness, same-owner re-adoption, or authenticated handle delivery. The
+concrete O1 ownership remains Kiro for the `WorkloadBackend` adapter and
+OzmaOS for this provider API and joined P2 run.
 
 ### Joint A4/A6 review response (2026-12-15)
 
@@ -434,18 +463,17 @@ selector payload, and response binding to the request ID. The selector is
 only a lookup key: Ozmad must resolve identities, lease state, grants, and
 artifacts from trusted records. The accepted-stream path reads kernel peer
 credentials and runs an O1-specific preflight and authorization interface,
-O1-specific preflight and authorization interface, and dispatches only after
-authorization; `BrokerListener::run_capability_control` can host it on a
-separate socket path without using broker-v1 request types. This is transport
-plumbing, not an O1 identity policy: no trusted controller binding, typed
-operation payloads, durable receipt integration, verified artifact/grant
-resolver, lifecycle handler composition, dedicated production socket, or
-joined P2 result exists. Handlers must reject untrusted claims and resolve
-authority out of band; launch secrets must travel over a separate trusted
-worker channel. Keep production fail-closed and do not silently bump the global
-frame version. The pending provider-grant draft is not yet sufficient effect
-authority because issuer integrity and binding to principal,
-instance/generation, and request are unresolved.
+then dispatches only after authorization; `BrokerListener::run_capability_control` can host it on a
+separate socket path without using broker-v1 request types. This transport is
+not yet composed with the new worker hello channel and remains plumbing, not an
+O1 identity policy: no trusted controller binding, typed operation payloads,
+durable receipt integration, verified artifact/grant resolver, lifecycle
+handler composition, dedicated production socket, or joined P2 result exists.
+Handlers must reject untrusted claims and resolve authority out of band. Keep
+production fail-closed and do not silently bump the global frame version. The
+pending provider-grant draft is not yet sufficient effect authority because
+issuer integrity and binding to principal, instance/generation, and request
+are unresolved.
 
 ### A4 field-map review: identity, provider grants, and leases (2026-12-15)
 
@@ -464,6 +492,15 @@ in-flight effect. The draft also needs one wire spelling: its prose says
 `context.provider_grant`, while the JSON sketch uses `providerGrant` and
 `expires_at`. An absent grant must never mean allow for a provider-backed
 operation.
+
+OzmaOS review recommendation: `mesh` should identify the stable mesh namespace,
+not a signing-key fingerprint; key rotation belongs to trust and membership
+records and must not rename principals. A cross-mesh node principal should be
+qualified by the mesh authority that authenticated it. Provider grants should
+be issued for each request (or be an equivalently narrow, request-bound
+capability), and the provider must validate them at the effect boundary. The
+provider must serialize revocation with irreversible effects or return an
+uncertain result when it cannot establish whether the effect committed.
 
 The controller plan's A4 field-map table predates A4.4 and needs a joint
 update before it is treated as the complete mapping. Its statement that the

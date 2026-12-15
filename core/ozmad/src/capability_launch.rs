@@ -2,10 +2,11 @@
 //!
 //! The registry keeps only digests and trusted bindings. Raw handles are
 //! returned once inside `LaunchSecret`, which is not serializable and is
-//! consumed by the workload backend. This module does not provide the worker
-//! socket handshake; callers must authenticate the peer before consuming a
-//! handle and bind the resulting session to the recorded generation.
+//! consumed by the workload backend. The worker-channel module consumes
+//! handles after checking kernel peer credentials through a host policy and
+//! binds the resulting revocable session to the recorded generation.
 
+use crate::broker::PeerCredentials;
 use crate::workload::{LaunchSecret, WorkloadId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,7 @@ const MAX_LIVE_HANDLES: usize = 4096;
 const MAX_ISSUED_GENERATIONS: usize = 8192;
 const HANDLE_BYTES: usize = 32;
 const HANDLE_HEX_BYTES: usize = HANDLE_BYTES * 2;
+const MAX_LIVE_SESSIONS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,6 +57,7 @@ pub enum CapabilityLaunchError {
     Revoked,
     Full,
     InvalidHandle,
+    PeerDenied,
     EntropyUnavailable,
     InvalidSecret,
 }
@@ -68,6 +71,7 @@ impl std::fmt::Display for CapabilityLaunchError {
             Self::Revoked => "capability launch authority is revoked",
             Self::Full => "capability launch handle registry is full",
             Self::InvalidHandle => "capability launch handle is invalid or stale",
+            Self::PeerDenied => "capability worker peer is not authorized",
             Self::EntropyUnavailable => "secure capability launch entropy unavailable",
             Self::InvalidSecret => "invalid capability launch secret",
         })
@@ -84,6 +88,49 @@ pub struct CapabilityLaunchRegistry {
     issued_generations: BTreeSet<(String, u64)>,
     revoked_generations: BTreeSet<(String, u64)>,
     revoked_dispatches: BTreeSet<String>,
+    sessions: BTreeMap<[u8; 32], StoredSession>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoredSession {
+    binding: CapabilityLaunchBinding,
+    peer: PeerCredentials,
+}
+
+/// Server-side authenticated worker session. The opaque session key is never
+/// serialized or returned to the worker; the open Unix stream carries the
+/// session, and Ozmad rechecks it before accepting worker evidence.
+pub struct CapabilityWorkerSession {
+    key: [u8; 32],
+    binding: CapabilityLaunchBinding,
+    peer: PeerCredentials,
+}
+
+impl CapabilityWorkerSession {
+    pub fn binding(&self) -> &CapabilityLaunchBinding {
+        &self.binding
+    }
+
+    pub fn peer(&self) -> PeerCredentials {
+        self.peer
+    }
+}
+
+impl std::fmt::Debug for CapabilityWorkerSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CapabilityWorkerSession")
+            .field("key", &"[REDACTED]")
+            .field("binding", &self.binding)
+            .field("peer", &self.peer)
+            .finish()
+    }
+}
+
+/// Host policy must bind socket credentials and the issued launch record to a
+/// worker identity. A handle alone does not override a peer-policy denial.
+pub trait CapabilityWorkerPeerPolicy {
+    fn authorize_peer(&mut self, peer: PeerCredentials, binding: &CapabilityLaunchBinding) -> bool;
 }
 
 impl CapabilityLaunchRegistry {
@@ -101,6 +148,7 @@ impl CapabilityLaunchRegistry {
             issued_generations: BTreeSet::new(),
             revoked_generations: BTreeSet::new(),
             revoked_dispatches: BTreeSet::new(),
+            sessions: BTreeMap::new(),
         })
     }
 
@@ -139,19 +187,81 @@ impl CapabilityLaunchRegistry {
         Ok(secret)
     }
 
-    /// Consume a presented handle once. The accepted worker socket must be
-    /// authenticated separately before this method is called.
-    pub fn consume(
+    /// Consume a presented handle after evaluating kernel credentials against
+    /// trusted host policy. The returned session remains revocable in this
+    /// registry and is tied to these exact socket peer credentials.
+    pub fn authenticate(
         &mut self,
         token: &str,
-    ) -> Result<CapabilityLaunchBinding, CapabilityLaunchError> {
+        peer: PeerCredentials,
+        policy: &mut impl CapabilityWorkerPeerPolicy,
+    ) -> Result<CapabilityWorkerSession, CapabilityLaunchError> {
         if token.len() != HANDLE_HEX_BYTES || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(CapabilityLaunchError::InvalidHandle);
         }
+        if self.sessions.len() >= MAX_LIVE_SESSIONS {
+            return Err(CapabilityLaunchError::Full);
+        }
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let binding = self
+            .handles
+            .get(&digest)
+            .cloned()
+            .ok_or(CapabilityLaunchError::InvalidHandle)?;
+        if !policy.authorize_peer(peer, &binding) {
+            return Err(CapabilityLaunchError::PeerDenied);
+        }
+        let session_key: [u8; 32] = Sha256::digest(random_handle()?.as_bytes()).into();
+        if self.sessions.contains_key(&session_key) {
+            return Err(CapabilityLaunchError::EntropyUnavailable);
+        }
         self.handles
             .remove(&digest)
-            .ok_or(CapabilityLaunchError::InvalidHandle)
+            .ok_or(CapabilityLaunchError::InvalidHandle)?;
+        self.sessions.insert(
+            session_key,
+            StoredSession {
+                binding: binding.clone(),
+                peer,
+            },
+        );
+        Ok(CapabilityWorkerSession {
+            key: session_key,
+            binding,
+            peer,
+        })
+    }
+
+    pub fn session_is_active(
+        &self,
+        session: &CapabilityWorkerSession,
+        peer: PeerCredentials,
+    ) -> bool {
+        session.peer == peer
+            && self.sessions.get(&session.key)
+                == Some(&StoredSession {
+                    binding: session.binding.clone(),
+                    peer,
+                })
+    }
+
+    /// Check and run one effect while borrowing the session registry mutably.
+    /// If the caller serializes registry access with a mutex, revocation cannot
+    /// pass between this check and the effect callback.
+    pub fn with_active_session<T>(
+        &mut self,
+        session: &CapabilityWorkerSession,
+        peer: PeerCredentials,
+        effect: impl FnOnce(&CapabilityLaunchBinding) -> T,
+    ) -> Result<T, CapabilityLaunchError> {
+        if !self.session_is_active(session, peer) {
+            return Err(CapabilityLaunchError::PeerDenied);
+        }
+        Ok(effect(&session.binding))
+    }
+
+    pub fn close_session(&mut self, session: &CapabilityWorkerSession) -> bool {
+        self.sessions.remove(&session.key).is_some()
     }
 
     /// Revoke all not-yet-consumed launch handles for one dispatch.
@@ -166,10 +276,12 @@ impl CapabilityLaunchRegistry {
             return Err(CapabilityLaunchError::Full);
         }
         self.revoked_dispatches.insert(dispatch_id.to_owned());
-        let before = self.handles.len();
+        let before = self.handles.len() + self.sessions.len();
         self.handles
             .retain(|_, binding| binding.dispatch_id != dispatch_id);
-        Ok(before - self.handles.len())
+        self.sessions
+            .retain(|_, session| session.binding.dispatch_id != dispatch_id);
+        Ok(before - self.handles.len() - self.sessions.len())
     }
 
     /// Fence one generation and invalidate its pending launch handle.
@@ -189,15 +301,22 @@ impl CapabilityLaunchRegistry {
             return Err(CapabilityLaunchError::Full);
         }
         self.revoked_generations.insert(generation_key);
-        let before = self.handles.len();
+        let before = self.handles.len() + self.sessions.len();
         self.handles.retain(|_, binding| {
             binding.dispatch_id != dispatch_id || binding.generation != generation
         });
-        Ok(before - self.handles.len())
+        self.sessions.retain(|_, session| {
+            session.binding.dispatch_id != dispatch_id || session.binding.generation != generation
+        });
+        Ok(before - self.handles.len() - self.sessions.len())
     }
 
     pub fn pending_handles(&self) -> usize {
         self.handles.len()
+    }
+
+    pub fn active_sessions(&self) -> usize {
+        self.sessions.len()
     }
 }
 
@@ -226,6 +345,26 @@ fn valid_id(value: &str) -> bool {
 mod tests {
     use super::*;
 
+    struct CurrentUidPolicy;
+
+    impl CapabilityWorkerPeerPolicy for CurrentUidPolicy {
+        fn authorize_peer(
+            &mut self,
+            peer: PeerCredentials,
+            binding: &CapabilityLaunchBinding,
+        ) -> bool {
+            peer.uid == unsafe { libc::geteuid() } && binding.dispatch_id == "dispatch-a"
+        }
+    }
+
+    fn peer() -> PeerCredentials {
+        PeerCredentials {
+            pid: std::process::id(),
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+        }
+    }
+
     fn binding(generation: u64) -> CapabilityLaunchBinding {
         CapabilityLaunchBinding {
             dispatch_id: "dispatch-a".into(),
@@ -248,7 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn launch_handle_is_random_redacted_bound_and_consumed_once() {
+    fn launch_handle_is_random_redacted_bound_and_authenticated_once() {
         let mut registry =
             CapabilityLaunchRegistry::new("/run/ozmad/capability.sock".into()).unwrap();
         let expected = binding(7);
@@ -257,12 +396,22 @@ mod tests {
         assert_eq!(handle.len(), HANDLE_HEX_BYTES);
         assert!(!format!("{secret:?}").contains(&handle));
         assert_eq!(registry.pending_handles(), 1);
-        assert_eq!(registry.consume(&handle), Ok(expected));
+        let session = registry
+            .authenticate(&handle, peer(), &mut CurrentUidPolicy)
+            .unwrap();
+        assert_eq!(session.binding(), &expected);
+        assert!(registry.session_is_active(&session, peer()));
+        assert_eq!(registry.active_sessions(), 1);
         assert_eq!(
-            registry.consume(&handle),
-            Err(CapabilityLaunchError::InvalidHandle)
+            registry
+                .authenticate(&handle, peer(), &mut CurrentUidPolicy)
+                .err(),
+            Some(CapabilityLaunchError::InvalidHandle)
         );
         assert_eq!(registry.pending_handles(), 0);
+        assert_eq!(registry.fence_generation("dispatch-a", 7), Ok(1));
+        assert!(!registry.session_is_active(&session, peer()));
+        assert_eq!(registry.active_sessions(), 0);
     }
 
     #[test]
@@ -277,8 +426,10 @@ mod tests {
         );
         assert_eq!(registry.fence_generation("dispatch-a", 7), Ok(1));
         assert_eq!(
-            registry.consume(&handle),
-            Err(CapabilityLaunchError::InvalidHandle)
+            registry
+                .authenticate(&handle, peer(), &mut CurrentUidPolicy)
+                .err(),
+            Some(CapabilityLaunchError::InvalidHandle)
         );
         assert_eq!(
             registry.mint(binding(7)).err(),
@@ -292,18 +443,50 @@ mod tests {
             CapabilityLaunchRegistry::new("/run/ozmad/capability.sock".into()).unwrap();
         let first = registry.mint(binding(7)).unwrap();
         let second = registry.mint(binding(8)).unwrap();
+        let first_handle = token(&first);
+        let second_handle = token(&second);
+        let session = registry
+            .authenticate(&first_handle, peer(), &mut CurrentUidPolicy)
+            .unwrap();
         assert_eq!(registry.revoke_dispatch("dispatch-a"), Ok(2));
         assert_eq!(
-            registry.consume(&token(&first)),
-            Err(CapabilityLaunchError::InvalidHandle)
+            registry
+                .authenticate(&first_handle, peer(), &mut CurrentUidPolicy)
+                .err(),
+            Some(CapabilityLaunchError::InvalidHandle)
         );
         assert_eq!(
-            registry.consume(&token(&second)),
-            Err(CapabilityLaunchError::InvalidHandle)
+            registry
+                .authenticate(&second_handle, peer(), &mut CurrentUidPolicy)
+                .err(),
+            Some(CapabilityLaunchError::InvalidHandle)
         );
+        assert!(!registry.session_is_active(&session, peer()));
+        assert_eq!(registry.active_sessions(), 0);
         assert_eq!(
             registry.mint(binding(9)).err(),
             Some(CapabilityLaunchError::Revoked)
         );
+    }
+
+    #[test]
+    fn denied_peer_does_not_consume_a_valid_handle() {
+        struct Deny;
+        impl CapabilityWorkerPeerPolicy for Deny {
+            fn authorize_peer(&mut self, _: PeerCredentials, _: &CapabilityLaunchBinding) -> bool {
+                false
+            }
+        }
+
+        let mut registry =
+            CapabilityLaunchRegistry::new("/run/ozmad/capability.sock".into()).unwrap();
+        let secret = registry.mint(binding(7)).unwrap();
+        let handle = token(&secret);
+        assert_eq!(
+            registry.authenticate(&handle, peer(), &mut Deny).err(),
+            Some(CapabilityLaunchError::PeerDenied)
+        );
+        assert_eq!(registry.pending_handles(), 1);
+        assert_eq!(registry.active_sessions(), 0);
     }
 }
