@@ -10,13 +10,14 @@ use ozmad::{
         render_loader_entry_oneshot, write_loader_conf, write_loader_entry_oneshot,
     },
     generation::{GenerationEnvelope, GenerationIntent, GenerationTrustKey, PqcGenerationIntent},
+    generation_trust_policy::{generation_key_id, GenerationAlgorithm},
     update_transaction::{
         TrialOutcomeAttestation, TrialOutcomeDecision, TrialOutcomeTrustKey, UpdateTransaction,
         UpdateTrust,
     },
 };
 use sha2::{Digest, Sha256};
-use std::{env, fs, path::Path, process};
+use std::{env, fs, os::unix::fs::PermissionsExt, path::Path, process};
 
 fn main() {
     if let Err(error) = run() {
@@ -31,6 +32,28 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if use_ml_dsa {
         args.remove(0);
     }
+    if args.first().is_some_and(|arg| arg == "write-root-policy") {
+        args.remove(0);
+        if args.len() != 1 {
+            return Err(
+                "usage: update-selector-qemu-smoke [--ml-dsa-65] write-root-policy POLICY_PATH"
+                    .into(),
+            );
+        }
+        return write_test_root_policy(Path::new(&args[0]), use_ml_dsa);
+    }
+    let root_policy = if args
+        .first()
+        .is_some_and(|arg| arg == "--root-generation-policy")
+    {
+        args.remove(0);
+        if args.is_empty() {
+            return Err("--root-generation-policy requires a path".into());
+        }
+        Some(args.remove(0))
+    } else {
+        None
+    };
     if args.first().is_some_and(|arg| arg == "reject") {
         if args.len() != 3 {
             return Err(
@@ -49,7 +72,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let esp = Path::new(&args[0]);
     let journal = &args[1];
     if use_ml_dsa {
-        return initialize_ml_dsa_trial(esp, Path::new(&args[1]));
+        return initialize_ml_dsa_trial(
+            esp,
+            Path::new(&args[1]),
+            root_policy.as_deref().map(Path::new),
+        );
     }
     println!("update-selector-algorithm=ed25519-v1");
     let key = SigningKey::from_bytes(&[0x5a; 32]);
@@ -80,7 +107,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn initialize_ml_dsa_trial(esp: &Path, journal: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn write_test_root_policy(path: &Path, use_ml_dsa: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let (algorithm, public_key) = if use_ml_dsa {
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[0x5a; 32])?;
+        (
+            GenerationAlgorithm::MlDsa65V1,
+            key.public_key().as_ref().to_vec(),
+        )
+    } else {
+        let key = SigningKey::from_bytes(&[0x5a; 32]);
+        (
+            GenerationAlgorithm::Ed25519V1,
+            key.verifying_key().to_bytes().to_vec(),
+        )
+    };
+    let policy = serde_json::json!({
+        "format": 1,
+        "algorithm": algorithm.as_str(),
+        "key_id": generation_key_id(&public_key),
+        "public_key_hex": hex(&public_key),
+    });
+    fs::write(path, serde_json::to_vec(&policy)?)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    println!(
+        "update-selector-test-generation-policy=written algorithm={} key-id={}",
+        algorithm.as_str(),
+        generation_key_id(&public_key)
+    );
+    Ok(())
+}
+
+fn initialize_ml_dsa_trial(
+    esp: &Path,
+    journal: &Path,
+    root_policy: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Deterministic development-only keys. The generation and outcome domains
     // have distinct keys and the QEMU config opts into this profile explicitly.
     const GENERATION_SEED: [u8; 32] = [0x5a; 32];
@@ -95,8 +156,18 @@ fn initialize_ml_dsa_trial(esp: &Path, journal: &Path) -> Result<(), Box<dyn std
         TrialOutcomeTrustKey::MlDsa65(outcome_key.public_key().as_ref().to_vec()),
     );
     let owner = unsafe { libc::geteuid() };
-    let mut transaction =
-        UpdateTransaction::initialize_with_trust(journal, owner, trust, active, recovery)?;
+    let mut transaction = if let Some(policy_path) = root_policy {
+        UpdateTransaction::initialize_with_root_generation_policy(
+            journal,
+            owner,
+            policy_path,
+            TrialOutcomeTrustKey::MlDsa65(outcome_key.public_key().as_ref().to_vec()),
+            active,
+            recovery,
+        )?
+    } else {
+        UpdateTransaction::initialize_with_trust(journal, owner, trust, active, recovery)?
+    };
     transaction.begin_trial(trial)?;
     let esp = esp.to_path_buf();
     let config = write_loader_conf(&transaction, &esp)?;
@@ -239,4 +310,8 @@ fn signed_intent(
     };
     intent.sign_with_key(key)?;
     Ok(intent)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

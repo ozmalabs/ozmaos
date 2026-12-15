@@ -6,7 +6,9 @@
 //! reopens the journal, and publishes a read-only report for the signed test
 //! app. This is not health authority or a production update interface.
 
-use crate::generation::GenerationTrustKey;
+use crate::generation_trust_policy::{
+    CoreGenerationTrustPolicy, CORE_GENERATION_TRUST_POLICY_PATH,
+};
 use crate::update_transaction::{
     BootCandidate, TrialOutcomeAttestation, TrialOutcomeDecision, TrialOutcomeTrustKey,
     UpdateTransaction, UpdateTrust,
@@ -23,7 +25,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const CONFIG_PATH: &str = "/etc/ozma/3b-update-transaction.json";
 const MAX_CONFIG_BYTES: u64 = 8 * 1024;
 const MAX_REPORT_BYTES: usize = 16 * 1024;
-const TEST_SIGNING_SEED: [u8; 32] = [0x5a; 32];
 const TEST_OUTCOME_SEED: [u8; 32] = [0x6b; 32];
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -65,19 +66,26 @@ pub fn apply_fallback_outcome_from_root_policy() -> io::Result<Option<OutcomeRep
 
 fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<OutcomeReport> {
     let config = read_config(config_path, expected_owner_uid)?;
-    let key = SigningKey::from_bytes(&TEST_SIGNING_SEED);
-    let generation_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &TEST_SIGNING_SEED)
-        .map_err(|_| invalid_data("invalid ML-DSA generation test key"))?;
+    let ed25519_outcome_key = SigningKey::from_bytes(&TEST_OUTCOME_SEED);
     let outcome_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &TEST_OUTCOME_SEED)
         .map_err(|_| invalid_data("invalid ML-DSA outcome test key"))?;
-    let trust = match config.signature_algorithm.as_str() {
-        "ed25519-v1" => UpdateTrust::ed25519(key.verifying_key().to_bytes()),
-        "ml-dsa-65-v1" => UpdateTrust::with_outcome_signer(
-            GenerationTrustKey::MlDsa65(generation_key.public_key().as_ref().to_vec()),
-            TrialOutcomeTrustKey::MlDsa65(outcome_key.public_key().as_ref().to_vec()),
-        ),
+    let outcome_trust = match config.signature_algorithm.as_str() {
+        "ed25519-v1" => {
+            TrialOutcomeTrustKey::Ed25519(ed25519_outcome_key.verifying_key().to_bytes())
+        }
+        "ml-dsa-65-v1" => TrialOutcomeTrustKey::MlDsa65(outcome_key.public_key().as_ref().to_vec()),
         _ => return Err(invalid_data("unsupported update signature algorithm")),
     };
+    let generation_policy = CoreGenerationTrustPolicy::load(
+        Path::new(CORE_GENERATION_TRUST_POLICY_PATH),
+        expected_owner_uid,
+    )?;
+    if generation_policy.algorithm().as_str() != config.signature_algorithm {
+        return Err(invalid_data(
+            "generation trust algorithm differs from update transaction policy",
+        ));
+    }
+    let trust = UpdateTrust::from_core_generation_policy(&generation_policy, outcome_trust);
     let mut transaction =
         UpdateTransaction::open_with_trust(&config.journal_path, expected_owner_uid, trust.clone())
             .map_err(invalid_data)?;
@@ -109,7 +117,9 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
                     .sign_with_ml_dsa_seed(&TEST_OUTCOME_SEED)
                     .map_err(invalid_data)?;
             } else {
-                outcome.sign_with_key(&key).map_err(invalid_data)?;
+                outcome
+                    .sign_with_key(&ed25519_outcome_key)
+                    .map_err(invalid_data)?;
             }
             transaction
                 .apply_trial_outcome(outcome)
@@ -141,7 +151,7 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
             .verify_with_ml_dsa_key(outcome_key.public_key().as_ref())
             .map_err(invalid_data)?,
         "ed25519-v1" => outcome
-            .verify_with_pinned_key(&key.verifying_key().to_bytes())
+            .verify_with_pinned_key(&ed25519_outcome_key.verifying_key().to_bytes())
             .map_err(invalid_data)?,
         _ => return Err(invalid_data("unsupported update signature algorithm")),
     }

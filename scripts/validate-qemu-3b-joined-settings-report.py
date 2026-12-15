@@ -50,7 +50,8 @@ def main() -> None:
         raise SystemExit("usage: validate-qemu-3b-joined-settings-report.py REPORT.json")
     report_path = pathlib.Path(sys.argv[1]).resolve()
     report = json.loads(report_path.read_text())
-    if report.get("report_version") != 1 or report.get("result") != "passed":
+    version = report.get("report_version")
+    if version not in (1, 2) or report.get("result") != "passed":
         fail("unsupported report version or non-passing result")
     base = report_path.parent
     for name, record in report.get("artifacts", {}).items():
@@ -69,6 +70,30 @@ def main() -> None:
         fail("Core policy input does not explicitly enable continuity")
     if policy_record.get("guest_owner_uid") != 0 or policy_record.get("guest_mode") != "0600":
         fail("Core policy guest ownership/mode metadata missing")
+    if version >= 2:
+        trust_record = report.get("inputs", {}).get("core_generation_trust_policy")
+        if not isinstance(trust_record, dict):
+            fail("root Core generation trust policy is not recorded")
+        trust_path = check_record(base, trust_record, "root Core generation trust policy")
+        if trust_record.get("guest_owner_uid") != 0 or trust_record.get("guest_mode") != "0600":
+            fail("root Core generation trust policy guest ownership/mode metadata missing")
+        try:
+            trust_policy = json.loads(trust_path.read_text())
+        except (OSError, json.JSONDecodeError) as error:
+            fail(f"invalid root Core generation trust policy: {error}")
+        if (
+            not isinstance(trust_policy, dict)
+            or trust_policy.get("format") != 1
+            or trust_policy.get("algorithm") not in ("ml-dsa-65-v1", "ed25519-v1")
+            or not isinstance(trust_policy.get("key_id"), str)
+            or not trust_policy["key_id"]
+            or not isinstance(trust_policy.get("public_key_hex"), str)
+        ):
+            fail("root Core generation trust policy contents are malformed")
+        try:
+            bytes.fromhex(trust_policy["public_key_hex"])
+        except ValueError:
+            fail("root Core generation trust policy public key is not hexadecimal")
     status_record = report.get("inputs", {}).get("status_profile")
     if not isinstance(status_record, dict):
         fail("synthetic status profile is not recorded")
@@ -118,6 +143,15 @@ def main() -> None:
             fail(f"{initrd_name} lacks a root-owned mode-0600 Core policy")
         if embedded[2] != expected_policy_path.read_bytes():
             fail(f"{initrd_name} Core policy differs from recorded policy")
+        if version >= 2:
+            trust_entry = entries.get("etc/ozma/core-generation-trust.json")
+            if (
+                trust_entry is None
+                or trust_entry[0] != 0
+                or trust_entry[1] & 0o777 != 0o600
+                or trust_entry[2] != trust_path.read_bytes()
+            ):
+                fail(f"{initrd_name} lacks the recorded root-owned mode-0600 generation trust policy")
     expected_instances = {
         "apps-A.json": "org.ozmaos.qemu.3b-joined-settings.instance",
         "apps-B.json": "org.ozmaos.qemu.3b-joined-settings.instance",

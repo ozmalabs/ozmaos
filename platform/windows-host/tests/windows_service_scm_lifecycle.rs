@@ -208,6 +208,7 @@ struct Evidence {
     config_sha256: Option<String>,
     cleanup: Option<String>,
     current_stage: Option<String>,
+    failure_stage: Option<String>,
     stages: Vec<String>,
 }
 
@@ -4166,6 +4167,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         Ok(())
     })();
 
+    let primary_failure = result.as_ref().err().cloned();
+    preserve_failure_stage(&mut evidence, primary_failure.is_some());
     let cleanup_result = match fixture.as_mut() {
         Some(fixture) => {
             set_stage(&mut evidence, "cleanup");
@@ -4177,14 +4180,20 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         Ok(()) => "passed".to_owned(),
         Err(error) => format!("failed: {error}"),
     });
-    if let Err(error) = cleanup_result {
+    if let Err(error) = &cleanup_result {
         evidence
             .cases
             .insert("cleanup".into(), json!({"status":"failed","error":error}));
     } else {
         evidence.cases.insert("cleanup".into(), json!("passed"));
     }
-    let report_result = write_report(&evidence, result.as_ref().err());
+    let cleanup_failure = cleanup_result
+        .as_ref()
+        .err()
+        .map(|error| format!("cleanup failed: {error}"));
+    preserve_failure_stage(&mut evidence, cleanup_failure.is_some());
+    let report_failure = primary_failure.or(cleanup_failure);
+    let report_result = write_report(&evidence, report_failure.as_ref());
     if let Err(report_error) = report_result {
         panic!("lifecycle result: {result:?}; report write failed: {report_error}");
     }
@@ -5327,6 +5336,38 @@ fn set_stage(evidence: &mut Evidence, stage: &str) {
     evidence.current_stage = Some(stage.to_owned());
     evidence.stages.push(stage.to_owned());
     eprintln!("SCM lifecycle stage: {stage}");
+}
+
+fn preserve_failure_stage(evidence: &mut Evidence, failed: bool) {
+    if failed && evidence.failure_stage.is_none() {
+        evidence.failure_stage = evidence.current_stage.clone();
+    }
+}
+
+#[cfg(test)]
+mod failure_stage_tests {
+    use super::*;
+
+    #[test]
+    fn primary_failure_stage_survives_cleanup_stage() {
+        let mut evidence = Evidence::default();
+        set_stage(&mut evidence, "settings_receipt_capacity_restart");
+        preserve_failure_stage(&mut evidence, true);
+        set_stage(&mut evidence, "cleanup");
+        assert_eq!(evidence.current_stage.as_deref(), Some("cleanup"));
+        assert_eq!(
+            evidence.failure_stage.as_deref(),
+            Some("settings_receipt_capacity_restart")
+        );
+    }
+
+    #[test]
+    fn cleanup_failure_records_cleanup_as_failure_stage() {
+        let mut evidence = Evidence::default();
+        set_stage(&mut evidence, "cleanup");
+        preserve_failure_stage(&mut evidence, true);
+        assert_eq!(evidence.failure_stage.as_deref(), Some("cleanup"));
+    }
 }
 
 fn command_success(label: &str, output: Output) -> Result<(), String> {
@@ -10908,7 +10949,7 @@ fn write_report(evidence: &Evidence, failure: Option<&String>) -> Result<(), Str
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let report = json!({
-        "schema_version":1,
+        "schema_version":2,
         "evidence_level":"native-windows-scm-integration",
         "qualified":false,
         "qualification":"none",
@@ -10926,6 +10967,7 @@ fn write_report(evidence: &Evidence, failure: Option<&String>) -> Result<(), Str
         "config_sha256":evidence.config_sha256,
         "cases":evidence.cases,
         "current_stage":evidence.current_stage,
+        "failure_stage":evidence.failure_stage,
         "stages":evidence.stages,
         "deferred":evidence.deferred,
         "cleanup":evidence.cleanup,

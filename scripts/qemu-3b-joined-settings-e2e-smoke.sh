@@ -131,6 +131,7 @@ cat > "$OUT/3b-update-transaction.json" <<'UPDATE_CONFIG'
 {"format":2,"signature_algorithm":"ml-dsa-65-v1","journal_path":"/state/update-journal.json","report_path":"/run/ozma/update-transaction-outcome.json","expected_active_generation":"active-A","expected_trial_generation":"trial-B","boot_attempt_id":"qemu-3b-fallback-A-after-B"}
 UPDATE_CONFIG
 chmod 0600 "$OUT/3b-update-transaction.json"
+"$SELECTOR_HELPER" --ml-dsa-65 write-root-policy "$OUT/core-generation-trust.json"
 
 make_initrd() {
   local slot="$1" phase="$2" root="$OUT/root-$slot-$phase"
@@ -158,6 +159,7 @@ GROUP
     install -m 0600 "$OUT/settings-continuity-policy.json" "$root/etc/ozma/settings-continuity-policy.json"
   fi
   install -m 0600 "$OUT/3b-update-transaction.json" "$root/etc/ozma/3b-update-transaction.json"
+  install -m 0600 "$OUT/core-generation-trust.json" "$root/etc/ozma/core-generation-trust.json"
   install -m 0600 "$OUT/generation-management.json" "$root/etc/ozma/generation-management.json"
   python3 - "$root/etc/ozma/apps-v1.json" "$APP_PUBLIC_KEY" "$APP_ENVELOPE" "$phase" <<'PY'
 import json, pathlib, sys
@@ -237,7 +239,7 @@ chmod 0600 /etc/ozma/status-profile.json.tmp
 mv /etc/ozma/status-profile.json.tmp /etc/ozma/status-profile.json
 echo "3b-status-profile-refreshed-ms=\$((status_now * 1000))"
 if [ "$phase" = active ] && [ ! -e /state/update-journal.json ]; then
-  /bin/update-selector-smoke --ml-dsa-65 /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
+  /bin/update-selector-smoke --ml-dsa-65 --root-generation-policy /etc/ozma/core-generation-trust.json /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
 fi
 mkdir -p /run/ozma
 chmod 0700 /run/ozma
@@ -499,6 +501,7 @@ inputs = {
     },
     "settings_continuity_core_policy": {**file_record(out / "settings-continuity-policy.json"), "guest_owner_uid": 0, "guest_mode": "0600"},
     "settings_continuity_disabled_policy": {**file_record(out / "settings-continuity-policy-disabled.json"), "guest_owner_uid": 0, "guest_mode": "0600"},
+    "core_generation_trust_policy": {**file_record(out / "core-generation-trust.json"), "guest_owner_uid": 0, "guest_mode": "0600"},
     "app_signer_public_key": {"value": pathlib.Path(out / "app-public-key.txt").read_text().strip(), "classification": "ephemeral-development-signer"},
 }
 artifact_names = [
@@ -562,7 +565,7 @@ update_transaction_outcome = {
     "qualification": outcome_value.get("qualification"),
 }
 report = {
-    "report_version": 1,
+    "report_version": 2,
     "classification": "development-qemu-3b-cross-boot-app-settings",
     "evidence_level": "guest-tested",
     "qualification": "none",

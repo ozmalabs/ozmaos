@@ -12,6 +12,7 @@ use crate::generation::GenerationIntent;
 use crate::generation::{
     GenerationEnvelope, GenerationTrustKey, IntentError, MAX_DESCRIPTOR_BYTES,
 };
+use crate::generation_trust_policy::CoreGenerationTrustPolicy;
 use aws_lc_rs::signature::{
     KeyPair, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING,
 };
@@ -304,9 +305,35 @@ impl UpdateTrust {
             trial_outcome_signer,
         }
     }
+
+    /// Bind the root-owned Core-generation signer to the journal while
+    /// requiring the caller to provide the independently configured
+    /// trial-outcome authority. The two signed domains must remain separate.
+    pub fn from_core_generation_policy(
+        generation_policy: &CoreGenerationTrustPolicy,
+        trial_outcome_signer: TrialOutcomeTrustKey,
+    ) -> Self {
+        Self::with_outcome_signer(generation_policy.trust_key().clone(), trial_outcome_signer)
+    }
 }
 
 impl UpdateTransaction {
+    /// Initialize a journal using the configured root-owned generation
+    /// policy. The trial-outcome signer is supplied separately because this
+    /// policy authorizes generation descriptors only.
+    pub fn initialize_with_root_generation_policy(
+        path: impl Into<PathBuf>,
+        owner_uid: u32,
+        policy_path: &Path,
+        trial_outcome_signer: TrialOutcomeTrustKey,
+        active: impl Into<GenerationEnvelope>,
+        recovery: impl Into<GenerationEnvelope>,
+    ) -> Result<Self, UpdateError> {
+        let policy = CoreGenerationTrustPolicy::load(policy_path, owner_uid)?;
+        let trust = UpdateTrust::from_core_generation_policy(&policy, trial_outcome_signer);
+        Self::initialize_with_trust(path, owner_uid, trust, active, recovery)
+    }
+
     pub fn initialize(
         path: impl Into<PathBuf>,
         owner_uid: u32,
@@ -413,6 +440,20 @@ impl UpdateTransaction {
             journal,
             _writer_lock: writer_lock,
         })
+    }
+
+    /// Reopen an update journal under the current root-owned generation
+    /// policy and the separately supplied trial-outcome trust. A policy/key
+    /// change that cannot validate every journaled descriptor fails closed.
+    pub fn open_with_root_generation_policy(
+        path: impl Into<PathBuf>,
+        owner_uid: u32,
+        policy_path: &Path,
+        trial_outcome_signer: TrialOutcomeTrustKey,
+    ) -> Result<Self, UpdateError> {
+        let policy = CoreGenerationTrustPolicy::load(policy_path, owner_uid)?;
+        let trust = UpdateTrust::from_core_generation_policy(&policy, trial_outcome_signer);
+        Self::open_with_trust(path, owner_uid, trust)
     }
 
     pub fn revision(&self) -> u64 {
@@ -823,6 +864,19 @@ mod tests {
         intent
     }
 
+    fn root_generation_policy(dir: &Path, algorithm: &str, public_key: &[u8]) -> PathBuf {
+        let path = dir.join("core-generation-trust.json");
+        let config = serde_json::json!({
+            "format": 1,
+            "algorithm": algorithm,
+            "key_id": PqcGenerationIntent::signer_key_id(public_key),
+            "public_key_hex": hex(public_key),
+        });
+        fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        path
+    }
+
     fn signed_outcome(
         transaction: &UpdateTransaction,
         trial: &GenerationIntent,
@@ -888,21 +942,33 @@ mod tests {
             signing_key.public_key().as_ref().len(),
             ML_DSA_65_PUBLIC_KEY_BYTES
         );
-        let trust = UpdateTrust::with_outcome_signer(
-            GenerationTrustKey::MlDsa65(signing_key.public_key().as_ref().to_vec()),
-            TrialOutcomeTrustKey::MlDsa65(outcome_signing_key.public_key().as_ref().to_vec()),
-        );
+        let generation_policy =
+            root_generation_policy(&dir, "ml-dsa-65-v1", signing_key.public_key().as_ref());
+        let outcome_trust =
+            TrialOutcomeTrustKey::MlDsa65(outcome_signing_key.public_key().as_ref().to_vec());
+        let owner = unsafe { libc::geteuid() };
         let active = pqc_intent(&dir, "active-pqc", b"active", &seed);
         let recovery = pqc_intent(&dir, "recovery-pqc", b"recovery", &seed);
         let candidate = pqc_intent(&dir, "candidate-pqc", b"candidate", &seed);
-        let owner = unsafe { libc::geteuid() };
-        let mut transaction =
-            UpdateTransaction::initialize_with_trust(&path, owner, trust.clone(), active, recovery)
-                .unwrap();
+        let mut transaction = UpdateTransaction::initialize_with_root_generation_policy(
+            &path,
+            owner,
+            &generation_policy,
+            outcome_trust.clone(),
+            active,
+            recovery,
+        )
+        .unwrap();
         assert_eq!(transaction.begin_trial(candidate).unwrap(), 2);
         drop(transaction);
 
-        let mut reopened = UpdateTransaction::open_with_trust(&path, owner, trust.clone()).unwrap();
+        let mut reopened = UpdateTransaction::open_with_root_generation_policy(
+            &path,
+            owner,
+            &generation_policy,
+            outcome_trust.clone(),
+        )
+        .unwrap();
         assert_eq!(reopened.trial_generation(), Some("candidate-pqc"));
         let trial = reopened
             .development_candidate_descriptors()
@@ -932,7 +998,13 @@ mod tests {
         assert!(reopened.active_intent().signature_algorithm.as_deref() == Some("ml-dsa-65-v1"));
         drop(reopened);
 
-        let reopened = UpdateTransaction::open_with_trust(&path, owner, trust.clone()).unwrap();
+        let reopened = UpdateTransaction::open_with_root_generation_policy(
+            &path,
+            owner,
+            &generation_policy,
+            outcome_trust.clone(),
+        )
+        .unwrap();
         let receipt = reopened.last_trial_outcome().unwrap();
         assert_eq!(receipt.version, 2);
         assert_eq!(receipt.signature_algorithm.as_deref(), Some("ml-dsa-65-v1"));
@@ -943,7 +1015,10 @@ mod tests {
             .starts_with("core-trial-outcome-"));
         assert_eq!(reopened.active_generation(), "candidate-pqc");
         let wrong_trust = UpdateTrust::with_outcome_signer(
-            trust.generation_signer.clone(),
+            CoreGenerationTrustPolicy::load(&generation_policy, owner)
+                .unwrap()
+                .trust_key()
+                .clone(),
             TrialOutcomeTrustKey::Ed25519([0x64; 32]),
         );
         drop(reopened);
@@ -953,7 +1028,10 @@ mod tests {
         ));
         let wrong_outcome_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[0x64; 32]).unwrap();
         let wrong_pqc_trust = UpdateTrust::with_outcome_signer(
-            trust.generation_signer.clone(),
+            CoreGenerationTrustPolicy::load(&generation_policy, owner)
+                .unwrap()
+                .trust_key()
+                .clone(),
             TrialOutcomeTrustKey::MlDsa65(wrong_outcome_key.public_key().as_ref().to_vec()),
         );
         assert!(matches!(

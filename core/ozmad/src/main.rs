@@ -1,6 +1,6 @@
 pub use ozmad::{
     admission, boot_integrity, broker, broker_health, broker_listener, enrollment, generation,
-    native_process, seed, update_transaction, workload,
+    generation_trust_policy, native_process, seed, update_transaction, workload,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

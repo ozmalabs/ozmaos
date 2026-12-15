@@ -2831,7 +2831,8 @@ def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_
 def validate(report: Any) -> None:
     if not isinstance(report, dict):
         raise ValueError("report must be a JSON object")
-    if report.get("schema_version") != 1:
+    schema_version = report.get("schema_version")
+    if schema_version not in (1, 2):
         raise ValueError("unsupported schema_version")
     if report.get("evidence_level") != "native-windows-scm-integration":
         raise ValueError("evidence_level must identify native SCM integration")
@@ -3511,6 +3512,16 @@ def validate(report: Any) -> None:
     failure = report.get("failure")
     if failure is not None and (not isinstance(failure, str) or not failure):
         raise ValueError("failure must be null or a nonempty error string")
+    if schema_version == 2:
+        if "failure_stage" not in report:
+            raise ValueError("schema v2 report must include failure_stage")
+        failure_stage = report["failure_stage"]
+        if failure is None and failure_stage is not None:
+            raise ValueError("failure_stage must be null when the lifecycle passed")
+        if failure is not None and (
+            not isinstance(failure_stage, str) or not failure_stage.strip()
+        ):
+            raise ValueError("failed lifecycle report must retain a nonempty failure_stage")
 
 
 def main(argv: list[str]) -> int:

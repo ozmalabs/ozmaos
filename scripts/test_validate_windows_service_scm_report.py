@@ -1345,7 +1345,7 @@ CASES["restart_and_durable_replay"] = {
 
 def report() -> dict:
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "evidence_level": "native-windows-scm-integration",
         "qualified": False,
         "qualification": "none",
@@ -1364,6 +1364,7 @@ def report() -> dict:
         "deferred": ["full provider suite remains open"],
         "cleanup": "passed",
         "failure": None,
+        "failure_stage": None,
     }
 
 
@@ -2537,6 +2538,34 @@ class WindowsServiceReportTests(unittest.TestCase):
         value = report()
         value["cleanup"] = "failed"
         with self.assertRaisesRegex(ValueError, "cleanup did not pass"):
+            VALIDATOR.validate(value)
+
+    def test_failure_stage_is_required_for_failed_reports(self) -> None:
+        value = report()
+        value["failure"] = "StartServiceW failed"
+        del value["failure_stage"]
+        with self.assertRaisesRegex(ValueError, "failure_stage"):
+            VALIDATOR.validate(value)
+        value["failure_stage"] = "settings_receipt_capacity_restart"
+        VALIDATOR.validate(value)
+
+    def test_schema_v1_failure_artifact_remains_readable_without_failure_stage(self) -> None:
+        value = report()
+        value["schema_version"] = 1
+        value["failure"] = "service stop timed out"
+        del value["failure_stage"]
+        VALIDATOR.validate(value)
+
+    def test_schema_v2_requires_failure_stage_field_even_on_success(self) -> None:
+        value = report()
+        del value["failure_stage"]
+        with self.assertRaisesRegex(ValueError, "schema v2 report must include failure_stage"):
+            VALIDATOR.validate(value)
+
+    def test_successful_report_cannot_claim_a_failure_stage(self) -> None:
+        value = report()
+        value["failure_stage"] = "cleanup"
+        with self.assertRaisesRegex(ValueError, "failure_stage must be null"):
             VALIDATOR.validate(value)
 
     def test_accepts_retained_candidate_probe(self) -> None:

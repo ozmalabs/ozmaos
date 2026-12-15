@@ -41,10 +41,17 @@ trusted parent, regular-file type, owner-only mode, single link, size bound,
 key encoding/length, and `core-gen-<sha256(public-key)>` ID before returning a
 typed `GenerationTrustKey`. It is an API and trust-record contract only: no
 production call site loads it or calls `stage_signed_generation_envelope`.
-Production integration still needs a trusted provisioning and rotation path,
-anti-rollback state, a separate configured trial-outcome authority, locked
+`UpdateTransaction::initialize_with_root_generation_policy` and
+`open_with_root_generation_policy` now load this policy before validating the
+active, recovery, and trial envelopes in the durable A/B journal. Both helpers
+require a separately typed `TrialOutcomeTrustKey`; generation trust does not
+authorize health outcomes. The ML-DSA journal/reopen test now exercises these
+helpers through trial outcome verification. No product update orchestrator
+calls them yet. Production integration still needs a trusted provisioning and
+rotation path, anti-rollback state, a root-owned trial-outcome policy, locked
 update orchestration with durable boot metadata publication, and platform
-boot selection/appraisal. The slot stager alone cannot provide those guarantees.
+boot selection/appraisal. The journal and slot stager alone cannot provide
+those guarantees.
 
 The joined 3B QEMU fallback path now has a root-owned `signature_algorithm`
 selector for its development update journal. Its ML-DSA profile signs the

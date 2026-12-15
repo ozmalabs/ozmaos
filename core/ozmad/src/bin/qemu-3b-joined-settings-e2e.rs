@@ -97,7 +97,7 @@ fn emit_fallback_boot_claim(update_algorithm: &str) -> io::Result<()> {
     let outcome = &report.trial_outcome;
     match update_algorithm {
         "ed25519-v1" => {
-            let update_key = SigningKey::from_bytes(&[0x5a; 32]);
+            let update_key = SigningKey::from_bytes(&[0x6b; 32]);
             if outcome.signature_algorithm.is_some() {
                 return Err(invalid(
                     "trial outcome algorithm differs from trusted app policy",

@@ -636,6 +636,27 @@ explicit rejection vector in addition to the ambiguous text forms already
 listed in the draft. These are coordination findings, not edits to the
 controller plan or SDK candidate.
 
+Follow-up review of the current A44 draft confirms that lease delivery is an
+ABI 1.1 contract change: `register.leases` carries kind-specific lease data
+and epochs, and `overlap: forbid` requires a drain/release/epoch/grant
+hand-off. The OzmaOS mapping must keep that worker-delivered SDK lease ID and
+scope distinct from the internal `ResourceLease.lease_id`, workload ID, and
+the exact resource fencing epoch. `WorkloadObserved::Running` remains process
+state, not application readiness. The controller plan's field map should add
+these rows before it is used as the complete A4 mapping.
+
+The draft now explicitly rejects `legacy:<sub>` as an ambiguous legacy
+principal, matching the P1 fixture's shim identity; retain it as a negative
+vector alongside equal local IDs on two meshes. The `mesh` meaning and
+cross-mesh node principal remain open in the draft. Provider grants still
+need authenticated issuer/integrity and explicit binding to provider,
+dispatch, principal/session, instance/generation, request, audience,
+operation/object and expiry; the field map should call these unresolved
+requirements, not existing draft fields. The current proposal's casing is
+also inconsistent (`context.provider_grant` in prose and `providerGrant` in
+JSON). Keep pins `549db9b` and `cb78be1` unchanged until this is settled with
+versioned fixtures and both-consumer evidence.
+
 OzmaOS already has reusable lease and fencing machinery, but not a directly
 reusable `service-dispatch/1` record. [`ResourceLease`](../core/ozmad/src/model/resource_graph_lease.rs)
 binds a request, owner, workload and policy digests, issuer/node, resource

@@ -2159,6 +2159,7 @@ mod tests {
     struct P2WorkerReadiness {
         peer_pid: u32,
         evidence: ReadinessEvidence,
+        mutation_reply: crate::capability_dispatch::DispatchMutationReply,
     }
 
     struct P2WorkerPeerPolicy {
@@ -2185,6 +2186,9 @@ mod tests {
 
     struct P2WorkerReadinessHandler {
         expected: ReadinessEvidence,
+        dispatch_path: std::path::PathBuf,
+        request_id: String,
+        control_closed_rx: Mutex<mpsc::Receiver<()>>,
         ready_tx: mpsc::Sender<P2WorkerReadiness>,
     }
 
@@ -2196,23 +2200,47 @@ mod tests {
             registry: Arc<Mutex<CapabilityLaunchRegistry>>,
             shutdown: Arc<AtomicBool>,
         ) {
-            let Ok((peer, evidence)) = capability_worker_channel::receive_bound_readiness(
-                stream,
-                Duration::from_secs(2),
-                &registry,
-                session,
-                self.expected.desired_revision,
-            ) else {
-                return;
-            };
-            if evidence != self.expected {
+            // The accepted worker stream arrives only after CapabilityWorkerControl
+            // has durably committed Start. Reopen that state here, then persist
+            // readiness through the same helper the authenticated O1 channel
+            // will use. The test drops its stale controller handle and reopens
+            // the journal below to verify durable readback.
+            if self
+                .control_closed_rx
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .recv_timeout(Duration::from_secs(2))
+                .is_err()
+            {
                 return;
             }
+            let (peer, mutation_reply) = {
+                let Ok(mut control) =
+                    crate::capability_worker_control::CapabilityWorkerControl::open(
+                        &self.dispatch_path,
+                    )
+                else {
+                    return;
+                };
+                let Ok(result) = capability_worker_channel::receive_and_record_readiness(
+                    stream,
+                    Duration::from_secs(2),
+                    &registry,
+                    session,
+                    self.expected.desired_revision,
+                    &self.request_id,
+                    &mut control,
+                ) else {
+                    return;
+                };
+                result
+            };
             if self
                 .ready_tx
                 .send(P2WorkerReadiness {
                     peer_pid: peer.pid,
-                    evidence,
+                    evidence: self.expected.clone(),
+                    mutation_reply,
                 })
                 .is_err()
             {
@@ -2464,8 +2492,12 @@ mod tests {
         let worker_server_shutdown = Arc::clone(&worker_shutdown);
         let worker_registry = Arc::clone(&launch_handles);
         let (ready_tx, ready_rx) = mpsc::channel();
+        let (control_closed_tx, control_closed_rx) = mpsc::channel();
         let worker_handler = Arc::new(P2WorkerReadinessHandler {
             expected: readiness.clone(),
+            dispatch_path: dispatch_path.clone(),
+            request_id: step_request("readiness"),
+            control_closed_rx: Mutex::new(control_closed_rx),
             ready_tx,
         });
         let worker_policy_pid = Arc::clone(&expected_worker_pid);
@@ -2527,6 +2559,11 @@ mod tests {
                 &mut launch_handles.lock().unwrap(),
             )
             .unwrap();
+        // The dispatch journal is single-writer. Close the controller handle
+        // before the authenticated worker handler reopens it to persist
+        // readiness; reopen it after the handler has dropped its reply.
+        drop(control);
+        control_closed_tx.send(()).unwrap();
         let authenticated_readiness = ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(authenticated_readiness.evidence, readiness);
         assert_eq!(
@@ -2538,10 +2575,11 @@ mod tests {
         assert_eq!(backend.committed_starts.len(), 1);
         assert_eq!(backend.live_owners.len(), 1);
         assert_eq!(backend.max_live_owners, 1);
-        // The caller drops the committed reply to model a lost response.
-        let _lost_readiness_reply = control
-            .record_readiness(&step_request("readiness"), readiness.clone())
-            .unwrap();
+        // The worker handler has committed readiness but does not return a
+        // reply on the worker channel. Reopen the dispatch journal to verify
+        // durable readback.
+        assert!(!authenticated_readiness.mutation_reply.replayed);
+        let control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
         let observed = control.observe(&service, &dispatch_id).unwrap();
         assert_eq!(observed.ozma_workload_id, workload_id.as_str());
         assert_eq!(observed.ozma_resource_lease_id, resource_lease_id);

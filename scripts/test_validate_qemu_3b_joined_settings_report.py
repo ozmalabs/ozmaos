@@ -71,6 +71,13 @@ class JoinedSettingsReportTests(unittest.TestCase):
         self.base = pathlib.Path(self.temp.name)
         self.policy_path = self.base / "settings-continuity-policy.json"
         self.policy_path.write_bytes(POLICY)
+        self.trust_policy_path = self.base / "core-generation-trust.json"
+        self.trust_policy_path.write_text(json.dumps({
+            "format": 1,
+            "algorithm": "ml-dsa-65-v1",
+            "key_id": "core-test-key",
+            "public_key_hex": "ab" * 32,
+        }) + "\n")
         self.runner = self.base / "runner.sh"
         self.runner.write_text("test runner input\n")
         self.status_profile_path = self.base / "status-profile.json"
@@ -80,15 +87,17 @@ class JoinedSettingsReportTests(unittest.TestCase):
                 cpio_entry("etc", 0o040755),
                 cpio_entry("etc/ozma", 0o040755),
                 cpio_entry("etc/ozma/settings-continuity-policy.json", 0o100600, POLICY),
+                cpio_entry("etc/ozma/core-generation-trust.json", 0o100600, self.trust_policy_path.read_bytes()),
                 cpio_entry("TRAILER!!!", 0),
             ]
         )
         self.report = {
-            "report_version": 1,
+            "report_version": 2,
             "result": "passed",
             "source": {"runner": self.record(self.runner)},
             "inputs": {
                 "settings_continuity_core_policy": {**self.record(self.policy_path), "guest_owner_uid": 0, "guest_mode": "0600"},
+                "core_generation_trust_policy": {**self.record(self.trust_policy_path), "guest_owner_uid": 0, "guest_mode": "0600"},
                 "status_profile": self.record(self.status_profile_path),
                 "status_provider": {
                     "classification": "simulated-development",
@@ -154,6 +163,7 @@ class JoinedSettingsReportTests(unittest.TestCase):
                 cpio_entry("etc", 0o040755),
                 cpio_entry("etc/ozma", 0o040755),
                 cpio_entry("etc/ozma/settings-continuity-policy.json", 0o100600, embedded_policy),
+                cpio_entry("etc/ozma/core-generation-trust.json", 0o100600, self.trust_policy_path.read_bytes()),
                 cpio_entry("TRAILER!!!", 0),
             ]))
             self.report["artifacts"][name] = self.record(path)
@@ -206,6 +216,31 @@ class JoinedSettingsReportTests(unittest.TestCase):
     def test_accepts_valid_dual_opt_in_evidence(self):
         result = self.validate()
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_accepts_legacy_version_one_without_generation_policy(self):
+        self.report["report_version"] = 1
+        del self.report["inputs"]["core_generation_trust_policy"]
+        self.save_report()
+        result = self.validate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rejects_missing_version_two_generation_policy(self):
+        del self.report["inputs"]["core_generation_trust_policy"]
+        self.save_report()
+        self.assertNotEqual(self.validate().returncode, 0)
+
+    def test_rejects_wrong_generation_policy_guest_metadata(self):
+        self.report["inputs"]["core_generation_trust_policy"]["guest_mode"] = "0644"
+        self.save_report()
+        self.assertNotEqual(self.validate().returncode, 0)
+
+    def test_rejects_malformed_generation_policy(self):
+        self.trust_policy_path.write_text('{"format":1,"algorithm":"unknown"}\n')
+        self.report["inputs"]["core_generation_trust_policy"] = {
+            **self.record(self.trust_policy_path), "guest_owner_uid": 0, "guest_mode": "0600"
+        }
+        self.save_report()
+        self.assertNotEqual(self.validate().returncode, 0)
 
     def test_rejects_missing_core_policy_reference(self):
         del self.report["inputs"]["settings_continuity_core_policy"]
