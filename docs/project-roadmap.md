@@ -255,17 +255,28 @@ The O1 provider-side scaffold is in
 [`capability_dispatch.rs`](../core/ozmad/src/capability_dispatch.rs). Its
 bounded schema-v2 store atomically persists prepared dispatch mappings,
 scoped replay receipts, and lifecycle intent/evidence, with a private
-single-writer lock on Unix. The schema-v1 identity record preserves qualified
+single-writer lock on Unix. The schema-v2 identity record preserves qualified
 principal, instance and session, SDK lease identity and scope, Ozma workload
-ID, and Ozma resource lease ID separately. Lifecycle state distinguishes
+ID, resource lease ID, and that exact lease's fencing epoch separately.
+Lifecycle state distinguishes
 start intent, process observation, application readiness, uncertain recovery,
 stop/revocation intent, fencing, and drained terminal states. Reopened
 nonterminal work requires inspection or fencing; exact newer fence epoch and
-drained effects are required before stop/revoke completion. Fourteen focused
+drained effects are required before stop/revoke completion. Start intent must
+match the fencing epoch in the persisted resource lease. Fourteen focused
 tests cover those transitions, replay, identity scope, and unsafe/corrupt
 storage. This is still a persisted model only: no authenticated broker
 operation, verified manifest/grant resolution, launch delivery, actual
 readmission, or joined P2 lifecycle is implemented.
+
+`MeshWorkloadService` now separates `prepare` from `start_prepared`: prepare
+commits desired workload and resource reservation without touching the
+backend, and start requires the exact committed revision and revalidates the
+reserved lease before execution. The compatibility `submit` API composes both
+steps. Focused tests cover preparation without effects, revision mismatch,
+idempotent start retry, and uncertain interrupted-start recovery without
+relaunch. This is a useful Ozmad adapter seam for O1, not the authenticated
+`CapabilityWorkerControl` surface or launch-handle delivery; P2 remains open.
 
 Transport integration is a separate gate: `contracts/broker` has a closed
 operation enum on global protocol v1, and production `main` currently passes

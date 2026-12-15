@@ -137,6 +137,25 @@ pub struct MeshLocalAdmission {
 }
 
 impl MeshLocalAdmission {
+    fn verify_reserved(
+        &mut self,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        lease_id: &str,
+        now: SystemTime,
+    ) -> Result<&ResourceLease, MeshLocalAdmissionError> {
+        validate_trusted_context(trusted)?;
+        self.verify_scope(credential, &trusted.identity, START_SCOPE, now)?;
+        if !trusted.permitted_operations.contains("start") {
+            return Err(MeshLocalAdmissionError::ScopeDenied);
+        }
+        let lease = self
+            .coordinator
+            .lease(lease_id)
+            .ok_or(MeshLocalAdmissionError::LeaseBindingMismatch)?;
+        self.validate_lease_binding(lease, trusted)?;
+        Ok(lease)
+    }
     pub fn new(
         membership: PinnedMembershipVerifier,
         revocations: RevocationJournal,
@@ -565,6 +584,25 @@ pub struct MeshWorkloadSubmitReply {
     pub running: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshWorkloadPrepareReply {
+    pub lease_id: String,
+    pub node_id: String,
+    pub fencing_token: u64,
+    pub disposition: MutationDisposition,
+    pub desired_revision: Option<u64>,
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshWorkloadStartReply {
+    pub lease_id: String,
+    pub node_id: String,
+    pub fencing_token: u64,
+    pub desired_revision: u64,
+    pub running: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct MeshWorkloadStop {
     pub workload_id: WorkloadId,
@@ -643,14 +681,14 @@ impl MeshWorkloadService {
         Ok(())
     }
 
-    pub fn submit<B: LocalLeaseBackend>(
+    pub fn prepare<B: LocalLeaseBackend>(
         &mut self,
         backend: &mut B,
         credential: &SignedMembershipCredential,
         trusted: &TrustedMeshLeaseContext,
         request: MeshWorkloadSubmit,
         time: LocalAdmissionTime,
-    ) -> Result<MeshWorkloadSubmitReply, MeshWorkloadError> {
+    ) -> Result<MeshWorkloadPrepareReply, MeshWorkloadError> {
         if trusted.owner.as_str().is_empty()
             || trusted.workload_digest != request.artifact_digest
             || !request
@@ -712,12 +750,13 @@ impl MeshWorkloadService {
                 time.now,
                 time.now_ms,
             )?;
-            return Ok(MeshWorkloadSubmitReply {
+            return Ok(MeshWorkloadPrepareReply {
                 lease_id: lease.lease_id,
+                node_id: lease.node_id,
+                fencing_token: lease.fencing_token,
                 disposition: MutationDisposition::Conflict,
                 desired_revision: reply.result.workload_revision,
                 replayed: reply.replayed,
-                running: false,
             });
         }
         let desired = self
@@ -733,55 +772,126 @@ impl MeshWorkloadService {
             return Err(WorkloadError::AdmissionReservationRequired.into());
         }
 
-        let observed = self.workloads.snapshot().observed(&request.workload_id);
-        if observed.is_some_and(|value| {
-            value.phase == ObservedPhase::Lost || value.phase == ObservedPhase::Failed
-        }) {
-            return Err(MeshWorkloadError::UncertainBackend);
-        }
-        let already_running = observed.is_some_and(|value| {
-            value.phase == ObservedPhase::Running
-                && value.applied_revision == Some(desired.revision)
-        });
-        if !already_running {
-            // `Lost` is persisted before effect so a crash between backend
-            // start and observed-state commit cannot be mistaken for absence.
-            self.workloads.set_observed(
-                &request.workload_id,
-                WorkloadObserved {
-                    phase: ObservedPhase::Lost,
-                    applied_revision: Some(desired.revision),
-                    failure: Some(FailureCode::Unknown),
-                },
-            )?;
-            if self
-                .admission
-                .start_reserved(
-                    backend,
-                    credential,
-                    trusted,
-                    &lease.lease_id,
-                    time.now,
-                    time.now_ms,
-                )
-                .is_err()
-            {
-                return Err(MeshWorkloadError::UncertainBackend);
-            }
-            self.workloads.set_observed(
-                &request.workload_id,
-                WorkloadObserved {
-                    phase: ObservedPhase::Running,
-                    applied_revision: Some(desired.revision),
-                    failure: None,
-                },
-            )?;
-        }
-        Ok(MeshWorkloadSubmitReply {
+        Ok(MeshWorkloadPrepareReply {
             lease_id: lease.lease_id,
+            node_id: lease.node_id,
+            fencing_token: lease.fencing_token,
             disposition: reply.result.disposition,
             desired_revision: reply.result.workload_revision,
             replayed: reply.replayed,
+        })
+    }
+
+    pub fn submit<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        request: MeshWorkloadSubmit,
+        time: LocalAdmissionTime,
+    ) -> Result<MeshWorkloadSubmitReply, MeshWorkloadError> {
+        let workload_id = request.workload_id.clone();
+        let prepared = self.prepare(backend, credential, trusted, request, time)?;
+        if prepared.disposition == MutationDisposition::Conflict {
+            return Ok(MeshWorkloadSubmitReply {
+                lease_id: prepared.lease_id,
+                disposition: prepared.disposition,
+                desired_revision: prepared.desired_revision,
+                replayed: prepared.replayed,
+                running: false,
+            });
+        }
+        let revision = prepared
+            .desired_revision
+            .ok_or(WorkloadError::MissingWorkload)?;
+        let started =
+            self.start_prepared(backend, credential, trusted, &workload_id, revision, time)?;
+        Ok(MeshWorkloadSubmitReply {
+            lease_id: started.lease_id,
+            disposition: prepared.disposition,
+            desired_revision: Some(started.desired_revision),
+            replayed: prepared.replayed,
+            running: started.running,
+        })
+    }
+
+    pub fn start_prepared<B: LocalLeaseBackend>(
+        &mut self,
+        backend: &mut B,
+        credential: &SignedMembershipCredential,
+        trusted: &TrustedMeshLeaseContext,
+        workload_id: &WorkloadId,
+        expected_revision: u64,
+        time: LocalAdmissionTime,
+    ) -> Result<MeshWorkloadStartReply, MeshWorkloadError> {
+        let snapshot = self.workloads.snapshot();
+        if snapshot.owner(workload_id) != Some(&trusted.owner) {
+            return Err(WorkloadError::AccessDenied.into());
+        }
+        let desired = snapshot
+            .desired(workload_id)
+            .cloned()
+            .ok_or(WorkloadError::MissingWorkload)?;
+        if desired.phase != DesiredPhase::Running || desired.revision != expected_revision {
+            return Err(MeshWorkloadError::RevisionConflict);
+        }
+        let lease_id = desired
+            .admission_reservation_id
+            .clone()
+            .ok_or(WorkloadError::AdmissionReservationRequired)?;
+        if snapshot
+            .observed(workload_id)
+            .is_some_and(|v| v.phase == ObservedPhase::Lost || v.phase == ObservedPhase::Failed)
+        {
+            return Err(MeshWorkloadError::UncertainBackend);
+        }
+        if snapshot.observed(workload_id).is_some_and(|v| {
+            v.phase == ObservedPhase::Running && v.applied_revision == Some(desired.revision)
+        }) {
+            let lease = self
+                .admission
+                .verify_reserved(credential, trusted, &lease_id, time.now)?
+                .clone();
+            return Ok(MeshWorkloadStartReply {
+                lease_id,
+                node_id: lease.node_id.clone(),
+                fencing_token: lease.fencing_token,
+                desired_revision: desired.revision,
+                running: true,
+            });
+        }
+        self.workloads.set_observed(
+            workload_id,
+            WorkloadObserved {
+                phase: ObservedPhase::Lost,
+                applied_revision: Some(desired.revision),
+                failure: Some(FailureCode::Unknown),
+            },
+        )?;
+        let lease = self
+            .admission
+            .start_reserved(
+                backend,
+                credential,
+                trusted,
+                &lease_id,
+                time.now,
+                time.now_ms,
+            )
+            .map_err(|_| MeshWorkloadError::UncertainBackend)?;
+        self.workloads.set_observed(
+            workload_id,
+            WorkloadObserved {
+                phase: ObservedPhase::Running,
+                applied_revision: Some(desired.revision),
+                failure: None,
+            },
+        )?;
+        Ok(MeshWorkloadStartReply {
+            lease_id,
+            node_id: lease.node_id,
+            fencing_token: lease.fencing_token,
+            desired_revision: desired.revision,
             running: true,
         })
     }
@@ -2053,40 +2163,76 @@ mod tests {
         let trusted = context(fixtures.identity.clone());
         let mut service = build_workload_service(&fixtures, false);
         let mut backend = FakeCgroupBackend::default();
-        let first = service
-            .submit(
+        let time = admission_time(fixtures.now, 1_800_000_100_000);
+        let prepared = service
+            .prepare(
                 &mut backend,
                 &credential,
                 &trusted,
                 workload_submit("node-local"),
-                admission_time(fixtures.now, 1_800_000_100_000),
+                time,
             )
             .unwrap();
-        assert_eq!(first.disposition, MutationDisposition::DesiredCommitted);
-        assert!(!first.replayed);
-        assert!(first.running);
+        assert_eq!(prepared.disposition, MutationDisposition::DesiredCommitted);
+        assert!(!prepared.replayed);
+        assert!(backend.started.is_empty());
         let id = WorkloadId::parse("mesh-workload-1").unwrap();
-        let desired = service.workloads().snapshot().desired(&id).unwrap();
+        let desired = service.workloads().snapshot().desired(&id).unwrap().clone();
         assert_eq!(desired.phase, DesiredPhase::Running);
         assert_eq!(
             desired.admission_reservation_id.as_deref(),
-            Some(first.lease_id.as_str())
+            Some(prepared.lease_id.as_str())
         );
+        assert_eq!(prepared.node_id, "node-local");
+        assert_eq!(prepared.fencing_token, 1);
+        assert_eq!(desired.revision, prepared.desired_revision.unwrap());
+        assert!(!service
+            .workloads()
+            .snapshot()
+            .observed(&id)
+            .is_some_and(|observed| observed.phase == ObservedPhase::Running));
+
+        assert!(matches!(
+            service.start_prepared(
+                &mut backend,
+                &credential,
+                &trusted,
+                &id,
+                desired.revision + 1,
+                time
+            ),
+            Err(MeshWorkloadError::RevisionConflict)
+        ));
+        assert!(backend.started.is_empty());
+        let first = service
+            .start_prepared(
+                &mut backend,
+                &credential,
+                &trusted,
+                &id,
+                desired.revision,
+                time,
+            )
+            .unwrap();
+        assert_eq!(first.lease_id, prepared.lease_id);
+        assert_eq!(first.node_id, prepared.node_id);
+        assert_eq!(first.fencing_token, prepared.fencing_token);
+        assert!(first.running);
         let observed = service.workloads().snapshot().observed(&id).unwrap();
         assert_eq!(observed.phase, ObservedPhase::Running);
         assert_eq!(observed.applied_revision, Some(desired.revision));
         assert_eq!(backend.started.len(), 1);
 
         let replay = service
-            .submit(
+            .start_prepared(
                 &mut backend,
                 &credential,
                 &trusted,
-                workload_submit("node-local"),
+                &id,
+                desired.revision,
                 admission_time(fixtures.now, 1_800_000_100_001),
             )
             .unwrap();
-        assert!(replay.replayed);
         assert!(replay.running);
         assert_eq!(replay.lease_id, first.lease_id);
         assert_eq!(backend.started.len(), 1);
@@ -2103,17 +2249,22 @@ mod tests {
             fail_start_after_effect_once: true,
             ..FakeCgroupBackend::default()
         };
-        assert!(matches!(
-            service.submit(
+        let time = admission_time(fixtures.now, 1_800_000_100_000);
+        let prepared = service
+            .prepare(
                 &mut backend,
                 &credential,
                 &trusted,
                 workload_submit("node-local"),
-                admission_time(fixtures.now, 1_800_000_100_000),
-            ),
+                time,
+            )
+            .unwrap();
+        let id = WorkloadId::parse("mesh-workload-1").unwrap();
+        let revision = prepared.desired_revision.unwrap();
+        assert!(matches!(
+            service.start_prepared(&mut backend, &credential, &trusted, &id, revision, time),
             Err(MeshWorkloadError::UncertainBackend)
         ));
-        let id = WorkloadId::parse("mesh-workload-1").unwrap();
         assert_eq!(
             service.workloads().snapshot().observed(&id).unwrap().phase,
             ObservedPhase::Lost
@@ -2123,11 +2274,12 @@ mod tests {
 
         let mut service = build_workload_service(&fixtures, false);
         assert!(matches!(
-            service.submit(
+            service.start_prepared(
                 &mut backend,
                 &credential,
                 &trusted,
-                workload_submit("node-local"),
+                &id,
+                revision,
                 admission_time(fixtures.now, 1_800_000_100_001),
             ),
             Err(MeshWorkloadError::UncertainBackend)
