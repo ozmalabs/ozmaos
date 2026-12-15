@@ -668,7 +668,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                         "org.ozma.workload.submit","org.ozma.workload.get","org.ozma.workload.stop",
                         "org.ozma.log.append","org.ozma.log.read"
                     ],
-                    "allowed_operations":[2,3,4,5,6,7,8,20,21,22,35,36,37]
+                    "allowed_operations":[2,3,4,5,6,7,8,14,20,21,22,35,36,37]
                 },
                 "required_capabilities":dashboard.required_capabilities,
                 "granted_capabilities":dashboard.granted_capabilities,

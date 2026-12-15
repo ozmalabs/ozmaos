@@ -4366,6 +4366,18 @@ passes 82 tests, the feature-enabled Windows GNU lifecycle target compiles,
 formatting and preflight pass. Native Windows lifecycle/report evidence for
 this increment is pending; no 2C gate or qualification status changes.
 
+Hosted workflow `49520639947` on `23125f520c81823c124dd0ac66e3f4ca32e89147`
+completed the native Windows SCM lifecycle successfully, including cleanup,
+but strict report validation failed. The emitted `administrative_identity`
+summary still listed the old operation set and omitted operation 14 even
+though the signed catalog fixture had the grant. The downloaded report SHA-256
+is `1307e734705fcd73755d26146e53f22a373e8044d154a808ba1598dea895f424`.
+After correcting the report builder's summary, the 82-case validator suite
+passes and the report validates when its stale summary field is corrected to
+match the signed catalog. A fresh native Windows SCM run is required to close
+this extension's hosted evidence; the prior artifact itself remains failed
+validation and qualification stays `none`.
+
 ### 2C.6 pre-sidecar-identity unsafe WAL replacement check (2026-12-15)
 
 The Windows SQLite path snapshot now has a test-only cut immediately before
