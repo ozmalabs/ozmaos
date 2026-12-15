@@ -8622,7 +8622,7 @@ fn run_ozmafs_logical_byte_capacity_case(
     )?;
     let conflict_response =
         pipe_request(&fixture.pipe_name, "ozma_fs_put", conflict_payload.clone())?;
-    if conflict_response["outcome"] != "conflict"
+    if conflict_response["outcome"]["conflict"].is_null()
         || conflict_response["revision"].as_u64().is_some()
         || conflict_response["outcome"]["conflict"]["current_revision"]
             != after_commits["item_head"]["revision"]
