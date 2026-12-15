@@ -3205,7 +3205,7 @@
       "stage": 2,
       "owner": "ozmaos-controller-coordination",
       "status": "in_progress",
-      "evidence": "reviewed",
+      "evidence": "none",
       "prerequisites": ["local-broker-authority", "a6-portable-app-publisher-signing"],
       "evidence_paths": [
         "docs/project-roadmap.md",
