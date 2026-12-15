@@ -2897,6 +2897,13 @@ mod tests {
 
     #[test]
     fn p2_shared_fixture_runs_with_native_process_and_authenticated_worker_channel() {
+        use crate::capability_control_lifecycle::{
+            AuthorizedCapabilityLifecycle, CapabilityLifecycleHandler,
+        };
+        use crate::capability_control_protocol::{
+            CapabilityControlHandler, CapabilityControlOperation, CapabilityControlRequest,
+            CapabilityDispatchTarget, CAPABILITY_CONTROL_SCHEMA_VERSION,
+        };
         use crate::capability_dispatch::{
             QualifiedRef, ReadinessOutcome, SdkLeaseScopeKind, SdkServiceDispatchLease,
         };
@@ -3121,43 +3128,41 @@ mod tests {
             )
         });
 
-        let secret = control
-            .issue_launch_secret(
-                &mut launch_handles.lock().unwrap(),
-                &dispatch_id,
+        let mut start_request = |operation_name: &str| {
+            let request_id = step_request(operation_name);
+            let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
+                CapabilityControlOperation::Start,
+                dispatch_id.clone(),
+                request_id.clone(),
                 generation,
+                membership.clone(),
+                trusted.clone(),
+                time,
             )
             .unwrap();
-        control
-            .start_with_launch_registry(
+            let request = CapabilityControlRequest {
+                schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+                request_id,
+                operation: CapabilityControlOperation::Start,
+                payload: CapabilityDispatchTarget {
+                    dispatch_id: dispatch_id.clone(),
+                },
+            };
+            let mut registry = launch_handles.lock().unwrap();
+            let mut handler = CapabilityLifecycleHandler::new(
+                &mut control,
                 &mut service,
                 &mut backend,
-                &authority,
-                CapabilityStartRequest {
-                    request_id: step_request("start"),
-                    dispatch_id: dispatch_id.clone(),
-                    expected_revision: revision,
-                    generation,
-                    launch_secret: Some(secret),
-                },
-                &mut launch_handles.lock().unwrap(),
-            )
-            .unwrap();
-        control
-            .start_with_launch_registry(
-                &mut service,
-                &mut backend,
-                &authority,
-                CapabilityStartRequest {
-                    request_id: step_request("start_exact_retry"),
-                    dispatch_id: dispatch_id.clone(),
-                    expected_revision: revision,
-                    generation,
-                    launch_secret: None,
-                },
-                &mut launch_handles.lock().unwrap(),
-            )
-            .unwrap();
+                &mut registry,
+            );
+            handler.handle(&authorization, &request).unwrap()
+        };
+        let started = start_request("start");
+        assert_eq!(started.0["effect"]["started"], true);
+        let retried = start_request("start_exact_retry");
+        assert_eq!(retried.0["effect"]["started"], true);
+        assert_eq!(retried.0["effect"]["replayed_observation"], true);
+        drop(start_request);
         assert_eq!(
             backend.starts, 1,
             "exact start retry must not add an effect"
@@ -3198,14 +3203,46 @@ mod tests {
             .record_readiness(&step_request("readiness_exact_retry"), readiness.clone())
             .unwrap();
         assert!(exact_retry.replayed);
+        let o1_observation = {
+            let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
+                CapabilityControlOperation::Observe,
+                dispatch_id.clone(),
+                "p2-native-observe-ready",
+                generation,
+                membership.clone(),
+                trusted.clone(),
+                time,
+            )
+            .unwrap();
+            let request = CapabilityControlRequest {
+                schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+                request_id: "p2-native-observe-ready".into(),
+                operation: CapabilityControlOperation::Observe,
+                payload: CapabilityDispatchTarget {
+                    dispatch_id: dispatch_id.clone(),
+                },
+            };
+            let mut registry = launch_handles.lock().unwrap();
+            let mut handler = CapabilityLifecycleHandler::new(
+                &mut control,
+                &mut service,
+                &mut backend,
+                &mut registry,
+            );
+            handler.handle(&authorization, &request).unwrap().0
+        };
+        assert_eq!(
+            o1_observation["lifecycle"]["readiness"]["outcome"],
+            serde_json::json!("ready")
+        );
+        assert_eq!(
+            o1_observation["process"]["phase"],
+            serde_json::json!("running")
+        );
         let observation = control.observe(&service, &dispatch_id).unwrap();
         assert_eq!(
             observation.lifecycle.readiness.unwrap().outcome,
             ReadinessOutcome::Ready
-        );
-        assert_eq!(
-            observation.process.unwrap().phase,
-            crate::workload::ObservedPhase::Running
         );
         let readmit = control.start_with_launch_registry(
             &mut service,
@@ -3277,22 +3314,36 @@ mod tests {
             native.lock().unwrap().inspect(&workload_id).unwrap().phase,
             crate::workload::ObservedPhase::Stopped
         );
-        let stopped = control
-            .stop_with_launch_registry(
-                &mut service,
-                &mut backend,
-                &authority,
-                &dispatch_id,
-                MeshWorkloadStop {
-                    workload_id: workload_id.clone(),
-                    request_id: step_request("stop"),
-                    expected_workload_revision: revision,
-                    time,
-                },
-                &mut launch_handles.lock().unwrap(),
+        let stop_request_id = step_request("stop");
+        let stop_result = {
+            let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
+                CapabilityControlOperation::Stop,
+                dispatch_id.clone(),
+                stop_request_id.clone(),
+                generation,
+                membership.clone(),
+                trusted.clone(),
+                time,
             )
             .unwrap();
-        assert!(stopped.observed_stopped);
+            let request = CapabilityControlRequest {
+                schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+                request_id: stop_request_id,
+                operation: CapabilityControlOperation::Stop,
+                payload: CapabilityDispatchTarget {
+                    dispatch_id: dispatch_id.clone(),
+                },
+            };
+            let mut registry = launch_handles.lock().unwrap();
+            let mut handler = CapabilityLifecycleHandler::new(
+                &mut control,
+                &mut service,
+                &mut backend,
+                &mut registry,
+            );
+            handler.handle(&authorization, &request).unwrap().0
+        };
+        assert_eq!(stop_result["effect"]["observed_stopped"], true);
         assert_eq!(backend.fences, 1, "stop after revoke is idempotent");
         let held = service
             .admission

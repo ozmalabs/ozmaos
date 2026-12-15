@@ -4605,3 +4605,93 @@ helper builds. The Windows GNU SCM test target separately compiled with
 `49557991966` on `5648948` has Core local conformance passed, while Core/QEMU
 and native Windows remain in progress; it predates the SCM fix. Native Windows
 validation of the fix is still required, and 2C remains open.
+
+### Kiro handoff: P2 ownership and A4/A6 review (2026-12-16)
+
+Reviewed the current A4 field map in
+`/applications/data/projects/ozma/docs/controller-capability-migration-plan.md`
+and the `Pending joint review` section in SDK worktree `sdk-a44`. The existing
+field map accurately flags unqualified principal/session references and the
+missing provider grant, but predates A4.4 and should add explicit rows for
+worker lease delivery, exclusive-lease fencing epochs, and hot-swap handoff.
+Keep these identities separate in that mapping: SDK service-dispatch lease
+ID/scope; Ozmad workload ID; Ozma `ResourceLease` ID; worker-delivered SDK
+lease authority; and the fencing epoch on the exact resource lease.
+`ResourceLease`, `FenceCommand`, and `FenceAcknowledgement` are reusable for
+OzmaOS resource reservation and fence/drain through a versioned mapping. They
+do not replace the SDK lease record or supply worker authority. Ozmad has no
+generic capability hot-swap handoff record. For `overlap: forbid`, the new
+owner must remain blocked until the old owner is fenced and its exact drain
+acknowledgement is committed; then deliver the next epoch's authority.
+
+The current A44-QREF draft defines `mesh` as the mesh ID of the authority
+that authenticated a principal. OzmaOS recommends preserving that stable mesh
+namespace across key rotation. Cross-mesh node principal qualification remains
+open. The negotiated-new-minor approach is acceptable: emit qualified forms
+there; on older connections only project local-mesh IDs and deny foreign-mesh
+principals before effects. Preserve rejection vectors for equal local IDs on
+different meshes, ambiguous text, and P1's `legacy:<sub>` shim principal. This
+proposal concerns capability-wire context; it does not alter the qualified
+lease scopes already supported by pinned `service-dispatch/1` at `549db9b`.
+
+A44-PROVIDER-GRANT is directionally acceptable, but its sketch (provider,
+grant ID, operations, optional objects, expiry) is not yet effect authority.
+Require an integrity-protected provider-issued grant bound to issuer/provider,
+dispatch, principal/session, instance/generation, request, audience,
+operation/object scope, and expiry. Prefer per-request grants; the provider
+must check the grant together with controller scope at the effect boundary.
+Define canonical object names, one wire spelling (`context.provider_grant` or
+`providerGrant`), and how revocation serializes with an in-flight irreversible
+effect (or returns `uncertain`). Missing provider authority must deny a
+provider-backed effect.
+
+**O1/P2 ownership and surface:** OzmaOS builds the versioned, authenticated
+provider API and owns provider-side lifecycle evidence; Kiro builds the
+controller `OzmadWorkloadBackend` adapter behind
+`ozma-capability::workload::WorkloadBackend` and runs the joined P2 fixture.
+The adapter should call a dedicated `CapabilityWorkerControl` service using
+the separate versioned O1 capability-control protocol, with trusted identity,
+dispatch, artifact and grant resolution. It should not call
+`MeshWorkloadBrokerService` or `NativeProcessBackend` as the controller-facing
+API. Those, `MeshWorkloadService` prepare/start, and `LocalLeaseCoordinator`
+are provider-side implementation seams. Current protocol and observe handler
+remain development-gated; production socket/authorizer, mutating lifecycle
+handlers, durable endpoint receipts and joined adapter execution are absent.
+Controller retains observation plus host `fence_generation`/`readmit` hooks;
+Ozmad owns spawn, restart, containment, adoption and launch delivery. P2 is
+still open: its gate must cover admit once, start, readiness, interrupted
+reply, restart, reconcile, revoke, stop and cleanup, with one live owner, one
+committed effect, no privilege expansion and no stale handles. Record same-owner
+readmission and hard process-tree containment as unsupported until proved.
+
+**A6:** accept the common algorithm identifier mapping, including historical
+`ml-dsa-65-v1` to canonical `ml-dsa-65` / suite byte 2, while keeping all six
+signing domains and trust policies separate: component releases, device
+updates, portable-app publishers, core generations, trial outcomes, and
+controller capabilities. Enrollment, membership, revocation, status and
+peer-wire remain out of scope. Shared identifiers do not establish signed-byte
+interoperability or trust transfer; real per-domain positive and wrong-domain
+negative signer/verifier vectors remain required. Preserve evidence pins
+`549db9b` and `cb78be1`; do not flatten their lease-identity difference or
+promote candidate schemas before versioned fixtures and both-consumer evidence.
+
+### O1 lifecycle handler integration (2026-12-16)
+
+The test/QEMU-only
+[`CapabilityLifecycleHandler`](../core/ozmad/src/capability_control_lifecycle.rs)
+now composes O1 start, observe, stop and cancel with the existing coordinator,
+launch registry, local workload service and backend. Its crate-private
+authorization context binds operation, dispatch, request ID, generation,
+signed membership credential, trusted lease context and time. The NativeProcess
+P2 fixture routes start and exact retry, observation after readiness, and stop
+after revoke through that handler; the child authenticates separately over the
+worker channel. The fake-backend and NativeProcessBackend P2 selectors pass,
+and `cargo check -p ozmad --features qemu-smoke` passes.
+
+This does not close P2. `prepare` is unsupported at the handler boundary until
+manifest/admission and provider-grant resolution are composed; `reconcile`
+needs trusted host readmit proof; `revoke` remains on the separate
+signed-revocation path. Production peer-to-controller authentication, verified
+provider grants, durable outer O1 receipts, same-owner readmission after
+Ozmad restart and hard process-tree containment remain unproved. See
+[`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).

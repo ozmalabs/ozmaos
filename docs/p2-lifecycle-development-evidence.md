@@ -2,6 +2,35 @@
 
 Status: **OzmaOS side partial; joined P2 gate remains open.**
 
+## O1 handler integration update (2026-12-16)
+
+The test/QEMU-only `CapabilityLifecycleHandler` in
+[`capability_control_lifecycle.rs`](../core/ozmad/src/capability_control_lifecycle.rs)
+now composes O1 start, observe, stop and cancel operations with the existing
+`CapabilityWorkerControl`, launch registry, workload service, local lease
+backend and authenticated worker channel. Its authorization context is only
+constructible inside the crate from trusted policy inputs and binds operation,
+dispatch, request ID, generation, signed membership credential, trusted lease
+context and local time. The request body contributes only the dispatch
+selector. Exact operation, request and dispatch binding is checked again by
+the handler.
+
+The NativeProcessBackend fixture now routes start and exact start retry,
+post-readiness observation, and stop after revoke through this O1 handler.
+The child still proves its identity separately over the authenticated worker
+channel. Both `p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup`
+and `p2_shared_fixture_runs_with_native_process_and_authenticated_worker_channel`
+pass, along with `cargo check -p ozmad --features qemu-smoke`.
+
+This advances handler composition only. `prepare` remains unsupported at this
+boundary because trusted manifest/admission and provider-grant resolution are
+not composed. `reconcile` remains unsupported without a trusted host readmit
+proof; `revoke` remains on the separate signed-revocation path. The fixture
+does not establish production peer-to-controller authentication, verified
+provider grants, durable outer O1 request receipts, successful same-owner
+readmission after an Ozmad restart, or hard process-tree containment. Keep the
+joined P2 gate open and preserve those gaps in its result.
+
 - Shared candidate fixture: `docs/test-vectors/capability-worker-lifecycle-v1.json`
 - Fixture SHA-256: `e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69`
 - OzmaOS test: `cargo test -p ozmad p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup -- --nocapture`
