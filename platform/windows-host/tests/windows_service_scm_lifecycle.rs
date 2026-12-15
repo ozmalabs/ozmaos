@@ -1979,10 +1979,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             Some(foreign_owner),
             None,
         )?;
-        run_service_cli(fixture, "stop")?;
+        run_service_cli_at_stage(fixture, "stop", "stop_before_foreign_owner_catalog")?;
         fs::write(&catalog_path, &foreign_catalog)
             .map_err(|error| format!("write foreign-owner signed catalog: {error}"))?;
-        run_service_cli(fixture, "start")?;
+        run_service_cli_at_stage(fixture, "start", "start_with_foreign_owner_catalog")?;
         let foreign_service_pid = wait_running(
             &fixture.service_name,
             Some(restart_pid),
@@ -2030,10 +2030,10 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if foreign_feed_page["next"].is_null() || foreign_snapshot_page["next"].is_null() {
             return Err("foreign-owner fixture did not produce resumable cursors".into());
         }
-        run_service_cli(fixture, "stop")?;
+        run_service_cli_at_stage(fixture, "stop", "stop_before_restore_owner_catalog")?;
         fs::write(&catalog_path, &original_catalog)
             .map_err(|error| format!("restore owner catalog for cursor rejection: {error}"))?;
-        run_service_cli(fixture, "start")?;
+        run_service_cli_at_stage(fixture, "start", "start_after_restore_owner_catalog")?;
         wait_running(
             &fixture.service_name,
             Some(foreign_service_pid),
@@ -5238,6 +5238,10 @@ fn run_service_cli(fixture: &Fixture, command: &str) -> Result<(), String> {
         Duration::from_secs(60),
     )?;
     command_success(command, output)
+}
+
+fn run_service_cli_at_stage(fixture: &Fixture, command: &str, stage: &str) -> Result<(), String> {
+    run_service_cli(fixture, command).map_err(|error| format!("SCM substage {stage}: {error}"))
 }
 
 fn output_bounded(command: Command, label: &str, timeout: Duration) -> Result<Output, String> {

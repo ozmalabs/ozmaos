@@ -25,6 +25,10 @@ const SERVICE_FAILURE_EXIT_CODE: u32 = 1;
 #[derive(Debug)]
 pub enum ServiceControlError {
     Scm(windows_service::Error),
+    ScmAt {
+        operation: &'static str,
+        source: windows_service::Error,
+    },
     Runtime(String),
     Configuration(String),
     TimedOut(&'static str),
@@ -34,7 +38,15 @@ pub enum ServiceControlError {
 impl fmt::Display for ServiceControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Scm(error) => write!(f, "Service Control Manager error: {error}"),
+            // `windows-service` intentionally renders `Error::Winapi` as the
+            // generic "IO error in winapi call". Include its Debug form so
+            // operator reports retain the underlying OS error code (for
+            // example, an SCM race such as ERROR_SERVICE_ALREADY_RUNNING).
+            Self::Scm(error) => write!(f, "Service Control Manager error: {error} ({error:?})"),
+            Self::ScmAt { operation, source } => write!(
+                f,
+                "Service Control Manager {operation} failed: {source} ({source:?})"
+            ),
             Self::Runtime(error) => write!(f, "service runtime failed: {error}"),
             Self::Configuration(error) => write!(f, "invalid service configuration: {error}"),
             Self::TimedOut(operation) => write!(f, "service {operation} timed out"),
@@ -410,9 +422,23 @@ pub fn install_service(
 
 pub fn start_service(name: &OsStr, timeout: Duration) -> Result<(), ServiceControlError> {
     validate_timeout("start", timeout)?;
-    let manager = ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT)?;
-    let service = manager.open_service(name, ServiceAccess::START | ServiceAccess::QUERY_STATUS)?;
-    service.start::<OsString>(&[])?;
+    let manager = ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT)
+        .map_err(|source| ServiceControlError::ScmAt {
+            operation: "connect to SCM",
+            source,
+        })?;
+    let service = manager
+        .open_service(name, ServiceAccess::START | ServiceAccess::QUERY_STATUS)
+        .map_err(|source| ServiceControlError::ScmAt {
+            operation: "open service for start",
+            source,
+        })?;
+    service
+        .start::<OsString>(&[])
+        .map_err(|source| ServiceControlError::ScmAt {
+            operation: "StartServiceW",
+            source,
+        })?;
     wait_for_state(&service, ServiceState::Running, timeout)
 }
 
@@ -523,6 +549,15 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn scm_display_preserves_raw_os_error_for_diagnostics() {
+        let error = ServiceControlError::Scm(windows_service::Error::Winapi(
+            std::io::Error::from_raw_os_error(1056),
+        ));
+        assert!(error.to_string().contains("1056"));
+        assert!(error.to_string().contains("IO error in winapi call"));
+    }
 
     #[test]
     fn stop_token_preserves_first_stop_reason_and_wakes_waiter() {
