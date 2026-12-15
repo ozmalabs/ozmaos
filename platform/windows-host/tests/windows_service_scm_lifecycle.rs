@@ -8438,6 +8438,7 @@ fn run_ozmafs_logical_byte_capacity_case(
         SCM_OZMAFS_BYTE_CAP_ITEM,
         &first_request_id,
     )?;
+    let base_revision = baseline["item_head"]["revision"].as_u64().unwrap_or(0);
     let baseline_charge = baseline["logical_charged_bytes"]
         .as_u64()
         .ok_or("byte-cap baseline omitted logical payload charge")?;
@@ -8490,10 +8491,16 @@ fn run_ozmafs_logical_byte_capacity_case(
         .as_array()
         .ok_or("shared byte-capacity commits must be an array")?
     {
+        let vector_revision = commit["expected_revision"]
+            .as_u64()
+            .ok_or("commit omitted expected revision")?;
+        let expected_revision = base_revision
+            .checked_add(vector_revision)
+            .ok_or("SCM byte-capacity expected revision overflowed")?;
         let payload = json!({
             "item":SCM_OZMAFS_BYTE_CAP_ITEM,
             "bytes":decode(commit["payload_hex"].as_str().ok_or("commit omitted payload hex")?)?,
-            "expected_revision":commit["expected_revision"].as_u64().ok_or("commit omitted expected revision")?
+            "expected_revision":expected_revision
         });
         let request_id = request_id_for("ozma_fs_put", &payload)?;
         let response = pipe_request(&fixture.pipe_name, "ozma_fs_put", payload.clone())?;
@@ -8556,10 +8563,17 @@ fn run_ozmafs_logical_byte_capacity_case(
     }
 
     let conflict_vector = &vector["conflict_put"];
+    let conflict_revision = base_revision
+        .checked_add(
+            conflict_vector["expected_revision"]
+                .as_u64()
+                .ok_or("conflict omitted expected revision")?,
+        )
+        .ok_or("SCM byte-capacity conflict revision overflowed")?;
     let conflict_payload = json!({
         "item":SCM_OZMAFS_BYTE_CAP_ITEM,
         "bytes":decode(conflict_vector["payload_hex"].as_str().ok_or("conflict omitted payload hex")?)?,
-        "expected_revision":conflict_vector["expected_revision"].as_u64().ok_or("conflict omitted expected revision")?
+        "expected_revision":conflict_revision
     });
     let conflict_request_id = request_id_for("ozma_fs_put", &conflict_payload)?;
     let conflict_response =
