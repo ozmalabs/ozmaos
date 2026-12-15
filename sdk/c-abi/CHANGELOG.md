@@ -7,5 +7,6 @@
 - Exact retries preserve the operation and payload, so the Unix and Windows
   transports derive the same request ID. Callers should resend the original
   arguments after an ambiguous reply.
-- This is client ABI support only. Current server providers do not implement
-  operations 46–47 and may return `Unsupported` until the server slice lands.
+- The OzmaOS local and Windows development providers implement operations
+  46–47 with owner-scoped durable receipts. This does not qualify a production
+  service or provider.

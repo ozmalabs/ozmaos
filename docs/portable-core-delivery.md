@@ -703,6 +703,16 @@ suite in run `49420081591` also logged the two sequenced-log shared-vector
 selectors passing for Windows memory and SQLite; that run's full Core job was
 cancelled as superseded after the Windows job completed.
 
+ABI 1.17 adds typed create and move for logical file entries (operations 46
+and 47). The C ABI clients derive stable request IDs from the operation and
+payload; local Ozmad and Windows development providers store exact owner-scoped
+responses atomically with entry and feed mutations. Exact retries replay the
+stored response and same-owner request-ID reuse with changed content conflicts.
+The SCM fixture adds a crash before receipt insertion, then checks rollback,
+retry, service-restart replay, and feed integrity. Keep this development slice
+separate from full 2C closure until native hosted evidence passes; it does not
+establish production provider authority or power-loss durability.
+
 The SCM log fixture now composes the legacy receipt-cap migration with the
 installed service. After the normal append and restart-replay checks, it stops
 the service, seeds the legacy SQLite receipt table to 4,096 with constraint-

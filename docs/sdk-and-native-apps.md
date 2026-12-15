@@ -372,6 +372,16 @@ The helpers validate
 stream IDs and bounds, build the broker wire payload, and return owned response
 JSON; owner/caller scope remains broker-derived.
 
+ABI 1.17 adds file-entry create and move (operations 46 and 47) to the C and
+C++ clients. Requests carry `{item,path,replace}` or `{from,to,replace}`; the
+transport derives a stable request ID from operation and payload so callers
+can retry the same request after an ambiguous reply. The OzmaOS local and
+Windows development providers persist owner-scoped receipts with the entry and
+change-feed transaction and replay the original response. This is development
+provider evidence, not production qualification. Providers must negotiate ABI
+1.17 for the new helpers; older provider versions return
+`unsupported_operation`.
+
 Portable application packaging should not require an OzmaOS image. Publish
 native SDK packages/runtime shims for supported host OSes and a workload bundle
 format that separates portable app logic/assets from optional platform
