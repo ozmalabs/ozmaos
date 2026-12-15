@@ -407,10 +407,11 @@ Transport integration is a separate gate: `contracts/broker` has a closed
 operation enum on global protocol v1, and production `main` currently passes
 `mesh_workloads: None`. A separate `capability_control_protocol` scaffold now
 defines schema version 1, a closed O1 operation enum, bounded request IDs and
-64 KiB envelopes, strict duplicate-key/envelope parsing, and response binding
-to the request ID. It intentionally leaves payloads generic; this does not
-reject claimed authority/grant/handle fields or establish controller
-identity. The accepted-stream path now reads kernel peer credentials, runs an
+64 KiB envelopes, strict duplicate-key/envelope parsing, a closed dispatch
+selector payload, and response binding to the request ID. The selector is
+only a lookup key: Ozmad must resolve identities, lease state, grants, and
+artifacts from trusted records. The accepted-stream path reads kernel peer
+credentials and runs an O1-specific preflight and authorization interface,
 O1-specific preflight and authorization interface, and dispatches only after
 authorization; `BrokerListener::run_capability_control` can host it on a
 separate socket path without using broker-v1 request types. This is transport

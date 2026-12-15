@@ -33,18 +33,25 @@ pub enum CapabilityControlOperation {
     Revoke,
 }
 
-/// Request profile for the dedicated O1 endpoint. This framing scaffold uses
-/// generic JSON payloads and therefore does not itself reject claimed
-/// authority, provider-grant, or launch-handle fields. Future typed handlers
-/// must reject such claims and resolve authority out of band; launch secrets
-/// must use a separate trusted delivery channel.
+/// Dispatch identifiers select trusted Ozmad state; they do not carry authority.
+/// The provider must resolve the selected dispatch and all related identity,
+/// leases, grants and artifact data from trusted records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityDispatchTarget {
+    pub dispatch_id: String,
+}
+
+/// Request profile for the dedicated O1 endpoint. Unknown request payload
+/// fields (including authority, grant, and launch-handle claims) are rejected.
+/// Launch secrets must use a separate trusted delivery channel.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityControlRequest {
     pub schema_version: u16,
     pub request_id: String,
     pub operation: CapabilityControlOperation,
-    pub payload: StrictJson,
+    pub payload: CapabilityDispatchTarget,
 }
 
 impl CapabilityControlRequest {
@@ -54,6 +61,13 @@ impl CapabilityControlRequest {
             || self.request_id.len() > MAX_REQUEST_ID_BYTES
             || !self
                 .request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            || self.payload.dispatch_id.is_empty()
+            || self.payload.dispatch_id.len() > MAX_REQUEST_ID_BYTES
+            || !self
+                .payload
+                .dispatch_id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
         {
@@ -173,52 +187,46 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn request(payload: serde_json::Value) -> CapabilityControlRequest {
+    fn request(dispatch_id: &str) -> CapabilityControlRequest {
         CapabilityControlRequest {
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: "o1.start.1".into(),
             operation: CapabilityControlOperation::Start,
-            payload: StrictJson(payload),
+            payload: CapabilityDispatchTarget {
+                dispatch_id: dispatch_id.into(),
+            },
         }
     }
 
     #[test]
     fn profile_is_independently_versioned_bounded_and_rejects_bad_ids() {
         assert_eq!(CAPABILITY_CONTROL_SCHEMA_VERSION, 1);
-        assert!(request(json!({"dispatch_id": "d1"})).validate().is_ok());
+        assert!(request("d1").validate().is_ok());
 
-        let mut wrong_version = request(json!(null));
+        let mut wrong_version = request("d1");
         wrong_version.schema_version = CAPABILITY_CONTROL_SCHEMA_VERSION + 1;
         assert_eq!(wrong_version.validate(), Err(BrokerFault::InvalidRequest));
 
-        let mut invalid_id = request(json!(null));
+        let mut invalid_id = request("d1");
         invalid_id.request_id = "bad/id".into();
         assert_eq!(invalid_id.validate(), Err(BrokerFault::InvalidRequest));
 
-        let oversized = request(json!({"padding": "x".repeat(MAX_CAPABILITY_CONTROL_FRAME_BYTES)}));
+        let oversized = request(&"x".repeat(MAX_REQUEST_ID_BYTES + 1));
         assert_eq!(oversized.validate(), Err(BrokerFault::InvalidRequest));
     }
 
     #[test]
     fn strict_payload_rejects_nested_duplicate_keys_and_unknown_envelope_fields() {
-        let duplicate = r#"{"schema_version":1,"request_id":"r1","operation":"start","payload":{"nested":{"x":1,"x":2}}}"#;
+        let duplicate = r#"{"schema_version":1,"request_id":"r1","operation":"start","payload":{"dispatch_id":"d1","dispatch_id":"d2"}}"#;
         assert!(serde_json::from_str::<CapabilityControlRequest>(duplicate).is_err());
 
-        let unknown = r#"{"schema_version":1,"request_id":"r1","operation":"start","payload":null,"authority":"claimed"}"#;
+        let unknown = r#"{"schema_version":1,"request_id":"r1","operation":"start","payload":{"dispatch_id":"d1","authority":"claimed"}}"#;
         assert!(serde_json::from_str::<CapabilityControlRequest>(unknown).is_err());
-
-        // Framing accepts untrusted claims inside generic payloads; typed
-        // handlers must reject them before resolving authority out of band.
-        assert!(
-            request(json!({"authority": "claimed", "launch_handle": "raw"}))
-                .validate()
-                .is_ok()
-        );
     }
 
     #[test]
     fn response_is_bound_to_exact_request_id_and_version() {
-        let request = request(json!({"dispatch_id": "d1"}));
+        let request = request("d1");
         let response = CapabilityControlResponse {
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: request.request_id.clone(),
@@ -273,7 +281,7 @@ mod tests {
         }
 
         let (mut client, mut server) = UnixStream::pair().unwrap();
-        let request = request(json!({"dispatch_id": "dispatch-1"}));
+        let request = request("dispatch-1");
         let body = serde_json::to_vec(&request).unwrap();
         client
             .write_all(&(body.len() as u32).to_be_bytes())
