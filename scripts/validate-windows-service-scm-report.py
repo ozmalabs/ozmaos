@@ -639,8 +639,12 @@ def validate_file_entry_mutation_receipts(value: Any, restart_case: Any = None) 
         "create_request_id", "create_payload", "move_request_id", "move_payload",
         "cut_point", "crash_config_sha256", "transport_error",
         "absent_after_crash_error", "service_pid_before", "service_pid_at_cut",
-        "service_pid_after_recovery", "service_pid_after_move_restart", "baseline",
-        "after_crash", "after_create", "after_move", "after_replay",
+        "service_pid_after_recovery", "move_cut_point", "move_crash_config_sha256",
+        "move_transport_error", "old_path_after_move_crash",
+        "absent_move_destination_after_crash_error", "service_pid_at_move_cut",
+        "service_pid_after_move_recovery", "service_pid_after_move_restart", "baseline",
+        "after_crash", "after_create", "before_move_crash", "after_move_crash",
+        "after_move", "after_replay",
         "create_response", "create_exact_replay", "create_replay_after_restart",
         "move_response", "move_replay_after_restart", "feed_after_restart",
         "exact_replays_added_no_rows",
@@ -717,9 +721,21 @@ def validate_file_entry_mutation_receipts(value: Any, restart_case: Any = None) 
             and isinstance(value.get("transport_error"), str)
             and isinstance(value.get("absent_after_crash_error"), str)
             and "not_found" in value["absent_after_crash_error"],
-            "must record the mid-transaction service cut and absent path after restart")
+            "must record the create mid-transaction service cut and absent path after restart")
+    require(value.get("move_cut_point") == "entry_mutation_before_receipt"
+            and isinstance(value.get("move_crash_config_sha256"), str)
+            and SHA256_RE.fullmatch(value["move_crash_config_sha256"]) is not None
+            and isinstance(value.get("move_transport_error"), str)
+            and value["move_transport_error"]
+            and isinstance(value.get("old_path_after_move_crash"), dict)
+            and value["old_path_after_move_crash"].get("path") == "/scm/mutation-created"
+            and response(value["old_path_after_move_crash"], "/scm/mutation-created")
+            and isinstance(value.get("absent_move_destination_after_crash_error"), str)
+            and "not_found" in value["absent_move_destination_after_crash_error"],
+            "must prove interrupted move rollback preserves old path and leaves destination absent")
     pids = [value.get(key) for key in (
         "service_pid_before", "service_pid_at_cut", "service_pid_after_recovery",
+        "service_pid_at_move_cut", "service_pid_after_move_recovery",
         "service_pid_after_move_restart",
     )]
     require(all(type(pid) is int and pid > 0 for pid in pids)
@@ -729,10 +745,14 @@ def validate_file_entry_mutation_receipts(value: Any, restart_case: Any = None) 
     baseline = state(value.get("baseline"), entries=3, changes=3, receipts=0)
     after_crash = state(value.get("after_crash"), entries=3, changes=3, receipts=0)
     after_create = state(value.get("after_create"), entries=4, changes=4, receipts=1)
+    before_move_crash = state(value.get("before_move_crash"), entries=4, changes=4, receipts=1)
+    after_move_crash = state(value.get("after_move_crash"), entries=4, changes=4, receipts=1)
     after_move = state(value.get("after_move"), entries=4, changes=5, receipts=2)
     after_replay = state(value.get("after_replay"), entries=4, changes=5, receipts=2)
     require(after_crash == baseline,
             "must roll back the entry and feed rows before receipt commit")
+    require(before_move_crash == after_create and after_move_crash == before_move_crash,
+            "interrupted move must roll back to the exact committed-create snapshot without a receipt")
     require(after_replay == after_move,
             "exact retries across service restart must add no database rows")
 
@@ -761,6 +781,9 @@ def validate_file_entry_mutation_receipts(value: Any, restart_case: Any = None) 
     created_id = create_response.get("entry_id") if isinstance(create_response, dict) else None
     require(response(create_response, "/scm/mutation-created")
             and response(move_response, "/scm/mutation-moved", created_id)
+            and value["old_path_after_move_crash"].get("entry_id") == created_id
+            and value["old_path_after_move_crash"].get("item_revision")
+                == create_response.get("item_revision")
             and value.get("create_exact_replay") == create_response
             and value.get("create_replay_after_restart") == create_response
             and value.get("move_replay_after_restart") == move_response

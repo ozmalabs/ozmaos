@@ -5189,3 +5189,22 @@ provider-backed effect, and a missing verified grant cannot authorize it.
 remain blocked. The OzmaOS production O1 endpoint stays fail-closed until a
 trusted controller identity and provider-grant verifier can be composed in the
 single runtime owner.
+
+### Signed SCM file-entry Move interruption recovery (2026-12-16)
+
+Extended the signed SCM file-entry mutation fixture to apply the existing
+mid-transaction service exit cut to Move as well as Create. After the Move cut,
+the fixture checks that the full SQLite entry/change/receipt snapshot matches
+the committed-create state, the original path still resolves to the created
+entry, and the destination returns `not_found`. It then retries Move, verifies
+one committed move, and retains the exact response/feed replay checks after a
+further service restart. The strict report schema and mutation tests require
+separate Move-cut configuration, distinct process identities, before/after
+snapshots, old/new path observations, and retry evidence.
+
+Local verification passed: focused mutation validator 1/1, full SCM report
+validator 87/87, Windows GNU lifecycle-test compilation, Wine file-entry
+provider selector 1/1, rustfmt, and diff checks. Native Windows SCM execution
+of this new case is pending. This is process-crash development evidence, not a
+partial-write or power-loss claim; 2C remains in progress and qualification
+remains none.

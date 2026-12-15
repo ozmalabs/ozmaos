@@ -6817,6 +6817,69 @@ fn exercise_scm_file_entry_mutation_receipts(
         "replace":false
     });
     let move_request_id = request_id_for("ozma_fs_entry_move", &move_payload)?;
+    let before_move_crash = query_scm_file_entry_mutation_state(database, owner)?;
+    if before_move_crash != create_state {
+        return Err(format!(
+            "file-entry move crash baseline differs from committed create: before_move_crash={before_move_crash}; after_create={create_state}"
+        ));
+    }
+
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    fs::write(&fixture.config_path, &crash_config_bytes)
+        .map_err(|error| format!("write config before file-entry move crash: {error}"))?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_at_move_cut = wait_running(
+        &fixture.service_name,
+        Some(service_pid_after_recovery),
+        Duration::from_secs(45),
+    )?;
+    let move_transport_error = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_move",
+        move_payload.clone(),
+    )
+    .expect_err("SCM failpoint must cut after move entry/feed mutation and before receipt");
+    if !is_peer_authorization_transport_denial(&move_transport_error) {
+        return Err(format!(
+            "file-entry move crash did not lose the pipe reply: {move_transport_error}"
+        ));
+    }
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    let after_move_crash = query_scm_file_entry_mutation_state(database, owner)?;
+    if after_move_crash != before_move_crash {
+        return Err(format!(
+            "file-entry move crash left partial rows or a receipt: before={before_move_crash}; after={after_move_crash}"
+        ));
+    }
+
+    fs::write(&fixture.config_path, &original_config)
+        .map_err(|error| format!("restore config after file-entry move crash: {error}"))?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_after_move_recovery = wait_running(
+        &fixture.service_name,
+        Some(service_pid_at_move_cut),
+        Duration::from_secs(45),
+    )?;
+    let old_path_after_move_crash = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_lookup",
+        json!({"path":CREATED_PATH}),
+    )?;
+    let absent_move_destination_after_crash = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_lookup",
+        json!({"path":MOVED_PATH}),
+    )
+    .expect_err("rolled-back move destination must be absent after service restart");
+    if old_path_after_move_crash != create_response
+        || !absent_move_destination_after_crash.contains("not_found")
+    {
+        return Err(format!(
+            "rolled-back move did not restore the old path after restart: old_path={old_path_after_move_crash}; destination_error={absent_move_destination_after_crash}"
+        ));
+    }
+
     let move_response = pipe_request(
         &fixture.pipe_name,
         "ozma_fs_entry_move",
@@ -6838,7 +6901,7 @@ fn exercise_scm_file_entry_mutation_receipts(
     run_service_cli(fixture, "start")?;
     let service_pid_after_move_restart = wait_running(
         &fixture.service_name,
-        Some(service_pid_after_recovery),
+        Some(service_pid_after_move_recovery),
         Duration::from_secs(45),
     )?;
     let create_replay_after_restart =
@@ -6905,13 +6968,22 @@ fn exercise_scm_file_entry_mutation_receipts(
         "crash_config_sha256":hex(&Sha256::digest(&crash_config_bytes)),
         "transport_error":transport_error,
         "absent_after_crash_error":absent_after_crash,
+        "move_cut_point":"entry_mutation_before_receipt",
+        "move_crash_config_sha256":hex(&Sha256::digest(&crash_config_bytes)),
+        "move_transport_error":move_transport_error,
+        "old_path_after_move_crash":old_path_after_move_crash,
+        "absent_move_destination_after_crash_error":absent_move_destination_after_crash,
         "service_pid_before":service_pid_before,
         "service_pid_at_cut":service_pid_at_cut,
         "service_pid_after_recovery":service_pid_after_recovery,
+        "service_pid_at_move_cut":service_pid_at_move_cut,
+        "service_pid_after_move_recovery":service_pid_after_move_recovery,
         "service_pid_after_move_restart":service_pid_after_move_restart,
         "baseline":before,
         "after_crash":after_crash,
         "after_create":create_state,
+        "before_move_crash":before_move_crash,
+        "after_move_crash":after_move_crash,
         "after_move":move_state,
         "after_replay":state_after_replay,
         "create_response":create_response,
