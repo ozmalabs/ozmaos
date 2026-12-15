@@ -26,12 +26,12 @@ use ozmaos_core_runtime_services::{
     CoreRuntimeServices, CoreStatusReadPolicy, CoreWorkloadGetHandler, CoreWorkloadStopHandler,
     CoreWorkloadSubmitHandler, FileEntry, FileEntryChange, FileEntryChangeKind,
     FileEntryFeedCursor, FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor,
-    FileEntrySnapshotPage, HealthSnapshot, ItemPutOutcome, ItemPutReceipt, ItemStoreProvider,
-    StatusSnapshot, StoredItem, WorkloadBackend, WorkloadCapability, WorkloadDesiredPhase,
-    WorkloadGetDesired, WorkloadGetObserved, WorkloadGetProvider, WorkloadGetRequest,
-    WorkloadGetResponse, WorkloadMutationResponse, WorkloadObservedPhase, WorkloadRequirements,
-    WorkloadStopProvider, WorkloadStopRequest, WorkloadSubmitProvider, WorkloadSubmitRequest,
-    MAX_FILE_ENTRY_PAGE,
+    FileEntrySnapshotPage, HealthSnapshot, ItemCommittedFeedEntry, ItemCommittedFeedPage,
+    ItemCommittedFeedProvider, ItemPutOutcome, ItemPutReceipt, ItemStoreProvider, StatusSnapshot,
+    StoredItem, WorkloadBackend, WorkloadCapability, WorkloadDesiredPhase, WorkloadGetDesired,
+    WorkloadGetObserved, WorkloadGetProvider, WorkloadGetRequest, WorkloadGetResponse,
+    WorkloadMutationResponse, WorkloadObservedPhase, WorkloadRequirements, WorkloadStopProvider,
+    WorkloadStopRequest, WorkloadSubmitProvider, WorkloadSubmitRequest, MAX_FILE_ENTRY_PAGE,
 };
 use ozmaos_core_settings_broker::{
     CoreSettingsHandler, SettingValue, SettingsBinding, SettingsProvider, SettingsPut,
@@ -821,7 +821,7 @@ impl AuthorizedPipeConnection {
             return Err(PipeFrameError::DeadlineExpired);
         }
         let operation_granted = self.session.allowed_operations.contains(&request.operation);
-        let capability_granted = !matches!(request.operation, 35 | 36 | 37)
+        let capability_granted = !matches!(request.operation, 14 | 35 | 36 | 37)
             || self
                 .session
                 .granted_capabilities
@@ -5284,6 +5284,125 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn signed_named_pipe_committed_feed_routes_with_owner_scope_and_read_grant() {
+        let settings_database = TestDatabase::new();
+        let provider = SqliteFileEntryReadProvider::in_memory().unwrap();
+        let mut provider_writer = provider.clone();
+        provider_writer
+            .put("foreign-owner", "secret", "put-foreign", 0, b"secret")
+            .unwrap();
+        provider_writer
+            .put("owner-sqlite-test", "note", "put-feed", 0, b"payload")
+            .unwrap();
+
+        let mut authorized = session("app-instance-committed-feed", false);
+        authorized.allowed_operations.insert(14);
+        authorized
+            .granted_capabilities
+            .insert(ozmaos_core_runtime_services::item_store::ITEM_GET_CAPABILITY.to_owned());
+        let response = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            authorized,
+            14,
+            json!({"after_sequence":0,"limit":8}),
+        );
+        assert_eq!(
+            response["result"]["Ok"],
+            json!({
+                "entries":[{
+                    "sequence":1,
+                    "item":"note",
+                    "revision":2,
+                    "digest":format!("{:x}", Sha256::digest(b"payload")),
+                    "bytes":7
+                }],
+                "next_sequence":1,
+                "has_more":false
+            })
+        );
+        assert_eq!(provider.query_count(), 1);
+
+        let mut missing_read = session("app-instance-committed-feed-no-read", false);
+        missing_read.allowed_operations.insert(14);
+        let denied = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            missing_read,
+            14,
+            json!({"after_sequence":0,"limit":8}),
+        );
+        assert_eq!(denied["result"]["Err"], "denied");
+        assert_eq!(
+            provider.query_count(),
+            1,
+            "denial must precede provider access"
+        );
+
+        let mut missing_operation = session("app-instance-committed-feed-no-operation", false);
+        missing_operation
+            .granted_capabilities
+            .insert(ozmaos_core_runtime_services::item_store::ITEM_GET_CAPABILITY.to_owned());
+        let denied = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            missing_operation,
+            14,
+            json!({"after_sequence":0,"limit":8}),
+        );
+        assert_eq!(denied["result"]["Err"], "denied");
+        assert_eq!(
+            provider.query_count(),
+            1,
+            "missing op grant must precede provider access"
+        );
+
+        let mut invalid_cursor = session("app-instance-committed-feed-cursor", false);
+        invalid_cursor.allowed_operations.insert(14);
+        invalid_cursor
+            .granted_capabilities
+            .insert(ozmaos_core_runtime_services::item_store::ITEM_GET_CAPABILITY.to_owned());
+        let invalid = signed_file_entry_exchange(
+            settings_database.path(),
+            provider.clone(),
+            invalid_cursor,
+            14,
+            json!({"after_sequence":2,"limit":8}),
+        );
+        assert_eq!(invalid["result"]["Err"], "invalid_request");
+        assert_eq!(provider.query_count(), 2);
+    }
+
+    #[test]
+    fn committed_feed_is_unavailable_without_an_explicit_provider() {
+        let settings_database = TestDatabase::new();
+        let mut authorized = session("app-instance-committed-feed-unavailable", false);
+        authorized.allowed_operations.insert(14);
+        authorized
+            .granted_capabilities
+            .insert(ozmaos_core_runtime_services::item_store::ITEM_GET_CAPABILITY.to_owned());
+        let entry = current_process_catalog_entry(authorized);
+        let (authority, _catalog_directory) = signed_test_catalog_authority(entry);
+        let pipe_name = format!(
+            r"\\.\pipe\ozmaos-committed-feed-unavailable-{}",
+            NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
+        );
+        let bridge = CoreServicesRuntimeBridge::open_sqlite(
+            settings_database.path(),
+            HealthSnapshot {
+                supervisor_generation: 1,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+        )
+        .unwrap();
+        let server = spawn_signed_core_file_entry_server(pipe_name.clone(), authority, bridge, 1);
+        let response = named_pipe_exchange(&pipe_name, 14, json!({"after_sequence":0,"limit":8}));
+        server.join().unwrap();
+        assert_eq!(response["result"]["Err"], "unavailable");
+    }
+
+    #[test]
     fn windows_ozmafs_item_quota_is_terminal_and_receipt_replayable() {
         let mut provider = SqliteFileEntryReadProvider::in_memory().unwrap();
         {
@@ -5774,15 +5893,20 @@ mod sqlite_private_settings_tests {
         assert_eq!(state(&reopened), (2, 6, 4, 9));
     }
 
-    fn spawn_signed_core_file_entry_server(
+    fn spawn_signed_core_file_entry_server<F>(
         pipe_name: String,
         authority: SignedCatalogSessionAuthority,
-        mut bridge: CoreServicesRuntimeBridge<
-            SqlitePrivateSettingsBackend,
-            DevelopmentSqliteFileEntryReadProvider,
-        >,
+        mut bridge: CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, F>,
         requests: usize,
-    ) -> thread::JoinHandle<()> {
+    ) -> thread::JoinHandle<()>
+    where
+        F: FileEntryReadProvider
+            + ItemStoreProvider
+            + ItemCommittedFeedProvider
+            + Clone
+            + Send
+            + 'static,
+    {
         thread::spawn(move || {
             let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
             let mut descriptor = null_mut();
@@ -6371,6 +6495,7 @@ mod sqlite_private_settings_tests {
             6 => "settings_put",
             7 => "ozma_fs_get",
             8 => "ozma_fs_put",
+            14 => "ozma_fs_committed_feed",
             35 => "ozma_fs_entry_lookup",
             36 => "ozma_fs_entry_feed",
             37 => "ozma_fs_entry_snapshot",
@@ -6399,6 +6524,7 @@ mod sqlite_private_settings_tests {
             6 => "settings_put",
             7 => "ozma_fs_get",
             8 => "ozma_fs_put",
+            14 => "ozma_fs_committed_feed",
             35 => "ozma_fs_entry_lookup",
             36 => "ozma_fs_entry_feed",
             37 => "ozma_fs_entry_snapshot",
@@ -11007,6 +11133,17 @@ impl ItemStoreProvider for UnavailableFileEntryReadProvider {
     }
 }
 
+impl ItemCommittedFeedProvider for UnavailableFileEntryReadProvider {
+    fn committed_feed(
+        &mut self,
+        _owner: &str,
+        _after_sequence: u64,
+        _limit: usize,
+    ) -> Result<ItemCommittedFeedPage, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
+}
+
 const DEVELOPMENT_FILE_ENTRY_SQLITE_MAX_VALUE_BYTES: i32 = 2 * 1024 * 1024;
 const WINDOWS_OZMAFS_MAX_ITEM_BYTES: usize = 1024 * 1024;
 const WINDOWS_OZMAFS_MAX_STORE_BYTES: u64 = 64 * 1024 * 1024;
@@ -11923,6 +12060,64 @@ impl ItemStoreProvider for SqliteFileEntryReadProvider {
     }
 }
 
+impl ItemCommittedFeedProvider for SqliteFileEntryReadProvider {
+    fn committed_feed(
+        &mut self,
+        owner: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<ItemCommittedFeedPage, PipeBrokerFault> {
+        validate_development_item_id(owner)?;
+        if !(1..=128).contains(&limit) {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
+        let mut connection = self.begin_query()?;
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let count: u64 = transaction
+            .query_row(
+                "SELECT count(*) FROM revisions WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        if after_sequence > count {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
+        let mut statement = transaction
+            .prepare(
+                "SELECT item,revision,digest,length(payload) FROM revisions \
+                 WHERE owner=?1 ORDER BY revision LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let mut rows = statement
+            .query(params![owner, limit, after_sequence])
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(|_| PipeBrokerFault::Unavailable)? {
+            entries.push(ItemCommittedFeedEntry {
+                sequence: after_sequence + entries.len() as u64 + 1,
+                item: row.get(0).map_err(|_| PipeBrokerFault::Unavailable)?,
+                revision: row.get(1).map_err(|_| PipeBrokerFault::Unavailable)?,
+                digest: row.get(2).map_err(|_| PipeBrokerFault::Unavailable)?,
+                bytes: row.get(3).map_err(|_| PipeBrokerFault::Unavailable)?,
+            });
+        }
+        drop(rows);
+        drop(statement);
+        let next_sequence = after_sequence + entries.len() as u64;
+        transaction
+            .commit()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        Ok(ItemCommittedFeedPage {
+            entries,
+            next_sequence,
+            has_more: next_sequence < count,
+        })
+    }
+}
+
 #[cfg(any(test, feature = "scm-test-failpoints"))]
 fn terminate_ozmafs_test_write_at(point: &str, owner: Option<&str>, item: Option<&str>) {
     const FAILPOINT_ENV: &str = "OZMAOS_TEST_OZMAFS_CRASH_AT";
@@ -12816,8 +13011,10 @@ impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, SqliteFileEntryRead
     }
 }
 
-impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + ItemStoreProvider + Clone + 'static>
-    CanonicalRuntimeBridge for CoreServicesRuntimeBridge<B, F>
+impl<
+        B: PrivateSettingsBackend,
+        F: FileEntryReadProvider + ItemStoreProvider + ItemCommittedFeedProvider + Clone + 'static,
+    > CanonicalRuntimeBridge for CoreServicesRuntimeBridge<B, F>
 {
     type RuntimeContext = AuthorizedWindowsSession;
     type BrokerRequest = (AuthorizedRequestContext<AppSessionContext>, BrokerRequest);
@@ -12890,7 +13087,8 @@ impl<B: PrivateSettingsBackend, F: FileEntryReadProvider + ItemStoreProvider + C
             self.health.clone(),
         )
         .with_file_entry_read_provider(self.file_entries.clone())
-        .with_item_store_provider(self.file_entries.clone());
+        .with_item_store_provider(self.file_entries.clone())
+        .with_item_committed_feed_provider(self.file_entries.clone());
         if let Some(route) = &self.simulated_status {
             services = services.with_status_route(
                 SimulatedWindowsStatusPolicy {
@@ -13095,7 +13293,8 @@ impl PipeRequestFrame {
                     .contains(PRIVATE_SETTINGS_CAPABILITY))
             || (matches!(
                 operation,
-                Operation::OzmaFsEntryLookup
+                Operation::OzmaFsCommittedFeed
+                    | Operation::OzmaFsEntryLookup
                     | Operation::OzmaFsEntryFeed
                     | Operation::OzmaFsEntrySnapshot
             ) && !session

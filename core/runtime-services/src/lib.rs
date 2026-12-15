@@ -23,9 +23,10 @@ pub use file_entry_broker::{
     MAX_FILE_ENTRY_PAGE,
 };
 pub use item_store::{
-    CoreItemStoreHandler, ItemGetRequest, ItemGetResponse, ItemPutOutcome, ItemPutReceipt,
-    ItemPutRequest, ItemStoreProvider, StoredItem, ITEM_GET_CAPABILITY, ITEM_PUT_CAPABILITY,
-    MAX_BROKER_ITEM_BYTES,
+    CoreItemCommittedFeedHandler, CoreItemStoreHandler, ItemCommittedFeedEntry,
+    ItemCommittedFeedPage, ItemCommittedFeedProvider, ItemCommittedFeedRequest, ItemGetRequest,
+    ItemGetResponse, ItemPutOutcome, ItemPutReceipt, ItemPutRequest, ItemStoreProvider, StoredItem,
+    ITEM_GET_CAPABILITY, ITEM_PUT_CAPABILITY, MAX_BROKER_ITEM_BYTES,
 };
 pub use status_broker::{StatusProfileBrokerService, StatusReadPolicy, StatusSnapshot};
 pub use status_profile::{DecodeError, IndicatorFlags};
@@ -162,6 +163,8 @@ pub struct CoreRuntimeServices<P> {
     status: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     file_entries: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     item_store: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
+    item_committed_feed:
+        Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     workload_get: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     workload_submit: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     workload_stop: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
@@ -175,6 +178,7 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
             status: None,
             file_entries: None,
             item_store: None,
+            item_committed_feed: None,
             workload_get: None,
             workload_submit: None,
             workload_stop: None,
@@ -228,6 +232,15 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
     /// Install the optional target-neutral OzmaFS Get/Put item routes.
     pub fn with_item_store_provider<R: ItemStoreProvider + 'static>(mut self, provider: R) -> Self {
         self.item_store = Some(Box::new(CoreItemStoreHandler::new(provider)));
+        self
+    }
+
+    /// Install the owner-scoped committed-content feed route (operation 14).
+    pub fn with_item_committed_feed_provider<R: ItemCommittedFeedProvider + 'static>(
+        mut self,
+        provider: R,
+    ) -> Self {
+        self.item_committed_feed = Some(Box::new(CoreItemCommittedFeedHandler::new(provider)));
         self
     }
 
@@ -317,6 +330,20 @@ impl<P: SettingsProvider> RequestHandler<AuthorizedRequestContext<AppSessionCont
                     return Err(BrokerFault::Denied);
                 }
                 self.item_store
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Unavailable)?
+                    .handle(context, request)
+            }
+            Operation::OzmaFsCommittedFeed => {
+                context.authorize_request(request)?;
+                if !context
+                    .capability_grants()
+                    .iter()
+                    .any(|grant| grant == item_store::ITEM_GET_CAPABILITY)
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                self.item_committed_feed
                     .as_deref_mut()
                     .ok_or(BrokerFault::Unavailable)?
                     .handle(context, request)
@@ -547,6 +574,40 @@ mod tests {
                 session(),
                 &request,
                 [Operation::OzmaFsGet],
+                granted.then(|| ITEM_GET_CAPABILITY.to_owned()),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            services.handle(&make_context(false), &request),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            services.handle(&make_context(true), &request),
+            Err(BrokerFault::Unavailable)
+        );
+    }
+
+    #[test]
+    fn committed_feed_route_is_optional_but_requires_read_grant_first() {
+        let request = request(
+            Operation::OzmaFsCommittedFeed,
+            "item-feed-1",
+            json!({"after_sequence":0,"limit":8}),
+        );
+        let mut services = CoreRuntimeServices::new(
+            MemorySettings::default(),
+            HealthSnapshot {
+                supervisor_generation: 1,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+        );
+        let make_context = |granted: bool| {
+            AuthorizedRequestContext::authorize(
+                session(),
+                &request,
+                [Operation::OzmaFsCommittedFeed],
                 granted.then(|| ITEM_GET_CAPABILITY.to_owned()),
             )
             .unwrap()

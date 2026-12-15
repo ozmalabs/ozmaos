@@ -59,6 +59,91 @@ pub struct StoredItem {
     pub bytes: Vec<u8>,
 }
 
+/// One owner-local committed content revision. Sequence numbers are compacted
+/// per owner so callers cannot infer writes by other owners.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemCommittedFeedEntry {
+    pub sequence: u64,
+    pub item: String,
+    pub revision: u64,
+    pub digest: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemCommittedFeedPage {
+    pub entries: Vec<ItemCommittedFeedEntry>,
+    pub next_sequence: u64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemCommittedFeedRequest {
+    pub after_sequence: u64,
+    pub limit: usize,
+}
+
+/// Separate capability boundary for committed-feed reads. Implementations
+/// must scope `owner` exactly and must not reveal global sequence gaps.
+pub trait ItemCommittedFeedProvider {
+    fn committed_feed(
+        &mut self,
+        owner: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<ItemCommittedFeedPage, BrokerFault>;
+}
+
+pub struct CoreItemCommittedFeedHandler<P> {
+    provider: P,
+}
+
+impl<P: ItemCommittedFeedProvider> CoreItemCommittedFeedHandler<P> {
+    pub fn new(provider: P) -> Self {
+        Self { provider }
+    }
+}
+
+impl<P: ItemCommittedFeedProvider> RequestHandler<AuthorizedRequestContext<AppSessionContext>>
+    for CoreItemCommittedFeedHandler<P>
+{
+    fn handle(
+        &mut self,
+        context: &AuthorizedRequestContext<AppSessionContext>,
+        request: &BrokerRequest,
+    ) -> Result<Value, BrokerFault> {
+        context.authorize_request(request)?;
+        if request.operation != Operation::OzmaFsCommittedFeed {
+            return Err(BrokerFault::Unsupported);
+        }
+        if !context
+            .capability_grants()
+            .iter()
+            .any(|grant| grant == ITEM_GET_CAPABILITY)
+        {
+            return Err(BrokerFault::Denied);
+        }
+        let body: ItemCommittedFeedRequest = serde_json::from_value(request.payload.0.clone())
+            .map_err(|_| BrokerFault::InvalidRequest)?;
+        if !(1..=128).contains(&body.limit) {
+            return Err(BrokerFault::InvalidRequest);
+        }
+        let page = self.provider.committed_feed(
+            &context.session().owner,
+            body.after_sequence,
+            body.limit,
+        )?;
+        let encoded = serde_json::to_vec(&page).map_err(|_| BrokerFault::Unavailable)?;
+        if encoded.len() > MAX_RESPONSE_BYTES {
+            return Err(BrokerFault::ResourceExhausted);
+        }
+        serde_json::from_slice(&encoded).map_err(|_| BrokerFault::Unavailable)
+    }
+}
+
 /// Host-selected owner-scoped storage implementation for OzmaFS items.
 pub trait ItemStoreProvider {
     fn get(
@@ -166,6 +251,36 @@ mod tests {
     use ozmaos_broker_contracts::{StrictJson, PROTOCOL_VERSION};
     use serde_json::json;
     use std::{cell::RefCell, rc::Rc};
+
+    #[derive(Default)]
+    struct FeedCalls(Vec<(String, u64, usize)>);
+
+    struct FeedProvider(Rc<RefCell<FeedCalls>>);
+
+    impl ItemCommittedFeedProvider for FeedProvider {
+        fn committed_feed(
+            &mut self,
+            owner: &str,
+            after_sequence: u64,
+            limit: usize,
+        ) -> Result<ItemCommittedFeedPage, BrokerFault> {
+            self.0
+                .borrow_mut()
+                .0
+                .push((owner.to_owned(), after_sequence, limit));
+            Ok(ItemCommittedFeedPage {
+                entries: vec![ItemCommittedFeedEntry {
+                    sequence: after_sequence + 1,
+                    item: "item-a".into(),
+                    revision: 4,
+                    digest: "d".repeat(64),
+                    bytes: 17,
+                }],
+                next_sequence: after_sequence + 1,
+                has_more: false,
+            })
+        }
+    }
 
     #[derive(Default)]
     struct Calls {
@@ -304,5 +419,46 @@ mod tests {
         );
         assert!(calls.borrow().put.is_empty());
         assert_eq!(calls.borrow().get, 0);
+    }
+
+    #[test]
+    fn committed_feed_uses_session_owner_and_requires_read_grant() {
+        let calls = Rc::new(RefCell::new(FeedCalls::default()));
+        let req = request(
+            Operation::OzmaFsCommittedFeed,
+            "feed-1",
+            json!({"after_sequence":2,"limit":8}),
+        );
+        let make_context = |granted: bool| {
+            AuthorizedRequestContext::authorize(
+                AppSessionContext {
+                    app_instance: "app-a".into(),
+                    session: "session-a".into(),
+                    owner: "owner-a".into(),
+                    artifact_sha256: None,
+                    session_log_limits: None,
+                    settings: None,
+                },
+                &req,
+                [Operation::OzmaFsCommittedFeed],
+                granted.then(|| ITEM_GET_CAPABILITY.to_owned()),
+            )
+            .unwrap()
+        };
+        let mut handler = CoreItemCommittedFeedHandler::new(FeedProvider(calls.clone()));
+        assert_eq!(
+            handler.handle(&make_context(false), &req),
+            Err(BrokerFault::Denied)
+        );
+        assert!(calls.borrow().0.is_empty());
+        assert_eq!(
+            handler.handle(&make_context(true), &req).unwrap(),
+            json!({
+                "entries":[{"sequence":3,"item":"item-a","revision":4,"digest":"d".repeat(64),"bytes":17}],
+                "next_sequence":3,
+                "has_more":false
+            })
+        );
+        assert_eq!(calls.borrow().0, vec![("owner-a".into(), 2, 8)]);
     }
 }
