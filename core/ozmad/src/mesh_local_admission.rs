@@ -2240,7 +2240,7 @@ mod tests {
             .unwrap();
         assert_eq!(launch_handles.pending_handles(), 1);
         control
-            .start(
+            .start_with_launch_registry(
                 &mut service,
                 &mut backend,
                 &authority,
@@ -2251,10 +2251,11 @@ mod tests {
                     generation,
                     launch_secret: Some(launch_secret),
                 },
+                &mut launch_handles,
             )
             .unwrap();
         control
-            .start(
+            .start_with_launch_registry(
                 &mut service,
                 &mut backend,
                 &authority,
@@ -2265,6 +2266,7 @@ mod tests {
                     generation,
                     launch_secret: None,
                 },
+                &mut launch_handles,
             )
             .unwrap();
         assert_eq!(launch_handles.pending_handles(), 1);
@@ -2339,7 +2341,7 @@ mod tests {
             )
             .unwrap();
         let revoked = control
-            .revoke(
+            .revoke_with_launch_registry(
                 &mut service,
                 &mut backend,
                 &dispatch_id,
@@ -2351,13 +2353,13 @@ mod tests {
                     now: fixtures.now,
                     now_ms: 1_800_000_100_001,
                 },
+                &mut launch_handles,
             )
             .unwrap();
         assert!(revoked.observed_stopped);
         assert!(backend.live_owners.is_empty());
         assert_eq!(backend.committed_starts.len(), 1);
         assert_eq!(backend.max_live_owners, 1);
-        assert_eq!(launch_handles.revoke_dispatch(&dispatch_id), Ok(1));
         assert_eq!(launch_handles.pending_handles(), 0);
         assert!(matches!(
             control.record_readiness(
@@ -2381,7 +2383,7 @@ mod tests {
             )
         ));
         let stopped = control
-            .stop(
+            .stop_with_launch_registry(
                 &mut service,
                 &mut backend,
                 &authority,
@@ -2392,6 +2394,7 @@ mod tests {
                     expected_workload_revision: revision,
                     time,
                 },
+                &mut launch_handles,
             )
             .unwrap();
         assert!(stopped.observed_stopped);

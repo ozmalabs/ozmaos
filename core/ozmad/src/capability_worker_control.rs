@@ -40,6 +40,7 @@ use std::path::Path;
 pub enum CapabilityWorkerControlError {
     Dispatch(DispatchStoreError),
     Workload(MeshWorkloadError),
+    Launch(CapabilityLaunchError),
     InvalidIntent,
     DispatchConflict,
     UnknownDispatch,
@@ -68,6 +69,7 @@ impl std::fmt::Display for CapabilityWorkerControlError {
         match self {
             Self::Dispatch(error) => write!(f, "capability dispatch store failed: {error}"),
             Self::Workload(error) => write!(f, "capability workload operation failed: {error}"),
+            Self::Launch(error) => write!(f, "capability worker authority revoke failed: {error}"),
             Self::InvalidIntent => f.write_str("capability workload intent did not match"),
             Self::DispatchConflict => f.write_str("capability dispatch was already committed"),
             Self::UnknownDispatch => f.write_str("capability dispatch was not found"),
@@ -117,6 +119,12 @@ impl From<DispatchStoreError> for CapabilityWorkerControlError {
 impl From<MeshWorkloadError> for CapabilityWorkerControlError {
     fn from(value: MeshWorkloadError) -> Self {
         Self::Workload(value)
+    }
+}
+
+impl From<CapabilityLaunchError> for CapabilityWorkerControlError {
+    fn from(value: CapabilityLaunchError) -> Self {
+        Self::Launch(value)
     }
 }
 
@@ -475,6 +483,34 @@ impl CapabilityWorkerControl {
         })
     }
 
+    /// Start one prepared generation and invalidate its handle/session only
+    /// after a start intent may have reached the backend. Precondition failures
+    /// and exact-replay conflicts must not revoke a live worker.
+    pub fn start_with_launch_registry<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService,
+        backend: &mut B,
+        authority: &VerifiedWorkloadAuthority<'_>,
+        request: CapabilityStartRequest,
+        launch_registry: &mut CapabilityLaunchRegistry,
+    ) -> Result<CapabilityStartReply, CapabilityWorkerControlError> {
+        let dispatch_id = request.dispatch_id.clone();
+        let generation = request.generation;
+        let result = self.start(service, backend, authority, request);
+        if result.is_err() && generation != 0 {
+            let intent_may_have_reached_backend = matches!(
+                self.dispatches
+                    .lifecycle(&dispatch_id)
+                    .map(|value| value.phase),
+                Some(DispatchPhase::StartIntent { .. } | DispatchPhase::Uncertain { .. })
+            );
+            if intent_may_have_reached_backend {
+                launch_registry.fence_generation(&dispatch_id, generation)?;
+            }
+        }
+        result
+    }
+
     /// Record readiness supplied by an authenticated worker/provider channel.
     /// This method validates identity and generation binding in the journal;
     /// it does not authenticate the evidence source itself.
@@ -499,6 +535,39 @@ impl CapabilityWorkerControl {
         dispatch_id: &str,
         request: MeshWorkloadStop,
     ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
+        self.stop_inner(service, backend, authority, dispatch_id, request, None)
+    }
+
+    /// Stop after durably recording intent, then revoke all pending launch
+    /// handles and active worker sessions before any workload fence effect.
+    pub fn stop_with_launch_registry<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService,
+        backend: &mut B,
+        authority: &VerifiedWorkloadAuthority<'_>,
+        dispatch_id: &str,
+        request: MeshWorkloadStop,
+        launch_registry: &mut CapabilityLaunchRegistry,
+    ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
+        self.stop_inner(
+            service,
+            backend,
+            authority,
+            dispatch_id,
+            request,
+            Some(launch_registry),
+        )
+    }
+
+    fn stop_inner<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService,
+        backend: &mut B,
+        authority: &VerifiedWorkloadAuthority<'_>,
+        dispatch_id: &str,
+        request: MeshWorkloadStop,
+        mut launch_registry: Option<&mut CapabilityLaunchRegistry>,
+    ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
         validate_request_id(&request.request_id)?;
         let record = self
             .dispatches
@@ -515,6 +584,7 @@ impl CapabilityWorkerControl {
                 .map(|value| value.phase),
             Some(DispatchPhase::Stopped { .. } | DispatchPhase::Revoked { .. })
         ) {
+            revoke_worker_authority(&mut launch_registry, dispatch_id)?;
             return terminal_stop_reply(service, &record.ozma_workload_id);
         }
         let lifecycle_phase = self
@@ -556,6 +626,7 @@ impl CapabilityWorkerControl {
             self.dispatches
                 .record_stop_intent(&format!("{request_id}.dispatch-stop"), dispatch_id)?;
         }
+        revoke_worker_authority(&mut launch_registry, dispatch_id)?;
         let intent =
             service.prepare_stop_intent(authority.credential, authority.trusted, request)?;
         self.complete_authorized_stop(
@@ -577,6 +648,36 @@ impl CapabilityWorkerControl {
         dispatch_id: &str,
         request: MeshRevokedWorkloadStop,
     ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
+        self.revoke_inner(service, backend, dispatch_id, request, None)
+    }
+
+    /// Revoke launch handles and worker sessions after persisting the dispatch
+    /// revocation intent and before any resource fence or stop effect.
+    pub fn revoke_with_launch_registry<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService,
+        backend: &mut B,
+        dispatch_id: &str,
+        request: MeshRevokedWorkloadStop,
+        launch_registry: &mut CapabilityLaunchRegistry,
+    ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
+        self.revoke_inner(
+            service,
+            backend,
+            dispatch_id,
+            request,
+            Some(launch_registry),
+        )
+    }
+
+    fn revoke_inner<B: LocalLeaseBackend>(
+        &mut self,
+        service: &mut MeshWorkloadService,
+        backend: &mut B,
+        dispatch_id: &str,
+        request: MeshRevokedWorkloadStop,
+        mut launch_registry: Option<&mut CapabilityLaunchRegistry>,
+    ) -> Result<MeshWorkloadStopReply, CapabilityWorkerControlError> {
         validate_request_id(&request.request_id)?;
         let record = self
             .dispatches
@@ -593,12 +694,14 @@ impl CapabilityWorkerControl {
                 .map(|value| value.phase),
             Some(DispatchPhase::Revoked { .. })
         ) {
+            revoke_worker_authority(&mut launch_registry, dispatch_id)?;
             return terminal_stop_reply(service, &record.ozma_workload_id);
         }
 
         service.preflight_revoked_stop_intent(&request)?;
         self.dispatches
             .record_revocation_intent(&format!("{request_id}.dispatch-revoke"), dispatch_id)?;
+        revoke_worker_authority(&mut launch_registry, dispatch_id)?;
         let identity = request.identity.clone();
         let now = request.now;
         let now_ms = request.now_ms;
@@ -782,6 +885,16 @@ struct RevokedStopCompletion<'a> {
     dispatch_id: &'a str,
     request_id: &'a str,
     intent: MeshWorkloadStopIntent,
+}
+
+fn revoke_worker_authority(
+    registry: &mut Option<&mut CapabilityLaunchRegistry>,
+    dispatch_id: &str,
+) -> Result<(), CapabilityWorkerControlError> {
+    if let Some(registry) = registry.as_deref_mut() {
+        registry.revoke_dispatch(dispatch_id)?;
+    }
+    Ok(())
 }
 
 fn terminal_stop_reply(

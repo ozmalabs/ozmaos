@@ -323,8 +323,8 @@ conditions before either is frozen:
   canonical object naming. Align the prose `context.provider_grant` spelling
   with the draft JSON `providerGrant` before publishing a wire schema. An
   effect requires both controller scope and provider grant.
-- Keep four lease identities distinct in the dispatch record: SDK service
-  lease, Ozma resource reservation, worker-delivered lease authority, and the
+- Keep three lease identities and one fencing epoch distinct in the dispatch
+  record: SDK service lease, Ozma resource reservation, worker-delivered lease authority, and the
   Ozma fencing epoch. `ResourceLease`, `FenceCommand`, and
   `FenceAcknowledgement` are reusable OzmaOS persistence/fencing records;
   they are not replacements for SDK lease records. The development
@@ -4188,3 +4188,20 @@ now signals readiness immediately after successful pipe creation and waits for
 each pipe instance; its focused GNU/Wine run passed ten consecutive times.
 The fresh native rerun in `49420081591` passed SCM and report validation. This
 adds native development evidence but does not close 2C or change qualification.
+
+### O1 worker authority invalidation helper (2026-12-15)
+
+`CapabilityWorkerControl` now has registry-aware start, stop, and revoke
+helpers, and the shared fake-backend P2 fixture exercises those paths. A failed
+start invalidates the generation handle/session only when the durable lifecycle
+phase shows a start intent or uncertainty; precondition failures and rejected
+exact retries preserve an existing worker session. Stop and revoke persist
+their dispatch intent before invalidating pending handles and active sessions,
+then proceed to Ozma workload fencing/stopping. Any O1 handler must use the
+registry-aware composition; the plain in-process methods remain available to
+non-provider callers. This is not an authenticated provider endpoint or joined
+P2 result. Same-owner readmission, controller adapter execution, provider grant
+resolution, and the complete interrupted-reply/restart lifecycle remain open.
+OzmaOS reuses `ResourceLease`, `FenceCommand`, and `FenceAcknowledgement`, but
+has no generic exclusive lease handoff record; require old-owner fencing and a
+drain acknowledgement before delivering replacement authority.
