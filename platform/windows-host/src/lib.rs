@@ -4643,6 +4643,89 @@ mod sqlite_private_settings_tests {
     }
 
     #[test]
+    fn windows_file_entry_move_matches_shared_vector_after_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/file-entry-move-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let other_owner = vector["scope"]["other_owner"].as_str().unwrap();
+        let decode = |hex: &str| {
+            hex.as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let directory = TestDirectory::new();
+        let database = directory.path().join("move-vector.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        for seed in vector["seeds"].as_array().unwrap() {
+            provider
+                .seed_file_entry(
+                    seed["owner"].as_str().unwrap(),
+                    seed["path"].as_str().unwrap(),
+                    seed["item"].as_str().unwrap(),
+                    &decode(seed["payload_hex"].as_str().unwrap()),
+                )
+                .unwrap();
+        }
+        for operation in vector["operations"].as_array().unwrap() {
+            assert_eq!(operation["kind"], "move");
+            let result = provider.move_file_entry(
+                operation["owner"].as_str().unwrap(),
+                operation["from"].as_str().unwrap(),
+                operation["to"].as_str().unwrap(),
+                operation["replace"].as_bool().unwrap(),
+            );
+            match operation["result"].as_str().unwrap() {
+                "conflict" => assert_eq!(result, Err(PipeBrokerFault::Conflict)),
+                "not_found" => assert_eq!(result, Err(PipeBrokerFault::NotFound)),
+                "no_op" | "replaced" => {
+                    assert_eq!(result.unwrap().path, operation["to"].as_str().unwrap())
+                }
+                unknown => panic!("unknown move vector outcome {unknown}"),
+            }
+        }
+        drop(provider);
+
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let project_entries = |entries: &[FileEntry]| {
+            serde_json::Value::Array(
+                entries
+                    .iter()
+                    .map(|entry| serde_json::json!({"path": entry.path, "item": entry.item}))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            project_entries(&provider.snapshot(owner, None, 8).unwrap().entries),
+            vector["expected"]["alice_entries"]
+        );
+        assert_eq!(
+            project_entries(&provider.snapshot(other_owner, None, 8).unwrap().entries),
+            vector["expected"]["bob_entries"]
+        );
+        let changes = provider.feed(owner, None, 8).unwrap();
+        let projected_changes = serde_json::Value::Array(
+            changes
+                .entries
+                .iter()
+                .map(|entry| {
+                    serde_json::json!({
+                        "kind": serde_json::to_value(entry.kind).unwrap(),
+                        "old_path": entry.old_path,
+                        "path": entry.path,
+                        "item": entry.item,
+                        "replaced": entry.replaced_entry_id.is_some()
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(projected_changes, vector["expected"]["alice_changes"]);
+    }
+
+    #[test]
     fn interrupted_item_put_rolls_back_revision_head_and_receipt_after_reopen() {
         let directory = TestDirectory::new();
         let database = directory.path().join("interrupted-put.sqlite");

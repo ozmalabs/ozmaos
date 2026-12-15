@@ -3213,6 +3213,141 @@ mod tests {
     }
 
     #[test]
+    fn file_entry_move_matches_shared_vector_across_rust_stores_and_reopen() {
+        let vector: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/test-vectors/file-entry-move-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(vector["vector_version"], 1);
+        let owner = vector["scope"]["owner"].as_str().unwrap();
+        let other_owner = vector["scope"]["other_owner"].as_str().unwrap();
+        let decode = |hex: &str| {
+            hex.as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let base = path("file-entry-move-vector");
+        private_dir(&base);
+        let sqlite_path = base.join("items.sqlite");
+        let local_path = base.join("local");
+        let mut sqlite = SqliteItemStore::open(&sqlite_path).unwrap();
+        let mut local = crate::ozmafs::LocalItemStore::open(&local_path).unwrap();
+        for seed in vector["seeds"].as_array().unwrap() {
+            let seed_owner = seed["owner"].as_str().unwrap();
+            let item = seed["item"].as_str().unwrap();
+            let payload = decode(seed["payload_hex"].as_str().unwrap());
+            let request_id = format!("move-seed-{seed_owner}-{item}");
+            sqlite
+                .put(seed_owner, item, &request_id, 0, &payload)
+                .unwrap();
+            local
+                .put(seed_owner, item, &request_id, 0, &payload)
+                .unwrap();
+            sqlite
+                .create_file_entry(seed_owner, seed["path"].as_str().unwrap(), item, false)
+                .unwrap();
+            local
+                .create_file_entry(seed_owner, seed["path"].as_str().unwrap(), item, false)
+                .unwrap();
+        }
+        for operation in vector["operations"].as_array().unwrap() {
+            assert_eq!(operation["kind"], "move");
+            let operation_owner = operation["owner"].as_str().unwrap();
+            let from = operation["from"].as_str().unwrap();
+            let to = operation["to"].as_str().unwrap();
+            let replace = operation["replace"].as_bool().unwrap();
+            let local_result = local.move_file_entry(operation_owner, from, to, replace);
+            let sqlite_result = sqlite.move_file_entry(operation_owner, from, to, replace);
+            match operation["result"].as_str().unwrap() {
+                "conflict" => {
+                    assert!(matches!(local_result, Err(StoreError::EntryPathExists)));
+                    assert!(matches!(sqlite_result, Err(StoreError::EntryPathExists)));
+                }
+                "not_found" => {
+                    assert!(matches!(local_result, Err(StoreError::EntryNotFound)));
+                    assert!(matches!(sqlite_result, Err(StoreError::EntryNotFound)));
+                }
+                "no_op" | "replaced" => {
+                    assert_eq!(local_result.unwrap().path, to);
+                    assert_eq!(sqlite_result.unwrap().path, to);
+                }
+                unknown => panic!("unknown move vector outcome {unknown}"),
+            }
+        }
+        let project_entries = |entries: &[FileEntry]| {
+            serde_json::Value::Array(
+                entries
+                    .iter()
+                    .map(|entry| serde_json::json!({"path":entry.path,"item":entry.item}))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let project_changes = |entries: &[FileEntryChange]| {
+            serde_json::Value::Array(
+                entries
+                    .iter()
+                    .map(|entry| {
+                        serde_json::json!({
+                            "kind":serde_json::to_value(entry.kind).unwrap(),
+                            "old_path":entry.old_path,
+                            "path":entry.path,
+                            "item":entry.item,
+                            "replaced":entry.replaced_entry_id.is_some()
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for entries in [
+            sqlite.file_entry_snapshot(owner, None, 8).unwrap().entries,
+            local.file_entry_snapshot(owner, None, 8).unwrap().entries,
+        ] {
+            assert_eq!(
+                project_entries(&entries),
+                vector["expected"]["alice_entries"]
+            );
+        }
+        for entries in [
+            sqlite
+                .file_entry_snapshot(other_owner, None, 8)
+                .unwrap()
+                .entries,
+            local
+                .file_entry_snapshot(other_owner, None, 8)
+                .unwrap()
+                .entries,
+        ] {
+            assert_eq!(project_entries(&entries), vector["expected"]["bob_entries"]);
+        }
+        let sqlite_changes = sqlite.file_entry_feed(owner, None, 8).unwrap();
+        let local_changes = local.file_entry_feed(owner, None, 8).unwrap();
+        assert_eq!(
+            project_changes(&sqlite_changes.entries),
+            vector["expected"]["alice_changes"]
+        );
+        assert_eq!(
+            project_changes(&local_changes.entries),
+            vector["expected"]["alice_changes"]
+        );
+        drop(sqlite);
+        drop(local);
+        let mut sqlite = SqliteItemStore::open(&sqlite_path).unwrap();
+        let local = crate::ozmafs::LocalItemStore::open(&local_path).unwrap();
+        assert_eq!(
+            project_entries(&sqlite.file_entry_snapshot(owner, None, 8).unwrap().entries),
+            vector["expected"]["alice_entries"]
+        );
+        assert_eq!(
+            project_entries(&local.file_entry_snapshot(owner, None, 8).unwrap().entries),
+            vector["expected"]["alice_entries"]
+        );
+        drop(sqlite);
+        drop(local);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn sqlite_file_entry_change_capacity_matches_shared_vector_without_partial_state() {
         let vector: serde_json::Value = serde_json::from_str(include_str!(
             "../../../docs/test-vectors/file-entry-change-capacity-v1.json"

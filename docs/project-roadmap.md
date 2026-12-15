@@ -4274,8 +4274,11 @@ the corresponding `Moved` or `Replaced` feed record, and leaves the signed
 Windows ABI unchanged. Focused tests check same-path no-op, replace=false
 conflict, owner isolation, stale cursor invalidation, feed/snapshot
 consistency, and interruption after entry mutation followed by reopen rollback
-and replacement retry. They pass under Wine and Windows GNU test compilation
-passes. This is API/provider-level development
+and replacement retry. The checked-in
+[`file-entry-move-v1.json`](test-vectors/file-entry-move-v1.json) is consumed
+by both Core stores and the Windows SQLite provider for shared observable
+outcomes. These selectors pass locally, including under Wine, and Windows GNU
+test compilation passes. This is API/provider-level development
 evidence; the signed SCM route has no move operation, native hosted validation
 is pending, and physical power-loss durability and the full 2C provider matrix
 remain open.

@@ -1,0 +1,75 @@
+{
+  "vector_id": "ozmaos-file-entry-move-v1",
+  "vector_version": 1,
+  "scope": {
+    "owner": "alice",
+    "other_owner": "bob"
+  },
+  "seeds": [
+    {
+      "owner": "alice",
+      "path": "/source",
+      "item": "source",
+      "payload_hex": "736f75726365"
+    },
+    {
+      "owner": "alice",
+      "path": "/destination",
+      "item": "destination",
+      "payload_hex": "64657374696e6174696f6e"
+    },
+    {
+      "owner": "bob",
+      "path": "/destination",
+      "item": "foreign",
+      "payload_hex": "666f726569676e"
+    }
+  ],
+  "operations": [
+    {
+      "kind": "move",
+      "owner": "alice",
+      "from": "/source",
+      "to": "/destination",
+      "replace": false,
+      "result": "conflict"
+    },
+    {
+      "kind": "move",
+      "owner": "bob",
+      "from": "/source",
+      "to": "/destination",
+      "replace": true,
+      "result": "not_found"
+    },
+    {
+      "kind": "move",
+      "owner": "alice",
+      "from": "/source",
+      "to": "/source",
+      "replace": true,
+      "result": "no_op"
+    },
+    {
+      "kind": "move",
+      "owner": "alice",
+      "from": "/source",
+      "to": "/destination",
+      "replace": true,
+      "result": "replaced"
+    }
+  ],
+  "expected": {
+    "alice_entries": [
+      {"path": "/destination", "item": "source"}
+    ],
+    "bob_entries": [
+      {"path": "/destination", "item": "foreign"}
+    ],
+    "alice_changes": [
+      {"kind": "created", "old_path": null, "path": "/source", "item": "source", "replaced": false},
+      {"kind": "created", "old_path": null, "path": "/destination", "item": "destination", "replaced": false},
+      {"kind": "replaced", "old_path": "/source", "path": "/destination", "item": "source", "replaced": true}
+    ]
+  }
+}

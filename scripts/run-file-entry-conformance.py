@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run focused file-entry graph checks against both local Rust providers.
+"""Run focused file-entry graph checks against local Rust providers.
 
 This validates provider behavior in development tests. It does not expose the
 file-entry API through the broker or qualify a host filesystem adapter.
@@ -66,6 +66,13 @@ def main() -> int:
             [
                 "cargo", "test", "-p", "ozmad", "--features", "sqlite-provider",
                 "--lib", "sqlite_file_entries_are_owner_scoped_revision_linked_and_replace_by_identity",
+            ],
+        ),
+        run(
+            "Shared move/replacement vector across LocalItemStore and SqliteItemStore",
+            [
+                "cargo", "test", "-p", "ozmad", "--features", "sqlite-provider",
+                "--lib", "file_entry_move_matches_shared_vector_across_rust_stores_and_reopen",
             ],
         ),
     ]
