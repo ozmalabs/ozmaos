@@ -183,6 +183,47 @@ with the cgroup lifecycle observations above. Qualification remains `none`.
 
 The socketpair test and synthetic authorizer exercise transport framing and
 handler composition only. They do not provide a production listener, trusted
-controller identity, provider-grant verification, durable outer O1 receipt
-composition, Kiro's controller adapter, or joined P2 acceptance. Keep
-qualification `none` and these gates open.
+controller identity, provider-grant verification, Kiro's controller adapter,
+or joined P2 acceptance. Keep qualification `none` and these gates open.
+
+### O1 receipt replay QEMU increment (2026-12-16)
+
+The QEMU-only P2 path now wraps `CapabilityLifecycleHandler` with the
+Unix-only `O1EndpointReceiptJournal` while retaining the canonical
+`capability_control_protocol::serve_one_with_timeout` transport. The handler
+wrapper is reached only after the server has validated and authorized the
+request. It hashes the complete serialized typed request envelope under a
+fixed synthetic scope, persists Pending before calling the lifecycle handler,
+and persists the complete serialized `CapabilityControlResponse` before the
+server sends it. This request digest covers the normalized typed envelope; it
+does not retain the original JSON frame bytes.
+
+The guest rejects an unauthorized request before creating a receipt, exposes
+a preseeded Pending receipt as `Uncertain` without invoking Start, and returns
+`Conflict` for a changed typed operation under the same scope and request ID.
+It then executes Start once, drops the client reply, closes and reopens the
+receipt journal, and retries the exact same Start request ID. The retry returns
+the exact saved response bytes; the report separately records one outer O1
+receipt replay, one inner workload start effect, and one maximum live owner.
+This O1 response replay is separate from the worker readiness receipt replay
+recorded by the lifecycle fixture.
+
+One targeted run passed:
+`OZMA_QEMU_BOOT_SECONDS=90 scripts/qemu-cgroup-v2-smoke.sh --p2 /tmp/ozmaos-3b-explicit-algorithm-policy-20261215/inputs/provisional-vmlinuz /tmp/ozmaos-p2-o1-receipts-20261216`.
+The closed report
+`/tmp/ozmaos-p2-o1-receipts-20261216/boot-report.json` has SHA-256
+`665d5b8bc004d1cf7047b65dd4a1f686b604387241ff5a7458714ff848e57271`; its
+guest log SHA-256 is
+`4bfca2d8274c39ef1f42b3957aca849992c19b4422d433cada480aaac480053e`. The
+provisional kernel SHA-256 remains
+`83c9ad01c3198d234cdf451e416bb10f969c369b04855be1b5bcf9133b0c13cd`, the
+shared fixture digest is
+`e9af0784cba805531ccea53c3698aeec421bf5f740bcbc8d76edcc8903033b69`, and
+qualification is `none`.
+
+Six receipt-journal tests, both P2 shared-fixture lifecycle selectors, the
+QEMU-feature build, and ten closed-report validator tests pass locally. The
+scope bytes and peer allowlist are synthetic development inputs. This does not
+install a production O1 endpoint, prove provider-grant authentication, run
+Kiro's controller adapter, resolve Pending work automatically, or establish
+same-owner adoption after an Ozmad restart; joined P2 remains open.

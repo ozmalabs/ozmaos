@@ -64,9 +64,25 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
                 "cgroup_populated_after_cleanup": False,
                 "cgroup_removed_after_cleanup": True,
                 "o1_transport": {
-                    "transport": "UnixStream::pair + serve_one_with_timeout",
+                    "transport": "UnixStream::pair + QEMU-only receipt-aware serve path",
                     "authorization": "peer-bound synthetic fixture allowlist",
-                    "operations": ["start", "start-retry", "observe", "stop", "cancel"],
+                    "operations": ["start", "observe", "stop", "cancel"],
+                    "qualification": "none",
+                },
+                "o1_receipts": {
+                    "scope": "opaque synthetic test bytes",
+                    "pending_before_handler": True,
+                    "unauthorized_request_persisted": False,
+                    "reopened_pending": "unresolved",
+                    "changed_typed_request": "conflict",
+                    "start_reply_dropped": True,
+                    "journal_reopened_before_exact_retry": True,
+                    "outer_response": "exact_serialized_replay",
+                    "outer_request_receipt_replays": 1,
+                    "inner_workload_start_effects": 1,
+                    "max_live_owners": 1,
+                    "automatic_pending_reexecution": False,
+                    "production_endpoint": False,
                     "qualification": "none",
                 },
                 "qualification": "none",
@@ -114,7 +130,7 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
     def test_rejects_missing_o1_transport_marker(self):
         value = copy.deepcopy(self.value)
         value["guest_markers"].remove(
-            "p2-cgroup-o1-transport=unix-pair,serve-one,peer-bound-synthetic,allowlist=start,start-retry,observe,stop,cancel"
+            "p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=start,observe,stop,cancel"
         )
         with self.assertRaisesRegex(ValueError, "marker set"):
             validate(value, self.report_path)
@@ -123,6 +139,20 @@ class QemuCgroupV2ReportTests(unittest.TestCase):
         value = copy.deepcopy(self.value)
         value["capability_p2"]["o1_transport"]["transport"] = "direct handler call"
         with self.assertRaisesRegex(ValueError, "lifecycle/containment"):
+            validate(value, self.report_path)
+
+    def test_rejects_o1_receipt_replay_without_one_inner_effect(self):
+        value = copy.deepcopy(self.value)
+        value["capability_p2"]["o1_receipts"]["inner_workload_start_effects"] = 2
+        with self.assertRaisesRegex(ValueError, "lifecycle/containment"):
+            validate(value, self.report_path)
+
+    def test_rejects_o1_receipt_claim_without_marker(self):
+        value = copy.deepcopy(self.value)
+        value["guest_markers"].remove(
+            "p2-cgroup-o1-receipts=auth-before-receipt,pending-durable,reopen-unresolved,changed-typed-request-conflict,reply-dropped,reopened-exact-response-replay,outer-receipt-replays=1,inner-workload-start-effects=1,owners=1"
+        )
+        with self.assertRaisesRegex(ValueError, "marker set"):
             validate(value, self.report_path)
 
 

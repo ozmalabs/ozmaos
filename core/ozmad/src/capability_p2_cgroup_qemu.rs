@@ -12,6 +12,9 @@ use crate::capability_control_protocol::{
     CapabilityControlResponse, CapabilityDispatchTarget, CAPABILITY_CONTROL_SCHEMA_VERSION,
     MAX_CAPABILITY_CONTROL_FRAME_BYTES,
 };
+use crate::capability_control_receipts::{
+    O1EndpointReceiptJournal, O1ReceiptBegin, O1ReceiptError,
+};
 use crate::capability_dispatch::{
     QualifiedRef, ReadinessEvidence, ReadinessOutcome, SdkLeaseScopeKind, SdkServiceDispatchLease,
 };
@@ -63,6 +66,7 @@ const START_SCOPE: &str = "mesh.lease.start";
 const STOP_SCOPE: &str = "mesh.lease.stop";
 const UID_START: u32 = 50_000;
 const UID_END: u32 = 50_100;
+const SYNTHETIC_O1_RECEIPT_SCOPE: &[u8] = b"test-only synthetic controller session scope";
 
 #[derive(Default)]
 struct Anchor(BTreeMap<[u8; 32], (u64, [u8; 32])>);
@@ -633,7 +637,7 @@ fn fixture_request(fixture: &serde_json::Value, step: &str) -> String {
 
 struct FixtureO1Authorizer {
     expected_peer: PeerCredentials,
-    allowed: BTreeMap<String, CapabilityControlOperation>,
+    allowed: BTreeMap<String, Vec<CapabilityControlOperation>>,
     dispatch_id: String,
     generation: u64,
     credential: SignedMembershipCredential,
@@ -659,7 +663,10 @@ impl CapabilityControlAuthorizer for FixtureO1Authorizer {
     ) -> Result<Self::Context, BrokerFault> {
         if peer != self.expected_peer
             || request.payload.dispatch_id != self.dispatch_id
-            || self.allowed.get(&request.request_id) != Some(&request.operation)
+            || !self
+                .allowed
+                .get(&request.request_id)
+                .is_some_and(|operations| operations.contains(&request.operation))
         {
             return Err(BrokerFault::Denied);
         }
@@ -677,8 +684,9 @@ impl CapabilityControlAuthorizer for FixtureO1Authorizer {
 
 fn fixture_o1_allowlist(
     fixture: &serde_json::Value,
-) -> BTreeMap<String, CapabilityControlOperation> {
-    [
+) -> BTreeMap<String, Vec<CapabilityControlOperation>> {
+    let mut allowed = BTreeMap::<String, Vec<CapabilityControlOperation>>::new();
+    for (request_id, operation) in [
         (
             fixture_request(fixture, "start"),
             CapabilityControlOperation::Start,
@@ -699,8 +707,38 @@ fn fixture_o1_allowlist(
             "p2-qemu-cancel-after-stop".into(),
             CapabilityControlOperation::Cancel,
         ),
-    ]
-    .into()
+        (
+            "p2-qemu-o1-receipt-conflict".into(),
+            CapabilityControlOperation::Observe,
+        ),
+        (
+            "p2-qemu-o1-receipt-conflict".into(),
+            CapabilityControlOperation::Start,
+        ),
+        (
+            "p2-qemu-o1-pending".into(),
+            CapabilityControlOperation::Start,
+        ),
+    ] {
+        allowed.entry(request_id).or_default().push(operation);
+    }
+    allowed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum O1ReceiptDisposition {
+    Executed,
+    Replayed,
+    Conflict,
+    Unresolved,
+    Rejected,
+}
+
+struct O1TransportOutcome {
+    disposition: O1ReceiptDisposition,
+    response: Option<CapabilityControlResponse>,
+    receipt_response_bytes: Option<Vec<u8>>,
+    received_response_bytes: Option<Vec<u8>>,
 }
 
 fn invoke_o1_transport<B: LocalLeaseBackend>(
@@ -708,7 +746,8 @@ fn invoke_o1_transport<B: LocalLeaseBackend>(
     service: &mut MeshWorkloadService,
     backend: &mut B,
     launches: &Arc<Mutex<CapabilityLaunchRegistry>>,
-    allowed: &BTreeMap<String, CapabilityControlOperation>,
+    allowed: &BTreeMap<String, Vec<CapabilityControlOperation>>,
+    receipt_path: &Path,
     operation: CapabilityControlOperation,
     dispatch_id: &str,
     request_id: &str,
@@ -716,7 +755,8 @@ fn invoke_o1_transport<B: LocalLeaseBackend>(
     credential: SignedMembershipCredential,
     trusted: TrustedMeshLeaseContext,
     time: LocalAdmissionTime,
-) -> io::Result<serde_json::Value> {
+    drop_reply: bool,
+) -> io::Result<O1TransportOutcome> {
     let request = CapabilityControlRequest {
         schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
         request_id: request_id.to_owned(),
@@ -754,31 +794,215 @@ fn invoke_o1_transport<B: LocalLeaseBackend>(
         deadline,
         MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
     )?;
+    let mut receipt_journal = O1EndpointReceiptJournal::open(receipt_path)
+        .map_err(|error| io::Error::other(format!("open O1 receipt journal: {error}")))?;
     let mut registry = launches.lock().map_err(|_| invalid("launch lock"))?;
     let mut handler = CapabilityLifecycleHandler::new(control, service, backend, &mut registry);
+    let mut receipt_handler = O1ReceiptHandler::new(
+        &mut handler,
+        &mut receipt_journal,
+        SYNTHETIC_O1_RECEIPT_SCOPE,
+    );
     capability_control_protocol::serve_one_with_timeout(
         &mut server,
         Duration::from_secs(5),
         &mut authorizer,
-        &mut handler,
+        &mut receipt_handler,
     )?;
+    let disposition = receipt_handler.disposition;
+    let receipt_response_bytes = receipt_handler.response_bytes.take();
+    drop(receipt_handler);
     drop(handler);
     drop(registry);
-    let response: CapabilityControlResponse = crate::broker::read_json_frame_until(
+    drop(receipt_journal);
+    if drop_reply {
+        return Ok(O1TransportOutcome {
+            disposition,
+            response: None,
+            receipt_response_bytes,
+            received_response_bytes: None,
+        });
+    }
+    let received_response_bytes = read_o1_frame_bytes_until(
         &mut client,
         deadline,
         MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4,
     )?;
+    let response: CapabilityControlResponse = serde_json::from_slice(&received_response_bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid O1 response"))?;
     response.validate_for(&request).map_err(|fault| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("invalid O1 response: {fault:?}"),
         )
     })?;
-    match response.result {
-        Ok(value) => Ok(value.0),
+    Ok(O1TransportOutcome {
+        disposition,
+        response: Some(response),
+        receipt_response_bytes,
+        received_response_bytes: Some(received_response_bytes),
+    })
+}
+
+struct O1ReceiptHandler<'a, H> {
+    inner: &'a mut H,
+    journal: &'a mut O1EndpointReceiptJournal,
+    trusted_scope: &'a [u8],
+    disposition: O1ReceiptDisposition,
+    response_bytes: Option<Vec<u8>>,
+}
+
+impl<'a, H> O1ReceiptHandler<'a, H> {
+    fn new(
+        inner: &'a mut H,
+        journal: &'a mut O1EndpointReceiptJournal,
+        trusted_scope: &'a [u8],
+    ) -> Self {
+        Self {
+            inner,
+            journal,
+            trusted_scope,
+            disposition: O1ReceiptDisposition::Rejected,
+            response_bytes: None,
+        }
+    }
+}
+
+impl<C, H> crate::capability_control_protocol::CapabilityControlHandler<C>
+    for O1ReceiptHandler<'_, H>
+where
+    H: crate::capability_control_protocol::CapabilityControlHandler<C>,
+{
+    fn handle(
+        &mut self,
+        context: &C,
+        request: &CapabilityControlRequest,
+    ) -> Result<crate::broker::StrictJson, BrokerFault> {
+        // `serve_one_with_timeout` has already validated and authorized this
+        // exact request before dispatching to the wrapper. The complete typed
+        // envelope, not an SDK identity field subset, is the digest input.
+        let request_bytes = serde_json::to_vec(request).map_err(|_| BrokerFault::InvalidRequest)?;
+        let begin = self
+            .journal
+            .begin(self.trusted_scope, &request.request_id, &request_bytes);
+        match begin {
+            Ok(O1ReceiptBegin::Execute(token)) => {
+                let result = self.inner.handle(context, request);
+                let response = CapabilityControlResponse {
+                    schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+                    request_id: request.request_id.clone(),
+                    result: result.clone(),
+                };
+                let response_bytes = serialize_o1_response(&response)
+                    .map_err(|_| BrokerFault::BackendUnavailable)?;
+                match self.journal.complete(&token, &response_bytes) {
+                    Ok(()) => {
+                        self.disposition = O1ReceiptDisposition::Executed;
+                        self.response_bytes = Some(response_bytes);
+                        result
+                    }
+                    Err(_) => {
+                        self.disposition = O1ReceiptDisposition::Unresolved;
+                        Err(BrokerFault::Uncertain)
+                    }
+                }
+            }
+            Ok(O1ReceiptBegin::Replay(response_bytes)) => {
+                let response: CapabilityControlResponse =
+                    serde_json::from_slice(&response_bytes)
+                        .map_err(|_| BrokerFault::BackendUnavailable)?;
+                response
+                    .validate_for(request)
+                    .map_err(|_| BrokerFault::BackendUnavailable)?;
+                self.disposition = O1ReceiptDisposition::Replayed;
+                self.response_bytes = Some(response_bytes);
+                response.result
+            }
+            Ok(O1ReceiptBegin::Unresolved(_)) => {
+                self.disposition = O1ReceiptDisposition::Unresolved;
+                Err(BrokerFault::Uncertain)
+            }
+            Ok(O1ReceiptBegin::Conflict) => {
+                self.disposition = O1ReceiptDisposition::Conflict;
+                Err(BrokerFault::Conflict)
+            }
+            Err(error) => {
+                self.disposition = O1ReceiptDisposition::Unresolved;
+                Err(match error {
+                    O1ReceiptError::Full => BrokerFault::ResourceExhausted,
+                    O1ReceiptError::InvalidInput => BrokerFault::InvalidRequest,
+                    _ => BrokerFault::Uncertain,
+                })
+            }
+        }
+    }
+}
+
+fn serialize_o1_response(response: &CapabilityControlResponse) -> io::Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(response)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "serialize O1 response"))?;
+    if bytes.is_empty() || bytes.len() > MAX_CAPABILITY_CONTROL_FRAME_BYTES - 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "O1 response exceeds frame limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn o1_success(outcome: &O1TransportOutcome) -> io::Result<serde_json::Value> {
+    let response = outcome
+        .response
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "O1 reply was dropped"))?;
+    match &response.result {
+        Ok(value) => Ok(value.0.clone()),
         Err(fault) => Err(io::Error::other(format!("O1 handler fault: {fault:?}"))),
     }
+}
+
+fn read_o1_frame_bytes_until(
+    stream: &mut UnixStream,
+    deadline: Instant,
+    max_bytes: usize,
+) -> io::Result<Vec<u8>> {
+    let mut prefix = [0_u8; 4];
+    read_o1_bytes_until(stream, &mut prefix, deadline)?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    if length == 0 || length > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "O1 response frame size is outside limits",
+        ));
+    }
+    let mut bytes = vec![0; length];
+    read_o1_bytes_until(stream, &mut bytes, deadline)?;
+    Ok(bytes)
+}
+
+fn read_o1_bytes_until(
+    stream: &mut UnixStream,
+    bytes: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "O1 frame deadline exceeded",
+            ));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(&mut bytes[offset..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1119,14 +1343,172 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     eprintln!("p2-cgroup-capability=ProcessTreeContainment:hard");
     eprintln!("p2-cgroup-prepare=committed,spawned=0");
     let o1_allowlist = fixture_o1_allowlist(&fixture);
+    let o1_receipt_path = directory.join("o1-endpoint-receipts.json");
 
-    let start_id = fixture_request(&fixture, "start");
-    let started = invoke_o1_transport(
+    // Exercise fail-closed journal states before any worker exists. The
+    // authorizer still accepts these synthetic test requests; unresolved and
+    // changed-body receipts must short-circuit before lifecycle effects.
+    let pending_id = "p2-qemu-o1-pending";
+    let pending_request = CapabilityControlRequest {
+        schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+        request_id: pending_id.into(),
+        operation: CapabilityControlOperation::Start,
+        payload: CapabilityDispatchTarget {
+            dispatch_id: dispatch_id.clone(),
+        },
+    };
+    {
+        let mut journal =
+            O1EndpointReceiptJournal::open(&o1_receipt_path).map_err(io::Error::other)?;
+        let bytes = serde_json::to_vec(&pending_request).map_err(io::Error::other)?;
+        if !matches!(
+            journal.begin(SYNTHETIC_O1_RECEIPT_SCOPE, pending_id, &bytes),
+            Ok(O1ReceiptBegin::Execute(_))
+        ) {
+            return Err(invalid("could not seed unresolved O1 Pending receipt"));
+        }
+    }
+    let unresolved = invoke_o1_transport(
         &mut control,
         &mut service,
         &mut backend,
         &launches,
         &o1_allowlist,
+        &o1_receipt_path,
+        CapabilityControlOperation::Start,
+        &dispatch_id,
+        pending_id,
+        generation,
+        membership.clone(),
+        trusted.clone(),
+        time,
+        false,
+    )?;
+    if unresolved.disposition != O1ReceiptDisposition::Unresolved
+        || unresolved
+            .response
+            .as_ref()
+            .is_none_or(|response| response.result != Err(BrokerFault::Uncertain))
+        || backend.starts != 0
+        || !backend.owners.is_empty()
+    {
+        return Err(invalid(
+            "reopened O1 Pending did not fail closed before start",
+        ));
+    }
+
+    let conflict_id = "p2-qemu-o1-receipt-conflict";
+    let conflict_seed = invoke_o1_transport(
+        &mut control,
+        &mut service,
+        &mut backend,
+        &launches,
+        &o1_allowlist,
+        &o1_receipt_path,
+        CapabilityControlOperation::Observe,
+        &dispatch_id,
+        conflict_id,
+        generation,
+        membership.clone(),
+        trusted.clone(),
+        time,
+        false,
+    )?;
+    if conflict_seed.disposition != O1ReceiptDisposition::Executed {
+        return Err(invalid("O1 changed-digest conflict seed was not executed"));
+    }
+    let conflict = invoke_o1_transport(
+        &mut control,
+        &mut service,
+        &mut backend,
+        &launches,
+        &o1_allowlist,
+        &o1_receipt_path,
+        CapabilityControlOperation::Start,
+        &dispatch_id,
+        conflict_id,
+        generation,
+        membership.clone(),
+        trusted.clone(),
+        time,
+        false,
+    )?;
+    if conflict.disposition != O1ReceiptDisposition::Conflict
+        || conflict
+            .response
+            .as_ref()
+            .is_none_or(|response| response.result != Err(BrokerFault::Conflict))
+        || backend.starts != 0
+        || !backend.owners.is_empty()
+    {
+        return Err(invalid("changed O1 request did not conflict before start"));
+    }
+
+    let auth_order_id = "p2-qemu-o1-auth-order";
+    let denied_before_receipt = invoke_o1_transport(
+        &mut control,
+        &mut service,
+        &mut backend,
+        &launches,
+        &o1_allowlist,
+        &o1_receipt_path,
+        CapabilityControlOperation::Observe,
+        &dispatch_id,
+        auth_order_id,
+        generation,
+        membership.clone(),
+        trusted.clone(),
+        time,
+        false,
+    )?;
+    if denied_before_receipt.disposition != O1ReceiptDisposition::Rejected
+        || denied_before_receipt
+            .response
+            .as_ref()
+            .is_none_or(|response| response.result != Err(BrokerFault::Denied))
+    {
+        return Err(invalid(
+            "unauthorized O1 request was not rejected before receipt lookup",
+        ));
+    }
+    let mut allow_after_auth_check = o1_allowlist.clone();
+    allow_after_auth_check.insert(
+        auth_order_id.into(),
+        vec![CapabilityControlOperation::Observe],
+    );
+    let after_auth = invoke_o1_transport(
+        &mut control,
+        &mut service,
+        &mut backend,
+        &launches,
+        &allow_after_auth_check,
+        &o1_receipt_path,
+        CapabilityControlOperation::Observe,
+        &dispatch_id,
+        auth_order_id,
+        generation,
+        membership.clone(),
+        trusted.clone(),
+        time,
+        false,
+    )?;
+    if after_auth.disposition != O1ReceiptDisposition::Executed
+        || backend.starts != 0
+        || !backend.owners.is_empty()
+    {
+        return Err(invalid(
+            "unauthorized O1 attempt created a receipt before authorization",
+        ));
+    }
+
+    let start_id = fixture_request(&fixture, "start");
+    let dropped_start_reply = invoke_o1_transport(
+        &mut control,
+        &mut service,
+        &mut backend,
+        &launches,
+        &o1_allowlist,
+        &o1_receipt_path,
         CapabilityControlOperation::Start,
         &dispatch_id,
         &start_id,
@@ -1134,31 +1516,45 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         membership.clone(),
         trusted.clone(),
         time,
+        true,
     )?;
-    if started["effect"]["started"] != true {
-        return Err(invalid("start effect not reported"));
+    if dropped_start_reply.disposition != O1ReceiptDisposition::Executed
+        || dropped_start_reply.response.is_some()
+        || dropped_start_reply.received_response_bytes.is_some()
+    {
+        return Err(invalid(
+            "first O1 Start reply was not intentionally dropped",
+        ));
     }
-    let retry_id = fixture_request(&fixture, "start_exact_retry");
     let retried = invoke_o1_transport(
         &mut control,
         &mut service,
         &mut backend,
         &launches,
         &o1_allowlist,
+        &o1_receipt_path,
         CapabilityControlOperation::Start,
         &dispatch_id,
-        &retry_id,
+        &start_id,
         generation,
         membership.clone(),
         trusted.clone(),
         time,
+        false,
     )?;
-    if retried["effect"]["replayed_observation"] != true
+    let started_value = o1_success(&retried)?;
+    if dropped_start_reply.receipt_response_bytes != retried.receipt_response_bytes
+        || retried.received_response_bytes.as_ref() != retried.receipt_response_bytes.as_ref()
+        || retried.disposition != O1ReceiptDisposition::Replayed
+        || started_value["effect"]["started"] != true
         || backend.starts != 1
         || backend.max_owners != 1
     {
-        return Err(invalid("start retry created an extra owner or effect"));
+        return Err(invalid(
+            "O1 outer replay changed response or repeated inner start effect",
+        ));
     }
+    eprintln!("p2-cgroup-o1-receipts=auth-before-receipt,pending-durable,reopen-unresolved,changed-typed-request-conflict,reply-dropped,reopened-exact-response-replay,outer-receipt-replays=1,inner-workload-start-effects=1,owners=1");
     // Wait until the authenticated worker has delivered readiness before
     // sampling cgroup.events; process creation is asynchronous to start().
     drop(control);
@@ -1223,6 +1619,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         &mut backend,
         &launches,
         &o1_allowlist,
+        &o1_receipt_path,
         CapabilityControlOperation::Observe,
         &dispatch_id,
         observe_id,
@@ -1230,9 +1627,11 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         membership.clone(),
         trusted.clone(),
         time,
+        false,
     )?;
-    if observation["lifecycle"]["readiness"]["outcome"] != "ready"
-        || observation["process"]["phase"] != "running"
+    let observation_value = o1_success(&observation)?;
+    if observation_value["lifecycle"]["readiness"]["outcome"] != "ready"
+        || observation_value["process"]["phase"] != "running"
     {
         return Err(invalid("reopened readiness observation mismatch"));
     }
@@ -1291,6 +1690,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         &mut backend,
         &launches,
         &o1_allowlist,
+        &o1_receipt_path,
         CapabilityControlOperation::Stop,
         &dispatch_id,
         &stop_id,
@@ -1298,8 +1698,10 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         membership.clone(),
         trusted.clone(),
         time,
+        false,
     )?;
-    if stop_result["effect"]["observed_stopped"] != true || backend.fences != 1 {
+    let stop_value = o1_success(&stop_result)?;
+    if stop_value["effect"]["observed_stopped"] != true || backend.fences != 1 {
         return Err(invalid("stop after revoke was not idempotent"));
     }
     let cancel_result = invoke_o1_transport(
@@ -1308,6 +1710,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         &mut backend,
         &launches,
         &o1_allowlist,
+        &o1_receipt_path,
         CapabilityControlOperation::Cancel,
         &dispatch_id,
         "p2-qemu-cancel-after-stop",
@@ -1315,11 +1718,13 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         membership.clone(),
         trusted.clone(),
         time,
+        false,
     )?;
-    if cancel_result["effect"]["observed_stopped"] != true || backend.fences != 1 {
+    let cancel_value = o1_success(&cancel_result)?;
+    if cancel_value["effect"]["observed_stopped"] != true || backend.fences != 1 {
         return Err(invalid("cancel after stop was not idempotent"));
     }
-    eprintln!("p2-cgroup-o1-transport=unix-pair,serve-one,peer-bound-synthetic,allowlist=start,start-retry,observe,stop,cancel");
+    eprintln!("p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=start,observe,stop,cancel");
     if cgroup_path.exists() {
         return Err(invalid("workload cgroup remains after cleanup"));
     }

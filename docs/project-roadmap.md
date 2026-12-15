@@ -252,10 +252,11 @@ dispatch result or qualification is claimed; see the A4 row in
 
 | A4 path element | OzmaOS evidence | Remaining controller integration |
 |---|---|---|
-| Caller and grants | Socket peer credentials and server-minted app/session context; operation and capability grants are checked out-of-band and intersected with local policy. | Map controller principal/session and provider grants without trusting claimed payload context; prove revocation of minted handles and close the authorization/handler race. |
-| Manifest to instance and lease | Not represented by the OS workload payload. That payload identifies workload, expected store revision, backend, and artifact digest. | Export a capability manifest and dispatch template; bind their selected operation to one instance and lease, including the SDK's qualified `{mesh,id}` identity. |
-| Dispatch to mutation | Authenticated handler model proves commit-then-lost-reply exact receipt replay, changed-content conflict, and no second backend apply; revocation-before-authorization leaves state unchanged. | Exercise the joined controller dispatch through the actual Unix broker transport, including timeout after commit and provider unavailable. |
-| Mutation to observed state | Provisional QEMU signed-app path proves configured Submit → Running → Stop → Stopped, plus missing-config and conflicting-storage denial. Model/process-reopen tests cover saga recovery. | Correlate controller observed state/events with the same dispatch/instance/lease record; add QEMU replay/recovery, stale-context fencing, native-host evidence, and lifecycle cleanup. |
+| Caller and grants | The QEMU O1 framed-transport probe binds kernel PID/UID/GID to a fixture-only allowlist and fixed test context. Existing local broker paths bind peer credentials and app/session context. | Production controller identity and authenticated provider grant are not composed. Verify both controller scope and provider grant at every effect boundary, including revocation/in-flight-effect behavior. |
+| Manifest to instance and lease | `CapabilityDispatchRecord` keeps dispatch, SDK lease ID/scope, workload ID, `ResourceLease` ID and fencing epoch distinct. The shared P2 fixture supplies those records synthetically. | No controller capability-manifest/dispatch-template resolver or joined mapping to controller instance and qualified `{mesh,id}` identity. A44 QREF/provider-grant proposals remain non-normative. |
+| Lease delivery and launch | QEMU/native P2 gives a one-use launch secret to the exact authenticated child; `ResourceLease` and fence records reserve and drain OS resources. | No worker-delivered SDK lease authority/epoch or effect-bound epoch enforcement. A one-use launch secret is not a service lease. Hot-swap needs old-owner fence plus exact drain acknowledgement before next-owner grant; Ozmad has no generic handoff record. |
+| Dispatch to mutation | O1 framed `UnixStream::pair` exercises Start, exact Start retry, Observe, Stop and Cancel against the lifecycle handler. Its QEMU-only receipt wrapper persists Pending and the terminal response; a dropped Start reply replays the exact saved response after journal reopen with one inner start effect and one owner. The fixture-only authorizer is synthetic. | Prepare/admit and provider-grant resolution are not O1-handler composed; the transport and receipt journal are not a production endpoint. Production receipt policy/durability and Kiro's `WorkloadBackend` adapter remain separate gates. |
+| Mutation to observed state and cleanup | Authenticated worker readiness is bound to exact child/dispatch/generation/lease and replayed after journal reopen. Revoke, fence/drain, late-readiness denial and cgroup cleanup are covered; same-owner readmission returns `RecoveryRequired` without replacement. | No controller event/state correlation through the Kiro adapter, no Ozmad Supervisor restart adoption, and no proof of stale-handle rejection across the joined production boundary. Hard containment is proven only in the opt-in cgroup guest. |
 
 These layers establish OS backend behavior, not end-to-end A4. Keep
 challenge-nonce consumption for portable-app publisher proofs separate from
@@ -4684,7 +4685,7 @@ API. Those, `MeshWorkloadService` prepare/start, and `LocalLeaseCoordinator`
 are provider-side implementation seams. The protocol and partial
 Start/Observe/Stop/Cancel handlers remain development-gated; production
 socket/authorizer and grant resolver, Prepare/Reconcile handler composition,
-durable endpoint receipts and joined adapter execution are absent.
+production receipt policy/durability and joined adapter execution are absent.
 Controller retains observation plus host `fence_generation`/`readmit` hooks;
 Ozmad owns spawn, restart, containment, adoption and launch delivery. P2 is
 still open: its gate must cover admit once, start, readiness, interrupted
@@ -4720,8 +4721,8 @@ This does not close P2. `prepare` is unsupported at the handler boundary until
 manifest/admission and provider-grant resolution are composed; `reconcile`
 needs trusted host readmit proof; `revoke` remains on the separate
 signed-revocation path. Production peer-to-controller authentication, verified
-provider grants, durable outer O1 receipts, same-owner readmission after
-Ozmad restart and hard process-tree containment remain unproved. See
+provider grants, production receipt policy/durability, same-owner readmission
+after Ozmad restart and hard process-tree containment remain unproved. See
 [`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
 
 ### Kiro reconciliation handoff: P2, A4 and A6 (2026-12-16)
@@ -4751,8 +4752,11 @@ lease identity separate. `CapabilityDispatchRecord` already carries distinct
 SDK lease ID/scope, Ozma workload ID, resource lease ID and fencing epoch.
 There is no public ozmad socket endpoint for this controller API today.
 Prepare, Reconcile and Revoke composition, production peer authentication and
-provider-grant verification, durable outer O1 receipts, same-owner adoption
-after ozmad restart, and hard process-tree containment remain unsupported.
+provider-grant verification, production receipt policy/durability, same-owner
+adoption after ozmad restart, and hard process-tree containment remain
+unsupported. The QEMU-only receipt journal now demonstrates Pending fail-closed,
+changed-request conflict and exact outer response replay after reopen; this is
+fixture evidence, not production endpoint durability.
 Worker launch currently receives a per-use secret through `prepare_launch`;
 there is no generic SDK lease delivery or hot-swap handoff record. For the
 OzmaOS target, ozmad must own spawn, restart, containment, adoption and launch
