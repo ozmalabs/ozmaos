@@ -286,7 +286,7 @@
         "docs/test-vectors/capability-worker-lifecycle-v1.json",
         "docs/p2-lifecycle-development-evidence.md",
         "core/ozmad/src/workload.rs",
-        "/applications/data/projects/ozma-wt/ozma-b1/ozma-capability-workload/README.md"
+        "docs/controller-b1-workload-supervisor-evidence.md"
       ],
       "limitations": [
         "Provisional QEMU guest evidence covers a configured signed-app Submit -> Running observation -> Stop -> Stopped observation, missing-config denial, and a conflicting-storage denial with no workload record. This is an OzmaOS backend lifecycle, not a controller A4 dispatch record and not native-host or production qualification.",

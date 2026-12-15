@@ -198,6 +198,10 @@ This validates the controller host cutover and rollback; it does not test an
 Ozmad workload backend. Its authenticated split-worker path used a core-local
 legacy JWT shim and `legacy:<sub>` principal, so it does not establish
 qualified mesh principal/session identity or production peer authority.
+The conventional-host B1 supervisor's source revision and implementation
+summary are retained in
+[`controller-b1-workload-supervisor-evidence.md`](controller-b1-workload-supervisor-evidence.md)
+so the cross-repo ledger does not depend on a machine-local worktree path.
 
 Ownership for the next step: Kiro owns the controller-side O1 adapter behind
 `ozma-capability::workload::WorkloadBackend`; OzmaOS owns the provider surface
