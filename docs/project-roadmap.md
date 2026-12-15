@@ -357,7 +357,11 @@ the exact drained acknowledgement. Its existing `stop` composes those phases.
 acknowledgement before capacity release.
 
 The development-only `CapabilityWorkerControl` composition now consumes these
-stages in process. It prepares the dispatch against the exact reserved lease,
+stages in process. Its read-only `observe` method joins the dispatch mapping,
+local desired/process observation, resource lease/fencing epoch, lifecycle
+readiness, and recovery-required bit without treating process-running as app
+readiness. Its caller must authorize the selected dispatch; this method is not
+yet wired to the O1 endpoint. It prepares the dispatch against the exact reserved lease,
 records start intent before `start_prepared`, binds process observation to the
 recorded lease/revision/generation, and journals stop or revoke intent and the
 matching drained fence acknowledgement before capacity release. Three focused

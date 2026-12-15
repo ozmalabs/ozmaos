@@ -2278,6 +2278,22 @@ mod tests {
         let _lost_readiness_reply = control
             .record_readiness(&step_request("readiness"), readiness.clone())
             .unwrap();
+        let observed = control.observe(&service, &dispatch_id).unwrap();
+        assert_eq!(observed.ozma_workload_id, workload_id.as_str());
+        assert_eq!(observed.ozma_resource_lease_id, resource_lease_id);
+        assert_eq!(
+            observed.ozma_resource_fencing_epoch,
+            prepared.workload.fencing_token
+        );
+        assert_eq!(observed.desired_revision, Some(revision));
+        assert_eq!(
+            observed.process.unwrap().phase,
+            crate::workload::ObservedPhase::Running
+        );
+        assert_eq!(
+            observed.lifecycle.readiness.unwrap().outcome,
+            ReadinessOutcome::Ready
+        );
         drop(control);
         drop(service);
 

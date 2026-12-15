@@ -130,6 +130,21 @@ pub struct CapabilityStartReply {
     pub replayed_observation: bool,
 }
 
+/// Read-only join of the durable dispatch lifecycle and Ozma workload
+/// observation. Process state and application readiness remain separate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityWorkloadObservation {
+    pub dispatch_id: String,
+    pub ozma_workload_id: String,
+    pub ozma_resource_lease_id: String,
+    pub ozma_resource_fencing_epoch: u64,
+    pub desired_revision: Option<u64>,
+    pub process: Option<crate::workload::WorkloadObserved>,
+    pub lifecycle: DispatchLifecycle,
+    pub recovery_required: bool,
+}
+
 /// Authority input assembled by an in-process trusted policy. It must not be
 /// constructed from broker payload fields.
 pub struct VerifiedWorkloadAuthority<'a> {
@@ -188,6 +203,33 @@ impl CapabilityWorkerControl {
 
     pub fn lifecycle(&self, dispatch_id: &str) -> Option<&DispatchLifecycle> {
         self.dispatches.lifecycle(dispatch_id)
+    }
+
+    /// Observe the persisted provider mapping, process state and distinct
+    /// application-readiness evidence for one dispatch without making an
+    /// effect. Callers must authorize access before exposing this observation.
+    pub fn observe(
+        &self,
+        service: &MeshWorkloadService,
+        dispatch_id: &str,
+    ) -> Option<CapabilityWorkloadObservation> {
+        let record = self.dispatches.get(dispatch_id)?;
+        let lifecycle = self.dispatches.lifecycle(dispatch_id)?.clone();
+        let workload_id =
+            crate::workload::WorkloadId::parse(record.ozma_workload_id.clone()).ok()?;
+        let snapshot = service.workloads().snapshot();
+        Some(CapabilityWorkloadObservation {
+            dispatch_id: record.dispatch_id.clone(),
+            ozma_workload_id: record.ozma_workload_id.clone(),
+            ozma_resource_lease_id: record.ozma_resource_lease_id.clone(),
+            ozma_resource_fencing_epoch: record.ozma_resource_fencing_epoch,
+            desired_revision: snapshot
+                .desired(&workload_id)
+                .map(|desired| desired.revision),
+            process: snapshot.observed(&workload_id).cloned(),
+            lifecycle,
+            recovery_required: self.dispatches.recovery_required(dispatch_id),
+        })
     }
 
     /// Commit one workload preparation, then bind its exact Ozmad lease to the
