@@ -2494,7 +2494,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         set_stage(&mut evidence, "file_entry_mutation_receipts");
         let mutation_case =
             exercise_scm_file_entry_mutation_receipts(fixture, &ozmafs_database, restart_pid)?;
-        restart_pid = mutation_case["service_pid_after_move_replay"]
+        restart_pid = mutation_case["service_pid_after_move_restart"]
             .as_u64()
             .and_then(|pid| u32::try_from(pid).ok())
             .ok_or("file-entry mutation report omitted the final service PID")?;
