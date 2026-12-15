@@ -453,6 +453,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "start_and_running",
         "pipe_settings_and_ozmafs_put",
         "file_entry_service_restart",
+        "file_entry_mutation_receipts",
         "ozmafs_item_create_interrupted_write_recovery",
         "file_entry_interrupted_write_recovery",
         "file_entry_cursor_authorization",
@@ -669,7 +670,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                         "org.ozma.workload.submit","org.ozma.workload.get","org.ozma.workload.stop",
                         "org.ozma.log.append","org.ozma.log.read"
                     ],
-                    "allowed_operations":[2,3,4,5,6,7,8,14,20,21,22,35,36,37]
+                    "allowed_operations":[2,3,4,5,6,7,8,14,20,21,22,35,36,37,46,47]
                 },
                 "required_capabilities":dashboard.required_capabilities,
                 "granted_capabilities":dashboard.granted_capabilities,
@@ -2490,6 +2491,16 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 }
             }),
         );
+        set_stage(&mut evidence, "file_entry_mutation_receipts");
+        let mutation_case =
+            exercise_scm_file_entry_mutation_receipts(fixture, &ozmafs_database, restart_pid)?;
+        restart_pid = mutation_case["service_pid_after_move_replay"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or("file-entry mutation report omitted the final service PID")?;
+        evidence
+            .cases
+            .insert("file_entry_mutation_receipts".into(), mutation_case);
         set_stage(&mut evidence, "restart_logs_receipt_and_tail");
         let log_replay = pipe_request(&fixture.pipe_name, "ozma_log_append", log_append.clone())?;
         if log_replay["replayed"] != true
@@ -4375,7 +4386,7 @@ fn create_fixture_with_ace_crash(
                 "org.ozma.log.append".into(),
                 "org.ozma.log.read".into(),
             ],
-            allowed_operations: vec![2, 3, 4, 5, 6, 7, 8, 14, 20, 21, 22, 35, 36, 37],
+            allowed_operations: vec![2, 3, 4, 5, 6, 7, 8, 14, 20, 21, 22, 35, 36, 37, 46, 47],
             allowed_workload_artifact_digests: vec![artifact_sha256.clone()],
         }],
     };
@@ -5860,6 +5871,110 @@ fn query_scm_file_entry_counts(database: &Path, owner: &str) -> Result<(u64, u64
     Ok((entries, changes))
 }
 
+fn query_scm_file_entry_mutation_state(database: &Path, owner: &str) -> Result<Value, String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open SCM file-entry mutation state: {error}"))?;
+    let integrity_check: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|error| format!("check SCM file-entry database integrity: {error}"))?;
+    let foreign_key_violations = connection
+        .prepare("PRAGMA foreign_key_check")
+        .map_err(|error| format!("prepare SCM file-entry foreign-key check: {error}"))?
+        .query_map([], |_| Ok(()))
+        .map_err(|error| format!("query SCM file-entry foreign-key check: {error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("read SCM file-entry foreign-key check: {error}"))?
+        .len();
+    let entry_rows = {
+        let mut statement = connection
+            .prepare("SELECT entry_id,path,item FROM file_entries WHERE owner=?1 ORDER BY entry_id")
+            .map_err(|error| format!("prepare SCM file-entry row snapshot: {error}"))?;
+        let rows = statement
+            .query_map([owner], |row| {
+                Ok(json!([
+                    row.get::<_, u64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?
+                ]))
+            })
+            .map_err(|error| format!("query SCM file-entry row snapshot: {error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read SCM file-entry row snapshot: {error}"))?;
+        rows
+    };
+    let change_rows = {
+        let mut statement = connection
+            .prepare(
+                "SELECT sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id \
+                      FROM file_entry_changes WHERE owner=?1 ORDER BY sequence",
+            )
+            .map_err(|error| format!("prepare SCM file-entry change snapshot: {error}"))?;
+        let rows = statement
+            .query_map([owner], |row| {
+                Ok(json!([
+                    row.get::<_, u64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, u64>(6)?,
+                    row.get::<_, Option<u64>>(7)?
+                ]))
+            })
+            .map_err(|error| format!("query SCM file-entry change snapshot: {error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read SCM file-entry change snapshot: {error}"))?;
+        rows
+    };
+    let receipt_rows = {
+        let mut statement = connection
+            .prepare(
+                "SELECT owner,request_id,operation,request_sha256,response_json \
+                      FROM file_entry_mutation_receipts WHERE owner=?1 ORDER BY request_id",
+            )
+            .map_err(|error| {
+                format!("prepare SCM file-entry mutation receipt snapshot: {error}")
+            })?;
+        let rows = statement
+            .query_map([owner], |row| {
+                Ok(json!([
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?
+                ]))
+            })
+            .map_err(|error| format!("query SCM file-entry mutation receipt snapshot: {error}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("read SCM file-entry mutation receipt snapshot: {error}"))?;
+        rows
+    };
+    let digest_rows = |rows: &Value| -> Result<String, String> {
+        Ok(hex(&Sha256::digest(
+            serde_json::to_vec(rows).map_err(|error| error.to_string())?,
+        )))
+    };
+    let entry_rows = Value::Array(entry_rows);
+    let change_rows = Value::Array(change_rows);
+    let receipt_rows = Value::Array(receipt_rows);
+    Ok(json!({
+        "owner":owner,
+        "integrity_check":integrity_check,
+        "foreign_key_violations":foreign_key_violations,
+        "entry_count":entry_rows.as_array().map(Vec::len).unwrap_or_default(),
+        "entry_rows_sha256":digest_rows(&entry_rows)?,
+        "entry_rows":entry_rows,
+        "change_count":change_rows.as_array().map(Vec::len).unwrap_or_default(),
+        "change_rows_sha256":digest_rows(&change_rows)?,
+        "change_rows":change_rows,
+        "receipt_count":receipt_rows.as_array().map(Vec::len).unwrap_or_default(),
+        "receipt_rows_sha256":digest_rows(&receipt_rows)?,
+        "receipt_rows":receipt_rows
+    }))
+}
+
 fn read_scm_ozmafs_recovery_snapshot(
     database: &Path,
     owner: &str,
@@ -6573,6 +6688,240 @@ fn exercise_scm_interrupted_item_put(
         "exact_replay_added_no_rows":true
     });
     Ok((case, put_retry, service_pid_after_recovery))
+}
+
+fn exercise_scm_file_entry_mutation_receipts(
+    fixture: &mut Fixture,
+    database: &Path,
+    service_pid_before: u32,
+) -> Result<Value, String> {
+    const CREATED_PATH: &str = "/scm/mutation-created";
+    const MOVED_PATH: &str = "/scm/mutation-moved";
+    let owner = SCM_FILE_ENTRY_OWNER;
+    let create_payload = json!({
+        "item":SCM_FILE_ENTRY_A_ITEM,
+        "path":CREATED_PATH,
+        "replace":false
+    });
+    let create_request_id = request_id_for("ozma_fs_entry_create", &create_payload)?;
+    let before = query_scm_file_entry_mutation_state(database, owner)?;
+    if before["integrity_check"] != "ok"
+        || before["foreign_key_violations"] != 0
+        || before["entry_count"] != 3
+        || before["change_count"] != 3
+        || before["receipt_count"] != 0
+    {
+        return Err(format!(
+            "invalid file-entry mutation receipt baseline: {before}"
+        ));
+    }
+
+    let original_config = fs::read(&fixture.config_path)
+        .map_err(|error| format!("read config before file-entry mutation crash: {error}"))?;
+    let mut crash_config: Value = serde_json::from_slice(&original_config)
+        .map_err(|error| format!("parse config before file-entry mutation crash: {error}"))?;
+    crash_config["diagnostic_crash_after_ozmafs_file_entry_mutation"] = json!({
+        "owner":owner,
+        "item":SCM_FILE_ENTRY_A_ITEM
+    });
+    crash_config["service"]["recovery"]["actions"] = json!([
+        {"action":"restart","delay_millis":3600000}
+    ]);
+    let crash_config_bytes = serde_json::to_vec_pretty(&crash_config)
+        .map_err(|error| format!("serialize file-entry mutation crash config: {error}"))?;
+
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    fs::write(&fixture.config_path, &crash_config_bytes)
+        .map_err(|error| format!("write file-entry mutation crash config: {error}"))?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_at_cut = wait_running(
+        &fixture.service_name,
+        Some(service_pid_before),
+        Duration::from_secs(45),
+    )?;
+    let transport_error = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_create",
+        create_payload.clone(),
+    )
+    .expect_err("SCM failpoint must cut after entry/feed mutation and before receipt");
+    if !is_peer_authorization_transport_denial(&transport_error) {
+        return Err(format!(
+            "file-entry mutation crash did not lose the pipe reply: {transport_error}"
+        ));
+    }
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    let after_crash = query_scm_file_entry_mutation_state(database, owner)?;
+    if after_crash != before {
+        return Err(format!(
+            "file-entry mutation crash left partial rows or a receipt: before={before}; after={after_crash}"
+        ));
+    }
+
+    fs::write(&fixture.config_path, &original_config)
+        .map_err(|error| format!("restore config after file-entry mutation crash: {error}"))?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_after_recovery = wait_running(
+        &fixture.service_name,
+        Some(service_pid_at_cut),
+        Duration::from_secs(45),
+    )?;
+    let absent_after_crash = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_lookup",
+        json!({"path":CREATED_PATH}),
+    )
+    .expect_err("rolled-back create path must be absent after service restart");
+    if !absent_after_crash.contains("not_found") {
+        return Err(format!(
+            "rolled-back file-entry create returned the wrong error: {absent_after_crash}"
+        ));
+    }
+    let create_response = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_create",
+        create_payload.clone(),
+    )?;
+    let expected_entry_id = create_response["entry_id"]
+        .as_u64()
+        .filter(|entry_id| *entry_id > 0)
+        .ok_or("file-entry create response omitted a positive entry ID")?;
+    if create_response["path"] != CREATED_PATH
+        || create_response["item"] != SCM_FILE_ENTRY_A_ITEM
+        || create_response["item_revision"]
+            .as_u64()
+            .is_none_or(|revision| revision == 0)
+    {
+        return Err(format!(
+            "unexpected file-entry create response: {create_response}"
+        ));
+    }
+    let create_state = query_scm_file_entry_mutation_state(database, owner)?;
+    let create_replay = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_create",
+        create_payload.clone(),
+    )?;
+    if create_replay != create_response
+        || query_scm_file_entry_mutation_state(database, owner)? != create_state
+    {
+        return Err(format!(
+            "file-entry create exact retry changed its response or rows: first={create_response}; replay={create_replay}; state={create_state}"
+        ));
+    }
+
+    let move_payload = json!({
+        "from":CREATED_PATH,
+        "to":MOVED_PATH,
+        "replace":false
+    });
+    let move_request_id = request_id_for("ozma_fs_entry_move", &move_payload)?;
+    let move_response = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_move",
+        move_payload.clone(),
+    )?;
+    if move_response["entry_id"] != expected_entry_id
+        || move_response["path"] != MOVED_PATH
+        || move_response["item"] != SCM_FILE_ENTRY_A_ITEM
+        || move_response["item_revision"] != create_response["item_revision"]
+    {
+        return Err(format!(
+            "unexpected file-entry move response: {move_response}"
+        ));
+    }
+    let move_state = query_scm_file_entry_mutation_state(database, owner)?;
+
+    run_service_cli(fixture, "stop")?;
+    wait_stopped(&fixture.service_name, Duration::from_secs(30))?;
+    run_service_cli(fixture, "start")?;
+    let service_pid_after_move_restart = wait_running(
+        &fixture.service_name,
+        Some(service_pid_after_recovery),
+        Duration::from_secs(45),
+    )?;
+    let create_replay_after_restart =
+        pipe_request(&fixture.pipe_name, "ozma_fs_entry_create", create_payload)?;
+    let move_replay_after_restart =
+        pipe_request(&fixture.pipe_name, "ozma_fs_entry_move", move_payload)?;
+    let state_after_replay = query_scm_file_entry_mutation_state(database, owner)?;
+    let feed_after_restart = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_entry_feed",
+        json!({"cursor":null,"limit":16}),
+    )?;
+    let entries = feed_after_restart["entries"]
+        .as_array()
+        .ok_or("file-entry feed after mutations omitted entries")?;
+    if create_state["entry_count"] != 4
+        || create_state["change_count"] != 4
+        || create_state["receipt_count"] != 1
+        || move_state["entry_count"] != 4
+        || move_state["change_count"] != 5
+        || move_state["receipt_count"] != 2
+        || create_replay_after_restart != create_response
+        || move_replay_after_restart != move_response
+        || state_after_replay != move_state
+        || entries.len() != 5
+        || entries[3]
+            != json!({
+                "sequence":4,
+                "kind":"created",
+                "entry_id":expected_entry_id,
+                "old_path":null,
+                "path":CREATED_PATH,
+                "item":SCM_FILE_ENTRY_A_ITEM,
+                "item_revision":create_response["item_revision"],
+                "replaced_entry_id":null
+            })
+        || entries[4]
+            != json!({
+                "sequence":5,
+                "kind":"moved",
+                "entry_id":expected_entry_id,
+                "old_path":CREATED_PATH,
+                "path":MOVED_PATH,
+                "item":SCM_FILE_ENTRY_A_ITEM,
+                "item_revision":create_response["item_revision"],
+                "replaced_entry_id":null
+            })
+    {
+        return Err(format!(
+            "SCM file-entry mutation receipts or change-feed state were not exact: baseline={before}; after_create={create_state}; after_move={move_state}; after_replay={state_after_replay}; create={create_response}; move={move_response}; feed={feed_after_restart}"
+        ));
+    }
+
+    Ok(json!({
+        "status":"passed",
+        "owner":owner,
+        "write_capability":"org.ozma.fs.write",
+        "allowed_operations":[46,47],
+        "create_request_id":create_request_id,
+        "create_payload":{"item":SCM_FILE_ENTRY_A_ITEM,"path":CREATED_PATH,"replace":false},
+        "move_request_id":move_request_id,
+        "move_payload":{"from":CREATED_PATH,"to":MOVED_PATH,"replace":false},
+        "cut_point":"entry_mutation_before_receipt",
+        "crash_config_sha256":hex(&Sha256::digest(&crash_config_bytes)),
+        "transport_error":transport_error,
+        "absent_after_crash_error":absent_after_crash,
+        "service_pid_before":service_pid_before,
+        "service_pid_at_cut":service_pid_at_cut,
+        "service_pid_after_recovery":service_pid_after_recovery,
+        "service_pid_after_move_restart":service_pid_after_move_restart,
+        "baseline":before,
+        "after_crash":after_crash,
+        "after_create":create_state,
+        "after_move":move_state,
+        "after_replay":state_after_replay,
+        "create_response":create_response,
+        "create_exact_replay":create_replay,
+        "create_replay_after_restart":create_replay_after_restart,
+        "move_response":move_response,
+        "move_replay_after_restart":move_replay_after_restart,
+        "feed_after_restart":feed_after_restart,
+        "exact_replays_added_no_rows":true
+    }))
 }
 
 fn scm_catalog_variant(

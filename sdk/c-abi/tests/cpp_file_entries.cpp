@@ -37,7 +37,7 @@ static void fake_release(void *user_data, std::uint8_t *response, std::size_t) {
 int main() {
     fake_state state;
     const ozma_provider_v1_t provider{
-        UINT32_C(0x0001000f),
+        UINT32_C(0x00010011),
         static_cast<std::uint32_t>(sizeof(ozma_provider_v1_t)),
         &state,
         fake_exchange,
@@ -82,5 +82,19 @@ int main() {
         auto response = client.ozmafs_entry_snapshot(&snapshot_cursor, 4, status);
         assert(status == OZMA_STATUS_OK && response.size() != 0);
     }
-    assert(state.calls == 5 && state.releases == 5);
+    state.expected_operation = OZMA_OPERATION_OZMAFS_ENTRY_CREATE;
+    state.expected_request =
+        "{\"item\":\"readme\",\"path\":\"/docs/readme.md\",\"replace\":false}";
+    {
+        auto response = client.ozmafs_entry_create("readme", "/docs/readme.md", false, status);
+        assert(status == OZMA_STATUS_OK && response.size() != 0);
+    }
+    state.expected_operation = OZMA_OPERATION_OZMAFS_ENTRY_MOVE;
+    state.expected_request =
+        "{\"from\":\"/docs/old.md\",\"replace\":true,\"to\":\"/docs/new.md\"}";
+    {
+        auto response = client.ozmafs_entry_move("/docs/old.md", "/docs/new.md", true, status);
+        assert(status == OZMA_STATUS_OK && response.size() != 0);
+    }
+    assert(state.calls == 7 && state.releases == 7);
 }

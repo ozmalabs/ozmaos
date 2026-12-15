@@ -33,7 +33,7 @@ pub const OZMA_LOG_READ_CAPABILITY: &str = "org.ozma.log.read";
 pub const OZMA_LOG_APPEND_CAPABILITY: &str = "org.ozma.log.append";
 pub const GENERATION_MANAGEMENT_CAPABILITY: &str = "org.ozma.generation.manage";
 
-const OPERATIONS: [Operation; 46] = [
+const OPERATIONS: [Operation; 48] = [
     Operation::Health,
     Operation::StatusRead,
     Operation::WorkloadSubmit,
@@ -67,6 +67,8 @@ const OPERATIONS: [Operation; 46] = [
     Operation::OzmaFsEntryLookup,
     Operation::OzmaFsEntryFeed,
     Operation::OzmaFsEntrySnapshot,
+    Operation::OzmaFsEntryCreate,
+    Operation::OzmaFsEntryMove,
     Operation::OzmaLogAppend,
     Operation::OzmaLogAppendSequenced,
     Operation::OzmaLogHead,
@@ -382,6 +384,7 @@ fn required_capability(operation: Operation) -> &'static str {
         Operation::OzmaFsEntryLookup
         | Operation::OzmaFsEntryFeed
         | Operation::OzmaFsEntrySnapshot => OZMAFS_READ_CAPABILITY,
+        Operation::OzmaFsEntryCreate | Operation::OzmaFsEntryMove => OZMAFS_WRITE_CAPABILITY,
         Operation::OzmaFsHttpOpen | Operation::OzmaFsHttpSearch => OZMAFS_HTTP_READ_CAPABILITY,
         Operation::OzmaFsPut => OZMAFS_WRITE_CAPABILITY,
         Operation::OzmaLogAppend | Operation::OzmaLogAppendSequenced | Operation::OzmaLogHead => {
@@ -780,6 +783,8 @@ mod tests {
                 Operation::Health,
                 Operation::OzmaFsGet,
                 Operation::OzmaFsPut,
+                Operation::OzmaFsEntryCreate,
+                Operation::OzmaFsEntryMove,
                 Operation::OzmaFsEntryLookup,
                 Operation::OzmaFsEntryFeed,
                 Operation::OzmaFsEntrySnapshot,
@@ -825,6 +830,8 @@ mod tests {
                 Operation::Health,
                 Operation::OzmaFsGet,
                 Operation::OzmaFsPut,
+                Operation::OzmaFsEntryCreate,
+                Operation::OzmaFsEntryMove,
                 Operation::OzmaFsEntryLookup,
                 Operation::OzmaFsEntryFeed,
                 Operation::OzmaFsEntrySnapshot,

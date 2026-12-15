@@ -12,7 +12,7 @@ use crate::ozmafs::{
 use crate::ozmafs_index::{IndexCursor, IndexPage};
 use ozmaos_broker_contracts::BrokerFault;
 use ozmaos_core_runtime_services::FileEntryReadProvider;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -48,6 +48,7 @@ enum FileEntryTransactionStage {
     DestinationDeleted,
     EntryWritten,
     ChangeWritten,
+    ReceiptWritten,
     Committed,
 }
 
@@ -545,6 +546,13 @@ impl SqliteItemStore {
                replaced_entry_id INTEGER,
                PRIMARY KEY(owner,sequence),
                FOREIGN KEY(owner,item,item_revision) REFERENCES revisions(owner,item,revision)
+             );
+             CREATE TABLE IF NOT EXISTS file_entry_receipts (
+               owner TEXT NOT NULL,
+               request_id TEXT NOT NULL,
+               fingerprint TEXT NOT NULL,
+               response_json TEXT NOT NULL,
+               PRIMARY KEY(owner,request_id)
              );",
             )
             .map_err(sql_error)?;
@@ -966,13 +974,53 @@ impl SqliteItemStore {
         item: &str,
         replace: bool,
     ) -> Result<FileEntry, StoreError> {
+        self.create_file_entry_inner(owner, path, item, replace, None)
+    }
+
+    pub fn create_file_entry_with_request(
+        &mut self,
+        owner: &str,
+        request_id: &str,
+        path: &str,
+        item: &str,
+        replace: bool,
+    ) -> Result<FileEntry, StoreError> {
+        self.create_file_entry_inner(owner, path, item, replace, Some(request_id))
+    }
+
+    fn create_file_entry_inner(
+        &mut self,
+        owner: &str,
+        path: &str,
+        item: &str,
+        replace: bool,
+        request_id: Option<&str>,
+    ) -> Result<FileEntry, StoreError> {
         validate_id(owner)?;
         validate_id(item)?;
         let path = canonical_entry_path(path)?;
+        let request_fingerprint = if let Some(request_id) = request_id {
+            validate_id(request_id)?;
+            Some((
+                request_id,
+                sqlite_file_entry_fingerprint("create", owner, &[&path, item], replace),
+            ))
+        } else {
+            None
+        };
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
+        if let Some((request_id, fingerprint)) = &request_fingerprint {
+            if let Some(response) =
+                find_file_entry_receipt(&transaction, owner, request_id, fingerprint)?
+            {
+                transaction.commit().map_err(sql_error)?;
+                return Ok(response);
+            }
+            ensure_file_entry_receipt_capacity(&transaction)?;
+        }
         let item_revision: u64 = transaction
             .query_row(
                 "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
@@ -1049,14 +1097,19 @@ impl SqliteItemStore {
             },
         )?;
         maybe_crash_file_entry_transaction(FileEntryTransactionStage::ChangeWritten);
-        transaction.commit().map_err(sql_error)?;
-        maybe_crash_file_entry_transaction(FileEntryTransactionStage::Committed);
-        Ok(FileEntry {
+        let response = FileEntry {
             entry_id,
             path: path.to_owned(),
             item: item.to_owned(),
             item_revision,
-        })
+        };
+        if let Some((request_id, fingerprint)) = &request_fingerprint {
+            insert_file_entry_receipt(&transaction, owner, request_id, fingerprint, &response)?;
+            maybe_crash_file_entry_transaction(FileEntryTransactionStage::ReceiptWritten);
+        }
+        transaction.commit().map_err(sql_error)?;
+        maybe_crash_file_entry_transaction(FileEntryTransactionStage::Committed);
+        Ok(response)
     }
 
     /// Move or rename one logical path. The source identity survives the move;
@@ -1068,13 +1121,53 @@ impl SqliteItemStore {
         to: &str,
         replace: bool,
     ) -> Result<FileEntry, StoreError> {
+        self.move_file_entry_inner(owner, from, to, replace, None)
+    }
+
+    pub fn move_file_entry_with_request(
+        &mut self,
+        owner: &str,
+        request_id: &str,
+        from: &str,
+        to: &str,
+        replace: bool,
+    ) -> Result<FileEntry, StoreError> {
+        self.move_file_entry_inner(owner, from, to, replace, Some(request_id))
+    }
+
+    fn move_file_entry_inner(
+        &mut self,
+        owner: &str,
+        from: &str,
+        to: &str,
+        replace: bool,
+        request_id: Option<&str>,
+    ) -> Result<FileEntry, StoreError> {
         validate_id(owner)?;
         let from = canonical_entry_path(from)?;
         let to = canonical_entry_path(to)?;
+        let request_fingerprint = if let Some(request_id) = request_id {
+            validate_id(request_id)?;
+            Some((
+                request_id,
+                sqlite_file_entry_fingerprint("move", owner, &[&from, &to], replace),
+            ))
+        } else {
+            None
+        };
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
+        if let Some((request_id, fingerprint)) = &request_fingerprint {
+            if let Some(response) =
+                find_file_entry_receipt(&transaction, owner, request_id, fingerprint)?
+            {
+                transaction.commit().map_err(sql_error)?;
+                return Ok(response);
+            }
+            ensure_file_entry_receipt_capacity(&transaction)?;
+        }
         let source: Option<(u64, String, u64)> = transaction
             .query_row(
                 "SELECT e.entry_id,e.item,h.revision FROM file_entries e \
@@ -1087,13 +1180,19 @@ impl SqliteItemStore {
             .map_err(sql_error)?;
         let (entry_id, item, item_revision) = source.ok_or(StoreError::EntryNotFound)?;
         if from == to {
-            transaction.commit().map_err(sql_error)?;
-            return Ok(FileEntry {
+            let response = FileEntry {
                 entry_id,
                 path: from.to_owned(),
                 item,
                 item_revision,
-            });
+            };
+            if let Some((request_id, fingerprint)) = &request_fingerprint {
+                insert_file_entry_receipt(&transaction, owner, request_id, fingerprint, &response)?;
+                maybe_crash_file_entry_transaction(FileEntryTransactionStage::ReceiptWritten);
+            }
+            transaction.commit().map_err(sql_error)?;
+            maybe_crash_file_entry_transaction(FileEntryTransactionStage::Committed);
+            return Ok(response);
         }
         let destination: Option<u64> = transaction
             .query_row(
@@ -1142,14 +1241,19 @@ impl SqliteItemStore {
             },
         )?;
         maybe_crash_file_entry_transaction(FileEntryTransactionStage::ChangeWritten);
-        transaction.commit().map_err(sql_error)?;
-        maybe_crash_file_entry_transaction(FileEntryTransactionStage::Committed);
-        Ok(FileEntry {
+        let response = FileEntry {
             entry_id,
             path: to.to_owned(),
             item,
             item_revision,
-        })
+        };
+        if let Some((request_id, fingerprint)) = &request_fingerprint {
+            insert_file_entry_receipt(&transaction, owner, request_id, fingerprint, &response)?;
+            maybe_crash_file_entry_transaction(FileEntryTransactionStage::ReceiptWritten);
+        }
+        transaction.commit().map_err(sql_error)?;
+        maybe_crash_file_entry_transaction(FileEntryTransactionStage::Committed);
+        Ok(response)
     }
 
     /// Resolve a canonical logical path within one owner and return the
@@ -1917,6 +2021,73 @@ fn parse_entry_change_kind(kind: &str) -> Result<FileEntryChangeKind, StoreError
     }
 }
 
+fn sqlite_file_entry_fingerprint(
+    operation: &str,
+    owner: &str,
+    args: &[&str],
+    replace: bool,
+) -> String {
+    let mut hash = Sha256::new();
+    for value in std::iter::once(operation)
+        .chain(std::iter::once(owner))
+        .chain(args.iter().copied())
+    {
+        hash.update((value.len() as u32).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    hash.update([u8::from(replace)]);
+    format!("{:x}", hash.finalize())
+}
+
+fn find_file_entry_receipt(
+    transaction: &Transaction<'_>,
+    owner: &str,
+    request_id: &str,
+    fingerprint: &str,
+) -> Result<Option<FileEntry>, StoreError> {
+    let receipt: Option<(String, String)> = transaction.query_row(
+        "SELECT fingerprint,response_json FROM file_entry_receipts WHERE owner=?1 AND request_id=?2",
+        params![owner, request_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional().map_err(sql_error)?;
+    let Some((stored_fingerprint, response)) = receipt else {
+        return Ok(None);
+    };
+    if stored_fingerprint != fingerprint {
+        return Err(StoreError::RequestIdConflict);
+    }
+    serde_json::from_str(&response)
+        .map(Some)
+        .map_err(|_| StoreError::CorruptState)
+}
+
+fn ensure_file_entry_receipt_capacity(transaction: &Transaction<'_>) -> Result<(), StoreError> {
+    let count: u64 = transaction
+        .query_row("SELECT count(*) FROM file_entry_receipts", [], |row| {
+            row.get(0)
+        })
+        .map_err(sql_error)?;
+    if count >= MAX_RECEIPTS {
+        return Err(StoreError::QuotaExceeded);
+    }
+    Ok(())
+}
+
+fn insert_file_entry_receipt(
+    transaction: &Transaction<'_>,
+    owner: &str,
+    request_id: &str,
+    fingerprint: &str,
+    response: &FileEntry,
+) -> Result<(), StoreError> {
+    let response = serde_json::to_string(response).map_err(|_| StoreError::CorruptState)?;
+    transaction.execute(
+        "INSERT INTO file_entry_receipts(owner,request_id,fingerprint,response_json) VALUES(?1,?2,?3,?4)",
+        params![owner, request_id, fingerprint, response],
+    ).map_err(sql_error)?;
+    Ok(())
+}
+
 fn sql_error(error: rusqlite::Error) -> StoreError {
     StoreError::Io(format!("sqlite provider: {error}"))
 }
@@ -1927,6 +2098,7 @@ fn maybe_crash_file_entry_transaction(stage: FileEntryTransactionStage) {
         FileEntryTransactionStage::DestinationDeleted => "destination_deleted",
         FileEntryTransactionStage::EntryWritten => "entry_written",
         FileEntryTransactionStage::ChangeWritten => "change_written",
+        FileEntryTransactionStage::ReceiptWritten => "receipt_written",
         FileEntryTransactionStage::Committed => "committed",
     };
     if std::env::var("OZMA_SQLITE_FILE_ENTRY_CRASH_STAGE").as_deref() == Ok(requested) {
@@ -1990,6 +2162,28 @@ mod tests {
             "move_replace" => {
                 store
                     .move_file_entry("alice", "/src", "/dst", true)
+                    .unwrap();
+            }
+            "create_request" => {
+                store
+                    .create_file_entry_with_request(
+                        "alice",
+                        "crash-request-1",
+                        "/new",
+                        "source",
+                        false,
+                    )
+                    .unwrap();
+            }
+            "move_request" => {
+                store
+                    .move_file_entry_with_request(
+                        "alice",
+                        "crash-request-1",
+                        "/src",
+                        "/archive",
+                        false,
+                    )
                     .unwrap();
             }
             _ => panic!("unknown SQLite file-entry crash operation"),
@@ -2206,6 +2400,12 @@ mod tests {
             ("move_replace", "entry_written", false),
             ("move_replace", "change_written", false),
             ("move_replace", "committed", true),
+            ("create_request", "change_written", false),
+            ("create_request", "receipt_written", false),
+            ("create_request", "committed", true),
+            ("move_request", "change_written", false),
+            ("move_request", "receipt_written", false),
+            ("move_request", "committed", true),
         ];
 
         for (operation, stage, committed) in cases {
@@ -2232,6 +2432,24 @@ mod tests {
                     "move_replace" => expected
                         .move_file_entry("alice", "/src", "/dst", true)
                         .unwrap(),
+                    "create_request" => expected
+                        .create_file_entry_with_request(
+                            "alice",
+                            "crash-request-1",
+                            "/new",
+                            "source",
+                            false,
+                        )
+                        .unwrap(),
+                    "move_request" => expected
+                        .move_file_entry_with_request(
+                            "alice",
+                            "crash-request-1",
+                            "/src",
+                            "/archive",
+                            false,
+                        )
+                        .unwrap(),
                     _ => unreachable!(),
                 };
             }
@@ -2250,13 +2468,60 @@ mod tests {
                 .unwrap();
             assert_eq!(child.code(), Some(73), "{operation} at {stage}");
 
-            let reopened = SqliteItemStore::open(&database).unwrap();
+            let mut reopened = SqliteItemStore::open(&database).unwrap();
             let recovered = sqlite_file_entry_state_dump(&reopened);
             assert_eq!(
                 recovered,
                 if committed { expected } else { baseline },
                 "{operation} at {stage}"
             );
+            if operation.ends_with("_request") {
+                let first = if operation == "create_request" {
+                    reopened
+                        .create_file_entry_with_request(
+                            "alice",
+                            "crash-request-1",
+                            "/new",
+                            "source",
+                            false,
+                        )
+                        .unwrap()
+                } else {
+                    reopened
+                        .move_file_entry_with_request(
+                            "alice",
+                            "crash-request-1",
+                            "/src",
+                            "/archive",
+                            false,
+                        )
+                        .unwrap()
+                };
+                let before_replay = sqlite_file_entry_state_dump(&reopened);
+                let replay = if operation == "create_request" {
+                    reopened
+                        .create_file_entry_with_request(
+                            "alice",
+                            "crash-request-1",
+                            "/new",
+                            "source",
+                            false,
+                        )
+                        .unwrap()
+                } else {
+                    reopened
+                        .move_file_entry_with_request(
+                            "alice",
+                            "crash-request-1",
+                            "/src",
+                            "/archive",
+                            false,
+                        )
+                        .unwrap()
+                };
+                assert_eq!(first, replay, "exact retry after {operation} at {stage}");
+                assert_eq!(sqlite_file_entry_state_dump(&reopened), before_replay);
+            }
             drop(reopened);
             fs::remove_dir_all(base).unwrap();
         }
@@ -3373,6 +3638,60 @@ mod tests {
         );
         drop(sqlite);
         drop(local);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn sqlite_file_entry_request_receipts_replay_exact_response_and_conflict_on_reuse() {
+        let base = path("entry-request-receipts");
+        private_dir(&base);
+        let database = base.join("items.sqlite");
+        let mut store = SqliteItemStore::open(&database).unwrap();
+        store.put("owner", "item", "put-1", 0, b"one").unwrap();
+        let created = store
+            .create_file_entry_with_request("owner", "entry-create-1", "/a", "item", false)
+            .unwrap();
+        let moved = store
+            .move_file_entry_with_request("owner", "entry-move-1", "/a", "/b", false)
+            .unwrap();
+        store.put("owner", "item", "put-2", 1, b"two").unwrap();
+        assert_eq!(
+            store.create_file_entry_with_request("owner", "entry-create-1", "/a", "item", false),
+            Ok(created.clone())
+        );
+        assert_eq!(
+            store.create_file_entry_with_request(
+                "owner",
+                "entry-create-1",
+                "/other",
+                "item",
+                false
+            ),
+            Err(StoreError::RequestIdConflict)
+        );
+        drop(store);
+        let mut reopened = SqliteItemStore::open(&database).unwrap();
+        assert_eq!(
+            reopened.create_file_entry_with_request("owner", "entry-create-1", "/a", "item", false),
+            Ok(created)
+        );
+        assert_eq!(
+            reopened.move_file_entry_with_request("owner", "entry-move-1", "/a", "/b", false),
+            Ok(moved)
+        );
+        assert_eq!(
+            reopened.move_file_entry_with_request("owner", "entry-move-1", "/a", "/c", false),
+            Err(StoreError::RequestIdConflict)
+        );
+        assert_eq!(
+            reopened
+                .file_entry_feed("owner", None, 8)
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+        drop(reopened);
         fs::remove_dir_all(base).unwrap();
     }
 

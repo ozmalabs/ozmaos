@@ -50,6 +50,11 @@ mod config_impl {
         #[cfg(feature = "scm-test-failpoints")]
         #[serde(default)]
         pub diagnostic_crash_after_ozmafs_item_head: Option<OzmafsCrashTarget>,
+        /// Terminates after a signed file-entry mutation writes its entry and
+        /// feed but before its exact-replay receipt commits.
+        #[cfg(feature = "scm-test-failpoints")]
+        #[serde(default)]
+        pub diagnostic_crash_after_ozmafs_file_entry_mutation: Option<OzmafsCrashTarget>,
         /// Low logical byte quota for the installed SCM capacity fixture.
         /// This field is absent from normal and release service builds.
         #[cfg(feature = "scm-test-failpoints")]
@@ -282,6 +287,20 @@ mod config_impl {
                     return Err(
                         "diagnostic_crash_after_ozmafs_item_head owner and item must be bounded identifiers".into(),
                     );
+                }
+            }
+            #[cfg(feature = "scm-test-failpoints")]
+            if let Some(target) = &self.diagnostic_crash_after_ozmafs_file_entry_mutation {
+                if !cfg!(debug_assertions) {
+                    return Err("diagnostic file-entry mutation crash cuts are unavailable in release services".into());
+                }
+                if [&target.owner, &target.item].iter().any(|value| {
+                    value.is_empty()
+                        || value.len() > 256
+                        || value.contains('\0')
+                        || value.chars().any(char::is_control)
+                }) {
+                    return Err("diagnostic file-entry mutation crash target must contain bounded owner and item identifiers".into());
                 }
             }
             #[cfg(feature = "scm-test-failpoints")]
@@ -567,6 +586,16 @@ mod config_impl {
                 .to_string()
                 .contains("diagnostic_crash_after_ozmafs_item_head"));
 
+            let entry_crash_config = config("").replace(
+                "\"launches\":[]",
+                "\"launches\":[],\"diagnostic_crash_after_ozmafs_file_entry_mutation\":{\"owner\":\"scm-owner\",\"item\":\"scm-entry-a\"}",
+            );
+            let error = serde_json::from_str::<ServiceConfig>(&entry_crash_config)
+                .expect_err("default service builds must reject file-entry crash fields");
+            assert!(error
+                .to_string()
+                .contains("diagnostic_crash_after_ozmafs_file_entry_mutation"));
+
             let quota_config = config("").replace(
                 "\"launches\":[]",
                 "\"launches\":[],\"diagnostic_ozmafs_logical_payload_limit_bytes\":12",
@@ -590,6 +619,18 @@ mod config_impl {
             let target = parsed
                 .diagnostic_crash_after_ozmafs_item_head
                 .expect("SCM target should be selected");
+            assert_eq!(target.owner, "scm-owner");
+            assert_eq!(target.item, "scm-entry-a");
+
+            let entry_config = config("").replace(
+                "\"launches\":[]",
+                "\"launches\":[],\"diagnostic_crash_after_ozmafs_file_entry_mutation\":{\"owner\":\"scm-owner\",\"item\":\"scm-entry-a\"}",
+            );
+            let parsed: ServiceConfig = serde_json::from_str(&entry_config)
+                .expect("feature build parses scoped file-entry mutation cut");
+            let target = parsed
+                .diagnostic_crash_after_ozmafs_file_entry_mutation
+                .expect("file-entry mutation target should be selected");
             assert_eq!(target.owner, "scm-owner");
             assert_eq!(target.item, "scm-entry-a");
         }

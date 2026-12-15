@@ -35,6 +35,7 @@ use crate::workload::{LocalWorkloadStore, WorkloadOwnerId, WorkloadRequirements}
 use crate::workload_service::{
     PolicyRequirements, WorkloadAccessOperation, WorkloadAccessPolicy, WorkloadService,
 };
+use ozmaos_core_runtime_services::{FileEntryCreateRequest, FileEntryMoveRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1190,6 +1191,86 @@ where
                     }
                     limit -= 1;
                 }
+            }
+            Operation::OzmaFsEntryCreate => {
+                let body: FileEntryCreateRequest = parse_payload(request)?;
+                let owner = self.settings_policy.owner_for_item_store(context)?;
+                #[cfg(feature = "sqlite-provider")]
+                let entry = if let Some(store) = self.sqlite_item_store.as_deref_mut() {
+                    store.create_file_entry_with_request(
+                        &owner,
+                        &request.request_id,
+                        &body.path,
+                        &body.item,
+                        body.replace,
+                    )
+                } else {
+                    self.item_store
+                        .as_deref_mut()
+                        .ok_or(BrokerFault::Unavailable)?
+                        .create_file_entry_with_request(
+                            &owner,
+                            &request.request_id,
+                            &body.path,
+                            &body.item,
+                            body.replace,
+                        )
+                }
+                .map_err(map_item_store_error)?;
+                #[cfg(not(feature = "sqlite-provider"))]
+                let entry = self
+                    .item_store
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Unavailable)?
+                    .create_file_entry_with_request(
+                        &owner,
+                        &request.request_id,
+                        &body.path,
+                        &body.item,
+                        body.replace,
+                    )
+                    .map_err(map_item_store_error)?;
+                serde_json::to_value(entry).map_err(|_| BrokerFault::Unavailable)
+            }
+            Operation::OzmaFsEntryMove => {
+                let body: FileEntryMoveRequest = parse_payload(request)?;
+                let owner = self.settings_policy.owner_for_item_store(context)?;
+                #[cfg(feature = "sqlite-provider")]
+                let entry = if let Some(store) = self.sqlite_item_store.as_deref_mut() {
+                    store.move_file_entry_with_request(
+                        &owner,
+                        &request.request_id,
+                        &body.from,
+                        &body.to,
+                        body.replace,
+                    )
+                } else {
+                    self.item_store
+                        .as_deref_mut()
+                        .ok_or(BrokerFault::Unavailable)?
+                        .move_file_entry_with_request(
+                            &owner,
+                            &request.request_id,
+                            &body.from,
+                            &body.to,
+                            body.replace,
+                        )
+                }
+                .map_err(map_item_store_error)?;
+                #[cfg(not(feature = "sqlite-provider"))]
+                let entry = self
+                    .item_store
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Unavailable)?
+                    .move_file_entry_with_request(
+                        &owner,
+                        &request.request_id,
+                        &body.from,
+                        &body.to,
+                        body.replace,
+                    )
+                    .map_err(map_item_store_error)?;
+                serde_json::to_value(entry).map_err(|_| BrokerFault::Unavailable)
             }
             Operation::OzmaFsWarm => {
                 let body: ItemWarmRequest = parse_payload(request)?;

@@ -38,7 +38,7 @@ static void fake_release(void *user_data, uint8_t *response, size_t response_len
 int main(void) {
     struct fake_state state = {0};
     const ozma_provider_v1_t provider = {
-        UINT32_C(0x0001000f), (uint32_t)sizeof(ozma_provider_v1_t), &state,
+        UINT32_C(0x00010011), (uint32_t)sizeof(ozma_provider_v1_t), &state,
         fake_exchange, fake_release};
     ozma_client_t *client = NULL;
     assert(ozma_client_create(&provider, &client) == OZMA_STATUS_OK);
@@ -102,12 +102,46 @@ int main(void) {
     assert(response == NULL && state.calls == 5 && state.releases == 5);
     ozma_client_destroy(abi_114_client);
 
+    state.expected_operation = OZMA_OPERATION_OZMAFS_ENTRY_CREATE;
+    state.expected_request =
+        "{\"item\":\"readme\",\"path\":\"/docs/readme.md\",\"replace\":false}";
+    static const uint8_t item[] = "readme";
+    assert(ozma_ozmafs_entry_create(client, item, sizeof(item) - 1, path,
+                                    sizeof(path) - 1, 0, &response) == OZMA_STATUS_OK);
+    assert(response != NULL);
+    ozma_buffer_destroy(response);
+
+    state.expected_operation = OZMA_OPERATION_OZMAFS_ENTRY_MOVE;
+    state.expected_request =
+        "{\"from\":\"/docs/old.md\",\"replace\":true,\"to\":\"/docs/new.md\"}";
+    static const uint8_t from[] = "/docs/old.md";
+    static const uint8_t to[] = "/docs/new.md";
+    assert(ozma_ozmafs_entry_move(client, from, sizeof(from) - 1, to,
+                                  sizeof(to) - 1, 1, &response) == OZMA_STATUS_OK);
+    assert(response != NULL);
+    ozma_buffer_destroy(response);
+    assert(ozma_ozmafs_entry_move(client, from, sizeof(from) - 1, to,
+                                  sizeof(to) - 1, 2, &response) ==
+           OZMA_STATUS_INVALID_ARGUMENT);
+    assert(response == NULL && state.calls == 7 && state.releases == 7);
+
+    const ozma_provider_v1_t abi_116_provider = {
+        UINT32_C(0x00010010), (uint32_t)sizeof(ozma_provider_v1_t), &state,
+        fake_exchange, fake_release};
+    ozma_client_t *abi_116_client = NULL;
+    assert(ozma_client_create(&abi_116_provider, &abi_116_client) == OZMA_STATUS_OK);
+    assert(ozma_ozmafs_entry_create(abi_116_client, item, sizeof(item) - 1, path,
+                                    sizeof(path) - 1, 0, &response) ==
+           OZMA_STATUS_UNSUPPORTED_OPERATION);
+    assert(response == NULL && state.calls == 7 && state.releases == 7);
+    ozma_client_destroy(abi_116_client);
+
     state.expected_operation = OZMA_OPERATION_OZMAFS_ENTRY_LOOKUP;
     state.expected_request = "{\"path\":\"/docs/readme.md\"}";
     state.status = OZMA_STATUS_DENIED;
     assert(ozma_ozmafs_entry_lookup(client, path, sizeof(path) - 1, &response) ==
            OZMA_STATUS_DENIED);
-    assert(response == NULL && state.calls == 6 && state.releases == 6);
+    assert(response == NULL && state.calls == 8 && state.releases == 8);
     ozma_client_destroy(client);
     return 0;
 }

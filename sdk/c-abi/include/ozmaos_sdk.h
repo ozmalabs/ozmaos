@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define OZMA_SDK_ABI_VERSION UINT32_C(0x00010010)
+#define OZMA_SDK_ABI_VERSION UINT32_C(0x00010011)
 #define OZMA_LOG_MAX_STREAM_BYTES 128
 #define OZMA_LOG_MAX_RECORD_BYTES 8192
 #define OZMA_LOG_MAX_PAGE 16
@@ -121,7 +121,9 @@ typedef enum ozma_operation {
     OZMA_OPERATION_OZMAFS_ENTRY_FEED = 36,
     OZMA_OPERATION_OZMAFS_ENTRY_SNAPSHOT = 37,
     OZMA_OPERATION_OZMALOG_APPEND_SEQUENCED = 44,
-    OZMA_OPERATION_OZMALOG_HEAD = 45
+    OZMA_OPERATION_OZMALOG_HEAD = 45,
+    OZMA_OPERATION_OZMAFS_ENTRY_CREATE = 46,
+    OZMA_OPERATION_OZMAFS_ENTRY_MOVE = 47
 } ozma_operation_t;
 
 /*
@@ -272,6 +274,22 @@ ozma_status_t ozma_ozmafs_entry_feed(
 ozma_status_t ozma_ozmafs_entry_snapshot(
     ozma_client_t *client, const ozma_file_entry_snapshot_cursor_t *cursor,
     uint32_t limit, ozma_buffer_t **out_response);
+
+/* ABI 1.17 file-entry mutation helpers. Provider/server support is required
+ * separately. Retries with the exact same operation and payload derive the
+ * same stable request ID and replay the original receipt. */
+ozma_status_t ozma_ozmafs_entry_create(
+    ozma_client_t *client,
+    const uint8_t *item, size_t item_len,
+    const uint8_t *path, size_t path_len,
+    uint32_t replace,
+    ozma_buffer_t **out_response);
+ozma_status_t ozma_ozmafs_entry_move(
+    ozma_client_t *client,
+    const uint8_t *from, size_t from_len,
+    const uint8_t *to, size_t to_len,
+    uint32_t replace,
+    ozma_buffer_t **out_response);
 
 const uint8_t *ozma_buffer_data(const ozma_buffer_t *buffer);
 size_t ozma_buffer_len(const ozma_buffer_t *buffer);

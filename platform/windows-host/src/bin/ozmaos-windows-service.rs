@@ -95,6 +95,19 @@ mod windows_main {
                 std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_ITEM", &target.item);
                 self.startup_stage("ozmafs-test-crash:item_put_after_head:armed");
             }
+            #[cfg(feature = "scm-test-failpoints")]
+            if let Some(target) = &self
+                .config
+                .diagnostic_crash_after_ozmafs_file_entry_mutation
+            {
+                std::env::set_var(
+                    "OZMAOS_TEST_OZMAFS_CRASH_AT",
+                    "entry_mutation_before_receipt",
+                );
+                std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_OWNER", &target.owner);
+                std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_ITEM", &target.item);
+                self.startup_stage("ozmafs-test-crash:entry_mutation_before_receipt:armed");
+            }
             #[cfg(debug_assertions)]
             self.startup_stage(&format!(
                 "ace-journal-crash-hook:{}",

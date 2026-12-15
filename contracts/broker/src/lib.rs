@@ -55,6 +55,12 @@ pub enum Operation {
     OzmaFsEntryLookup,
     OzmaFsEntryFeed,
     OzmaFsEntrySnapshot,
+    /// Idempotently create a logical path-to-item edge. The request ID scopes
+    /// the durable operation receipt under the authenticated owner.
+    OzmaFsEntryCreate,
+    /// Idempotently move a logical path-to-item edge under the authenticated
+    /// owner, preserving the entry identity.
+    OzmaFsEntryMove,
     OzmaLogAppend,
     /// Sequence-checked append. Its payload includes the stream's expected
     /// previous sequence so stale retries cannot append twice after their

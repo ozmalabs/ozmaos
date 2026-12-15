@@ -11,7 +11,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
-pub const ABI_VERSION: u32 = 0x0001_0010;
+pub const ABI_VERSION: u32 = 0x0001_0011;
 const MAX_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LOG_STREAM_BYTES: usize = 128;
 const MAX_LOG_RECORD_BYTES: usize = 8 * 1024;
@@ -1061,6 +1061,110 @@ pub unsafe extern "C" fn ozma_ozmafs_entry_snapshot(
     })
 }
 
+/// Create or replace a file-entry mapping through broker operation 46.
+/// The returned response buffer retains the provider's JSON receipt.
+/// Exact retries of the same item, path, and replace values replay the same
+/// request ID; change the payload to request a distinct operation.
+#[no_mangle]
+/// # Safety
+/// `client`, `out_response`, and both string ranges must be valid for this
+/// call. `replace` must be zero or one.
+pub unsafe extern "C" fn ozma_ozmafs_entry_create(
+    client: *mut OzmaClient,
+    item: *const u8,
+    item_len: usize,
+    path: *const u8,
+    path_len: usize,
+    replace: u32,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if out_response.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        unsafe { *out_response = ptr::null_mut() };
+        if replace > 1 {
+            return OzmaStatus::InvalidArgument;
+        }
+        // SAFETY: caller provides the declared UTF-8 ranges.
+        let (item, path) = match unsafe {
+            (
+                residency_string(item, item_len),
+                residency_string(path, path_len),
+            )
+        } {
+            (Ok(item), Ok(path)) => (item, path),
+            (item, path) => {
+                return item
+                    .err()
+                    .or_else(|| path.err())
+                    .unwrap_or(OzmaStatus::InvalidArgument)
+            }
+        };
+        // SAFETY: payload storage remains live during the synchronous call.
+        unsafe {
+            typed_exchange(
+                client,
+                46,
+                serde_json::json!({"item":item,"path":path,"replace":replace != 0}),
+                out_response,
+            )
+        }
+    })
+}
+
+/// Move or replace a file-entry mapping through broker operation 47.
+/// The returned response buffer retains the provider's JSON receipt.
+/// Exact retries of the same from, to, and replace values replay the same
+/// request ID; change the payload to request a distinct operation.
+#[no_mangle]
+/// # Safety
+/// `client`, `out_response`, and both path ranges must be valid for this call.
+/// `replace` must be zero or one.
+pub unsafe extern "C" fn ozma_ozmafs_entry_move(
+    client: *mut OzmaClient,
+    from: *const u8,
+    from_len: usize,
+    to: *const u8,
+    to_len: usize,
+    replace: u32,
+    out_response: *mut *mut OzmaBuffer,
+) -> OzmaStatus {
+    ffi_status(|| {
+        if out_response.is_null() {
+            return OzmaStatus::InvalidArgument;
+        }
+        unsafe { *out_response = ptr::null_mut() };
+        if replace > 1 {
+            return OzmaStatus::InvalidArgument;
+        }
+        // SAFETY: caller provides the declared UTF-8 ranges.
+        let (from, to) = match unsafe {
+            (
+                residency_string(from, from_len),
+                residency_string(to, to_len),
+            )
+        } {
+            (Ok(from), Ok(to)) => (from, to),
+            (from, to) => {
+                return from
+                    .err()
+                    .or_else(|| to.err())
+                    .unwrap_or(OzmaStatus::InvalidArgument)
+            }
+        };
+        // SAFETY: payload storage remains live during the synchronous call.
+        unsafe {
+            typed_exchange(
+                client,
+                47,
+                serde_json::json!({"from":from,"to":to,"replace":replace != 0}),
+                out_response,
+            )
+        }
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn ozma_sdk_abi_version() -> u32 {
     ABI_VERSION
@@ -1277,7 +1381,7 @@ pub unsafe extern "C" fn ozma_client_destroy(client: *mut OzmaClient) {
 }
 
 fn operation_is_supported(code: u32) -> bool {
-    (1..=37).contains(&code) || (44..=45).contains(&code)
+    (1..=37).contains(&code) || (44..=47).contains(&code)
 }
 
 fn operation_is_supported_for_abi(code: u32, provider_abi: u32) -> bool {
@@ -1285,7 +1389,8 @@ fn operation_is_supported_for_abi(code: u32, provider_abi: u32) -> bool {
         && (code <= 34
             || ((35..=36).contains(&code) && provider_abi >> 16 == 1 && provider_abi as u16 >= 12)
             || (code == 37 && provider_abi >> 16 == 1 && provider_abi as u16 >= 15)
-            || ((44..=45).contains(&code) && provider_abi >> 16 == 1 && provider_abi as u16 >= 16))
+            || ((44..=45).contains(&code) && provider_abi >> 16 == 1 && provider_abi as u16 >= 16)
+            || ((46..=47).contains(&code) && provider_abi >> 16 == 1 && provider_abi as u16 >= 17))
 }
 
 fn abi_version_supported(requested: u32) -> bool {
@@ -1433,6 +1538,8 @@ mod tests {
         assert!(operation_is_supported(37));
         assert!(operation_is_supported(44));
         assert!(operation_is_supported(45));
+        assert!(operation_is_supported(46));
+        assert!(operation_is_supported(47));
         assert!(!operation_is_supported(38));
         assert!(!operation_is_supported(43));
     }
@@ -1452,6 +1559,10 @@ mod tests {
         assert!(!operation_is_supported_for_abi(45, 0x0001_000f));
         assert!(operation_is_supported_for_abi(44, 0x0001_0010));
         assert!(operation_is_supported_for_abi(45, 0x0001_0010));
+        assert!(!operation_is_supported_for_abi(46, 0x0001_0010));
+        assert!(!operation_is_supported_for_abi(47, 0x0001_0010));
+        assert!(operation_is_supported_for_abi(46, 0x0001_0011));
+        assert!(operation_is_supported_for_abi(47, 0x0001_0011));
     }
 
     #[test]
@@ -1468,9 +1579,10 @@ mod tests {
         assert!(abi_version_supported(0x0001_000d));
         assert!(abi_version_supported(0x0001_000e));
         assert!(abi_version_supported(0x0001_000f));
-        assert_eq!(ABI_VERSION, 0x0001_0010);
+        assert_eq!(ABI_VERSION, 0x0001_0011);
         assert!(abi_version_supported(0x0001_0010));
-        assert!(!abi_version_supported(0x0001_0011));
+        assert!(abi_version_supported(0x0001_0011));
+        assert!(!abi_version_supported(0x0001_0012));
         assert!(!abi_version_supported(0x0002_0000));
         assert!(!abi_version_supported(0x0000_0000));
     }

@@ -194,6 +194,8 @@ struct Persisted {
     file_entries: Vec<FileEntryRecord>,
     #[serde(default)]
     file_entry_changes: Vec<FileEntryChangeRecord>,
+    #[serde(default)]
+    file_entry_receipts: Vec<FileEntryMutationReceiptRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +212,15 @@ struct FileEntryRecord {
 struct FileEntryChangeRecord {
     owner: String,
     change: FileEntryChange,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileEntryMutationReceiptRecord {
+    owner: String,
+    request_id: String,
+    fingerprint: String,
+    response: FileEntry,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -329,6 +340,7 @@ impl LocalItemStore {
                 receipts: Vec::new(),
                 file_entries: Vec::new(),
                 file_entry_changes: Vec::new(),
+                file_entry_receipts: Vec::new(),
             },
             Err(error) => return Err(error.into()),
         };
@@ -698,9 +710,47 @@ impl LocalItemStore {
         item: &str,
         replace: bool,
     ) -> Result<FileEntry, StoreError> {
+        self.create_file_entry_inner(owner, path, item, replace, None)
+    }
+
+    /// Create a logical entry with a durable owner-scoped idempotency key.
+    /// Exact retries return the original response even if the entry has since
+    /// moved or the referenced item's head has advanced.
+    pub fn create_file_entry_with_request(
+        &mut self,
+        owner: &str,
+        request_id: &str,
+        path: &str,
+        item: &str,
+        replace: bool,
+    ) -> Result<FileEntry, StoreError> {
+        self.create_file_entry_inner(owner, path, item, replace, Some(request_id))
+    }
+
+    fn create_file_entry_inner(
+        &mut self,
+        owner: &str,
+        path: &str,
+        item: &str,
+        replace: bool,
+        request_id: Option<&str>,
+    ) -> Result<FileEntry, StoreError> {
         validate_id(owner, "owner")?;
         validate_id(item, "item")?;
         let path = canonical_entry_path(path)?;
+        let request_fingerprint = if let Some(request_id) = request_id {
+            validate_id(request_id, "request id")?;
+            let digest = file_entry_request_fingerprint("create", owner, &[&path, item], replace);
+            if let Some(receipt) = self.file_entry_mutation_receipt(owner, request_id, &digest)? {
+                return Ok(receipt);
+            }
+            if self.state.file_entry_receipts.len() >= MAX_RECEIPTS {
+                return Err(StoreError::QuotaExceeded);
+            }
+            Some((request_id, digest))
+        } else {
+            None
+        };
         let item_record = self
             .state
             .items
@@ -762,13 +812,23 @@ impl LocalItemStore {
                 replaced_entry_id,
             },
         )?;
-        self.persist_state(next)?;
-        Ok(FileEntry {
+        let response = FileEntry {
             entry_id,
             path: path.to_owned(),
             item: item.to_owned(),
             item_revision,
-        })
+        };
+        if let Some((request_id, fingerprint)) = request_fingerprint {
+            next.file_entry_receipts
+                .push(FileEntryMutationReceiptRecord {
+                    owner: owner.to_owned(),
+                    request_id: request_id.to_owned(),
+                    fingerprint,
+                    response: response.clone(),
+                });
+        }
+        self.persist_state(next)?;
+        Ok(response)
     }
 
     /// Move or rename a logical entry. Its identity is preserved. Replacing an
@@ -780,9 +840,45 @@ impl LocalItemStore {
         to: &str,
         replace: bool,
     ) -> Result<FileEntry, StoreError> {
+        self.move_file_entry_inner(owner, from, to, replace, None)
+    }
+
+    /// Move a logical entry with a durable owner-scoped idempotency key.
+    pub fn move_file_entry_with_request(
+        &mut self,
+        owner: &str,
+        request_id: &str,
+        from: &str,
+        to: &str,
+        replace: bool,
+    ) -> Result<FileEntry, StoreError> {
+        self.move_file_entry_inner(owner, from, to, replace, Some(request_id))
+    }
+
+    fn move_file_entry_inner(
+        &mut self,
+        owner: &str,
+        from: &str,
+        to: &str,
+        replace: bool,
+        request_id: Option<&str>,
+    ) -> Result<FileEntry, StoreError> {
         validate_id(owner, "owner")?;
         let from = canonical_entry_path(from)?;
         let to = canonical_entry_path(to)?;
+        let request_fingerprint = if let Some(request_id) = request_id {
+            validate_id(request_id, "request id")?;
+            let digest = file_entry_request_fingerprint("move", owner, &[&from, &to], replace);
+            if let Some(receipt) = self.file_entry_mutation_receipt(owner, request_id, &digest)? {
+                return Ok(receipt);
+            }
+            if self.state.file_entry_receipts.len() >= MAX_RECEIPTS {
+                return Err(StoreError::QuotaExceeded);
+            }
+            Some((request_id, digest))
+        } else {
+            None
+        };
         let source = self
             .state
             .file_entries
@@ -798,12 +894,24 @@ impl LocalItemStore {
             .map(|record| record.head)
             .ok_or(StoreError::CorruptState)?;
         if from == to {
-            return Ok(FileEntry {
+            let response = FileEntry {
                 entry_id: source.entry_id,
                 path: from.to_owned(),
                 item: source.item,
                 item_revision,
-            });
+            };
+            if let Some((request_id, fingerprint)) = request_fingerprint {
+                let mut next = self.state.clone();
+                next.file_entry_receipts
+                    .push(FileEntryMutationReceiptRecord {
+                        owner: owner.to_owned(),
+                        request_id: request_id.to_owned(),
+                        fingerprint,
+                        response: response.clone(),
+                    });
+                self.persist_state(next)?;
+            }
+            return Ok(response);
         }
         let destination = self
             .state
@@ -847,13 +955,43 @@ impl LocalItemStore {
                 replaced_entry_id: destination.map(|entry| entry.entry_id),
             },
         )?;
-        self.persist_state(next)?;
-        Ok(FileEntry {
+        let response = FileEntry {
             entry_id: source.entry_id,
             path: to.to_owned(),
             item: source.item,
             item_revision,
-        })
+        };
+        if let Some((request_id, fingerprint)) = request_fingerprint {
+            next.file_entry_receipts
+                .push(FileEntryMutationReceiptRecord {
+                    owner: owner.to_owned(),
+                    request_id: request_id.to_owned(),
+                    fingerprint,
+                    response: response.clone(),
+                });
+        }
+        self.persist_state(next)?;
+        Ok(response)
+    }
+
+    fn file_entry_mutation_receipt(
+        &self,
+        owner: &str,
+        request_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<FileEntry>, StoreError> {
+        let Some(receipt) = self
+            .state
+            .file_entry_receipts
+            .iter()
+            .find(|receipt| receipt.owner == owner && receipt.request_id == request_id)
+        else {
+            return Ok(None);
+        };
+        if receipt.fingerprint != fingerprint {
+            return Err(StoreError::RequestIdConflict);
+        }
+        Ok(Some(receipt.response.clone()))
     }
 
     /// Resolve one logical path within the caller's owner and return the
@@ -2572,6 +2710,24 @@ fn fingerprint(owner: &str, item: &str, expected: u64, digest: &str, size: u64) 
     format!("{:x}", hash.finalize())
 }
 
+fn file_entry_request_fingerprint(
+    operation: &str,
+    owner: &str,
+    arguments: &[&str],
+    replace: bool,
+) -> String {
+    let mut hash = Sha256::new();
+    for value in std::iter::once(operation)
+        .chain(std::iter::once(owner))
+        .chain(arguments.iter().copied())
+    {
+        hash.update((value.len() as u32).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    hash.update([u8::from(replace)]);
+    format!("{:x}", hash.finalize())
+}
+
 fn validate_state(state: &Persisted) -> Result<(), StoreError> {
     if state.format != FORMAT
         || state.next_revision == 0
@@ -2580,6 +2736,7 @@ fn validate_state(state: &Persisted) -> Result<(), StoreError> {
         || state.stored_bytes > MAX_STORE_BYTES
         || state.file_entries.len() > MAX_FILE_ENTRIES_TOTAL
         || state.file_entry_changes.len() > MAX_FILE_ENTRY_CHANGES_TOTAL
+        || state.file_entry_receipts.len() > MAX_RECEIPTS
     {
         return Err(StoreError::CorruptState);
     }
@@ -2589,6 +2746,7 @@ fn validate_state(state: &Persisted) -> Result<(), StoreError> {
     let mut entry_paths = std::collections::BTreeSet::new();
     let mut entry_ids = std::collections::BTreeSet::new();
     let mut entry_sequences = BTreeMap::<&str, u64>::new();
+    let mut file_entry_receipts = std::collections::BTreeSet::new();
     let mut total = 0u64;
     for item in &state.items {
         validate_id(&item.owner, "owner").map_err(|_| StoreError::CorruptState)?;
@@ -2666,6 +2824,23 @@ fn validate_state(state: &Persisted) -> Result<(), StoreError> {
             || change
                 .replaced_entry_id
                 .is_some_and(|replaced_id| replaced_id == change.entry_id || replaced_id == 0)
+        {
+            return Err(StoreError::CorruptState);
+        }
+    }
+    for receipt in &state.file_entry_receipts {
+        validate_id(&receipt.owner, "owner").map_err(|_| StoreError::CorruptState)?;
+        validate_id(&receipt.request_id, "request id").map_err(|_| StoreError::CorruptState)?;
+        if receipt.fingerprint.len() != 64
+            || !receipt
+                .fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || receipt.response.entry_id == 0
+            || canonical_entry_path(&receipt.response.path).is_err()
+            || validate_id(&receipt.response.item, "item").is_err()
+            || receipt.response.item_revision == 0
+            || !file_entry_receipts.insert((receipt.owner.as_str(), receipt.request_id.as_str()))
         {
             return Err(StoreError::CorruptState);
         }
@@ -3679,6 +3854,59 @@ mod tests {
     }
 
     #[test]
+    fn file_entry_request_receipts_replay_exact_response_and_conflict_on_reuse() {
+        let root = temp_store();
+        let mut store = open_item_store_retry(&root).unwrap();
+        store.put("owner", "item", "put-1", 0, b"one").unwrap();
+        let created = store
+            .create_file_entry_with_request("owner", "entry-create-1", "/a", "item", false)
+            .unwrap();
+        store
+            .move_file_entry_with_request("owner", "entry-move-1", "/a", "/b", false)
+            .unwrap();
+        store.put("owner", "item", "put-2", 1, b"two").unwrap();
+        assert_eq!(
+            store.create_file_entry_with_request("owner", "entry-create-1", "/a", "item", false),
+            Ok(created.clone())
+        );
+        assert_eq!(
+            store.create_file_entry_with_request(
+                "owner",
+                "entry-create-1",
+                "/other",
+                "item",
+                false
+            ),
+            Err(StoreError::RequestIdConflict)
+        );
+        drop(store);
+        let mut reopened = open_item_store_retry(&root).unwrap();
+        assert_eq!(
+            reopened.create_file_entry_with_request("owner", "entry-create-1", "/a", "item", false),
+            Ok(created)
+        );
+        let moved = reopened
+            .move_file_entry_with_request("owner", "entry-move-1", "/a", "/b", false)
+            .unwrap();
+        assert_eq!(moved.path, "/b");
+        assert_eq!(moved.item_revision, 1);
+        assert_eq!(
+            reopened.move_file_entry_with_request("owner", "entry-move-1", "/a", "/c", false),
+            Err(StoreError::RequestIdConflict)
+        );
+        assert_eq!(
+            reopened
+                .file_entry_feed("owner", None, 8)
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+        drop(reopened);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn local_file_entry_graph_persists_moves_replacements_and_old_catalogs() {
         let root = temp_store();
         let mut store = open_item_store_retry(&root).unwrap();
@@ -4035,7 +4263,7 @@ mod tests {
             .put("bob", "foreign", "content-foreign", 0, b"foreign")
             .unwrap();
         match operation {
-            "create" => {
+            "create" | "create_request" => {
                 store
                     .create_file_entry("alice", "/docs/original", "primary", false)
                     .unwrap();
@@ -4051,7 +4279,7 @@ mod tests {
                     .create_file_entry("bob", "/docs/foreign", "foreign", false)
                     .unwrap();
             }
-            "move" => {
+            "move" | "move_request" => {
                 store
                     .create_file_entry("alice", "/docs/source", "primary", false)
                     .unwrap();
@@ -4095,6 +4323,28 @@ mod tests {
             "move_replace" => {
                 store
                     .move_file_entry("alice", "/docs/source", "/docs/destination", true)
+                    .unwrap();
+            }
+            "create_request" => {
+                store
+                    .create_file_entry_with_request(
+                        "alice",
+                        "crash-request-1",
+                        "/docs/new",
+                        "secondary",
+                        false,
+                    )
+                    .unwrap();
+            }
+            "move_request" => {
+                store
+                    .move_file_entry_with_request(
+                        "alice",
+                        "crash-request-1",
+                        "/docs/source",
+                        "/archive/source",
+                        false,
+                    )
                     .unwrap();
             }
             _ => panic!("unknown file-entry crash operation {operation}"),
@@ -4159,7 +4409,14 @@ mod tests {
             PublishStage::CatalogRenamed,
             PublishStage::CatalogDirectorySynced,
         ];
-        let operations = ["create", "replace", "move", "move_replace"];
+        let operations = [
+            "create",
+            "replace",
+            "move",
+            "move_replace",
+            "create_request",
+            "move_request",
+        ];
         for operation in operations {
             let baseline_root = temp_store();
             let baseline_store = seed_file_entry_crash_case(&baseline_root, operation);
@@ -4190,7 +4447,7 @@ mod tests {
                     "{operation} cut at {cut:?}"
                 );
 
-                let reopened = open_item_store_retry(&root).unwrap();
+                let mut reopened = open_item_store_retry(&root).unwrap();
                 let committed = matches!(
                     cut,
                     PublishStage::CatalogRenamed | PublishStage::CatalogDirectorySynced
@@ -4214,6 +4471,56 @@ mod tests {
                     }),
                     "catalog temporary leaked after {operation} cut at {cut:?}"
                 );
+                if operation.ends_with("_request") {
+                    let first = if operation == "create_request" {
+                        reopened
+                            .create_file_entry_with_request(
+                                "alice",
+                                "crash-request-1",
+                                "/docs/new",
+                                "secondary",
+                                false,
+                            )
+                            .unwrap()
+                    } else {
+                        reopened
+                            .move_file_entry_with_request(
+                                "alice",
+                                "crash-request-1",
+                                "/docs/source",
+                                "/archive/source",
+                                false,
+                            )
+                            .unwrap()
+                    };
+                    let before_replay = file_entry_crash_observables(&reopened);
+                    let replay = if operation == "create_request" {
+                        reopened
+                            .create_file_entry_with_request(
+                                "alice",
+                                "crash-request-1",
+                                "/docs/new",
+                                "secondary",
+                                false,
+                            )
+                            .unwrap()
+                    } else {
+                        reopened
+                            .move_file_entry_with_request(
+                                "alice",
+                                "crash-request-1",
+                                "/docs/source",
+                                "/archive/source",
+                                false,
+                            )
+                            .unwrap()
+                    };
+                    assert_eq!(
+                        first, replay,
+                        "exact retry after {operation} cut at {cut:?}"
+                    );
+                    assert_eq!(file_entry_crash_observables(&reopened), before_replay);
+                }
                 drop(reopened);
                 fs::remove_dir_all(root).unwrap();
             }

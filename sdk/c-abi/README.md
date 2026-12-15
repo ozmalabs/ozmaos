@@ -1,7 +1,7 @@
 # OzmaOS C transport ABI (development scaffold)
 
 `include/ozmaos_sdk.h` is the versioned C consumer contract. The current
-version is `1.16`; the library accepts same-major requested versions at or
+version is `1.17`; the library accepts same-major requested versions at or
 below its minor version and reports the current version through
 `ozma_sdk_negotiate_abi`. Provider creation follows the same rule and still
 checks the provider struct size before reading its v1 fields.
@@ -42,6 +42,13 @@ recover the pending request. Stale/future requests must be surfaced as
 conflicts, not automatically resent with a new sequence. The existing
 operation 20 helper and wire shape remain available for legacy clients. New
 operations require an ABI 1.16 provider.
+ABI 1.17 adds typed C/C++ helpers for file-entry create (operation 46,
+`{item,path,replace}`) and move (operation 47, `{from,to,replace}`). Exact
+operation/payload retries derive the same request ID from the transport's
+operation plus canonical payload digest; retain the original arguments after
+an ambiguous reply. These are client-surface additions only: current server
+providers do not implement operations 46–47 and may return `Unsupported`.
+They require an ABI 1.17 provider.
 `examples/fake_settings_client.c`
 shows client creation, one exchange, response access, and handle destruction.
 Its provider is deliberately fake; it demonstrates the transport seam and is
@@ -106,7 +113,8 @@ The expected output is `{"value":"dark"}`. The extended contract smoke is
   release, 20-22 legacy log append/tail/export, 23-28 collaboration
   open/join/propose/observe/revoke/close, 29 payload-bearing collaboration
   observe, 30 typed status read, and 31 mapping bootstrap. Operations 44–45
-  provide sequenced log append and append-authorized head lookup. Operation 31 was
+  provide sequenced log append and append-authorized head lookup; operations
+  46–47 provide typed file-entry create/move payloads. Operation 31 was
   added in ABI 1.8 and requires a separate manifest capability and local
   operation grant. These operations accept the broker's
   bounded typed JSON payloads and retain the same typed error mapping as the
@@ -128,6 +136,11 @@ The expected output is `{"value":"dark"}`. The extended contract smoke is
   replay a pending append; a stale sequence must be surfaced for reconciliation
   rather than retried as a new append. A head query followed by resubmission at
   that new head starts a new append and cannot resolve an earlier lost reply.
+- ABI 1.17 provides `ozma_ozmafs_entry_create` and
+  `ozma_ozmafs_entry_move`. Exact retries of the same operation and payload
+  reuse the transport-derived request ID; keep and resend the original fields
+  after an ambiguous reply. The current broker/server does not yet implement
+  these operations, so its response may report unsupported.
 - A major version change is incompatible. Minor additions preserve the v1
   prefix and are accepted by newer shims when the caller requests an older
   minor version; a caller requesting a newer minor is rejected.

@@ -75,6 +75,8 @@ enum Operation {
     OzmaFsEntrySnapshot,
     OzmaLogAppendSequenced,
     OzmaLogHead,
+    OzmaFsEntryCreate,
+    OzmaFsEntryMove,
 }
 
 #[derive(Serialize)]
@@ -502,6 +504,8 @@ fn operation_from_code(code: u32) -> Option<Operation> {
         37 => Some(Operation::OzmaFsEntrySnapshot),
         44 => Some(Operation::OzmaLogAppendSequenced),
         45 => Some(Operation::OzmaLogHead),
+        46 => Some(Operation::OzmaFsEntryCreate),
+        47 => Some(Operation::OzmaFsEntryMove),
         _ => None,
     }
 }
@@ -698,6 +702,14 @@ mod tests {
             serde_json::to_string(&operation_from_code(45).unwrap()).unwrap(),
             "\"ozma_log_head\""
         );
+        assert_eq!(
+            serde_json::to_string(&operation_from_code(46).unwrap()).unwrap(),
+            "\"ozma_fs_entry_create\""
+        );
+        assert_eq!(
+            serde_json::to_string(&operation_from_code(47).unwrap()).unwrap(),
+            "\"ozma_fs_entry_move\""
+        );
         let first = stable_request_id(
             Operation::OzmaLogAppendSequenced,
             &serde_json::json!({
@@ -717,6 +729,32 @@ mod tests {
         )
         .unwrap();
         assert_ne!(first, next);
+        let create_payload = serde_json::json!({
+            "item":"readme",
+            "path":"/docs/readme.md",
+            "replace":false
+        });
+        let create_id = stable_request_id(Operation::OzmaFsEntryCreate, &create_payload).unwrap();
+        assert_eq!(
+            create_id,
+            stable_request_id(Operation::OzmaFsEntryCreate, &create_payload).unwrap()
+        );
+        assert_ne!(
+            create_id,
+            stable_request_id(
+                Operation::OzmaFsEntryCreate,
+                &serde_json::json!({
+                    "item":"readme",
+                    "path":"/docs/readme.md",
+                    "replace":true
+                })
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            create_id,
+            stable_request_id(Operation::OzmaFsEntryMove, &create_payload).unwrap()
+        );
         assert!(matches!(
             operation_from_code(23),
             Some(Operation::OzmaFsSessionOpen)

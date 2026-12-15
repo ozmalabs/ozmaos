@@ -340,6 +340,30 @@ public:
         return response(buffer);
     }
 
+    // Exact retries of these mutation calls use the same operation/payload
+    // digest and therefore the same broker request ID. Change a payload field
+    // to express a distinct mutation. The server must separately implement
+    // operations 46 and 47.
+    response ozmafs_entry_create(const std::string &item, const std::string &path,
+                                 bool replace, ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_entry_create(
+            client_, reinterpret_cast<const std::uint8_t *>(item.data()), item.size(),
+            reinterpret_cast<const std::uint8_t *>(path.data()), path.size(),
+            replace ? 1U : 0U, &buffer);
+        return response(buffer);
+    }
+
+    response ozmafs_entry_move(const std::string &from, const std::string &to,
+                               bool replace, ozma_status_t &status) const noexcept {
+        ozma_buffer_t *buffer = nullptr;
+        status = ozma_ozmafs_entry_move(
+            client_, reinterpret_cast<const std::uint8_t *>(from.data()), from.size(),
+            reinterpret_cast<const std::uint8_t *>(to.data()), to.size(),
+            replace ? 1U : 0U, &buffer);
+        return response(buffer);
+    }
+
 private:
     ozma_client_t *client_ = nullptr;
 };

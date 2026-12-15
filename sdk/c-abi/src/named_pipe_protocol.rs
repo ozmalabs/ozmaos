@@ -54,6 +54,8 @@ pub(crate) enum Operation {
     OzmaFsSessionClose,
     OzmaLogAppendSequenced,
     OzmaLogHead,
+    OzmaFsEntryCreate,
+    OzmaFsEntryMove,
 }
 impl Operation {
     #[allow(dead_code)]
@@ -98,6 +100,8 @@ impl Operation {
             37 => Some(Self::OzmaFsEntrySnapshot),
             44 => Some(Self::OzmaLogAppendSequenced),
             45 => Some(Self::OzmaLogHead),
+            46 => Some(Self::OzmaFsEntryCreate),
+            47 => Some(Self::OzmaFsEntryMove),
             _ => None,
         }
     }
@@ -589,6 +593,40 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&Operation::from_code(45).unwrap()).unwrap(),
             "\"ozma_log_head\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Operation::from_code(46).unwrap()).unwrap(),
+            "\"ozma_fs_entry_create\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Operation::from_code(47).unwrap()).unwrap(),
+            "\"ozma_fs_entry_move\""
+        );
+        let create_payload = serde_json::json!({
+            "item":"readme",
+            "path":"/docs/readme.md",
+            "replace":false
+        });
+        let create_id = request_id(Operation::from_code(46).unwrap(), &create_payload).unwrap();
+        assert_eq!(
+            create_id,
+            request_id(Operation::from_code(46).unwrap(), &create_payload).unwrap()
+        );
+        assert_ne!(
+            create_id,
+            request_id(
+                Operation::from_code(46).unwrap(),
+                &serde_json::json!({
+                    "item":"readme",
+                    "path":"/docs/readme.md",
+                    "replace":true
+                })
+            )
+            .unwrap()
+        );
+        assert_ne!(
+            create_id,
+            request_id(Operation::from_code(47).unwrap(), &create_payload).unwrap()
         );
         let first = request_id(
             Operation::from_code(44).unwrap(),

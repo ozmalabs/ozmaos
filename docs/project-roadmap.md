@@ -4952,3 +4952,21 @@ correction for this hosted run. The Core QEMU job and all other completed jobs
 passed; the native macOS job was canceled, so the workflow's overall
 conclusion is failure because that job did not complete. This is not a Core
 QEMU or Windows SCM failure. Keep 2C in progress and qualification none.
+
+### Signed SCM file-entry mutation receipts (2026-12-16)
+
+The signed Windows SCM surface now includes OzmaFS entry create (broker
+operation 46) and move (47), authorized by `org.ozma.fs.write` under the
+existing signed administrative context. Owner-scoped SQLite receipts bind the
+operation, stable request ID/body hash, and exact response in the same
+transaction as the entry and change-feed update. Exact retries return the
+stored response; changed content under a reused ID conflicts. A feature-gated
+SCM crash cut terminates after the entry/feed writes and before receipt insert.
+The integration fixture checks rollback to the identical entry/feed/receipt
+snapshot, retry after service recovery, then create/move receipt replay after
+another restart and exact change-feed sequences. Its strict report validator
+requires the evidence, and 87 validator tests pass, including malformed and
+missing mutation evidence. Rust Windows GNU compile checks, Python bytecode
+compilation, and `git diff --check` pass. A native Windows run has not yet
+executed this new case; it is development integration coverage and does not
+close 2C or change qualification from none.

@@ -11,6 +11,7 @@ use ozmaos_session_contracts::AppSessionContext;
 use serde_json::{json, Value};
 
 pub mod file_entry_broker;
+pub mod file_entry_mutation;
 pub mod item_store;
 pub mod status_broker;
 pub mod status_profile;
@@ -21,6 +22,10 @@ pub use file_entry_broker::{
     CoreFileEntryReadHandler, FileEntry, FileEntryChange, FileEntryChangeKind, FileEntryFeedCursor,
     FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor, FileEntrySnapshotPage,
     MAX_FILE_ENTRY_PAGE,
+};
+pub use file_entry_mutation::{
+    CoreFileEntryMutationHandler, FileEntryCreateRequest, FileEntryMoveRequest,
+    FileEntryMutationProvider,
 };
 pub use item_store::{
     CoreItemCommittedFeedHandler, CoreItemStoreHandler, ItemCommittedFeedEntry,
@@ -162,6 +167,8 @@ pub struct CoreRuntimeServices<P> {
     health: CoreHealthHandler,
     status: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     file_entries: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
+    file_entry_mutations:
+        Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     item_store: Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
     item_committed_feed:
         Option<Box<dyn RequestHandler<AuthorizedRequestContext<AppSessionContext>>>>,
@@ -177,6 +184,7 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
             health: CoreHealthHandler::new(health),
             status: None,
             file_entries: None,
+            file_entry_mutations: None,
             item_store: None,
             item_committed_feed: None,
             workload_get: None,
@@ -226,6 +234,15 @@ impl<P: SettingsProvider> CoreRuntimeServices<P> {
         provider: R,
     ) -> Self {
         self.file_entries = Some(Box::new(CoreFileEntryReadHandler::new(provider)));
+        self
+    }
+
+    /// Install the optional target-neutral OzmaFS entry create/move routes.
+    pub fn with_file_entry_mutation_provider<R: FileEntryMutationProvider + 'static>(
+        mut self,
+        provider: R,
+    ) -> Self {
+        self.file_entry_mutations = Some(Box::new(CoreFileEntryMutationHandler::new(provider)));
         self
     }
 
@@ -311,6 +328,20 @@ impl<P: SettingsProvider> RequestHandler<AuthorizedRequestContext<AppSessionCont
                     return Err(BrokerFault::Denied);
                 }
                 self.file_entries
+                    .as_deref_mut()
+                    .ok_or(BrokerFault::Unavailable)?
+                    .handle(context, request)
+            }
+            Operation::OzmaFsEntryCreate | Operation::OzmaFsEntryMove => {
+                context.authorize_request(request)?;
+                if !context
+                    .capability_grants()
+                    .iter()
+                    .any(|grant| grant == ITEM_PUT_CAPABILITY)
+                {
+                    return Err(BrokerFault::Denied);
+                }
+                self.file_entry_mutations
                     .as_deref_mut()
                     .ok_or(BrokerFault::Unavailable)?
                     .handle(context, request)
@@ -575,6 +606,40 @@ mod tests {
                 &request,
                 [Operation::OzmaFsGet],
                 granted.then(|| ITEM_GET_CAPABILITY.to_owned()),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            services.handle(&make_context(false), &request),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            services.handle(&make_context(true), &request),
+            Err(BrokerFault::Unavailable)
+        );
+    }
+
+    #[test]
+    fn file_entry_mutation_route_checks_write_grant_before_optional_unavailable() {
+        let request = request(
+            Operation::OzmaFsEntryCreate,
+            "file-entry-create-1",
+            json!({"item":"item-a","path":"/a","replace":false}),
+        );
+        let mut services = CoreRuntimeServices::new(
+            MemorySettings::default(),
+            HealthSnapshot {
+                supervisor_generation: 1,
+                desired_workloads: 0,
+                workload_backend: "unconfigured".into(),
+            },
+        );
+        let make_context = |granted: bool| {
+            AuthorizedRequestContext::authorize(
+                session(),
+                &request,
+                [Operation::OzmaFsEntryCreate],
+                granted.then(|| ITEM_PUT_CAPABILITY.to_owned()),
             )
             .unwrap()
         };

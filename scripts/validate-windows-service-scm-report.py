@@ -23,6 +23,7 @@ REQUIRED_CASES = {
     "start_and_running",
     "pipe_settings_and_ozmafs_put",
     "file_entry_service_restart",
+    "file_entry_mutation_receipts",
     "ozmafs_item_create_interrupted_write_recovery",
     "file_entry_interrupted_write_recovery",
     "file_entry_cursor_authorization",
@@ -629,6 +630,192 @@ def validate_file_entry_service_restart(value: Any) -> None:
         raise ValueError(
             "file_entry_service_restart must prove owner-scoped lookup, feed and snapshot cursor resume across a service PID change"
         )
+
+
+def validate_file_entry_mutation_receipts(value: Any, restart_case: Any = None) -> None:
+    owner = "windows-scm-integration-owner"
+    required_keys = {
+        "status", "owner", "write_capability", "allowed_operations",
+        "create_request_id", "create_payload", "move_request_id", "move_payload",
+        "cut_point", "crash_config_sha256", "transport_error",
+        "absent_after_crash_error", "service_pid_before", "service_pid_at_cut",
+        "service_pid_after_recovery", "service_pid_after_move_restart", "baseline",
+        "after_crash", "after_create", "after_move", "after_replay",
+        "create_response", "create_exact_replay", "create_replay_after_restart",
+        "move_response", "move_replay_after_restart", "feed_after_restart",
+        "exact_replays_added_no_rows",
+    }
+
+    def require(condition: bool, message: str) -> None:
+        if not condition:
+            raise ValueError(f"file_entry_mutation_receipts {message}")
+
+    def rows_digest(rows: Any) -> str | None:
+        if not isinstance(rows, list):
+            return None
+        encoded = json.dumps(rows, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    def state(candidate: Any, *, entries: int, changes: int, receipts: int) -> dict[str, Any]:
+        state_keys = {
+            "owner", "integrity_check", "foreign_key_violations", "entry_count",
+            "entry_rows_sha256", "entry_rows", "change_count", "change_rows_sha256",
+            "change_rows", "receipt_count", "receipt_rows_sha256", "receipt_rows",
+        }
+        require(isinstance(candidate, dict) and candidate.keys() == state_keys,
+                "database snapshot has the wrong shape")
+        require(candidate.get("owner") == owner and candidate.get("integrity_check") == "ok"
+                and candidate.get("foreign_key_violations") == 0,
+                "database snapshot must pass integrity and foreign-key checks")
+        for count_key, rows_key, digest_key, expected_count in (
+            ("entry_count", "entry_rows", "entry_rows_sha256", entries),
+            ("change_count", "change_rows", "change_rows_sha256", changes),
+            ("receipt_count", "receipt_rows", "receipt_rows_sha256", receipts),
+        ):
+            rows = candidate.get(rows_key)
+            require(type(candidate.get(count_key)) is int and candidate[count_key] == expected_count
+                    and isinstance(rows, list) and len(rows) == expected_count
+                    and candidate.get(digest_key) == rows_digest(rows),
+                    f"{rows_key} must have the expected count and digest")
+        return candidate
+
+    def response(candidate: Any, path: str, entry_id: int | None = None) -> bool:
+        return (
+            isinstance(candidate, dict)
+            and candidate.keys() == {"entry_id", "path", "item", "item_revision"}
+            and type(candidate.get("entry_id")) is int
+            and candidate["entry_id"] > 0
+            and (entry_id is None or candidate["entry_id"] == entry_id)
+            and candidate.get("path") == path
+            and candidate.get("item") == "scm-entry-a"
+            and type(candidate.get("item_revision")) is int
+            and candidate["item_revision"] > 0
+        )
+
+    require(isinstance(value, dict) and value.keys() == required_keys
+            and value.get("status") == "passed" and value.get("owner") == owner,
+            "must report the exact passed administrative owner-scoped case")
+    require(value.get("write_capability") == "org.ozma.fs.write"
+            and value.get("allowed_operations") == [46, 47],
+            "must bind create/move to the signed write capability and operation grants")
+    create_payload = {"item": "scm-entry-a", "path": "/scm/mutation-created", "replace": False}
+    move_payload = {"from": "/scm/mutation-created", "to": "/scm/mutation-moved", "replace": False}
+    create_id = hashlib.sha256(json.dumps(
+        ("ozma_fs_entry_create", create_payload), separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")).hexdigest()
+    move_id = hashlib.sha256(json.dumps(
+        ("ozma_fs_entry_move", move_payload), separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")).hexdigest()
+    require(value.get("create_payload") == create_payload and value.get("create_request_id") == create_id
+            and value.get("move_payload") == move_payload and value.get("move_request_id") == move_id,
+            "must retain content-bound create and move requests")
+    require(value.get("cut_point") == "entry_mutation_before_receipt"
+            and isinstance(value.get("crash_config_sha256"), str)
+            and SHA256_RE.fullmatch(value["crash_config_sha256"]) is not None
+            and isinstance(value.get("transport_error"), str)
+            and isinstance(value.get("absent_after_crash_error"), str)
+            and "not_found" in value["absent_after_crash_error"],
+            "must record the mid-transaction service cut and absent path after restart")
+    pids = [value.get(key) for key in (
+        "service_pid_before", "service_pid_at_cut", "service_pid_after_recovery",
+        "service_pid_after_move_restart",
+    )]
+    require(all(type(pid) is int and pid > 0 for pid in pids)
+            and len(set(pids)) == len(pids),
+            "must show distinct SCM service processes across cut and receipt replays")
+
+    baseline = state(value.get("baseline"), entries=3, changes=3, receipts=0)
+    after_crash = state(value.get("after_crash"), entries=3, changes=3, receipts=0)
+    after_create = state(value.get("after_create"), entries=4, changes=4, receipts=1)
+    after_move = state(value.get("after_move"), entries=4, changes=5, receipts=2)
+    after_replay = state(value.get("after_replay"), entries=4, changes=5, receipts=2)
+    require(after_crash == baseline,
+            "must roll back the entry and feed rows before receipt commit")
+    require(after_replay == after_move,
+            "exact retries across service restart must add no database rows")
+
+    entry_a_id = restart_case.get("entry_a_id") if isinstance(restart_case, dict) else None
+    entry_b_id = restart_case.get("entry_b_id") if isinstance(restart_case, dict) else None
+    require(type(entry_a_id) is int and type(entry_b_id) is int and entry_b_id > entry_a_id,
+            "requires the validated file-entry service-restart evidence")
+    baseline_entries = baseline["entry_rows"]
+    baseline_changes = baseline["change_rows"]
+    require(
+        baseline_entries[0] == [entry_a_id, "/scm/a", "scm-entry-a"]
+        and baseline_entries[1] == [entry_b_id, "/scm/b", "scm-entry-b"]
+        and len(baseline_entries[2]) == 3 and type(baseline_entries[2][0]) is int
+        and baseline_entries[2][0] > entry_b_id
+        and baseline_entries[2][1:] == ["/scm/c", "scm-entry-c"]
+        and [row[0] for row in baseline_changes] == [1, 2, 3]
+        and [row[1] for row in baseline_changes] == ["created", "created", "created"]
+        and [row[2] for row in baseline_changes] == [entry_a_id, entry_b_id, baseline_entries[2][0]]
+        and [row[4:6] for row in baseline_changes]
+            == [["/scm/a", "scm-entry-a"], ["/scm/b", "scm-entry-b"], ["/scm/c", "scm-entry-c"]],
+        "baseline rows must match the signed owner's three seeded entries and feed events",
+    )
+
+    create_response = value.get("create_response")
+    move_response = value.get("move_response")
+    created_id = create_response.get("entry_id") if isinstance(create_response, dict) else None
+    require(response(create_response, "/scm/mutation-created")
+            and response(move_response, "/scm/mutation-moved", created_id)
+            and value.get("create_exact_replay") == create_response
+            and value.get("create_replay_after_restart") == create_response
+            and value.get("move_replay_after_restart") == move_response
+            and value.get("exact_replays_added_no_rows") is True,
+            "must preserve exact create/move responses on same-process and post-restart retries")
+    created_revision = create_response["item_revision"]
+    expected_entries_after_create = sorted(
+        baseline_entries + [[created_id, "/scm/mutation-created", "scm-entry-a"]],
+        key=lambda row: row[0],
+    )
+    expected_entries_after_move = sorted(
+        baseline_entries + [[created_id, "/scm/mutation-moved", "scm-entry-a"]],
+        key=lambda row: row[0],
+    )
+    require(after_create["entry_rows"] == expected_entries_after_create
+            and after_move["entry_rows"] == expected_entries_after_move,
+            "create and move must publish only the requested owner-local path rows")
+    require(after_create["change_rows"] == baseline_changes + [[
+        4, "created", created_id, None, "/scm/mutation-created", "scm-entry-a", created_revision, None
+    ]] and after_move["change_rows"] == after_create["change_rows"] + [[
+        5, "moved", created_id, "/scm/mutation-created", "/scm/mutation-moved",
+        "scm-entry-a", created_revision, None
+    ]], "create and move must append one exact feed event each")
+
+    def receipts(snapshot: dict[str, Any]) -> dict[str, tuple[str, str, Any]]:
+        result = {}
+        for row in snapshot["receipt_rows"]:
+            require(isinstance(row, list) and len(row) == 5 and row[0] == owner,
+                    "receipt rows must retain their authorized owner")
+            receipt_owner, request_id, operation, request_hash, response_json = row
+            require(isinstance(request_id, str) and SHA256_RE.fullmatch(request_id) is not None
+                    and request_hash == request_id and isinstance(response_json, str),
+                    "receipt must persist the full request hash and exact response JSON")
+            result[request_id] = (operation, request_hash, json.loads(response_json))
+        return result
+
+    create_receipts = receipts(after_create)
+    move_receipts = receipts(after_move)
+    require(set(create_receipts) == {create_id}
+            and create_receipts[create_id] == ("ozma_fs_entry_create", create_id, create_response)
+            and set(move_receipts) == {create_id, move_id}
+            and move_receipts[move_id] == ("ozma_fs_entry_move", move_id, move_response),
+            "durable receipts must bind operation, request hash, and exact serialized response")
+    feed = value.get("feed_after_restart")
+    feed_entries = feed.get("entries") if isinstance(feed, dict) else None
+    require(isinstance(feed_entries, list) and len(feed_entries) == 5
+            and feed_entries[3] == {
+                "sequence": 4, "kind": "created", "entry_id": created_id,
+                "old_path": None, "path": "/scm/mutation-created", "item": "scm-entry-a",
+                "item_revision": created_revision, "replaced_entry_id": None,
+            }
+            and feed_entries[4] == {
+                "sequence": 5, "kind": "moved", "entry_id": created_id,
+                "old_path": "/scm/mutation-created", "path": "/scm/mutation-moved",
+                "item": "scm-entry-a", "item_revision": created_revision,
+                "replaced_entry_id": None,
+            }, "signed feed must expose exactly one create and one move event")
 
 
 def validate_file_entry_interrupted_write_recovery(value: Any) -> None:
@@ -2927,6 +3114,9 @@ def validate(report: Any) -> None:
     )
     validate_sqlite_sidecar_path_acl(cases["sqlite_sidecar_path_acl"], report["fixture_root"])
     validate_file_entry_service_restart(cases["file_entry_service_restart"])
+    validate_file_entry_mutation_receipts(
+        cases["file_entry_mutation_receipts"], cases["file_entry_service_restart"]
+    )
     validate_ozmafs_item_create_interrupted_write_recovery(
         cases["ozmafs_item_create_interrupted_write_recovery"]
     )

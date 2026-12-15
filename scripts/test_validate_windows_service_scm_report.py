@@ -349,6 +349,84 @@ CASES["file_entry_service_restart"] = {
         "next": None,
     },
 }
+_mutation_create_payload = {"item": "scm-entry-a", "path": "/scm/mutation-created", "replace": False}
+_mutation_move_payload = {"from": "/scm/mutation-created", "to": "/scm/mutation-moved", "replace": False}
+_mutation_create_id = hashlib.sha256(json.dumps(
+    ("ozma_fs_entry_create", _mutation_create_payload), separators=(",", ":"), ensure_ascii=False
+).encode("utf-8")).hexdigest()
+_mutation_move_id = hashlib.sha256(json.dumps(
+    ("ozma_fs_entry_move", _mutation_move_payload), separators=(",", ":"), ensure_ascii=False
+).encode("utf-8")).hexdigest()
+_mutation_created = {"entry_id": 7, "path": "/scm/mutation-created", "item": "scm-entry-a", "item_revision": 8}
+_mutation_moved = {**_mutation_created, "path": "/scm/mutation-moved"}
+_mutation_baseline_entries = [[4, "/scm/a", "scm-entry-a"], [5, "/scm/b", "scm-entry-b"], [6, "/scm/c", "scm-entry-c"]]
+_mutation_baseline_changes = [
+    [1, "created", 4, None, "/scm/a", "scm-entry-a", 3, None],
+    [2, "created", 5, None, "/scm/b", "scm-entry-b", 4, None],
+    [3, "created", 6, None, "/scm/c", "scm-entry-c", 5, None],
+]
+
+def _mutation_state(entry_rows: list, change_rows: list, receipt_rows: list) -> dict:
+    def digest(rows: list) -> str:
+        return hashlib.sha256(json.dumps(rows, separators=(",", ":"), ensure_ascii=False).encode("utf-8")).hexdigest()
+    return {
+        "owner": FILE_ENTRY_OWNER, "integrity_check": "ok", "foreign_key_violations": 0,
+        "entry_count": len(entry_rows), "entry_rows_sha256": digest(entry_rows), "entry_rows": entry_rows,
+        "change_count": len(change_rows), "change_rows_sha256": digest(change_rows), "change_rows": change_rows,
+        "receipt_count": len(receipt_rows), "receipt_rows_sha256": digest(receipt_rows), "receipt_rows": receipt_rows,
+    }
+
+_mutation_baseline = _mutation_state(_mutation_baseline_entries, _mutation_baseline_changes, [])
+_mutation_create_receipt = [
+    FILE_ENTRY_OWNER, _mutation_create_id, "ozma_fs_entry_create", _mutation_create_id,
+    json.dumps(_mutation_created, separators=(",", ":")),
+]
+_mutation_move_receipt = [
+    FILE_ENTRY_OWNER, _mutation_move_id, "ozma_fs_entry_move", _mutation_move_id,
+    json.dumps(_mutation_moved, separators=(",", ":")),
+]
+_mutation_after_create = _mutation_state(
+    _mutation_baseline_entries + [[7, "/scm/mutation-created", "scm-entry-a"]],
+    _mutation_baseline_changes + [[4, "created", 7, None, "/scm/mutation-created", "scm-entry-a", 8, None]],
+    [_mutation_create_receipt],
+)
+_mutation_after_move = _mutation_state(
+    _mutation_baseline_entries + [[7, "/scm/mutation-moved", "scm-entry-a"]],
+    _mutation_baseline_changes + [
+        [4, "created", 7, None, "/scm/mutation-created", "scm-entry-a", 8, None],
+        [5, "moved", 7, "/scm/mutation-created", "/scm/mutation-moved", "scm-entry-a", 8, None],
+    ],
+    sorted([_mutation_create_receipt, _mutation_move_receipt], key=lambda row: row[1]),
+)
+CASES["file_entry_mutation_receipts"] = {
+    "status": "passed", "owner": FILE_ENTRY_OWNER,
+    "write_capability": "org.ozma.fs.write", "allowed_operations": [46, 47],
+    "create_request_id": _mutation_create_id, "create_payload": _mutation_create_payload,
+    "move_request_id": _mutation_move_id, "move_payload": _mutation_move_payload,
+    "cut_point": "entry_mutation_before_receipt", "crash_config_sha256": "b" * 64,
+    "transport_error": "pipe peer disconnected after service crash",
+    "absent_after_crash_error": "pipe operation ozma_fs_entry_lookup failed: not_found",
+    "service_pid_before": 12, "service_pid_at_cut": 13,
+    "service_pid_after_recovery": 14, "service_pid_after_move_restart": 15,
+    "baseline": _mutation_baseline, "after_crash": deepcopy(_mutation_baseline),
+    "after_create": _mutation_after_create, "after_move": _mutation_after_move,
+    "after_replay": deepcopy(_mutation_after_move),
+    "create_response": _mutation_created, "create_exact_replay": deepcopy(_mutation_created),
+    "create_replay_after_restart": deepcopy(_mutation_created),
+    "move_response": _mutation_moved, "move_replay_after_restart": deepcopy(_mutation_moved),
+    "feed_after_restart": {
+        "watermark": 5,
+        "entries": [
+            {"sequence": 1, "kind": "created", "entry_id": 4, "old_path": None, "path": "/scm/a", "item": "scm-entry-a", "item_revision": 3, "replaced_entry_id": None},
+            {"sequence": 2, "kind": "created", "entry_id": 5, "old_path": None, "path": "/scm/b", "item": "scm-entry-b", "item_revision": 4, "replaced_entry_id": None},
+            {"sequence": 3, "kind": "created", "entry_id": 6, "old_path": None, "path": "/scm/c", "item": "scm-entry-c", "item_revision": 5, "replaced_entry_id": None},
+            {"sequence": 4, "kind": "created", "entry_id": 7, "old_path": None, "path": "/scm/mutation-created", "item": "scm-entry-a", "item_revision": 8, "replaced_entry_id": None},
+            {"sequence": 5, "kind": "moved", "entry_id": 7, "old_path": "/scm/mutation-created", "path": "/scm/mutation-moved", "item": "scm-entry-a", "item_revision": 8, "replaced_entry_id": None},
+        ],
+        "next": None,
+    },
+    "exact_replays_added_no_rows": True,
+}
 _crash_payload = {"item": "scm-entry-a", "bytes": list(b"scm-entry-a-crash"), "expected_revision": 3}
 _crash_request_id = hashlib.sha256(json.dumps(["ozma_fs_put", _crash_payload], separators=(",", ":"), sort_keys=True).encode()).hexdigest()
 _crash_payload_hash = hashlib.sha256(json.dumps(_crash_payload, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
@@ -1746,6 +1824,36 @@ class WindowsServiceReportTests(unittest.TestCase):
                 with self.assertRaisesRegex(
                     ValueError, "file_entry_service_restart must prove"
                 ):
+                    VALIDATOR.validate(value)
+
+    def test_file_entry_mutation_receipts_require_atomic_durable_create_and_move(self) -> None:
+        VALIDATOR.validate_file_entry_mutation_receipts(
+            deepcopy(CASES["file_entry_mutation_receipts"]),
+            CASES["file_entry_service_restart"],
+        )
+        mutations = (
+            ("case_omitted", lambda value: value["cases"].pop("file_entry_mutation_receipts")),
+            ("write_capability", lambda case: case.__setitem__("write_capability", "org.ozma.fs.read")),
+            ("operation_grants", lambda case: case.__setitem__("allowed_operations", [46])),
+            ("create_request_id", lambda case: case.__setitem__("create_request_id", "f" * 64)),
+            ("create_body", lambda case: case["create_payload"].__setitem__("path", "/other")),
+            ("cut_point", lambda case: case.__setitem__("cut_point", "after_receipt")),
+            ("crash_partial_entry", lambda case: case["after_crash"].__setitem__("entry_count", 4)),
+            ("crash_receipt_present", lambda case: case["after_crash"].__setitem__("receipt_count", 1)),
+            ("create_receipt_hash", lambda case: case["after_create"]["receipt_rows"][0].__setitem__(3, "f" * 64)),
+            ("create_response_changed", lambda case: case["create_replay_after_restart"].__setitem__("entry_id", 9)),
+            ("move_response_changed", lambda case: case["move_replay_after_restart"].__setitem__("path", "/other")),
+            ("replay_mutated_state", lambda case: case["after_replay"].__setitem__("change_count", 6)),
+            ("feed_missing_move", lambda case: case["feed_after_restart"]["entries"].pop()),
+        )
+        for name, mutate in mutations:
+            with self.subTest(mutation=name):
+                value = report()
+                if name == "case_omitted":
+                    mutate(value)
+                else:
+                    mutate(value["cases"]["file_entry_mutation_receipts"])
+                with self.assertRaises(ValueError):
                     VALIDATOR.validate(value)
 
     def test_file_entry_cursor_authorization_requires_no_effect_denials_and_restart(self) -> None:

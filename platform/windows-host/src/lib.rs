@@ -25,7 +25,8 @@ use ozmaos_core_runtime_services::status_broker::SimulatedStatusProvider;
 use ozmaos_core_runtime_services::{
     CoreRuntimeServices, CoreStatusReadPolicy, CoreWorkloadGetHandler, CoreWorkloadStopHandler,
     CoreWorkloadSubmitHandler, FileEntry, FileEntryChange, FileEntryChangeKind,
-    FileEntryFeedCursor, FileEntryFeedPage, FileEntryReadProvider, FileEntrySnapshotCursor,
+    FileEntryCreateRequest, FileEntryFeedCursor, FileEntryFeedPage, FileEntryMoveRequest,
+    FileEntryMutationProvider, FileEntryReadProvider, FileEntrySnapshotCursor,
     FileEntrySnapshotPage, HealthSnapshot, ItemCommittedFeedEntry, ItemCommittedFeedPage,
     ItemCommittedFeedProvider, ItemPutOutcome, ItemPutReceipt, ItemStoreProvider, StatusSnapshot,
     StoredItem, WorkloadBackend, WorkloadCapability, WorkloadDesiredPhase, WorkloadGetDesired,
@@ -821,11 +822,17 @@ impl AuthorizedPipeConnection {
             return Err(PipeFrameError::DeadlineExpired);
         }
         let operation_granted = self.session.allowed_operations.contains(&request.operation);
-        let capability_granted = !matches!(request.operation, 14 | 35 | 36 | 37)
-            || self
-                .session
+        let capability_granted = if matches!(request.operation, 46 | 47) {
+            self.session
                 .granted_capabilities
-                .contains(OZMAFS_READ_CAPABILITY);
+                .contains(ozmaos_core_runtime_services::ITEM_PUT_CAPABILITY)
+        } else {
+            !matches!(request.operation, 14 | 35 | 36 | 37)
+                || self
+                    .session
+                    .granted_capabilities
+                    .contains(OZMAFS_READ_CAPABILITY)
+        };
         let result = if operation_granted && capability_granted {
             dispatch(
                 &self.session,
@@ -3024,6 +3031,164 @@ mod sqlite_private_settings_tests {
             .unwrap();
         drop(connection);
         provider
+    }
+
+    fn authorized_file_entry_mutation_request(
+        session: &AuthorizedWindowsSession,
+        request_id: &str,
+        operation: Operation,
+        payload: Value,
+    ) -> (AuthorizedRequestContext<AppSessionContext>, BrokerRequest) {
+        let request = BrokerRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: request_id.to_owned(),
+            operation,
+            payload: StrictJson(payload),
+        };
+        let context = AuthorizedRequestContext::authorize(
+            session.context.clone(),
+            &request,
+            [Operation::OzmaFsEntryCreate, Operation::OzmaFsEntryMove],
+            [ozmaos_core_runtime_services::ITEM_PUT_CAPABILITY.to_owned()],
+        )
+        .unwrap();
+        (context, request)
+    }
+
+    #[test]
+    fn authorized_file_entry_mutations_commit_exact_owner_scoped_receipts() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("file-entry-mutations.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        provider
+            .seed_file_entry("owner-sqlite-test", "/tree/source", "image", b"image-v1")
+            .unwrap();
+        provider
+            .seed_file_entry(
+                "owner-other-test",
+                "/private/source",
+                "foreign-image",
+                b"foreign-v1",
+            )
+            .unwrap();
+
+        let mut authorized = session("app-instance-file-entry-mutations", true);
+        // Mutation needs fs.write; it does not inherit the read grant.
+        authorized.granted_capabilities =
+            BTreeSet::from([ozmaos_core_runtime_services::ITEM_PUT_CAPABILITY.to_owned()]);
+        authorized.allowed_operations = BTreeSet::from([46, 47]);
+        let create_id = request_id('a');
+        let (context, create) = authorized_file_entry_mutation_request(
+            &authorized,
+            &create_id,
+            Operation::OzmaFsEntryCreate,
+            json!({"item":"image","path":"/tree/created","replace":false}),
+        );
+        let mut handler =
+            ozmaos_core_runtime_services::CoreFileEntryMutationHandler::new(provider.clone());
+        let first = handler.handle(&context, &create).unwrap();
+        assert_eq!(first["path"], "/tree/created");
+        let replay = handler.handle(&context, &create).unwrap();
+        assert_eq!(replay, first);
+
+        let (changed_context, changed_body) = authorized_file_entry_mutation_request(
+            &authorized,
+            &create_id,
+            Operation::OzmaFsEntryCreate,
+            json!({"item":"image","path":"/tree/changed","replace":false}),
+        );
+        assert_eq!(
+            handler.handle(&changed_context, &changed_body),
+            Err(PipeBrokerFault::Conflict)
+        );
+
+        let move_id = request_id('b');
+        let (move_context, move_request) = authorized_file_entry_mutation_request(
+            &authorized,
+            &move_id,
+            Operation::OzmaFsEntryMove,
+            json!({"from":"/tree/created","to":"/tree/moved","replace":false}),
+        );
+        let moved = handler.handle(&move_context, &move_request).unwrap();
+        assert_eq!(moved["path"], "/tree/moved");
+        assert_eq!(handler.handle(&move_context, &move_request).unwrap(), moved);
+        drop(handler);
+        drop(provider);
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let mut reopened_handler =
+            ozmaos_core_runtime_services::CoreFileEntryMutationHandler::new(reopened.clone());
+        assert_eq!(reopened_handler.handle(&context, &create).unwrap(), first);
+        assert_eq!(
+            reopened_handler
+                .handle(&move_context, &move_request)
+                .unwrap(),
+            moved
+        );
+        let foreign_body = FileEntryCreateRequest {
+            item: "foreign-image".into(),
+            path: "/tree/created".into(),
+            replace: false,
+        };
+        let foreign_create = FileEntryMutationProvider::create(
+            &mut reopened,
+            "owner-other-test",
+            &create_id,
+            &foreign_body,
+        )
+        .unwrap();
+        assert_eq!(foreign_create.item, "foreign-image");
+        assert_eq!(foreign_create.path, "/tree/created");
+        assert_eq!(
+            FileEntryMutationProvider::create(
+                &mut reopened,
+                "owner-other-test",
+                &create_id,
+                &foreign_body,
+            )
+            .unwrap(),
+            foreign_create,
+            "the request ID is scoped to the owner"
+        );
+        assert_eq!(
+            FileEntryReadProvider::lookup(&mut reopened, "owner-sqlite-test", "/tree/moved")
+                .unwrap()
+                .item,
+            "image"
+        );
+        assert_eq!(
+            FileEntryReadProvider::lookup(&mut reopened, "owner-other-test", "/tree/created")
+                .unwrap()
+                .item,
+            "foreign-image"
+        );
+        let feed =
+            FileEntryReadProvider::feed(&mut reopened, "owner-sqlite-test", None, 16).unwrap();
+        assert_eq!(
+            feed.entries.len(),
+            3,
+            "seed, create, and move each emit once"
+        );
+        assert_eq!(feed.entries[1].path, "/tree/created");
+        assert_eq!(feed.entries[2].path, "/tree/moved");
+
+        let denied_request = BrokerRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: request_id('c'),
+            operation: Operation::OzmaFsEntryCreate,
+            payload: StrictJson(json!({"item":"image","path":"/tree/denied","replace":false})),
+        };
+        let denied_context = AuthorizedRequestContext::authorize(
+            authorized.context.clone(),
+            &denied_request,
+            [Operation::OzmaFsEntryCreate],
+            std::iter::empty::<String>(),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened_handler.handle(&denied_context, &denied_request),
+            Err(PipeBrokerFault::Denied)
+        );
     }
 
     #[test]
@@ -5901,6 +6066,7 @@ mod sqlite_private_settings_tests {
     ) -> thread::JoinHandle<()>
     where
         F: FileEntryReadProvider
+            + FileEntryMutationProvider
             + ItemStoreProvider
             + ItemCommittedFeedProvider
             + Clone
@@ -11167,6 +11333,26 @@ impl ItemStoreProvider for UnavailableFileEntryReadProvider {
     }
 }
 
+impl FileEntryMutationProvider for UnavailableFileEntryReadProvider {
+    fn create(
+        &mut self,
+        _owner: &str,
+        _request_id: &str,
+        _body: &FileEntryCreateRequest,
+    ) -> Result<FileEntry, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
+
+    fn move_entry(
+        &mut self,
+        _owner: &str,
+        _request_id: &str,
+        _body: &FileEntryMoveRequest,
+    ) -> Result<FileEntry, PipeBrokerFault> {
+        Err(PipeBrokerFault::Unavailable)
+    }
+}
+
 impl ItemCommittedFeedProvider for UnavailableFileEntryReadProvider {
     fn committed_feed(
         &mut self,
@@ -11186,6 +11372,7 @@ const WINDOWS_OZMAFS_MAX_REVISIONS: u64 = 8192;
 const WINDOWS_OZMAFS_MAX_RECEIPTS: u64 = 4096;
 const WINDOWS_OZMAFS_MAX_FILE_ENTRIES: u64 = 16_384;
 const WINDOWS_OZMAFS_MAX_FILE_ENTRY_CHANGES: u64 = 65_536;
+const WINDOWS_OZMAFS_MAX_FILE_ENTRY_MUTATION_RECEIPTS: u64 = 4096;
 
 /// SQLite file-entry provider for Windows Core routes. `open` holds a lifetime
 /// path lease on the host-selected private database and applies the same
@@ -11206,6 +11393,11 @@ pub struct SqliteFileEntryReadProvider {
 
 /// Historical name retained for the in-memory Windows development fixture.
 pub type DevelopmentSqliteFileEntryReadProvider = SqliteFileEntryReadProvider;
+
+enum FileEntryMutationBody<'a> {
+    Create(&'a FileEntryCreateRequest),
+    Move(&'a FileEntryMoveRequest),
+}
 
 impl SqliteFileEntryReadProvider {
     pub fn in_memory() -> Result<Self, PipeBrokerFault> {
@@ -11319,6 +11511,14 @@ impl SqliteFileEntryReadProvider {
                    FOREIGN KEY(owner,item,item_revision)
                      REFERENCES revisions(owner,item,revision)
                  );
+                 CREATE TABLE IF NOT EXISTS file_entry_mutation_receipts (
+                   owner TEXT NOT NULL,
+                   request_id TEXT NOT NULL,
+                   operation TEXT NOT NULL,
+                   request_sha256 TEXT NOT NULL,
+                   response_json TEXT NOT NULL,
+                   PRIMARY KEY(owner,request_id)
+                 ) WITHOUT ROWID;
                  PRAGMA journal_mode=WAL;
                  PRAGMA synchronous=FULL;",
             )
@@ -11566,6 +11766,292 @@ impl SqliteFileEntryReadProvider {
             .execute_batch("PRAGMA query_only=ON;")
             .map_err(|_| PipeBrokerFault::Unavailable)?;
         result
+    }
+
+    fn mutate_file_entry_with_receipt(
+        &mut self,
+        owner: &str,
+        request_id: &str,
+        operation: &str,
+        request_hash: &str,
+        body: FileEntryMutationBody<'_>,
+    ) -> Result<FileEntry, PipeBrokerFault> {
+        validate_development_item_id(owner)?;
+        if request_id.len() != 64
+            || !request_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(PipeBrokerFault::InvalidRequest);
+        }
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        connection
+            .execute_batch("PRAGMA query_only=OFF;")
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let result = (|| -> Result<FileEntry, PipeBrokerFault> {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            if let Some((old_operation, old_hash, response_json)) = transaction
+                .query_row(
+                    "SELECT operation,request_sha256,response_json \
+                     FROM file_entry_mutation_receipts WHERE owner=?1 AND request_id=?2",
+                    params![owner, request_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|_| PipeBrokerFault::Unavailable)?
+            {
+                if old_operation != operation || old_hash != request_hash {
+                    return Err(PipeBrokerFault::Conflict);
+                }
+                let response = serde_json::from_str(&response_json)
+                    .map_err(|_| PipeBrokerFault::Unavailable)?;
+                transaction
+                    .commit()
+                    .map_err(|_| PipeBrokerFault::Unavailable)?;
+                return Ok(response);
+            }
+
+            let owner_receipt_count: u64 = transaction
+                .query_row(
+                    "SELECT count(*) FROM file_entry_mutation_receipts WHERE owner=?1",
+                    params![owner],
+                    |row| row.get(0),
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            let total_receipt_count: u64 = transaction
+                .query_row(
+                    "SELECT count(*) FROM file_entry_mutation_receipts",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            if owner_receipt_count >= WINDOWS_OZMAFS_MAX_FILE_ENTRY_MUTATION_RECEIPTS
+                || total_receipt_count >= WINDOWS_OZMAFS_MAX_FILE_ENTRY_MUTATION_RECEIPTS
+            {
+                return Err(PipeBrokerFault::ResourceExhausted);
+            }
+
+            let response = match body {
+                FileEntryMutationBody::Create(request) => {
+                    validate_development_item_id(&request.item)?;
+                    validate_development_entry_path(&request.path)?;
+                    let item_revision: Option<u64> = transaction
+                        .query_row(
+                            "SELECT revision FROM heads WHERE owner=?1 AND item=?2",
+                            params![owner, request.item],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|_| PipeBrokerFault::Unavailable)?;
+                    let item_revision = item_revision.ok_or(PipeBrokerFault::NotFound)?;
+                    let existing: Option<u64> = transaction
+                        .query_row(
+                            "SELECT entry_id FROM file_entries WHERE owner=?1 AND path=?2",
+                            params![owner, request.path],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(|_| PipeBrokerFault::Unavailable)?;
+                    if existing.is_some() && !request.replace {
+                        return Err(PipeBrokerFault::Conflict);
+                    }
+                    if existing.is_none() {
+                        let owner_count: u64 = transaction
+                            .query_row(
+                                "SELECT count(*) FROM file_entries WHERE owner=?1",
+                                params![owner],
+                                |row| row.get(0),
+                            )
+                            .map_err(|_| PipeBrokerFault::Unavailable)?;
+                        let total_count: u64 = transaction
+                            .query_row("SELECT count(*) FROM file_entries", [], |row| row.get(0))
+                            .map_err(|_| PipeBrokerFault::Unavailable)?;
+                        if owner_count >= self.file_entry_owner_limit
+                            || total_count >= self.file_entry_global_limit
+                        {
+                            return Err(PipeBrokerFault::ResourceExhausted);
+                        }
+                    }
+                    if let Some(entry_id) = existing {
+                        transaction
+                            .execute(
+                                "DELETE FROM file_entries WHERE owner=?1 AND entry_id=?2",
+                                params![owner, entry_id],
+                            )
+                            .map_err(|_| PipeBrokerFault::Unavailable)?;
+                    }
+                    transaction
+                        .execute(
+                            "INSERT INTO file_entries(owner,path,item) VALUES(?1,?2,?3)",
+                            params![owner, request.path, request.item],
+                        )
+                        .map_err(|_| PipeBrokerFault::Unavailable)?;
+                    let entry_id = transaction.last_insert_rowid() as u64;
+                    let sequence = self.next_file_entry_change(&transaction, owner)?;
+                    transaction
+                        .execute(
+                            "INSERT INTO file_entry_changes(owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id) \
+                             VALUES(?1,?2,?3,?4,NULL,?5,?6,?7,?8)",
+                            params![
+                                owner,
+                                sequence,
+                                if existing.is_some() { "replaced" } else { "created" },
+                                entry_id,
+                                request.path,
+                                request.item,
+                                item_revision,
+                                existing,
+                            ],
+                        )
+                        .map_err(|_| PipeBrokerFault::Unavailable)?;
+                    #[cfg(any(test, feature = "scm-test-failpoints"))]
+                    terminate_ozmafs_test_write_at(
+                        "entry_mutation_before_receipt",
+                        Some(owner),
+                        Some(&request.item),
+                    );
+                    FileEntry {
+                        entry_id,
+                        path: request.path.to_owned(),
+                        item: request.item.to_owned(),
+                        item_revision,
+                    }
+                }
+                FileEntryMutationBody::Move(request) => {
+                    validate_development_entry_path(&request.from)?;
+                    validate_development_entry_path(&request.to)?;
+                    let source: Option<(u64, String, u64)> = transaction
+                        .query_row(
+                            "SELECT e.entry_id,e.item,h.revision FROM file_entries e \
+                             JOIN heads h ON h.owner=e.owner AND h.item=e.item \
+                             WHERE e.owner=?1 AND e.path=?2",
+                            params![owner, request.from],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(|_| PipeBrokerFault::Unavailable)?;
+                    let (entry_id, item, item_revision) =
+                        source.ok_or(PipeBrokerFault::NotFound)?;
+                    if request.from != request.to {
+                        let destination: Option<u64> = transaction
+                            .query_row(
+                                "SELECT entry_id FROM file_entries WHERE owner=?1 AND path=?2",
+                                params![owner, request.to],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(|_| PipeBrokerFault::Unavailable)?;
+                        if destination.is_some() && !request.replace {
+                            return Err(PipeBrokerFault::Conflict);
+                        }
+                        if let Some(displaced) = destination {
+                            transaction
+                                .execute(
+                                    "DELETE FROM file_entries WHERE owner=?1 AND entry_id=?2",
+                                    params![owner, displaced],
+                                )
+                                .map_err(|_| PipeBrokerFault::Unavailable)?;
+                        }
+                        transaction
+                            .execute(
+                                "UPDATE file_entries SET path=?3 WHERE owner=?1 AND entry_id=?2",
+                                params![owner, entry_id, request.to],
+                            )
+                            .map_err(|_| PipeBrokerFault::Unavailable)?;
+                        let sequence = self.next_file_entry_change(&transaction, owner)?;
+                        transaction
+                            .execute(
+                                "INSERT INTO file_entry_changes(owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id) \
+                                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                                params![
+                                    owner,
+                                    sequence,
+                                    if destination.is_some() { "replaced" } else { "moved" },
+                                    entry_id,
+                                    request.from,
+                                    request.to,
+                                    item,
+                                    item_revision,
+                                    destination,
+                                ],
+                            )
+                            .map_err(|_| PipeBrokerFault::Unavailable)?;
+                        #[cfg(any(test, feature = "scm-test-failpoints"))]
+                        terminate_ozmafs_test_write_at(
+                            "entry_mutation_before_receipt",
+                            Some(owner),
+                            Some(&item),
+                        );
+                    }
+                    FileEntry {
+                        entry_id,
+                        path: request.to.to_owned(),
+                        item,
+                        item_revision,
+                    }
+                }
+            };
+            let response_json =
+                serde_json::to_string(&response).map_err(|_| PipeBrokerFault::Unavailable)?;
+            transaction
+                .execute(
+                    "INSERT INTO file_entry_mutation_receipts(owner,request_id,operation,request_sha256,response_json) \
+                     VALUES(?1,?2,?3,?4,?5)",
+                    params![owner, request_id, operation, request_hash, response_json],
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            transaction
+                .commit()
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            Ok(response)
+        })();
+        connection
+            .execute_batch("PRAGMA query_only=ON;")
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        result
+    }
+
+    fn next_file_entry_change(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        owner: &str,
+    ) -> Result<u64, PipeBrokerFault> {
+        let sequence: u64 = transaction
+            .query_row(
+                "SELECT COALESCE(MAX(sequence),0)+1 FROM file_entry_changes WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let owner_count: u64 = transaction
+            .query_row(
+                "SELECT count(*) FROM file_entry_changes WHERE owner=?1",
+                params![owner],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let total_count: u64 = transaction
+            .query_row("SELECT count(*) FROM file_entry_changes", [], |row| {
+                row.get(0)
+            })
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        if owner_count >= self.file_entry_change_owner_limit
+            || total_count >= self.file_entry_change_global_limit
+        {
+            return Err(PipeBrokerFault::ResourceExhausted);
+        }
+        Ok(sequence)
     }
 
     /// Trusted host-side seed/mutation helper. Application requests cannot
@@ -11898,6 +12384,59 @@ impl FileEntryReadProvider for SqliteFileEntryReadProvider {
     }
 }
 
+impl FileEntryMutationProvider for SqliteFileEntryReadProvider {
+    fn create(
+        &mut self,
+        owner: &str,
+        request_id: &str,
+        body: &FileEntryCreateRequest,
+    ) -> Result<FileEntry, PipeBrokerFault> {
+        let payload = serde_json::json!({
+            "item": body.item,
+            "path": body.path,
+            "replace": body.replace,
+        });
+        let request_hash = file_entry_mutation_request_hash("ozma_fs_entry_create", payload)?;
+        self.mutate_file_entry_with_receipt(
+            owner,
+            request_id,
+            "ozma_fs_entry_create",
+            &request_hash,
+            FileEntryMutationBody::Create(body),
+        )
+    }
+
+    fn move_entry(
+        &mut self,
+        owner: &str,
+        request_id: &str,
+        body: &FileEntryMoveRequest,
+    ) -> Result<FileEntry, PipeBrokerFault> {
+        let payload = serde_json::json!({
+            "from": body.from,
+            "to": body.to,
+            "replace": body.replace,
+        });
+        let request_hash = file_entry_mutation_request_hash("ozma_fs_entry_move", payload)?;
+        self.mutate_file_entry_with_receipt(
+            owner,
+            request_id,
+            "ozma_fs_entry_move",
+            &request_hash,
+            FileEntryMutationBody::Move(body),
+        )
+    }
+}
+
+fn file_entry_mutation_request_hash(
+    operation: &str,
+    payload: Value,
+) -> Result<String, PipeBrokerFault> {
+    let canonical =
+        serde_json::to_vec(&(operation, payload)).map_err(|_| PipeBrokerFault::InvalidRequest)?;
+    Ok(format!("{:x}", Sha256::digest(canonical)))
+}
+
 impl ItemStoreProvider for SqliteFileEntryReadProvider {
     fn get(
         &mut self,
@@ -12227,6 +12766,14 @@ fn validate_windows_ozmafs_schema(connection: &Connection) -> Result<(), PipeBro
     if integrity != "ok" {
         return Err(PipeBrokerFault::Unavailable);
     }
+    let has_file_entry_mutation_receipts: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+             WHERE type='table' AND name='file_entry_mutation_receipts')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| PipeBrokerFault::Unavailable)?;
     for (table, required) in [
         (
             "revisions",
@@ -12271,6 +12818,28 @@ fn validate_windows_ozmafs_schema(connection: &Connection) -> Result<(), PipeBro
             .collect::<Result<std::collections::BTreeSet<_>, _>>()
             .map_err(|_| PipeBrokerFault::Unavailable)?;
         if required.iter().any(|name| !columns.contains(*name)) {
+            return Err(PipeBrokerFault::Unavailable);
+        }
+    }
+    if has_file_entry_mutation_receipts {
+        let mut statement = connection
+            .prepare("PRAGMA table_info(file_entry_mutation_receipts)")
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let columns = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|_| PipeBrokerFault::Unavailable)?
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        if [
+            "owner",
+            "request_id",
+            "operation",
+            "request_sha256",
+            "response_json",
+        ]
+        .iter()
+        .any(|name| !columns.contains(*name))
+        {
             return Err(PipeBrokerFault::Unavailable);
         }
     }
@@ -12322,6 +12891,24 @@ fn validate_windows_ozmafs_schema(connection: &Connection) -> Result<(), PipeBro
             .iter()
             .any(|constraint| !compact.contains(constraint))
         {
+            return Err(PipeBrokerFault::Unavailable);
+        }
+    }
+    if has_file_entry_mutation_receipts {
+        let schema: String = connection
+            .query_row(
+                "SELECT sql FROM sqlite_master \
+                 WHERE type='table' AND name='file_entry_mutation_receipts'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let compact = schema
+            .chars()
+            .filter(|character| !character.is_ascii_whitespace())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if !compact.contains("primarykey(owner,request_id)") || !compact.contains("withoutrowid") {
             return Err(PipeBrokerFault::Unavailable);
         }
     }
@@ -13105,7 +13692,12 @@ impl CoreServicesRuntimeBridge<SqlitePrivateSettingsBackend, SqliteFileEntryRead
 
 impl<
         B: PrivateSettingsBackend,
-        F: FileEntryReadProvider + ItemStoreProvider + ItemCommittedFeedProvider + Clone + 'static,
+        F: FileEntryReadProvider
+            + FileEntryMutationProvider
+            + ItemStoreProvider
+            + ItemCommittedFeedProvider
+            + Clone
+            + 'static,
     > CanonicalRuntimeBridge for CoreServicesRuntimeBridge<B, F>
 {
     type RuntimeContext = AuthorizedWindowsSession;
@@ -13179,6 +13771,7 @@ impl<
             self.health.clone(),
         )
         .with_file_entry_read_provider(self.file_entries.clone())
+        .with_file_entry_mutation_provider(self.file_entries.clone())
         .with_item_store_provider(self.file_entries.clone())
         .with_item_committed_feed_provider(self.file_entries.clone());
         if let Some(route) = &self.simulated_status {
@@ -13406,6 +13999,12 @@ impl PipeRequestFrame {
             ) && !session
                 .granted_capabilities
                 .contains(OZMAFS_READ_CAPABILITY))
+            || (matches!(
+                operation,
+                Operation::OzmaFsEntryCreate | Operation::OzmaFsEntryMove
+            ) && !session
+                .granted_capabilities
+                .contains(ozmaos_core_runtime_services::ITEM_PUT_CAPABILITY))
             || (operation == Operation::WorkloadGet
                 && !session
                     .granted_capabilities
@@ -13503,6 +14102,8 @@ fn operation_from_pipe_code(code: u32) -> Option<Operation> {
         35 => Operation::OzmaFsEntryLookup,
         36 => Operation::OzmaFsEntryFeed,
         37 => Operation::OzmaFsEntrySnapshot,
+        46 => Operation::OzmaFsEntryCreate,
+        47 => Operation::OzmaFsEntryMove,
         44 => Operation::OzmaLogAppendSequenced,
         45 => Operation::OzmaLogHead,
         _ => return None,
@@ -13714,6 +14315,36 @@ mod broker_contract_bridge_tests {
             snapshot.canonical_request(&session).unwrap().operation,
             Operation::OzmaFsEntrySnapshot
         );
+
+        let create = PipeRequestFrame {
+            request_id: "1".repeat(64),
+            operation: 46,
+            payload: json!({"item":"item-a","path":"/docs/a","replace":false}),
+        };
+        let mut write_session = authorized(false, &[46, 47]);
+        assert_eq!(
+            create.canonical_request(&write_session),
+            Err(PipeBrokerFault::Denied)
+        );
+        write_session
+            .granted_capabilities
+            .insert(ozmaos_core_runtime_services::ITEM_PUT_CAPABILITY.to_owned());
+        assert_eq!(
+            create.canonical_request(&write_session).unwrap().operation,
+            Operation::OzmaFsEntryCreate
+        );
+        let move_frame = PipeRequestFrame {
+            request_id: "2".repeat(64),
+            operation: 47,
+            payload: json!({"from":"/docs/a","to":"/docs/b","replace":false}),
+        };
+        assert_eq!(
+            move_frame
+                .canonical_request(&write_session)
+                .unwrap()
+                .operation,
+            Operation::OzmaFsEntryMove
+        );
     }
 }
 
@@ -13745,6 +14376,8 @@ enum PipeOperation {
     OzmaFsEntryLookup,
     OzmaFsEntryFeed,
     OzmaFsEntrySnapshot,
+    OzmaFsEntryCreate,
+    OzmaFsEntryMove,
     OzmaLogAppend,
     OzmaLogAppendSequenced,
     OzmaLogHead,
@@ -13803,6 +14436,8 @@ impl PipeOperation {
             Self::OzmaFsEntryLookup => 35,
             Self::OzmaFsEntryFeed => 36,
             Self::OzmaFsEntrySnapshot => 37,
+            Self::OzmaFsEntryCreate => 46,
+            Self::OzmaFsEntryMove => 47,
         }
     }
 }
