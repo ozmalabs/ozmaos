@@ -5254,9 +5254,10 @@ new canonical schema, rather than on accepting old wire forms.
 The SDK candidate `controller-migration/a44-contract` now includes the
 provider-grant envelope on HTTP, RPC and effect-capable event deliveries,
 stable event delivery IDs, provider audience selection and replay/uncertain
-effect rules. Its focused suite passes 72 tests (767 schema subtests). Direct
+effect rules. Its focused suite passes 73 tests (769 schema subtests). Direct
 provider effects from HTTP/RPC stream frames are explicitly unsupported. The
-candidate remains pending joint review and is not merged into the pinned SDK.
+candidate commit `89695df` is pushed on the review branch and remains pending
+joint review; it is not merged into the pinned SDK.
 Production O1 remains fail-closed until trusted controller identity and
 provider-grant verification are composed into its runtime owner; Kiro still
 owns the controller adapter and joined P2 fixture.
