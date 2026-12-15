@@ -59,6 +59,9 @@ done
 if [[ -n "$CANDIDATE" ]]; then
   [[ -s "$CANDIDATE/kernel-quic-candidate-report.json" ]] || { echo '2B candidate report missing' >&2; exit 2; }
   [[ -s "$CANDIDATE/inputs/provisional-vmlinuz" && -s "$CANDIDATE/inputs/libquic.so.1.0.0" ]] || { echo '2B candidate kernel/helper missing' >&2; exit 2; }
+  for module in e1000 udp_tunnel ip6_udp_tunnel; do
+    [[ -s "$CANDIDATE/inputs/$module.ko" ]] || { echo "2B candidate guest module missing: $module.ko" >&2; exit 2; }
+  done
   if [[ "${OZMA_2B_LOCAL_COMPOSITE:-0}" == 1 ]]; then
     export OZMA_2B_CANDIDATE_VALIDATION='local-composite; full candidate bundle validation not run'
   elif [[ -f "$CANDIDATE/inputs/qemu_kernel_quic_candidate_report.py" ]]; then
@@ -252,11 +255,8 @@ CASE
     chmod 0600 "$ROOTFS/etc/ozma/2b-status-case.json"
   fi
   chmod 0600 "$ROOTFS/etc/ozma/forced-kernel-status.json" "$ROOTFS/etc/ozma/kernel-quic-status.json"
-  module_root="/lib/modules/$KERNEL_RELEASE"
   for module in e1000 udp_tunnel ip6_udp_tunnel; do
-    source="$(find "$module_root" -type f \( -name "$module.ko" -o -name "$module.ko.xz" -o -name "$module.ko.zst" \) -print -quit)"
-    [[ -n "$source" ]] || { echo "candidate module not found: $module" >&2; exit 2; }
-    case "$source" in *.ko) cp "$source" "$ROOTFS/$module.ko";; *.ko.xz) xz -dc "$source" > "$ROOTFS/$module.ko";; *.ko.zst) zstd -dc "$source" > "$ROOTFS/$module.ko";; esac
+    install -m 0644 "$CANDIDATE_INPUTS/$module.ko" "$ROOTFS/$module.ko"
   done
   install -m 0644 "$CANDIDATE_INPUTS/quic.ko" "$ROOTFS/quic.ko"
   (cd "$ROOT/scripts/quic-independent-peer" && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \

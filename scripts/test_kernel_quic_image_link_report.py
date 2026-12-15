@@ -33,6 +33,9 @@ class KernelQuicImageLinkReportTests(unittest.TestCase):
             "busybox": b"busybox helper",
             "libquic.so.1.0.0": b"development libquic",
             "quic-uapi.h": b"development quic uapi",
+            "e1000.ko": b"guest e1000 module",
+            "udp_tunnel.ko": b"guest udp tunnel module",
+            "ip6_udp_tunnel.ko": b"guest ipv6 udp tunnel module",
             "authenticated-client-handshake.patch": b"quic_client_authenticated_handshake\n",
             "configure-ac.patch": b"OZMA_QUIC_KERNEL_MODULES\n",
             "candidate-source.tar.gz": b"candidate source archive",
@@ -70,6 +73,10 @@ class KernelQuicImageLinkReportTests(unittest.TestCase):
             "authenticated_handshake_symbol": "quic_client_authenticated_handshake",
             "authenticated_handshake_helper_sha256": sha256(inputs / "libquic.so.1.0.0"),
             "module_signer": "",
+            "guest_module_sha256": {
+                name: sha256(inputs / name)
+                for name in ("e1000.ko", "udp_tunnel.ko", "ip6_udp_tunnel.ko")
+            },
         }
         (candidate / "build-provenance.json").write_text(json.dumps(provenance))
         render_report(candidate, "6.8.0-provisional", "QEMU fixture", "max")

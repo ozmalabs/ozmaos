@@ -4745,7 +4745,12 @@ containment.
 versioned authenticated local provider contract and its development/production
 composition. The current callable development surface is the in-process
 `CapabilityWorkerControl` coordinator and `MeshWorkloadService` behind
-[`WorkloadBackend`](../core/ozmad/src/workload.rs). Reuse Ozma's
+[`WorkloadBackend`](../core/ozmad/src/workload.rs). The controller-facing call
+surface should be the versioned O1 `CapabilityWorkerControl` protocol backed
+by `CapabilityLifecycleHandler`; `MeshWorkloadService` and local lease
+coordination stay behind that provider boundary. The protocol handler currently
+has only fixture/QEMU transport coverage, not an installed authenticated
+socket. Reuse Ozma's
 `ResourceLeaseRequest`/`ResourceLease` and `FenceCommand`/acknowledgement for
 OS-side reservation and fence/drain only, with an explicit mapping. Keep SDK
 lease identity separate. `CapabilityDispatchRecord` already carries distinct
@@ -4777,11 +4782,11 @@ establish Ozmad restart adoption. The detailed report, fixture digest and
 remaining limitations are in
 [`p2-lifecycle-development-evidence.md`](p2-lifecycle-development-evidence.md).
 
-**A4 field map:** joint review remains pending in SDK worktree
+**A4 field map:** OzmaOS has reviewed the draft in SDK worktree
 `/applications/data/projects/ozma-wt/sdk-a44`, branch
-`controller-migration/a44-contract`. The proposed qualified `{mesh,id}`
-principal/session references and request-context provider grant are not yet
-normative or carried by ABI 1.1. Require cross-mesh equal-local-ID and
+`controller-migration/a44-contract`; joint agreement remains pending. The
+proposed qualified `{mesh,id}` principal/session references and request-context
+provider grant are not yet normative or carried by ABI 1.1. Require cross-mesh equal-local-ID and
 ambiguous-legacy-text vectors, and bind provider grant to authenticated
 dispatch, operation, scope, expiry/revocation and replay semantics. Both
 controller scope and provider grant must authorize every effect. A4.4 lease

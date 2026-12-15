@@ -108,8 +108,16 @@ find_module() {
     *.ko.zst) command -v zstd >/dev/null || { echo 'zstd is required to decompress kernel module dependencies' >&2; return 1; }; zstd -dc "$found" > "$OUT/inputs/$module_name.ko" ;;
   esac
 }
+find_module e1000
 find_module udp_tunnel
 find_module ip6_udp_tunnel
+for dependency in e1000 udp_tunnel ip6_udp_tunnel; do
+  dependency_vermagic="$(modinfo -F vermagic "$OUT/inputs/$dependency.ko")"
+  [[ "$dependency_vermagic" == "$KERNEL_RELEASE "* ]] || {
+    echo "guest module $dependency vermagic differs from selected QEMU kernel: $dependency_vermagic" >&2
+    exit 1
+  }
+done
 install -m 0644 "$MODULE" "$OUT/inputs/quic.ko"
 install -m 0644 "$UAPI" "$OUT/inputs/quic-uapi.h"
 install -m 0644 "$HELPER" "$OUT/inputs/libquic.so.1.0.0"
@@ -249,6 +257,11 @@ cat > "$OUT/build-provenance.json" <<PROVENANCE
   "module_vermagic": "$VERMAGIC",
   "module_signer": "$MODULE_SIGNER",
   "module_dependencies": "$DEPENDS",
+  "guest_module_sha256": {
+    "e1000.ko": "$(sha256sum "$OUT/inputs/e1000.ko" | awk '{print $1}')",
+    "udp_tunnel.ko": "$(sha256sum "$OUT/inputs/udp_tunnel.ko" | awk '{print $1}')",
+    "ip6_udp_tunnel.ko": "$(sha256sum "$OUT/inputs/ip6_udp_tunnel.ko" | awk '{print $1}')"
+  },
   "build_command": "./autogen.sh && ./configure --prefix=<output>/install --with-modules=yes && make -j$JOBS; nm -D libquic/.libs/libquic.so.1.0.0 | grep quic_client_authenticated_handshake"
 }
 PROVENANCE

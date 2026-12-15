@@ -12,7 +12,7 @@ from typing import Any
 
 
 REPORT_NAME = "kernel-quic-candidate-report.json"
-REPORT_VERSION = 3
+REPORT_VERSION = 4
 CLASSIFICATION = "development-only"
 QUALIFICATION = "none"
 CANDIDATE_URL = "https://github.com/lxin/quic.git"
@@ -57,6 +57,11 @@ RUNTIME_HELPER_OUTPUTS = {
     "root/libquic/libquic.so",
 }
 RUNTIME_HELPER = "root/libquic/libquic.so.1.0.0"
+REQUIRED_GUEST_MODULES = {
+    "inputs/e1000.ko",
+    "inputs/udp_tunnel.ko",
+    "inputs/ip6_udp_tunnel.ko",
+}
 RUNTIME_HELPER_ALIASES = {
     "root/libquic/libquic.so.1": "libquic.so.1.0.0",
     "root/libquic/libquic.so": "libquic.so.1.0.0",
@@ -136,7 +141,7 @@ def validate_report(report: Any, output: Path, verify_files: bool) -> dict[str, 
     }
     if not isinstance(report, dict) or set(report) != expected_fields:
         raise ValueError("report fields differ from the closed candidate schema")
-    if report["report_version"] not in (1, 2, REPORT_VERSION):
+    if report["report_version"] not in (1, 2, 3, REPORT_VERSION):
         raise ValueError("unsupported candidate report version")
     if report["classification"] != CLASSIFICATION or report["qualification"] != QUALIFICATION:
         raise ValueError("candidate evidence must remain development-only and unqualified")
@@ -155,6 +160,9 @@ def validate_report(report: Any, output: Path, verify_files: bool) -> dict[str, 
     expected_paths = expected_artifact_paths(output, report["report_version"])
     if report["report_version"] >= 2 and "inputs/authenticated-client-handshake.patch" not in expected_paths:
         raise ValueError("authenticated handshake patch is missing from the candidate bundle")
+    if report["report_version"] >= 4 and not REQUIRED_GUEST_MODULES.issubset(expected_paths):
+        missing = ", ".join(sorted(REQUIRED_GUEST_MODULES - expected_paths))
+        raise ValueError(f"guest kernel modules are missing from the candidate bundle: {missing}")
     artifacts = report["artifacts"]
     if not isinstance(artifacts, dict) or set(artifacts) != expected_paths:
         raise ValueError("artifact set differs from the closed input/output set")
@@ -204,6 +212,14 @@ def validate_report(report: Any, output: Path, verify_files: bool) -> dict[str, 
                 raise ValueError("authenticated helper digest differs from build provenance")
         if provenance.get("module_signer") != "":
             raise ValueError("candidate development module must be unsigned")
+        if report["report_version"] >= 4:
+            guest_modules = provenance.get("guest_module_sha256")
+            expected_module_digests = {
+                relative.removeprefix("inputs/"): artifacts[relative]["sha256"]
+                for relative in REQUIRED_GUEST_MODULES
+            }
+            if guest_modules != expected_module_digests:
+                raise ValueError("guest module digests differ from the candidate artifact closure")
         invocation = (output / "qemu-invocation.txt").read_text(encoding="utf-8")
         for marker in (
             "machine=q35,accel=tcg\n",
