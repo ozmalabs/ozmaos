@@ -198,6 +198,65 @@ lease-identity mismatch.
 
 ### Controller P1 result and O1/P2 ownership (2026-12-15)
 
+#### Kiro handoff review (2026-12-15)
+
+**O1 ownership and call surface:** OzmaOS owns O1's provider API and the P2
+provider-side lifecycle; Kiro owns the controller `OzmadWorkloadBackend`
+adapter behind `ozma-capability::workload::WorkloadBackend` and the controller
+adapter run. The adapter should call a new versioned, authenticated
+`CapabilityWorkerControl` surface implemented by OzmaOS. That surface composes
+the existing `CapabilityWorkerControl` coordinator with
+`MeshWorkloadBrokerService`, `MeshWorkloadService`, and `LocalLeaseCoordinator`
+for trusted dispatch resolution, admission, spawn, readiness, fencing, and
+drain. It must not call `NativeProcessBackend` directly or treat the existing
+mesh broker Submit/Get/Stop operations as the O1 contract. On OzmaOS, Ozmad
+owns spawn, restart, containment, adoption, and launch delivery; the controller
+retains observation plus its host `fence_generation` and `readmit` hooks.
+The endpoint is not yet installed in production composition, and no joined P2
+result exists.
+
+**A4 field-map review:** SDK worktree
+`/applications/data/projects/ozma-wt/sdk-a44` at
+`3a38e61f5967b5671a7fe7a5151eb6781922d480` labels A44-QREF and
+A44-PROVIDER-GRANT as non-normative proposals, absent from schemas and 1.1
+frames. QREF is directionally sound for negotiated new-minor qualified
+`{mesh,id}` principal/session references. Resolve whether `mesh` means mesh
+ID or key fingerprint and define cross-mesh node principals; an old-minor
+text fallback may name only local-mesh identities and must reject ambiguous
+or foreign-mesh identities before effects. The provider grant should be
+checked at the provider effect boundary in addition to controller scope. The
+draft still needs agreement on canonical field spelling (`provider_grant` vs
+`providerGrant`), trusted issuer/integrity, principal/instance/generation/
+request binding, object syntax, expiry, and in-flight revocation. Both remain
+draft; keep pins `549db9b` and `cb78be1` unchanged pending reviewed fixtures
+and two-consumer results.
+
+**A6 signing review:** SDK candidate `92d81b1` aligns the explicit
+`ml-dsa-65-v1` spelling with registry `ml-dsa-65` suite byte 2. Preserve six
+separate domains and trust policies: component releases, device updates,
+portable-app publishers, core generations, trial outcomes, and controller
+capabilities. No publisher trust transfers to controller capabilities.
+Shared positive/negative SDK-to-OzmaOS vectors and two-consumer evidence are
+not yet present, so this is suite alignment, not interoperability or
+promotion. OzmaOS's portable-app publisher regression accepts the same signed
+envelope with a fresh host challenge after journal reopen and rejects replay
+of the consumed challenge. That nonce-replay proof is distinct from controller
+request-ID receipt replay; the two must keep separate fixtures and no receipt
+or trust record should cross domains. Enrollment, membership, revocation,
+status, and peer-wire formats remain out of scope.
+
+**A4.4 lease overlap:** OzmaOS has reusable `ResourceLease`,
+`LocalLeaseCoordinator`, `FenceCommand`, and `FenceAcknowledgement` semantics,
+plus staged fence/drain patterns. The O1 dispatch record preserves the SDK
+service-dispatch lease identity/scope separately from the Ozma workload and
+resource lease IDs and the resource fencing epoch. These are reusable local
+records and enforcement semantics, not interchangeable SDK lease wire
+records: `ResourceLease` lacks controller principal/instance/session scope,
+and admission reservation IDs are not worker fencing epochs. There is no
+generic exclusive hot-swap lease handoff record. A4.4 should map the separate
+identities and require old-owner fence plus drained acknowledgement before
+replacement authority is delivered.
+
 Kiro's P1 joined-slice gate passed on `controller-migration/p1-grid` at
 `733d4ab04` (results recorded from the release run at `4859c9dbf`). The same
 Rust edge served the grid through legacy Python, a Python worker, and a Rust
@@ -4205,6 +4264,20 @@ resolution, and the complete interrupted-reply/restart lifecycle remain open.
 OzmaOS reuses `ResourceLease`, `FenceCommand`, and `FenceAcknowledgement`, but
 has no generic exclusive lease handoff record; require old-owner fencing and a
 drain acknowledgement before delivering replacement authority.
+
+### 2C.6 Windows SQLite file-entry move parity (2026-12-15)
+
+`SqliteFileEntryReadProvider::move_file_entry` now implements owner-scoped
+logical path movement as one SQLite transaction. It preserves the moved entry
+ID, optionally replaces only a destination owned by the same owner, appends
+the corresponding `Moved` or `Replaced` feed record, and leaves the signed
+Windows ABI unchanged. The focused interrupted-replacement test terminates
+after entry mutation, reopens to verify rollback and owner isolation, then
+retries and checks the resulting feed and snapshot. It passes under Wine and
+Windows GNU test compilation passes. This is API/provider-level development
+evidence; the signed SCM route has no move operation, native hosted validation
+is pending, and physical power-loss durability and the full 2C provider matrix
+remain open.
 
 ### 2C signed item-create interruption slice (2026-12-15)
 

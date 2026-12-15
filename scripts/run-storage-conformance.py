@@ -448,6 +448,7 @@ def main() -> int:
             ("Windows SQLite OzmaFS provider enforces shared logical byte capacity vector", "windows_ozmafs_logical_byte_capacity_matches_shared_vector_after_reopen"),
             ("Windows SQLite provider enforces shared file-entry change feed capacity vector", "windows_file_entry_change_capacity_matches_shared_vector_without_partial_state"),
             ("Windows SQLite provider enforces shared file-entry row capacity vector", "windows_file_entry_capacity_matches_shared_vector_without_partial_state"),
+            ("Windows SQLite file-entry move recovers atomically after interruption", "interrupted_file_entry_move_reopens_atomically_and_exact_retry_commits_once"),
         ):
             checks.append((
                 label,

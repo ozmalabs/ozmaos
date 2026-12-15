@@ -4375,6 +4375,11 @@ mod sqlite_private_settings_tests {
                 std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_AT", "seed_file_entry_after_entry");
                 let _ = provider.seed_file_entry("alice", "/base/kept", "partial", b"new");
             }
+            "move_file_entry" => {
+                std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_AT", "move_file_entry_after_entry");
+                let _ =
+                    provider.move_file_entry("alice", "/base/source", "/base/destination", true);
+            }
             "item_put" => {
                 std::env::set_var("OZMAOS_TEST_OZMAFS_CRASH_AT", "item_put_after_head");
                 let _ = provider.put("alice", "partial", "put-partial", 0, b"new");
@@ -4492,6 +4497,88 @@ mod sqlite_private_settings_tests {
             partial_revisions, 0,
             "replacement revision must not survive"
         );
+    }
+
+    #[test]
+    fn interrupted_file_entry_move_reopens_atomically_and_exact_retry_commits_once() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("interrupted-move.sqlite");
+        let mut provider = SqliteFileEntryReadProvider::open(&database).unwrap();
+        let source = provider
+            .seed_file_entry("alice", "/base/source", "source", b"source-bytes")
+            .unwrap();
+        let destination = provider
+            .seed_file_entry(
+                "alice",
+                "/base/destination",
+                "destination",
+                b"old-destination",
+            )
+            .unwrap();
+        let foreign = provider
+            .seed_file_entry("bob", "/base/destination", "foreign", b"foreign")
+            .unwrap();
+        drop(provider);
+
+        run_ozmafs_crash_child(&database, "move_file_entry");
+
+        let mut reopened = SqliteFileEntryReadProvider::open(&database).unwrap();
+        assert_eq!(reopened.lookup("alice", "/base/source").unwrap(), source);
+        assert_eq!(
+            reopened.lookup("alice", "/base/destination").unwrap(),
+            destination
+        );
+        assert_eq!(
+            reopened.lookup("bob", "/base/destination").unwrap(),
+            foreign
+        );
+        let unchanged = reopened.feed("alice", None, 8).unwrap();
+        assert_eq!(unchanged.entries.len(), 2);
+
+        let moved = reopened
+            .move_file_entry("alice", "/base/source", "/base/destination", true)
+            .unwrap();
+        assert_eq!(moved.entry_id, source.entry_id);
+        assert_eq!(moved.item, "source");
+        assert_eq!(
+            reopened.lookup("alice", "/base/source"),
+            Err(PipeBrokerFault::NotFound)
+        );
+        assert_eq!(
+            reopened.lookup("alice", "/base/destination").unwrap(),
+            moved
+        );
+        assert_eq!(
+            reopened.lookup("bob", "/base/destination").unwrap(),
+            foreign
+        );
+        let feed = reopened.feed("alice", None, 8).unwrap();
+        assert_eq!(feed.entries.len(), 3);
+        let change = feed.entries.last().unwrap();
+        assert_eq!(change.kind, FileEntryChangeKind::Replaced);
+        assert_eq!(change.old_path.as_deref(), Some("/base/source"));
+        assert_eq!(change.path, "/base/destination");
+        assert_eq!(change.entry_id, source.entry_id);
+        assert_eq!(change.replaced_entry_id, Some(destination.entry_id));
+        let snapshot = reopened.snapshot("alice", None, 8).unwrap();
+        assert_eq!(snapshot.entries.len(), 1);
+        assert_eq!(snapshot.entries[0], moved);
+        let connection = reopened.connection.lock().unwrap();
+        let alice_edges: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM file_entries WHERE owner='alice'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let bob_edges: u64 = connection
+            .query_row(
+                "SELECT count(*) FROM file_entries WHERE owner='bob'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((alice_edges, bob_edges), (1, 1));
     }
 
     #[test]
@@ -10932,6 +11019,135 @@ impl SqliteFileEntryReadProvider {
 
     pub fn query_count(&self) -> u64 {
         self.query_count.load(Ordering::Relaxed)
+    }
+
+    /// Move one owner-scoped logical path edge. This is a trusted provider
+    /// operation; the current signed Windows ABI exposes no move request.
+    pub fn move_file_entry(
+        &mut self,
+        owner: &str,
+        from: &str,
+        to: &str,
+        replace: bool,
+    ) -> Result<FileEntry, PipeBrokerFault> {
+        validate_development_item_id(owner)?;
+        validate_development_entry_path(from)?;
+        validate_development_entry_path(to)?;
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        connection
+            .execute_batch("PRAGMA query_only=OFF;")
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        let result = (|| -> Result<FileEntry, PipeBrokerFault> {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            let source: Option<(u64, String, u64)> = transaction
+                .query_row(
+                    "SELECT e.entry_id,e.item,h.revision FROM file_entries e \
+                 JOIN heads h ON h.owner=e.owner AND h.item=e.item \
+                 WHERE e.owner=?1 AND e.path=?2",
+                    params![owner, from],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            let (entry_id, item, item_revision) = source.ok_or(PipeBrokerFault::NotFound)?;
+            if from == to {
+                transaction
+                    .commit()
+                    .map_err(|_| PipeBrokerFault::Unavailable)?;
+                return Ok(FileEntry {
+                    entry_id,
+                    path: from.to_owned(),
+                    item,
+                    item_revision,
+                });
+            }
+            let destination: Option<u64> = transaction
+                .query_row(
+                    "SELECT entry_id FROM file_entries WHERE owner=?1 AND path=?2",
+                    params![owner, to],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            if destination.is_some() && !replace {
+                return Err(PipeBrokerFault::Conflict);
+            }
+            if let Some(displaced) = destination {
+                transaction
+                    .execute(
+                        "DELETE FROM file_entries WHERE owner=?1 AND entry_id=?2",
+                        params![owner, displaced],
+                    )
+                    .map_err(|_| PipeBrokerFault::Unavailable)?;
+            }
+            transaction
+                .execute(
+                    "UPDATE file_entries SET path=?3 WHERE owner=?1 AND entry_id=?2",
+                    params![owner, entry_id, to],
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            #[cfg(test)]
+            terminate_ozmafs_test_write_at("move_file_entry_after_entry", None, None);
+            let sequence: u64 = transaction
+                .query_row(
+                    "SELECT COALESCE(MAX(sequence),0)+1 FROM file_entry_changes WHERE owner=?1",
+                    params![owner],
+                    |row| row.get(0),
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            let owner_change_count: u64 = transaction
+                .query_row(
+                    "SELECT count(*) FROM file_entry_changes WHERE owner=?1",
+                    params![owner],
+                    |row| row.get(0),
+                )
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            let total_change_count: u64 = transaction
+                .query_row("SELECT count(*) FROM file_entry_changes", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            if owner_change_count >= self.file_entry_change_owner_limit
+                || total_change_count >= self.file_entry_change_global_limit
+            {
+                return Err(PipeBrokerFault::ResourceExhausted);
+            }
+            transaction
+            .execute(
+                "INSERT INTO file_entry_changes(owner,sequence,kind,entry_id,old_path,path,item,item_revision,replaced_entry_id) \
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    owner,
+                    sequence,
+                    if destination.is_some() { "replaced" } else { "moved" },
+                    entry_id,
+                    from,
+                    to,
+                    item,
+                    item_revision,
+                    destination,
+                ],
+            )
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+            transaction
+                .commit()
+                .map_err(|_| PipeBrokerFault::Unavailable)?;
+            Ok(FileEntry {
+                entry_id,
+                path: to.to_owned(),
+                item,
+                item_revision,
+            })
+        })();
+        connection
+            .execute_batch("PRAGMA query_only=ON;")
+            .map_err(|_| PipeBrokerFault::Unavailable)?;
+        result
     }
 
     /// Trusted host-side seed/mutation helper. Application requests cannot

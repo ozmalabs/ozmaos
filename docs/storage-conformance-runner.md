@@ -55,6 +55,11 @@ vectors, plus sequenced-log append behavior:
     and Windows SQLite. It fills the 3/5 owner/global row limits independently
     of 8/8 change-feed limits and checks unchanged full state at each denial
     and after reopen.
+17. On Windows, exercise SQLite file-entry move/replacement interruption:
+    reopen must recover the old mapping after a pre-commit process exit, and
+    an exact retry must commit one replacement feed edge without affecting a
+    second owner's same-path entry. The test is also runnable under Wine on
+    non-Windows hosts.
 
 The runner rejects a successful test command if its output shows that the
 selector matched zero tests. Pass `--report PATH` to write a JSON report with
