@@ -324,6 +324,14 @@ wire contract; it uses synthetic test grants and calls out the A44 identity
 proposal as pending. The live controller plan specified no fixture path or
 schema, so joint review of this candidate and its evidence output format is
 still needed.
+The host-side B1 adapter on `controller-migration/b1-capability` (worktree
+HEAD `ab753a4e5`) expects synchronous `capabilities`, `inspect`, `apply`, and
+`prepare_launch`. Ozmad's internal [`WorkloadBackend`](../core/ozmad/src/workload.rs)
+has only `capabilities`, `inspect`, and `apply`; the O1 coordinator is not an
+authenticated RPC or a trait adapter. In particular, no Ozmad launch-handle
+minting/delivery operation currently implements `prepare_launch`. Kiro's
+adapter has not run the candidate fixture, so this is an explicit interface
+gap rather than conformance evidence.
 The module remains behind `cfg(test|qemu-smoke)` and production `main` does
 not install it; keep broker composition fail-closed. Kiro owns the controller
 `WorkloadBackend` adapter, while OzmaOS owns this versioned authenticated
