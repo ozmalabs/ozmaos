@@ -3213,8 +3213,7 @@
         "core/ozmad/src/workload.rs",
         "core/ozmad/src/capability_control_lifecycle.rs",
         "core/ozmad/src/model/resource_graph_lease.rs",
-        "core/ozmad/src/capability_dispatch.rs",
-        "/applications/data/projects/ozmadev/docs/ozma-reconciliation.md"
+        "core/ozmad/src/capability_dispatch.rs"
       ],
       "limitations": [
         "Kiro reports P1 joined grid parity and rollback passed on controller-migration/p1-grid 733d4ab04; evidence remains externally maintained at /applications/data/projects/ozma-wt/ozma-p1/ozma-controller/gate/P1-RESULTS.md. P2 ownership: Kiro builds the controller WorkloadBackend adapter and joined run; OzmaOS owns the authenticated provider API/composition.",
