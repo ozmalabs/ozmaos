@@ -84,7 +84,8 @@ dedicated signed domain/profile, explicit algorithm and key ID, signer
 fingerprint, executable digest, and canonical manifest. The root-owned runtime
 catalog selects the publisher algorithm; Ed25519 v1/v2 remain explicit legacy
 paths. Vectors exercise wrong key, downgrade, tampering, catalog selection,
-and replay-journal reopen. This is the OzmaOS side of A6 and awaits joint
+and rejection of a consumed host challenge after replay-journal reopen. This is
+the OzmaOS side of A6 and awaits joint
 controller fixture review. Component releases, generation descriptors,
 portable-app publishers, trial outcomes, and controller capabilities retain
 separate domains and trust policies. Development key generation is not
@@ -97,21 +98,30 @@ six-domain tests. Its A4.3 acceptance still requires agreement between A4 and
 A6 vectors. Code review confirms that OzmaOS and the controller both map
 `ml-dsa-65-v1` to suite byte `2` (`core/ozmad/src/generation.rs`,
 `core/ozmad/src/portable_app.rs`, and `ozma-component/src/signing.rs`). This
-identifier mapping is also declared in the A4.3 SDK candidate `87ddfe8`:
+suite-byte mapping does not make the signed messages interchangeable. It is
+also declared in the A4.3 SDK candidate `87ddfe8`:
 `spec/crypto/algorithms-v1.json` maps alias `ml-dsa-65-v1` to registry ID
 `ml-dsa-65`, code `2`, and declares distinct `portable-app-publisher`,
 `core-generation`, `trial-outcome`, and `controller-capability` domains. That
 candidate is not either preserved SDK pin, and no two-consumer run demonstrates
 vector interoperability. The formats intentionally frame their signed
 messages differently: OzmaOS generation, trial-outcome, and portable-app
-profiles each have distinct domains and fields, while the controller helper
-uses its own domain-separated v2 frame. The candidate's crypto-policy fixture
-uses deterministic placeholder signature bytes to test policy and framing;
+profiles each have distinct domains and fields. The controller
+`suite-byte-v2` helper is the component/release profile; the candidate's
+controller-capability profile instead uses `algorithm-id-v1` framing. The
+candidate's crypto-policy fixture uses deterministic placeholder signature
+bytes to test policy and framing;
 the ML-DSA known-answer vectors are separate. These do not replace positive
 and negative per-domain vectors using real ML-DSA signatures. Joint acceptance
 should run the algorithm KAT and alias checks, then separate signer/verifier
-vectors for each signing domain, including wrong-domain rejection and publisher
-replay after catalog reopen. OzmaOS's
+vectors for each signing domain, including wrong-domain rejection. The ML-DSA
+v3 publisher signature is reusable across fresh host challenges; the durable
+journal consumes challenge nonces, binds them to the signer fingerprint, and
+re-verifies accepted envelopes after reopen. Existing negative evidence rejects
+reuse of a consumed challenge. A positive ML-DSA fresh-challenge-after-reopen
+vector is still open. These challenge-proof replay cases are separate from
+controller request-ID receipt replay and do not demonstrate a controller
+publisher replay journal. OzmaOS's
 `portable-app-manifest-v3` is a separate profile; controller capabilities use
 SDK algorithm IDs and verifier policy. Reconcile identifiers and fixture
 inputs according to each profile without forcing identical signed bytes or
