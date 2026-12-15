@@ -88,9 +88,14 @@ and rejection of a consumed host challenge after replay-journal reopen. A
 focused ML-DSA regression also proves the same signed envelope accepts a fresh
 host challenge after journal reopen, then rejects replay of that challenge.
 This is the OzmaOS side of A6 and awaits joint
-controller fixture review. Component releases, generation descriptors,
-portable-app publishers, trial outcomes, and controller capabilities retain
-separate domains and trust policies. Development key generation is not
+controller fixture review. Component releases, device-update contracts,
+generation descriptors, portable-app publishers, trial outcomes, and
+controller capabilities retain separate domains and trust policies.
+Controller A6 at `controller-migration/a5-shared-crates` (`92d81b1`) reports
+six domains: component releases, device updates, portable-app publishers,
+core generations, trial outcomes, and controller capabilities. This records
+controller SDK coverage; it does not establish a corresponding OzmaOS device
+update profile or transfer its trust. Development key generation is not
 production publisher enrollment or key custody; see the A6 ledger row and
 [`pqc-alignment.md`](pqc-alignment.md).
 
