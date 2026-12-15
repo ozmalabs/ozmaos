@@ -855,7 +855,7 @@ jobs:
           done < <(find /boot -maxdepth 1 -type f -name 'vmlinuz-*' -print | sort -V)
           test -n "$kernel"
           release="${kernel##*/vmlinuz-}"
-          install -m 0644 "$kernel" "$RUNNER_TEMP/ozmaos-status-read-provisional-vmlinuz"
+          sudo install -m 0644 "$kernel" "$RUNNER_TEMP/ozmaos-status-read-provisional-vmlinuz"
           scripts/qemu-kernel-quic-candidate.sh \
             "$RUNNER_TEMP/ozmaos-status-read-provisional-vmlinuz" \
             "$release" \

@@ -4129,6 +4129,19 @@ fresh boots when policy or initramfs changes; measure signed-app scenario setup
 phases before deciding whether a prepared immutable artifact or parallel
 scenario matrix is worthwhile.
 
+The nine signed-app StatusRead cases are now separate matrix jobs, each with a
+fresh policy-bound guest, peer, and report; the aggregate requires every case
+report exactly once and invokes the existing strict validator. First hosted
+run `49568188203` failed in shared-input preparation because the apt-installed
+kernel was root-owned and the copy used unprivileged `install`; the shared
+artifact was consequently absent, all matrix cases were skipped, and aggregate
+validation failed on the missing artifacts. The aggregate failure is a
+downstream consequence and supplies no StatusRead case evidence. The prep now
+uses `sudo install`; hosted rerun is required. This matrix duplicates one
+candidate build to start before the long Core job completes and caps fanout at
+three, trading runner minutes for earlier independent case results. 3A/3B
+recovery boots remain separate.
+
 The admitted-workload smoke previously kept each guest running until its
 30-second observation timeout even after its success marker. It now requests
 guest poweroff after the marker, requires QEMU to exit successfully, and
