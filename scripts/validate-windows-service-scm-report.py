@@ -1184,6 +1184,8 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
     runtime = module.runtime_manifest(manifest, deployment)
     if "org.ozma.fs.read" not in runtime.get("required_capabilities", []):
         raise ValueError("Dashboard portable manifest must require org.ozma.fs.read for file-entry reads")
+    if "org.ozma.workload.get" not in runtime.get("optional_capabilities", []):
+        raise ValueError("Dashboard portable manifest must declare optional org.ozma.workload.get")
     normalize_lines = lambda data: data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
     manifest_sha = hashlib.sha256(normalize_lines(manifest_path.read_bytes())).hexdigest()
     deployment_sha = hashlib.sha256(normalize_lines(deployment_path.read_bytes())).hexdigest()
@@ -1202,10 +1204,10 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         "runtime_manifest": runtime,
         "granted_capabilities": sorted(
             set(runtime["required_capabilities"])
-            | {"org.ozma.log.append"}
+            | {"org.ozma.log.append", "org.ozma.workload.get"}
         ),
-        "selected_optional_capabilities": ["org.ozma.log.append"],
-        "allowed_operations": [5, 6, 14, 20, 30, 35, 36, 37],
+        "selected_optional_capabilities": ["org.ozma.log.append", "org.ozma.workload.get"],
+        "allowed_operations": [3, 5, 6, 14, 20, 30, 35, 36, 37],
         "settings": {
             "namespace": runtime["settings"]["namespace"],
             "max_value_bytes": runtime["settings"]["max_value_bytes"],
@@ -1347,13 +1349,24 @@ def validate_dashboard_service_session(value: Any, fixture_root: str, catalog_sh
         raise ValueError("Dashboard and administrative test sessions must have distinct app/session bindings")
     calls = value.get("calls")
     expected_calls = {
-        "status_read": "passed", "settings_put": "passed", "settings_get": "passed", "log_append": "passed",
+        "status_read": "passed", "workload_get": "passed", "settings_put": "passed", "settings_get": "passed", "log_append": "passed",
         "file_entry_lookup": "passed", "file_entry_feed_first_page": "passed",
         "file_entry_snapshot_first_page": "passed", "file_entry_foreign_lookup": "not_found",
         "file_entry_foreign_feed_cursor": "invalid_request", "file_entry_foreign_snapshot_cursor": "invalid_request",
     }
     if calls != expected_calls:
-        raise ValueError("dashboard_service_session must prove StatusRead, SettingsPut/Get, LogAppend, and owner-scoped file-entry reads")
+        raise ValueError("dashboard_service_session must prove StatusRead, observed-only WorkloadGet, SettingsPut/Get, LogAppend, and owner-scoped file-entry reads")
+    workload_observation = value.get("workload_get_observation")
+    expected_workload_observation = {
+        "source": "scm_test_host_owned_observed_only",
+        "workload_id": "dashboard-self",
+        "desired_phase": "running",
+        "observed_phase": "running",
+        "artifact_sha256": executable_sha,
+        "client_selected_process_fields": False,
+    }
+    if workload_observation != expected_workload_observation:
+        raise ValueError("Dashboard WorkloadGet must bind the manifest executable and report observed-only server-owned state")
     if value.get("child_exit_code") != 0:
         raise ValueError("manifest-bound Dashboard service smoke must exit successfully")
 
@@ -2771,6 +2784,10 @@ def validate_dashboard_service_restart_replay(value: Any, initial: Any, fixture_
         raise ValueError("Dashboard replay file-entry cursor resume must cross a service restart")
     if value.get("status_snapshot") != initial.get("status_snapshot"):
         raise ValueError("Dashboard replay must retain the configured StatusRead snapshot")
+    if value.get("calls") != {"workload_get": "passed"}:
+        raise ValueError("Dashboard replay must exercise WorkloadGet after service restart")
+    if value.get("workload_get_observation") != initial.get("workload_get_observation"):
+        raise ValueError("Dashboard replay WorkloadGet must retain the same observed-only workload identity")
     request = {"key": "dashboard.scm-service", "value": "manifest-session", "expected_revision": 0}
     request_id = hashlib.sha256(json.dumps(("settings_put", request), separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     if value.get("settings_request_id") != request_id:

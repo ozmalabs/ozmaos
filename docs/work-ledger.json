@@ -3222,6 +3222,28 @@
         "SDK A4 qualified {mesh,id} principal/session references and provider grant in request context are pending joint review and remain non-normative. Require cross-mesh identity, ambiguity, dispatch-bound grant, expiry/revocation and replay vectors; preserve pins 549db9b and cb78be1 and their lease identity difference.",
         "A6 keeps six signing domains separate. ml-dsa-65-v1 maps to canonical ml-dsa-65/suite byte 2, but shared identifiers do not establish signed-byte interoperability. Shared real per-domain positive and wrong-domain vectors remain absent; enrollment, membership, revocation, status and peer-wire remain out of scope."
       ]
+    },
+    {
+      "id": "windows-scm-dashboard-workload-get",
+      "stage": 2,
+      "owner": "windows-native-host",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": ["local-broker-authority"],
+      "evidence_paths": [
+        "apps/core-dashboard-cli/dashboard.c",
+        "apps/core-dashboard-cli/app-manifest.json",
+        "platform/windows-host/src/lib.rs",
+        "platform/windows-host/src/bin/ozmaos-windows-service.rs",
+        "platform/windows-host/tests/windows_service_scm_lifecycle.rs",
+        "scripts/validate-windows-service-scm-report.py",
+        "scripts/test_validate_windows_service_scm_report.py",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "The manifest-bound Dashboard SCM child now performs WorkloadGet(dashboard-self); its client validates the executable digest, Running desired/observed state and absence of process-selection fields. Strict report tests require operation 3 and the optional manifest grant and cover missing grant/operation, failed call and altered identity. The SCM-only provider hook is compiled behind scm-test-failpoints, is rejected in non-debug service builds, binds to the verified Dashboard session and live pipe peer, and emits observed-only development state. All other WorkloadGet requests retain the native manager route.",
+        "Focused validator suite passed 86 tests; Windows GNU SCM target and service binary compile; the focused provider test passed under Wine; Dashboard C client cross-compiles with warnings denied. Native Windows hosted SCM run is pending. This is development fixture evidence only; 2C remains in progress and qualification none."
+      ]
     }
   ]
 }

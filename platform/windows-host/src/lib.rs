@@ -7459,6 +7459,40 @@ mod sqlite_private_settings_tests {
         assert_eq!(query_counter.factory_calls(), 1);
     }
 
+    #[cfg(feature = "scm-test-failpoints")]
+    #[test]
+    fn scm_dashboard_self_workload_get_derives_identity_from_authorized_session() {
+        let database = TestDatabase::new();
+        let mut authorized = workload_get_session();
+        authorized.context.settings = Some(SessionSettingsScope {
+            app_id: "org.ozma.core-dashboard-cli".into(),
+            namespace: "org.ozma.core-dashboard-cli.private".into(),
+            limits: ManifestSettingsLimits {
+                max_value_bytes: 4096,
+                max_total_bytes: None,
+            },
+            instance_continuity_authorized: true,
+        });
+        authorized.context.validate_contract().unwrap();
+        let factory = DevelopmentWindowsSelfWorkloadGetProviderFactory::for_scm_dashboard_session();
+        let response = signed_workload_get_exchange(
+            database.path(),
+            factory,
+            authorized,
+            3,
+            json!({"workload_id":"dashboard-self"}),
+        );
+        let observed = &response["result"]["Ok"];
+        assert_eq!(observed["desired"]["id"], "dashboard-self");
+        assert_eq!(observed["desired"]["phase"], "running");
+        assert_eq!(observed["observed"]["phase"], "running");
+        assert_eq!(observed["desired"]["artifact_digest"], "a".repeat(64));
+        let encoded = observed.to_string();
+        for forbidden in ["pid", "path", "command"] {
+            assert!(!encoded.contains(forbidden));
+        }
+    }
+
     #[test]
     fn signed_named_pipe_workload_get_masks_foreign_and_unknown_ids() {
         let database = TestDatabase::new();
@@ -12544,8 +12578,8 @@ impl WorkloadStopProvider for BoxedWorkloadStopProvider {
 /// reports observed state only; it does not launch or contain a process.
 #[derive(Clone)]
 pub struct DevelopmentWindowsSelfWorkloadGetProviderFactory {
-    expected_session: AppSessionContext,
-    response: WorkloadGetResponse,
+    expected_session: Option<AppSessionContext>,
+    response: Option<WorkloadGetResponse>,
     provider_calls: Arc<AtomicU64>,
     factory_calls: Arc<AtomicU64>,
 }
@@ -12555,38 +12589,23 @@ impl DevelopmentWindowsSelfWorkloadGetProviderFactory {
         expected_session
             .validate_contract()
             .map_err(|_| PipeBrokerFault::InvalidRequest)?;
-        let artifact_digest = expected_session
-            .artifact_sha256
-            .as_ref()
-            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
-            .cloned()
-            .ok_or(PipeBrokerFault::Denied)?;
-        let response = WorkloadGetResponse {
-            store_revision: 1,
-            desired: WorkloadGetDesired {
-                id: "dashboard-self".to_owned(),
-                revision: 1,
-                backend: WorkloadBackend::NativeProcess,
-                phase: WorkloadDesiredPhase::Running,
-                artifact_digest,
-                requirements: WorkloadRequirements {
-                    version: 1,
-                    require_hard: BTreeSet::<WorkloadCapability>::new(),
-                },
-                admission_reservation_id: None,
-            },
-            observed: WorkloadGetObserved {
-                phase: WorkloadObservedPhase::Running,
-                applied_revision: Some(1),
-                failure: None,
-            },
-        };
+        let response = development_self_workload_response(&expected_session)?;
         Ok(Self {
-            expected_session,
-            response,
+            expected_session: Some(expected_session),
+            response: Some(response),
             provider_calls: Arc::new(AtomicU64::new(0)),
             factory_calls: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    #[cfg(feature = "scm-test-failpoints")]
+    pub fn for_scm_dashboard_session() -> Self {
+        Self {
+            expected_session: None,
+            response: None,
+            provider_calls: Arc::new(AtomicU64::new(0)),
+            factory_calls: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     pub fn provider_calls(&self) -> u64 {
@@ -12635,13 +12654,75 @@ impl WindowsWorkloadGetProviderFactory for DevelopmentWindowsSelfWorkloadGetProv
         session: &AuthorizedWindowsSession,
     ) -> Box<dyn WorkloadGetProvider> {
         self.factory_calls.fetch_add(1, Ordering::Relaxed);
+        let expected_session = self.expected_session.clone().or_else(|| {
+            session
+                .context
+                .settings
+                .as_ref()
+                .filter(|scope| scope.app_id == "org.ozma.core-dashboard-cli")
+                .map(|_| session.context.clone())
+        });
+        let response = self.response.clone().or_else(|| {
+            expected_session
+                .as_ref()
+                .and_then(|context| development_self_workload_response(context).ok())
+        });
+        let (Some(expected_session), Some(response)) = (expected_session, response) else {
+            return Box::new(DeniedWorkloadGetProvider);
+        };
         Box::new(BoundDevelopmentWindowsSelfWorkloadGetProvider {
-            expected_session: self.expected_session.clone(),
+            expected_session,
             peer: session.authenticated_peer().cloned(),
-            response: self.response.clone(),
+            response,
             provider_calls: self.provider_calls.clone(),
         })
     }
+}
+
+struct DeniedWorkloadGetProvider;
+
+impl WorkloadGetProvider for DeniedWorkloadGetProvider {
+    fn get(
+        &mut self,
+        _session: &AppSessionContext,
+        _workload_id: &str,
+    ) -> Result<WorkloadGetResponse, PipeBrokerFault> {
+        Err(PipeBrokerFault::Denied)
+    }
+}
+
+fn development_self_workload_response(
+    expected_session: &AppSessionContext,
+) -> Result<WorkloadGetResponse, PipeBrokerFault> {
+    expected_session
+        .validate_contract()
+        .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+    let artifact_digest = expected_session
+        .artifact_sha256
+        .as_ref()
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .cloned()
+        .ok_or(PipeBrokerFault::Denied)?;
+    Ok(WorkloadGetResponse {
+        store_revision: 1,
+        desired: WorkloadGetDesired {
+            id: "dashboard-self".to_owned(),
+            revision: 1,
+            backend: WorkloadBackend::NativeProcess,
+            phase: WorkloadDesiredPhase::Running,
+            artifact_digest,
+            requirements: WorkloadRequirements {
+                version: 1,
+                require_hard: BTreeSet::<WorkloadCapability>::new(),
+            },
+            admission_reservation_id: None,
+        },
+        observed: WorkloadGetObserved {
+            phase: WorkloadObservedPhase::Running,
+            applied_revision: Some(1),
+            failure: None,
+        },
+    })
 }
 
 /// Windows bridge to the target-neutral Core service composition. It starts
@@ -12809,6 +12890,17 @@ impl<B, F> CoreServicesRuntimeBridge<B, F> {
         T: WindowsWorkloadGetProviderFactory + 'static,
     {
         self.workload_get_factory = Some(Box::new(factory));
+        self
+    }
+
+    /// Install the synthetic, observed-only Dashboard self-workload source
+    /// for the isolated Windows SCM integration fixture. Not present in
+    /// ordinary service builds.
+    #[cfg(feature = "scm-test-failpoints")]
+    pub fn with_scm_test_dashboard_self_workload_get(mut self) -> Self {
+        self.workload_get_factory = Some(Box::new(
+            DevelopmentWindowsSelfWorkloadGetProviderFactory::for_scm_dashboard_session(),
+        ));
         self
     }
 
@@ -13099,18 +13191,32 @@ impl<
             )?;
         }
         if request.1.operation == Operation::WorkloadGet {
-            if let Some(factory) = self.workload_lifecycle_factory.as_ref() {
-                request.0.authorize_request(&request.1)?;
-                if !request.0.capability_grants().iter().any(|grant| {
-                    grant == ozmaos_core_runtime_services::workload_get::WORKLOAD_GET_CAPABILITY
-                }) {
-                    return Err(PipeBrokerFault::Denied);
-                }
-                // Reject request-selected process fields before even binding a
-                // provider instance to the authenticated peer.
-                let body: WorkloadGetRequest = serde_json::from_value(request.1.payload.0.clone())
-                    .map_err(|_| PipeBrokerFault::InvalidRequest)?;
-                ozmaos_core_runtime_services::validate_workload_id(&body.workload_id)?;
+            request.0.authorize_request(&request.1)?;
+            if !request.0.capability_grants().iter().any(|grant| {
+                grant == ozmaos_core_runtime_services::workload_get::WORKLOAD_GET_CAPABILITY
+            }) {
+                return Err(PipeBrokerFault::Denied);
+            }
+            // Reject request-selected process fields before even binding a
+            // provider instance to the authenticated peer.
+            let body: WorkloadGetRequest = serde_json::from_value(request.1.payload.0.clone())
+                .map_err(|_| PipeBrokerFault::InvalidRequest)?;
+            ozmaos_core_runtime_services::validate_workload_id(&body.workload_id)?;
+            #[cfg(feature = "scm-test-failpoints")]
+            let scm_dashboard_self = body.workload_id == "dashboard-self"
+                && self.workload_get_factory.is_some()
+                && session
+                    .context
+                    .settings
+                    .as_ref()
+                    .is_some_and(|scope| scope.app_id == "org.ozma.core-dashboard-cli");
+            #[cfg(not(feature = "scm-test-failpoints"))]
+            let scm_dashboard_self = false;
+            if scm_dashboard_self {
+                let factory = self.workload_get_factory.as_ref().expect("checked above");
+                let provider = BoxedWorkloadGetProvider(factory.for_authorized_session(session));
+                services = services.with_workload_get_provider(provider);
+            } else if let Some(factory) = self.workload_lifecycle_factory.as_ref() {
                 let provider =
                     BoxedWorkloadGetProvider(factory.get_provider_for_authorized_session(session));
                 services = services.with_workload_get_provider(provider);

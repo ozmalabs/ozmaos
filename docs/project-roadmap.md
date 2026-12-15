@@ -4771,3 +4771,29 @@ trial-outcome trust separate. Enrollment, membership, revocation, status and
 peer-wire changes remain out of scope. Shared per-domain positive and
 wrong-domain vectors are still required; do not transfer portable-app catalog
 trust to controller capabilities.
+
+### Manifest-bound Dashboard WorkloadGet on the installed SCM pipe (2026-12-16)
+
+The signed Dashboard SCM session now selects the manifest's optional
+`org.ozma.workload.get` grant and operation 3. The Dashboard client checks the
+server response for `dashboard-self`, the staged executable digest, Running
+desired/observed state and applied revision, and rejects any returned
+PID/path/command fields. The service uses its normal workload manager for all
+other sessions and IDs. Only the `scm-test-failpoints` service build accepts
+the explicit diagnostic setting that routes an authenticated
+`org.ozma.core-dashboard-cli` session's `dashboard-self` read to the existing
+host-owned observed-only development provider. The response derives artifact
+identity from the verified session and the provider verifies the live bound
+pipe peer; it does not start a workload or accept client-selected process
+identity. The restart smoke repeats WorkloadGet after service restart.
+
+The strict SCM report validator now requires the manifest-declared optional
+grant, operation 3, positive initial and post-restart calls, matching
+executable digest and observed-only result. Mutation coverage rejects missing
+grant/operation, failed calls and altered workload identity. Focused validator
+suite passes 86 tests; Windows GNU SCM lifecycle target and service binary
+compile; the focused provider test passes under Wine; Dashboard C client
+cross-compiles with warnings denied. Native Windows hosted SCM evidence is
+pending. This remains an SCM development fixture; the native production
+manager path and all non-Dashboard calls are unchanged. Keep 2C in progress
+and qualification none until a hosted native run validates the report.

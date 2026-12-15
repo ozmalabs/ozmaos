@@ -691,6 +691,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 },
                 "calls":{
                     "status_read":"passed",
+                    "workload_get":"passed",
                     "settings_put":"passed",
                     "settings_get":"passed",
                     "log_append":"passed",
@@ -700,6 +701,14 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "file_entry_foreign_lookup":"not_found",
                     "file_entry_foreign_feed_cursor":"invalid_request",
                     "file_entry_foreign_snapshot_cursor":"invalid_request"
+                },
+                "workload_get_observation":{
+                    "source":"scm_test_host_owned_observed_only",
+                    "workload_id":"dashboard-self",
+                    "desired_phase":"running",
+                    "observed_phase":"running",
+                    "artifact_sha256":dashboard.executable_sha256,
+                    "client_selected_process_fields":false
                 },
                 "file_entry_reads":{
                     "owner":dashboard.catalog_entry.context.owner,
@@ -1030,6 +1039,15 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "captured_at_ms":fixture.status_captured_at_ms.ok_or("fixture omitted StatusRead capture timestamp")?,
                     "flags_v1":5,
                     "flags":{"online":true,"muted":false,"charging":true}
+                },
+                "calls":{"workload_get":"passed"},
+                "workload_get_observation":{
+                    "source":"scm_test_host_owned_observed_only",
+                    "workload_id":"dashboard-self",
+                    "desired_phase":"running",
+                    "observed_phase":"running",
+                    "artifact_sha256":dashboard.executable_sha256,
+                    "client_selected_process_fields":false
                 },
                 "old_identity":{"pid":dashboard.identity.pid,"process_created_filetime":dashboard.identity.created,"executable_path":dashboard.identity.image,"token_user_sid":sid_to_sddl(&dashboard.identity.sid)?},
                 "new_identity":{"pid":second.2.pid,"process_created_filetime":second.2.created,"executable_path":second.2.image,"token_user_sid":sid_to_sddl(&second.2.sid)?},
@@ -4384,6 +4402,7 @@ fn create_fixture_with_ace_crash(
         "health": {"supervisor_generation":1,"desired_workloads":0,"workload_backend":"native_process"},
         "timeouts": {"startup_millis":30000,"shutdown_millis":30000},
         "diagnostic_private_window_objects": diagnostic_private_window_objects,
+        "diagnostic_dashboard_self_workload_get": include_dashboard_service_session,
         "launches": [{
             "artifact_sha256":artifact_sha256,
             "image":launch_image,
@@ -4486,9 +4505,15 @@ fn create_dashboard_service_session(
         string_array(&runtime["required_capabilities"], "required_capabilities")?;
     let optional_capabilities =
         string_array(&runtime["optional_capabilities"], "optional_capabilities")?;
-    let selected_optional_capabilities = vec!["org.ozma.log.append".to_owned()];
+    let selected_optional_capabilities = vec![
+        "org.ozma.log.append".to_owned(),
+        "org.ozma.workload.get".to_owned(),
+    ];
     if !optional_capabilities.contains(&"org.ozma.log.append".to_owned()) {
         return Err("runtime manifest does not declare optional org.ozma.log.append".into());
+    }
+    if !optional_capabilities.contains(&"org.ozma.workload.get".to_owned()) {
+        return Err("runtime manifest does not declare optional org.ozma.workload.get".into());
     }
     let mut granted_capabilities = required_capabilities.clone();
     granted_capabilities.extend(selected_optional_capabilities.clone());
@@ -4501,6 +4526,7 @@ fn create_dashboard_service_session(
             "org.ozma.fs.read" => allowed_operations.extend([14, 35, 36, 37]),
             "org.ozma.status.read" => allowed_operations.push(30),
             "org.ozma.log.append" => allowed_operations.push(20),
+            "org.ozma.workload.get" => allowed_operations.push(3),
             other => {
                 return Err(format!(
                     "no SCM operation mapping for manifest capability {other}"

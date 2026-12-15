@@ -170,6 +170,12 @@ mod windows_main {
             )
             .map_err(|error| format!("Core runtime composition failed: {error:?}"))?;
             #[cfg(feature = "scm-test-failpoints")]
+            let bridge = if self.config.diagnostic_dashboard_self_workload_get {
+                bridge.with_scm_test_dashboard_self_workload_get()
+            } else {
+                bridge
+            };
+            #[cfg(feature = "scm-test-failpoints")]
             let bridge = if let Some(limit_bytes) =
                 self.config.diagnostic_ozmafs_logical_payload_limit_bytes
             {

@@ -55,6 +55,11 @@ mod config_impl {
         #[cfg(feature = "scm-test-failpoints")]
         #[serde(default)]
         pub diagnostic_ozmafs_logical_payload_limit_bytes: Option<u64>,
+        /// Enables the host-owned observed-only Dashboard self-workload
+        /// fixture. This field is compiled only into SCM test services.
+        #[cfg(feature = "scm-test-failpoints")]
+        #[serde(default)]
+        pub diagnostic_dashboard_self_workload_get: bool,
     }
 
     #[derive(Clone, Debug, Deserialize)]
@@ -254,6 +259,12 @@ mod config_impl {
                 if !matches!(phase.as_str(), "pending_persisted" | "dacl_written") {
                     return Err("diagnostic_crash_after_ace_phase must be pending_persisted or dacl_written".into());
                 }
+            }
+            #[cfg(feature = "scm-test-failpoints")]
+            if self.diagnostic_dashboard_self_workload_get && !cfg!(debug_assertions) {
+                return Err(
+                    "development Dashboard self-workload observation is unavailable in release services".into(),
+                );
             }
             #[cfg(feature = "scm-test-failpoints")]
             if let Some(target) = &self.diagnostic_crash_after_ozmafs_item_head {

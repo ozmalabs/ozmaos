@@ -170,9 +170,52 @@ static int run_dashboard(ozma_client_t *client) {
                        status_request, sizeof(status_request) - 1,
                        "status", 0)) return 1;
 #if defined(_WIN32)
-    if (print_response(client, OZMA_OPERATION_WORKLOAD_GET,
-                       workload_request, sizeof(workload_request) - 1,
-                       "dashboard.process", 0)) return 1;
+    ozma_buffer_t *workload_response = NULL;
+    if (ozma_client_exchange_json(client, OZMA_OPERATION_WORKLOAD_GET,
+            workload_request, sizeof(workload_request) - 1,
+            &workload_response) != OZMA_STATUS_OK || !workload_response) {
+        fprintf(stderr, "SCM Dashboard WorkloadGet failed or was unavailable\n");
+        ozma_buffer_destroy(workload_response);
+        return 1;
+    }
+    const uint8_t *workload_body = ozma_buffer_data(workload_response);
+    const size_t workload_length = ozma_buffer_len(workload_response);
+    static const char self_id[] = "\"id\":\"dashboard-self\"";
+    static const char running[] = "\"phase\":\"running\"";
+    static const char applied[] = "\"applied_revision\":1";
+    static const char no_failure[] = "\"failure\":null";
+    static const char digest_prefix[] = "\"artifact_digest\":\"";
+    int digest_valid = 0;
+    if (workload_body && workload_length < DASHBOARD_RESPONSE_MAX &&
+        bytes_contain(workload_body, workload_length, self_id, sizeof(self_id) - 1) &&
+        bytes_contain(workload_body, workload_length, running, sizeof(running) - 1) &&
+        bytes_contain(workload_body, workload_length, applied, sizeof(applied) - 1) &&
+        bytes_contain(workload_body, workload_length, no_failure, sizeof(no_failure) - 1)) {
+        for (size_t i = 0; i + sizeof(digest_prefix) - 1 + 64 <= workload_length; ++i) {
+            if (memcmp(workload_body + i, digest_prefix, sizeof(digest_prefix) - 1) != 0) continue;
+            digest_valid = 1;
+            for (size_t j = 0; j < 64; ++j) {
+                const uint8_t c = workload_body[i + sizeof(digest_prefix) - 1 + j];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) digest_valid = 0;
+            }
+            if (workload_body[i + sizeof(digest_prefix) - 1 + 64] != '"') digest_valid = 0;
+            break;
+        }
+    }
+    if (!digest_valid ||
+        bytes_contain(workload_body, workload_length, "\"pid\"", 5) ||
+        bytes_contain(workload_body, workload_length, "\"path\"", 6) ||
+        bytes_contain(workload_body, workload_length, "\"command\"", 9)) {
+        fprintf(stderr, "WorkloadGet did not return the observed-only server-owned Dashboard identity\n");
+        ozma_buffer_destroy(workload_response);
+        return 1;
+    }
+    printf("dashboard.process: ");
+    if (fwrite(workload_body, 1, workload_length, stdout) != workload_length || putchar('\n') == EOF) {
+        ozma_buffer_destroy(workload_response);
+        return 1;
+    }
+    ozma_buffer_destroy(workload_response);
 
     ozma_buffer_t *response = NULL;
     ozma_status_t status = ozma_client_exchange_json(
