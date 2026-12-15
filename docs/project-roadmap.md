@@ -540,6 +540,35 @@ relaunch. This is a useful Ozmad adapter seam for O1. The authenticated
 `CapabilityWorkerControl` endpoint and worker handle handshake remain open;
 P2 remains open.
 
+### O1 runtime integration audit (2026-12-16)
+
+The dedicated transport itself is reusable in production builds:
+`BrokerListener::run_capability_control` serves the bounded O1 protocol from
+`capability_control_protocol.rs`. The effectful `CapabilityLifecycleHandler`,
+`CapabilityWorkerControl`, launch registry, and outer receipt journal remain
+test/QEMU-only, and the handler does not implement Prepare, Reconcile, or
+Revoke. `main` opens the ordinary workload store/backend but its runtime
+listener is composed with `mesh_workloads: None`; it does not construct the
+O1 authorizer, service, or dispatch resolver.
+
+The normal broker listener is currently the sole mutable owner of the
+workload store/backend. Installing a second listener with independently
+mutable copies would violate one-owner and receipt ordering guarantees. O1
+must either be served by the existing runtime actor or use an explicit
+serialized command channel to it. Production composition also lacks a
+controller peer-to-principal binding and provider-grant verifier. The
+`SessionAuthority` app-session registry is not that controller identity
+source, and mesh membership/workload-owner checks do not prove an A4 provider
+grant. Keep effectful O1 requests fail-closed until those inputs are resolved.
+
+The next provider slice is an O1 command path through the existing single-owner
+runtime, first for an already admitted dispatch and with a trusted peer/grant
+resolver plus production-scoped receipts. Admission needs an agreed, trusted
+intent record; restart reconciliation needs an exact host readmit proof; revoke
+must compose the signed revocation and fence/drain workflow. These remain open
+gates; the synthetic QEMU authorizer and `UnixStream::pair` receipt probe do
+not satisfy them.
+
 The O1 preparation seam now also supports `prepare_with_reserved_lease`,
 which reuses the exact caller-authorized `ResourceLease` and validates its
 owner, request, workload and policy digests, claim, operation set, target,
