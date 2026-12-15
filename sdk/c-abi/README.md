@@ -47,8 +47,9 @@ ABI 1.17 adds typed C/C++ helpers for file-entry create (operation 46,
 operation/payload retries derive the same request ID from the transport's
 operation plus canonical payload digest; retain the original arguments after
 an ambiguous reply. These are client-surface additions only: current server
-providers do not implement operations 46–47 and may return `Unsupported`.
-They require an ABI 1.17 provider.
+operations 46–47 are implemented by the OzmaOS local and Windows development
+providers with owner-scoped durable receipts; this does not qualify a
+production provider. The helpers require an ABI 1.17 provider.
 `examples/fake_settings_client.c`
 shows client creation, one exchange, response access, and handle destruction.
 Its provider is deliberately fake; it demonstrates the transport seam and is
