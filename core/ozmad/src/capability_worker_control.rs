@@ -21,6 +21,9 @@ use crate::capability_dispatch::{
     DispatchPhase, DispatchPrepareReply, DispatchRecordError, DispatchRecoveryEntry,
     DispatchStoreError, QualifiedRef, ReadinessEvidence, SdkServiceDispatchLease,
 };
+use crate::capability_launch::{
+    CapabilityLaunchBinding, CapabilityLaunchError, CapabilityLaunchRegistry,
+};
 use crate::enrollment::EnrollmentIdentity;
 use crate::local_lease_coordinator::LocalLeaseBackend;
 use crate::membership_credential::SignedMembershipCredential;
@@ -229,6 +232,39 @@ impl CapabilityWorkerControl {
             process: snapshot.observed(&workload_id).cloned(),
             lifecycle,
             recovery_required: self.dispatches.recovery_required(dispatch_id),
+        })
+    }
+
+    /// Mint the one-use launch secret only for a prepared dispatch and bind it
+    /// to the dispatch journal's separate SDK and Ozma lease identities.
+    /// Call only after the O1 authorizer has approved the caller and effect.
+    pub fn issue_launch_secret(
+        &self,
+        registry: &mut CapabilityLaunchRegistry,
+        dispatch_id: &str,
+        generation: u64,
+    ) -> Result<LaunchSecret, CapabilityLaunchError> {
+        let record = self
+            .dispatches
+            .get(dispatch_id)
+            .ok_or(CapabilityLaunchError::InvalidBinding)?;
+        if generation == 0
+            || !matches!(
+                self.dispatches
+                    .lifecycle(dispatch_id)
+                    .map(|value| value.phase),
+                Some(DispatchPhase::Prepared)
+            )
+        {
+            return Err(CapabilityLaunchError::InvalidBinding);
+        }
+        registry.mint(CapabilityLaunchBinding {
+            dispatch_id: record.dispatch_id.clone(),
+            generation,
+            workload_id: record.ozma_workload_id.clone(),
+            sdk_lease_id: record.sdk_lease.lease_id.clone(),
+            resource_lease_id: record.ozma_resource_lease_id.clone(),
+            resource_fencing_epoch: record.ozma_resource_fencing_epoch,
         })
     }
 

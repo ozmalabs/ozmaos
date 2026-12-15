@@ -20,6 +20,8 @@ pub mod broker_settings;
 pub mod capability_control_protocol;
 pub mod capability_dispatch;
 #[cfg(any(test, feature = "qemu-smoke"))]
+pub mod capability_launch;
+#[cfg(any(test, feature = "qemu-smoke"))]
 pub mod capability_worker_control;
 pub mod cgroup_v2;
 pub mod development_selector;

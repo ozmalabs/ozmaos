@@ -315,20 +315,25 @@ nonterminal work requires inspection or fencing; exact newer fence epoch and
 drained effects are required before stop/revoke completion. Start intent must
 match the fencing epoch in the persisted resource lease. Fourteen focused
 tests cover those transitions, replay, identity scope, and unsafe/corrupt
-storage. This is still a persisted model only: no authenticated broker
-operation, verified manifest/grant resolution, authenticated launch handle,
-actual readmission, or joined P2 lifecycle is implemented. The local workload
+storage. This remains a persisted-model scaffold: there is no production
+broker operation, verified manifest/grant resolution, authenticated worker
+handshake, actual readmission, or joined P2 lifecycle. The local workload
 backend now has a fail-closed `prepare_launch` hook and native-process adapter:
 it keeps a one-shot socket path and generation handle in memory, passes them
 to the child as the B1 `OZMA_CAPABILITY_SOCKET` and
 `OZMA_CAPABILITY_LAUNCH_HANDLE` environment values, and excludes them from
 desired state and journals. The owned handle string is zeroized when dropped;
 the handle remains present in the launched worker as required for its
-handshake. This is delivery plumbing only: Ozmad does not yet mint or
-authenticate the handle or expose it over broker transport. Focused native
-process and coordinator tests cover the local handoff and ordered start
-replay, but the shared P2 fixture still uses a fake backend and correctly
-records authenticated launch delivery as unsupported.
+handshake. A development-only `capability_launch` registry now mints random
+one-use handles from the persisted dispatch mapping, binds them to generation,
+workload, SDK lease, resource lease and fence epoch, stores only a digest, and
+invalidates pending handles on fence or dispatch revoke. `LaunchSecret` can
+only be constructed inside the Ozmad crate. Registry drop invalidates pending
+handles on restart. This is issuance/consumption plumbing only: no worker socket
+handshake authenticates the peer or binds a persistent channel, and no stale
+established-session revocation is implemented. The P2 fixture mints through
+the registry but still uses a fake backend and correctly records authenticated
+launch delivery as unsupported.
 
 `MeshWorkloadService` now separates `prepare` from `start_prepared`: prepare
 commits desired workload and resource reservation without touching the
@@ -336,8 +341,9 @@ backend, and start requires the exact committed revision and revalidates the
 reserved lease before execution. The compatibility `submit` API composes both
 steps. Focused tests cover preparation without effects, revision mismatch,
 idempotent start retry, and uncertain interrupted-start recovery without
-relaunch. This is a useful Ozmad adapter seam for O1, not the authenticated
-`CapabilityWorkerControl` surface or launch-handle delivery; P2 remains open.
+relaunch. This is a useful Ozmad adapter seam for O1. The authenticated
+`CapabilityWorkerControl` endpoint and worker handle handshake remain open;
+P2 remains open.
 
 The O1 preparation seam now also supports `prepare_with_reserved_lease`,
 which reuses the exact caller-authorized `ResourceLease` and validates its

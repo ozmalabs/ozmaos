@@ -2081,6 +2081,7 @@ mod tests {
             QualifiedRef, ReadinessEvidence, ReadinessOutcome, SdkLeaseScopeKind,
             SdkServiceDispatchLease,
         };
+        use crate::capability_launch::CapabilityLaunchRegistry;
         use crate::capability_worker_control::{
             CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
             CapabilityWorkerControl, VerifiedWorkloadAuthority,
@@ -2170,6 +2171,8 @@ mod tests {
             .unwrap()["generation"]
             .as_u64()
             .unwrap();
+        let mut launch_handles =
+            CapabilityLaunchRegistry::new("/run/ozmad/capability.sock".into()).unwrap();
         let dispatch_path = fixtures.directory.join("p2-shared-dispatch.json");
         let mut control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
         let mut service = build_workload_service(&fixtures, false);
@@ -2232,21 +2235,29 @@ mod tests {
         assert_eq!(backend.committed_starts.len(), 0);
         let revision = prepared.workload.desired_revision.unwrap();
         let resource_lease_id = prepared.workload.lease_id.clone();
-        let start_request = || CapabilityStartRequest {
-            request_id: step_request("start"),
-            dispatch_id: dispatch_id.clone(),
-            expected_revision: revision,
-            generation,
-            launch_secret: Some(
-                crate::workload::LaunchSecret::new(
-                    "/run/ozmad/capability.sock".into(),
-                    "p2-generation-handle".into(),
-                )
-                .unwrap(),
-            ),
-        };
+        let launch_secret = control
+            .issue_launch_secret(&mut launch_handles, &dispatch_id, generation)
+            .unwrap();
+        let launch_handle = launch_secret
+            .environment()
+            .into_iter()
+            .find(|(name, _)| *name == crate::workload::LaunchSecret::HANDLE_ENV)
+            .unwrap()
+            .1
+            .to_owned();
         control
-            .start(&mut service, &mut backend, &authority, start_request())
+            .start(
+                &mut service,
+                &mut backend,
+                &authority,
+                CapabilityStartRequest {
+                    request_id: step_request("start"),
+                    dispatch_id: dispatch_id.clone(),
+                    expected_revision: revision,
+                    generation,
+                    launch_secret: Some(launch_secret),
+                },
+            )
             .unwrap();
         control
             .start(
@@ -2255,11 +2266,29 @@ mod tests {
                 &authority,
                 CapabilityStartRequest {
                     request_id: step_request("start_exact_retry"),
+                    dispatch_id: dispatch_id.clone(),
+                    expected_revision: revision,
+                    generation,
                     launch_secret: None,
-                    ..start_request()
                 },
             )
             .unwrap();
+        let consumed_launch = launch_handles.consume(&launch_handle).unwrap();
+        assert_eq!(consumed_launch.dispatch_id, dispatch_id);
+        assert_eq!(consumed_launch.generation, generation);
+        assert_eq!(consumed_launch.workload_id, workload_id.as_str());
+        assert_eq!(
+            consumed_launch.sdk_lease_id,
+            fixture["identity"]["serviceDispatchLease"]["leaseId"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(consumed_launch.resource_lease_id, resource_lease_id);
+        assert_eq!(
+            consumed_launch.resource_fencing_epoch,
+            prepared.workload.fencing_token
+        );
+        assert!(launch_handles.consume(&launch_handle).is_err());
         assert_eq!(backend.committed_starts.len(), 1);
         assert_eq!(backend.live_owners.len(), 1);
         assert_eq!(backend.max_live_owners, 1);

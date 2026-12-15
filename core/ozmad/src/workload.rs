@@ -289,7 +289,8 @@ impl LaunchSecret {
     pub const SOCKET_ENV: &'static str = "OZMA_CAPABILITY_SOCKET";
     pub const HANDLE_ENV: &'static str = "OZMA_CAPABILITY_LAUNCH_HANDLE";
 
-    pub fn new(socket: String, handle: String) -> Result<Self, WorkloadError> {
+    #[cfg(any(test, feature = "qemu-smoke"))]
+    pub(crate) fn new(socket: String, handle: String) -> Result<Self, WorkloadError> {
         if socket.is_empty()
             || socket.len() > 107
             || !Path::new(&socket).is_absolute()
