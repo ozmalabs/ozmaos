@@ -409,6 +409,19 @@ the authenticated provider API. Preserve the SDK pins `549db9b` and
 `cb78be1`; do not flatten their lease identity difference or promote the
 candidate schemas before both consumers run reviewed vectors.
 
+**Field-map follow-up:** the SDK draft's lease-delivery row is not yet
+represented by an interoperable A4 record. OzmaOS currently persists the SDK
+lease ID/scope, resource lease ID, and resource fencing epoch; the launch
+binding carries those identifiers but does not itself deliver usable lease
+authority to the worker. O1 must deliver any worker lease authority over the
+authenticated launch channel, bound to dispatch, generation, SDK lease,
+resource lease, and epoch, and the provider must enforce the epoch at each
+protected effect. Reusing `ResourceLease`, `FenceCommand`, and
+`FenceAcknowledgement` covers OzmaOS reservation and fence/drain semantics,
+not the SDK lease wire record or worker grant. No generic exclusive hot-swap
+handoff record exists: A4.4 must require the old owner to be fenced and drained
+before the replacement receives authority.
+
 The O1 provider-side scaffold is in
 [`capability_dispatch.rs`](../core/ozmad/src/capability_dispatch.rs). Its
 bounded schema-v2 store atomically persists prepared dispatch mappings,
@@ -4325,3 +4338,19 @@ Core/QEMU. This closes the bounded native Windows development slice, not full
 physical power-loss durability, and production qualification remain open. The
 existing content-update interruption remains independently covered; keep
 full 2C `in_progress` and qualification `none`.
+
+### 2C signed SCM committed-content feed recovery extension (2026-12-15)
+
+The signed Windows SCM content-update interruption case now exercises the
+existing `ozma_fs_committed_feed` operation (C ABI operation 14) alongside the
+separate file-entry feed. It captures the owner-local feed head after the
+interrupted-create case, confirms the interrupted Put adds no feed record,
+then requires exact retry to produce one record at the next sequence with the
+committed revision, digest and byte count. Replay returns the same record, the
+returned continuation is empty, and a foreign owner's signed feed cannot see
+the updated item. The entry-mutation feed remains unchanged; the snapshot
+cursor still invalidates when content sequence advances. The strict SCM report
+validator now checks these fields and mutation cases. The validator suite
+passes 82 tests, the feature-enabled Windows GNU lifecycle target compiles,
+formatting and preflight pass. Native Windows lifecycle/report evidence for
+this increment is pending; no 2C gate or qualification status changes.

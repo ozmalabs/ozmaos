@@ -2064,6 +2064,15 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             ));
         }
 
+        let item_create_case = exercise_scm_interrupted_item_create(
+            fixture,
+            &ozmafs_database,
+            &file_entry_state.owner,
+        )?;
+        evidence.cases.insert(
+            "ozmafs_item_create_interrupted_write_recovery".into(),
+            item_create_case,
+        );
         let content_revision_snapshot_before = pipe_request(
             &fixture.pipe_name,
             "ozma_fs_entry_snapshot",
@@ -2098,16 +2107,8 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "ozma_fs_entry_feed",
             json!({"cursor":null,"limit":1}),
         )?;
-        let item_create_case = exercise_scm_interrupted_item_create(
-            fixture,
-            &ozmafs_database,
-            &file_entry_state.owner,
-        )?;
-        evidence.cases.insert(
-            "ozmafs_item_create_interrupted_write_recovery".into(),
-            item_create_case,
-        );
-        let (interrupted_write_case, content_revision_put, recovered_after_interrupted_put_pid) =
+        let committed_feed_before_sequence = committed_feed_head(&fixture.pipe_name)?;
+        let (mut interrupted_write_case, content_revision_put, recovered_after_interrupted_put_pid) =
             exercise_scm_interrupted_item_put(
                 fixture,
                 file_entry_state,
@@ -2115,12 +2116,9 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 &content_revision_snapshot_before,
                 &content_revision_lookup_before,
                 &feed_before_interrupted_put,
+                committed_feed_before_sequence,
                 file_entry_state.entry_a_revision,
             )?;
-        evidence.cases.insert(
-            "file_entry_interrupted_write_recovery".into(),
-            interrupted_write_case,
-        );
         restart_pid = recovered_after_interrupted_put_pid;
         let content_revision_denial = pipe_request(
             &fixture.pipe_name,
@@ -2181,6 +2179,50 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                 "content-revision cursor invalidation was incorrect: put={content_revision_put}; cursor_error={content_revision_denial}; rows_before={content_revision_counts_before:?}; rows_after={content_revision_counts_after:?}; lookup_before={content_revision_lookup_before}; lookup_after={content_revision_lookup_after}; snapshot_before={content_revision_snapshot_before}; snapshot_after={content_revision_snapshot_after}"
             ));
         }
+
+        run_service_cli(fixture, "stop")?;
+        fs::write(&catalog_path, &foreign_catalog).map_err(|error| {
+            format!("write foreign-owner catalog for committed-feed isolation: {error}")
+        })?;
+        run_service_cli(fixture, "start")?;
+        let foreign_feed_service_pid = wait_running(
+            &fixture.service_name,
+            Some(restart_pid),
+            Duration::from_secs(45),
+        )?;
+        let foreign_committed_feed_page = pipe_request(
+            &fixture.pipe_name,
+            "ozma_fs_committed_feed",
+            json!({"after_sequence":0,"limit":128}),
+        )?;
+        if foreign_committed_feed_page["entries"]
+            .as_array()
+            .is_none_or(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry["item"] == SCM_FILE_ENTRY_A_ITEM)
+            })
+        {
+            return Err(format!(
+                "foreign owner committed feed exposed another owner's content: {foreign_committed_feed_page}"
+            ));
+        }
+        interrupted_write_case["committed_feed"]["foreign_owner_page"] =
+            foreign_committed_feed_page.clone();
+        evidence.cases.insert(
+            "file_entry_interrupted_write_recovery".into(),
+            interrupted_write_case.clone(),
+        );
+        run_service_cli(fixture, "stop")?;
+        fs::write(&catalog_path, &original_catalog).map_err(|error| {
+            format!("restore owner catalog after committed-feed isolation: {error}")
+        })?;
+        run_service_cli(fixture, "start")?;
+        restart_pid = wait_running(
+            &fixture.service_name,
+            Some(foreign_feed_service_pid),
+            Duration::from_secs(45),
+        )?;
 
         let stale_feed_cursor = pipe_request(
             &fixture.pipe_name,
@@ -2373,6 +2415,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "put_outcome":content_revision_put["outcome"],
                     "old_item_revision":file_entry_state.entry_a_revision,
                     "new_item_revision":updated_item_revision.unwrap(),
+                    "committed_feed":interrupted_write_case["committed_feed"],
                     "lookup_before":content_revision_lookup_before,
                     "lookup_after":content_revision_lookup_after,
                     "snapshot_before":content_revision_snapshot_before,
@@ -4444,7 +4487,7 @@ fn create_dashboard_service_session(
     for capability in &granted_capabilities {
         match capability.as_str() {
             "org.ozma.app.settings.private" => allowed_operations.extend([5, 6]),
-            "org.ozma.fs.read" => allowed_operations.extend([35, 36, 37]),
+            "org.ozma.fs.read" => allowed_operations.extend([14, 35, 36, 37]),
             "org.ozma.status.read" => allowed_operations.push(30),
             "org.ozma.log.append" => allowed_operations.push(20),
             other => {
@@ -5442,6 +5485,31 @@ fn pipe_request(pipe_name: &str, operation_name: &str, payload: Value) -> Result
     pipe_request_with_request_id(pipe_name, operation_name, &request_id, payload)
 }
 
+fn committed_feed_head(pipe_name: &str) -> Result<u64, String> {
+    let mut after_sequence = 0u64;
+    for _ in 0..256 {
+        let page = pipe_request(
+            pipe_name,
+            "ozma_fs_committed_feed",
+            json!({"after_sequence":after_sequence,"limit":128}),
+        )?;
+        let next_sequence = page["next_sequence"]
+            .as_u64()
+            .ok_or("committed-feed page omitted next_sequence")?;
+        if next_sequence < after_sequence {
+            return Err("committed-feed sequence moved backwards".into());
+        }
+        if page["has_more"] == false {
+            return Ok(next_sequence);
+        }
+        if page["has_more"] != true || next_sequence == after_sequence {
+            return Err("committed-feed pagination did not advance".into());
+        }
+        after_sequence = next_sequence;
+    }
+    Err("committed-feed head exceeded the bounded pagination limit".into())
+}
+
 fn pipe_request_with_request_id(
     pipe_name: &str,
     operation_name: &str,
@@ -6078,6 +6146,7 @@ fn exercise_scm_interrupted_item_put(
     snapshot_before: &Value,
     lookup_before: &Value,
     feed_before: &Value,
+    committed_feed_before_sequence: u64,
     expected_revision: u64,
 ) -> Result<(Value, Value, u32), String> {
     let item = SCM_FILE_ENTRY_A_ITEM;
@@ -6187,6 +6256,11 @@ fn exercise_scm_interrupted_item_put(
         "ozma_fs_entry_snapshot",
         json!({"cursor":snapshot_before["next"].clone(),"limit":1}),
     )?;
+    let committed_feed_after_crash = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_committed_feed",
+        json!({"after_sequence":committed_feed_before_sequence,"limit":8}),
+    )?;
     let expected_feed_entry = json!({
         "sequence":2,
         "kind":"created",
@@ -6211,9 +6285,12 @@ fn exercise_scm_interrupted_item_put(
         || snapshot_after_crash["content_sequence"] != snapshot_before["content_sequence"]
         || snapshot_after_crash["entries"] != json!([expected_snapshot_entry])
         || !snapshot_after_crash["next"].is_null()
+        || committed_feed_after_crash["next_sequence"] != committed_feed_before_sequence
+        || committed_feed_after_crash["has_more"] != false
+        || committed_feed_after_crash["entries"] != json!([])
     {
         return Err(format!(
-            "signed file-entry reads did not resume after interrupted Put: lookup={lookup_after_crash}; feed={feed_after_crash}; snapshot={snapshot_after_crash}"
+            "signed file-entry or committed-item reads did not recover after interrupted Put: lookup={lookup_after_crash}; entry_feed={feed_after_crash}; snapshot={snapshot_after_crash}; committed_feed={committed_feed_after_crash}"
         ));
     }
     let state_before_retry = read_scm_ozmafs_recovery_snapshot(database, owner, item, &request_id)?;
@@ -6249,6 +6326,13 @@ fn exercise_scm_interrupted_item_put(
     let expected_payload_sha256 = hex(&Sha256::digest([
         115u8, 99, 109, 45, 101, 110, 116, 114, 121, 45, 97, 45, 99, 114, 97, 115, 104,
     ]));
+    let expected_committed_feed_record = json!({
+        "sequence":committed_feed_before_sequence + 1,
+        "item":item,
+        "revision":committed_revision,
+        "digest":expected_payload_sha256,
+        "bytes":17
+    });
     let item_after_retry = pipe_request(
         &fixture.pipe_name,
         "ozma_fs_get",
@@ -6268,6 +6352,21 @@ fn exercise_scm_interrupted_item_put(
         &fixture.pipe_name,
         "ozma_fs_entry_feed",
         json!({"cursor":feed_before["next"].clone(),"limit":1}),
+    )?;
+    let committed_feed_after_retry = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_committed_feed",
+        json!({"after_sequence":committed_feed_before_sequence,"limit":8}),
+    )?;
+    let committed_feed_after_replay = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_committed_feed",
+        json!({"after_sequence":committed_feed_before_sequence,"limit":8}),
+    )?;
+    let committed_feed_after_commit_cursor = pipe_request(
+        &fixture.pipe_name,
+        "ozma_fs_committed_feed",
+        json!({"after_sequence":committed_feed_after_retry["next_sequence"],"limit":8}),
     )?;
     if state_after_retry["integrity_check"] != "ok"
         || state_after_retry["foreign_key_violations"] != 0
@@ -6309,9 +6408,16 @@ fn exercise_scm_interrupted_item_put(
         || snapshot_after_retry["entries"][0]["item_revision"] != committed_revision
         || !cursor_denial.contains("invalid_request")
         || feed_after_retry != feed_after_crash
+        || committed_feed_after_retry["entries"] != json!([expected_committed_feed_record])
+        || committed_feed_after_retry["next_sequence"] != committed_feed_before_sequence + 1
+        || committed_feed_after_retry["has_more"] != false
+        || committed_feed_after_replay != committed_feed_after_retry
+        || committed_feed_after_commit_cursor["entries"] != json!([])
+        || committed_feed_after_commit_cursor["next_sequence"] != committed_feed_before_sequence + 1
+        || committed_feed_after_commit_cursor["has_more"] != false
     {
         return Err(format!(
-            "exact retry did not commit one atomic OzmaFS revision while preserving path/feed state: before={state_before}; after={state_after_retry}; item={item_after_retry}; lookup={lookup_after_retry}; feed={feed_after_retry}; snapshot={snapshot_after_retry}; cursor={cursor_denial}"
+            "exact retry did not commit one atomic OzmaFS revision while preserving path/feed state: before={state_before}; after={state_after_retry}; item={item_after_retry}; lookup={lookup_after_retry}; entry_feed={feed_after_retry}; committed_feed={committed_feed_after_retry}; replay_feed={committed_feed_after_replay}; committed_feed_cursor={committed_feed_after_commit_cursor}; snapshot={snapshot_after_retry}; cursor={cursor_denial}"
         ));
     }
 
@@ -6342,6 +6448,13 @@ fn exercise_scm_interrupted_item_put(
         "feed_before":feed_before,
         "feed_after_crash":feed_after_crash,
         "feed_after_retry":feed_after_retry,
+        "committed_feed":{
+            "before_sequence":committed_feed_before_sequence,
+            "after_crash":committed_feed_after_crash,
+            "after_retry":committed_feed_after_retry,
+            "after_replay":committed_feed_after_replay,
+            "after_commit_cursor":committed_feed_after_commit_cursor
+        },
         "snapshot_before":snapshot_before,
         "snapshot_after_crash":snapshot_after_crash,
         "snapshot_after_retry":snapshot_after_retry,

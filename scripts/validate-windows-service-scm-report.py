@@ -859,6 +859,50 @@ def validate_file_entry_cursor_authorization(value: Any, restart_case: Any = Non
     entry_b_id = value.get("entry_b_id")
     entry_a_id = value.get("entry_a_id")
     entry_b_revision = value.get("entry_b_revision")
+
+    def committed_page(candidate: Any) -> bool:
+        if not isinstance(candidate, dict) or candidate.keys() != {"next_sequence", "has_more", "entries"}:
+            return False
+        if type(candidate.get("next_sequence")) is not int or candidate["next_sequence"] < 0:
+            return False
+        entries = candidate.get("entries")
+        if type(candidate.get("has_more")) is not bool or not isinstance(entries, list):
+            return False
+        for entry in entries:
+            if (
+                not isinstance(entry, dict)
+                or entry.keys() != {"sequence", "item", "revision", "digest", "bytes"}
+                or type(entry.get("sequence")) is not int
+                or entry["sequence"] <= 0
+                or not isinstance(entry.get("item"), str)
+                or type(entry.get("revision")) is not int
+                or entry["revision"] <= 0
+                or not isinstance(entry.get("digest"), str)
+                or not SHA256_RE.fullmatch(entry["digest"])
+                or type(entry.get("bytes")) is not int
+                or entry["bytes"] < 0
+            ):
+                return False
+        return True
+
+    committed_feed = content_update.get("committed_feed") if isinstance(content_update, dict) else None
+    feed_before_sequence = committed_feed.get("before_sequence") if isinstance(committed_feed, dict) else None
+    feed_after_crash = committed_feed.get("after_crash") if isinstance(committed_feed, dict) else None
+    feed_after_retry = committed_feed.get("after_retry") if isinstance(committed_feed, dict) else None
+    feed_after_replay = committed_feed.get("after_replay") if isinstance(committed_feed, dict) else None
+    feed_after_commit_cursor = committed_feed.get("after_commit_cursor") if isinstance(committed_feed, dict) else None
+    feed_foreign_owner = committed_feed.get("foreign_owner_page") if isinstance(committed_feed, dict) else None
+    expected_commit_record = None
+    if (
+        isinstance(content_update, dict)
+        and type(feed_before_sequence) is int
+        and feed_before_sequence >= 0
+        and committed_page(feed_after_retry)
+        and isinstance(feed_after_retry.get("entries"), list)
+        and len(feed_after_retry["entries"]) == 1
+    ):
+        expected_commit_record = feed_after_retry["entries"][0]
+    expected_content_digest = hashlib.sha256(b"scm-entry-a-crash").hexdigest()
     pids = (
         [revoked.get(field) for field in ("service_pid_before", "service_pid_without_read", "service_pid_after_restore")]
         if isinstance(revoked, dict)
@@ -907,6 +951,33 @@ def validate_file_entry_cursor_authorization(value: Any, restart_case: Any = Non
         or not isinstance(content_update, dict)
         or content_update.get("snapshot_error") != "invalid_request"
         or content_update.get("put_outcome") != "committed"
+        or not isinstance(committed_feed, dict)
+        or committed_feed.keys() != {
+            "before_sequence", "after_crash", "after_retry", "after_replay",
+            "after_commit_cursor", "foreign_owner_page",
+        }
+        or type(feed_before_sequence) is not int
+        or feed_before_sequence < 0
+        or not committed_page(feed_after_crash)
+        or feed_after_crash.get("next_sequence") != feed_before_sequence
+        or feed_after_crash.get("has_more") is not False
+        or feed_after_crash.get("entries") != []
+        or expected_commit_record is None
+        or expected_commit_record.get("sequence") != feed_before_sequence + 1
+        or expected_commit_record.get("item") != "scm-entry-a"
+        or expected_commit_record.get("revision") != content_update.get("new_item_revision")
+        or expected_commit_record.get("bytes") != 17
+        or expected_commit_record.get("digest") != expected_content_digest
+        or feed_after_retry.get("next_sequence") != feed_before_sequence + 1
+        or feed_after_retry.get("has_more") is not False
+        or not committed_page(feed_after_replay)
+        or feed_after_replay != feed_after_retry
+        or not committed_page(feed_after_commit_cursor)
+        or feed_after_commit_cursor.get("next_sequence") != feed_before_sequence + 1
+        or feed_after_commit_cursor.get("has_more") is not False
+        or feed_after_commit_cursor.get("entries") != []
+        or not committed_page(feed_foreign_owner)
+        or any(entry.get("item") == "scm-entry-a" for entry in feed_foreign_owner.get("entries", []))
         or type(content_update.get("old_item_revision")) is not int
         or type(content_update.get("new_item_revision")) is not int
         or content_update["new_item_revision"] <= content_update["old_item_revision"]
