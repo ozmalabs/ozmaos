@@ -115,7 +115,12 @@ Those helper builds were not guest executions. Hosted run `49552195870`
 its passed native SCM result is recorded below. Run `49554120123` (`7fced96`)
 completed with Core/QEMU and all non-Windows jobs passing, but its native
 Windows job failed in the SCM lifecycle. The stop/wait fix is now pushed in
-`748f999`; hosted run `49560599886` is validating it. These hosted results do
+`748f999`; hosted run `49560599886` passed all six jobs, including native
+Windows SCM lifecycle/report validation and Core/QEMU. The Windows report
+records 38 cases/58 stages, `failure=null`, `cleanup=passed`, and
+`qualification=none`; SHA-256
+`7eaf27707cdf41016a03197d2e954ca4844ae06dbca8782e30095ac01b69ed02`.
+The previously failing authorization matrix passed. These hosted results do
 not qualify 2C.
 
 Run `49554120123`'s uploaded schema-v2 SCM report was inspected: SHA-256
@@ -125,8 +130,8 @@ the test requests service stop, it edits the catalog and starts immediately;
 SCM returned Win32 1056 (`ERROR_SERVICE_ALREADY_RUNNING`). Cleanup passed and
 qualification remains none. The report validator's missing-case failure is a
 consequence of that early stop. Bounded `wait_stopped` checks now separate
-each stop from the catalog edit/restart in `748f999`; native SCM validation is
-pending in run `49560599886`.
+each stop from the catalog edit/restart in `748f999`; native SCM validation
+passed in run `49560599886`.
 
 The native Windows SCM job from run `49551943713` (`26395ac`) has now
 completed. Its schema-v2 report validates at

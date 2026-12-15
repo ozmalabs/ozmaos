@@ -291,3 +291,16 @@ crash, or recovery boundary. Restore a fresh copy per case, and retain the
 checkpoint inputs and QEMU version with the evidence. It cannot replace boots
 that establish a lifecycle or durability claim. Measure a small checkpoint
 prototype against the warm 14-second baseline before adopting it.
+
+The nine signed-app StatusRead denial/READY cases are sharded into isolated
+GitHub Actions matrix jobs. They each create a case-specific initramfs, peer
+QEMU, guest QEMU, output directory, and report; no guest state is shared. The
+matrix is capped at three concurrent runners. A parallel input-preparation job
+builds and uploads the pinned candidate bundle and static Core input so the
+matrix does not wait for the long Core job to finish. The Core job still builds
+its own candidate bundle for its other QEMU checks, so this improves case
+feedback and removes about four minutes of serial steps from that job at the
+cost of a duplicate candidate build and additional hosted runner minutes. Each
+matrix report passes the existing strict report validator, and the aggregate
+job requires each expected case ID exactly once with no missing, duplicate,
+or cross-bound report. This tradeoff has not yet been measured on a hosted run.
