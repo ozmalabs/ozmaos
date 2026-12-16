@@ -445,7 +445,7 @@ impl NativeProcessBackend {
     /// current resource lease. The journal is committed before the candidate
     /// leaves the held state, so a crash reopens as Uncertain and is checked
     /// again rather than spawning a replacement.
-    #[cfg(feature = "qemu-smoke")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn activate_recovery_adoption(
         &mut self,
         id: &WorkloadId,
@@ -820,7 +820,7 @@ impl NativeProcessBackend {
     /// Return the durable binding and reconnect-secret digest for exactly one
     /// pidfd-held recovery candidate whose direct PID is the authenticated
     /// socket peer. This does not transfer ownership or issue a session.
-    #[cfg(any(test, feature = "qemu-smoke"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn recovery_candidate_for_peer(
         &self,
         peer_pid: u32,
@@ -847,7 +847,7 @@ impl NativeProcessBackend {
         })
     }
 
-    #[cfg(any(test, feature = "qemu-smoke"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn is_recovery_candidate_direct_worker(
         &self,
         id: &WorkloadId,

@@ -193,10 +193,7 @@ pub(crate) fn read_json_frame_until<T: serde::de::DeserializeOwned>(
 
 /// Read one bounded sensitive JSON frame under an absolute deadline and wipe
 /// the raw frame bytes after deserialization.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(test, feature = "qemu-smoke")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn read_sensitive_json_frame_until<T: serde::de::DeserializeOwned>(
     stream: &mut UnixStream,
     deadline: Instant,

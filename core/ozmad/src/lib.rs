@@ -18,7 +18,7 @@ pub mod broker_runtime;
 pub mod broker_services;
 pub mod broker_settings;
 pub mod capability_control_authority;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod capability_control_lifecycle;
 #[cfg(any(test, feature = "qemu-smoke"))]
 pub mod capability_control_observe;

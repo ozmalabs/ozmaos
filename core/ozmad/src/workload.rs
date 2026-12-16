@@ -297,7 +297,6 @@ impl LaunchSecret {
     pub const HANDLE_ENV: &'static str = "OZMA_CAPABILITY_LAUNCH_HANDLE";
     pub const RECONNECT_HANDLE_ENV: &'static str = "OZMA_CAPABILITY_RECONNECT_HANDLE";
 
-    #[cfg(any(test, feature = "qemu-smoke"))]
     pub(crate) fn new(socket: String, handle: String) -> Result<Self, WorkloadError> {
         if socket.is_empty()
             || socket.len() > 107
@@ -316,7 +315,6 @@ impl LaunchSecret {
         })
     }
 
-    #[cfg(any(test, feature = "qemu-smoke"))]
     pub(crate) fn new_with_reconnect(
         socket: String,
         handle: String,

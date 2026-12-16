@@ -36,7 +36,6 @@ const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
 /// Proof produced only after the reconnect token and kernel socket peer have
 /// both been checked against a trusted, pidfd-held adoption candidate.
 #[derive(Debug, Clone)]
-#[cfg(any(test, feature = "qemu-smoke"))]
 pub struct AuthenticatedWorkerReconnect {
     pub(crate) binding: CapabilityLaunchBinding,
     pub(crate) peer_pid: u32,
@@ -47,7 +46,6 @@ pub struct AuthenticatedWorkerReconnect {
 /// durable native-process journal. The caller must obtain `binding` and
 /// `expected_digest` from a candidate already held by NativeProcessBackend.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[cfg(any(test, feature = "qemu-smoke"))]
 pub fn authenticate_reconnect(
     stream: &UnixStream,
     binding: &CapabilityLaunchBinding,

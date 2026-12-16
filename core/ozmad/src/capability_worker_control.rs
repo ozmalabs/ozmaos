@@ -218,7 +218,7 @@ impl CapabilityWorkerControl {
     /// Identity comes from the durable dispatch record, current authority from
     /// the trusted policy context, and backend ownership is transferred only
     /// after current lease readmission and a durable reconnect receipt.
-    #[cfg(feature = "qemu-smoke")]
+    #[cfg(all(feature = "qemu-smoke", any(target_os = "linux", target_os = "macos")))]
     pub fn adopt_reconnected_worker<B: LocalLeaseBackend>(
         &mut self,
         service: &mut MeshWorkloadService<'_>,
