@@ -5069,8 +5069,9 @@ text and draft schema at SDK candidate `controller-migration/a44-contract`
 `{mesh,id}` identity is the right direction and matches the qualified
 references in pinned `service-dispatch/1` at `549db9b`. The A4 wire contract
 has not shipped, so the candidate can define qualified identity as canonical
-without legacy compatibility fallbacks; reject peers that do not negotiate
-that form. Preserve SDK evidence pins `549db9b` and `cb78be1` as historical
+without legacy compatibility fallbacks; require that form directly and reject
+unsupported schemas or unqualified identities without a negotiation fallback.
+Preserve SDK evidence pins `549db9b` and `cb78be1` as historical
 references. Their lease-identity difference documents competing inputs; it
 does not require wire compatibility. Resolve candidate semantics with
 versioned fixtures and conformance runs by both consumers. Further schema review found that A44-QREF narrows the
