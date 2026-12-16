@@ -5754,6 +5754,17 @@ Stop timeout did not reproduce on this instrumented run. These are
 host-specific development results; 2C's full provider/edition matrix remains
 open and no qualification is claimed. The QUIC/2K artifacts remain provisional.
 
+Hosted run `49734238928` on `1076c9806961f7304d72704782c76fbae83d31d7` then
+passed all 17 workflow jobs: Core/QEMU, local conformance, the signed-app
+StatusRead matrix and its aggregator, Windows and macOS SDK tests, and the
+Windows SCM lifecycle. The retained SCM artifact report was independently
+validated locally; it records 40 cases, 60 stages, `failure=null`,
+`cleanup=passed`, `qualification=none`, and Windows Server 2025 Datacenter
+build 26100. Report SHA-256 is
+`ca0506d9db62aecf092854f77598fb370f2850d56f642ff37f65dfd5195319f0`. This is
+fresh hosted development evidence for the current revision, not closure of
+2C.5–2C.7 or the full provider/edition matrix; qualification remains none.
+
 ### A4/O1 trust and lease reconciliation (2026-12-16)
 
 The SDK A4 candidate at `controller-migration/a44-contract` (`89695df`)
