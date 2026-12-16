@@ -785,22 +785,72 @@ struct SettingsContinuityPolicyConfig {
 /// app instances. Missing policy defaults off. Invalid or unsafe files fail
 /// closed and never enable continuity.
 pub fn load_settings_continuity_policy(path: &Path, expected_owner_uid: u32) -> io::Result<bool> {
+    use std::path::Component;
+
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "settings continuity policy path must be absolute and canonical",
+        ));
+    }
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             "settings continuity policy has no parent",
         )
     })?;
-    let parent_metadata = std::fs::symlink_metadata(parent)?;
-    if !parent_metadata.is_dir()
-        || parent_metadata.file_type().is_symlink()
-        || parent_metadata.uid() != expected_owner_uid
-        || parent_metadata.mode() & 0o022 != 0
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "settings continuity policy parent must be a trusted non-writable directory",
-        ));
+    // Check every component so an ancestor symlink or writable directory
+    // cannot redirect the policy lookup around the protected immediate
+    // parent. Sticky shared ancestors such as /tmp are permitted, matching
+    // the trusted catalog path policy; the immediate parent must be owned by
+    // the configured authority and not writable by group or others.
+    let mut current = std::path::PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => current.push(name),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "settings continuity policy path contains unsafe components",
+                ));
+            }
+        }
+        let metadata = match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if current == path && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if metadata.file_type().is_symlink() || (current != path && !metadata.is_dir()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "settings continuity policy path contains a symlink or non-directory ancestor",
+            ));
+        }
+        if current == parent
+            && (metadata.uid() != expected_owner_uid || metadata.mode() & 0o022 != 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "settings continuity policy parent must be authority-owned and not group/world writable",
+            ));
+        }
+        if current != parent
+            && current != path
+            && metadata.mode() & 0o022 != 0
+            && metadata.mode() & 0o1000 == 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "settings continuity policy has a writable ancestor without sticky protection",
+            ));
+        }
     }
     let mut options = OpenOptions::new();
     options
@@ -1892,6 +1942,66 @@ mod tests {
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn continuity_policy_rejects_symlink_in_ancestor_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = policy_temp_path("symlink-ancestor");
+        let root = base.parent().unwrap().to_owned();
+        let real = root.join("real");
+        let nested = real.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let path = alias.join("nested").join("policy.json");
+        std::fs::write(
+            &path,
+            br#"{"format":1,"settings_instance_continuity":true}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            load_settings_continuity_policy(&path, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_dir(nested).unwrap();
+        std::fs::remove_dir(real).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn continuity_policy_rejects_writable_non_sticky_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = policy_temp_path("writable-ancestor");
+        let root = base.parent().unwrap().to_owned();
+        let writable = root.join("writable");
+        let nested = writable.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = nested.join("policy.json");
+        std::fs::write(
+            &path,
+            br#"{"format":1,"settings_instance_continuity":true}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            load_settings_continuity_policy(&path, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(nested).unwrap();
+        std::fs::remove_dir(writable).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
