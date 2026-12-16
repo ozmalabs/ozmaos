@@ -13,6 +13,7 @@ use crate::capability_launch::{
 };
 use crate::capability_worker_control::{CapabilityWorkerControl, CapabilityWorkerControlError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::os::fd::AsRawFd;
@@ -26,6 +27,56 @@ use zeroize::Zeroizing;
 
 pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 5;
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
+
+/// Proof produced only after the reconnect token and kernel socket peer have
+/// both been checked against a trusted, pidfd-held adoption candidate.
+#[derive(Debug, Clone)]
+#[cfg(feature = "qemu-smoke")]
+pub struct AuthenticatedWorkerReconnect {
+    pub(crate) binding: CapabilityLaunchBinding,
+    pub(crate) peer_pid: u32,
+    pub(crate) reconnect_handle_digest: String,
+}
+
+/// Authenticate a reconnect attempt against the digest recovered from the
+/// durable native-process journal. The caller must obtain `binding` and
+/// `expected_digest` from a candidate already held by NativeProcessBackend.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(feature = "qemu-smoke")]
+pub fn authenticate_reconnect(
+    stream: &UnixStream,
+    binding: &CapabilityLaunchBinding,
+    expected_digest: &str,
+    reconnect_handle: &str,
+    policy: &mut impl CapabilityWorkerPeerPolicy,
+) -> io::Result<AuthenticatedWorkerReconnect> {
+    binding
+        .validate()
+        .map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, "reconnect binding denied"))?;
+    let peer = broker::peer_credentials(stream.as_raw_fd())?;
+    if peer.pid == 0 || !policy.authorize_peer(peer, binding) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reconnect peer denied",
+        ));
+    }
+    let presented = format!("{:x}", Sha256::digest(reconnect_handle.as_bytes()));
+    let difference = presented.bytes().zip(expected_digest.bytes()).fold(
+        presented.len() ^ expected_digest.len(),
+        |difference, (a, b)| difference | usize::from(a ^ b),
+    );
+    if expected_digest.len() != 64 || difference != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reconnect proof denied",
+        ));
+    }
+    Ok(AuthenticatedWorkerReconnect {
+        binding: binding.clone(),
+        peer_pid: peer.pid,
+        reconnect_handle_digest: expected_digest.to_ascii_lowercase(),
+    })
+}
 const MAX_READINESS_FRAME_BYTES: usize = 4096;
 const MAX_REGISTER_FRAME_BYTES: usize = 65_536;
 const MAX_REGISTER_TIMEOUT_MS: u32 = 300_000;
@@ -708,6 +759,71 @@ mod tests {
                 && binding.dispatch_id == "dispatch-worker"
                 && binding.generation == 5
         }
+    }
+
+    struct LocalReconnectPolicy;
+
+    impl CapabilityWorkerPeerPolicy for LocalReconnectPolicy {
+        fn authorize_peer(
+            &mut self,
+            peer: PeerCredentials,
+            binding: &CapabilityLaunchBinding,
+        ) -> bool {
+            peer.uid == unsafe { libc::geteuid() }
+                && binding.dispatch_id == "dispatch-a"
+                && binding.generation == 5
+        }
+    }
+
+    #[test]
+    fn reconnect_proof_binds_kernel_peer_token_and_exact_launch_binding() {
+        let binding = CapabilityLaunchBinding {
+            dispatch_id: "dispatch-a".into(),
+            generation: 5,
+            workload_id: "workload-a".into(),
+            manifest_digest: "a".repeat(64),
+            sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
+                resource_id: "grid".into(),
+                lease_id: "sdk-grid".into(),
+                scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+                scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                    crate::capability_dispatch::QualifiedRef {
+                        mesh: "mesh-a".into(),
+                        id: "session-a".into(),
+                    },
+                ),
+            }],
+            resource_lease_id: "resource-lease-a".into(),
+            resource_fencing_epoch: 15,
+        };
+        let token = "independent-reconnect-token";
+        let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
+        let (server, _worker) = UnixStream::pair().unwrap();
+        let proof =
+            authenticate_reconnect(&server, &binding, &digest, token, &mut LocalReconnectPolicy)
+                .unwrap();
+        assert_eq!(proof.binding, binding);
+        assert_eq!(proof.peer_pid, unsafe { libc::getpid() as u32 });
+        assert_eq!(proof.reconnect_handle_digest, digest);
+
+        assert!(authenticate_reconnect(
+            &server,
+            &binding,
+            &digest,
+            "wrong-token",
+            &mut LocalReconnectPolicy,
+        )
+        .is_err());
+        let mut wrong_binding = binding;
+        wrong_binding.generation += 1;
+        assert!(authenticate_reconnect(
+            &server,
+            &wrong_binding,
+            &digest,
+            token,
+            &mut LocalReconnectPolicy,
+        )
+        .is_err());
     }
 
     fn read_response(stream: &mut UnixStream) -> CapabilityWorkerHelloResponse {

@@ -490,6 +490,26 @@ cgroup files. They do not establish kernel cgroup enforcement, physical crash
 durability, actual Ozmad process-restart adoption, or joined P2; reconnect
 authentication and the adoption receipt are still missing.
 
+### Reconnect credential and adoption receipt foundation (2026-12-16)
+
+Launch issuance now supplies an independent reconnect handle in the worker
+environment; the one-shot launch handle remains separate. The native journal
+records only the reconnect handle digest in its pre-exec identity. A
+worker-channel verifier binds a reconnect attempt to the kernel socket peer,
+host peer policy, expected credential digest and full `CapabilityLaunchBinding`.
+The backend receipt API rechecks the pidfd-held recovery candidate, workload,
+dispatch/generation/fence tuple, PID and credential digest before writing an
+idempotent durable receipt. Journal validation checks the receipt's digest and
+binding. The API intentionally leaves the workload held/Lost after receipt.
+
+Focused selectors passed: reconnect token/peer/binding proof 1/1; durable
+adoption receipt rejection and reopen replay 1/1; launch handle issuance 1/1;
+all-target qemu-smoke Clippy and formatting passed. These selectors use a
+local socket pair and a synthetic cgroup identity fixture. They do not exercise
+a worker reconnect after supervisor restart. Worker retry, registry/session
+restoration, adopted-process backend ownership and stop, and current resource
+lease readmission remain unimplemented. This does not pass joined P2.
+
 ### Cross-process native O1 endpoint lifecycle (2026-12-16)
 
 The synthetic `o1-p2-dev-endpoint --mode native` registers a private,

@@ -1,8 +1,8 @@
-//! Server-side, one-use launch-handle issuance for O1 capability workers.
+//! Server-side launch and reconnect credential issuance for O1 capability workers.
 //!
 //! The registry keeps only digests and trusted bindings. Raw handles are
-//! returned once inside `LaunchSecret`, which is not serializable and is
-//! consumed by the workload backend. The worker-channel module consumes
+//! One-shot launch handles remain volatile. Reconnect handles are separate,
+//! passed only to the child and journaled by digest by the backend. The worker-channel module consumes
 //! handles after checking kernel peer credentials through a host policy and
 //! binds the resulting revocable session to the recorded generation.
 
@@ -40,7 +40,7 @@ pub struct CapabilityLaunchBinding {
 }
 
 impl CapabilityLaunchBinding {
-    fn validate(&self) -> Result<(), CapabilityLaunchError> {
+    pub(crate) fn validate(&self) -> Result<(), CapabilityLaunchError> {
         let mut resources = std::collections::BTreeSet::new();
         if !valid_id(&self.dispatch_id)
             || self.generation == 0
@@ -213,8 +213,13 @@ impl CapabilityLaunchRegistry {
         if self.handles.contains_key(&digest) {
             return Err(CapabilityLaunchError::EntropyUnavailable);
         }
-        let secret = LaunchSecret::new(self.socket_path.clone(), std::mem::take(&mut *token))
-            .map_err(|_| CapabilityLaunchError::InvalidSecret)?;
+        let mut reconnect = random_handle()?;
+        let secret = LaunchSecret::new_with_reconnect(
+            self.socket_path.clone(),
+            std::mem::take(&mut *token),
+            std::mem::take(&mut *reconnect),
+        )
+        .map_err(|_| CapabilityLaunchError::InvalidSecret)?;
         self.issued_generations.insert(generation_key);
         self.latest_dispatch_generation.insert(
             binding.dispatch_id.clone(),
@@ -480,7 +485,16 @@ mod tests {
         let expected = binding(7);
         let secret = registry.mint(expected.clone()).unwrap();
         let handle = token(&secret);
+        let reconnect = secret
+            .environment()
+            .into_iter()
+            .find(|(key, _)| *key == LaunchSecret::RECONNECT_HANDLE_ENV)
+            .unwrap()
+            .1
+            .to_owned();
         assert_eq!(handle.len(), HANDLE_HEX_BYTES);
+        assert_eq!(reconnect.len(), HANDLE_HEX_BYTES);
+        assert_ne!(handle, reconnect);
         assert!(!format!("{secret:?}").contains(&handle));
         assert_eq!(registry.pending_handles(), 1);
         let session = registry
