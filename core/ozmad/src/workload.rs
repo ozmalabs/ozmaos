@@ -7,6 +7,7 @@
 //! `sync_all`; host reset and power-loss durability are not qualified here.
 
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -288,11 +289,13 @@ pub struct WorkloadObserved {
 pub struct LaunchSecret {
     socket: String,
     handle: Zeroizing<String>,
+    reconnect_handle: Option<Zeroizing<String>>,
 }
 
 impl LaunchSecret {
     pub const SOCKET_ENV: &'static str = "OZMA_CAPABILITY_SOCKET";
     pub const HANDLE_ENV: &'static str = "OZMA_CAPABILITY_LAUNCH_HANDLE";
+    pub const RECONNECT_HANDLE_ENV: &'static str = "OZMA_CAPABILITY_RECONNECT_HANDLE";
 
     #[cfg(any(test, feature = "qemu-smoke"))]
     pub(crate) fn new(socket: String, handle: String) -> Result<Self, WorkloadError> {
@@ -309,14 +312,42 @@ impl LaunchSecret {
         Ok(Self {
             socket,
             handle: Zeroizing::new(handle),
+            reconnect_handle: None,
         })
     }
 
-    pub(crate) fn environment(&self) -> [(&'static str, &str); 2] {
-        [
+    #[cfg(any(test, feature = "qemu-smoke"))]
+    pub(crate) fn new_with_reconnect(
+        socket: String,
+        handle: String,
+        reconnect_handle: String,
+    ) -> Result<Self, WorkloadError> {
+        let mut secret = Self::new(socket, handle)?;
+        if reconnect_handle.is_empty()
+            || reconnect_handle.len() > 4096
+            || reconnect_handle.contains('\0')
+        {
+            return Err(WorkloadError::Invalid("capability reconnect secret"));
+        }
+        secret.reconnect_handle = Some(Zeroizing::new(reconnect_handle));
+        Ok(secret)
+    }
+
+    pub(crate) fn environment(&self) -> Vec<(&'static str, &str)> {
+        let mut values = vec![
             (Self::SOCKET_ENV, self.socket.as_str()),
             (Self::HANDLE_ENV, self.handle.as_str()),
-        ]
+        ];
+        if let Some(handle) = self.reconnect_handle.as_ref() {
+            values.push((Self::RECONNECT_HANDLE_ENV, handle.as_str()));
+        }
+        values
+    }
+
+    pub(crate) fn reconnect_handle_digest(&self) -> Option<String> {
+        self.reconnect_handle
+            .as_ref()
+            .map(|handle| format!("{:x}", sha2::Sha256::digest(handle.as_bytes())))
     }
 }
 
@@ -326,6 +357,7 @@ impl std::fmt::Debug for LaunchSecret {
             .debug_struct("LaunchSecret")
             .field("socket", &self.socket)
             .field("handle", &"[REDACTED]")
+            .field("reconnect_handle", &"[REDACTED]")
             .finish()
     }
 }

@@ -6619,3 +6619,21 @@ RFC 8785 implementation or an OzmaOS controller-capability trust path. The
 test retains explicit rejection under the portable-app publisher,
 core-generation and trial-outcome domain prefixes. No SDK pin or trust policy
 changes.
+
+### Restart adoption proof and receipt foundation (2026-12-16)
+
+Native launch now issues a distinct reconnect handle alongside the one-shot
+launch handle and journals only its digest with the pre-exec identity. The
+worker-channel seam can authenticate a reconnect attempt against a trusted
+full launch binding, that digest, host peer policy and `SO_PEERCRED`. After
+those checks, NativeProcessBackend can commit an idempotent, binding-scoped
+adoption receipt against the exact pidfd-held PID. Receipt serialization is
+validated on journal open. A receipt alone leaves the process held and Lost.
+
+Focused tests pass for separate credential issuance, wrong token/binding/peer
+rejection, durable receipt tampering, exact receipt replay after journal
+reopen, and unchanged held-process behavior. This is only proof and durable
+receipt groundwork. Worker reconnect/retry after listener restart, restoration
+of a live authenticated session, active backend ownership and stop semantics
+for an adopted PID, and current resource-lease readmission are not composed.
+No actual Ozmad restart adoption or joined P2 pass is claimed.

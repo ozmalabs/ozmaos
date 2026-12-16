@@ -195,6 +195,19 @@ struct AdoptionIdentity {
     workload_gid: u32,
     cgroup_leaf: String,
     binding: Option<AdoptionBinding>,
+    reconnect_handle_digest: Option<String>,
+    adoption_receipt: Option<AdoptionReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdoptionReceipt {
+    version: u32,
+    receipt_digest: String,
+    binding: AdoptionBinding,
+    capability_binding_digest: String,
+    peer_pid: u32,
+    reconnect_handle_digest: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -323,6 +336,88 @@ impl NativeProcessBackend {
                 .and_then(|record| record.identity.as_ref())
                 .and_then(|identity| identity.binding.as_ref())
                 == Some(current))
+    }
+
+    /// Commit a durable receipt after the worker reconnect listener has
+    /// authenticated the presented reconnect credential and supplied kernel
+    /// peer credentials. This records proof but deliberately leaves the
+    /// workload held/Lost until owner transfer and resource readmission are
+    /// composed by the caller.
+    #[cfg(feature = "qemu-smoke")]
+    pub fn commit_recovery_adoption_receipt(
+        &mut self,
+        id: &WorkloadId,
+        proof: &crate::capability_worker_channel::AuthenticatedWorkerReconnect,
+    ) -> Result<String, WorkloadError> {
+        let current = AdoptionBinding {
+            dispatch_id: proof.binding.dispatch_id.clone(),
+            generation: proof.binding.generation,
+            fencing_epoch: proof.binding.resource_fencing_epoch,
+        };
+        current.validate()?;
+        if !self.held_recovery.contains_key(id) || !self.recovered_uncertain.contains(id) {
+            return Err(WorkloadError::Lost);
+        }
+        let record = self
+            .records
+            .get(id)
+            .cloned()
+            .ok_or(WorkloadError::CorruptState)?;
+        let identity = record
+            .identity
+            .as_ref()
+            .ok_or(WorkloadError::CorruptState)?;
+        let expected_digest = identity
+            .reconnect_handle_digest
+            .as_deref()
+            .ok_or(WorkloadError::Lost)?;
+        if record.pid != Some(proof.peer_pid)
+            || identity.binding.as_ref() != Some(&current)
+            || proof.binding.workload_id != id.as_str()
+            || !valid_digest(expected_digest)
+            || proof.reconnect_handle_digest != expected_digest
+        {
+            return Err(WorkloadError::Lost);
+        }
+        let Some(_candidate) = self.validate_recovery_candidate(id)? else {
+            return Err(WorkloadError::Lost);
+        };
+        let launch_binding_bytes =
+            serde_json::to_vec(&proof.binding).map_err(|_| WorkloadError::CorruptState)?;
+        let capability_binding_digest = format!("{:x}", Sha256::digest(&launch_binding_bytes));
+        let receipt_digest = adoption_receipt_digest(
+            id,
+            record.revision,
+            &current,
+            proof.peer_pid,
+            expected_digest,
+            &capability_binding_digest,
+        );
+        if let Some(existing) = identity.adoption_receipt.as_ref() {
+            return if existing.receipt_digest == receipt_digest
+                && existing.binding == current
+                && existing.peer_pid == proof.peer_pid
+            {
+                Ok(receipt_digest)
+            } else {
+                Err(WorkloadError::Lost)
+            };
+        }
+        let mut updated = record.clone();
+        updated
+            .identity
+            .as_mut()
+            .ok_or(WorkloadError::CorruptState)?
+            .adoption_receipt = Some(AdoptionReceipt {
+            version: 1,
+            receipt_digest: receipt_digest.clone(),
+            binding: current,
+            capability_binding_digest,
+            peer_pid: proof.peer_pid,
+            reconnect_handle_digest: expected_digest.to_owned(),
+        });
+        self.write_record(id, updated)?;
+        Ok(receipt_digest)
     }
 
     pub fn open(
@@ -730,6 +825,10 @@ impl NativeProcessBackend {
                     workload_gid: workload_identity.gid,
                     cgroup_leaf: cgroup_leaf(workload_id.as_str()),
                     binding,
+                    reconnect_handle_digest: launch_secret
+                        .as_ref()
+                        .and_then(LaunchSecret::reconnect_handle_digest),
+                    adoption_receipt: None,
                 };
                 // Store the candidate before writing: persist may report an
                 // error after rename, so callers must treat commit outcome as
@@ -1706,6 +1805,32 @@ fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn adoption_receipt_digest(
+    id: &WorkloadId,
+    revision: u64,
+    binding: &AdoptionBinding,
+    peer_pid: u32,
+    reconnect_handle_digest: &str,
+    capability_binding_digest: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ozmaos.native-worker-adoption-receipt.v1\0");
+    for field in [
+        id.as_str(),
+        binding.dispatch_id.as_str(),
+        reconnect_handle_digest,
+        capability_binding_digest,
+    ] {
+        hasher.update((field.len() as u32).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    hasher.update(revision.to_be_bytes());
+    hasher.update(binding.generation.to_be_bytes());
+    hasher.update(binding.fencing_epoch.to_be_bytes());
+    hasher.update(peer_pid.to_be_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 fn workload_error_to_io(error: WorkloadError) -> io::Error {
     io::Error::other(error.to_string())
 }
@@ -1775,6 +1900,36 @@ fn validate_record(record: &JournalRecord) -> Result<(), WorkloadError> {
             return Err(WorkloadError::CorruptState);
         }
         validate_boot_id(&identity.boot_id)?;
+        if identity
+            .reconnect_handle_digest
+            .as_ref()
+            .is_some_and(|digest| !valid_digest(digest))
+        {
+            return Err(WorkloadError::CorruptState);
+        }
+        if let Some(receipt) = &identity.adoption_receipt {
+            if receipt.version != 1
+                || !valid_digest(&receipt.receipt_digest)
+                || !valid_digest(&receipt.reconnect_handle_digest)
+                || !valid_digest(&receipt.capability_binding_digest)
+                || receipt.peer_pid == 0
+                || identity.binding.as_ref() != Some(&receipt.binding)
+                || identity.reconnect_handle_digest.as_deref()
+                    != Some(receipt.reconnect_handle_digest.as_str())
+                || receipt.receipt_digest
+                    != adoption_receipt_digest(
+                        &WorkloadId::parse(record.workload_id.clone())
+                            .map_err(|_| WorkloadError::CorruptState)?,
+                        record.revision,
+                        &receipt.binding,
+                        receipt.peer_pid,
+                        &receipt.reconnect_handle_digest,
+                        &receipt.capability_binding_digest,
+                    )
+            {
+                return Err(WorkloadError::CorruptState);
+            }
+        }
     }
     Ok(())
 }
@@ -2056,11 +2211,18 @@ exec /bin/sleep "$@" 2>> "$log"
                     workload_gid: unsafe { libc::getegid() },
                     cgroup_leaf: cgroup_leaf(id.as_str()),
                     binding,
+                    reconnect_handle_digest: Some(format!(
+                        "{:x}",
+                        Sha256::digest(TEST_RECONNECT_HANDLE.as_bytes())
+                    )),
+                    adoption_receipt: None,
                 }),
             },
         );
         backend.persist().unwrap();
     }
+
+    const TEST_RECONNECT_HANDLE: &str = "development-reconnect-handle";
 
     fn reopen_recovery_fixture(
         fixture: &RecoveryFixture,
@@ -2231,6 +2393,82 @@ exec /bin/sleep "$@" 2>> "$log"
     }
 
     #[test]
+    fn adoption_receipt_requires_exact_authenticated_candidate_and_survives_reopen() {
+        let mut fixture = recovery_fixture();
+        prepare_recovery_journal(&fixture, Some(recovery_binding()));
+        let mut backend = reopen_recovery_fixture(&fixture).unwrap();
+        let id = WorkloadId::parse("test-sleep").unwrap();
+        let launch_binding = crate::capability_launch::CapabilityLaunchBinding {
+            dispatch_id: recovery_binding().dispatch_id,
+            generation: recovery_binding().generation,
+            workload_id: id.as_str().to_owned(),
+            manifest_digest: "a".repeat(64),
+            sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
+                resource_id: "grid".into(),
+                lease_id: "sdk-grid-lease".into(),
+                scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+                scope: crate::capability_dispatch::SdkLeaseScope::Qualified(
+                    crate::capability_dispatch::QualifiedRef {
+                        mesh: "mesh-a".into(),
+                        id: "session-a".into(),
+                    },
+                ),
+            }],
+            resource_lease_id: "resource-lease-a".into(),
+            resource_fencing_epoch: recovery_binding().fencing_epoch,
+        };
+        let proof = crate::capability_worker_channel::AuthenticatedWorkerReconnect {
+            binding: launch_binding.clone(),
+            peer_pid: fixture.child.id(),
+            reconnect_handle_digest: format!(
+                "{:x}",
+                Sha256::digest(TEST_RECONNECT_HANDLE.as_bytes())
+            ),
+        };
+        let mut wrong_peer = proof.clone();
+        wrong_peer.peer_pid = fixture.child.id().saturating_add(1);
+        assert!(backend
+            .commit_recovery_adoption_receipt(&id, &wrong_peer)
+            .is_err());
+        let mut wrong_handle = proof.clone();
+        wrong_handle.reconnect_handle_digest = "0".repeat(64);
+        assert!(backend
+            .commit_recovery_adoption_receipt(&id, &wrong_handle)
+            .is_err());
+        assert!(backend
+            .records
+            .get(&id)
+            .unwrap()
+            .identity
+            .as_ref()
+            .unwrap()
+            .adoption_receipt
+            .is_none());
+
+        let receipt = backend
+            .commit_recovery_adoption_receipt(&id, &proof)
+            .unwrap();
+        assert_eq!(backend.inspect(&id).unwrap().phase, ObservedPhase::Lost);
+        assert!(fixture.child.try_wait().unwrap().is_none());
+        drop(backend);
+
+        let mut reopened = reopen_recovery_fixture(&fixture).unwrap();
+        assert_eq!(reopened.inspect(&id).unwrap().phase, ObservedPhase::Lost);
+        assert_eq!(
+            reopened
+                .commit_recovery_adoption_receipt(&id, &proof)
+                .unwrap(),
+            receipt
+        );
+        assert!(fixture.child.try_wait().unwrap().is_none());
+        drop(reopened);
+        fixture.child.kill().unwrap();
+        fixture.child.wait().unwrap();
+        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn restart_can_hold_durable_launching_identity_after_pre_exec_commit() {
         let mut fixture = recovery_fixture();
         prepare_recovery_journal(&fixture, Some(recovery_binding()));
@@ -2298,6 +2536,8 @@ exec /bin/sleep "$@" 2>> "$log"
                         workload_gid: unsafe { libc::getegid() },
                         cgroup_leaf: cgroup_leaf("launch-before-exec"),
                         binding: Some(binding),
+                        reconnect_handle_digest: None,
+                        adoption_receipt: None,
                     }),
                 };
                 validate_record(&record).unwrap();
