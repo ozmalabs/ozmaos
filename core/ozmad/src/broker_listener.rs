@@ -32,6 +32,17 @@ pub struct BrokerListener {
     client_timeout: Duration,
 }
 
+/// Components for routing O1 through the local broker's serialized runtime
+/// loop. The transport pieces are distinct from the owner-side policy and
+/// handler, which remain exclusively on the broker thread.
+pub struct ForwardedCapabilityControlOwner<A, H> {
+    pub listener: BrokerListener,
+    pub forwarder: crate::capability_control_protocol::CapabilityControlRequestSender,
+    pub request_owner: crate::capability_control_protocol::CapabilityControlRequestOwner,
+    pub authorizer: A,
+    pub handler: H,
+}
+
 impl BrokerListener {
     /// Bind a listener in an owned directory that other users can traverse
     /// but cannot modify. The socket is connectable by local peers; the
@@ -343,6 +354,66 @@ impl BrokerListener {
             }
         }
         Ok(())
+    }
+
+    /// Serve broker-v1 and the forwarded O1 listener with one serialized
+    /// request owner. The O1 listener only frames requests and captures peer
+    /// credentials; authorization and effects run on this thread through
+    /// `request_owner`. Callers must supply deny-by-default authority until
+    /// trusted issuer, dispatch, grant, and receipt state are installed.
+    pub fn run_with_forwarded_capability_control<A, H, F, OA, OH>(
+        &self,
+        shutdown: &AtomicBool,
+        broker_authorizer: &mut A,
+        broker_handler: &mut H,
+        ready: F,
+        control_owner: ForwardedCapabilityControlOwner<OA, OH>,
+    ) -> io::Result<()>
+    where
+        A: RequestAuthorizer,
+        H: RequestHandler<A::Context>,
+        F: FnOnce() -> io::Result<()>,
+        OA: crate::capability_control_protocol::CapabilityControlAuthorizer,
+        OH: crate::capability_control_protocol::CapabilityControlHandler<OA::Context>,
+    {
+        let ForwardedCapabilityControlOwner {
+            listener: control_listener,
+            forwarder,
+            mut request_owner,
+            authorizer: mut o1_authorizer,
+            handler: mut o1_handler,
+        } = control_owner;
+        thread::scope(|scope| {
+            let transport = thread::Builder::new()
+                .name("ozmad-o1-transport".into())
+                .spawn_scoped(scope, move || {
+                    control_listener.run_capability_control_forwarded(shutdown, &forwarder)
+                })?;
+            let owner_result = self.run_with_ready_and_owner_work(
+                shutdown,
+                broker_authorizer,
+                broker_handler,
+                ready,
+                |_, _| match request_owner.handle_next(
+                    Duration::ZERO,
+                    &mut o1_authorizer,
+                    &mut o1_handler,
+                ) {
+                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "O1 request owner queue disconnected",
+                    )),
+                },
+            );
+            // `run_with_ready_and_owner_work` has ended, so the transport
+            // thread must be told to stop even when the broker exits on error.
+            shutdown.store(true, Ordering::Release);
+            let transport_result = transport
+                .join()
+                .map_err(|_| io::Error::other("O1 transport thread panicked"))?;
+            owner_result.and(transport_result)
+        })
     }
 
     fn serve_client<A, H>(&self, stream: &mut UnixStream, authorizer: &mut A, handler: &mut H)
@@ -1055,6 +1126,83 @@ mod tests {
 
         drop(client);
         drop(listener);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn forwarded_o1_endpoint_uses_runtime_owner_and_deny_all_authority() {
+        use crate::capability_control_protocol::{
+            bounded_runtime_forwarder, CapabilityControlContext, CapabilityControlOperation,
+            CapabilityControlRequest, CapabilityControlResponse, CapabilityDispatchTarget,
+            OzmadControlAuthorizationContext, CAPABILITY_CONTROL_SCHEMA_VERSION,
+        };
+
+        let dir = private_dir("forwarded-o1-deny-all");
+        let broker = BrokerListener::bind(dir.join("broker.sock"), Duration::from_secs(1)).unwrap();
+        let control =
+            BrokerListener::bind(dir.join("control.sock"), Duration::from_secs(1)).unwrap();
+        let control_path = dir.join("control.sock");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let (forwarder, owner) = bounded_runtime_forwarder(2).unwrap();
+        let run_shutdown = Arc::clone(&shutdown);
+        let server = thread::spawn(move || {
+            let mut broker_authorizer = Deny;
+            let mut broker_handler = MustNotRun;
+            broker
+                .run_with_forwarded_capability_control(
+                    &run_shutdown,
+                    &mut broker_authorizer,
+                    &mut broker_handler,
+                    || {
+                        ready_tx.send(()).map_err(|_| {
+                            io::Error::new(io::ErrorKind::BrokenPipe, "ready receiver closed")
+                        })
+                    },
+                    ForwardedCapabilityControlOwner {
+                        listener: control,
+                        forwarder,
+                        request_owner: owner,
+                        authorizer:
+                            crate::capability_control_authority::DenyAllCapabilityControlAuthorizer,
+                        handler:
+                            crate::capability_control_authority::DenyAllCapabilityControlHandler,
+                    },
+                )
+                .unwrap();
+        });
+        ready_rx.recv().unwrap();
+
+        let request = CapabilityControlRequest {
+            schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: "deny-default-1".into(),
+            operation: CapabilityControlOperation::Start,
+            context: CapabilityControlContext {
+                ozmad_control_authorization: OzmadControlAuthorizationContext::test_context(),
+            },
+            payload: CapabilityDispatchTarget {
+                dispatch_id: "dispatch-1".into(),
+            },
+        };
+        let body = serde_json::to_vec(&request).unwrap();
+        let mut client = UnixStream::connect(control_path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        client
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .unwrap();
+        client.write_all(&body).unwrap();
+        let mut prefix = [0; 4];
+        client.read_exact(&mut prefix).unwrap();
+        let mut response = vec![0; u32::from_be_bytes(prefix) as usize];
+        client.read_exact(&mut response).unwrap();
+        let response: CapabilityControlResponse = serde_json::from_slice(&response).unwrap();
+        assert_eq!(response.request_id, request.request_id);
+        assert_eq!(response.result, Err(BrokerFault::Denied));
+
+        shutdown.store(true, Ordering::Release);
+        server.join().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 }

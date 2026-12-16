@@ -6107,3 +6107,27 @@ unsupported. The next joint step is to connect the adapter to authenticated
 O1 issuance and Ozmad's single effectful owner/receipt path, then run the full
 admit/start/readiness/interrupted-reply/restart/reconcile/revoke/stop/cleanup
 fixture. Joined P2 remains open.
+
+### O1 production transport owner-loop increment (2026-12-16)
+
+`run_local_runtime_listener` now binds `/run/ozma/capability-control.sock` and
+forwards framed O1 requests through a bounded queue of 16 into the same
+serialized thread that owns broker-v1 runtime state. The transport captures
+kernel PID/UID/GID and performs framing only; the runtime owner polls at most
+one O1 request per loop iteration. This removes the need for a second mutable
+workload/backend owner.
+
+The installed authorizer and handler are explicitly deny-all. The socket is
+available to verify framing, credential capture, bounded queuing, shutdown and
+owner scheduling, but no O1 operation can pass authorization or cause an
+effect. A4 `pg1_` credentials are not used. Because no authorized request
+reaches the handler, the endpoint receipt journal is not opened by this
+composition; before any O1 effect is enabled, the same owner path must install
+root-owned controller policy, trusted dispatch resolution, the O1 grant
+verifier/issuer, lifecycle context and effect handling, plus the durable
+receipt wrapper and current lifecycle revalidation. The endpoint does not yet
+accept provider grants as substitutes or claim production O1/P2 completion.
+The end-to-end Unix-stream test submits schema-v3 O1 through the socket and
+queue and receives the owner's deny response. The focused test passes, as do
+the full serialized Ozmad library suite (723/723), warnings-denied Clippy and
+preflight.

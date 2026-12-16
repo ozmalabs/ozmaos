@@ -70,6 +70,44 @@ pub trait O1ControlGrantVerifier {
     ) -> Result<(), BrokerFault>;
 }
 
+/// Explicit fail-closed authorizer for transports that are installed before
+/// trusted controller policy and grant state are configured. Kernel peer
+/// credentials have been captured by the transport, but no peer receives
+/// lifecycle authority from that fact alone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DenyAllCapabilityControlAuthorizer;
+
+impl CapabilityControlAuthorizer for DenyAllCapabilityControlAuthorizer {
+    type Context = ();
+
+    fn preflight(&mut self, _peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
+        Err(BrokerFault::Denied)
+    }
+
+    fn authorize(
+        &mut self,
+        _peer: AuthenticatedPeerCredentials,
+        _request: &CapabilityControlRequest,
+    ) -> Result<Self::Context, BrokerFault> {
+        Err(BrokerFault::Denied)
+    }
+}
+
+/// No-effect companion for [`DenyAllCapabilityControlAuthorizer`]. It is
+/// unreachable while the deny-all policy is installed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DenyAllCapabilityControlHandler;
+
+impl CapabilityControlHandler<()> for DenyAllCapabilityControlHandler {
+    fn handle(
+        &mut self,
+        _context: &(),
+        _request: &CapabilityControlRequest,
+    ) -> Result<StrictJson, BrokerFault> {
+        Err(BrokerFault::Denied)
+    }
+}
+
 /// Fully resolved authority passed to the O1 handler. It carries an immutable
 /// snapshot so the handler can compare lifecycle revision before performing
 /// effects and can scope receipts without trusting request JSON.

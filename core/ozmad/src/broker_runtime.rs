@@ -46,6 +46,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RUNTIME_DIR: &str = "/run/ozma";
 const SOCKET_PATH: &str = "/run/ozma/broker.sock";
+const CAPABILITY_CONTROL_SOCKET_PATH: &str = "/run/ozma/capability-control.sock";
 pub const WORKLOAD_STORAGE_SCOPE_CONFIG: &str = "/etc/ozma/workload-storage-scopes.json";
 pub const STORAGE_POOL_POLICY_CONFIG: &str = "/etc/ozma/storage-pools.json";
 const MAX_WORKLOAD_STORAGE_SCOPE_CONFIG_BYTES: u64 = 64 * 1024;
@@ -1574,6 +1575,17 @@ pub fn run_local_runtime_listener(
     crate::broker_health::ensure_runtime_directories(RUNTIME_DIR)?;
     let listener =
         crate::broker_listener::BrokerListener::bind(SOCKET_PATH, Duration::from_secs(2))?;
+    let control_listener = crate::broker_listener::BrokerListener::bind(
+        CAPABILITY_CONTROL_SOCKET_PATH,
+        Duration::from_secs(2),
+    )?;
+    let (control_forwarder, control_owner) =
+        crate::capability_control_protocol::bounded_runtime_forwarder(16).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "O1 request queue capacity must be positive",
+            )
+        })?;
     let mut authorizer = RuntimeAuthorizer::new(config.owner_uid, config.sessions);
     let handler = match (admission, backend) {
         (Some(admission), Some(backend)) => {
@@ -1648,17 +1660,30 @@ pub fn run_local_runtime_listener(
     if let (Some(manager), Some(policy)) = (ozmafs.generation_manager, ozmafs.generation_policy) {
         handler = handler.with_generation_management(manager, policy);
     }
-    listener.run_with_ready(shutdown, &mut authorizer, &mut handler, || {
-        eprintln!(
-            "ozmad-broker: owner-UID read-only health socket ready; app access follows catalog and session policy"
-        );
-        ready_tx.send(()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "app host readiness receiver closed",
-            )
-        })
-    })
+    let control_owner = crate::broker_listener::ForwardedCapabilityControlOwner {
+        listener: control_listener,
+        forwarder: control_forwarder,
+        request_owner: control_owner,
+        authorizer: crate::capability_control_authority::DenyAllCapabilityControlAuthorizer,
+        handler: crate::capability_control_authority::DenyAllCapabilityControlHandler,
+    };
+    listener.run_with_forwarded_capability_control(
+        shutdown,
+        &mut authorizer,
+        &mut handler,
+        || {
+            eprintln!(
+                "ozmad-broker: broker and fail-closed O1 sockets ready; O1 authority remains disabled"
+            );
+            ready_tx.send(()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "app host readiness receiver closed",
+                )
+            })
+        },
+        control_owner,
+    )
 }
 
 #[cfg(test)]
