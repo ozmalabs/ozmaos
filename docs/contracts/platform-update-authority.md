@@ -1,0 +1,57 @@
+# Platform Core boot authority contract (candidate)
+
+Status: code scaffold, not a platform implementation or production update
+path. `core/ozmad/src/platform_update_authority.rs` defines the API and
+contract tests. The production fallback types return `Unavailable`; there is
+no filesystem counter, QEMU variable, EFI writer, or software-backed authority
+in this module.
+
+## Rollback floor
+
+A platform implementation must persist a rollback index bound to the accepted
+generation ID and artifact digest in state that an attacker cannot restore by
+replacing ordinary files or an old disk image. `compare_and_advance` must be an
+atomic compare-and-advance across processes and power loss. Same-index identity
+substitution, stale expected values, and non-increasing updates must fail.
+Callers verify the readback and treat any mismatch or unavailable readback as
+an unknown outcome. A failed or unavailable floor read blocks boot-metadata
+staging.
+
+The current signed generation statement has no rollback index. The new
+`GenerationReference` is therefore only a candidate API shape; no runtime
+caller may populate it from an unsigned source and claim rollback resistance.
+This slice does not migrate or wire the generation envelope.
+
+## Boot metadata transaction
+
+One transaction describes active, optional trial, recovery, and one-shot trial
+selection. The backend inspects the current revision, stages against that
+revision and the exact protected floor read, then commits atomically. Commit
+must recheck the expected floor as part of the platform transaction so a
+concurrent floor advance cannot race an older selection into place. A commit
+that may have succeeded must report `OutcomeUnknown`; callers inspect and
+reconcile exact state and never blindly retry. The API does not advance the
+floor. A future update coordinator may advance it only after the separately
+trusted trial-appraisal path approves the exact generation.
+
+Floor advancement takes the exact `BootMetadataSnapshot` expected by the
+caller. Before attempting an advance, the API checks active, recovery, and any
+trial entry against the proposed floor. The protected floor backend must
+serialize this check and advance with boot-metadata commits, rechecking the
+snapshot revision and complete state inside that serialization boundary. If a
+metadata commit wins first, floor advancement sees the changed snapshot and
+fails stale; if floor advancement wins first, later metadata commits see the
+new floor and reject entries below it. Backends unable to provide this shared
+ordering must fail with `Unavailable`; separate floor and metadata operations
+without shared serialization are insufficient.
+
+## Evidence boundary
+
+The unit-test fakes are compiled only under `cfg(test)` and test stale-floor
+denial, unsafe active/recovery/trial entries, metadata revision races,
+compare-and-advance, readback mismatch, uncertain metadata commit
+reconciliation, and unavailable production authorities. They verify API
+ordering only. No test establishes hardware or firmware protection, EFI
+durability, measured boot, health appraisal, power-loss behavior, or
+anti-rollback. The API is not wired into `UpdateTransaction`,
+`development_selector`, or production `main`.

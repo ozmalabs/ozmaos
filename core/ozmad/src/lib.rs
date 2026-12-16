@@ -100,6 +100,7 @@ pub mod ozmafs_remote_origin;
 pub mod ozmafs_residency;
 #[path = "model/placement_model.rs"]
 pub mod placement_model;
+pub mod platform_update_authority;
 pub mod portable_app;
 mod pqc_tls;
 pub mod private_settings;
