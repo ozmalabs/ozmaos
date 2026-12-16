@@ -250,6 +250,39 @@ impl BrokerListener {
         F: Fn() -> P + Send + Sync + 'static,
         H: crate::capability_worker_channel::CapabilityWorkerChannelHandler,
     {
+        self.run_capability_workers_with_reconnect(
+            shutdown,
+            registry,
+            policy_factory,
+            handler,
+            handshake_timeout,
+            max_workers,
+            None,
+        )
+    }
+
+    /// Worker listener variant with an explicit trusted adoption owner.
+    /// Reconnect frames are denied when `reconnect_owner` is absent; the
+    /// ordinary development listener therefore remains fail-closed.
+    #[cfg(any(test, feature = "qemu-smoke"))]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_capability_workers_with_reconnect<P, F, H>(
+        &self,
+        shutdown: Arc<AtomicBool>,
+        registry: Arc<Mutex<crate::capability_launch::CapabilityLaunchRegistry>>,
+        policy_factory: Arc<F>,
+        handler: Arc<H>,
+        handshake_timeout: Duration,
+        max_workers: usize,
+        reconnect_owner: Option<
+            Arc<dyn crate::capability_worker_channel::CapabilityWorkerReconnectAdoption>,
+        >,
+    ) -> io::Result<()>
+    where
+        P: crate::capability_launch::CapabilityWorkerPeerPolicy + Send + 'static,
+        F: Fn() -> P + Send + Sync + 'static,
+        H: crate::capability_worker_channel::CapabilityWorkerChannelHandler,
+    {
         if max_workers == 0 || max_workers > 128 || handshake_timeout.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -288,16 +321,17 @@ impl BrokerListener {
                     let worker_policy_factory = Arc::clone(&policy_factory);
                     let worker_handler = Arc::clone(&handler);
                     let worker_shutdown = Arc::clone(&shutdown);
+                    let worker_reconnect_owner = reconnect_owner.clone();
                     let task = match thread::Builder::new()
                         .name("ozmad-capability-worker".into())
                         .spawn(move || {
                             let mut policy = worker_policy_factory();
-                            let session =
-                                crate::capability_worker_channel::serve_worker_hello_shared(
+                            let session = crate::capability_worker_channel::serve_worker_hello_shared_with_reconnect(
                                     &mut stream,
                                     handshake_timeout,
                                     &worker_registry,
                                     &mut policy,
+                                    worker_reconnect_owner.as_deref(),
                                 );
                             if let Ok(session) = session {
                                 let guard =
@@ -872,6 +906,30 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(registry.lock().unwrap().active_sessions(), 0);
+
+        // The production-shaped listener has no trusted restart-adoption
+        // authority installed. A reconnect credential therefore receives a
+        // generic denial and never creates a worker session.
+        let mut reconnect = UnixStream::connect(&path).unwrap();
+        let hello = serde_json::json!({
+            "schema_version": crate::capability_worker_channel::CAPABILITY_WORKER_HANDSHAKE_VERSION,
+            "reconnect_handle": "untrusted-reconnect-handle"
+        });
+        let hello = serde_json::to_vec(&hello).unwrap();
+        reconnect
+            .write_all(&(hello.len() as u32).to_be_bytes())
+            .unwrap();
+        reconnect.write_all(&hello).unwrap();
+        let mut prefix = [0; 4];
+        reconnect.read_exact(&mut prefix).unwrap();
+        let mut response = vec![0; u32::from_be_bytes(prefix) as usize];
+        reconnect.read_exact(&mut response).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&response).unwrap()["accepted"],
+            false
+        );
+        assert_eq!(registry.lock().unwrap().active_sessions(), 0);
+
         shutdown.store(true, Ordering::Release);
         server.join().unwrap().unwrap();
         drop(registry);

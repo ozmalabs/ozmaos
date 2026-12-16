@@ -560,6 +560,13 @@ impl WorkloadCgroup {
     }
 
     pub fn remove_if_empty(self) -> io::Result<()> {
+        self.remove_if_empty_in_place()
+    }
+
+    /// Remove the cgroup path while retaining this handle if removal fails.
+    /// Recovery owners use this form so an I/O failure cannot drop their last
+    /// reference to a still-existing cgroup.
+    pub fn remove_if_empty_in_place(&self) -> io::Result<()> {
         if self.is_populated()? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,

@@ -154,6 +154,17 @@ impl std::fmt::Debug for CapabilityWorkerSession {
 /// worker identity. A handle alone does not override a peer-policy denial.
 pub trait CapabilityWorkerPeerPolicy {
     fn authorize_peer(&mut self, peer: PeerCredentials, binding: &CapabilityLaunchBinding) -> bool;
+
+    /// Reconnect is a separate authority path so a retained worker may be
+    /// checked against a held recovery candidate without broadening ordinary
+    /// one-shot launch authentication.
+    fn authorize_reconnect_peer(
+        &mut self,
+        peer: PeerCredentials,
+        binding: &CapabilityLaunchBinding,
+    ) -> bool {
+        self.authorize_peer(peer, binding)
+    }
 }
 
 impl CapabilityLaunchRegistry {
@@ -279,6 +290,52 @@ impl CapabilityLaunchRegistry {
         self.handles
             .remove(&digest)
             .ok_or(CapabilityLaunchError::InvalidHandle)?;
+        self.sessions.insert(
+            session_key,
+            StoredSession {
+                binding: binding.clone(),
+                peer,
+            },
+        );
+        Ok(CapabilityWorkerSession {
+            key: session_key,
+            binding,
+            peer,
+        })
+    }
+
+    /// Establish the fresh volatile session after a trusted recovery owner has
+    /// authenticated the durable reconnect credential. The caller must keep
+    /// this session private until receipt commit, lease readmission, and
+    /// backend activation all succeed.
+    pub(crate) fn open_reconnected_session(
+        &mut self,
+        binding: CapabilityLaunchBinding,
+        peer: PeerCredentials,
+    ) -> Result<CapabilityWorkerSession, CapabilityLaunchError> {
+        binding.validate()?;
+        let generation_key = (binding.dispatch_id.clone(), binding.generation);
+        if self.revoked_dispatches.contains(&binding.dispatch_id)
+            || self.revoked_generations.contains(&generation_key)
+            || self.sessions.values().any(|session| {
+                session.binding.dispatch_id == binding.dispatch_id
+                    && session.binding.generation == binding.generation
+            })
+        {
+            return Err(CapabilityLaunchError::Revoked);
+        }
+        if self.sessions.len() >= MAX_LIVE_SESSIONS {
+            return Err(CapabilityLaunchError::Full);
+        }
+        let session_key: [u8; 32] = Sha256::digest(random_handle()?.as_bytes()).into();
+        if self.sessions.contains_key(&session_key) {
+            return Err(CapabilityLaunchError::EntropyUnavailable);
+        }
+        self.issued_generations.insert(generation_key);
+        self.latest_dispatch_generation.insert(
+            binding.dispatch_id.clone(),
+            (binding.generation, binding.resource_fencing_epoch),
+        );
         self.sessions.insert(
             session_key,
             StoredSession {

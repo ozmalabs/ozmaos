@@ -223,6 +223,20 @@ struct ActiveChild {
     cgroup: Option<WorkloadCgroup>,
 }
 
+#[cfg_attr(not(feature = "qemu-smoke"), allow(dead_code))]
+struct HeldRecovery {
+    pid: u32,
+    pidfd: File,
+    cgroup: WorkloadCgroup,
+}
+
+struct AdoptedProcess {
+    pid: u32,
+    pidfd: File,
+    cgroup: WorkloadCgroup,
+    revision: u64,
+}
+
 struct CgroupLaunchConfig {
     manager: CgroupManager,
     uid_allocator: WorkloadUidAllocator,
@@ -240,13 +254,14 @@ pub struct NativeProcessBackend {
     registry: ArtifactRegistry,
     records: BTreeMap<WorkloadId, JournalRecord>,
     active: BTreeMap<WorkloadId, ActiveChild>,
+    adopted: BTreeMap<WorkloadId, AdoptedProcess>,
     pending_launches: BTreeMap<WorkloadId, LaunchSecret>,
     pending_adoption_bindings: BTreeMap<WorkloadId, AdoptionBinding>,
     recovered_uncertain: BTreeSet<WorkloadId>,
     // A fully identity-checked process can be held by pidfd while recovery
     // waits for the separate worker reconnect/adoption proof. Holding it does
     // not grant a worker session or permit effects.
-    held_recovery: BTreeMap<WorkloadId, File>,
+    held_recovery: BTreeMap<WorkloadId, HeldRecovery>,
     stop_grace: Duration,
     cgroup: Option<CgroupLaunchConfig>,
     #[cfg(feature = "qemu-smoke")]
@@ -329,13 +344,15 @@ impl NativeProcessBackend {
         current: &AdoptionBinding,
     ) -> Result<bool, WorkloadError> {
         current.validate()?;
-        Ok(self.held_recovery.contains_key(id)
-            && self
-                .records
-                .get(id)
-                .and_then(|record| record.identity.as_ref())
-                .and_then(|identity| identity.binding.as_ref())
-                == Some(current))
+        Ok(
+            (self.held_recovery.contains_key(id) || self.adopted.contains_key(id))
+                && self
+                    .records
+                    .get(id)
+                    .and_then(|record| record.identity.as_ref())
+                    .and_then(|identity| identity.binding.as_ref())
+                    == Some(current),
+        )
     }
 
     /// Commit a durable receipt after the worker reconnect listener has
@@ -355,7 +372,10 @@ impl NativeProcessBackend {
             fencing_epoch: proof.binding.resource_fencing_epoch,
         };
         current.validate()?;
-        if !self.held_recovery.contains_key(id) || !self.recovered_uncertain.contains(id) {
+        let held_candidate =
+            self.held_recovery.contains_key(id) && self.recovered_uncertain.contains(id);
+        let already_adopted = self.adopted.contains_key(id);
+        if !held_candidate && !already_adopted {
             return Err(WorkloadError::Lost);
         }
         let record = self
@@ -418,6 +438,95 @@ impl NativeProcessBackend {
         });
         self.write_record(id, updated)?;
         Ok(receipt_digest)
+    }
+
+    /// Transfer the pidfd-pinned worker into backend ownership only after the
+    /// O1 owner has committed the adoption receipt and revalidated the exact
+    /// current resource lease. The journal is committed before the candidate
+    /// leaves the held state, so a crash reopens as Uncertain and is checked
+    /// again rather than spawning a replacement.
+    #[cfg(feature = "qemu-smoke")]
+    pub(crate) fn activate_recovery_adoption(
+        &mut self,
+        id: &WorkloadId,
+        receipt_digest: &str,
+        readmission: &crate::mesh_local_admission::ResourceLeaseReadmissionProof,
+    ) -> Result<(), WorkloadError> {
+        let binding = &readmission.binding;
+        let lease = &readmission.lease;
+        binding.validate().map_err(|_| WorkloadError::Lost)?;
+        if binding.workload_id != id.as_str()
+            || binding.resource_lease_id != lease.lease_id
+            || binding.resource_fencing_epoch != lease.fencing_token
+            || lease.expires_at_ms <= readmission.readmitted_at_ms
+            || !matches!(lease.phase, crate::resource_graph_lease::LeasePhase::Active)
+        {
+            return Err(WorkloadError::Lost);
+        }
+        if let Some(adopted) = self.adopted.get(id) {
+            let record = self.records.get(id).ok_or(WorkloadError::CorruptState)?;
+            let receipt = record
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.adoption_receipt.as_ref())
+                .ok_or(WorkloadError::CorruptState)?;
+            return if adopted.pid == receipt.peer_pid
+                && receipt.receipt_digest == receipt_digest
+                && adopted.revision == record.revision
+            {
+                Ok(())
+            } else {
+                Err(WorkloadError::Lost)
+            };
+        }
+        let record = self
+            .records
+            .get(id)
+            .cloned()
+            .ok_or(WorkloadError::CorruptState)?;
+        let identity = record
+            .identity
+            .as_ref()
+            .ok_or(WorkloadError::CorruptState)?;
+        let receipt = identity
+            .adoption_receipt
+            .as_ref()
+            .ok_or(WorkloadError::Lost)?;
+        let binding_digest = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(binding).map_err(|_| WorkloadError::CorruptState)?)
+        );
+        if receipt.receipt_digest != receipt_digest
+            || receipt.capability_binding_digest != binding_digest
+            || receipt.binding.dispatch_id != binding.dispatch_id
+            || receipt.binding.generation != binding.generation
+            || receipt.binding.fencing_epoch != binding.resource_fencing_epoch
+            || record.pid != Some(receipt.peer_pid)
+            || lease.workload_digest != record.artifact_digest
+            || !self.held_recovery.contains_key(id)
+            || !self.recovered_uncertain.contains(id)
+        {
+            return Err(WorkloadError::Lost);
+        }
+        let held = self.held_recovery.get(id).ok_or(WorkloadError::Lost)?;
+        if held.pid != receipt.peer_pid || !pidfd_is_live(&held.pidfd)? {
+            return Err(WorkloadError::Lost);
+        }
+        let mut updated = record.clone();
+        updated.state = JournalState::Running;
+        self.write_record(id, updated)?;
+        let held = self.held_recovery.remove(id).ok_or(WorkloadError::Lost)?;
+        self.recovered_uncertain.remove(id);
+        self.adopted.insert(
+            id.clone(),
+            AdoptedProcess {
+                pid: held.pid,
+                pidfd: held.pidfd,
+                cgroup: held.cgroup,
+                revision: record.revision,
+            },
+        );
+        Ok(())
     }
 
     pub fn open(
@@ -493,6 +602,7 @@ impl NativeProcessBackend {
             registry,
             records,
             active: BTreeMap::new(),
+            adopted: BTreeMap::new(),
             pending_launches: BTreeMap::new(),
             pending_adoption_bindings: BTreeMap::new(),
             recovered_uncertain,
@@ -548,8 +658,8 @@ impl NativeProcessBackend {
             let workload_id =
                 WorkloadId::parse(id.clone()).map_err(|_| WorkloadError::CorruptState)?;
             match self.validate_recovery_candidate(&workload_id) {
-                Ok(Some(pidfd)) => {
-                    self.held_recovery.insert(workload_id, pidfd);
+                Ok(Some(candidate)) => {
+                    self.held_recovery.insert(workload_id, candidate);
                     continue;
                 }
                 Ok(None) | Err(_) => {
@@ -568,7 +678,10 @@ impl NativeProcessBackend {
         Ok(())
     }
 
-    fn validate_recovery_candidate(&self, id: &WorkloadId) -> Result<Option<File>, WorkloadError> {
+    fn validate_recovery_candidate(
+        &self,
+        id: &WorkloadId,
+    ) -> Result<Option<HeldRecovery>, WorkloadError> {
         let Some(record) = self.records.get(id) else {
             return Ok(None);
         };
@@ -677,7 +790,7 @@ impl NativeProcessBackend {
         if unsafe { libc::poll(&mut poll, 1, 0) } != 0 || poll.revents != 0 {
             return Ok(None);
         }
-        Ok(Some(pidfd))
+        Ok(Some(HeldRecovery { pid, pidfd, cgroup }))
     }
 
     /// Confirm that `pid` is the still-running direct child retained for this
@@ -690,13 +803,62 @@ impl NativeProcessBackend {
         id: &WorkloadId,
         pid: u32,
     ) -> Result<bool, WorkloadError> {
-        let Some(active) = self.active.get_mut(id) else {
-            return Ok(false);
-        };
-        if active.child.id() != pid {
-            return Ok(false);
+        if let Some(active) = self.active.get_mut(id) {
+            if active.child.id() != pid {
+                return Ok(false);
+            }
+            return Ok(active.child.try_wait()?.is_none());
         }
-        Ok(active.child.try_wait()?.is_none())
+        self.adopted
+            .get(id)
+            .filter(|adopted| adopted.pid == pid)
+            .map(|adopted| pidfd_is_live(&adopted.pidfd))
+            .transpose()
+            .map(|value| value.unwrap_or(false))
+    }
+
+    /// Return the durable binding and reconnect-secret digest for exactly one
+    /// pidfd-held recovery candidate whose direct PID is the authenticated
+    /// socket peer. This does not transfer ownership or issue a session.
+    pub(crate) fn recovery_candidate_for_peer(
+        &self,
+        peer_pid: u32,
+    ) -> Option<(WorkloadId, AdoptionBinding, String)> {
+        self.records.keys().find_map(|id| {
+            let (pid, pidfd, cgroup) = if let Some(held) = self.held_recovery.get(id) {
+                (held.pid, &held.pidfd, &held.cgroup)
+            } else {
+                let adopted = self.adopted.get(id)?;
+                (adopted.pid, &adopted.pidfd, &adopted.cgroup)
+            };
+            if pid != peer_pid
+                || !pidfd_is_live(pidfd).unwrap_or(false)
+                || !cgroup
+                    .process_ids()
+                    .is_ok_and(|processes| processes.contains(&peer_pid))
+            {
+                return None;
+            }
+            let identity = self.records.get(id)?.identity.as_ref()?;
+            let binding = identity.binding.clone()?;
+            let reconnect_digest = identity.reconnect_handle_digest.clone()?;
+            Some((id.clone(), binding, reconnect_digest))
+        })
+    }
+
+    pub(crate) fn is_recovery_candidate_direct_worker(
+        &self,
+        id: &WorkloadId,
+        peer_pid: u32,
+        binding: &crate::capability_launch::CapabilityLaunchBinding,
+    ) -> bool {
+        self.recovery_candidate_for_peer(peer_pid)
+            .is_some_and(|(candidate_id, candidate, _)| {
+                candidate_id == *id
+                    && candidate.dispatch_id == binding.dispatch_id
+                    && candidate.generation == binding.generation
+                    && candidate.fencing_epoch == binding.resource_fencing_epoch
+            })
     }
 
     fn persist(&self) -> Result<(), WorkloadError> {
@@ -924,6 +1086,62 @@ impl NativeProcessBackend {
     }
 
     fn stop_owned_child(&mut self, id: &WorkloadId) -> Result<bool, WorkloadError> {
+        if self.adopted.contains_key(id) {
+            let (revision, alive, populated) = {
+                let adopted = self.adopted.get(id).ok_or(WorkloadError::CorruptState)?;
+                let alive = pidfd_is_live(&adopted.pidfd)?;
+                let populated = if alive {
+                    true
+                } else {
+                    adopted.cgroup.is_populated()?
+                };
+                (adopted.revision, alive, populated)
+            };
+            if !alive {
+                if !populated {
+                    let adopted = self.adopted.get(id).ok_or(WorkloadError::CorruptState)?;
+                    adopted.cgroup.remove_if_empty_in_place()?;
+                    self.mark_stopped(id, revision)?;
+                    return Ok(true);
+                }
+                self.mark_uncertain(id, revision)?;
+                return Ok(false);
+            }
+            let adopted = self.adopted.remove(id).ok_or(WorkloadError::Lost)?;
+            let transition = JournalRecord {
+                workload_id: id.as_str().to_owned(),
+                revision,
+                artifact_digest: self
+                    .records
+                    .get(id)
+                    .map(|record| record.artifact_digest.clone())
+                    .ok_or(WorkloadError::CorruptState)?,
+                state: JournalState::Stopping,
+                pid: Some(adopted.pid),
+                identity: self
+                    .records
+                    .get(id)
+                    .and_then(|record| record.identity.clone()),
+            };
+            if let Err(error) = self.write_record(id, transition) {
+                self.adopted.insert(id.clone(), adopted);
+                return Err(error);
+            }
+            if let Err(error) = adopted.cgroup.kill_members_and_wait(Duration::from_secs(5)) {
+                self.adopted.insert(id.clone(), adopted);
+                self.mark_uncertain(id, revision)?;
+                return Err(WorkloadError::Backend(format!(
+                    "adopted cgroup stop failed: {error}"
+                )));
+            }
+            if let Err(error) = adopted.cgroup.remove_if_empty_in_place() {
+                self.adopted.insert(id.clone(), adopted);
+                self.mark_uncertain(id, revision)?;
+                return Err(error.into());
+            }
+            self.mark_stopped(id, revision)?;
+            return Ok(true);
+        }
         let Some(mut active) = self.active.remove(id) else {
             return Ok(false);
         };
@@ -1037,6 +1255,10 @@ impl NativeProcessBackend {
         record.revision = revision;
         record.state = JournalState::Stopped;
         record.pid = None;
+        record.identity = None;
+        self.recovered_uncertain.remove(id);
+        self.held_recovery.remove(id);
+        self.adopted.remove(id);
         self.write_record(id, record)
     }
 
@@ -1185,6 +1407,26 @@ impl WorkloadBackend for NativeProcessBackend {
     }
 
     fn inspect(&mut self, id: &WorkloadId) -> Result<WorkloadObserved, WorkloadError> {
+        if self.adopted.contains_key(id) {
+            let adopted = self.adopted.get(id).ok_or(WorkloadError::CorruptState)?;
+            let record = self.records.get(id).ok_or(WorkloadError::CorruptState)?;
+            let alive = pidfd_is_live(&adopted.pidfd)?
+                && adopted.cgroup.process_ids()?.contains(&adopted.pid);
+            if !alive {
+                let revision = adopted.revision;
+                self.mark_uncertain(id, revision)?;
+                return Ok(WorkloadObserved {
+                    phase: ObservedPhase::Lost,
+                    applied_revision: Some(revision),
+                    failure: Some(FailureCode::Unknown),
+                });
+            }
+            return Ok(WorkloadObserved {
+                phase: ObservedPhase::Running,
+                applied_revision: Some(record.revision),
+                failure: None,
+            });
+        }
         if self.recovered_uncertain.contains(id) {
             let revision = self.records.get(id).map(|record| record.revision);
             return Ok(WorkloadObserved {
@@ -1343,6 +1585,21 @@ impl WorkloadBackend for NativeProcessBackend {
         match desired.phase {
             DesiredPhase::Prepared => Err(WorkloadError::Lost),
             DesiredPhase::Running => {
+                if self.adopted.contains_key(&desired.id) {
+                    if self
+                        .adopted
+                        .get(&desired.id)
+                        .is_some_and(|adopted| adopted.revision == desired.revision)
+                    {
+                        return match self.inspect(&desired.id)?.phase {
+                            ObservedPhase::Running => Ok(()),
+                            _ => Err(WorkloadError::Lost),
+                        };
+                    }
+                    if !self.stop_owned_child(&desired.id)? {
+                        return Err(WorkloadError::Lost);
+                    }
+                }
                 if self.active.contains_key(&desired.id) {
                     let active = self.active.get_mut(&desired.id).unwrap();
                     if active.revision == desired.revision {
@@ -1404,7 +1661,7 @@ impl WorkloadBackend for NativeProcessBackend {
                 self.start(desired, launch_secret)
             }
             DesiredPhase::Stopped => {
-                if self.active.contains_key(&desired.id) {
+                if self.active.contains_key(&desired.id) || self.adopted.contains_key(&desired.id) {
                     if !self.stop_owned_child(&desired.id)? {
                         return Err(WorkloadError::Lost);
                     }
@@ -1867,6 +2124,19 @@ fn process_start_time(pid: u32) -> Result<u64, WorkloadError> {
         .ok_or(WorkloadError::CorruptState)
 }
 
+fn pidfd_is_live(pidfd: &File) -> Result<bool, WorkloadError> {
+    let mut poll = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let result = unsafe { libc::poll(&mut poll, 1, 0) };
+    if result < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(result == 0 && poll.revents == 0)
+}
+
 fn valid_env_key(key: &str) -> bool {
     !key.is_empty()
         && key.bytes().enumerate().all(|(i, byte)| {
@@ -2189,7 +2459,59 @@ exec /bin/sleep "$@" 2>> "$log"
         }
     }
 
+    fn current_process_recovery_fixture() -> RecoveryFixture {
+        let (journal, obsolete_executable, _) = fixture();
+        let _ = fs::remove_file(obsolete_executable);
+        let executable = std::env::current_exe().unwrap();
+        let digest = digest_file(&executable).unwrap();
+        let root = journal.parent().unwrap().join("recovery-cgroup-root");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, contents) in [
+            ("cgroup.controllers", "cpu memory pids"),
+            ("cgroup.kill", ""),
+            ("cgroup.procs", ""),
+            ("cgroup.subtree_control", ""),
+        ] {
+            fs::write(root.join(name), contents).unwrap();
+        }
+        let manager = CgroupManager::open_delegated(&root, unsafe { libc::geteuid() }).unwrap();
+        let leaf = manager
+            .create(
+                &cgroup_leaf("test-sleep"),
+                Limits {
+                    cpu_quota_us: 50_000,
+                    cpu_period_us: 100_000,
+                    memory_max_bytes: 1 << 20,
+                    pids_max: 8,
+                },
+            )
+            .unwrap()
+            .path()
+            .to_path_buf();
+        let pid = std::process::id();
+        fs::write(leaf.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(leaf.join("cgroup.procs"), format!("{pid}\n")).unwrap();
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        RecoveryFixture {
+            journal,
+            executable,
+            digest,
+            root,
+            leaf,
+            child,
+        }
+    }
+
     fn prepare_recovery_journal(fixture: &RecoveryFixture, binding: Option<AdoptionBinding>) {
+        prepare_recovery_journal_for_pid(fixture, binding, fixture.child.id());
+    }
+
+    fn prepare_recovery_journal_for_pid(
+        fixture: &RecoveryFixture,
+        binding: Option<AdoptionBinding>,
+        pid: u32,
+    ) {
         let mut backend = NativeProcessBackend::open(
             &fixture.journal,
             registry(fixture.executable.clone(), fixture.digest.clone()),
@@ -2203,10 +2525,10 @@ exec /bin/sleep "$@" 2>> "$log"
                 revision: 7,
                 artifact_digest: fixture.digest.clone(),
                 state: JournalState::Running,
-                pid: Some(fixture.child.id()),
+                pid: Some(pid),
                 identity: Some(AdoptionIdentity {
                     boot_id: current_boot_id().unwrap(),
-                    pid_start_time: process_start_time(fixture.child.id()).unwrap(),
+                    pid_start_time: process_start_time(pid).unwrap(),
                     workload_uid: unsafe { libc::geteuid() },
                     workload_gid: unsafe { libc::getegid() },
                     cgroup_leaf: cgroup_leaf(id.as_str()),
@@ -2462,11 +2784,322 @@ exec /bin/sleep "$@" 2>> "$log"
             receipt
         );
         assert!(fixture.child.try_wait().unwrap().is_none());
-        drop(reopened);
+
+        let valid_readmission = crate::mesh_local_admission::ResourceLeaseReadmissionProof {
+            binding: launch_binding.clone(),
+            lease: crate::resource_graph_lease::ResourceLease {
+                lease_id: launch_binding.resource_lease_id.clone(),
+                request_id: "request-adopt".into(),
+                owner: "owner-adopt".into(),
+                workload_digest: fixture.digest.clone(),
+                policy_digest: "b".repeat(64),
+                issuer: "issuer-adopt".into(),
+                node_id: "node-adopt".into(),
+                claim: crate::placement_model::ResourceVector {
+                    cpu_millis: 1,
+                    memory_bytes: 1,
+                    process_count: 1,
+                },
+                permitted_operations: ["start".to_owned()].into_iter().collect(),
+                issued_at_ms: 100,
+                expires_at_ms: 1_000,
+                fencing_token: launch_binding.resource_fencing_epoch,
+                phase: crate::resource_graph_lease::LeasePhase::Active,
+            },
+            readmitted_at_ms: 500,
+        };
+        let mut expired_readmission = valid_readmission.clone();
+        expired_readmission.lease.expires_at_ms = 500;
+        assert!(reopened
+            .activate_recovery_adoption(&id, &receipt, &expired_readmission)
+            .is_err());
+        assert!(reopened.held_recovery.contains_key(&id));
+        assert_eq!(reopened.inspect(&id).unwrap().phase, ObservedPhase::Lost);
+
+        let mut wrong_epoch = valid_readmission.clone();
+        wrong_epoch.lease.fencing_token += 1;
+        assert!(reopened
+            .activate_recovery_adoption(&id, &receipt, &wrong_epoch)
+            .is_err());
+        assert!(reopened.held_recovery.contains_key(&id));
+
+        assert!(valid_readmission.lease.expires_at_ms > valid_readmission.readmitted_at_ms);
+        reopened
+            .activate_recovery_adoption(&id, &receipt, &valid_readmission)
+            .unwrap();
+        assert!(!reopened.held_recovery.contains_key(&id));
+        assert!(reopened.adopted.contains_key(&id));
+        assert_eq!(reopened.inspect(&id).unwrap().phase, ObservedPhase::Running);
+        reopened
+            .apply(&desired(&fixture.digest, DesiredPhase::Running, 7))
+            .unwrap();
+        assert_eq!(reopened.adopted.get(&id).unwrap().pid, fixture.child.id());
+        assert_eq!(
+            reopened
+                .commit_recovery_adoption_receipt(&id, &proof)
+                .unwrap(),
+            receipt,
+            "lost acceptance retry must replay the exact durable receipt"
+        );
+        reopened
+            .activate_recovery_adoption(&id, &receipt, &valid_readmission)
+            .unwrap();
+        assert_eq!(reopened.adopted.len(), 1, "retry must keep one owner");
+
         fixture.child.kill().unwrap();
         fixture.child.wait().unwrap();
+        fs::write(fixture.leaf.join("cgroup.events"), "populated 0\n").unwrap();
+        reopened
+            .apply(&desired(&fixture.digest, DesiredPhase::Stopped, 8))
+            .unwrap();
+        assert!(!reopened.adopted.contains_key(&id));
+        assert_eq!(reopened.inspect(&id).unwrap().phase, ObservedPhase::Stopped);
+        drop(reopened);
         fs::remove_dir_all(fixture.root).unwrap();
         fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(feature = "qemu-smoke")]
+    #[test]
+    fn reconnect_listener_retry_after_lost_acceptance_reuses_adopted_owner() {
+        use crate::capability_control_lifecycle::{
+            AuthorizedCapabilityLifecycle, QemuCapabilityWorkerReconnectOwner,
+            VerifiedCapabilityLifecycleContext,
+        };
+        use crate::capability_dispatch::{
+            CapabilityDispatchRecord, CapabilityDispatchStore, QualifiedRef, SdkLeaseScope,
+            SdkLeaseScopeKind, SdkServiceDispatchLease,
+        };
+        use crate::capability_launch::CapabilityLaunchRegistry;
+        use crate::capability_worker_channel::{
+            serve_worker_hello_shared_with_reconnect, NativeProcessWorkerPeerPolicy,
+        };
+        use crate::capability_worker_control::CapabilityWorkerControl;
+        use crate::local_lease_coordinator::LocalLeaseBackend;
+        use crate::mesh_local_admission::{tests as mesh_tests, MeshWorkloadSubmit};
+        use crate::resource_graph_lease::{FenceAcknowledgement, FenceCommand, ResourceLease};
+        use crate::workload::{BackendKind, WorkloadId};
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+
+        let mut fixture = current_process_recovery_fixture();
+        let mesh_fixture = mesh_tests::fixtures();
+        let credential = mesh_tests::workload_credential(&mesh_fixture);
+        let mut trusted = mesh_tests::context(mesh_fixture.identity.clone());
+        trusted.request_id = "reconnect-owner-request".into();
+        trusted.workload_digest = fixture.digest.clone();
+        trusted.ttl_ms = 30_000;
+        let time = mesh_tests::admission_time(mesh_fixture.now, 1_800_000_100_000);
+        let mut service = mesh_tests::build_workload_service(&mesh_fixture, false);
+        #[derive(Default)]
+        struct LeasePreparationBackend;
+        impl LocalLeaseBackend for LeasePreparationBackend {
+            fn start(&mut self, _lease: &ResourceLease) -> Result<(), String> {
+                Err("unexpected start during preparation".into())
+            }
+
+            fn fence_and_drain(
+                &mut self,
+                lease: &ResourceLease,
+                command: &FenceCommand,
+            ) -> Result<Option<FenceAcknowledgement>, String> {
+                Ok(Some(FenceAcknowledgement {
+                    node_id: lease.node_id.clone(),
+                    accepted_token: command.required_token,
+                    outstanding_effects_drained: true,
+                }))
+            }
+        }
+        let prepared_lease = service
+            .prepare(
+                &mut LeasePreparationBackend,
+                &credential,
+                &trusted,
+                MeshWorkloadSubmit {
+                    selected_node_id: "node-local".into(),
+                    request_id: "workload-reconnect-prepare".into(),
+                    expected_store_revision: 0,
+                    workload_id: WorkloadId::parse("test-sleep").unwrap(),
+                    backend: BackendKind::NativeProcess,
+                    artifact_digest: fixture.digest.clone(),
+                },
+                time,
+            )
+            .unwrap();
+        let lease_id = prepared_lease.lease_id.clone();
+        let resource_fencing_epoch = prepared_lease.fencing_token;
+        let dispatch_id = "dispatch-test";
+        let generation = 7;
+        let binding = AdoptionBinding {
+            dispatch_id: dispatch_id.into(),
+            generation,
+            fencing_epoch: resource_fencing_epoch,
+        };
+        let pid = std::process::id();
+        prepare_recovery_journal_for_pid(&fixture, Some(binding), pid);
+        let backend = Arc::new(Mutex::new(reopen_recovery_fixture(&fixture).unwrap()));
+
+        let dispatch_path = mesh_fixture.directory.join("reconnect-owner-dispatch.json");
+        let mut dispatch_store = CapabilityDispatchStore::open(&dispatch_path).unwrap();
+        let sdk_lease = SdkServiceDispatchLease {
+            resource_id: "grid".into(),
+            lease_id: "sdk-grid-lease".into(),
+            scope_kind: SdkLeaseScopeKind::Session,
+            scope: SdkLeaseScope::Qualified(QualifiedRef {
+                mesh: "mesh-test".into(),
+                id: "session-test".into(),
+            }),
+        };
+        dispatch_store
+            .prepare(
+                "dispatch-prepare",
+                CapabilityDispatchRecord {
+                    schema_version: 5,
+                    controller_id: "controller-test".into(),
+                    dispatch_id: dispatch_id.into(),
+                    manifest_digest: "a".repeat(64),
+                    template_id: "grid.read".into(),
+                    principal: QualifiedRef {
+                        mesh: "mesh-test".into(),
+                        id: "principal-test".into(),
+                    },
+                    instance: QualifiedRef {
+                        mesh: "mesh-test".into(),
+                        id: "instance-test".into(),
+                    },
+                    session: QualifiedRef {
+                        mesh: "mesh-test".into(),
+                        id: "session-test".into(),
+                    },
+                    sdk_leases: vec![sdk_lease],
+                    ozma_workload_id: "test-sleep".into(),
+                    ozma_resource_lease_id: lease_id.clone(),
+                    ozma_resource_fencing_epoch: resource_fencing_epoch,
+                },
+            )
+            .unwrap();
+        dispatch_store
+            .record_launch_issued("dispatch-launch", dispatch_id, generation)
+            .unwrap();
+        dispatch_store
+            .record_start_intent(
+                "dispatch-start",
+                dispatch_id,
+                generation,
+                &lease_id,
+                resource_fencing_epoch,
+            )
+            .unwrap();
+        dispatch_store
+            .record_uncertain("dispatch-uncertain", dispatch_id)
+            .unwrap();
+        drop(dispatch_store);
+
+        let control = CapabilityWorkerControl::open(&dispatch_path).unwrap();
+        let owner = QemuCapabilityWorkerReconnectOwner::new(control, service, Arc::clone(&backend));
+        let authorized = AuthorizedCapabilityLifecycle::from_verified_policy(
+            VerifiedCapabilityLifecycleContext {
+                operation:
+                    crate::capability_control_protocol::CapabilityControlOperation::Reconcile,
+                controller_id: "controller-test".into(),
+                dispatch_id: dispatch_id.into(),
+                request_id: "reconnect-current-authority".into(),
+                generation,
+                credential,
+                trusted,
+                time,
+            },
+        )
+        .unwrap();
+        owner.set_current_authority(&authorized).unwrap();
+        let registry = Arc::new(Mutex::new(
+            CapabilityLaunchRegistry::new("/run/ozmad/worker.sock".into()).unwrap(),
+        ));
+        let policy_backend = Arc::clone(&backend);
+        let policy =
+            Arc::new(move || NativeProcessWorkerPeerPolicy::new(Arc::clone(&policy_backend)));
+
+        let send_reconnect = |stream: &mut UnixStream| {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "schema_version": crate::capability_worker_channel::CAPABILITY_WORKER_HANDSHAKE_VERSION,
+                "launch_handle": null,
+                "reconnect_handle": TEST_RECONNECT_HANDLE,
+            }))
+            .unwrap();
+            stream
+                .write_all(&(body.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&body).unwrap();
+        };
+
+        // The first owner call commits receipt and activates the backend, but
+        // the worker has closed its receive side so it cannot see acceptance.
+        let (mut server, mut worker) = UnixStream::pair().unwrap();
+        send_reconnect(&mut worker);
+        worker.shutdown(std::net::Shutdown::Read).unwrap();
+        assert!(serve_worker_hello_shared_with_reconnect(
+            &mut server,
+            Duration::from_secs(1),
+            &registry,
+            &mut policy(),
+            Some(&owner),
+        )
+        .is_err());
+        assert_eq!(registry.lock().unwrap().active_sessions(), 0);
+        assert_eq!(backend.lock().unwrap().adopted.len(), 1);
+        let receipt = backend
+            .lock()
+            .unwrap()
+            .records
+            .get(&WorkloadId::parse("test-sleep").unwrap())
+            .unwrap()
+            .identity
+            .as_ref()
+            .unwrap()
+            .adoption_receipt
+            .as_ref()
+            .unwrap()
+            .receipt_digest
+            .clone();
+
+        // The exact retry resolves the now-adopted pidfd owner, replays its
+        // receipt, and returns one fresh session without a second process.
+        let (mut server, mut worker) = UnixStream::pair().unwrap();
+        send_reconnect(&mut worker);
+        let session = serve_worker_hello_shared_with_reconnect(
+            &mut server,
+            Duration::from_secs(1),
+            &registry,
+            &mut policy(),
+            Some(&owner),
+        )
+        .unwrap();
+        assert_eq!(session.binding().dispatch_id, dispatch_id);
+        assert_eq!(registry.lock().unwrap().active_sessions(), 1);
+        let backend = backend.lock().unwrap();
+        assert_eq!(backend.adopted.len(), 1);
+        assert_eq!(
+            backend.records[&WorkloadId::parse("test-sleep").unwrap()]
+                .identity
+                .as_ref()
+                .unwrap()
+                .adoption_receipt
+                .as_ref()
+                .unwrap()
+                .receipt_digest,
+            receipt
+        );
+        drop(backend);
+        registry.lock().unwrap().close_session(&session);
+        drop(owner);
+        drop(registry);
+        drop(policy);
+        fs::remove_dir_all(fixture.root).unwrap();
+        fixture.child.kill().unwrap();
+        fixture.child.wait().unwrap();
+        fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
+        fs::remove_dir_all(mesh_fixture.directory).unwrap();
     }
 
     #[test]
