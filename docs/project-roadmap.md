@@ -6637,3 +6637,15 @@ receipt groundwork. Worker reconnect/retry after listener restart, restoration
 of a live authenticated session, active backend ownership and stop semantics
 for an adopted PID, and current resource-lease readmission are not composed.
 No actual Ozmad restart adoption or joined P2 pass is claimed.
+
+### 2C.6 failed SQLite sidecar acquisition rollback candidate (2026-12-16)
+
+Commit `000e46f` changes the Windows SQLite lease acquisition rollback to mark
+for deletion only WAL/SHM files created by that acquisition, using the retained
+open handle with delete access. It never removes a sidecar by pathname. The
+failure-after-WAL-before-SHM regression passes 1/1 under Wine, and the Windows
+GNU test harness compiles. The prior preservation regression for a populated,
+pre-existing WAL remains in place, but Wine now denies in its earlier database
+path snapshot step before reaching that injected branch. Hosted native Windows
+validation is running in workflow `49800461322`; this candidate does not close
+the SQLite sidecar or full 2C gate. Qualification remains `none`.
