@@ -168,10 +168,41 @@ jobs:
         shell: pwsh
         run: |
           $since = (Get-Date).AddMinutes(-30)
-          $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7000,7009,7011,7023,7024,7031,7034,7036; StartTime = $since } -ErrorAction SilentlyContinue |
-            Where-Object { $_.Message -match 'OzmaScm' } |
-            Select-Object TimeCreated, Id, LevelDisplayName, ProviderName, Message)
-          $eventJson = if ($events.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $events -Depth 4 }
+          $reportPath = "${{ runner.temp }}/ozmaos-windows-service-scm.json"
+          $serviceKey = $null
+          $serviceDisplayName = $null
+          if (Test-Path $reportPath) {
+            try {
+              $serviceKey = [string](Get-Content -Raw -Path $reportPath | ConvertFrom-Json).service_name
+              if ($serviceKey -match '^OzmaScm(.+)$') {
+                $serviceDisplayName = "Ozma SCM Harness $($Matches[1])"
+              }
+            } catch {
+              Write-Warning "Could not read the SCM service identity from the report: $_"
+            }
+          }
+          $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7000,7009,7011,7023,7024,7031,7032,7034,7035,7036; StartTime = $since } -ErrorAction SilentlyContinue |
+            Where-Object {
+              $message = [string]$_.Message
+              ($serviceKey -and $message -match [regex]::Escape($serviceKey)) -or
+                ($serviceDisplayName -and $message -match [regex]::Escape($serviceDisplayName))
+            } |
+            ForEach-Object {
+              [pscustomobject]@{
+                TimeCreated = $_.TimeCreated
+                Id = $_.Id
+                LevelDisplayName = $_.LevelDisplayName
+                ProviderName = $_.ProviderName
+                ServiceKey = $serviceKey
+                ServiceDisplayName = $serviceDisplayName
+                Message = $_.Message
+              }
+            })
+          $eventJson = ConvertTo-Json -InputObject @{
+            service_key = $serviceKey
+            service_display_name = $serviceDisplayName
+            events = $events
+          } -Depth 6
           Set-Content -Encoding utf8 -Path "${{ runner.temp }}/ozmaos-windows-scm-events.json" -Value $eventJson
       - name: Probe private WindowStation/Desktop cleanup (diagnostic)
         if: ${{ always() && matrix.os == 'windows-latest' && github.event_name == 'workflow_dispatch' && inputs.run_private_window_objects_diagnostic }}
