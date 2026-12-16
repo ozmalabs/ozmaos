@@ -6239,3 +6239,21 @@ log SHA-256 `a41ad5d7cb69ca50ad4fc6dc29aaf6d64123a43cc62cf26f0768eedf350730fe`.
 Report validation passed with `qualification=none`. Actual Ozmad process restart
 adoption remains unsupported; the run confirms reconciliation reports this
 without replacement, then exercises signed revoke, fence/drain and cleanup.
+
+### O1 development owner authorization ordering (2026-12-16)
+
+The serialized owner authorization path now has a focused development
+composition check that runs the real `TrustedCapabilityControlAuthorizer`
+before `O1EndpointReceiptHandler` and the effect handler. Its negative matrix
+covers unbound kernel peer, unknown dispatch, wrong provider selector, forged
+O1 token, and recovery-held Start. Every case is denied with zero receipt
+records and zero effect calls; the matching authorized request creates one
+receipt and invokes one effect. This protects the authorization-before-receipt
+ordering used by the owner loop.
+
+This is an in-process development check, not an installed authorized endpoint.
+Production `main` continues to compose deny-all O1 authorization and effects.
+No trusted production issuer/bootstrap, time/revision/revocation source,
+concrete lifecycle context resolver, artifact verification, worker adoption,
+or joined P2 production lifecycle is established. Qualification remains
+`none`.
