@@ -2428,3 +2428,23 @@ Server 2025 Datacenter build 26100. The SCM report SHA-256 is
 timeout did not reproduce with PID-tagged diagnostics enabled. Keep the full 2C
 provider/edition matrix open; these are development results, and the kernel/2K
 artifacts remain provisional.
+
+### Host active-workload admission cap (2026-12-17)
+
+Candidate `fdcd888` adds a strict service-configured, host-owned
+`max_active_workloads` limit (1–4096; library registries default to 64). Apps
+cannot select this ceiling. Admission counts pending Starts and keeps a slot
+occupied while a Stop is pending against a still-Running durable record. The
+SCM fixture exercises full-cap `ResourceExhausted` with unchanged journal and
+launch state, concurrent Starts with one admitted effect, a racing Stop that
+does not free capacity before commit, and successful readmission after Stop.
+Focused unit selectors verify pending Start/Stop accounting and reject
+resubmission of an existing stopped workload ID.
+
+Local evidence passed: `scripts/preflight.sh`, Windows GNU cargo test-target
+compilation, the service-config bounds selector under Wine, both focused
+workload-cap selectors under Wine, `cargo fmt --check`, `git diff --check`,
+and validator Python compilation. One existing Wine launch lifecycle selector
+failed during process setup with `Unavailable`; Wine launch execution is not
+claimed. Native SCM hosted proof of the new cap fixture remains pending. Keep
+2C `in_progress` and qualification `none`.
