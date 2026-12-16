@@ -5856,6 +5856,27 @@ fixture SHA-256 remains
 Qualification remains `none`; the run still uses synthetic authority and
 does not establish production O1 or joined controller P2.
 
+### Restart adoption implementation prerequisites (2026-12-16)
+
+The current fail-closed recovery behavior must remain until all adoption proofs
+exist. `NativeProcessBackend` holds direct-child ownership and authenticated
+worker sessions in volatile memory; after Supervisor restart it cannot prove
+that a PID still belongs to this dispatch and will not signal an unknown
+process. The durable dispatch record can identify the expected workload,
+generation, SDK leases, resource lease and fence, but those claims alone do
+not establish continued process ownership.
+
+An adoption implementation must compose: (1) backend evidence that identifies
+the exact surviving worker and excludes another live owner; (2) current
+resource-lease readmission tied to dispatch, workload, generation and fencing
+epoch; (3) worker reconnect that reauthenticates the same launch binding
+without persisting or reusing the one-shot launch secret; (4) a durable
+adoption receipt that clears `recovery_required` only after those checks; and
+(5) serialized owner transfer so old and new supervisors cannot both control
+the worker. Existing restart and P2 recovery/revoke/cleanup selectors pass,
+but exercise the safe fence path, not adoption. Until this chain exists,
+Reconcile must not adopt or replace the worker; it may only hold or fence it.
+
 ### O1 trusted dispatch authorization composition (2026-12-16)
 
 Added `capability_control_authority.rs` as the owner-loop authorization
