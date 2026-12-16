@@ -6561,3 +6561,20 @@ host containment: worker tree containment is unsupported, stop is best-effort,
 and identity/provider authority is synthetic. Provider-effect grants,
 production endpoint composition, and same-owner adoption after an actual
 Ozmad restart remain open; joined P2 stays open.
+
+The 2026-12-16 cross-process native O1 endpoint integration audit is retained at
+[`docs/evidence/o1-native-endpoint-2026-12-16/endpoint-audit.json`](evidence/o1-native-endpoint-2026-12-16/endpoint-audit.json).
+Controller candidate `18e8139c7` exercised the adapter against the built native
+development endpoint. Audit SHA-256 is
+`f1937e61dbc7c7d44892605127c34ffad85a1fe685a62691a875b6a872f64383`; endpoint
+artifact SHA-256 is
+`6e1bd3808e61f6c1dc118115151acb179d6ce9548a4a89b57a0affad63f6172d`. It records
+nine executed receipts, one replay, one dropped Prepare reply, one committed
+Start, one launch delivery, authenticated readiness, at most one live owner,
+one fence and zero owners after cleanup. The endpoint remains uncontained
+development evidence with synthetic authority. Production issuer/policy,
+authenticated readiness resolver, process containment and actual Ozmad restart
+adoption remain open; joined P2 requires fresh reconnect proof and a durable
+adoption receipt across an actual Ozmad restart. The unpublished wire and journal
+contracts may evolve without legacy compatibility; SDK pins `549db9b` and
+`cb78be1` remain historical evidence only.

@@ -1,0 +1,24 @@
+{
+  "artifact_digest": "6e1bd3808e61f6c1dc118115151acb179d6ce9548a4a89b57a0affad63f6172d",
+  "committed_start_effects": 1,
+  "dropped_prepare_replies": 1,
+  "fence_effects": 1,
+  "latest_operation": "stop",
+  "latest_request_id": "o1-63150422d5d00865141035532c4d1ff72efe78af51b9449b1e8d230ec9638160",
+  "launch_deliveries": 1,
+  "limitations": [
+    "synthetic membership, controller grant and provider authority",
+    "native process uses best-effort process-group stop; containment unsupported",
+    "worker readiness is development-authenticated, production resolver absent",
+    "same-owner process restart adoption remains fail-closed",
+    "A4 provider-effect grants are outside this fixture"
+  ],
+  "live_owner_count": 0,
+  "max_live_owners": 1,
+  "mode": "qemu-smoke-native-worker-host-uncontained",
+  "receipt_executed": 9,
+  "receipt_replayed": 1,
+  "version": 1,
+  "worker_pid": 2223182,
+  "worker_ready": true
+}
