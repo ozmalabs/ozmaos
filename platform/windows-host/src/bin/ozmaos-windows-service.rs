@@ -525,14 +525,22 @@ mod windows_main {
                 .stores
                 .workload_database
                 .with_extension("startup-trace");
+            let result_trace_path = trace_path.clone();
             let observer = move |event: &str| write_startup_stage(&trace_path, event);
-            service_control::run_service_with_observer(
+            let service_result = service_control::run_service_with_observer(
                 &name,
                 RunningRuntime::new(config),
                 timeouts,
                 observer,
-            )
-            .map_err(|error| error.to_string())
+            );
+            let process_exit_code = if service_result.is_ok() { 0 } else { 1 };
+            write_startup_stage(
+                &result_trace_path,
+                &format!(
+                    "service-main:dispatcher-return:result={service_result:?}:process_exit_code={process_exit_code}"
+                ),
+            );
+            service_result.map_err(|error| error.to_string())
         })();
         if let Err(error) = result {
             eprintln!("Windows service failed: {error}");
