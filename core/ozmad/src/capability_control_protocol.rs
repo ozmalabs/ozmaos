@@ -491,6 +491,42 @@ where
     A: CapabilityControlAuthorizer,
     H: CapabilityControlHandler<A::Context>,
 {
+    serve_one_with_timeout_inner(stream, timeout, authorizer, handler, |_, _| false)
+}
+
+/// QEMU/test-only transport hook for simulating a lost O1 response after the
+/// authorized handler has durably recorded its receipt. Returning `true`
+/// drops the accepted stream without writing a response; the caller can then
+/// retry the exact request and verify receipt replay.
+#[cfg(all(feature = "qemu-smoke", any(target_os = "linux", target_os = "macos")))]
+pub fn serve_one_with_timeout_and_reply_filter<A, H, F>(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    authorizer: &mut A,
+    handler: &mut H,
+    drop_response: F,
+) -> io::Result<()>
+where
+    A: CapabilityControlAuthorizer,
+    H: CapabilityControlHandler<A::Context>,
+    F: FnMut(&CapabilityControlRequest, &Result<StrictJson, BrokerFault>) -> bool,
+{
+    serve_one_with_timeout_inner(stream, timeout, authorizer, handler, drop_response)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn serve_one_with_timeout_inner<A, H, F>(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    authorizer: &mut A,
+    handler: &mut H,
+    mut drop_response: F,
+) -> io::Result<()>
+where
+    A: CapabilityControlAuthorizer,
+    H: CapabilityControlHandler<A::Context>,
+    F: FnMut(&CapabilityControlRequest, &Result<StrictJson, BrokerFault>) -> bool,
+{
     let deadline = Instant::now()
         .checked_add(timeout)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "timeout is too large"))?;
@@ -514,6 +550,9 @@ where
         },
         Err(fault) => Err(fault),
     };
+    if drop_response(&request, &result) {
+        return Ok(());
+    }
     let response = CapabilityControlResponse {
         schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
         request_id,

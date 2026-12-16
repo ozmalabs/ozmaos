@@ -159,6 +159,48 @@ impl BrokerListener {
         Ok(())
     }
 
+    /// QEMU/test-only O1 listener that can drop selected responses after the
+    /// handler returns. Use it only with a durable receipt handler to exercise
+    /// exact retry after a lost reply; production listeners use the ordinary
+    /// response path.
+    #[cfg(feature = "qemu-smoke")]
+    pub fn run_capability_control_with_reply_filter<A, H, F>(
+        &self,
+        shutdown: &AtomicBool,
+        authorizer: &mut A,
+        handler: &mut H,
+        mut drop_response: F,
+    ) -> io::Result<()>
+    where
+        A: crate::capability_control_protocol::CapabilityControlAuthorizer,
+        H: crate::capability_control_protocol::CapabilityControlHandler<A::Context>,
+        F: FnMut(
+            &crate::capability_control_protocol::CapabilityControlRequest,
+            &Result<crate::broker::StrictJson, crate::broker::BrokerFault>,
+        ) -> bool,
+    {
+        while !shutdown.load(Ordering::Acquire) {
+            match self.listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ =
+                        crate::capability_control_protocol::serve_one_with_timeout_and_reply_filter(
+                            &mut stream,
+                            self.client_timeout,
+                            authorizer,
+                            handler,
+                            &mut drop_response,
+                        );
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(ACCEPT_POLL_INTERVAL);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Transport-only O1 listener. It captures kernel peer credentials and
     /// forwards a complete request to the runtime-owner queue; no authorization
     /// or lifecycle handler runs on this listener thread. The owner must poll

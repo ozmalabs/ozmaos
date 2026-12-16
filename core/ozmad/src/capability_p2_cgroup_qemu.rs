@@ -67,6 +67,10 @@ const STOP_SCOPE: &str = "mesh.lease.stop";
 const UID_START: u32 = 50_000;
 const UID_END: u32 = 50_100;
 
+#[cfg(feature = "qemu-smoke")]
+#[path = "capability_p2_cgroup_qemu/dev_endpoint.rs"]
+pub mod dev_endpoint;
+
 #[derive(Default)]
 struct Anchor(BTreeMap<[u8; 32], (u64, [u8; 32])>);
 
@@ -177,12 +181,13 @@ fn create_authority(directory: PathBuf) -> TestAuthority {
 }
 
 fn workload_service(authority: &TestAuthority, revoked: bool) -> MeshWorkloadService<'static> {
+    let owner_uid = unsafe { libc::geteuid() };
     let revocation_verifier =
         PinnedRevocationVerifier::new(authority.revocation_key.verifying_key().to_bytes())
             .expect("valid test revocation key");
     let mut revocations = crate::enrollment_revocation_journal::RevocationJournal::open(
         authority.directory.join("revocations.json"),
-        0,
+        owner_uid,
         &revocation_verifier,
     )
     .expect("open revocation journal");
@@ -218,8 +223,14 @@ fn workload_service(authority: &TestAuthority, revoked: bool) -> MeshWorkloadSer
             )
             .expect("seed empty revocation state");
     }
+    let mut revocation_anchor = Anchor::default();
+    crate::enrollment_revocation_anchor::anchor_current_revocation_head(
+        &revocations,
+        &mut revocation_anchor,
+    )
+    .expect("anchor current revocation head");
     let mut graph =
-        DurableResourceGraphLeaseModel::open(authority.directory.join("leases.json"), 0, 8)
+        DurableResourceGraphLeaseModel::open(authority.directory.join("leases.json"), owner_uid, 8)
             .expect("open resource graph");
     graph
         .observe_node(ResourceBudgetObservation {
@@ -250,7 +261,7 @@ fn workload_service(authority: &TestAuthority, revoked: bool) -> MeshWorkloadSer
         membership,
         revocations,
         LocalLeaseCoordinator::new(graph),
-        Anchor::default(),
+        revocation_anchor,
     );
     let workloads =
         crate::workload::LocalWorkloadStore::open(authority.directory.join("workloads.json"))

@@ -6131,3 +6131,33 @@ The end-to-end Unix-stream test submits schema-v3 O1 through the socket and
 queue and receives the owner's deny response. The focused test passes, as do
 the full serialized Ozmad library suite (723/723), warnings-denied Clippy and
 preflight.
+
+### Cross-process development O1 endpoint and P2 adapter slice (2026-12-16)
+
+Added the `qemu-smoke`-only `o1-p2-dev-endpoint` binary. It listens on a
+caller-selected Unix socket, captures kernel peer credentials, checks the
+expected UID/GID plus a synthetic `ozc1_` grant/provider and exact dispatch,
+then composes the existing lifecycle handler with the durable O1 receipt
+journal. Production `/run/ozma/capability-control.sock` remains deny-all. The
+development endpoint is a separate fixture authority, not a production
+authorization path.
+
+The opt-in controller adapter run passed Prepare loss/replay across controller
+backend reopen, Start/Observe, Reconcile, signed Revoke while the owner was
+live, Cancel, Observe, Stop and final Observe across the real cross-process
+socket. The final audit recorded nine executed receipts, one replay, one
+dropped Prepare reply, one launch delivery, one committed start effect, one
+fence and zero live owners at cleanup. Controller package tests,
+warnings-denied Clippy, formatting and diff checks passed. This is local,
+opt-in development evidence. The controller candidate retains
+`/applications/data/projects/ozma-wt/controller-o1-backend/ozma-capability-workload/evidence/o1-p2-dev-endpoint-audit.json`
+(SHA-256 `0a493919d37aeea03f9e11aeec97c75c032ea7463cb60e7b729002bfb4202726`).
+
+The endpoint models a logical owner and does not spawn a worker. It binds the
+synthetic `b*64` artifact digest without loading or verifying an artifact, so
+artifact verification is reported `observed_only`; process containment and
+worker readiness are unsupported. Same-owner adoption after endpoint restart
+remains unsupported, and A4 provider-effect grants are outside the fixture.
+This greenfield endpoint accepts only the canonical schema-v3 request shape;
+it has no legacy wire reader. Joined P2 remains open and production endpoint
+support is not established.

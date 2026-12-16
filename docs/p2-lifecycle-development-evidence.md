@@ -351,3 +351,30 @@ does the native process authenticated P2 fixture. This is a local in-process
 development boundary; registry epoch history is volatile and does not claim
 restart adoption. The worker still receives no controller authority, and the
 production O1 listener remains uninstalled.
+
+### Cross-process controller adapter slice (2026-12-16)
+
+A separate `qemu-smoke` binary, `o1-p2-dev-endpoint`, serves schema-v3 O1
+requests over a Unix socket. It composes the fixture authorizer, lifecycle
+handler, and durable outer receipt journal. The opt-in controller integration
+launched this process, waited for `OZMA_O1_DEV_READY <socket>`, then passed
+Prepare loss/replay across controller backend reopen, Start/Observe, Reconcile,
+signed Revoke while the owner was live, Cancel, Observe, Stop and final Observe
+through the real cross-process socket.
+
+The final endpoint audit recorded nine executed outer receipts, one replayed
+receipt, one dropped Prepare reply, one launch-secret delivery, one committed
+start effect, one fence, and zero live owners at cleanup. Controller package
+tests, warnings-denied Clippy, formatting and diff checks passed. This is
+local, opt-in development evidence. The controller candidate retains the
+audit at
+`/applications/data/projects/ozma-wt/controller-o1-backend/ozma-capability-workload/evidence/o1-p2-dev-endpoint-audit.json`,
+SHA-256 `0a493919d37aeea03f9e11aeec97c75c032ea7463cb60e7b729002bfb4202726`.
+
+The endpoint models a single logical owner and does not spawn a worker. Its
+synthetic `b*64` artifact digest is bound in trusted fixture state but is not
+loaded or verified; artifact verification is reported `observed_only`.
+Containment and worker readiness are unsupported, same-owner endpoint restart
+adoption is unsupported, and A4 provider-effect grants are outside this
+fixture. The synthetic O1 token/provider and membership authority do not
+establish production authorization. Joined P2 remains open.

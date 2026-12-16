@@ -82,6 +82,11 @@ name = "qemu-supervisor-vm-workload-smoke"
 path = "src/bin/qemu-supervisor-vm-workload-smoke.rs"
 required-features = ["qemu-smoke"]
 
+[[bin]]
+name = "o1-p2-dev-endpoint"
+path = "src/bin/o1-p2-dev-endpoint.rs"
+required-features = ["qemu-smoke"]
+
 [dependencies]
 ozmaos-session-contracts = { path = "../../contracts/session" }
 ozmaos-broker-contracts = { path = "../../contracts/broker" }

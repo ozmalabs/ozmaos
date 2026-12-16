@@ -840,6 +840,19 @@ impl MeshWorkloadService<'_> {
         &self.workloads
     }
 
+    /// QEMU-smoke fixture hook for accepting an explicitly signed synthetic
+    /// revocation snapshot into this service's already-open journal.
+    #[cfg(feature = "qemu-smoke")]
+    pub fn accept_fixture_revocation_snapshot(
+        &mut self,
+        verifier: &PinnedRevocationVerifier,
+        snapshot: &SignedRevocationSnapshot,
+        now: SystemTime,
+    ) -> Result<VerifiedRevocationSnapshot, MeshLocalAdmissionError> {
+        self.admission
+            .accept_revocation_snapshot(verifier, snapshot, now)
+    }
+
     pub fn held_capacity(&self, node_id: &str) -> Option<ResourceVector> {
         self.admission.held_capacity(node_id)
     }
