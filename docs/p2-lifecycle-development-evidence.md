@@ -584,13 +584,14 @@ acceptance reply is deliberately lost; an exact retry establishes a session
 with the same PID and the same durable adoption receipt. The worker start log
 contains exactly one process launch.
 
-The focused test passed 1/1 in 19.40 seconds, formatting and diff checks
+After rebasing onto current main, the focused test passed 1/1 in 19.14 seconds,
+formatting and diff checks
 passed, warnings-denied qemu-smoke Clippy passed, and the preceding in-process
 lost-acceptance retry selector passed 1/1. The emitted result recorded
-Supervisor helper PIDs `99574` and `100041`, retained worker PID `99567`,
+Supervisor helper PIDs `119181` and `119927`, retained worker PID `119155`,
 `dispatch_reopened=true`, `resource_lease_reopened=true`, `launch_count=1`,
 and receipt digest
-`b281a47bedb9e135985715b6e357d99ba9d919482a683585aee3ee772615aaf0`.
+`147e83e3a7fe624423a027e6d5e93e63ef5718dac4325cfbd9b445de2a16fdb6`.
 
 This proves the development backend and reconnect owner can transfer the
 same retained process across two fresh helper processes using the same durable
