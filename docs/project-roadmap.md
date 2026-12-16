@@ -6698,3 +6698,24 @@ suite itself retains the normal short, sticky `/tmp` ancestry required by its
 Unix socket and trusted-path checks. Focused `qemu-smoke` reconnect proof and
 receipt selectors also passed. These remain unit/selector evidence and do not
 establish actual restart adoption or joined P2.
+
+### 1B settings continuity policy path validation (2026-12-17)
+
+`load_settings_continuity_policy` now checks the full absolute path before
+reading the authority-controlled opt-in. It rejects traversal, symlink
+ancestors, and group/world-writable ancestors without sticky protection; the
+immediate parent must remain owned by the configured authority and not
+group/world writable. Sticky shared ancestors such as `/tmp` remain valid for
+the local test fixtures. Focused policy tests pass 6/6, including new
+intermediate-symlink and writable-ancestor denials. This protects the local
+decision to authorize receipt continuity; it does not establish production
+host identity or storage qualification.
+
+The current six-boot QEMU evidence remains development-only: one ext4 state
+disk is reused across fresh Supervisors and brokers; same-instance replay
+recovers the original receipt/value, while different-instance and disabled
+continuity return `outcome_uncertain`. Current report:
+`/tmp/ozmaos-run-497943-stop-evidence/ozmaos-3b-joined-settings-fallback-development-evidence/3b-joined-settings-report.json`,
+SHA-256 `81e13adfd5d66a842ba61945a4fc2476d768a22513d458b1e963808a3854d598`;
+it validates with the current 3B report validator. Power-loss durability,
+production app/host authority, and qualified storage remain open.
