@@ -7109,3 +7109,36 @@ external key provenance and a current revocation feed remain open. The next
 safe step is to provide those authority inputs and a single O1 owner that
 shares the runtime's existing workload and dispatch authorities. Until then
 O1 effects and joined P2 remain blocked and deny-by-default.
+
+### O1 local capacity observation audit (2026-12-17)
+
+The hard-capacity source and native backend use the same cgroup-v2 root:
+`CgroupV2ResourceObserver` applies and reads back `/sys/fs/cgroup/ozma-workloads`,
+and `NativeProcessBackend` opens its `CgroupManager` at that exact path. It can
+produce finite Hard CPU, memory, and process ceilings after validating all
+three controllers. These readings are parent limits, not current free headroom;
+the graph can subtract only reservations that it owns. The same cgroup also
+hosts ordinary app and system workloads that do not have `ResourceGraphLease`
+records, so a separate O1 graph would overstate capacity and could double-book
+the enforced boundary. Do not import `admission-v1.json` reservations as mesh
+leases.
+
+Main calls `load_runtime_admission` once at listener startup and supplies
+`observed_at_ms = 0`; there is no refresh path. Although
+`MeshLocalAdmission::ingest_resource_observation` already verifies
+`mesh.resource.publish`, current membership/revocation, signature, freshness,
+and commits sequence plus capacity through its `LocalLeaseCoordinator`, main
+opens neither that graph nor coordinator. The root-pinned loader also drops the
+`NodeIdentityStore` after verification, so it does not retain the signer for
+capacity observations.
+
+Before wiring this seam, one workload boundary needs a single reservation
+owner for both ordinary app work and O1 mesh work, plus a current hard-capacity
+refresh. The observation path also has a clock-domain mismatch: signed
+observations store wall-clock milliseconds in `ResourceBudgetObservation`,
+while `RootPinnedMeshWorkloadPolicy` sends process-local `Instant` milliseconds
+to graph freshness/lease operations. That timestamp becomes future relative to
+the graph clock and resets across Supervisor restart. Keep observation
+ingestion blocked until capacity accounting and observation/lease clocks share
+one explicit owner and time model. No signed observation or resource graph
+owner was added by this audit; O1 effects remain disabled.
