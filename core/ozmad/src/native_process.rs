@@ -1816,6 +1816,11 @@ exec /bin/sleep "$@" 2>> "$log"
             generation: 1,
             workload_id: workload_id.as_str().into(),
             sdk_lease_id: "sdk-lease-e2e".into(),
+            sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+            sdk_lease_scope: crate::capability_dispatch::QualifiedRef {
+                mesh: "mesh-e2e".into(),
+                id: "session-e2e".into(),
+            },
             resource_lease_id: "resource-lease-e2e".into(),
             resource_fencing_epoch: 3,
         };

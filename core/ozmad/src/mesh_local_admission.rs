@@ -1713,6 +1713,48 @@ mod tests {
 
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+    fn fixture_sdk_lease(
+        fixture: &serde_json::Value,
+    ) -> crate::capability_dispatch::SdkServiceDispatchLease {
+        use crate::capability_dispatch::{
+            QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease,
+        };
+        let lease = &fixture["identity"]["serviceDispatchLease"];
+        SdkServiceDispatchLease {
+            lease_id: lease["leaseId"].as_str().unwrap().to_owned(),
+            scope_kind: match lease["scopeKind"].as_str().unwrap() {
+                "principal" => SdkLeaseScopeKind::Principal,
+                "session" => SdkLeaseScopeKind::Session,
+                "instance" => SdkLeaseScopeKind::Instance,
+                value => panic!("unknown fixture SDK lease scope kind {value}"),
+            },
+            scope: serde_json::from_value::<QualifiedRef>(lease["scope"].clone()).unwrap(),
+        }
+    }
+
+    fn readiness_for(
+        dispatch_id: String,
+        workload_id: String,
+        desired_revision: u64,
+        generation: u64,
+        sdk_lease: &crate::capability_dispatch::SdkServiceDispatchLease,
+        resource_lease_id: String,
+        resource_fencing_epoch: u64,
+    ) -> ReadinessEvidence {
+        ReadinessEvidence {
+            dispatch_id,
+            workload_id,
+            desired_revision,
+            generation,
+            sdk_lease_id: sdk_lease.lease_id.clone(),
+            sdk_lease_scope_kind: sdk_lease.scope_kind,
+            sdk_lease_scope: sdk_lease.scope.clone(),
+            ozma_resource_lease_id: resource_lease_id,
+            ozma_resource_fencing_epoch: resource_fencing_epoch,
+            outcome: crate::capability_dispatch::ReadinessOutcome::Ready,
+        }
+    }
+
     #[derive(Default)]
     struct TestRevocationAnchor {
         heads: BTreeMap<[u8; 32], (u64, [u8; 32])>,
@@ -2376,6 +2418,10 @@ mod tests {
         expected_generation: u64,
         expected_workload_id: String,
         expected_sdk_lease_id: String,
+        expected_sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind,
+        expected_sdk_lease_scope: crate::capability_dispatch::QualifiedRef,
+        expected_resource_lease_id: String,
+        expected_resource_fencing_epoch: u64,
     }
 
     impl CapabilityWorkerPeerPolicy for P2WorkerPeerPolicy {
@@ -2389,6 +2435,10 @@ mod tests {
                 && binding.generation == self.expected_generation
                 && binding.workload_id == self.expected_workload_id
                 && binding.sdk_lease_id == self.expected_sdk_lease_id
+                && binding.sdk_lease_scope_kind == self.expected_sdk_lease_scope_kind
+                && binding.sdk_lease_scope == self.expected_sdk_lease_scope
+                && binding.resource_lease_id == self.expected_resource_lease_id
+                && binding.resource_fencing_epoch == self.expected_resource_fencing_epoch
         }
     }
 
@@ -2507,10 +2557,25 @@ mod tests {
         let mut stream = UnixStream::connect(socket).unwrap();
         write_p2_worker_frame(
             &mut stream,
-            &serde_json::json!({"schema_version":1,"launch_handle":handle}),
+            &serde_json::json!({"schema_version":capability_worker_channel::CAPABILITY_WORKER_HANDSHAKE_VERSION,"launch_handle":handle}),
         );
-        assert_eq!(read_p2_worker_frame(&mut stream)["accepted"], true);
-        write_p2_worker_frame(&mut stream, &serde_json::to_value(evidence).unwrap());
+        let welcome = read_p2_worker_frame(&mut stream);
+        assert_eq!(welcome["accepted"], true);
+        let mut evidence = serde_json::to_value(evidence).unwrap();
+        for key in [
+            "dispatch_id",
+            "workload_id",
+            "generation",
+            "sdk_lease_id",
+            "sdk_lease_scope_kind",
+            "sdk_lease_scope",
+        ] {
+            evidence[key] = welcome["binding"][key].clone();
+        }
+        evidence["ozma_resource_lease_id"] = welcome["binding"]["resource_lease_id"].clone();
+        evidence["ozma_resource_fencing_epoch"] =
+            welcome["binding"]["resource_fencing_epoch"].clone();
+        write_p2_worker_frame(&mut stream, &evidence);
         let mut byte = [0; 1];
         assert_eq!(stream.read(&mut byte).unwrap(), 0, "revoked channel closes");
     }
@@ -2518,8 +2583,7 @@ mod tests {
     #[test]
     fn p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup() {
         use crate::capability_dispatch::{
-            QualifiedRef, ReadinessEvidence, ReadinessOutcome, SdkLeaseScopeKind,
-            SdkServiceDispatchLease,
+            QualifiedRef, ReadinessOutcome, SdkLeaseScopeKind, SdkServiceDispatchLease,
         };
         use crate::capability_launch::CapabilityLaunchRegistry;
         use crate::capability_worker_control::{
@@ -2680,17 +2744,16 @@ mod tests {
         assert_eq!(backend.committed_starts.len(), 0);
         let revision = prepared.workload.desired_revision.unwrap();
         let resource_lease_id = prepared.workload.lease_id.clone();
-        let readiness = ReadinessEvidence {
-            dispatch_id: dispatch_id.clone(),
-            workload_id: workload_id.as_str().to_owned(),
-            desired_revision: revision,
+        let sdk_lease = fixture_sdk_lease(&fixture);
+        let readiness = readiness_for(
+            dispatch_id.clone(),
+            workload_id.as_str().to_owned(),
+            revision,
             generation,
-            sdk_lease_id: fixture["identity"]["serviceDispatchLease"]["leaseId"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
-            outcome: ReadinessOutcome::Ready,
-        };
+            &sdk_lease,
+            resource_lease_id.clone(),
+            prepared.workload.fencing_token,
+        );
         backend.worker_env = vec![(
             "P2_WORKER_READINESS".into(),
             serde_json::to_string(&readiness).unwrap(),
@@ -2715,6 +2778,10 @@ mod tests {
         let worker_policy_generation = generation;
         let worker_policy_workload = workload_id.as_str().to_owned();
         let worker_policy_sdk_lease = readiness.sdk_lease_id.clone();
+        let worker_policy_sdk_scope_kind = readiness.sdk_lease_scope_kind;
+        let worker_policy_sdk_scope = readiness.sdk_lease_scope.clone();
+        let worker_policy_resource_lease = readiness.ozma_resource_lease_id.clone();
+        let worker_policy_resource_epoch = readiness.ozma_resource_fencing_epoch;
         let worker_server = std::thread::spawn(move || {
             listener.run_capability_workers(
                 worker_server_shutdown,
@@ -2725,6 +2792,10 @@ mod tests {
                     expected_generation: worker_policy_generation,
                     expected_workload_id: worker_policy_workload.clone(),
                     expected_sdk_lease_id: worker_policy_sdk_lease.clone(),
+                    expected_sdk_lease_scope_kind: worker_policy_sdk_scope_kind,
+                    expected_sdk_lease_scope: worker_policy_sdk_scope.clone(),
+                    expected_resource_lease_id: worker_policy_resource_lease.clone(),
+                    expected_resource_fencing_epoch: worker_policy_resource_epoch,
                 }),
                 worker_handler,
                 Duration::from_secs(2),
@@ -2891,17 +2962,15 @@ mod tests {
         assert!(matches!(
             control.record_readiness(
                 "p2-stale-readiness-after-revoke",
-                ReadinessEvidence {
-                    dispatch_id: dispatch_id.clone(),
-                    workload_id: workload_id.as_str().to_owned(),
-                    desired_revision: revision,
+                readiness_for(
+                    dispatch_id.clone(),
+                    workload_id.as_str().to_owned(),
+                    revision,
                     generation,
-                    sdk_lease_id: fixture["identity"]["serviceDispatchLease"]["leaseId"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned(),
-                    outcome: ReadinessOutcome::Ready,
-                },
+                    &sdk_lease,
+                    resource_lease_id.clone(),
+                    prepared.workload.fencing_token,
+                ),
             ),
             Err(
                 crate::capability_worker_control::CapabilityWorkerControlError::Dispatch(
@@ -3038,15 +3107,17 @@ mod tests {
             .unwrap();
         // A new LocalWorkloadStore has revision zero; this shared fixture's
         // first prepare commits desired revision one.
-        let readiness = ReadinessEvidence {
+        let sdk_lease = fixture_sdk_lease(&fixture);
+        let readiness_template = ReadinessEvidence {
             dispatch_id: dispatch_id.clone(),
             workload_id: workload_id.as_str().to_owned(),
             desired_revision: 1,
             generation,
-            sdk_lease_id: fixture["identity"]["serviceDispatchLease"]["leaseId"]
-                .as_str()
-                .unwrap()
-                .to_owned(),
+            sdk_lease_id: sdk_lease.lease_id.clone(),
+            sdk_lease_scope_kind: sdk_lease.scope_kind,
+            sdk_lease_scope: sdk_lease.scope.clone(),
+            ozma_resource_lease_id: "pending-resource-lease".into(),
+            ozma_resource_fencing_epoch: 1,
             outcome: ReadinessOutcome::Ready,
         };
         let mut artifacts = ArtifactRegistry::new(unsafe { libc::geteuid() });
@@ -3061,7 +3132,10 @@ mod tests {
                             .into(),
                         "--nocapture".into(),
                     ],
-                    [("P2_WORKER_READINESS".into(), serde_json::to_string(&readiness).unwrap())]
+                    [(
+                        "P2_WORKER_READINESS".into(),
+                        serde_json::to_string(&readiness_template).unwrap(),
+                    )]
                         .into(),
                 )
                 .unwrap(),
@@ -3142,7 +3216,7 @@ mod tests {
                         )
                         .unwrap(),
                         sdk_lease: SdkServiceDispatchLease {
-                            lease_id: readiness.sdk_lease_id.clone(),
+                            lease_id: sdk_lease.lease_id.clone(),
                             scope_kind: SdkLeaseScopeKind::Session,
                             scope: serde_json::from_value::<QualifiedRef>(
                                 fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
@@ -3163,6 +3237,15 @@ mod tests {
             .unwrap();
         let revision = prepared.workload.desired_revision.unwrap();
         let resource_lease_id = prepared.workload.lease_id.clone();
+        let readiness = readiness_for(
+            dispatch_id.clone(),
+            workload_id.as_str().to_owned(),
+            revision,
+            generation,
+            &sdk_lease,
+            resource_lease_id.clone(),
+            prepared.workload.fencing_token,
+        );
         assert_eq!(revision, readiness.desired_revision);
         assert!(backend.live_owners.is_empty(), "prepare must not spawn");
         assert_eq!(backend.starts, 0);
@@ -3457,8 +3540,7 @@ mod tests {
     #[test]
     fn capability_control_journals_start_and_fence_before_backend_effects() {
         use crate::capability_dispatch::{
-            QualifiedRef, ReadinessEvidence, ReadinessOutcome, SdkLeaseScopeKind,
-            SdkServiceDispatchLease,
+            QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease,
         };
         use crate::capability_worker_control::{
             CapabilityDispatchIntent, CapabilityPrepareRequest, CapabilityStartRequest,
@@ -3494,6 +3576,14 @@ mod tests {
             fences: 0,
         };
         let submit = workload_submit("node-local");
+        let sdk_lease = SdkServiceDispatchLease {
+            lease_id: "sdk-lease-1".into(),
+            scope_kind: SdkLeaseScopeKind::Session,
+            scope: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "session-1".into(),
+            },
+        };
         let intent = CapabilityDispatchIntent {
             controller_id: "controller-test".into(),
             dispatch_id: "dispatch-1".into(),
@@ -3511,14 +3601,7 @@ mod tests {
                 mesh: "mesh-a".into(),
                 id: "session-1".into(),
             },
-            sdk_lease: SdkServiceDispatchLease {
-                lease_id: "sdk-lease-1".into(),
-                scope_kind: SdkLeaseScopeKind::Session,
-                scope: QualifiedRef {
-                    mesh: "mesh-a".into(),
-                    id: "session-1".into(),
-                },
-            },
+            sdk_lease: sdk_lease.clone(),
         };
         let prepared = control
             .prepare(
@@ -3577,14 +3660,15 @@ mod tests {
         control
             .record_readiness(
                 "ready-1",
-                ReadinessEvidence {
-                    dispatch_id: "dispatch-1".into(),
-                    workload_id: "mesh-workload-1".into(),
-                    desired_revision: revision,
-                    generation: 7,
-                    sdk_lease_id: "sdk-lease-1".into(),
-                    outcome: ReadinessOutcome::Ready,
-                },
+                readiness_for(
+                    "dispatch-1".into(),
+                    "mesh-workload-1".into(),
+                    revision,
+                    7,
+                    &sdk_lease,
+                    prepared.workload.lease_id.clone(),
+                    prepared.workload.fencing_token,
+                ),
             )
             .unwrap();
 
@@ -3615,14 +3699,15 @@ mod tests {
         assert!(matches!(
             control.record_readiness(
                 "stale-ready-after-stop",
-                ReadinessEvidence {
-                    dispatch_id: "dispatch-1".into(),
-                    workload_id: "mesh-workload-1".into(),
-                    desired_revision: revision,
-                    generation: 7,
-                    sdk_lease_id: "sdk-lease-1".into(),
-                    outcome: ReadinessOutcome::Ready,
-                },
+                readiness_for(
+                    "dispatch-1".into(),
+                    "mesh-workload-1".into(),
+                    revision,
+                    7,
+                    &sdk_lease,
+                    prepared.workload.lease_id.clone(),
+                    prepared.workload.fencing_token,
+                ),
             ),
             Err(
                 crate::capability_worker_control::CapabilityWorkerControlError::Dispatch(

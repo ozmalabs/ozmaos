@@ -542,17 +542,30 @@ fn worker_entrypoint_inner() -> io::Result<()> {
     worker_stage("hello_write");
     write_frame(
         &mut stream,
-        &json!({"schema_version":1,"launch_handle":handle}),
+        &json!({"schema_version":crate::capability_worker_channel::CAPABILITY_WORKER_HANDSHAKE_VERSION,"launch_handle":handle}),
     )
     .map_err(|error| stage_error("hello_write", error))?;
     worker_stage("hello_reply_read");
     let response =
         read_frame(&mut stream).map_err(|error| stage_error("hello_reply_read", error))?;
-    if response["accepted"] != true {
+    if response["accepted"] != true || response["binding"].is_null() {
         return Err(invalid("worker hello rejected"));
     }
-    let evidence: serde_json::Value =
+    let mut evidence: serde_json::Value =
         serde_json::from_str(&evidence).map_err(|_| invalid("readiness JSON"))?;
+    let binding = &response["binding"];
+    for key in [
+        "dispatch_id",
+        "workload_id",
+        "generation",
+        "sdk_lease_id",
+        "sdk_lease_scope_kind",
+        "sdk_lease_scope",
+    ] {
+        evidence[key] = binding[key].clone();
+    }
+    evidence["ozma_resource_lease_id"] = binding["resource_lease_id"].clone();
+    evidence["ozma_resource_fencing_epoch"] = binding["resource_fencing_epoch"].clone();
     worker_stage("readiness_write");
     write_frame(&mut stream, &evidence).map_err(|error| stage_error("readiness_write", error))?;
     let status = fs::read_to_string("/proc/self/status")?;
@@ -1189,6 +1202,13 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         desired_revision: 1,
         generation,
         sdk_lease_id: sdk_lease_id.clone(),
+        sdk_lease_scope_kind: SdkLeaseScopeKind::Session,
+        sdk_lease_scope: serde_json::from_value::<QualifiedRef>(
+            fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
+        )
+        .map_err(io::Error::other)?,
+        ozma_resource_lease_id: "pending-resource-lease".into(),
+        ozma_resource_fencing_epoch: 1,
         outcome: ReadinessOutcome::Ready,
     };
     registry

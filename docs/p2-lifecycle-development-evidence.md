@@ -309,3 +309,20 @@ This makes the provider capability report available to Kiro's adapter; it
 does not run that adapter. The QEMU peer/grant authority and receipt scope
 remain synthetic, and actual Supervisor restart adoption, production O1
 composition, and joined P2 remain open.
+
+### A4.4 worker lease handoff (2026-12-16)
+
+The worker launch channel is version 2. Its authenticated welcome now returns
+the full verified SDK lease identity, including scope kind and qualified
+`{mesh,id}` scope, alongside the distinct Ozma resource lease ID and fencing
+epoch. Workers echo all of those fields in readiness, which Ozmad compares
+against the trusted dispatch record before persisting. The dispatch journal
+envelope is version 4 because its stored readiness shape changed; older
+envelopes fail closed. A launch registry rejects a replacement generation
+whose resource epoch does not exceed the previously issued generation's epoch.
+
+Focused launch epoch/non-aliasing and readiness scope-binding tests pass, as
+does the native process authenticated P2 fixture. This is a local in-process
+development boundary; registry epoch history is volatile and does not claim
+restart adoption. The worker still receives no controller authority, and the
+production O1 listener remains uninstalled.

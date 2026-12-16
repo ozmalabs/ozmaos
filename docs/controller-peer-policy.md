@@ -34,3 +34,15 @@ loader is not yet installed into the runtime listener.
 
 This is an unpublished greenfield contract. Historical SDK pins do not require
 fallback formats or compatibility parsing.
+
+The worker launch channel uses protocol version 2. After validating the
+one-use launch handle and peer credentials, Ozmad returns the verified dispatch
+binding in its welcome frame: generation, workload, full SDK lease ID plus
+scope kind and qualified `{mesh,id}` scope, and the distinct Ozma resource lease
+ID and fencing epoch. Readiness must echo those exact fields. The dispatch
+journal envelope is version 4 because its persisted readiness record now
+contains the full handoff identity; older envelope versions are rejected.
+Within one launch registry, a higher worker generation is rejected unless its
+resource fencing epoch is strictly greater than the last issued generation's
+epoch. The scope and lease data are claims delivered to the already
+peer-authorized worker; they do not grant controller authority.

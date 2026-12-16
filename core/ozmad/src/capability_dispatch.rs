@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_ID_BYTES: usize = 128;
-const DISPATCH_STORE_VERSION: u32 = 3;
+const DISPATCH_STORE_VERSION: u32 = 4;
 const MAX_DISPATCH_STORE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DISPATCH_RECORDS: usize = 4096;
 const MAX_DISPATCH_RECEIPTS: usize = 8192;
@@ -272,6 +272,10 @@ pub struct ReadinessEvidence {
     pub desired_revision: u64,
     pub generation: u64,
     pub sdk_lease_id: String,
+    pub sdk_lease_scope_kind: SdkLeaseScopeKind,
+    pub sdk_lease_scope: QualifiedRef,
+    pub ozma_resource_lease_id: String,
+    pub ozma_resource_fencing_epoch: u64,
     pub outcome: ReadinessOutcome,
 }
 
@@ -661,12 +665,7 @@ impl CapabilityDispatchStore {
                 } => (desired_revision, generation),
                 _ => return Err(DispatchStoreError::InvalidTransition),
             };
-            if evidence.dispatch_id != record.dispatch_id
-                || evidence.workload_id != record.ozma_workload_id
-                || evidence.sdk_lease_id != record.sdk_lease.lease_id
-                || evidence.desired_revision != desired_revision
-                || evidence.generation != generation
-            {
+            if !readiness_matches(record, &evidence, desired_revision, generation) {
                 return Err(DispatchStoreError::InvalidEvidence);
             }
             lifecycle.readiness = Some(evidence);
@@ -1337,6 +1336,10 @@ fn readiness_matches(
     evidence.dispatch_id == record.dispatch_id
         && evidence.workload_id == record.ozma_workload_id
         && evidence.sdk_lease_id == record.sdk_lease.lease_id
+        && evidence.sdk_lease_scope_kind == record.sdk_lease.scope_kind
+        && evidence.sdk_lease_scope == record.sdk_lease.scope
+        && evidence.ozma_resource_lease_id == record.ozma_resource_lease_id
+        && evidence.ozma_resource_fencing_epoch == record.ozma_resource_fencing_epoch
         && evidence.desired_revision == desired_revision
         && evidence.generation == generation
 }
@@ -1535,6 +1538,13 @@ mod tests {
             desired_revision: 3,
             generation: 7,
             sdk_lease_id: "sdk-lease-1".into(),
+            sdk_lease_scope_kind: SdkLeaseScopeKind::Session,
+            sdk_lease_scope: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "session-1".into(),
+            },
+            ozma_resource_lease_id: "resource-lease-9".into(),
+            ozma_resource_fencing_epoch: 12,
             outcome,
         }
     }
@@ -1549,6 +1559,16 @@ mod tests {
         assert_ne!(
             value["sdk_lease"]["lease_id"],
             value["ozma_resource_lease_id"]
+        );
+        let readiness = serde_json::to_value(ready_evidence(ReadinessOutcome::Ready)).unwrap();
+        assert_eq!(readiness["sdk_lease_id"], "sdk-lease-1");
+        assert_eq!(readiness["sdk_lease_scope_kind"], "session");
+        assert_eq!(readiness["sdk_lease_scope"]["mesh"], "mesh-a");
+        assert_eq!(readiness["ozma_resource_lease_id"], "resource-lease-9");
+        assert_eq!(readiness["ozma_resource_fencing_epoch"], 12);
+        assert_ne!(
+            readiness["sdk_lease_id"],
+            readiness["ozma_resource_lease_id"]
         );
         assert_eq!(value["principal"]["mesh"], "mesh-a");
         assert_eq!(value["session"]["id"], "session-1");
@@ -1608,6 +1628,10 @@ mod tests {
         assert_eq!(first.revision, 1);
         assert!(!first.replayed);
         drop(store);
+
+        let persisted: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted["format_version"], DISPATCH_STORE_VERSION);
 
         let mut reopened = CapabilityDispatchStore::open(&path).unwrap();
         assert_eq!(reopened.get("dispatch-1"), Some(&record()));

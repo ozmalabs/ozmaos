@@ -30,6 +30,8 @@ pub struct CapabilityLaunchBinding {
     pub generation: u64,
     pub workload_id: String,
     pub sdk_lease_id: String,
+    pub sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind,
+    pub sdk_lease_scope: crate::capability_dispatch::QualifiedRef,
     pub resource_lease_id: String,
     pub resource_fencing_epoch: u64,
 }
@@ -40,6 +42,7 @@ impl CapabilityLaunchBinding {
             || self.generation == 0
             || WorkloadId::parse(self.workload_id.clone()).is_err()
             || !valid_id(&self.sdk_lease_id)
+            || self.sdk_lease_scope.validate().is_err()
             || !valid_id(&self.resource_lease_id)
             || self.resource_fencing_epoch == 0
         {
@@ -54,6 +57,7 @@ pub enum CapabilityLaunchError {
     InvalidSocket,
     InvalidBinding,
     GenerationAlreadyIssued,
+    ReplacementEpochNotAdvanced,
     Revoked,
     Full,
     InvalidHandle,
@@ -68,6 +72,9 @@ impl std::fmt::Display for CapabilityLaunchError {
             Self::InvalidSocket => "invalid capability worker socket path",
             Self::InvalidBinding => "invalid capability launch binding",
             Self::GenerationAlreadyIssued => "launch handle already issued for generation",
+            Self::ReplacementEpochNotAdvanced => {
+                "replacement generation must advance the resource fencing epoch"
+            }
             Self::Revoked => "capability launch authority is revoked",
             Self::Full => "capability launch handle registry is full",
             Self::InvalidHandle => "capability launch handle is invalid or stale",
@@ -86,6 +93,7 @@ pub struct CapabilityLaunchRegistry {
     socket_path: String,
     handles: BTreeMap<[u8; 32], CapabilityLaunchBinding>,
     issued_generations: BTreeSet<(String, u64)>,
+    latest_dispatch_generation: BTreeMap<String, (u64, u64)>,
     revoked_generations: BTreeSet<(String, u64)>,
     revoked_dispatches: BTreeSet<String>,
     sessions: BTreeMap<[u8; 32], StoredSession>,
@@ -146,6 +154,7 @@ impl CapabilityLaunchRegistry {
             socket_path,
             handles: BTreeMap::new(),
             issued_generations: BTreeSet::new(),
+            latest_dispatch_generation: BTreeMap::new(),
             revoked_generations: BTreeSet::new(),
             revoked_dispatches: BTreeSet::new(),
             sessions: BTreeMap::new(),
@@ -169,6 +178,15 @@ impl CapabilityLaunchRegistry {
         if self.issued_generations.contains(&generation_key) {
             return Err(CapabilityLaunchError::GenerationAlreadyIssued);
         }
+        if let Some((latest_generation, latest_epoch)) =
+            self.latest_dispatch_generation.get(&binding.dispatch_id)
+        {
+            if binding.generation <= *latest_generation
+                || binding.resource_fencing_epoch <= *latest_epoch
+            {
+                return Err(CapabilityLaunchError::ReplacementEpochNotAdvanced);
+            }
+        }
         if self.handles.len() >= MAX_LIVE_HANDLES
             || self.issued_generations.len() >= MAX_ISSUED_GENERATIONS
         {
@@ -183,6 +201,10 @@ impl CapabilityLaunchRegistry {
         let secret = LaunchSecret::new(self.socket_path.clone(), std::mem::take(&mut *token))
             .map_err(|_| CapabilityLaunchError::InvalidSecret)?;
         self.issued_generations.insert(generation_key);
+        self.latest_dispatch_generation.insert(
+            binding.dispatch_id.clone(),
+            (binding.generation, binding.resource_fencing_epoch),
+        );
         self.handles.insert(digest, binding);
         Ok(secret)
     }
@@ -397,8 +419,13 @@ mod tests {
             generation,
             workload_id: "workload-a".into(),
             sdk_lease_id: "sdk-lease-a".into(),
+            sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+            sdk_lease_scope: crate::capability_dispatch::QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "session-a".into(),
+            },
             resource_lease_id: "resource-lease-a".into(),
-            resource_fencing_epoch: 11,
+            resource_fencing_epoch: 10 + generation,
         }
     }
 
@@ -461,6 +488,43 @@ mod tests {
             registry.mint(binding(7)).err(),
             Some(CapabilityLaunchError::Revoked)
         );
+    }
+
+    #[test]
+    fn replacement_generation_requires_a_new_resource_epoch_and_keeps_lease_domains_distinct() {
+        let mut registry =
+            CapabilityLaunchRegistry::new("/run/ozmad/capability.sock".into()).unwrap();
+        let first_binding = binding(7);
+        let first = registry.mint(first_binding.clone()).unwrap();
+
+        let mut stale_replacement = binding(8);
+        stale_replacement.resource_fencing_epoch = first_binding.resource_fencing_epoch;
+        assert_eq!(
+            registry.mint(stale_replacement).err(),
+            Some(CapabilityLaunchError::ReplacementEpochNotAdvanced)
+        );
+
+        let replacement_binding = binding(8);
+        let replacement = registry.mint(replacement_binding.clone()).unwrap();
+        assert_eq!(replacement_binding.sdk_lease_id, first_binding.sdk_lease_id);
+        assert_ne!(
+            replacement_binding.resource_fencing_epoch,
+            first_binding.resource_fencing_epoch
+        );
+        assert_ne!(
+            replacement_binding.sdk_lease_id,
+            replacement_binding.resource_lease_id
+        );
+        assert_eq!(
+            replacement_binding.sdk_lease_scope_kind,
+            binding(8).sdk_lease_scope_kind
+        );
+        assert_eq!(
+            replacement_binding.sdk_lease_scope,
+            binding(8).sdk_lease_scope
+        );
+        assert_eq!(registry.pending_handles(), 2);
+        drop((first, replacement));
     }
 
     #[test]

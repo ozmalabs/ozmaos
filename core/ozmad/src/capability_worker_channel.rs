@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 1;
+pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 2;
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
 const MAX_READINESS_FRAME_BYTES: usize = 4096;
 
@@ -140,9 +140,11 @@ struct CapabilityWorkerHello {
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CapabilityWorkerHelloResponse {
-    schema_version: u16,
-    accepted: bool,
+pub struct CapabilityWorkerHelloResponse {
+    pub schema_version: u16,
+    pub accepted: bool,
+    /// Trusted launch context returned only after peer and handle checks.
+    pub binding: Option<CapabilityLaunchBinding>,
 }
 
 /// Authenticate one already accepted worker stream. A rejected hello receives
@@ -177,6 +179,7 @@ pub fn serve_worker_hello<P: CapabilityWorkerPeerPolicy>(
     let response = CapabilityWorkerHelloResponse {
         schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
         accepted,
+        binding: session.as_ref().map(|session| session.binding().clone()),
     };
     let write_result =
         broker::write_json_frame_until(stream, &response, deadline, MAX_HANDSHAKE_FRAME_BYTES - 4);
@@ -235,6 +238,7 @@ pub fn serve_worker_hello_shared<P: CapabilityWorkerPeerPolicy>(
     let response = CapabilityWorkerHelloResponse {
         schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
         accepted: session.is_some(),
+        binding: session.as_ref().map(|session| session.binding().clone()),
     };
     if let Err(error) =
         broker::write_json_frame_until(stream, &response, deadline, MAX_HANDSHAKE_FRAME_BYTES - 4)
@@ -358,6 +362,10 @@ pub fn receive_bound_readiness_with<T>(
         || evidence.generation != expected_binding.generation
         || evidence.workload_id != expected_binding.workload_id
         || evidence.sdk_lease_id != expected_binding.sdk_lease_id
+        || evidence.sdk_lease_scope_kind != expected_binding.sdk_lease_scope_kind
+        || evidence.sdk_lease_scope != expected_binding.sdk_lease_scope
+        || evidence.ozma_resource_lease_id != expected_binding.resource_lease_id
+        || evidence.ozma_resource_fencing_epoch != expected_binding.resource_fencing_epoch
         || expected_desired_revision == 0
         || evidence.desired_revision != expected_desired_revision
     {
@@ -483,6 +491,11 @@ mod tests {
             generation: 5,
             workload_id: "workload-worker".into(),
             sdk_lease_id: "sdk-worker".into(),
+            sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+            sdk_lease_scope: crate::capability_dispatch::QualifiedRef {
+                mesh: "mesh-worker".into(),
+                id: "session-worker".into(),
+            },
             resource_lease_id: "resource-worker".into(),
             resource_fencing_epoch: 17,
         };
@@ -504,6 +517,7 @@ mod tests {
             CapabilityWorkerHelloResponse {
                 schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
                 accepted: true,
+                binding: Some(binding.clone()),
             }
         );
         assert_eq!(session.binding(), &binding);
@@ -535,6 +549,7 @@ mod tests {
             CapabilityWorkerHelloResponse {
                 schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
                 accepted: false,
+                binding: None,
             }
         );
 
@@ -553,6 +568,11 @@ mod tests {
             generation: 5,
             workload_id: "workload-worker".into(),
             sdk_lease_id: "sdk-worker".into(),
+            sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+            sdk_lease_scope: crate::capability_dispatch::QualifiedRef {
+                mesh: "mesh-worker".into(),
+                id: "session-worker".into(),
+            },
             resource_lease_id: "resource-worker".into(),
             resource_fencing_epoch: 17,
         };
@@ -587,6 +607,10 @@ mod tests {
             desired_revision: 9,
             generation: binding.generation,
             sdk_lease_id: binding.sdk_lease_id.clone(),
+            sdk_lease_scope_kind: binding.sdk_lease_scope_kind,
+            sdk_lease_scope: binding.sdk_lease_scope.clone(),
+            ozma_resource_lease_id: binding.resource_lease_id.clone(),
+            ozma_resource_fencing_epoch: binding.resource_fencing_epoch,
             outcome: crate::capability_dispatch::ReadinessOutcome::Ready,
         };
         write_json_frame(&mut client, &wrong);
@@ -608,6 +632,16 @@ mod tests {
         );
 
         wrong.desired_revision = 9;
+        wrong.sdk_lease_scope.id = "other-session".into();
+        write_json_frame(&mut client, &wrong);
+        assert_eq!(
+            receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9,)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        wrong.sdk_lease_scope = binding.sdk_lease_scope.clone();
         write_json_frame(&mut client, &wrong);
         let callback_registry = Arc::clone(&registry);
         let (peer, evidence, persisted) = receive_bound_readiness_with(
@@ -651,6 +685,7 @@ mod tests {
             CapabilityWorkerHelloResponse {
                 schema_version: CAPABILITY_WORKER_HANDSHAKE_VERSION,
                 accepted: false,
+                binding: None,
             }
         );
         assert_eq!(registry.active_sessions(), 0);

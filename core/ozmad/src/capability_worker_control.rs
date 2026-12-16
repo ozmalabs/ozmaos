@@ -279,6 +279,8 @@ impl CapabilityWorkerControl {
             generation,
             workload_id: record.ozma_workload_id.clone(),
             sdk_lease_id: record.sdk_lease.lease_id.clone(),
+            sdk_lease_scope_kind: record.sdk_lease.scope_kind,
+            sdk_lease_scope: record.sdk_lease.scope.clone(),
             resource_lease_id: record.ozma_resource_lease_id.clone(),
             resource_fencing_epoch: record.ozma_resource_fencing_epoch,
         })
