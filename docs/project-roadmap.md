@@ -6649,3 +6649,15 @@ pre-existing WAL remains in place, but Wine now denies in its earlier database
 path snapshot step before reaching that injected branch. Hosted native Windows
 validation is running in workflow `49800461322`; this candidate does not close
 the SQLite sidecar or full 2C gate. Qualification remains `none`.
+
+The native result for `000e46f` is now available from Windows host-boundary
+job `153431992276` in workflow `49800461322`: the new
+`sqlite_failed_sidecar_acquisition_removes_only_sidecars_it_created` selector
+passed natively, but the standard-user suite failed 94 tests (132 passed, 5
+ignored) in 22.99 seconds. The existing WAL-preservation selector and unrelated
+SQLite/workload tests failed with `PrivateSettingsBackendError::Denied` during
+path snapshot/setup, before the changed rollback routine; launch-boundary
+checks also reported access denial at `C:\` and `C:\Program Files`. No SCM
+report was produced. This is a broad host-suite failure with cause unresolved,
+not a clean native suite and not evidence of a regression in the new cleanup
+path. Current-main workflow `49801116990` is the clean rerun; keep 2C open.
