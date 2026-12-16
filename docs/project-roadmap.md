@@ -5993,6 +5993,19 @@ or controller policy, or supply trusted provider time/revision. No production
 effect path should be enabled until these inputs and the joined controller
 adapter lifecycle prove the dual authorization gate.
 
+**P2 ownership and surface:** OzmaOS owns O1's `WorkloadBackend` implementation
+and the authenticated local Ozmad capability-control service; Kiro owns the
+controller-side adapter and joined lifecycle fixture. The adapter should use
+the versioned `CapabilityControlProtocol` over a peer-credential-checked local
+Unix socket and let Ozmad's single owner perform start, restart, containment,
+adoption and launch delivery. It should not call an internal Rust API or treat
+the `qemu-smoke`-only `o1-p2-dev-endpoint` as a production service. That
+endpoint remains a protocol fixture with a logical owner and no worker spawn;
+wiring the real native workload owner behind the authenticated surface is the
+OS-side O1 deliverable. The existing controller adapter can use the fixture
+while proving transport/lifecycle behavior, but that result does not close
+joined P2.
+
 ### A4 multi-resource worker lease identity binding (2026-12-16)
 
 The dispatch record stores a bounded, nonempty `sdk_leases` vector with a
