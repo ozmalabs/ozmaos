@@ -1872,6 +1872,7 @@ pub(crate) mod tests {
         stop_commands: Vec<FenceCommand>,
         fail_start_after_effect_once: bool,
         recovery_binding: Option<crate::native_process::AdoptionBinding>,
+        #[cfg(feature = "qemu-smoke")]
         adoption_calls: usize,
     }
 

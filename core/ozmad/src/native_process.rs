@@ -2461,6 +2461,7 @@ exec /bin/sleep "$@" 2>> "$log"
         }
     }
 
+    #[cfg(feature = "qemu-smoke")]
     fn current_process_recovery_fixture() -> RecoveryFixture {
         let (journal, obsolete_executable, _) = fixture();
         let _ = fs::remove_file(obsolete_executable);

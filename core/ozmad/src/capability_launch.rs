@@ -308,7 +308,7 @@ impl CapabilityLaunchRegistry {
     /// authenticated the durable reconnect credential. The caller must keep
     /// this session private until receipt commit, lease readmission, and
     /// backend activation all succeed.
-    #[cfg(any(test, feature = "qemu-smoke"))]
+    #[cfg(feature = "qemu-smoke")]
     pub(crate) fn open_reconnected_session(
         &mut self,
         binding: CapabilityLaunchBinding,
