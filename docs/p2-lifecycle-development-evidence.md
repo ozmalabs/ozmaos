@@ -448,8 +448,9 @@ journal. Cgroup recovery can open an existing private leaf without cleanup;
 when all persisted identity checks match, it pins the exact process with a
 pidfd and holds it while recovery remains unresolved. PID start time, cgroup
 membership and executable digest are checked again after `pidfd_open` to
-close PID-reuse and exec races. Exact artifact bytes and workload UID/GID are
-also checked. Failed or unavailable identity proof leaves a populated or
+detect PID reuse or executable changes during candidate validation. Exact
+artifact bytes and workload UID/GID are also checked. Failed or unavailable
+identity proof leaves a populated or
 unreadable cgroup untouched and the workload Lost; recovery never calls
 `cleanup_stale`. New launches remove only leaves whose kernel populated state
 is confirmed empty.
@@ -467,3 +468,24 @@ checks passed: native process 22/22, cgroup-v2 5/5 and warnings-denied Clippy.
 The restart selectors use a live Linux child and pidfd against a synthetic
 cgroup-v2 filesystem fixture; it does not claim kernel cgroup containment.
 Journal format 1 has no compatibility path.
+
+### Native pre-exec identity commit and shared-root lock (2026-12-16)
+
+Before a contained worker can pass the pre-exec barrier, Ozmad now writes a
+`Launching` record with its PID start time, boot ID, workload UID/GID, cgroup
+leaf and trusted dispatch/generation/fencing binding. The child-side effect
+fixture observes the journal before it runs. An injected persistence failure
+closes the barrier, confirms cleanup, and leaves the child-side marker absent.
+The recovery fixture also accepts a fully identified `Launching` record as a
+held candidate after reopen.
+
+The backend holds a second nonblocking lock for the delegated cgroup root,
+keyed by its device/inode identity, alongside the journal lock. A focused test
+uses separate journal owners and proves the same root is excluded while a
+different root may be locked concurrently.
+
+Native-process tests passed 26/26, cgroup-v2 tests 5/5, and warnings-denied
+library Clippy passed. The child ordering test and lock test use synthetic
+cgroup files. They do not establish kernel cgroup enforcement, physical crash
+durability, actual Ozmad process-restart adoption, or joined P2; reconnect
+authentication and the adoption receipt are still missing.

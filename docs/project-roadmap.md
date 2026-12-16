@@ -6515,3 +6515,29 @@ warnings-denied Clippy passed. The restart test uses a live Linux child and
 pidfd with synthetic cgroup-v2 files; it does not claim kernel containment.
 No actual process-restart adoption or joined P2 pass is claimed. No journal
 compatibility path is required for this unpublished candidate.
+
+### Native worker pre-exec recovery and shared-root ownership (2026-12-16)
+
+The native cgroup launch now reports the child PID and places it in its
+workload leaf while the pre-exec barrier remains closed. Before release,
+Ozmad fsyncs a `Launching` journal record containing PID start time, boot ID,
+assigned UID/GID, exact cgroup leaf, and the trusted dispatch, generation, and
+fencing binding. If the process is released, the later `Running` record keeps
+that same identity. A crash after release can therefore be inspected and held
+as a recovery candidate; a failure before release closes the barrier and
+requires confirmed child/cgroup cleanup. Ambiguous journal or cleanup outcomes
+remain Lost and cannot start a replacement.
+
+Owner exclusion now holds both the journal lock and a second lock keyed by the
+delegated cgroup root's `(st_dev, st_ino)` identity. The root lock lives in a
+private `/run/ozmaos/locks` directory, so different journal files and path
+aliases for one cgroup root share the same owner exclusion.
+
+Focused evidence: native-process tests 26/26, including durable pre-exec
+identity before child side effect, injected pre-release persistence failure
+with no child execution, recovery from a durable `Launching` identity, and
+same-root lock exclusion across distinct journals; cgroup-v2 tests 5/5;
+warnings-denied library Clippy passed. These tests use synthetic cgroup files
+and do not qualify kernel containment, crash/power-loss durability, or
+production O1 restart adoption. Fresh worker reconnect proof and a durable
+adoption receipt are still required before the held candidate can serve work.

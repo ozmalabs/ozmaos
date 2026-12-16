@@ -51,6 +51,8 @@ impl Limits {
 pub struct CgroupManager {
     root: PathBuf,
     manager_uid: u32,
+    root_dev: u64,
+    root_ino: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,7 +317,15 @@ impl CgroupManager {
         Ok(Self {
             root: root.to_path_buf(),
             manager_uid,
+            root_dev: md.dev(),
+            root_ino: md.ino(),
         })
+    }
+
+    /// Stable kernel identity for serializing owners of this delegated root.
+    /// Path aliases to the same cgroup directory return the same identity.
+    pub(crate) fn owner_lock_identity(&self) -> (u64, u64) {
+        (self.root_dev, self.root_ino)
     }
 
     /// Create a workload cgroup and apply hard resource limits before launch.
@@ -580,6 +590,18 @@ impl WorkloadCgroup {
         self.place_pid_and_release(child.id(), barrier)
     }
 
+    /// Place a child while its pre-exec barrier is still held. Callers can
+    /// durably record the child identity before invoking `barrier.release`.
+    pub fn place_pid(&self, child_pid: u32) -> io::Result<()> {
+        if child_pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "child PID must be nonzero",
+            ));
+        }
+        write_control(&self.path.join("cgroup.procs"), &child_pid.to_string())
+    }
+
     /// Place a PID reported from a trusted pre-exec hook, then release its
     /// barrier. This supports launch APIs whose spawn call waits for exec and
     /// therefore cannot return a `Child` handle until the barrier is released.
@@ -588,13 +610,7 @@ impl WorkloadCgroup {
         child_pid: u32,
         barrier: ChildStartBarrier,
     ) -> io::Result<()> {
-        if child_pid == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "child PID must be nonzero",
-            ));
-        }
-        write_control(&self.path.join("cgroup.procs"), &child_pid.to_string())?;
+        self.place_pid(child_pid)?;
         barrier.release()
     }
 }

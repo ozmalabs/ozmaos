@@ -251,7 +251,9 @@
         "core/ozmad/src/qemu_guest_manager.rs",
         "core/ozmad/src/qemu_workload_backend.rs",
         "/tmp/ozmaos-supervisor-vm-live-2026-12-10/report.json",
-        "docs/oci-workload-backend-contract.md"
+        "docs/oci-workload-backend-contract.md",
+        "docs/p2-lifecycle-development-evidence.md",
+        "docs/project-roadmap.md"
       ],
       "limitations": [
         "Supervisor defaults to the unavailable backend; a strict root-owned config selects cgroup NativeProcessBackend for system-owned startup reconciliation and as the optional broker execution backend",
@@ -263,7 +265,8 @@
         "Before creating a contained workload cgroup, NativeProcessBackend now cleans the private deterministic leaf left by a prior failed cleanup, kills and drains residual members, and creates a fresh leaf. A fake-cgroup recovery regression and all 15 native-process tests passed. Real kernel enforcement and production isolation remain unqualified.",
         "A development-only QemuVmWorkloadBackend pins the QEMU executable, kernel, initramfs, command line, and configured guest resources in a local artifact digest. The qemu-smoke harness drove a system-owned LocalWorkloadStore record through start, process exit, backend reopen/adoption, and stop using reconcile_system_owned_once; logs /tmp/svm2-start.log SHA-256 6010cac0af9842bb06453b61d92ce9a89279d5a217443c2c83158d5772dfffb2 and /tmp/svm2-adopt-stop.log SHA-256 792927b3822e890a1dda3ed06b8d4a9d0b31433b2d7cc7fc1951a83e3ba6d28a; final VM backend journal /tmp/svm2/vm-state/workloads-v1.json SHA-256 515c3f18b670d8712f7803ee096ae52e9f71f29fa968b46a8221ead481b5bbdb. This is observed development backend/reconciliation API evidence, not a full ozmad Supervisor process boot. App admission, guest isolation, host resource enforcement, QMP arbitration, and production hypervisor support remain unsupported.",
         "The qemu-smoke standalone ozmad Supervisor ran a three-generation QEMU TCG lifecycle: generation 1 started a system-owned VM, generation 2 after Supervisor SIGKILL adopted the same QEMU PID, and generation 3 reconciled a durable stop request. Report /tmp/ozmaos-supervisor-vm-live-2026-12-10/report.json SHA-256 eb0618b2cd27ba2da5c9a4a1869014ec5e064be22441a462e40ed2864d2631cd. This does not boot ozmad as PID 1 or qualify guest isolation, CPU/memory enforcement, production trust, or hardware.",
-        "OCI remains unavailable: the shared workload digest has no specified OCI bundle/rootfs digest domain, runtime identity is not pinned, rootless runtime policy is undefined, and OCI runtime recovery/id mapping has no tested implementation. The missing boundary and pre-enable conformance/security cases are recorded in docs/oci-workload-backend-contract.md; installed host runtimes are not implementation evidence."
+        "OCI remains unavailable: the shared workload digest has no specified OCI bundle/rootfs digest domain, runtime identity is not pinned, rootless runtime policy is undefined, and OCI runtime recovery/id mapping has no tested implementation. The missing boundary and pre-enable conformance/security cases are recorded in docs/oci-workload-backend-contract.md; installed host runtimes are not implementation evidence.",
+        "2026-12-16 native recovery ordering and shared-root lock follow-up: contained launches persist the full Launching identity and trusted dispatch/generation/fencing binding after cgroup placement and before releasing the child barrier. Pre-release failure closes the barrier, confirms cleanup or leaves the workload Lost, and cannot execute the child. Native-process tests pass 26/26, cgroup-v2 tests 5/5 and warnings-denied library Clippy passes. The shared-root flock is keyed by the delegated cgroup root's device/inode identity under private /run/ozmaos/locks, so separate journals cannot own one root concurrently. Evidence uses synthetic cgroup files and does not qualify kernel containment, power-loss durability or actual O1 restart adoption; reconnect proof and durable adoption receipt remain open."
       ]
     },
     {

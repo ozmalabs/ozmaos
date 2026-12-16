@@ -19,10 +19,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -219,6 +221,9 @@ pub struct NativeProcessBackend {
     // Held for the backend lifetime so a second supervisor cannot inspect,
     // adopt, or control the same cgroup while this owner is alive.
     _owner_lock: File,
+    // Separate journals can still target one delegated cgroup root, so that
+    // namespace has its own host-wide exclusion lock as well.
+    _cgroup_owner_lock: Option<File>,
     registry: ArtifactRegistry,
     records: BTreeMap<WorkloadId, JournalRecord>,
     active: BTreeMap<WorkloadId, ActiveChild>,
@@ -355,6 +360,7 @@ impl NativeProcessBackend {
         Ok(Self {
             journal_path,
             _owner_lock: owner_lock,
+            _cgroup_owner_lock: None,
             registry,
             records,
             active: BTreeMap::new(),
@@ -382,6 +388,7 @@ impl NativeProcessBackend {
         require_cgroup_privileges()?;
         limits.validate()?;
         let mut backend = Self::open(journal_path, registry)?;
+        backend.hold_cgroup_owner_lock(&manager, &default_cgroup_owner_lock_dir()?)?;
         backend.cgroup = Some(CgroupLaunchConfig {
             manager,
             uid_allocator,
@@ -389,6 +396,15 @@ impl NativeProcessBackend {
         });
         backend.recover_cgroup_ownership()?;
         Ok(backend)
+    }
+
+    fn hold_cgroup_owner_lock(
+        &mut self,
+        manager: &CgroupManager,
+        lock_dir: &Path,
+    ) -> io::Result<()> {
+        self._cgroup_owner_lock = Some(open_cgroup_owner_lock(manager, lock_dir)?);
+        Ok(())
     }
 
     fn recover_cgroup_ownership(&mut self) -> Result<(), WorkloadError> {
@@ -664,25 +680,59 @@ impl NativeProcessBackend {
                 Ok(())
             });
         }
-        let child = match if let Some((identity, cgroup)) = contained {
-            spawn_contained(command, fd, identity, cgroup)
+        let mut launch_identity = None;
+        let child = match if let Some((workload_identity, cgroup)) = contained {
+            let binding = self.pending_adoption_bindings.get(&desired.id).cloned();
+            let workload_id = desired.id.clone();
+            let revision = desired.revision;
+            let artifact_digest = artifact.digest.clone();
+            spawn_contained(command, fd, workload_identity, cgroup, |pid| {
+                let identity = AdoptionIdentity {
+                    boot_id: current_boot_id().map_err(workload_error_to_io)?,
+                    pid_start_time: process_start_time(pid).map_err(workload_error_to_io)?,
+                    workload_uid: workload_identity.uid,
+                    workload_gid: workload_identity.gid,
+                    cgroup_leaf: cgroup_leaf(workload_id.as_str()),
+                    binding,
+                };
+                // Store the candidate before writing: persist may report an
+                // error after rename, so callers must treat commit outcome as
+                // uncertain and must never start a replacement blindly.
+                launch_identity = Some(identity.clone());
+                self.write_record(
+                    &workload_id,
+                    JournalRecord {
+                        workload_id: workload_id.as_str().to_owned(),
+                        revision,
+                        artifact_digest,
+                        state: JournalState::Launching,
+                        pid: Some(pid),
+                        identity: Some(identity),
+                    },
+                )
+                .map_err(workload_error_to_io)
+            })
         } else {
             command.spawn().map(|child| (child, None))
         } {
             Ok((child, cgroup)) => (child, cgroup),
             Err(error) => {
                 self.pending_adoption_bindings.remove(&desired.id);
-                self.write_record(
-                    &desired.id,
-                    JournalRecord {
-                        workload_id: desired.id.as_str().to_owned(),
-                        revision: desired.revision,
-                        artifact_digest: artifact.digest,
-                        state: JournalState::StartFailed,
-                        pid: None,
-                        identity: None,
-                    },
-                )?;
+                if launch_identity.is_some() {
+                    self.recovered_uncertain.insert(desired.id.clone());
+                } else {
+                    self.write_record(
+                        &desired.id,
+                        JournalRecord {
+                            workload_id: desired.id.as_str().to_owned(),
+                            revision: desired.revision,
+                            artifact_digest: artifact.digest,
+                            state: JournalState::StartFailed,
+                            pid: None,
+                            identity: None,
+                        },
+                    )?;
+                }
                 return Err(WorkloadError::Backend(format!(
                     "process spawn failed: {error}"
                 )));
@@ -698,16 +748,8 @@ impl NativeProcessBackend {
                 cgroup,
             },
         );
-        let identity = if let Some(config) = self.cgroup.as_mut() {
-            let workload_identity = config.uid_allocator.allocate(desired.id.as_str())?;
-            Some(AdoptionIdentity {
-                boot_id: current_boot_id()?,
-                pid_start_time: process_start_time(pid)?,
-                workload_uid: workload_identity.uid,
-                workload_gid: workload_identity.gid,
-                cgroup_leaf: cgroup_leaf(desired.id.as_str()),
-                binding: self.pending_adoption_bindings.get(&desired.id).cloned(),
-            })
+        let identity = if self.cgroup.is_some() {
+            Some(launch_identity.ok_or(WorkloadError::CorruptState)?)
         } else {
             None
         };
@@ -902,6 +944,62 @@ fn open_owner_lock(journal_path: &Path) -> Result<File, WorkloadError> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(WorkloadError::Backend(
             "another native workload owner holds the journal lock".into(),
+        ));
+    }
+    Ok(file)
+}
+
+fn default_cgroup_owner_lock_dir() -> io::Result<PathBuf> {
+    let runtime_dir = Path::new("/run/ozmaos");
+    let lock_dir = runtime_dir.join("locks");
+    for path in [runtime_dir, lock_dir.as_path()] {
+        match fs::create_dir(path) {
+            Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(0o700))?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cgroup owner-lock directory must be private and service-owned",
+            ));
+        }
+    }
+    Ok(lock_dir)
+}
+
+fn open_cgroup_owner_lock(manager: &CgroupManager, lock_dir: &Path) -> io::Result<File> {
+    let (device, inode) = manager.owner_lock_identity();
+    let path = lock_dir.join(format!("cgroup-{device:x}-{inode:x}.owner-lock"));
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cgroup owner-lock must be a private single-link service file",
+        ));
+    }
+    // SAFETY: flock operates on the live descriptor owned by `file`.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrInUse,
+            "another native workload owner holds the cgroup-root lock",
         ));
     }
     Ok(file)
@@ -1212,26 +1310,36 @@ fn spawn_contained(
     executable_fd: std::os::fd::RawFd,
     identity: crate::cgroup_v2::WorkloadIdentity,
     cgroup: WorkloadCgroup,
+    before_release: impl FnOnce(u32) -> io::Result<()>,
 ) -> io::Result<(Child, Option<WorkloadCgroup>)> {
+    let cap_last = fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid cap_last_cap"))?;
     let barrier = crate::cgroup_v2::ChildStartBarrier::new()?;
     let mut pid_pipe = [-1; 2];
     if unsafe { libc::pipe2(pid_pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let (pid_read_fd, pid_write_fd) = (pid_pipe[0], pid_pipe[1]);
+    let writer_closed = Arc::new(AtomicBool::new(false));
+    let spawn_writer_closed = Arc::clone(&writer_closed);
     // SAFETY: this descriptor is transferred into the reader File.
     let mut pid_reader = unsafe { File::from_raw_fd(pid_read_fd) };
-    let cap_last = fs::read_to_string("/proc/sys/kernel/cap_last_cap")?
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid cap_last_cap"))?;
+    #[cfg(test)]
+    let skip_privilege_drop =
+        identity.uid == unsafe { libc::geteuid() } && identity.gid == unsafe { libc::getegid() };
+    #[cfg(not(test))]
+    let skip_privilege_drop = false;
     unsafe {
         command.pre_exec(move || report_child_pid(pid_read_fd, pid_write_fd));
     }
     barrier.install(&mut command);
     unsafe {
         command.pre_exec(move || {
-            drop_privileges(identity.uid, identity.gid, cap_last)?;
+            if !skip_privilege_drop {
+                drop_privileges(identity.uid, identity.gid, cap_last)?;
+            }
             let flags = libc::fcntl(executable_fd, libc::F_GETFD);
             if flags < 0 || libc::fcntl(executable_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
             {
@@ -1242,63 +1350,101 @@ fn spawn_contained(
     }
     let spawn_thread = std::thread::spawn(move || {
         let result = command.spawn();
-        if result.is_err() {
+        if result.is_err() && !spawn_writer_closed.swap(true, Ordering::AcqRel) {
             unsafe { libc::close(pid_write_fd) };
         }
         result
     });
     let mut pid_bytes = [0u8; 4];
     if let Err(error) = pid_reader.read_exact(&mut pid_bytes) {
-        let spawn_result = spawn_thread
-            .join()
-            .map_err(|_| io::Error::other("spawn thread panicked"))?;
-        match spawn_result {
-            Err(spawn_error) => {
-                let _ = cgroup.kill_members_and_wait(Duration::from_secs(5));
-                let _ = cgroup.remove_if_empty();
-                return Err(io::Error::other(format!(
-                    "PID handoff failed: {error}; spawn failed: {spawn_error}"
-                )));
-            }
-            Ok(mut child) => {
-                let _ = cgroup.kill_and_reap_timeout(&mut child, Duration::from_secs(5));
-                let _ = cgroup.remove_if_empty();
-                return Err(io::Error::other(format!("PID handoff failed: {error}")));
-            }
-        }
+        return Err(abort_contained_spawn(
+            spawn_thread,
+            cgroup,
+            io::Error::other(format!("PID handoff failed: {error}")),
+        ));
     }
     let child_pid = u32::from_ne_bytes(pid_bytes);
-    unsafe { libc::close(pid_write_fd) };
-    if let Err(error) = cgroup.place_pid_and_release(child_pid, barrier) {
-        let result = spawn_thread
-            .join()
-            .map_err(|_| io::Error::other("spawn thread panicked"))?;
-        if let Ok(mut child) = result {
-            let _ = cgroup.kill_and_reap_timeout(&mut child, Duration::from_secs(5));
-        } else {
-            let _ = cgroup.kill_members_and_wait(Duration::from_secs(5));
-        }
-        let _ = cgroup.remove_if_empty();
-        return Err(error);
+    if !writer_closed.swap(true, Ordering::AcqRel) {
+        unsafe { libc::close(pid_write_fd) };
     }
-    let spawn_result = spawn_thread
-        .join()
-        .map_err(|_| io::Error::other("spawn thread panicked"))?;
+    if let Err(error) = cgroup.place_pid(child_pid) {
+        drop(barrier);
+        return Err(abort_contained_spawn(spawn_thread, cgroup, error));
+    }
+    if let Err(error) = before_release(child_pid) {
+        drop(barrier);
+        return Err(abort_contained_spawn(spawn_thread, cgroup, error));
+    }
+    if let Err(error) = barrier.release() {
+        return Err(abort_contained_spawn(spawn_thread, cgroup, error));
+    }
+    let spawn_result = match spawn_thread.join() {
+        Ok(result) => result,
+        Err(_) => {
+            let cleanup = cgroup
+                .kill_members_and_wait(Duration::from_secs(5))
+                .and_then(|()| cgroup.remove_if_empty());
+            return Err(combine_launch_cleanup_error(
+                io::Error::other("spawn thread panicked after barrier release"),
+                cleanup,
+            ));
+        }
+    };
     let child = match spawn_result {
         Ok(child) => child,
         Err(error) => {
-            let _ = cgroup.kill_members_and_wait(Duration::from_secs(5));
-            let _ = cgroup.remove_if_empty();
-            return Err(error);
+            return Err(abort_contained_spawn_after_join(
+                cgroup,
+                error,
+                Err(io::Error::other("child exec failed")),
+            ));
         }
     };
     if child.id() != child_pid {
         let mut child = child;
-        let _ = cgroup.kill_and_reap_timeout(&mut child, Duration::from_secs(5));
-        let _ = cgroup.remove_if_empty();
-        return Err(io::Error::other("pre-exec PID handoff mismatch"));
+        let error = io::Error::other("pre-exec PID handoff mismatch");
+        let cleanup = cgroup
+            .kill_and_reap_timeout(&mut child, Duration::from_secs(5))
+            .and_then(|_| cgroup.remove_if_empty());
+        return Err(combine_launch_cleanup_error(error, cleanup));
     }
     Ok((child, Some(cgroup)))
+}
+
+fn abort_contained_spawn(
+    spawn_thread: thread::JoinHandle<io::Result<Child>>,
+    cgroup: WorkloadCgroup,
+    reason: io::Error,
+) -> io::Error {
+    let spawn_result = match spawn_thread.join() {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::other("spawn thread panicked")),
+    };
+    abort_contained_spawn_after_join(cgroup, reason, spawn_result)
+}
+
+fn abort_contained_spawn_after_join(
+    cgroup: WorkloadCgroup,
+    reason: io::Error,
+    spawn_result: io::Result<Child>,
+) -> io::Error {
+    let cleanup = match spawn_result {
+        Ok(mut child) => cgroup
+            .kill_and_reap_timeout(&mut child, Duration::from_secs(5))
+            .map(|_| ()),
+        Err(_) => cgroup.kill_members_and_wait(Duration::from_secs(5)),
+    }
+    .and_then(|()| cgroup.remove_if_empty());
+    combine_launch_cleanup_error(reason, cleanup)
+}
+
+fn combine_launch_cleanup_error(reason: io::Error, cleanup: io::Result<()>) -> io::Error {
+    match cleanup {
+        Ok(()) => reason,
+        Err(cleanup_error) => io::Error::other(format!(
+            "{reason}; cgroup cleanup is unconfirmed: {cleanup_error}"
+        )),
+    }
 }
 
 fn report_child_pid(read_fd: i32, write_fd: i32) -> io::Result<()> {
@@ -1522,6 +1668,10 @@ fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn workload_error_to_io(error: WorkloadError) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
 fn current_boot_id() -> Result<String, WorkloadError> {
     let value = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
     let value = value.trim();
@@ -1569,10 +1719,10 @@ fn validate_record(record: &JournalRecord) -> Result<(), WorkloadError> {
     let pid_valid = match record.state {
         JournalState::Running | JournalState::Stopping => record.pid.is_some(),
         JournalState::Uncertain => true,
-        JournalState::Launching
-        | JournalState::Stopped
-        | JournalState::StartFailed
-        | JournalState::Exited => record.pid.is_none(),
+        JournalState::Launching => record.pid.is_none() || record.identity.is_some(),
+        JournalState::Stopped | JournalState::StartFailed | JournalState::Exited => {
+            record.pid.is_none()
+        }
     };
     if !pid_valid || record.pid == Some(0) {
         return Err(WorkloadError::CorruptState);
@@ -1709,6 +1859,36 @@ mod tests {
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o555)).unwrap();
         let digest = digest_file(&executable).unwrap();
         (dir.join("journal.json"), executable, digest)
+    }
+
+    fn fake_cgroup_manager(root: &Path) -> CgroupManager {
+        fs::create_dir(root).unwrap();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        for (name, contents) in [
+            ("cgroup.controllers", "cpu memory pids"),
+            ("cgroup.kill", ""),
+            ("cgroup.procs", ""),
+            ("cgroup.subtree_control", ""),
+        ] {
+            fs::write(root.join(name), contents).unwrap();
+        }
+        CgroupManager::open_delegated(root, unsafe { libc::geteuid() }).unwrap()
+    }
+
+    fn fake_cgroup(manager: &CgroupManager, workload_id: &str) -> WorkloadCgroup {
+        let cgroup = manager
+            .create(
+                &cgroup_leaf(workload_id),
+                Limits {
+                    cpu_quota_us: 50_000,
+                    cpu_period_us: 100_000,
+                    memory_max_bytes: 1 << 20,
+                    pids_max: 8,
+                },
+            )
+            .unwrap();
+        fs::write(cgroup.path().join("cgroup.events"), "populated 0\n").unwrap();
+        cgroup
     }
 
     fn diagnostic_sleep_fixture() -> (PathBuf, PathBuf, String, PathBuf) {
@@ -2010,6 +2190,171 @@ exec /bin/sleep "$@" 2>> "$log"
         fixture.child.wait().unwrap();
         fs::remove_dir_all(fixture.root).unwrap();
         fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn restart_can_hold_durable_launching_identity_after_pre_exec_commit() {
+        let mut fixture = recovery_fixture();
+        prepare_recovery_journal(&fixture, Some(recovery_binding()));
+        {
+            let mut backend = NativeProcessBackend::open(
+                &fixture.journal,
+                registry(fixture.executable.clone(), fixture.digest.clone()),
+            )
+            .unwrap();
+            let id = WorkloadId::parse("test-sleep").unwrap();
+            backend.records.get_mut(&id).unwrap().state = JournalState::Launching;
+            backend.persist().unwrap();
+        }
+        let backend = reopen_recovery_fixture(&fixture).unwrap();
+        let id = WorkloadId::parse("test-sleep").unwrap();
+        assert!(backend.held_recovery.contains_key(&id));
+        assert!(backend
+            .recovery_binding_matches(&id, &recovery_binding())
+            .unwrap());
+
+        drop(backend);
+        fixture.child.kill().unwrap();
+        fixture.child.wait().unwrap();
+        fs::remove_dir_all(fixture.root).unwrap();
+        fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn contained_child_executes_only_after_launch_identity_is_persisted() {
+        let (journal, _artifact, digest) = fixture();
+        let dir = journal.parent().unwrap();
+        let manager = fake_cgroup_manager(&dir.join("launch-cgroup-root"));
+        let cgroup = fake_cgroup(&manager, "launch-before-exec");
+        let executable = File::open("/bin/sh").unwrap();
+        let executable_fd = executable.as_raw_fd();
+        let ran_marker = dir.join("child-ran");
+        let command_path = format!("/proc/self/fd/{executable_fd}");
+        let mut command = Command::new(command_path);
+        command.arg("-c").arg(format!(
+            "test -s '{}' && echo ran > '{}'",
+            journal.display(),
+            ran_marker.display()
+        ));
+        let binding = recovery_binding();
+        let (mut child, cgroup) = spawn_contained(
+            command,
+            executable_fd,
+            crate::cgroup_v2::WorkloadIdentity {
+                uid: unsafe { libc::geteuid() },
+                gid: unsafe { libc::getegid() },
+            },
+            cgroup,
+            |pid| {
+                assert!(!ran_marker.exists(), "child executed before its commit");
+                let record = JournalRecord {
+                    workload_id: "launch-before-exec".into(),
+                    revision: 1,
+                    artifact_digest: digest,
+                    state: JournalState::Launching,
+                    pid: Some(pid),
+                    identity: Some(AdoptionIdentity {
+                        boot_id: current_boot_id().unwrap(),
+                        pid_start_time: process_start_time(pid).unwrap(),
+                        workload_uid: unsafe { libc::geteuid() },
+                        workload_gid: unsafe { libc::getegid() },
+                        cgroup_leaf: cgroup_leaf("launch-before-exec"),
+                        binding: Some(binding),
+                    }),
+                };
+                validate_record(&record).unwrap();
+                let bytes = serde_json::to_vec(&PersistedJournal {
+                    format: JOURNAL_FORMAT,
+                    records: vec![record],
+                })
+                .unwrap();
+                persist_journal(&journal, &bytes)
+            },
+        )
+        .unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(ran_marker.is_file());
+        let persisted: PersistedJournal =
+            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        let record = &persisted.records[0];
+        assert_eq!(record.state, JournalState::Launching);
+        assert_eq!(record.pid, Some(child.id()));
+        assert_eq!(
+            record
+                .identity
+                .as_ref()
+                .and_then(|identity| identity.binding.as_ref()),
+            Some(&recovery_binding())
+        );
+        fs::write(
+            cgroup.as_ref().unwrap().path().join("cgroup.events"),
+            "populated 0\n",
+        )
+        .unwrap();
+        cgroup.unwrap().remove_if_empty().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_pre_release_commit_does_not_execute_the_child() {
+        let (journal, _artifact, _digest) = fixture();
+        let dir = journal.parent().unwrap();
+        let manager = fake_cgroup_manager(&dir.join("failed-launch-cgroup-root"));
+        let cgroup = fake_cgroup(&manager, "failed-before-exec");
+        let executable = File::open("/bin/sh").unwrap();
+        let executable_fd = executable.as_raw_fd();
+        let ran_marker = dir.join("must-not-run");
+        let command_path = format!("/proc/self/fd/{executable_fd}");
+        let mut command = Command::new(command_path);
+        command
+            .arg("-c")
+            .arg(format!("echo ran > '{}'", ran_marker.display()));
+        let error = spawn_contained(
+            command,
+            executable_fd,
+            crate::cgroup_v2::WorkloadIdentity {
+                uid: unsafe { libc::geteuid() },
+                gid: unsafe { libc::getegid() },
+            },
+            cgroup,
+            |_| Err(io::Error::other("injected durable identity failure")),
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("injected durable identity failure"));
+        assert!(!ran_marker.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cgroup_root_lock_excludes_other_journals_for_the_same_root() {
+        let (journal, artifact, digest) = fixture();
+        let dir = journal.parent().unwrap();
+        let lock_dir = dir.join("locks");
+        fs::create_dir(&lock_dir).unwrap();
+        fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let cgroup_root = dir.join("locked-cgroup-root");
+        let manager = fake_cgroup_manager(&cgroup_root);
+        let same_root_alias =
+            CgroupManager::open_delegated(&cgroup_root, unsafe { libc::geteuid() }).unwrap();
+        let mut first =
+            NativeProcessBackend::open(&journal, registry(artifact.clone(), digest.clone()))
+                .unwrap();
+        let second_journal = dir.join("another-journal.json");
+        let mut second =
+            NativeProcessBackend::open(&second_journal, registry(artifact, digest)).unwrap();
+        first.hold_cgroup_owner_lock(&manager, &lock_dir).unwrap();
+        let blocked = second
+            .hold_cgroup_owner_lock(&same_root_alias, &lock_dir)
+            .unwrap_err();
+        assert_eq!(blocked.kind(), io::ErrorKind::AddrInUse);
+        drop(first);
+
+        let separate = fake_cgroup_manager(&dir.join("separate-cgroup-root"));
+        let separate_lock = open_cgroup_owner_lock(&separate, &lock_dir).unwrap();
+        drop((second, separate_lock));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
