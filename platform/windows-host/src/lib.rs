@@ -44,9 +44,10 @@ use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBeha
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 pub use service_control::{
-    install_service, remove_service, run_service, start_service, start_service_dispatcher,
-    stop_service, validate_service_info, ServiceControlError, ServiceStopReason, ServiceStopToken,
-    ServiceTimeouts, WindowsServiceRuntime,
+    install_service, remove_service, run_service, run_service_with_observer, start_service,
+    start_service_dispatcher, stop_service, stop_service_with_observer, validate_service_info,
+    ServiceControlError, ServiceStopReason, ServiceStopToken, ServiceTimeouts,
+    WindowsServiceRuntime,
 };
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;

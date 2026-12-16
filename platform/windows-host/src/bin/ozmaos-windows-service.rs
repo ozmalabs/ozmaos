@@ -373,6 +373,7 @@ mod windows_main {
                     format!("Core listener failed: {error:?}")
                 })?;
             }
+            self.startup_stage("runtime-run:stop-observed");
             Ok(())
         }
 
@@ -520,8 +521,18 @@ mod windows_main {
             let timeouts =
                 ServiceTimeouts::new(startup, shutdown).map_err(|error| error.to_string())?;
             let name = OsString::from(&config.service.name);
-            service_control::run_service(&name, RunningRuntime::new(config), timeouts)
-                .map_err(|error| error.to_string())
+            let trace_path = config
+                .stores
+                .workload_database
+                .with_extension("startup-trace");
+            let observer = move |event: &str| write_startup_stage(&trace_path, event);
+            service_control::run_service_with_observer(
+                &name,
+                RunningRuntime::new(config),
+                timeouts,
+                observer,
+            )
+            .map_err(|error| error.to_string())
         })();
         if let Err(error) = result {
             eprintln!("Windows service failed: {error}");
@@ -664,7 +675,26 @@ mod windows_main {
                 service_control::start_service(&service_name, timeout).map_err(|e| e.to_string())
             }
             "stop" => {
-                service_control::stop_service(&service_name, timeout).map_err(|e| e.to_string())
+                let trace_path = config
+                    .stores
+                    .workload_database
+                    .with_extension("startup-trace");
+                #[cfg(debug_assertions)]
+                {
+                    write_startup_stage(
+                        &trace_path,
+                        &format!(
+                        "scm-cli-stop:recovery-policy:pid={}:reset_period_seconds={}:restart_on_non_crash_failures={}:actions={:?}",
+                        std::process::id(),
+                        config.service.recovery.reset_period_seconds,
+                        config.service.recovery.restart_on_non_crash_failures,
+                        config.service.recovery.actions
+                        ),
+                    );
+                }
+                let observer = move |event: &str| write_startup_stage(&trace_path, event);
+                service_control::stop_service_with_observer(&service_name, timeout, observer)
+                    .map_err(|e| e.to_string())
             }
             "restart" => {
                 service_control::stop_service(&service_name, timeout).map_err(|e| e.to_string())?;

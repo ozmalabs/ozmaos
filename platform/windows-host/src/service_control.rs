@@ -73,7 +73,7 @@ pub enum ServiceStopReason {
     RuntimeExited,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct StopRequest {
     reason: ServiceStopReason,
     deadline: Instant,
@@ -162,33 +162,92 @@ impl ServiceTimeouts {
 /// timeout that lets the service executable terminate a wedged worker process.
 pub fn run_service<R: WindowsServiceRuntime>(
     service_name: &OsStr,
-    mut runtime: R,
+    runtime: R,
     timeouts: ServiceTimeouts,
 ) -> Result<(), ServiceControlError> {
+    run_service_with_observer(service_name, runtime, timeouts, |_| {})
+}
+
+/// Run the service lifecycle while emitting diagnostic lifecycle events.
+/// The observer is intended for debug evidence such as an append-only trace;
+/// it does not affect service control or runtime decisions.
+pub fn run_service_with_observer<R, O>(
+    service_name: &OsStr,
+    mut runtime: R,
+    timeouts: ServiceTimeouts,
+    observer: O,
+) -> Result<(), ServiceControlError>
+where
+    R: WindowsServiceRuntime,
+    O: Fn(&str) + Send + Sync + 'static,
+{
+    let started_at = Instant::now();
+    let observer: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(observer);
+    let service_pid = std::process::id();
     let (control_tx, control_rx) = mpsc::channel();
     let stop = ServiceStopToken::default();
     let handler_stop = stop.clone();
+    let handler_observer = Arc::clone(&observer);
     let status_handle =
         service_control_handler::register(service_name, move |control| match control {
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             ServiceControl::Stop => {
-                handler_stop
+                trace_event(
+                    &handler_observer,
+                    started_at,
+                    service_pid,
+                    "scm-control:stop-received",
+                );
+                let request = handler_stop
                     .request_stop(ServiceStopReason::Stop, Instant::now() + timeouts.shutdown);
+                trace_event(
+                    &handler_observer,
+                    started_at,
+                    service_pid,
+                    &format!("scm-control:stop-signaled:reason={:?}", request.reason),
+                );
                 let _ = control_tx.send(ServiceStopReason::Stop);
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Shutdown => {
-                handler_stop.request_stop(
+                trace_event(
+                    &handler_observer,
+                    started_at,
+                    service_pid,
+                    "scm-control:shutdown-received",
+                );
+                let request = handler_stop.request_stop(
                     ServiceStopReason::Shutdown,
                     Instant::now() + timeouts.shutdown,
+                );
+                trace_event(
+                    &handler_observer,
+                    started_at,
+                    service_pid,
+                    &format!("scm-control:shutdown-signaled:reason={:?}", request.reason),
                 );
                 let _ = control_tx.send(ServiceStopReason::Shutdown);
                 ServiceControlHandlerResult::NoError
             }
             ServiceControl::Preshutdown => {
-                handler_stop.request_stop(
+                trace_event(
+                    &handler_observer,
+                    started_at,
+                    service_pid,
+                    "scm-control:preshutdown-received",
+                );
+                let request = handler_stop.request_stop(
                     ServiceStopReason::Preshutdown,
                     Instant::now() + timeouts.shutdown,
+                );
+                trace_event(
+                    &handler_observer,
+                    started_at,
+                    service_pid,
+                    &format!(
+                        "scm-control:preshutdown-signaled:reason={:?}",
+                        request.reason
+                    ),
                 );
                 let _ = control_tx.send(ServiceStopReason::Preshutdown);
                 ServiceControlHandlerResult::NoError
@@ -207,6 +266,7 @@ pub fn run_service<R: WindowsServiceRuntime>(
     let startup_deadline = Instant::now() + timeouts.startup;
     let worker_stop = stop.clone();
     let worker_startup_deadline = startup_deadline;
+    let worker_observer = Arc::clone(&observer);
     let (ready_tx, ready_rx) = mpsc::channel();
     let (result_tx, result_rx) = mpsc::channel();
     if let Err(error) = thread::Builder::new()
@@ -221,6 +281,15 @@ pub fn run_service<R: WindowsServiceRuntime>(
             let _ = ready_tx.send(Ok(()));
             let run_result = runtime.run(worker_stop.clone());
             let request = worker_stop.request();
+            trace_event(
+                &worker_observer,
+                started_at,
+                service_pid,
+                &format!(
+                    "runtime-run:return:stop_requested={}:request={request:?}:result={run_result:?}",
+                    worker_stop.is_stop_requested()
+                ),
+            );
             let run_result = validate_runtime_exit(run_result, request);
             let reason = request
                 .map(|request| request.reason)
@@ -229,6 +298,12 @@ pub fn run_service<R: WindowsServiceRuntime>(
                 .map(|request| request.deadline)
                 .unwrap_or_else(|| Instant::now() + timeouts.shutdown);
             let shutdown_result = runtime.shutdown(reason, deadline);
+            trace_event(
+                &worker_observer,
+                started_at,
+                service_pid,
+                &format!("runtime-shutdown:return:reason={reason:?}:result={shutdown_result:?}"),
+            );
             let result = run_result.and(shutdown_result);
             let _ = result_tx.send(WorkerOutcome(result));
         })
@@ -259,6 +334,12 @@ pub fn run_service<R: WindowsServiceRuntime>(
         match control_rx.recv_timeout(startup_remaining.min(STATUS_POLL_INTERVAL)) {
             Ok(reason) => {
                 let request = stop.request_stop(reason, Instant::now() + timeouts.shutdown);
+                trace_event(
+                    &observer,
+                    started_at,
+                    service_pid,
+                    &format!("service-main:stop-observed:reason={reason:?}"),
+                );
                 status_handle.set_service_status(status(
                     ServiceState::StopPending,
                     ServiceControlAccept::empty(),
@@ -266,7 +347,14 @@ pub fn run_service<R: WindowsServiceRuntime>(
                     1,
                     timeouts.shutdown,
                 ))?;
-                return wait_for_shutdown(&status_handle, result_rx, request.deadline);
+                return wait_for_shutdown(
+                    &status_handle,
+                    result_rx,
+                    request.deadline,
+                    &observer,
+                    started_at,
+                    service_pid,
+                );
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -288,7 +376,15 @@ pub fn run_service<R: WindowsServiceRuntime>(
 
     loop {
         match result_rx.try_recv() {
-            Ok(outcome) => return report_worker_result(&status_handle, outcome),
+            Ok(outcome) => {
+                return report_worker_result(
+                    &status_handle,
+                    outcome,
+                    &observer,
+                    started_at,
+                    service_pid,
+                )
+            }
             Err(mpsc::TryRecvError::Disconnected) => {
                 status_handle.set_service_status(stopped_status(false))?;
                 return Err(ServiceControlError::WorkerStoppedWithoutResult);
@@ -300,6 +396,12 @@ pub fn run_service<R: WindowsServiceRuntime>(
             Ok(reason) => {
                 let deadline = Instant::now() + timeouts.shutdown;
                 let request = stop.request_stop(reason, deadline);
+                trace_event(
+                    &observer,
+                    started_at,
+                    service_pid,
+                    &format!("service-main:stop-observed:reason={reason:?}"),
+                );
                 status_handle.set_service_status(status(
                     ServiceState::StopPending,
                     ServiceControlAccept::empty(),
@@ -307,7 +409,14 @@ pub fn run_service<R: WindowsServiceRuntime>(
                     1,
                     timeouts.shutdown,
                 ))?;
-                return wait_for_shutdown(&status_handle, result_rx, request.deadline);
+                return wait_for_shutdown(
+                    &status_handle,
+                    result_rx,
+                    request.deadline,
+                    &observer,
+                    started_at,
+                    service_pid,
+                );
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -332,14 +441,31 @@ fn wait_for_shutdown(
     status_handle: &windows_service::service_control_handler::ServiceStatusHandle,
     result_rx: mpsc::Receiver<WorkerOutcome>,
     deadline: Instant,
+    observer: &Arc<dyn Fn(&str) + Send + Sync>,
+    started_at: Instant,
+    service_pid: u32,
 ) -> Result<(), ServiceControlError> {
     match receive_before_deadline(&result_rx, deadline) {
-        Ok(outcome) => report_worker_result(status_handle, outcome),
+        Ok(outcome) => {
+            report_worker_result(status_handle, outcome, observer, started_at, service_pid)
+        }
         Err(RecvTimeoutError::Timeout) => {
+            trace_event(
+                observer,
+                started_at,
+                service_pid,
+                "service-main:shutdown-timeout",
+            );
             status_handle.set_service_status(stopped_status(false))?;
             Err(ServiceControlError::TimedOut("shutdown"))
         }
         Err(RecvTimeoutError::Disconnected) => {
+            trace_event(
+                observer,
+                started_at,
+                service_pid,
+                "service-main:shutdown-worker-disconnected",
+            );
             status_handle.set_service_status(stopped_status(false))?;
             Err(ServiceControlError::WorkerStoppedWithoutResult)
         }
@@ -361,10 +487,34 @@ fn receive_before_deadline<T>(
 fn report_worker_result(
     status_handle: &windows_service::service_control_handler::ServiceStatusHandle,
     outcome: WorkerOutcome,
+    observer: &Arc<dyn Fn(&str) + Send + Sync>,
+    started_at: Instant,
+    service_pid: u32,
 ) -> Result<(), ServiceControlError> {
     let succeeded = outcome.0.is_ok();
+    trace_event(
+        observer,
+        started_at,
+        service_pid,
+        &format!(
+            "service-main:report-stopped:succeeded={succeeded}:result={:?}",
+            outcome.0
+        ),
+    );
     status_handle.set_service_status(stopped_status(succeeded))?;
     outcome.0.map_err(ServiceControlError::Runtime)
+}
+
+fn trace_event(
+    observer: &Arc<dyn Fn(&str) + Send + Sync>,
+    started_at: Instant,
+    service_pid: u32,
+    event: &str,
+) {
+    observer(&format!(
+        "scm-diagnostic:pid={service_pid}:elapsed_ms={}:event={event}",
+        started_at.elapsed().as_millis()
+    ));
 }
 
 fn status(
@@ -443,14 +593,57 @@ pub fn start_service(name: &OsStr, timeout: Duration) -> Result<(), ServiceContr
 }
 
 pub fn stop_service(name: &OsStr, timeout: Duration) -> Result<(), ServiceControlError> {
+    stop_service_with_observer(name, timeout, diagnostic_cli_trace)
+}
+
+/// Stop a service while emitting the pre/post SCM state and stop-control
+/// timing to a caller-selected diagnostic sink.
+pub fn stop_service_with_observer<O>(
+    name: &OsStr,
+    timeout: Duration,
+    observer: O,
+) -> Result<(), ServiceControlError>
+where
+    O: Fn(&str),
+{
     validate_timeout("stop", timeout)?;
+    let started_at = Instant::now();
     let manager = ServiceManager::local_computer(None::<&OsStr>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service(name, ServiceAccess::STOP | ServiceAccess::QUERY_STATUS)?;
-    if service.query_status()?.current_state != ServiceState::Stopped {
+    let before = service.query_status()?;
+    observer(&format!(
+        "scm-cli-stop:before:elapsed_ms=0:service={}:state={:?}:pid={:?}",
+        name.to_string_lossy(),
+        before.current_state,
+        before.process_id
+    ));
+    if before.current_state != ServiceState::Stopped {
         let _ = service.stop()?;
+        observer(&format!(
+            "scm-cli-stop:control-sent:elapsed_ms={}:service={}:prior_pid={:?}",
+            started_at.elapsed().as_millis(),
+            name.to_string_lossy(),
+            before.process_id
+        ));
         wait_for_state(&service, ServiceState::Stopped, timeout)?;
     }
+    let after = service.query_status()?;
+    observer(&format!(
+        "scm-cli-stop:after:elapsed_ms={}:service={}:state={:?}:pid={:?}:exit={:?}",
+        started_at.elapsed().as_millis(),
+        name.to_string_lossy(),
+        after.current_state,
+        after.process_id,
+        after.exit_code
+    ));
     Ok(())
+}
+
+fn diagnostic_cli_trace(event: &str) {
+    #[cfg(debug_assertions)]
+    eprintln!("{event}");
+    #[cfg(not(debug_assertions))]
+    let _ = event;
 }
 
 /// Stop within `timeout`, then mark the caller-selected service for deletion.
