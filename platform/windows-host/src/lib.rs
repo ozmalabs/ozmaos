@@ -1557,66 +1557,108 @@ fn pin_sqlite_database_sidecars_with(
     if expected.len() != 2 {
         return Err(PrivateSettingsBackendError::Denied);
     }
-    let mut handles = Vec::with_capacity(2);
-    for (index, suffix) in ["-wal", "-shm"].iter().enumerate() {
-        if should_fail(handles.len()) {
-            return Err(PrivateSettingsBackendError::Denied);
-        }
-        let mut sidecar = path.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        let sidecar_path = PathBuf::from(sidecar);
-        let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
-        let open = || {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .share_mode(sharing)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&sidecar_path)
-        };
-        let handle = match (&expected[index], open()) {
-            (Some(expected), Ok(handle)) if same_windows_file_object(&expected.handle, &handle) => {
-                handle
+    // Retain whether each handle belongs to a sidecar created by this exact
+    // acquisition. If a later acquisition step fails, rollback may delete
+    // only those objects through their open handles; never unlink a sidecar by
+    // name, since an existing WAL can contain committed data needed at reopen.
+    let mut handles: Vec<(File, bool)> = Vec::with_capacity(2);
+    let acquired = (|| {
+        for (index, suffix) in ["-wal", "-shm"].iter().enumerate() {
+            if should_fail(handles.len()) {
+                return Err(PrivateSettingsBackendError::Denied);
             }
-            (Some(_), _) => return Err(PrivateSettingsBackendError::Denied),
-            (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
-                let create = OpenOptions::new()
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = PathBuf::from(sidecar);
+            let sharing = FILE_SHARE_READ | FILE_SHARE_WRITE;
+            let open = || {
+                OpenOptions::new()
                     .read(true)
                     .write(true)
-                    .create_new(true)
                     .share_mode(sharing)
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(&sidecar_path);
-                match create {
-                    Ok(handle) => handle,
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                        return Err(PrivateSettingsBackendError::Denied)
-                    }
-                    Err(_) => return Err(PrivateSettingsBackendError::Denied),
+                    .open(&sidecar_path)
+            };
+            let (handle, created) = match (&expected[index], open()) {
+                (Some(expected), Ok(handle))
+                    if same_windows_file_object(&expected.handle, &handle) =>
+                {
+                    (handle, false)
                 }
+                (Some(_), _) => return Err(PrivateSettingsBackendError::Denied),
+                (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+                    };
+                    let create = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create_new(true)
+                        .share_mode(sharing)
+                        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                        .open(&sidecar_path);
+                    match create {
+                        Ok(handle) => (handle, true),
+                        Err(_) => return Err(PrivateSettingsBackendError::Denied),
+                    }
+                }
+                (None, _) => return Err(PrivateSettingsBackendError::Denied),
+            };
+            handles.push((handle, created));
+            let handle = &handles.last().expect("sidecar handle just inserted").0;
+            let metadata = handle
+                .metadata()
+                .map_err(|_| PrivateSettingsBackendError::Denied)?;
+            if !metadata.is_file()
+                || metadata.file_attributes()
+                    & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                    != 0
+                || metadata.len() > SETTINGS_SQLITE_MAX_BYTES
+            {
+                return Err(PrivateSettingsBackendError::CorruptState);
             }
-            (None, _) => return Err(PrivateSettingsBackendError::Denied),
-        };
-        let metadata = handle
-            .metadata()
-            .map_err(|_| PrivateSettingsBackendError::Denied)?;
-        if !metadata.is_file()
-            || metadata.file_attributes()
-                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
-                != 0
-            || metadata.len() > SETTINGS_SQLITE_MAX_BYTES
-        {
-            return Err(PrivateSettingsBackendError::CorruptState);
+            validate_settings_database_path(&sidecar_path, false)?;
+            let current = open().map_err(|_| PrivateSettingsBackendError::Denied)?;
+            if !same_windows_file_object(&handle, &current) {
+                return Err(PrivateSettingsBackendError::Denied);
+            }
+            drop(current);
         }
-        validate_settings_database_path(&sidecar_path, false)?;
-        let current = open().map_err(|_| PrivateSettingsBackendError::Denied)?;
-        if !same_windows_file_object(&handle, &current) {
-            return Err(PrivateSettingsBackendError::Denied);
+        Ok(())
+    })();
+    if let Err(error) = acquired {
+        let mut rollback_complete = true;
+        for (handle, created) in &handles {
+            if *created {
+                rollback_complete &= delete_opened_sqlite_sidecar(handle);
+            }
         }
-        drop(current);
-        handles.push(handle);
+        return Err(if rollback_complete {
+            error
+        } else {
+            PrivateSettingsBackendError::CorruptState
+        });
     }
-    Ok(handles)
+    Ok(handles.into_iter().map(|(handle, _)| handle).collect())
+}
+
+/// Mark a newly-created SQLite sidecar for deletion by its handle. The handle
+/// identity is the authority for rollback; pathname deletion would race with
+/// replacement and could discard an unrelated committed WAL.
+fn delete_opened_sqlite_sidecar(handle: &File) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    };
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle() as HANDLE,
+            FileDispositionInfo,
+            &disposition as *const _ as *const _,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        ) != 0
+    }
 }
 
 fn same_windows_file_object(left: &File, right: &File) -> bool {
@@ -10728,6 +10770,43 @@ mod sqlite_private_settings_tests {
         );
         drop(reopened);
         drop(reopened_lease);
+    }
+
+    #[test]
+    fn sqlite_failed_sidecar_acquisition_removes_only_sidecars_it_created() {
+        let directory = TestDirectory::new();
+        let database = directory.path().join("sidecar-created-rollback.sqlite");
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch("CREATE TABLE rollback(value TEXT);")
+                .unwrap();
+        }
+        let wal = PathBuf::from(format!("{}-wal", database.display()));
+        let shm = PathBuf::from(format!("{}-shm", database.display()));
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+
+        // The injected cut occurs after creating and pinning WAL but before
+        // attempting SHM. Failed acquisition must remove the exact WAL object
+        // through its retained handle and leave the absent SHM absent.
+        assert!(matches!(
+            pin_sqlite_database_sidecars_with_failure_after(&database, &[None, None], 1),
+            Err(PrivateSettingsBackendError::Denied)
+        ));
+        assert!(
+            !wal.exists(),
+            "new WAL sidecar from failed acquisition was not rolled back"
+        );
+        assert!(!shm.exists());
+
+        let reopened = Connection::open(&database).unwrap();
+        assert_eq!(
+            reopened
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
     }
 
     #[test]
