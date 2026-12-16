@@ -5797,6 +5797,35 @@ manifest/claim resolver, controller authorizer, freshness source, issuance or
 revocation endpoint, downstream reconciliation, or production effect adapter;
 it does not establish joined P2.
 
+**Owner-side provider invocation audit (2026-12-16):** the gate now has an
+owner entry point that holds the authenticated worker-channel session fence,
+resolves `CapabilityDispatchStore` state, requires the exact active generation
+and a persisted Ready receipt, resolves a manifest projection by dispatch
+digest, reads provider policy time, then checks controller route scope and
+provider-local `pg1_` claims before calling the actual `LocalItemStore::put`
+provider method. The owner API is compiled only for tests/QEMU smoke and is
+not wired into an effect-serving protocol. Its integration fixture uses a real
+persistent dispatch journal, worker launch/session registry, provider grant
+journal, and OzmaFS store. It proves route denial and absent/revoked grants
+leave the store unchanged; after separate test-only grant issuance and route
+authorization, the put commits once and exact retry replays. It also denies
+pre-readiness, generation mismatch, dispatch recovery, and a revoked worker
+session before routing.
+
+The callsite audit found that the existing `BrokerServices` mutations are
+app-session provider operations: they receive `AppSessionContext`, use local
+operation policy, and have no controller dispatch mapping or A4 grant context.
+The O1 lifecycle API takes `ozc1_` controller-to-Ozmad authority and rejects
+A4 context; that credential is not accepted for provider effects. No existing
+production effect protocol provides an authenticated controller route plus
+provider grant. Production still lacks the A4 request ingress, a trusted
+controller-capability manifest catalog/resolver, controller route policy,
+provider monotonic clock/current-policy revision and revocation source, and a
+trusted `pg1_` issuer/bootstrap. These absent inputs are guarded by explicit
+deny-all sources; the test manifest/time/issuer are fixtures only. No A6
+signing domain is reused, and the existing signing-domain separation remains
+unchanged.
+
 Publisher evidence remains aligned to A6's domain boundaries. OzmaOS accepts
 the shared portable-app publisher ML-DSA-65 vector, rejects its sibling OS
 domain signatures, rejects exact challenge replay after durable replay-journal
