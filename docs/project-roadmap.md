@@ -6751,3 +6751,48 @@ continuity return `outcome_uncertain`. Current report:
 SHA-256 `81e13adfd5d66a842ba61945a4fc2476d768a22513d458b1e963808a3854d598`;
 it validates with the current 3B report validator. Power-loss durability,
 production app/host authority, and qualified storage remain open.
+
+### A4.4 joint field-map review follow-up (2026-12-17)
+
+Reviewed the pending map in SDK candidate `controller-migration/a44-contract`
+against the OzmaOS dispatch, provider-grant, and O1 records. Keep the historical
+SDK pins `549db9b` and `cb78be1` as evidence only; they differ on lease
+identity, so the selected draft representation must be recorded as the new
+contract decision rather than inferred from either historical pin. These contracts are unpublished, so the project
+does not need ABI 1.0 negotiation, legacy identity fallback, or an old-reader
+compatibility matrix; use one direct qualified-reference contract.
+
+The map's `{mesh,id}` session reference and `{kind,ref:{mesh,id}}` principal
+reference preserve authority and identity boundaries. Its provider grant is a
+separate `pg1_` selector/token context, and the proposed provider must intersect
+it with controller route authorization before an effect. The prose still has
+an older node-principal example `{kind,id}` in the Principals section, which
+conflicts with the qualified shape; align that example before treating the SDK
+candidate as an agreed field map. Keep `ozc1_` O1 lifecycle authority and all
+A6 signing domains separate from provider grants.
+
+OzmaOS dispatch coverage currently persists qualified principal/session,
+dispatch and manifest revision, process instance, SDK lease scope/vector,
+resource-lease identity, and fencing epoch. Worker lifecycle coverage has
+durable dispatch/workload joins and a QEMU-feature reconnect/adoption fixture.
+Open production joins are the authenticated request-context ingress and grant
+issuer, provider identity allowlist and policy-freshness source, revocation
+serialized with effect admission, principal-kind and `on_behalf_of`
+preservation, event `request_id == delivery_id` validation, stable `effect_id`
+and downstream reconciliation of `Pending` effects. The dispatch journal's
+lease records do not yet establish worker lease delivery, provider-enforced
+exclusive fencing for every write, or a recoverable hot-swap hand-off saga.
+Joined P2 and production O1 remain open.
+
+For the O1 ownership split, OzmaOS owns the trusted resolver, issuer, and
+single-owner runtime composition. The controller owns its
+`ozma-capability::WorkloadBackend` adapter. The adapter should call the
+authenticated Ozmad CapabilityControl protocol over its local Unix socket;
+the production socket must use `BrokerListener::run_capability_control_forwarded`
+and feed the existing broker runtime's serialized owner queue. Do not call the
+QEMU-only `o1-p2-dev-endpoint` as a production surface or create a second
+mutable workload owner. The current production broker still installs deny-all
+O1 authority, so this identifies the intended seam, not a completed or trusted
+endpoint. O1 grant issuance remains blocked on a dedicated provisioned and
+rotatable key; do not reuse node identity, A4 provider-grant, or A6 signing
+keys.
