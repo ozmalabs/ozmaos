@@ -5875,3 +5875,20 @@ or verifier, production dispatch resolver over the owner’s mutable store,
 receipt-journal installation, handler effect implementation, or `main`
 composition. `DenyAllO1ControlGrantVerifier` is available to keep incomplete
 assemblies fail-closed. O1 and joined P2 remain open.
+
+### A4 ABI 1.1 lease delivery validation (2026-12-16)
+
+Added `capability_lease_delivery::validate_delivery` as an OzmaOS boundary
+validator for the SDK candidate's kind-specific `register.leases` shape. It
+requires exactly one delivered entry for every caller-supplied manifest
+resource, with no duplicate or extra IDs, matching lease kinds, exactly the
+kind's data field (`path`, `name`, `handle`, `address`, or `egress`), and a
+positive epoch exactly for exclusive leases. It covers all eight kinds and
+rejects unknown JSON fields, malformed values, invalid port addresses, and
+empty/invalid egress lists. Four focused tests pass.
+
+This is validation scaffolding only: Ozmad does not yet authenticate/load the
+manifest projection, resolve or mint provider grants, send the records in a
+worker `register` frame, or enforce each grant through a kind-specific provider
+adapter. Resource fencing enforcement and hot-swap epoch transfer remain open.
+No compatibility path was added for the unpublished contract.
