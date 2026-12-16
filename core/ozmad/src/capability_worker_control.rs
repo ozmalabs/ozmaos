@@ -186,6 +186,7 @@ pub struct CapabilityStartRequest {
 /// lease identities from its own successful preparation result.
 #[derive(Debug, Clone)]
 pub struct CapabilityDispatchIntent {
+    pub controller_id: String,
     pub dispatch_id: String,
     pub manifest_digest: String,
     pub template_id: String,
@@ -304,7 +305,8 @@ impl CapabilityWorkerControl {
         }
         let fencing_epoch = workload.fencing_token;
         let record = CapabilityDispatchRecord {
-            schema_version: 2,
+            schema_version: 3,
+            controller_id: request.intent.controller_id,
             dispatch_id: request.intent.dispatch_id,
             manifest_digest: request.intent.manifest_digest,
             template_id: request.intent.template_id,
@@ -945,7 +947,8 @@ fn validate_dispatch_intent(
         return Err(CapabilityWorkerControlError::InvalidIntent);
     }
     let preview = CapabilityDispatchRecord {
-        schema_version: 2,
+        schema_version: 3,
+        controller_id: intent.controller_id.clone(),
         dispatch_id: intent.dispatch_id.clone(),
         manifest_digest: intent.manifest_digest.clone(),
         template_id: intent.template_id.clone(),
@@ -991,7 +994,8 @@ mod tests {
 
     fn record() -> CapabilityDispatchRecord {
         CapabilityDispatchRecord {
-            schema_version: 2,
+            schema_version: 3,
+            controller_id: "controller-test".into(),
             dispatch_id: "dispatch-1".into(),
             manifest_digest: "a".repeat(64),
             template_id: "grid.read".into(),

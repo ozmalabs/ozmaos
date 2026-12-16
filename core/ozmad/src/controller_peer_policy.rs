@@ -9,6 +9,7 @@ use crate::broker::{BrokerFault, PeerCredentials};
 use crate::capability_control_protocol::{
     CapabilityControlAuthorizer, CapabilityControlOperation, CapabilityControlRequest,
 };
+use crate::capability_dispatch::CapabilityDispatchRecord;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
@@ -19,14 +20,14 @@ const MAX_POLICY_BYTES: u64 = 64 * 1024;
 const MAX_BINDINGS: usize = 1024;
 const MAX_CONTROLLER_ID_BYTES: usize = 128;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
     format: u32,
     bindings: Vec<PolicyBinding>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyBinding {
     uid: u32,
@@ -156,6 +157,25 @@ impl ControllerPeerPolicy {
             .iter()
             .find(|binding| binding.uid == peer.uid && binding.gid == peer.gid)
     }
+
+    /// Bind the authenticated local controller to the exact persisted
+    /// dispatch selected by the request. This still does not establish that
+    /// lifecycle state is current or that a provider grant is valid.
+    pub fn authorize_dispatch(
+        &mut self,
+        peer: PeerCredentials,
+        request: &CapabilityControlRequest,
+        record: &CapabilityDispatchRecord,
+    ) -> Result<ControllerPeerContext, BrokerFault> {
+        let context = self.authorize(peer, request)?;
+        record.validate().map_err(|_| BrokerFault::Denied)?;
+        if context.controller_id != record.controller_id
+            || context.dispatch_id != record.dispatch_id
+        {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(context)
+    }
 }
 
 impl CapabilityControlAuthorizer for ControllerPeerPolicy {
@@ -191,4 +211,137 @@ fn valid_controller_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capability_dispatch::{QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease};
+
+    fn policy() -> ControllerPeerPolicy {
+        ControllerPeerPolicy::from_policy_file(PolicyFile {
+            format: 1,
+            bindings: vec![PolicyBinding {
+                uid: 41001,
+                gid: 41001,
+                controller_id: "controller-east".into(),
+                operations: BTreeSet::from([
+                    CapabilityControlOperation::Capabilities,
+                    CapabilityControlOperation::Start,
+                ]),
+            }],
+        })
+        .unwrap()
+    }
+
+    fn peer() -> PeerCredentials {
+        PeerCredentials {
+            pid: 100,
+            uid: 41001,
+            gid: 41001,
+        }
+    }
+
+    fn request(operation: CapabilityControlOperation) -> CapabilityControlRequest {
+        CapabilityControlRequest {
+            schema_version: crate::capability_control_protocol::CAPABILITY_CONTROL_SCHEMA_VERSION,
+            request_id: "request-1".into(),
+            operation,
+            payload: crate::capability_control_protocol::CapabilityDispatchTarget {
+                dispatch_id: "dispatch-1".into(),
+            },
+        }
+    }
+
+    fn dispatch(controller_id: &str) -> CapabilityDispatchRecord {
+        let session = QualifiedRef {
+            mesh: "mesh-a".into(),
+            id: "session-1".into(),
+        };
+        CapabilityDispatchRecord {
+            schema_version: 3,
+            controller_id: controller_id.into(),
+            dispatch_id: "dispatch-1".into(),
+            manifest_digest: "a".repeat(64),
+            template_id: "grid.read".into(),
+            principal: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "principal-1".into(),
+            },
+            instance: QualifiedRef {
+                mesh: "mesh-a".into(),
+                id: "instance-1".into(),
+            },
+            session: session.clone(),
+            sdk_lease: SdkServiceDispatchLease {
+                lease_id: "sdk-lease-1".into(),
+                scope_kind: SdkLeaseScopeKind::Session,
+                scope: session,
+            },
+            ozma_workload_id: "mesh-workload-1".into(),
+            ozma_resource_lease_id: "resource-lease-1".into(),
+            ozma_resource_fencing_epoch: 1,
+        }
+    }
+
+    #[test]
+    fn authorizes_only_configured_peer_operation_and_controller_dispatch_pair() {
+        let mut policy = policy();
+        assert!(policy.preflight(peer()).is_ok());
+        assert_eq!(
+            policy
+                .authorize_dispatch(
+                    peer(),
+                    &request(CapabilityControlOperation::Start),
+                    &dispatch("controller-east")
+                )
+                .unwrap()
+                .controller_id,
+            "controller-east"
+        );
+        assert_eq!(
+            policy.authorize_dispatch(
+                peer(),
+                &request(CapabilityControlOperation::Start),
+                &dispatch("controller-west"),
+            ),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            policy.authorize(peer(), &request(CapabilityControlOperation::Revoke)),
+            Err(BrokerFault::Denied)
+        );
+        assert_eq!(
+            policy.preflight(PeerCredentials { uid: 7, ..peer() }),
+            Err(BrokerFault::Denied)
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_peers_and_controller_ids() {
+        let binding = PolicyBinding {
+            uid: 41001,
+            gid: 41001,
+            controller_id: "controller-east".into(),
+            operations: BTreeSet::from([CapabilityControlOperation::Start]),
+        };
+        for bindings in [
+            vec![binding.clone(), binding.clone()],
+            vec![
+                binding.clone(),
+                PolicyBinding {
+                    uid: 41002,
+                    gid: 41002,
+                    controller_id: "controller-east".into(),
+                    operations: BTreeSet::from([CapabilityControlOperation::Start]),
+                },
+            ],
+        ] {
+            assert!(ControllerPeerPolicy::from_policy_file(PolicyFile {
+                format: 1,
+                bindings
+            })
+            .is_err());
+        }
+    }
 }

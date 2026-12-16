@@ -2566,6 +2566,7 @@ mod tests {
                 CapabilityPrepareRequest {
                     dispatch_request_id: "p2-prepare-commit".into(),
                     intent: CapabilityDispatchIntent {
+                        controller_id: "controller-test".into(),
                         dispatch_id: dispatch_id.clone(),
                         manifest_digest: fixture["identity"]["manifestDigest"]
                             .as_str()
@@ -3054,6 +3055,7 @@ mod tests {
                 CapabilityPrepareRequest {
                     dispatch_request_id: "p2-native-prepare-commit".into(),
                     intent: CapabilityDispatchIntent {
+                        controller_id: "controller-test".into(),
                         dispatch_id: dispatch_id.clone(),
                         manifest_digest: fixture["identity"]["manifestDigest"]
                             .as_str()
@@ -3132,6 +3134,7 @@ mod tests {
             let request_id = step_request(operation_name);
             let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
                 CapabilityControlOperation::Start,
+                "controller-test",
                 dispatch_id.clone(),
                 request_id.clone(),
                 generation,
@@ -3206,6 +3209,7 @@ mod tests {
         let o1_observation = {
             let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
                 CapabilityControlOperation::Observe,
+                "controller-test",
                 dispatch_id.clone(),
                 "p2-native-observe-ready",
                 generation,
@@ -3318,6 +3322,7 @@ mod tests {
         let stop_result = {
             let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
                 CapabilityControlOperation::Stop,
+                "controller-test",
                 dispatch_id.clone(),
                 stop_request_id.clone(),
                 generation,
@@ -3408,6 +3413,7 @@ mod tests {
         };
         let submit = workload_submit("node-local");
         let intent = CapabilityDispatchIntent {
+            controller_id: "controller-test".into(),
             dispatch_id: "dispatch-1".into(),
             manifest_digest: "c".repeat(64),
             template_id: "grid.read".into(),
@@ -3591,6 +3597,7 @@ mod tests {
                 CapabilityPrepareRequest {
                     dispatch_request_id: "dispatch-prepare-1".into(),
                     intent: CapabilityDispatchIntent {
+                        controller_id: "controller-test".into(),
                         dispatch_id: "dispatch-revoke".into(),
                         manifest_digest: "d".repeat(64),
                         template_id: "grid.read".into(),
@@ -3742,6 +3749,7 @@ mod tests {
                 CapabilityPrepareRequest {
                     dispatch_request_id: "dispatch-prepare-1".into(),
                     intent: CapabilityDispatchIntent {
+                        controller_id: "controller-test".into(),
                         dispatch_id: "dispatch-uncertain".into(),
                         manifest_digest: "e".repeat(64),
                         template_id: "grid.read".into(),

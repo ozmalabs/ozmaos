@@ -678,6 +678,7 @@ impl CapabilityControlAuthorizer for FixtureO1Authorizer {
         }
         let authorized = AuthorizedCapabilityLifecycle::from_verified_policy(
             request.operation,
+            "controller-test",
             self.dispatch_id.clone(),
             request.request_id.clone(),
             self.generation,
@@ -994,6 +995,7 @@ mod tests {
         let trusted_prepare = CapabilityPrepareRequest {
             dispatch_request_id: "p2-prepare-1".into(),
             intent: CapabilityDispatchIntent {
+                controller_id: "controller-test".into(),
                 dispatch_id: "dispatch-p2-grid".into(),
                 manifest_digest: "a".repeat(64),
                 template_id: "grid.read".into(),
@@ -1305,6 +1307,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     let dispatch_path = directory.join("dispatch.json");
     let mut control = CapabilityWorkerControl::open(&dispatch_path).map_err(io::Error::other)?;
     let intent = CapabilityDispatchIntent {
+        controller_id: "controller-test".into(),
         dispatch_id: dispatch_id.clone(),
         manifest_digest: fixture["identity"]["manifestDigest"]
             .as_str()
@@ -1435,12 +1438,13 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
             O1EndpointReceiptJournal::open(&o1_receipt_path).map_err(io::Error::other)?;
         let bytes = serde_json::to_vec(&pending_request).map_err(io::Error::other)?;
         let pending_scope = o1_receipt_scope_for_fields(&[
-            credential.identity.node_id.0.as_bytes(),
-            credential.identity.public_key_fingerprint.0.as_bytes(),
-            credential.credential_id.as_bytes(),
+            b"controller-test",
+            membership.identity.node_id.0.as_bytes(),
+            membership.identity.public_key_fingerprint.0.as_bytes(),
+            membership.credential_id.as_bytes(),
             dispatch_id.as_bytes(),
         ])
-        .map_err(io::Error::other)?;
+        .map_err(|_| invalid("O1 receipt scope"))?;
         if !matches!(
             journal.begin(&pending_scope, pending_id, &bytes),
             Ok(O1ReceiptBegin::Execute(_))

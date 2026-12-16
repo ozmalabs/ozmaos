@@ -5535,9 +5535,28 @@ kernel `(uid,gid)` pair to one stable controller ID and an explicit operation
 set, rejects duplicate pairs/controller IDs and unknown fields, and loads only
 a bounded root-owned non-writable file. It deliberately does not treat PID as
 controller identity. This is not yet loaded by `main.rs` or wired to an O1
-listener. The dispatch record still has no controller ID, so this policy
-cannot yet prove that the selected dispatch belongs to that controller. Next,
-revise the unpublished dispatch record directly to bind controller identity
-and qualified SDK session, then resolve active dispatch, lease, generation,
-and artifact state before composing provider-grant checks and forwarding
-effects through the single runtime owner. Tests were not run in this increment.
+listener. The initial scaffold could not prove dispatch ownership; the schema
+binding below closes that specific gap. Current lifecycle, generation,
+artifact, and provider-grant resolution plus forwarding through the single
+runtime owner remain open.
+
+**Controller-bound dispatch records (2026-12-16):** Revised unpublished
+`CapabilityDispatchRecord` to schema 3 and its private snapshot format to 3.
+The trusted `CapabilityDispatchIntent` now carries `controller_id`; prepare
+copies it into durable state and validates it as an identifier. The peer policy
+has an `authorize_dispatch` operation that checks exact controller ownership
+and dispatch ID against that record after enforcing the configured operation
+allowlist. Receipt scopes now include the stable controller ID. This directly
+replaces the earlier record shape; there is no persisted-format fallback.
+Fixture constructors use an explicit synthetic `controller-test` ID. Production
+policy loading/listener installation, current dispatch-state and generation
+resolution, artifact binding, provider-grant verification, and single-owner
+runtime integration remain open. Formatting and `git diff --check` pass.
+Verification: `cargo check -p ozmad --features qemu-smoke`,
+`cargo test -p ozmad capability_dispatch::tests` (15 passed),
+`cargo test -p ozmad controller_peer_policy::tests` (2 passed),
+`cargo test -p ozmad capability_control` (27 passed), and
+`cargo test -p ozmad --features qemu-smoke p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup`
+(1 passed). The P2 fixture result is synthetic development evidence; it does
+not prove production peer-policy loading, live dispatch resolution, provider
+grants, owner-loop installation, or joined P2 acceptance.

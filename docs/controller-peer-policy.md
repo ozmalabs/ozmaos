@@ -23,11 +23,13 @@ symlink or hard-link substitution.
 Each `(uid, gid)` pair and controller ID appears once. Use a dedicated local
 Unix identity for each controller. Kernel PID is intentionally not a stable
 controller identity. This mapping authorizes only the listed controller and
-operations; dispatch records must separately bind that controller to the
-qualified principal/session, SDK lease, generation, artifact, and Ozma resource
-lease before effects. Provider grants must also be verified at each effect
-boundary. This policy loader is not yet installed into the runtime listener,
-and it does not itself authorize dispatch records or provider effects.
+operations. Dispatch record schema 3 stores that controller ID alongside the
+qualified principal/session, SDK lease, workload, Ozma resource lease, and
+fencing epoch. `ControllerPeerPolicy::authorize_dispatch` checks the policy
+identity and requested dispatch against the persisted record. It does not yet
+check current lifecycle, generation, artifact, or provider grant; those checks
+must happen before effects. The policy loader is not yet installed into the
+runtime listener.
 
 This is an unpublished greenfield contract. Historical SDK pins do not require
 fallback formats or compatibility parsing.

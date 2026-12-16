@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_ID_BYTES: usize = 128;
-const DISPATCH_STORE_VERSION: u32 = 2;
+const DISPATCH_STORE_VERSION: u32 = 3;
 const MAX_DISPATCH_STORE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DISPATCH_RECORDS: usize = 4096;
 const MAX_DISPATCH_RECEIPTS: usize = 8192;
@@ -67,6 +67,7 @@ impl SdkServiceDispatchLease {
 #[serde(deny_unknown_fields)]
 pub struct CapabilityDispatchRecord {
     pub schema_version: u32,
+    pub controller_id: String,
     pub dispatch_id: String,
     pub manifest_digest: String,
     pub template_id: String,
@@ -83,10 +84,11 @@ pub struct CapabilityDispatchRecord {
 
 impl CapabilityDispatchRecord {
     pub fn validate(&self) -> Result<(), DispatchRecordError> {
-        if self.schema_version != 2 {
+        if self.schema_version != 3 {
             return Err(DispatchRecordError::UnsupportedVersion);
         }
         validate_component(&self.dispatch_id, "dispatch id")?;
+        validate_component(&self.controller_id, "controller id")?;
         validate_digest(&self.manifest_digest)?;
         validate_component(&self.template_id, "template id")?;
         self.principal.validate()?;
@@ -1446,7 +1448,8 @@ mod tests {
 
     fn record() -> CapabilityDispatchRecord {
         CapabilityDispatchRecord {
-            schema_version: 2,
+            schema_version: 3,
+            controller_id: "controller-test".into(),
             dispatch_id: "dispatch-1".into(),
             manifest_digest: "a".repeat(64),
             template_id: "grid.read".into(),
@@ -1585,7 +1588,7 @@ mod tests {
     #[test]
     fn rejects_unknown_versions_and_unknown_fields() {
         let mut newer = record();
-        newer.schema_version = 3;
+        newer.schema_version = 4;
         assert_eq!(
             newer.validate(),
             Err(DispatchRecordError::UnsupportedVersion)

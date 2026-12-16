@@ -31,6 +31,7 @@ use serde_json::json;
 /// operation and dispatch. The payload itself contributes only selectors.
 #[derive(Debug, Clone)]
 pub struct AuthorizedCapabilityLifecycle {
+    controller_id: String,
     operation: CapabilityControlOperation,
     dispatch_id: String,
     request_id: String,
@@ -45,6 +46,7 @@ impl AuthorizedCapabilityLifecycle {
     #[allow(dead_code)] // Called by the trusted O1 authorizer when composed.
     pub(crate) fn from_verified_policy(
         operation: CapabilityControlOperation,
+        controller_id: impl Into<String>,
         dispatch_id: impl Into<String>,
         request_id: impl Into<String>,
         generation: u64,
@@ -53,6 +55,7 @@ impl AuthorizedCapabilityLifecycle {
         time: LocalAdmissionTime,
     ) -> Result<Self, BrokerFault> {
         let dispatch_id = dispatch_id.into();
+        let controller_id = controller_id.into();
         let request_id = request_id.into();
         if !matches!(
             operation,
@@ -64,7 +67,8 @@ impl AuthorizedCapabilityLifecycle {
                 | CapabilityControlOperation::Cancel
                 | CapabilityControlOperation::Reconcile
                 | CapabilityControlOperation::Revoke
-        ) || !valid_id(&dispatch_id)
+        ) || !valid_id(&controller_id)
+            || !valid_id(&dispatch_id)
             || !valid_id(&request_id)
             || (operation == CapabilityControlOperation::Start && generation == 0)
         {
@@ -74,6 +78,7 @@ impl AuthorizedCapabilityLifecycle {
             return Err(BrokerFault::InvalidRequest);
         }
         Ok(Self {
+            controller_id,
             operation,
             dispatch_id,
             request_id,
@@ -97,6 +102,7 @@ impl AuthorizedCapabilityLifecycle {
             || prepare_request.dispatch_request_id != self.request_id
             || prepare_request.dispatch_request_id != self.trusted.request_id
             || prepare_request.intent.dispatch_id != self.dispatch_id
+            || prepare_request.intent.controller_id != self.controller_id
             || !valid_id(&prepare_request.workload.request_id)
         {
             return Err(BrokerFault::InvalidRequest);
@@ -109,6 +115,7 @@ impl AuthorizedCapabilityLifecycle {
 impl O1ReceiptScope for AuthorizedCapabilityLifecycle {
     fn o1_receipt_scope(&self) -> Result<Vec<u8>, BrokerFault> {
         o1_receipt_scope_for_fields(&[
+            self.controller_id.as_bytes(),
             self.credential.identity.node_id.0.as_bytes(),
             self.credential.identity.public_key_fingerprint.0.as_bytes(),
             self.credential.credential_id.as_bytes(),
@@ -504,6 +511,7 @@ mod authorization_boundary_tests {
         CapabilityPrepareRequest {
             dispatch_request_id: request_id.into(),
             intent: CapabilityDispatchIntent {
+                controller_id: "controller-test".into(),
                 dispatch_id: dispatch_id.into(),
                 manifest_digest: "manifest-a".into(),
                 template_id: "template-a".into(),
@@ -533,6 +541,7 @@ mod authorization_boundary_tests {
         assert_eq!(
             AuthorizedCapabilityLifecycle::from_verified_policy(
                 CapabilityControlOperation::Start,
+                "controller-test",
                 "dispatch-a",
                 "request-a",
                 0,
@@ -546,6 +555,7 @@ mod authorization_boundary_tests {
         assert_eq!(
             AuthorizedCapabilityLifecycle::from_verified_policy(
                 CapabilityControlOperation::Start,
+                "controller-test",
                 "",
                 "request-a",
                 1,
@@ -561,6 +571,7 @@ mod authorization_boundary_tests {
         assert_eq!(
             AuthorizedCapabilityLifecycle::from_verified_policy(
                 CapabilityControlOperation::Observe,
+                "controller-test",
                 "dispatch-a",
                 "request-a",
                 0,
@@ -578,6 +589,7 @@ mod authorization_boundary_tests {
         let (credential, trusted, time) = trusted();
         let authorization = AuthorizedCapabilityLifecycle::from_verified_policy(
             CapabilityControlOperation::Prepare,
+            "controller-test",
             "dispatch-a",
             "request-a",
             0,
@@ -600,6 +612,7 @@ mod authorization_boundary_tests {
 
         let non_prepare = AuthorizedCapabilityLifecycle::from_verified_policy(
             CapabilityControlOperation::Observe,
+            "controller-test",
             "dispatch-a",
             "request-a",
             0,
