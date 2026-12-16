@@ -98,8 +98,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-    PIPE_WAIT,
+    ImpersonateNamedPipeClient, PeekNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess,
@@ -15168,6 +15168,51 @@ fn read_initial_frame_byte(pipe: HANDLE, deadline: Instant) -> Result<u8, HostBo
     }
 }
 
+/// Wait until the connected client has queued its first frame byte without
+/// starting a cancellable overlapped read. Canceling a read at a polling
+/// boundary could consume a byte in the completion race, so poll availability
+/// first and read only once data is present.
+fn read_initial_frame_byte_until_shutdown<S>(
+    pipe: HANDLE,
+    deadline: Instant,
+    mut shutdown: S,
+) -> Result<Option<u8>, HostBoundaryError>
+where
+    S: FnMut() -> bool,
+{
+    loop {
+        if shutdown() {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(HostBoundaryError::PipeInitialFrameTimeout);
+        }
+        let mut available = 0_u32;
+        if unsafe {
+            PeekNamedPipe(
+                pipe,
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(HostBoundaryError::PipeConnectFailed);
+        }
+        if available > 0 {
+            return read_initial_frame_byte(pipe, deadline).map(Some);
+        }
+        thread::sleep(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10)),
+        );
+    }
+}
+
 /// Run a bounded sequential listener. Each accepted client is authorized by
 /// the same injected authority, serves one request, and is then disconnected.
 /// Shutdown is polled between clients and during the short accept polls. A
@@ -15512,9 +15557,19 @@ where
                 .checked_add(exchange_timeout)
                 .ok_or(ListenerError::InvalidPipeTimeout)?;
             let prefetched_length_high_byte =
-                match read_initial_frame_byte(accepted_pipe.0, connection_setup_deadline) {
-                    Ok(value) if value == 0 => value,
-                    Ok(_) => {
+                match read_initial_frame_byte_until_shutdown(
+                    accepted_pipe.0,
+                    connection_setup_deadline,
+                    &mut shutdown,
+                ) {
+                    Ok(Some(value)) if value == 0 => value,
+                    Ok(None) => {
+                        (observer.lock().unwrap_or_else(|e| e.into_inner()))(
+                            "shutdown-during-client-prefix",
+                        );
+                        break;
+                    }
+                    Ok(Some(_)) => {
                         (observer.lock().unwrap_or_else(|e| e.into_inner()))(
                             "client-frame-rejected",
                         );

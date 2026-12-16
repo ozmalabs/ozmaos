@@ -2269,3 +2269,29 @@ validator correctly rejects this partial report because later required cases
 were not reached. This is a recurrence of an intermittent stop timeout, not
 a passing SCM result. The Core job remained in progress at checkpoint time; the signed-app matrix
 completed successfully. Keep 2C in progress and qualification none.
+
+**SCM stop responsiveness follow-up (2026-12-16):** The intermittent failure
+above can occur because the concurrent Windows pipe listener polls SCM stop
+while accepting, but synchronously waits for the first frame byte after a peer
+connects. That frame wait used the full 30-second exchange deadline, matching
+the stop timeout in the report. The listener now polls `PeekNamedPipe` for
+queued bytes and checks shutdown every 10 ms before starting the overlapped
+read. This avoids canceling a pending read at a polling boundary, which could
+consume the byte in a completion race. The Windows GNU target compiles with
+`cargo check -p ozmaos-windows-host --target x86_64-pc-windows-gnu`; native SCM
+rerun is pending. Hosted Rust Core run `49702280857` advanced to admitted app
+workload Submit/Get/Stop after the forced-kernel StatusRead stage; its Core job
+is still running. This fix addresses the stop latency path but does not yet
+prove native SCM behavior.
+
+**O1 composition review:** The production listener already has the right
+serialized integration point: `BrokerListener::run_with_ready_and_owner_work`
+can poll `CapabilityControlRequestOwner` with zero timeout while reusing the
+same authorizer and handler instances. The O1 forwarded listener remains
+transport-only. Production lifecycle composition is still blocked on moving
+O1 dispatch effects into the `RuntimeHandler`-owned admitted workload state
+and injecting trusted dispatch resolution, provider-grant registry, receipt
+journal and launch/readmit state. `CapabilityLifecycleHandler` stays
+QEMU/test-only because its `MeshWorkloadService` owns a second workload store.
+No backend or identity fields are made backward-compatible for this unpublished
+contract.
