@@ -108,6 +108,14 @@ pub struct EffectAdmission {
     pub payload_sha256: [u8; 32],
 }
 
+/// Opaque descriptor of an effect that was durably admitted but whose
+/// terminal result has not yet been reconciled. It contains no grant token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingProviderEffect {
+    pub admission: EffectAdmission,
+    pub target: EffectTarget,
+}
+
 #[derive(Debug, Clone)]
 pub struct EffectValidationContext<'a> {
     pub authorization_revision: u64,
@@ -570,13 +578,88 @@ impl ProviderGrantRegistry {
         {
             return Err(GrantError::Conflict);
         }
+        self.complete_effect_state(&key, response)
+    }
+
+    /// Enumerate durable Pending effects for explicit downstream reconciliation.
+    /// The caller must inspect the actual external effect and must never infer
+    /// that Pending means safe to execute again.
+    pub fn pending_effects(&self) -> Vec<PendingProviderEffect> {
+        self.effects
+            .iter()
+            .filter_map(|(key, record)| {
+                matches!(record.state, EffectState::Pending).then(|| PendingProviderEffect {
+                    admission: EffectAdmission {
+                        controller: key.controller.clone(),
+                        target_capability: key.target_capability.clone(),
+                        target_generation: key.target_generation,
+                        request_or_delivery_id: key.request_or_delivery_id.clone(),
+                        effect_id: key.effect_id.clone(),
+                        target: record.target.clone(),
+                        payload_sha256: record.digest,
+                    },
+                    target: record.target.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Complete a previously admitted effect after downstream reconciliation,
+    /// including after token loss or later grant revocation. The trusted caller
+    /// supplies claims resolved from its durable dispatch state; this method
+    /// binds them to the exact grant hash and Pending receipt persisted earlier.
+    pub fn complete_reconciled_effect(
+        &mut self,
+        expected: &ProviderGrantClaims,
+        admission: &EffectAdmission,
+        response: &[u8],
+    ) -> Result<(), GrantError> {
+        self.ensure_healthy()?;
+        if expected.provider != self.provider {
+            return Err(GrantError::Denied);
+        }
+        if admission.controller != expected.controller
+            || admission.target_capability != expected.target_capability
+            || admission.target_generation != expected.target_generation
+            || admission.request_or_delivery_id != expected.request_or_delivery_id
+            || !expected.authorized_effects.contains(&admission.target)
+        {
+            return Err(GrantError::Denied);
+        }
+        let key = effect_key(admission);
+        let record = self.effects.get(&key).ok_or(GrantError::Unknown)?;
+        if record.digest != admission.payload_sha256
+            || record.target != admission.target
+            || record.grant_revision != expected.policy_revision
+        {
+            return Err(GrantError::Conflict);
+        }
+        let grant_key = self
+            .find_key(&record.grant_hash)
+            .ok_or(GrantError::Denied)?;
+        let grant = self.grants.get(&grant_key).ok_or(GrantError::Denied)?;
+        if grant.claims != *expected || !expected.authorized_effects.contains(&admission.target) {
+            return Err(GrantError::Denied);
+        }
+        self.complete_effect_state(&key, response)
+    }
+
+    fn complete_effect_state(
+        &mut self,
+        key: &EffectKey,
+        response: &[u8],
+    ) -> Result<(), GrantError> {
+        if response.is_empty() || response.len() > MAX_EFFECT_RESULT_BYTES {
+            return Err(GrantError::Invalid);
+        }
+        let existing = self.effects.get(key).ok_or(GrantError::Unknown)?;
         match &existing.state {
             EffectState::Completed { response: prior } if prior == response => return Ok(()),
             EffectState::Completed { .. } => return Err(GrantError::Conflict),
             EffectState::Pending => {}
         }
         let mut effects = self.effects.clone();
-        effects.get_mut(&key).ok_or(GrantError::Unknown)?.state = EffectState::Completed {
+        effects.get_mut(key).ok_or(GrantError::Unknown)?.state = EffectState::Completed {
             response: response.to_vec(),
         };
         let grants = self.grants.clone();
@@ -1171,6 +1254,48 @@ mod tests {
             ),
             Err(GrantError::Denied)
         );
+    }
+
+    #[test]
+    fn reopened_pending_effect_can_be_completed_after_revocation_without_token() {
+        let (directory, path) = journal_path();
+        let claims = claims();
+        let effect = admission(&claims);
+        {
+            let mut registry =
+                ProviderGrantRegistry::open(&path, claims.provider.clone(), 7, "boot-a").unwrap();
+            let token = registry.issue(claims.clone(), 7, 100).unwrap();
+            registry
+                .admit_effect(
+                    token.expose_for_delivery(),
+                    &claims,
+                    validation(100),
+                    effect.target.clone(),
+                    effect.clone(),
+                )
+                .unwrap();
+            registry.revoke(token.expose_for_delivery(), 8).unwrap();
+        }
+        {
+            let mut registry =
+                ProviderGrantRegistry::open(&path, claims.provider.clone(), 8, "boot-a").unwrap();
+            let pending = registry.pending_effects();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].admission, effect);
+            let mut wrong = claims.clone();
+            wrong.process_instance = "wrong-process".into();
+            assert_eq!(
+                registry.complete_reconciled_effect(&wrong, &pending[0].admission, b"committed"),
+                Err(GrantError::Denied)
+            );
+            registry
+                .complete_reconciled_effect(&claims, &pending[0].admission, b"committed")
+                .unwrap();
+            assert!(registry.pending_effects().is_empty());
+        }
+        let reopened = ProviderGrantRegistry::open(&path, claims.provider, 8, "boot-a").unwrap();
+        assert!(reopened.pending_effects().is_empty());
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

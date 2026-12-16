@@ -5580,3 +5580,13 @@ recorded: `cargo fmt --all -- --check`, `git diff --check`,
 `cargo check -p ozmad --features qemu-smoke`, and
 `cargo test -p ozmad broker_listener::tests` (10 passed). These verify the
 transport code and listener invariants, not production O1 composition.
+
+**Provider-grant Pending recovery API (2026-12-16):** Added a token-free
+`pending_effects()` view and `complete_reconciled_effect()`. A downstream
+reconciler can inspect durable unresolved effect IDs/targets/digests after
+restart and persist a verified terminal result against the exact stored grant
+hash and trusted claims, including when that grant was subsequently revoked.
+It never treats Pending as permission to execute again. A focused reopen test
+passes and proves a misbound claim is denied before completion. This is a
+storage primitive only; no production downstream reconciler or O1 effect flow
+calls it yet.
