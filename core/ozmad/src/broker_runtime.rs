@@ -416,8 +416,10 @@ pub struct RuntimeListenerConfig {
 
 pub struct RuntimeListenerServices<'a> {
     pub workload: RuntimeWorkloadServices<'a>,
+    pub app_host: Option<
+        crate::runtime_app_host::RuntimeAppHost<crate::runtime_app_host::CatalogLaunchPolicy>,
+    >,
     pub ozmafs: RuntimeOzmaFs<'a>,
-    pub ready_tx: std::sync::mpsc::SyncSender<()>,
     /// Optional separately authorized mesh workload route. Mesh operations
     /// remain denied unless the host explicitly composes this handler.
     pub mesh_workloads: Option<&'a mut dyn RequestHandler<RuntimeContext>>,
@@ -1202,6 +1204,16 @@ impl RuntimeWorkloads<'_> {
             Self::Admitted(service) => Some(service.with_workload_store(operation)),
         }
     }
+
+    fn with_admission_controller<R>(
+        &mut self,
+        operation: impl FnOnce(&mut LocalAdmissionController<RuntimeMonotonicClock>) -> R,
+    ) -> Option<R> {
+        match self {
+            Self::Deny => None,
+            Self::Admitted(service) => service.with_admission_controller(operation),
+        }
+    }
 }
 
 impl RequestHandler<RuntimeContext> for RuntimeWorkloads<'_> {
@@ -1312,6 +1324,15 @@ impl<'a> RuntimeHandler<'a> {
         self.services
             .workload_handler_mut()
             .with_workload_store(operation)
+    }
+
+    fn with_admission_controller<R>(
+        &mut self,
+        operation: impl FnOnce(&mut LocalAdmissionController<RuntimeMonotonicClock>) -> R,
+    ) -> Option<R> {
+        self.services
+            .workload_handler_mut()
+            .with_admission_controller(operation)
     }
 
     pub fn with_mesh_workload_handler(
@@ -1560,6 +1581,291 @@ fn admission_snapshot_ready(snapshot: &AdmissionSnapshot) -> bool {
     })
 }
 
+const APP_HOST_ADMISSION_CALLER: &str = "runtime-app-host-v1";
+
+fn app_admission_request(
+    admission: &mut LocalAdmissionController<RuntimeMonotonicClock>,
+    spec: &crate::runtime_app_host::CatalogAppReservation,
+    request_id: String,
+) -> io::Result<crate::admission::LocalAdmissionRequest> {
+    let snapshot = admission.snapshot().map_err(admission_io_error)?;
+    let cpu_millis = (u128::from(spec.limits.cpu_quota_us) * 1_000)
+        .div_ceil(u128::from(spec.limits.cpu_period_us));
+    let cpu_millis = u64::try_from(cpu_millis)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "catalog CPU claim overflows"))?;
+    let hard = MinimumEnforcement::Hard;
+    Ok(crate::admission::LocalAdmissionRequest {
+        request_id,
+        workload_id: spec.workload_id.clone(),
+        expected_revision: snapshot.revision,
+        lease_ttl_ms: crate::admission::MAX_LEASE_TTL_MS,
+        claims: BTreeMap::from([
+            (
+                ResourceDimension::CpuMillis,
+                ResourceClaim {
+                    units: cpu_millis,
+                    minimum_enforcement: hard,
+                },
+            ),
+            (
+                ResourceDimension::MemoryBytes,
+                ResourceClaim {
+                    units: spec.limits.memory_max_bytes,
+                    minimum_enforcement: hard,
+                },
+            ),
+            (
+                ResourceDimension::ProcessCount,
+                ResourceClaim {
+                    units: spec.limits.pids_max,
+                    minimum_enforcement: hard,
+                },
+            ),
+        ]),
+        storage: None,
+    })
+}
+
+fn release_recovered_catalog_holds(
+    admission: &mut LocalAdmissionController<RuntimeMonotonicClock>,
+    recovery_complete: bool,
+    inventory: &[crate::cgroup_v2::WorkloadCgroupInventory],
+) -> io::Result<()> {
+    if !recovery_complete
+        || inventory
+            .iter()
+            .any(|child| child.class == crate::cgroup_v2::WorkloadCgroupClass::TrustedApp)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "app host recovery has not proved an empty trusted-app inventory",
+        ));
+    }
+    release_all_app_host_holds(admission).map_err(admission_io_error)
+}
+
+fn release_all_app_host_holds(
+    admission: &mut LocalAdmissionController<RuntimeMonotonicClock>,
+) -> Result<(), crate::admission::AdmissionError> {
+    let snapshot = admission.snapshot()?;
+    for reservation in snapshot.reservations {
+        if reservation.caller_id != APP_HOST_ADMISSION_CALLER {
+            continue;
+        }
+        if !reservation.workload_id.starts_with("catalog-app-")
+            || !reservation.request_id.starts_with("app-run-")
+            || reservation.storage.is_some()
+        {
+            return Err(crate::admission::AdmissionError::IdempotencyConflict);
+        }
+        if matches!(
+            reservation.state,
+            crate::admission::ReservationState::Active
+                | crate::admission::ReservationState::RecoveryHold
+                | crate::admission::ReservationState::Committed
+        ) {
+            let revision = admission.revision();
+            admission.release(
+                APP_HOST_ADMISSION_CALLER,
+                revision,
+                &reservation.reservation_id,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn release_catalog_workloads(
+    admission: &mut LocalAdmissionController<RuntimeMonotonicClock>,
+    specs: &[crate::runtime_app_host::CatalogAppReservation],
+) -> Result<(), crate::admission::AdmissionError> {
+    let expected: BTreeMap<_, _> = specs
+        .iter()
+        .map(|spec| (spec.workload_id.as_str(), spec))
+        .collect();
+    let snapshot = admission.snapshot()?;
+    for reservation in snapshot.reservations {
+        if reservation.caller_id != APP_HOST_ADMISSION_CALLER {
+            continue;
+        }
+        let Some(spec) = expected.get(reservation.workload_id.as_str()) else {
+            continue;
+        };
+        let request = app_admission_request(admission, spec, reservation.request_id.clone())
+            .map_err(|_| crate::admission::AdmissionError::Invalid("catalog reservation limits"))?;
+        if reservation.claims != request.claims || reservation.storage.is_some() {
+            return Err(crate::admission::AdmissionError::IdempotencyConflict);
+        }
+        if matches!(
+            reservation.state,
+            crate::admission::ReservationState::Active
+                | crate::admission::ReservationState::RecoveryHold
+                | crate::admission::ReservationState::Committed
+        ) {
+            admission.release(
+                APP_HOST_ADMISSION_CALLER,
+                admission.revision(),
+                &reservation.reservation_id,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn audit_shared_workload_inventory(
+    admission: &mut LocalAdmissionController<RuntimeMonotonicClock>,
+    host: &crate::runtime_app_host::RuntimeAppHost<crate::runtime_app_host::CatalogLaunchPolicy>,
+) -> io::Result<Vec<crate::cgroup_v2::WorkloadCgroupInventory>> {
+    let inventory = host.workload_inventory()?;
+    let specs = host.catalog_reservations()?;
+    let active_apps: BTreeMap<_, _> = host
+        .active_workload_cgroups()
+        .into_iter()
+        .map(|(app_id, cgroup)| (cgroup, app_id))
+        .collect();
+    let snapshot = admission.snapshot().map_err(admission_io_error)?;
+    let inventory_app_ids: std::collections::BTreeSet<_> = inventory
+        .iter()
+        .filter(|child| child.class == crate::cgroup_v2::WorkloadCgroupClass::TrustedApp)
+        .map(|child| child.id.as_str())
+        .collect();
+    if active_apps
+        .keys()
+        .any(|cgroup_id| !inventory_app_ids.contains(cgroup_id.as_str()))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "active app launcher record has no cgroup inventory entry",
+        ));
+    }
+
+    for child in &inventory {
+        match child.class {
+            crate::cgroup_v2::WorkloadCgroupClass::TrustedApp => {
+                let app_id = active_apps.get(&child.id).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "app cgroup has no active launcher owner",
+                    )
+                })?;
+                let spec = specs
+                    .iter()
+                    .find(|spec| &spec.app_id == app_id)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "app cgroup has no trusted catalog generation",
+                        )
+                    })?;
+                if child.limits != spec.limits {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "app cgroup limits differ from the trusted catalog",
+                    ));
+                }
+                let claims = claims_for_cgroup_limits(spec.limits)?;
+                require_committed_reservation(
+                    &snapshot.reservations,
+                    APP_HOST_ADMISSION_CALLER,
+                    &spec.workload_id,
+                    &claims,
+                )?;
+            }
+            crate::cgroup_v2::WorkloadCgroupClass::NativeWorkload => {
+                let mut matches = snapshot.reservations.iter().filter(|reservation| {
+                    reservation.workload_id.len() <= crate::admission::MAX_WORKLOAD_ID_BYTES
+                        && crate::native_process::cgroup_leaf(&reservation.workload_id) == child.id
+                        && matches!(
+                            reservation.state,
+                            crate::admission::ReservationState::RecoveryHold
+                                | crate::admission::ReservationState::Committed
+                        )
+                });
+                let reservation = matches.next().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "native workload cgroup has no live admission reservation",
+                    )
+                })?;
+                if matches.next().is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "native workload cgroup maps to multiple admission reservations",
+                    ));
+                }
+                let required = claims_for_cgroup_limits(child.limits)?;
+                if required.iter().any(|(dimension, minimum)| {
+                    reservation.claims.get(dimension).is_none_or(|claim| {
+                        claim.minimum_enforcement != MinimumEnforcement::Hard
+                            || claim.units < minimum.units
+                    })
+                }) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "native workload cgroup exceeds its hard admission reservation",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(inventory)
+}
+
+fn claims_for_cgroup_limits(
+    limits: crate::cgroup_v2::Limits,
+) -> io::Result<BTreeMap<ResourceDimension, ResourceClaim>> {
+    let cpu_millis =
+        (u128::from(limits.cpu_quota_us) * 1_000).div_ceil(u128::from(limits.cpu_period_us));
+    let cpu_millis = u64::try_from(cpu_millis)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "cgroup CPU claim overflows"))?;
+    let claim = |units| ResourceClaim {
+        units,
+        minimum_enforcement: MinimumEnforcement::Hard,
+    };
+    Ok(BTreeMap::from([
+        (ResourceDimension::CpuMillis, claim(cpu_millis)),
+        (
+            ResourceDimension::MemoryBytes,
+            claim(limits.memory_max_bytes),
+        ),
+        (ResourceDimension::ProcessCount, claim(limits.pids_max)),
+    ]))
+}
+
+fn require_committed_reservation(
+    reservations: &[crate::admission::LocalReservation],
+    caller_id: &str,
+    workload_id: &str,
+    claims: &BTreeMap<ResourceDimension, ResourceClaim>,
+) -> io::Result<()> {
+    let mut matches = reservations.iter().filter(|reservation| {
+        reservation.caller_id == caller_id
+            && reservation.workload_id == workload_id
+            && matches!(
+                reservation.state,
+                crate::admission::ReservationState::RecoveryHold
+                    | crate::admission::ReservationState::Committed
+            )
+    });
+    let reservation = matches.next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "app cgroup has no committed catalog admission reservation",
+        )
+    })?;
+    if matches.next().is_some() || reservation.claims != *claims || reservation.storage.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "app cgroup admission reservation conflicts with trusted catalog limits",
+        ));
+    }
+    Ok(())
+}
+
+fn admission_io_error(error: crate::admission::AdmissionError) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
 fn runtime_policy(settings_instance_continuity: bool) -> RuntimePolicy {
     RuntimePolicy(ContextPolicy {
         workload_requirements: WorkloadRequirements {
@@ -1621,11 +1927,184 @@ impl RequestHandler<RuntimeContext> for RuntimeHandler<'_> {
 pub struct RuntimeWorkloadOwner<'a> {
     runtime: RuntimeHandler<'a>,
     o1: crate::o1_runtime_authority::RuntimeO1Owner,
+    app_host: Option<
+        crate::runtime_app_host::RuntimeAppHost<crate::runtime_app_host::CatalogLaunchPolicy>,
+    >,
+    apps_started: bool,
 }
 
 impl<'a> RuntimeWorkloadOwner<'a> {
     fn new(runtime: RuntimeHandler<'a>, o1: crate::o1_runtime_authority::RuntimeO1Owner) -> Self {
-        Self { runtime, o1 }
+        Self {
+            runtime,
+            o1,
+            app_host: None,
+            apps_started: false,
+        }
+    }
+
+    fn with_app_host(
+        mut self,
+        app_host: crate::runtime_app_host::RuntimeAppHost<
+            crate::runtime_app_host::CatalogLaunchPolicy,
+        >,
+    ) -> Self {
+        self.app_host = Some(app_host);
+        self
+    }
+
+    fn start_autostart_apps(&mut self) -> io::Result<()> {
+        if self.apps_started {
+            return Ok(());
+        }
+        self.apps_started = true;
+        let result = (|| -> io::Result<()> {
+            let Some(host) = self.app_host.as_mut() else {
+                return Ok(());
+            };
+            let reservations = host.catalog_reservations()?;
+            if !host.recovery_complete() {
+                if reservations.is_empty() {
+                    return Ok(());
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "catalog app cgroup recovery is incomplete",
+                ));
+            }
+            let app_ids = host.take_autostart_app_ids();
+            self.runtime
+                .with_admission_controller(|admission| -> io::Result<()> {
+                    let inventory = audit_shared_workload_inventory(admission, host)?;
+                    release_recovered_catalog_holds(
+                        admission,
+                        host.recovery_complete(),
+                        &inventory,
+                    )?;
+                    if reservations.is_empty() {
+                        return Ok(());
+                    }
+                    for app_id in app_ids {
+                        let spec = reservations
+                            .iter()
+                            .find(|spec| spec.app_id == app_id)
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "autostart app has no trusted reservation identity",
+                                )
+                            })?;
+                        let request_id = crate::runtime_app_host::new_app_reservation_request_id()?;
+                        let request = app_admission_request(admission, spec, request_id)?;
+                        let receipt = admission
+                            .admit(APP_HOST_ADMISSION_CALLER, request)
+                            .map_err(admission_io_error)?;
+                        let reservation_id = match receipt.disposition {
+                            crate::admission::AdmissionDisposition::Granted(reservation) => {
+                                reservation.reservation_id
+                            }
+                            crate::admission::AdmissionDisposition::Denied(denial) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    format!("app resource admission denied: {denial:?}"),
+                                ));
+                            }
+                        };
+                        admission
+                            .commit_reservation(APP_HOST_ADMISSION_CALLER, &reservation_id)
+                            .map_err(admission_io_error)?;
+                        // The committed hold is durable before the launcher can
+                        // create a cgroup or release its child past the barrier.
+                        host.launch(&app_id)?;
+                    }
+                    Ok(())
+                })
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "durable hard admission is unavailable for catalog apps",
+                    )
+                })?
+        })();
+        if result.is_err() {
+            if let Some(host) = self.app_host.as_mut() {
+                host.disable_sessions();
+                let _ = host.shutdown(Duration::from_secs(2));
+            }
+        }
+        result
+    }
+
+    fn reap_apps_and_release_holds(&mut self) {
+        let Some(host) = self.app_host.as_mut() else {
+            return;
+        };
+        let reaped = match host.reap_exited(Duration::from_secs(2)) {
+            Ok(reaped) => reaped,
+            Err(error) => {
+                eprintln!("ozmad-app-host: reap uncertain; admission holds retained: {error}");
+                return;
+            }
+        };
+        if reaped.is_empty() {
+            return;
+        }
+        let specs = match host.catalog_reservations() {
+            Ok(specs) => specs,
+            Err(error) => {
+                eprintln!("ozmad-app-host: catalog identity unavailable; admission holds retained: {error}");
+                return;
+            }
+        };
+        let active: std::collections::BTreeSet<_> =
+            host.active_app_ids().map(str::to_owned).collect();
+        let released: Vec<_> = reaped
+            .into_iter()
+            .map(|(_, app_id)| app_id)
+            .filter(|app_id| !active.contains(app_id))
+            .filter_map(|app_id| specs.iter().find(|spec| spec.app_id == app_id).cloned())
+            .collect();
+        if released.is_empty() {
+            return;
+        }
+        let result = self.runtime.with_admission_controller(|admission| {
+            audit_shared_workload_inventory(admission, host)?;
+            release_catalog_workloads(admission, &released).map_err(admission_io_error)
+        });
+        if !matches!(result, Some(Ok(()))) {
+            eprintln!("ozmad-app-host: durable admission release failed; holds retained or recovery required");
+        }
+    }
+
+    fn shutdown_app_host(&mut self) -> io::Result<()> {
+        let Some(host) = self.app_host.as_mut() else {
+            return Ok(());
+        };
+        host.shutdown(Duration::from_secs(2))?;
+        if !host.recovery_complete() {
+            // No trusted catalog or completed launcher recovery means there
+            // is no proof that prior app cgroups were cleaned. Preserve all
+            // app-host holds without turning optional app failure into a
+            // health-listener failure.
+            return Ok(());
+        }
+        let inventory = host.workload_inventory()?;
+        if inventory
+            .iter()
+            .any(|child| child.class == crate::cgroup_v2::WorkloadCgroupClass::TrustedApp)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "app cgroup remains after launcher shutdown; admission holds retained",
+            ));
+        }
+        let released = self
+            .runtime
+            .with_admission_controller(|admission| release_all_app_host_holds(admission));
+        match released {
+            Some(result) => result.map_err(admission_io_error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1635,6 +2114,21 @@ impl RequestHandler<RuntimeContext> for RuntimeWorkloadOwner<'_> {
         context: &RuntimeContext,
         request: &BrokerRequest,
     ) -> Result<Value, BrokerFault> {
+        self.reap_apps_and_release_holds();
+        if matches!(
+            request.operation,
+            Operation::WorkloadSubmit | Operation::WorkloadGet | Operation::WorkloadStop
+        ) {
+            let Some(host) = self.app_host.as_ref() else {
+                return Err(BrokerFault::Unavailable);
+            };
+            let audited = self.runtime.with_admission_controller(|admission| {
+                audit_shared_workload_inventory(admission, host)
+            });
+            if !matches!(audited, Some(Ok(_))) {
+                return Err(BrokerFault::Unavailable);
+            }
+        }
         self.runtime.handle(context, request)
     }
 }
@@ -1646,6 +2140,7 @@ impl crate::capability_control_protocol::CapabilityControlOwner for RuntimeWorkl
         &mut self,
         peer: crate::broker::AuthenticatedPeerCredentials,
     ) -> Result<(), BrokerFault> {
+        self.reap_apps_and_release_holds();
         crate::capability_control_protocol::CapabilityControlOwner::preflight(&mut self.o1, peer)
     }
 
@@ -1654,6 +2149,7 @@ impl crate::capability_control_protocol::CapabilityControlOwner for RuntimeWorkl
         peer: crate::broker::AuthenticatedPeerCredentials,
         request: &crate::capability_control_protocol::CapabilityControlRequest,
     ) -> Result<Self::Context, BrokerFault> {
+        self.reap_apps_and_release_holds();
         crate::capability_control_protocol::CapabilityControlOwner::authorize(
             &mut self.o1,
             peer,
@@ -1666,6 +2162,7 @@ impl crate::capability_control_protocol::CapabilityControlOwner for RuntimeWorkl
         context: &Self::Context,
         request: &crate::capability_control_protocol::CapabilityControlRequest,
     ) -> Result<crate::broker::StrictJson, BrokerFault> {
+        self.reap_apps_and_release_holds();
         crate::capability_control_protocol::CapabilityControlOwner::handle(
             &mut self.o1,
             context,
@@ -1684,8 +2181,8 @@ pub fn run_local_runtime_listener(
 ) -> io::Result<()> {
     let RuntimeListenerServices {
         workload,
+        app_host,
         ozmafs,
-        ready_tx,
         mesh_workloads,
         mesh_membership_authority,
     } = services;
@@ -1799,27 +2296,37 @@ pub fn run_local_runtime_listener(
         }
     };
     let mut handler = RuntimeWorkloadOwner::new(handler, o1_owner);
+    if let Some(app_host) = app_host {
+        handler = handler.with_app_host(app_host);
+    }
     let control_transport = crate::broker_listener::ForwardedCapabilityControlTransport {
         listener: control_listener,
         forwarder: control_forwarder,
         request_owner: control_owner,
     };
-    listener.run_with_forwarded_capability_control(
+    let result = listener.run_with_forwarded_capability_control(
         shutdown,
         &mut authorizer,
         &mut handler,
-        || {
+        |handler| {
+            if let Err(error) = handler.start_autostart_apps() {
+                // Catalog/app startup is an optional provider failure. Keep
+                // health available; the shared session authority is disabled
+                // and uncertain committed holds remain durable.
+                eprintln!("ozmad-broker: app autostart unavailable; app sessions disabled: {error}");
+            }
             eprintln!("ozmad-broker: owner-UID read-only health socket ready; app access follows catalog and session policy");
             eprintln!("ozmad-broker: fail-closed O1 socket ready; authority remains disabled");
-            ready_tx.send(()).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "app host readiness receiver closed",
-                )
-            })
+            Ok(())
         },
         control_transport,
-    )
+    );
+    let shutdown_result = handler.shutdown_app_host();
+    match (result, shutdown_result) {
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+        (Ok(()), Ok(())) => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -3241,5 +3748,166 @@ mod tests {
         drop(authority);
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn catalog_cgroup_limits_round_cpu_up_and_keep_exact_memory_and_pids() {
+        let claims = claims_for_cgroup_limits(crate::cgroup_v2::Limits {
+            cpu_quota_us: 50_001,
+            cpu_period_us: 100_000,
+            memory_max_bytes: 17_000_001,
+            pids_max: 37,
+        })
+        .unwrap();
+        assert_eq!(claims[&ResourceDimension::CpuMillis].units, 501);
+        assert_eq!(claims[&ResourceDimension::MemoryBytes].units, 17_000_001);
+        assert_eq!(claims[&ResourceDimension::ProcessCount].units, 37);
+        assert!(claims
+            .values()
+            .all(|claim| claim.minimum_enforcement == MinimumEnforcement::Hard));
+    }
+
+    #[test]
+    fn only_committed_or_recovery_hold_reservations_cover_live_cgroups() {
+        let limits = crate::cgroup_v2::Limits {
+            cpu_quota_us: 50_000,
+            cpu_period_us: 100_000,
+            memory_max_bytes: 1 << 20,
+            pids_max: 8,
+        };
+        let claims = claims_for_cgroup_limits(limits).unwrap();
+        let reservation = |state| crate::admission::LocalReservation {
+            reservation_id: "local-1".into(),
+            caller_id: "native-owner".into(),
+            request_id: "request-1".into(),
+            workload_id: "workload-1".into(),
+            revision: 1,
+            expires_at_ms: 100,
+            claims: claims.clone(),
+            storage: None,
+            state,
+        };
+        assert!(require_committed_reservation(
+            &[reservation(crate::admission::ReservationState::Committed)],
+            "native-owner",
+            "workload-1",
+            &claims,
+        )
+        .is_ok());
+        assert!(require_committed_reservation(
+            &[reservation(
+                crate::admission::ReservationState::RecoveryHold
+            )],
+            "native-owner",
+            "workload-1",
+            &claims,
+        )
+        .is_ok());
+        assert!(require_committed_reservation(
+            &[reservation(crate::admission::ReservationState::Active)],
+            "native-owner",
+            "workload-1",
+            &claims,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn catalog_recovery_releases_old_holds_only_after_proving_no_app_cgroups() {
+        let mut admission = LocalAdmissionController::new(
+            RuntimeMonotonicClock::new(),
+            BTreeMap::from([
+                (ResourceDimension::CpuMillis, EnforcementStrength::Hard),
+                (ResourceDimension::MemoryBytes, EnforcementStrength::Hard),
+                (ResourceDimension::ProcessCount, EnforcementStrength::Hard),
+                (ResourceDimension::StorageBytes, EnforcementStrength::Hard),
+            ]),
+        );
+        admission
+            .update_observations(
+                0,
+                BTreeMap::from([
+                    (
+                        ResourceDimension::CpuMillis,
+                        CapacityObservation::Known(4000),
+                    ),
+                    (
+                        ResourceDimension::MemoryBytes,
+                        CapacityObservation::Known(1 << 30),
+                    ),
+                    (
+                        ResourceDimension::ProcessCount,
+                        CapacityObservation::Known(4096),
+                    ),
+                    (
+                        ResourceDimension::StorageBytes,
+                        CapacityObservation::Unknown(
+                            crate::admission::UnknownCapacityReason::NotObserved,
+                        ),
+                    ),
+                ]),
+            )
+            .unwrap();
+        let spec = crate::runtime_app_host::CatalogAppReservation {
+            app_id: "dashboard".into(),
+            workload_id: "catalog-app-generation-a".into(),
+            limits: crate::cgroup_v2::Limits {
+                cpu_quota_us: 50_000,
+                cpu_period_us: 100_000,
+                memory_max_bytes: 1 << 20,
+                pids_max: 8,
+            },
+            autostart: true,
+        };
+        let request =
+            app_admission_request(&mut admission, &spec, "app-run-test-initial".into()).unwrap();
+        let receipt = admission.admit(APP_HOST_ADMISSION_CALLER, request).unwrap();
+        let crate::admission::AdmissionDisposition::Granted(reservation) = receipt.disposition
+        else {
+            panic!("fixture admission should grant");
+        };
+        admission
+            .commit_reservation(APP_HOST_ADMISSION_CALLER, &reservation.reservation_id)
+            .unwrap();
+
+        let lingering_app_cgroup = crate::cgroup_v2::WorkloadCgroupInventory {
+            id: "app-0123456789abcdef0123456789abcdef".into(),
+            class: crate::cgroup_v2::WorkloadCgroupClass::TrustedApp,
+            limits: spec.limits,
+            processes: Vec::new(),
+            populated: false,
+        };
+        assert!(
+            release_recovered_catalog_holds(&mut admission, true, &[lingering_app_cgroup],)
+                .is_err()
+        );
+        assert!(release_recovered_catalog_holds(&mut admission, false, &[]).is_err());
+        assert_eq!(
+            admission
+                .snapshot()
+                .unwrap()
+                .reservations
+                .iter()
+                .find(|saved| saved.reservation_id == reservation.reservation_id)
+                .unwrap()
+                .state,
+            crate::admission::ReservationState::Committed
+        );
+
+        // The current trusted catalog may have no entries (or only generation
+        // B); successful recovery plus an empty app inventory proves that all
+        // app-host-owned generation A holds are safe to retire.
+        release_recovered_catalog_holds(&mut admission, true, &[]).unwrap();
+        assert_eq!(
+            admission
+                .snapshot()
+                .unwrap()
+                .reservations
+                .iter()
+                .find(|saved| saved.reservation_id == reservation.reservation_id)
+                .unwrap()
+                .state,
+            crate::admission::ReservationState::Released
+        );
     }
 }

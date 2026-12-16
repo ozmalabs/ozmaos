@@ -3576,6 +3576,34 @@
         "This reports configured child ceilings and occupied state. It does not calculate free headroom or infer capacity from parent limits, and is not composed into LocalAdmissionController app reservations, app launch/stop/recovery, or the O1 resource graph. Preserve existing admission reservations on uncertain reconciliation; no capacity promotion or O1 effects are enabled.",
         "Focused command `CARGO_INCREMENTAL=0 cargo test -j1 -p ozmad --lib cgroup_v2::tests::inventory -- --nocapture` passed: 3 passed, 0 failed. `cargo fmt --check` passed. Earlier strict nested-case assertion failed because fail-closed validation reported PermissionDenied; assertion now checks the required fail-closed behavior. Shared owner integration, catalog generation identity, committed reservation lifecycle, verified cleanup/reap, and joined P2 remain open."
       ]
+    },
+    {
+      "id": "catalog-app-shared-admission-holds",
+      "stage": 3,
+      "owner": "ozmad-runtime",
+      "status": "in_progress",
+      "evidence": "model-tested",
+      "prerequisites": [
+        "shared-workload-cgroup-inventory-foundation",
+        "unified-local-request-owner-scaffold"
+      ],
+      "evidence_paths": [
+        "core/ozmad/src/admission.rs",
+        "core/ozmad/src/admitted_workload_service.rs",
+        "core/ozmad/src/broker_runtime.rs",
+        "core/ozmad/src/broker_listener.rs",
+        "core/ozmad/src/main.rs",
+        "core/ozmad/src/runtime_app_host.rs",
+        "core/ozmad/src/trusted_launcher.rs",
+        "core/ozmad/src/native_process.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "RuntimeAppHost now runs under RuntimeWorkloadOwner on the serialized broker/O1 owner thread through a handler-aware readiness hook. Trusted catalog generation identity hashes the signing algorithm/fingerprint, full entry, and exact cgroup Limits. Autostart admits hard CPU milli (rounded up), exact memory bytes and pids, commits durably, then launches. App release follows successful launcher cleanup and an inventory check proving no app cgroup directory remains. Reap and shutdown uncertainty retains committed holds.",
+        "Before autostart and broker workload submit/get/stop, the owner audits every direct cgroup child. App leaves must match active launcher records, exact catalog limits, and a Committed/RecoveryHold reservation. Native w- leaves must map to exactly one Committed/RecoveryHold reservation whose hard claims cover configured cgroup ceilings. Unknown, unowned, duplicate, or under-reserved children deny workload operations. App startup failures disable shared sessions and leave health available. O1 lifecycle effects remain deny-only.",
+        "Checks passed: `cargo check -j1 -p ozmad --bin ozmad`; `cargo check -j1 -p ozmad --features qemu-smoke --tests`; `cargo fmt --check`; focused tests `broker_runtime::tests::catalog_recovery_releases_old_holds_only_after_proving_no_app_cgroups` (1/1), `broker_runtime::tests::catalog_cgroup_limits_round_cpu_up_and_keep_exact_memory_and_pids` (1/1), `broker_runtime::tests::only_committed_or_recovery_hold_reservations_cover_live_cgroups` (1/1), and `broker_listener::tests::owner_work_and_broker_requests_share_one_serial_handler_instance` (1/1), and `trusted_launcher::tests::unconfigured_cleanup_requires_the_launcher_single_writer_fence` (1/1).",
+        "This does not install the O1 ResourceLease graph or infer free capacity from parent ceilings. Parent hard-budget refresh/freshness and time-domain alignment remain open. Native leaves whose runtime hard cgroup limits exceed their admission claim are deliberately denied; that backend policy/claim mapping needs explicit reconciliation. Recovery retires holds from prior catalog generations only after the launcher singleton fence is acquired, stale app cleanup succeeds, and the audited full inventory contains no TrustedApp leaves. Lock contention or uncertain cleanup keeps recovery incomplete and preserves all holds. A missing catalog follows the same fenced cleanup rule. Joined controller P2 and all O1 lifecycle effects remain open; no release, pin change, or main merge."
+      ]
     }
   ]
 }

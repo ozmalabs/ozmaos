@@ -1937,7 +1937,7 @@ fn clear_capabilities() -> io::Result<()> {
     Ok(())
 }
 
-fn cgroup_leaf(workload_id: &str) -> String {
+pub(crate) fn cgroup_leaf(workload_id: &str) -> String {
     let digest = Sha256::digest(workload_id.as_bytes());
     format!("w-{}", &format!("{digest:x}")[..32])
 }

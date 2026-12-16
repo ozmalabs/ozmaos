@@ -1234,7 +1234,7 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend + Send>(
                 &owner_shutdown,
                 &mut broker_authorizer,
                 &mut broker_handler,
-                || {
+                |_handler| {
                     ready_tx
                         .send(())
                         .map_err(|_| io::Error::other("O1 owner readiness receiver closed"))

@@ -23,7 +23,7 @@ use std::io::{self, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -420,6 +420,20 @@ impl TrustedAppLauncher {
 
     pub fn active_pids(&self) -> impl Iterator<Item = u32> + '_ {
         self.active.keys().copied()
+    }
+
+    pub fn active_app_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.active.values().map(|active| active.app_id.as_str())
+    }
+
+    pub fn active_workload_cgroups(&self) -> impl Iterator<Item = (&str, &str)> + '_ {
+        self.active
+            .values()
+            .map(|active| (active.app_id.as_str(), active.cgroup_name.as_str()))
+    }
+
+    pub fn workload_inventory(&self) -> io::Result<Vec<crate::cgroup_v2::WorkloadCgroupInventory>> {
+        self.cgroups.workload_inventory()
     }
 
     /// Launch a pre-registered app under a policy-issued identity and
@@ -1110,6 +1124,26 @@ fn acquire_launcher_guard(path: &std::path::Path, owner_uid: u32) -> io::Result<
     Ok(LauncherGuard { _lock: lock })
 }
 
+/// Clean an unconfigured app cgroup root only while holding the same
+/// single-writer fence used by a configured launcher. Without that fence, a
+/// concurrent live app host may still own populated cgroups and broker
+/// sessions; callers must treat lock failure as incomplete recovery.
+pub(crate) fn cleanup_unconfigured_app_workloads(
+    cgroup_root: &Path,
+    lock_path: &Path,
+    owner_uid: u32,
+    timeout: Duration,
+) -> io::Result<()> {
+    let _guard = acquire_launcher_guard(lock_path, owner_uid)?;
+    match fs::symlink_metadata(cgroup_root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let manager = CgroupManager::open_delegated(cgroup_root, owner_uid)?;
+    manager.cleanup_stale_app_workloads(timeout).map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1286,6 +1320,42 @@ mod tests {
             acquire_launcher_guard(&path, owner).unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unconfigured_cleanup_requires_the_launcher_single_writer_fence() {
+        let dir = std::env::temp_dir().join(format!(
+            "ozma-app-cleanup-fence-{}-{}",
+            unsafe { libc::geteuid() },
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let lock_path = dir.join("launcher.lock");
+        let cgroup_root = dir.join("missing-workloads");
+        let owner = unsafe { libc::geteuid() };
+        let guard = acquire_launcher_guard(&lock_path, owner).unwrap();
+        assert_eq!(
+            cleanup_unconfigured_app_workloads(
+                &cgroup_root,
+                &lock_path,
+                owner,
+                Duration::from_millis(10),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::AddrInUse
+        );
+        drop(guard);
+        cleanup_unconfigured_app_workloads(
+            &cgroup_root,
+            &lock_path,
+            owner,
+            Duration::from_millis(10),
+        )
+        .unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 }

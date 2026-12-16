@@ -26,6 +26,7 @@ use crate::trusted_launcher::{
     AppLaunchPolicy, LaunchAuthorization, TrustedAppLauncher, TrustedAppSpec,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
@@ -51,6 +52,17 @@ pub struct RuntimeAppHost<P> {
     policy: Option<P>,
     sessions: SessionAuthority,
     autostart_app_ids: Vec<String>,
+    recovery_complete: bool,
+}
+
+/// Trusted catalog identity and the exact hard limits applied to an app's
+/// cgroup. `workload_id` is stable for this catalog generation and limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogAppReservation {
+    pub app_id: String,
+    pub workload_id: String,
+    pub limits: Limits,
+    pub autostart: bool,
 }
 
 impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
@@ -72,6 +84,7 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
             policy: None,
             sessions,
             autostart_app_ids: Vec::new(),
+            recovery_complete: false,
         }
     }
 
@@ -105,6 +118,7 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
             policy: Some(policy),
             sessions,
             autostart_app_ids: Vec::new(),
+            recovery_complete: true,
         })
     }
 
@@ -275,7 +289,9 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
         else {
             sessions.disable();
             cleanup_unconfigured_app_cgroups(owner_uid)?;
-            return Ok(RuntimeAppHost::disabled_with_session_authority(sessions));
+            let mut host = RuntimeAppHost::disabled_with_session_authority(sessions);
+            host.recovery_complete = true;
+            return Ok(host);
         };
         let root_key = ManifestTrustKey::from_algorithm_hex(
             &catalog.signer_algorithm,
@@ -350,6 +366,10 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
         self.sessions.clone()
     }
 
+    pub fn disable_sessions(&self) {
+        self.sessions.disable();
+    }
+
     /// Launch a trusted, pre-registered application.
     pub fn launch(&mut self, app_id: &str) -> io::Result<u32> {
         let (Some(launcher), Some(policy)) = (&mut self.launcher, &mut self.policy) else {
@@ -367,12 +387,85 @@ impl<P: AppLaunchPolicy> RuntimeAppHost<P> {
             .flat_map(TrustedAppLauncher::active_pids)
     }
 
+    pub fn active_app_ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.launcher
+            .iter()
+            .flat_map(TrustedAppLauncher::active_app_ids)
+    }
+
+    pub fn active_workload_cgroups(&self) -> Vec<(String, String)> {
+        self.launcher
+            .iter()
+            .flat_map(TrustedAppLauncher::active_workload_cgroups)
+            .map(|(app_id, cgroup)| (app_id.to_owned(), cgroup.to_owned()))
+            .collect()
+    }
+
+    pub fn workload_inventory(&self) -> io::Result<Vec<crate::cgroup_v2::WorkloadCgroupInventory>> {
+        match &self.launcher {
+            Some(launcher) => launcher.workload_inventory(),
+            None => CgroupManager::open_delegated(APP_CGROUP_ROOT, unsafe { libc::geteuid() })?
+                .workload_inventory(),
+        }
+    }
+
+    /// Reap exited children and remove their cgroups. A successful result
+    /// means the launcher verified empty membership and removed each leaf.
+    pub fn reap_exited(&mut self, timeout: Duration) -> io::Result<Vec<(u32, String)>> {
+        match &mut self.launcher {
+            Some(launcher) => launcher.reap_exited(timeout),
+            None => Ok(Vec::new()),
+        }
+    }
+
     pub fn shutdown(&mut self, timeout: Duration) -> io::Result<()> {
         if let Some(launcher) = &mut self.launcher {
             launcher.shutdown(timeout)?;
         }
         Ok(())
     }
+}
+
+impl RuntimeAppHost<CatalogLaunchPolicy> {
+    pub fn recovery_complete(&self) -> bool {
+        self.recovery_complete
+    }
+
+    pub fn take_autostart_app_ids(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.autostart_app_ids)
+    }
+
+    /// Resolve reservation identities from the validated root-owned catalog.
+    /// These identities include every launch-relevant catalog field and the
+    /// exact cgroup limits, so a changed catalog generation cannot release an
+    /// older generation's uncertain hold.
+    pub fn catalog_reservations(&self) -> io::Result<Vec<CatalogAppReservation>> {
+        let Some(policy) = self.policy.as_ref() else {
+            return Ok(Vec::new());
+        };
+        policy
+            .entries
+            .values()
+            .map(|entry| {
+                let trust_generation = (policy.signer.algorithm(), policy.signer.fingerprint());
+                let encoded = serde_json::to_vec(&(trust_generation, entry, policy.limits))
+                    .map_err(|error| {
+                        io::Error::other(format!("catalog identity encoding: {error}"))
+                    })?;
+                let digest = Sha256::digest(&encoded);
+                Ok(CatalogAppReservation {
+                    app_id: entry.app_id.clone(),
+                    workload_id: format!("catalog-app-{}", hex(&digest)),
+                    limits: policy.limits,
+                    autostart: entry.autostart,
+                })
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn new_app_reservation_request_id() -> io::Result<String> {
+    Ok(format!("app-run-{}", hex(&kernel_nonce()?)))
 }
 
 #[derive(Debug, Deserialize, serde::Serialize)]
@@ -829,20 +922,16 @@ fn ensure_private_app_state_dir(path: &Path, owner_uid: u32) -> io::Result<()> {
     Ok(())
 }
 
-/// Remove stale app processes left by a previous configured runtime even if
-/// the catalog has since been removed. The caller serves no app routes in
-/// this branch, so revoking the shared authority before cleanup is sufficient
-/// to prevent those processes from using the broker during recovery.
+/// Remove stale app processes only after fencing every configured launcher.
+/// Missing lock authority or a live owner means recovery is incomplete, so the
+/// caller must preserve existing admission holds and keep app sessions denied.
 fn cleanup_unconfigured_app_cgroups(owner_uid: u32) -> io::Result<()> {
-    match fs::symlink_metadata(APP_CGROUP_ROOT) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-        Ok(_) => {}
-    }
-    let manager = CgroupManager::open_delegated(APP_CGROUP_ROOT, owner_uid)?;
-    manager
-        .cleanup_stale_app_workloads(Duration::from_secs(2))
-        .map(|_| ())
+    crate::trusted_launcher::cleanup_unconfigured_app_workloads(
+        Path::new(APP_CGROUP_ROOT),
+        &Path::new(APP_STATE_DIR).join("launcher.lock"),
+        owner_uid,
+        Duration::from_secs(2),
+    )
 }
 
 fn decode_digest(value: &str) -> io::Result<[u8; 32]> {

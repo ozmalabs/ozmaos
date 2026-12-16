@@ -2103,7 +2103,7 @@ fn run_supervisor() -> io::Result<()> {
             // settings provider is ready, then activates explicit autostart
             // entries. Any config/recovery/launch failure disables app
             // sessions while leaving the health listener alive.
-            let mut app_host = match ozmad::runtime_app_host::RuntimeAppHost::<
+            let app_host = match ozmad::runtime_app_host::RuntimeAppHost::<
                 ozmad::runtime_app_host::CatalogLaunchPolicy,
             >::load_system_with_provider_capabilities_and_services_deferred_and_mapping(
                 sessions.clone(),
@@ -2128,40 +2128,6 @@ fn run_supervisor() -> io::Result<()> {
                 }
             };
             let app_sessions = app_host.session_authority();
-            let (broker_ready_tx, broker_ready_rx) = std::sync::mpsc::sync_channel(1);
-            let app_host_shutdown = Arc::clone(&listener_thread_shutdown);
-            let app_host_status_tx = listener_status_tx.clone();
-            let app_host_worker = thread::Builder::new()
-                .name("ozmad-app-autostart".into())
-                .spawn(move || {
-                    if broker_ready_rx.recv().is_err() {
-                        let _ = app_host.shutdown(Duration::from_secs(2));
-                        return;
-                    }
-                    if let Err(error) = app_host.launch_autostart() {
-                        let _ = app_host_status_tx
-                            .send(format!("configured app autostart failed: {error}"));
-                        return;
-                    }
-                    while !app_host_shutdown.load(std::sync::atomic::Ordering::Acquire) {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    if let Err(error) = app_host.shutdown(Duration::from_secs(2)) {
-                        eprintln!("ozmad-broker: app host shutdown incomplete: {error}");
-                    }
-                });
-            let app_host_worker = match app_host_worker {
-                Ok(worker) => worker,
-                Err(error) => {
-                    app_sessions.disable();
-                    listener_thread_shutdown
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    let _ = listener_status_tx.send(format!(
-                        "app autostart readiness worker unavailable: {error}"
-                    ));
-                    return;
-                }
-            };
             let result = ozmad::broker_runtime::run_local_runtime_listener(
                 &listener_thread_shutdown,
                 ozmad::broker_runtime::RuntimeListenerConfig {
@@ -2174,6 +2140,7 @@ fn run_supervisor() -> io::Result<()> {
                     settings_instance_continuity,
                 },
                 ozmad::broker_runtime::RuntimeListenerServices {
+                    app_host: Some(app_host),
                     workload: ozmad::broker_runtime::RuntimeWorkloadServices {
                         workloads: &mut workload_store,
                         settings: &mut settings,
@@ -2219,7 +2186,6 @@ fn run_supervisor() -> io::Result<()> {
                         >
                     }),
                 },
-                    ready_tx: broker_ready_tx,
                     mesh_workloads: None,
                     mesh_membership_authority,
                 },
@@ -2227,9 +2193,6 @@ fn run_supervisor() -> io::Result<()> {
             if let Err(error) = result {
                 listener_thread_shutdown.store(true, std::sync::atomic::Ordering::Release);
                 let _ = listener_status_tx.send(error.to_string());
-            }
-            if app_host_worker.join().is_err() {
-                let _ = listener_status_tx.send("app autostart worker panicked".into());
             }
         });
     if let Err(error) = listener_spawn {

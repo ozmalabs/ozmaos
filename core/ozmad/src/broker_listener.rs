@@ -497,6 +497,9 @@ impl BrokerListener {
     /// credentials; authorization and effects run on this thread through
     /// `request_owner`. Callers must supply deny-by-default authority until
     /// trusted issuer, dispatch, grant, and receipt state are installed.
+    /// `ready` runs on the serialized owner thread after both sockets and the
+    /// transport thread are ready, receiving the exact handler that will
+    /// process requests before the broker accept loop begins.
     pub fn run_with_forwarded_capability_control<A, H, F>(
         &self,
         shutdown: &AtomicBool,
@@ -509,7 +512,7 @@ impl BrokerListener {
         A: RequestAuthorizer,
         H: RequestHandler<A::Context>,
         H: crate::capability_control_protocol::CapabilityControlOwner,
-        F: FnOnce() -> io::Result<()>,
+        F: FnOnce(&mut H) -> io::Result<()>,
     {
         let ForwardedCapabilityControlTransport {
             listener: control_listener,
@@ -522,19 +525,25 @@ impl BrokerListener {
                 .spawn_scoped(scope, move || {
                     control_listener.run_capability_control_forwarded(shutdown, &forwarder)
                 })?;
-            let owner_result = self.run_with_ready_and_owner_work(
-                shutdown,
-                broker_authorizer,
-                broker_handler,
-                ready,
-                |_, handler| match request_owner.handle_next(Duration::ZERO, handler) {
-                    Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "O1 request owner queue disconnected",
-                    )),
-                },
-            );
+            let ready_result = ready(broker_handler);
+            let owner_result = match ready_result {
+                Ok(()) => self.run_with_ready_and_owner_work(
+                    shutdown,
+                    broker_authorizer,
+                    broker_handler,
+                    || Ok(()),
+                    |_, handler| match request_owner.handle_next(Duration::ZERO, handler) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "O1 request owner queue disconnected",
+                            ))
+                        }
+                    },
+                ),
+                Err(error) => Err(error),
+            };
             // `run_with_ready_and_owner_work` has ended, so the transport
             // thread must be told to stop even when the broker exits on error.
             shutdown.store(true, Ordering::Release);
@@ -1261,7 +1270,7 @@ mod tests {
                     &run_shutdown,
                     &mut broker_authorizer,
                     &mut handler,
-                    || {
+                    |_handler| {
                         ready_tx.send(()).map_err(|_| {
                             io::Error::new(io::ErrorKind::BrokenPipe, "ready receiver closed")
                         })
@@ -1337,7 +1346,7 @@ mod tests {
                     &run_shutdown,
                     &mut broker_authorizer,
                     &mut broker_handler,
-                    || {
+                    |_handler| {
                         ready_tx.send(()).map_err(|_| {
                             io::Error::new(io::ErrorKind::BrokenPipe, "ready receiver closed")
                         })
@@ -1620,7 +1629,7 @@ mod tests {
                 &server_shutdown,
                 &mut broker_authorizer,
                 &mut broker_handler,
-                || {
+                |_handler| {
                     ready_tx
                         .send(())
                         .map_err(|_| io::Error::other("ready receiver closed"))

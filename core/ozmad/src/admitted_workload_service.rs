@@ -101,6 +101,13 @@ impl<'a, K: MonotonicClock, P> AdmittedWorkloadService<'a, K, P> {
         operation(self.workloads)
     }
 
+    pub(crate) fn with_admission_controller<R>(
+        &mut self,
+        operation: impl FnOnce(&mut LocalAdmissionController<K>) -> R,
+    ) -> Option<R> {
+        self.admission.as_deref_mut().map(operation)
+    }
+
     /// Called only by a trusted backend observer after it has durably recorded
     /// the exact stopped desired revision as observed stopped.
     pub fn confirm_observed_stopped(

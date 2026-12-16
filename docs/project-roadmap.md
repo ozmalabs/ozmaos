@@ -7211,3 +7211,43 @@ and must be retained on any uncertain reconciliation. Focused inventory tests
 cover recognized leaves, unknown/unbounded entries, and nested-child rejection;
 the nested fixture returns a fail-closed error. No capacity promotion or O1
 effect enablement follows from this foundation.
+
+### Catalog app holds in the serialized local workload owner (2026-12-17)
+
+The deferred `RuntimeAppHost` now enters `RuntimeWorkloadOwner` instead of an
+independent autostart thread. Its readiness hook runs on the serialized owner
+thread after both listeners and the O1 transport are ready, before the broker
+accept loop. Every validated catalog entry receives a stable reservation
+workload identity hashing the pinned manifest trust algorithm/fingerprint,
+the full signed catalog entry, and exact cgroup limits. Autostart derives hard
+CPU-milli claims by rounding the configured quota up, and uses the exact
+`memory.max` and `pids.max` values. A fresh nonce names each admission request;
+the durable reservation is committed before app spawn.
+
+Before autostart and each broker workload submit/get/stop, the owner audits
+every cgroup-root child against durable admission records. An app child must
+match the live launcher cgroup, catalog generation, exact limits, and a
+Committed/RecoveryHold reservation. A native `w-` child must map to exactly
+one Committed/RecoveryHold reservation whose hard claims cover its cgroup
+ceilings. Unknown, unowned, duplicated, mismatched, or under-reserved children
+deny workload operations. A serialized readiness callback owns app startup,
+and request boundaries reap exited apps before attempting hold release.
+
+Recovery releases catalog-generation holds only after launcher startup has
+completed stale-app cleanup and the inventory audit passes. Stop/reap releases
+only after backend cleanup and inventory confirm the app cgroup is absent;
+shutdown first stops every active app and verifies no app cgroup directories
+remain. Any uncertainty keeps committed holds. App catalog/recovery/admission
+startup failure disables the shared app session authority, attempts cleanup,
+and leaves the local health listener serving. O1 lifecycle effects remain
+deny-only.
+
+This closes the app-launch reservation boundary and adds a fail-closed
+cross-check for native cgroup leaves. The broader resource graph is still not
+composed. Parent hard-budget refresh/freshness, authoritative native
+reservation-to-runtime claim semantics when cgroup ceilings exceed claims, and
+the controller's joined P2 lifecycle remain open. A missing catalog is treated
+as completed recovery only after acquiring the same launcher singleton lock and
+cleaning stale app cgroups; lock contention or uncertain cleanup leaves
+recovery incomplete, preserves holds, and disables app sessions. No resource
+graph capacity is inferred from parent ceilings, and no O1 effect is enabled.
