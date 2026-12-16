@@ -2881,6 +2881,7 @@ mod sqlite_private_settings_tests {
     use std::thread;
 
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
+    static ACL_DIAGNOSTIC_PRINTED: AtomicBool = AtomicBool::new(false);
 
     fn test_fixture_directory(prefix: &str) -> PathBuf {
         let test_root = std::env::var_os("USERPROFILE")
@@ -2985,6 +2986,15 @@ mod sqlite_private_settings_tests {
             let path = test_fixture_directory(".ozmaos-private-settings-dir-test");
             fs::create_dir(&path).expect("create private settings fixture directory");
             secure_test_directory(&path);
+            if std::env::var_os("OZMAOS_WINDOWS_ACL_DIAGNOSTICS").is_some()
+                && !ACL_DIAGNOSTIC_PRINTED.swap(true, Ordering::AcqRel)
+            {
+                eprintln!(
+                    "fixture ACL diagnostic path={}\n{}",
+                    path.display(),
+                    settings_object_acl_diagnostic(&path)
+                );
+            }
             Self(path)
         }
 
