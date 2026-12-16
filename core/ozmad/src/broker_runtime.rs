@@ -1672,9 +1672,8 @@ pub fn run_local_runtime_listener(
         &mut authorizer,
         &mut handler,
         || {
-            eprintln!(
-                "ozmad-broker: broker and fail-closed O1 sockets ready; O1 authority remains disabled"
-            );
+            eprintln!("ozmad-broker: owner-UID read-only health socket ready; app access follows catalog and session policy");
+            eprintln!("ozmad-broker: fail-closed O1 socket ready; authority remains disabled");
             ready_tx.send(()).map_err(|_| {
                 io::Error::new(
                     io::ErrorKind::BrokenPipe,
