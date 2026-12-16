@@ -343,7 +343,7 @@ impl NativeProcessBackend {
     /// peer credentials. This records proof but deliberately leaves the
     /// workload held/Lost until owner transfer and resource readmission are
     /// composed by the caller.
-    #[cfg(feature = "qemu-smoke")]
+    #[cfg(any(test, feature = "qemu-smoke"))]
     pub fn commit_recovery_adoption_receipt(
         &mut self,
         id: &WorkloadId,
@@ -2392,6 +2392,7 @@ exec /bin/sleep "$@" 2>> "$log"
         fs::remove_dir_all(fixture.journal.parent().unwrap()).unwrap();
     }
 
+    #[cfg(feature = "qemu-smoke")]
     #[test]
     fn adoption_receipt_requires_exact_authenticated_candidate_and_survives_reopen() {
         let mut fixture = recovery_fixture();
