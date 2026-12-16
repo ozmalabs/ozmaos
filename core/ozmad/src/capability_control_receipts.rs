@@ -38,27 +38,38 @@ pub enum O1ReceiptDisposition {
     Rejected,
 }
 
+/// Receipt namespace selected by the trusted, authorized request context.
+/// Request JSON must never provide these bytes.
+pub trait O1ReceiptScope {
+    fn o1_receipt_scope(&self) -> Result<Vec<u8>, BrokerFault>;
+}
+
+pub fn o1_receipt_scope_for_fields(fields: &[&[u8]]) -> Result<Vec<u8>, BrokerFault> {
+    let mut scope = b"ozmaos.o1-authorized-context.v1\0".to_vec();
+    for field in fields {
+        let len = u32::try_from(field.len()).map_err(|_| BrokerFault::InvalidRequest)?;
+        scope.extend_from_slice(&len.to_be_bytes());
+        scope.extend_from_slice(field);
+    }
+    Ok(scope)
+}
+
 /// Wraps an authorized O1 handler with durable at-most-once receipt semantics.
 /// The transport must authenticate and authorize the request before calling
-/// this wrapper. `trusted_scope` must come from trusted caller context.
+/// this wrapper. The receipt namespace is derived per request from that
+/// authorized context.
 pub struct O1EndpointReceiptHandler<'a, H> {
     inner: &'a mut H,
     journal: &'a mut O1EndpointReceiptJournal,
-    trusted_scope: &'a [u8],
     pub disposition: O1ReceiptDisposition,
     pub response_bytes: Option<Vec<u8>>,
 }
 
 impl<'a, H> O1EndpointReceiptHandler<'a, H> {
-    pub fn new(
-        inner: &'a mut H,
-        journal: &'a mut O1EndpointReceiptJournal,
-        trusted_scope: &'a [u8],
-    ) -> Self {
+    pub fn new(inner: &'a mut H, journal: &'a mut O1EndpointReceiptJournal) -> Self {
         Self {
             inner,
             journal,
-            trusted_scope,
             disposition: O1ReceiptDisposition::Rejected,
             response_bytes: None,
         }
@@ -67,6 +78,7 @@ impl<'a, H> O1EndpointReceiptHandler<'a, H> {
 
 impl<C, H> CapabilityControlHandler<C> for O1EndpointReceiptHandler<'_, H>
 where
+    C: O1ReceiptScope,
     H: CapabilityControlHandler<C>,
 {
     fn handle(
@@ -77,9 +89,10 @@ where
         // The caller must dispatch only after authorization. Digest the complete
         // typed envelope so a request ID cannot be reused for another action.
         let request_bytes = serde_json::to_vec(request).map_err(|_| BrokerFault::InvalidRequest)?;
+        let trusted_scope = context.o1_receipt_scope()?;
         match self
             .journal
-            .begin(self.trusted_scope, &request.request_id, &request_bytes)
+            .begin(&trusted_scope, &request.request_id, &request_bytes)
         {
             Ok(O1ReceiptBegin::Execute(token)) => {
                 let result = self.inner.handle(context, request);
@@ -568,6 +581,12 @@ mod tests {
 
     static TEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+    impl O1ReceiptScope for () {
+        fn o1_receipt_scope(&self) -> Result<Vec<u8>, BrokerFault> {
+            Ok(b"receipt-test-scope".to_vec())
+        }
+    }
+
     struct TestDir(PathBuf);
 
     impl TestDir {
@@ -645,7 +664,7 @@ mod tests {
         let mut inner = CountingHandler(Cell::new(0));
         let first_bytes = {
             let mut journal = O1EndpointReceiptJournal::open(&path).unwrap();
-            let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+            let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal);
             assert!(handler.handle(&(), &request).is_ok());
             assert_eq!(handler.disposition, O1ReceiptDisposition::Executed);
             handler.response_bytes.clone().unwrap()
@@ -653,7 +672,7 @@ mod tests {
         assert_eq!(inner.0.get(), 1);
 
         let mut journal = O1EndpointReceiptJournal::open(path).unwrap();
-        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal);
         assert!(handler.handle(&(), &request).is_ok());
         assert_eq!(handler.disposition, O1ReceiptDisposition::Replayed);
         assert_eq!(
@@ -672,11 +691,11 @@ mod tests {
         let mut inner = CountingHandler(Cell::new(0));
         {
             let mut journal = O1EndpointReceiptJournal::open(&path).unwrap();
-            let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+            let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal);
             assert!(handler.handle(&(), &request).is_ok());
         }
         let mut journal = O1EndpointReceiptJournal::open(path).unwrap();
-        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal);
         assert_eq!(handler.handle(&(), &changed), Err(BrokerFault::Conflict));
         assert_eq!(handler.disposition, O1ReceiptDisposition::Conflict);
         drop(handler);
@@ -684,15 +703,16 @@ mod tests {
 
         let pending_request = control_request("req-pending-handler", "dispatch-a");
         let pending_bytes = serde_json::to_vec(&pending_request).unwrap();
+        let test_scope = ().o1_receipt_scope().unwrap();
         let O1ReceiptBegin::Execute(_) = journal
-            .begin(b"trusted", &pending_request.request_id, &pending_bytes)
+            .begin(&test_scope, &pending_request.request_id, &pending_bytes)
             .unwrap()
         else {
             panic!("new request must enter Pending")
         };
         drop(journal);
         let mut journal = O1EndpointReceiptJournal::open(directory.journal_path()).unwrap();
-        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal);
         assert_eq!(
             handler.handle(&(), &pending_request),
             Err(BrokerFault::Uncertain)
@@ -706,7 +726,7 @@ mod tests {
         let directory = TestDir::new();
         let mut journal = O1EndpointReceiptJournal::open(directory.journal_path()).unwrap();
         let mut inner = OversizedResponseHandler;
-        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal, b"trusted");
+        let mut handler = O1EndpointReceiptHandler::new(&mut inner, &mut journal);
         let request = control_request("req-oversized", "dispatch-a");
 
         assert_eq!(handler.handle(&(), &request), Err(BrokerFault::Uncertain));

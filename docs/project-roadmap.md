@@ -5504,3 +5504,26 @@ closed on a changed caller-supplied boot epoch by revoking every outstanding
 grant; its checksum does not protect against a malicious writer who can
 rewrite both state and checksum. No A6 signing domain is used for the bearer
 token.
+
+**Per-request O1 receipt scope increment (2026-12-16):** Removed the fixed
+scope captured by `O1EndpointReceiptHandler`. The wrapper now requires an
+`O1ReceiptScope` from the already-authorized context for each request. The
+development lifecycle context derives a length-prefixed namespace from trusted
+membership identity, credential ID, and dispatch ID; request JSON cannot pick
+it. The QEMU unresolved-receipt seed uses the same derivation. This removes
+cross-context receipt collisions in the scaffold; the fixture identity is not
+the missing production controller-to-peer mapping, and production owner-loop
+installation remains open. Formatting and `git diff --check` pass; tests were
+not run in this increment.
+
+**Greenfield contract steering (2026-12-16):** The user confirmed that these
+unpublished OzmaOS/controller contracts do not need compatibility with old
+wire forms or SDK pins. Treat historical pins as evidence only and revise
+candidate schemas directly when joined A4/O1 work requires it; no compatibility
+adapter or fallback parsing is needed solely for those unpublished contracts.
+Keep signing domains distinct and keep Ozmad resource lease records separate
+from SDK dispatch lease identity until the joint field map defines their
+relationship. For production O1, receipt scope must be derived from the
+successfully authorized per-request context, and the listener must forward
+requests to the existing runtime owner loop rather than hold a second mutable
+effect handler.

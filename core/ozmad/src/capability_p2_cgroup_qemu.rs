@@ -13,7 +13,8 @@ use crate::capability_control_protocol::{
     MAX_CAPABILITY_CONTROL_FRAME_BYTES,
 };
 use crate::capability_control_receipts::{
-    O1EndpointReceiptHandler, O1EndpointReceiptJournal, O1ReceiptBegin, O1ReceiptDisposition,
+    o1_receipt_scope_for_fields, O1EndpointReceiptHandler, O1EndpointReceiptJournal,
+    O1ReceiptBegin, O1ReceiptDisposition,
 };
 use crate::capability_dispatch::{
     QualifiedRef, ReadinessEvidence, ReadinessOutcome, SdkLeaseScopeKind, SdkServiceDispatchLease,
@@ -65,7 +66,6 @@ const START_SCOPE: &str = "mesh.lease.start";
 const STOP_SCOPE: &str = "mesh.lease.stop";
 const UID_START: u32 = 50_000;
 const UID_END: u32 = 50_100;
-const SYNTHETIC_O1_RECEIPT_SCOPE: &[u8] = b"test-only synthetic controller session scope";
 
 #[derive(Default)]
 struct Anchor(BTreeMap<[u8; 32], (u64, [u8; 32])>);
@@ -858,11 +858,7 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
             .map_err(|error| io::Error::other(format!("open O1 receipt journal: {error}")))?;
         let mut registry = launches.lock().map_err(|_| invalid("launch lock"))?;
         let mut handler = CapabilityLifecycleHandler::new(control, service, backend, &mut registry);
-        let mut receipt_handler = O1EndpointReceiptHandler::new(
-            &mut handler,
-            &mut receipt_journal,
-            SYNTHETIC_O1_RECEIPT_SCOPE,
-        );
+        let mut receipt_handler = O1EndpointReceiptHandler::new(&mut handler, &mut receipt_journal);
         capability_control_protocol::serve_one_with_timeout(
             &mut server,
             Duration::from_secs(5),
@@ -1438,8 +1434,15 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         let mut journal =
             O1EndpointReceiptJournal::open(&o1_receipt_path).map_err(io::Error::other)?;
         let bytes = serde_json::to_vec(&pending_request).map_err(io::Error::other)?;
+        let pending_scope = o1_receipt_scope_for_fields(&[
+            credential.identity.node_id.0.as_bytes(),
+            credential.identity.public_key_fingerprint.0.as_bytes(),
+            credential.credential_id.as_bytes(),
+            dispatch_id.as_bytes(),
+        ])
+        .map_err(io::Error::other)?;
         if !matches!(
-            journal.begin(SYNTHETIC_O1_RECEIPT_SCOPE, pending_id, &bytes),
+            journal.begin(&pending_scope, pending_id, &bytes),
             Ok(O1ReceiptBegin::Execute(_))
         ) {
             return Err(invalid("could not seed unresolved O1 Pending receipt"));

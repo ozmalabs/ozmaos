@@ -11,6 +11,7 @@ use crate::broker::{BrokerFault, StrictJson};
 use crate::capability_control_protocol::{
     CapabilityControlHandler, CapabilityControlOperation, CapabilityControlRequest,
 };
+use crate::capability_control_receipts::{o1_receipt_scope_for_fields, O1ReceiptScope};
 use crate::capability_dispatch::DispatchPhase;
 use crate::capability_launch::CapabilityLaunchRegistry;
 use crate::capability_worker_control::{
@@ -102,6 +103,17 @@ impl AuthorizedCapabilityLifecycle {
         }
         self.prepare_request = Some(prepare_request);
         Ok(self)
+    }
+}
+
+impl O1ReceiptScope for AuthorizedCapabilityLifecycle {
+    fn o1_receipt_scope(&self) -> Result<Vec<u8>, BrokerFault> {
+        o1_receipt_scope_for_fields(&[
+            self.credential.identity.node_id.0.as_bytes(),
+            self.credential.identity.public_key_fingerprint.0.as_bytes(),
+            self.credential.credential_id.as_bytes(),
+            self.dispatch_id.as_bytes(),
+        ])
     }
 }
 
