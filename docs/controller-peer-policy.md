@@ -1,0 +1,33 @@
+# O1 controller peer policy
+
+Ozmad's first production O1 trust boundary uses a root-owned JSON allowlist at
+`/etc/ozma/controller-peers.json`. Missing or invalid policy means the O1
+endpoint is unavailable. The reader requires the service to run as root, a
+root-owned non-writable parent, and a bounded root-owned regular file with no
+symlink or hard-link substitution.
+
+```json
+{
+  "format": 1,
+  "bindings": [
+    {
+      "uid": 41001,
+      "gid": 41001,
+      "controller_id": "controller-east",
+      "operations": ["prepare", "start", "observe", "stop", "reconcile", "revoke"]
+    }
+  ]
+}
+```
+
+Each `(uid, gid)` pair and controller ID appears once. Use a dedicated local
+Unix identity for each controller. Kernel PID is intentionally not a stable
+controller identity. This mapping authorizes only the listed controller and
+operations; dispatch records must separately bind that controller to the
+qualified principal/session, SDK lease, generation, artifact, and Ozma resource
+lease before effects. Provider grants must also be verified at each effect
+boundary. This policy loader is not yet installed into the runtime listener,
+and it does not itself authorize dispatch records or provider effects.
+
+This is an unpublished greenfield contract. Historical SDK pins do not require
+fallback formats or compatibility parsing.

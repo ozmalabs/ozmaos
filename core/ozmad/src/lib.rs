@@ -34,6 +34,7 @@ pub mod capability_worker_channel;
 #[cfg(any(test, feature = "qemu-smoke"))]
 pub mod capability_worker_control;
 pub mod cgroup_v2;
+pub mod controller_peer_policy;
 pub mod development_selector;
 pub mod document_docx;
 pub mod document_html;

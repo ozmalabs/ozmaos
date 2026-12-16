@@ -20,7 +20,7 @@ pub const CAPABILITY_CONTROL_SCHEMA_VERSION: u16 = 1;
 pub const MAX_CAPABILITY_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 const MAX_REQUEST_ID_BYTES: usize = 128;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityControlOperation {
     /// Return the selected provider's current enforcement declarations.

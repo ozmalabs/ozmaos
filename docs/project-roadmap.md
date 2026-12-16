@@ -5527,3 +5527,17 @@ relationship. For production O1, receipt scope must be derived from the
 successfully authorized per-request context, and the listener must forward
 requests to the existing runtime owner loop rather than hold a second mutable
 effect handler.
+
+**O1 local controller policy scaffold (2026-12-16):** Added
+`controller_peer_policy.rs` and its candidate format in
+[`controller-peer-policy.md`](controller-peer-policy.md). It maps an exact
+kernel `(uid,gid)` pair to one stable controller ID and an explicit operation
+set, rejects duplicate pairs/controller IDs and unknown fields, and loads only
+a bounded root-owned non-writable file. It deliberately does not treat PID as
+controller identity. This is not yet loaded by `main.rs` or wired to an O1
+listener. The dispatch record still has no controller ID, so this policy
+cannot yet prove that the selected dispatch belongs to that controller. Next,
+revise the unpublished dispatch record directly to bind controller identity
+and qualified SDK session, then resolve active dispatch, lease, generation,
+and artifact state before composing provider-grant checks and forwarding
+effects through the single runtime owner. Tests were not run in this increment.
