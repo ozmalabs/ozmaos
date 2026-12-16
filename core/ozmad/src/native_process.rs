@@ -820,6 +820,7 @@ impl NativeProcessBackend {
     /// Return the durable binding and reconnect-secret digest for exactly one
     /// pidfd-held recovery candidate whose direct PID is the authenticated
     /// socket peer. This does not transfer ownership or issue a session.
+    #[cfg(any(test, feature = "qemu-smoke"))]
     pub(crate) fn recovery_candidate_for_peer(
         &self,
         peer_pid: u32,
@@ -846,6 +847,7 @@ impl NativeProcessBackend {
         })
     }
 
+    #[cfg(any(test, feature = "qemu-smoke"))]
     pub(crate) fn is_recovery_candidate_direct_worker(
         &self,
         id: &WorkloadId,
