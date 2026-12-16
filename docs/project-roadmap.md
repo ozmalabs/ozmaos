@@ -7116,9 +7116,7 @@ holding its writer lock. Cleanup verifies the private parent and each file's
 regular-file type, owner, mode and link count, then syncs the directory after
 deletion. Crash-cut coverage now requires pre-rename orphan files to be removed
 on reopen; a multi-journal test confirms one journal cannot remove another's
-temporary files. `cargo test -p ozmad --features qemu-smoke
-update_transaction::tests:: -- --nocapture` passed all 17 selected tests.
-`scripts/preflight.sh` also passed its 9 mesh contract selectors.
+temporary files. The focused update-transaction suite passed all 18 tests, including subprocess cuts for commit and rollback at TempWrite, TempSync, Rename and ParentSync. Reopen observed the old state before rename and resolved state after rename, with no stale trial or temporary file. `scripts/preflight.sh` passed all selectors (9 mesh contract selectors).
 This is local process-crash development evidence. It does not establish
 physical power-loss behavior, production boot authority, or full 3A
 qualification; kernel, signer, and health inputs remain provisional or

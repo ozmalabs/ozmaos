@@ -944,6 +944,20 @@ mod tests {
 
     const UPDATE_CRASH_CHILD_DIR: &str = "OZMA_UPDATE_CRASH_CHILD_DIR";
     const UPDATE_CRASH_CHILD_BOUNDARY: &str = "OZMA_UPDATE_CRASH_CHILD_BOUNDARY";
+    const UPDATE_CRASH_CHILD_ACTION: &str = "OZMA_UPDATE_CRASH_CHILD_ACTION";
+
+    fn persist_crash_at(
+        transaction: &UpdateTransaction,
+        boundary: &str,
+    ) -> Result<(), UpdateError> {
+        transaction.persist_with_crash_hook(|cut| {
+            if format!("{cut:?}") == boundary {
+                // Skip Rust cleanup and file-handle destructors to model
+                // abrupt process death at a publication boundary.
+                unsafe { libc::_exit(77) }
+            }
+        })
+    }
 
     #[test]
     fn update_transaction_crash_child() {
@@ -952,23 +966,37 @@ mod tests {
         };
         let dir = PathBuf::from(dir);
         let boundary = std::env::var(UPDATE_CRASH_CHILD_BOUNDARY).unwrap();
+        let action = std::env::var(UPDATE_CRASH_CHILD_ACTION).unwrap_or_else(|_| "begin".into());
         let path = dir.join("journal.json");
         let owner = unsafe { libc::geteuid() };
         let key = SigningKey::from_bytes(&[19; 32]);
         let candidate = intent(&dir, "candidate", b"candidate", &key);
         let mut transaction = open(&path, owner, key.verifying_key().to_bytes()).unwrap();
-        let result = transaction.mutate_with(
-            |journal| journal.trial = Some(candidate),
-            |transaction| {
-                transaction.persist_with_crash_hook(|cut| {
-                    if format!("{cut:?}") == boundary {
-                        // Skip Rust cleanup and file-handle destructors to model
-                        // abrupt process death at a publication boundary.
-                        unsafe { libc::_exit(77) }
-                    }
-                })
-            },
-        );
+        let result = match action.as_str() {
+            "begin" => transaction.mutate_with(
+                |journal| journal.trial = Some(candidate),
+                |transaction| persist_crash_at(transaction, &boundary),
+            ),
+            "commit" => {
+                let candidate = transaction
+                    .journal
+                    .trial
+                    .clone()
+                    .expect("commit crash fixture requires a pending trial");
+                transaction.mutate_with(
+                    |journal| {
+                        journal.active = candidate;
+                        journal.trial = None;
+                    },
+                    |transaction| persist_crash_at(transaction, &boundary),
+                )
+            }
+            "rollback" => transaction.mutate_with(
+                |journal| journal.trial = None,
+                |transaction| persist_crash_at(transaction, &boundary),
+            ),
+            _ => panic!("unknown update crash child action: {action}"),
+        };
         panic!("crash child reached normal completion: {result:?}");
     }
 
@@ -1027,6 +1055,99 @@ mod tests {
                 .collect();
             assert!(leftovers.is_empty(), "{boundary}: {leftovers:?}");
             fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn subprocess_trial_resolution_cuts_reopen_old_or_resolved_state() {
+        use std::process::Command;
+
+        for action in ["commit", "rollback"] {
+            for (boundary, published) in [
+                ("TempWrite", false),
+                ("TempSync", false),
+                ("Rename", true),
+                ("ParentSync", true),
+            ] {
+                let label = format!("resolution-{action}-{boundary}");
+                let (path, dir, key) = setup(&label);
+                let active = intent(&dir, "active", b"active", &key);
+                let recovery = intent(&dir, "recovery", b"recovery", &key);
+                let candidate = intent(&dir, "candidate", b"candidate", &key);
+                let owner = unsafe { libc::geteuid() };
+                let pinned_key = key.verifying_key().to_bytes();
+                let mut transaction =
+                    initialize(&path, owner, pinned_key, active, recovery).unwrap();
+                transaction.begin_trial(candidate).unwrap();
+                drop(transaction);
+
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .arg("--exact")
+                    .arg("update_transaction::tests::update_transaction_crash_child")
+                    .env(UPDATE_CRASH_CHILD_DIR, &dir)
+                    .env(UPDATE_CRASH_CHILD_BOUNDARY, boundary)
+                    .env(UPDATE_CRASH_CHILD_ACTION, action)
+                    .status()
+                    .unwrap();
+                assert_eq!(status.code(), Some(77), "{action}/{boundary}: {status}");
+
+                let reopened = open(&path, owner, pinned_key).unwrap();
+                assert_eq!(
+                    reopened.revision(),
+                    if published { 3 } else { 2 },
+                    "{action}/{boundary}"
+                );
+                let expected_active = if published && action == "commit" {
+                    "candidate"
+                } else {
+                    "active"
+                };
+                assert_eq!(reopened.active_generation(), expected_active);
+                let expected_trial = if published { None } else { Some("candidate") };
+                assert_eq!(reopened.trial_generation(), expected_trial);
+                let expected_order = if published && action == "commit" {
+                    vec![
+                        BootCandidate::Active {
+                            generation_id: "candidate".into(),
+                        },
+                        BootCandidate::Recovery {
+                            generation_id: "recovery".into(),
+                        },
+                    ]
+                } else if published {
+                    vec![
+                        BootCandidate::Active {
+                            generation_id: "active".into(),
+                        },
+                        BootCandidate::Recovery {
+                            generation_id: "recovery".into(),
+                        },
+                    ]
+                } else {
+                    vec![
+                        BootCandidate::Trial {
+                            generation_id: "candidate".into(),
+                        },
+                        BootCandidate::Active {
+                            generation_id: "active".into(),
+                        },
+                        BootCandidate::Recovery {
+                            generation_id: "recovery".into(),
+                        },
+                    ]
+                };
+                assert_eq!(reopened.development_candidate_order(), expected_order);
+                drop(reopened);
+
+                let leftovers: Vec<_> = fs::read_dir(&dir)
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name.ends_with(".tmp"))
+                    .collect();
+                assert!(leftovers.is_empty(), "{action}/{boundary}: {leftovers:?}");
+                fs::remove_dir_all(dir).unwrap();
+            }
         }
     }
 
