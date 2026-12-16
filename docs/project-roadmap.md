@@ -668,7 +668,9 @@ OzmaOS endpoint. The candidate remains separate from `Supervisor`: B1's
 `SupervisorBackend` still requires native PID/signal/termination operations,
 and the production O1 listener, trusted credential issuer and joined fixture
 are absent. The injected-backend test alone does not prove controller-to-O1
-execution. B1 still supplies the conventional-host supervisor. The selector
+execution. The candidate branch is pushed to
+`origin/codex/controller-o1-backend` at `7ab4d8b74` for review; it is not merged
+to controller `main`. B1 still supplies the conventional-host supervisor. The selector
 `p2_shared_fixture_runs_through_recovery_revoke_stop_and_cleanup` in
 `mesh_local_admission.rs` remains a fake-backend coordinator check. Its native
 process companion and the QEMU probe cover the worker channel and development
