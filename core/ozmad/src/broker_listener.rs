@@ -1170,13 +1170,14 @@ mod tests {
                         })
                     },
                     |_, handler| {
-                        let mut o1_owner =
-                            crate::capability_control_protocol::CapabilityControlOwnerPair::new(
-                                &mut o1_authorizer,
-                                &mut *handler,
-                            );
-                        let result = owner.handle_next(Duration::ZERO, &mut o1_owner);
-                        drop(o1_owner);
+                        let result = {
+                            let mut o1_owner =
+                                crate::capability_control_protocol::CapabilityControlOwnerPair::new(
+                                    &mut o1_authorizer,
+                                    &mut *handler,
+                                );
+                            owner.handle_next(Duration::ZERO, &mut o1_owner)
+                        };
                         match result {
                             Ok(()) => {}
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
