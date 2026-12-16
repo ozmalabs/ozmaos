@@ -78,7 +78,7 @@ pub struct SdkServiceDispatchLease {
 }
 
 impl SdkServiceDispatchLease {
-    fn validate(&self) -> Result<(), DispatchRecordError> {
+    pub(crate) fn validate(&self) -> Result<(), DispatchRecordError> {
         validate_component(&self.resource_id, "SDK lease resource id")?;
         validate_component(&self.lease_id, "SDK lease id")?;
         self.scope.validate()

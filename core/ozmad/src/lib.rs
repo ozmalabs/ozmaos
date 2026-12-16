@@ -89,6 +89,7 @@ pub mod mesh_workload_broker;
 pub mod native_editor_open;
 pub mod native_process;
 pub mod node_identity;
+pub mod o1_control_grants;
 pub mod ozma_log;
 pub mod ozmafs;
 pub mod ozmafs_checkpoint_target;

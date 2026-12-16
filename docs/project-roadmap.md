@@ -6045,3 +6045,28 @@ must keep routes unavailable and both generations unable to write until
 current lease authority is reconciled. Cross-journal recovery must query the
 lease and dispatch journals and advance only from matching receipts; it
 cannot infer success from a phase marker alone.
+
+### O1 control grant journal foundation (2026-12-16)
+
+`ozmad::o1_control_grants` now provides a root-owned, single-writer journal
+for short-lived O1 controller-to-Ozmad grants. It persists only a
+domain-separated hash of each opaque `ozc1_` token and binds the grant to the
+trusted issuer/provider, kernel peer UID/GID, controller, operation/request,
+dispatch and manifest, qualified principal/instance/session, SDK lease vector,
+and Ozma workload/resource lease/fencing epoch. Expiry uses
+`CLOCK_BOOTTIME` under the current kernel boot ID; reopening after a boot
+change durably revokes outstanding grants. Revocation retries are journaled by
+request ID; multiple IDs for one already-revoked token bind to its original
+revocation revision without changing global policy state. A receipt must
+reference its grant's exact revocation revision or recovery fails closed.
+
+This is an authorization substrate only. The production opener is Linux-only
+because it requires Linux `CLOCK_BOOTTIME` and `/proc` boot ID. O1 still needs
+an unforgeable authenticated issuer context, exact issuance retry after a lost
+response, authorized revocation, and expiry/receipt compaction so bounded
+journals do not eventually fill. Verification must be serialized with the
+effect and durable effect receipt, with current lifecycle state revalidated in
+that same owner path. No authenticated issuance transport or production
+owner-loop composition is installed, so the registry does not complete O1 or
+joined P2. Focused grant tests and the serialized 720-test Ozmad library suite
+pass; parallel full-suite execution can contend on unrelated writer-lock tests.
