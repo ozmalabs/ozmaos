@@ -5615,6 +5615,16 @@ synthetic P2 lifecycle fixture (1 test). This prepares a backend-neutral
 Prepare/Start seam but does not implement production O1 claims resolution,
 grant verification, or owner-loop composition.
 
+**Provider grant claim resolution API (2026-12-16):** Added
+`ProviderGrantRegistry::resolve_claims` so an internal caller can resolve an
+opaque token to provider-stored claims without accepting claim fields from the
+request. Resolution checks provider audience, token hash, current policy
+revision, expiry, revocation and journal health. Focused tests cover a valid
+resolution and rejection for stale revision, expiry, wrong provider audience
+and revoked grants. This is a verification primitive; O1 still needs to bind
+the resolved claims to the trusted dispatch and execute the effect through the
+single production runtime owner.
+
 The focused audit found no raw grant-token persistence in the O1 receipt path:
 receipts bind the token digest, and the provider-grant journal stores token
 hashes. The remaining grant gap is at production composition: peer policy only

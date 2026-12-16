@@ -441,6 +441,34 @@ impl ProviderGrantRegistry {
         Ok(())
     }
 
+    /// Resolve a bearer token to its provider-stored claims after checking the
+    /// current authorization revision, expiry, revocation state, and provider
+    /// audience. The caller must supply trusted provider time and revision;
+    /// returned claims are trusted journal state, never token-carried claims.
+    pub fn resolve_claims(
+        &self,
+        token: &str,
+        authorization_revision: u64,
+        now_ms: u64,
+    ) -> Result<ProviderGrantClaims, GrantError> {
+        self.ensure_healthy()?;
+        if authorization_revision != self.authorization_revision {
+            return Err(GrantError::StaleRevision);
+        }
+        let hash = token_hash(token)?;
+        let key = self.find_key(&hash).ok_or(GrantError::Denied)?;
+        let record = self.grants.get(&key).ok_or(GrantError::Denied)?;
+        if !constant_time_eq(&record.token_hash, &hash)
+            || record.claims.provider != self.provider
+            || record.claims.policy_revision != authorization_revision
+            || record.revoked_at_revision.is_some()
+        {
+            return Err(GrantError::Denied);
+        }
+        validate_claims(&record.claims, authorization_revision, now_ms)?;
+        Ok(record.claims.clone())
+    }
+
     /// Validate exact trusted binding and atomically persist a Pending effect
     /// admission in this serialized reference store. Repeated exact requests
     /// return Pending; they must be reconciled and never automatically execute.
@@ -1212,6 +1240,41 @@ mod tests {
                 changed
             ),
             Err(GrantError::Conflict)
+        );
+    }
+
+    #[test]
+    fn provider_resolves_claims_only_from_live_audience_bound_journal_state() {
+        let claims = claims();
+        let mut registry = ProviderGrantRegistry::new(claims.provider.clone(), 7);
+        let token = registry.issue(claims.clone(), 7, 100).unwrap();
+        assert_eq!(
+            registry
+                .resolve_claims(token.expose_for_delivery(), 7, 150)
+                .unwrap(),
+            claims
+        );
+        assert_eq!(
+            registry.resolve_claims(token.expose_for_delivery(), 8, 150),
+            Err(GrantError::StaleRevision)
+        );
+        assert_eq!(
+            registry.resolve_claims(token.expose_for_delivery(), 7, 201),
+            Err(GrantError::Expired)
+        );
+        let other_provider = QualifiedId {
+            mesh: "mesh-a".into(),
+            id: "other-provider".into(),
+        };
+        let wrong_audience = ProviderGrantRegistry::new(other_provider, 7);
+        assert_eq!(
+            wrong_audience.resolve_claims(token.expose_for_delivery(), 7, 150),
+            Err(GrantError::Denied)
+        );
+        registry.revoke(token.expose_for_delivery(), 8).unwrap();
+        assert_eq!(
+            registry.resolve_claims(token.expose_for_delivery(), 8, 150),
+            Err(GrantError::Denied)
         );
     }
 
