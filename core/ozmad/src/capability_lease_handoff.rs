@@ -581,6 +581,9 @@ fn open_snapshot(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capability_dispatch::{QualifiedRef, SdkLeaseScopeKind, SdkServiceDispatchLease};
+    use crate::placement_model::ResourceVector;
+    use std::collections::BTreeSet;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn path() -> PathBuf {
@@ -659,6 +662,100 @@ mod tests {
         assert!(s.grant_successor("h1", "d2", "sdk2", 8).is_err());
         assert!(s.grant_successor("h1", "d2", "sdk2", 9).is_ok());
         drop(s);
+        cleanup(&p);
+    }
+
+    #[test]
+    fn recovery_requires_both_dispatch_and_resource_lease_journals() {
+        let p = path();
+        let mut store = CapabilityLeaseHandoffStore::open(&p).unwrap();
+        begin(&mut store);
+        store.route_withdrawn("h1").unwrap();
+        store.fence_intent("h1", 41).unwrap();
+        store.acknowledge_old_owner("h1", "os1", 41, true).unwrap();
+        let handoff = store.get("h1").unwrap();
+        let dispatch = CapabilityDispatchRecord {
+            schema_version: 3,
+            controller_id: "controller".into(),
+            dispatch_id: "d1".into(),
+            manifest_digest: "a".repeat(64),
+            template_id: "svc".into(),
+            principal: QualifiedRef {
+                mesh: "m".into(),
+                id: "p".into(),
+            },
+            instance: QualifiedRef {
+                mesh: "m".into(),
+                id: "i".into(),
+            },
+            session: QualifiedRef {
+                mesh: "m".into(),
+                id: "s".into(),
+            },
+            sdk_lease: SdkServiceDispatchLease {
+                lease_id: "sdk1".into(),
+                scope_kind: SdkLeaseScopeKind::Session,
+                scope: QualifiedRef {
+                    mesh: "m".into(),
+                    id: "s".into(),
+                },
+            },
+            ozma_workload_id: "workload1".into(),
+            ozma_resource_lease_id: "os1".into(),
+            ozma_resource_fencing_epoch: 40,
+        };
+        let resource_lease = ResourceLease {
+            lease_id: "os1".into(),
+            request_id: "req".into(),
+            owner: "owner".into(),
+            workload_digest: "a".repeat(64),
+            policy_digest: "b".repeat(64),
+            issuer: "issuer".into(),
+            node_id: "node".into(),
+            claim: ResourceVector {
+                cpu_millis: 1,
+                memory_bytes: 1,
+                process_count: 1,
+            },
+            permitted_operations: BTreeSet::new(),
+            issued_at_ms: 1,
+            expires_at_ms: 2,
+            fencing_token: 40,
+            phase: LeasePhase::Fencing { required_token: 41 },
+        };
+        let lifecycle = DispatchLifecycle {
+            revision: 1,
+            phase: DispatchPhase::FenceIntent {
+                previous_epoch: 40,
+                required_epoch: 41,
+                purpose: crate::capability_dispatch::FencePurpose::Stop,
+            },
+            readiness: None,
+        };
+        assert_eq!(
+            reconcile_handoff(handoff, &dispatch, &lifecycle, &resource_lease).unwrap(),
+            HandoffRecovery::SuccessorBlocked
+        );
+        let released = ResourceLease {
+            phase: LeasePhase::Released {
+                fenced_at_token: 41,
+            },
+            ..resource_lease
+        };
+        let stopped = DispatchLifecycle {
+            phase: DispatchPhase::Stopped { accepted_epoch: 41 },
+            ..lifecycle
+        };
+        assert_eq!(
+            reconcile_handoff(handoff, &dispatch, &stopped, &released).unwrap(),
+            HandoffRecovery::OldOwnerReleased
+        );
+        store.grant_successor("h1", "d2", "sdk2", 9).unwrap();
+        assert_eq!(
+            reconcile_handoff(store.get("h1").unwrap(), &dispatch, &stopped, &released).unwrap(),
+            HandoffRecovery::SuccessorGranted
+        );
+        drop(store);
         cleanup(&p);
     }
 }
