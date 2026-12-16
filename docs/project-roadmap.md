@@ -6072,15 +6072,18 @@ owner-loop composition is installed, so the registry does not complete O1 or
 joined P2. Focused grant tests and the serialized 720-test Ozmad library suite
 pass; parallel full-suite execution can contend on unrelated writer-lock tests.
 
-**Expiry compaction increment:** journal format v2 supports compacting expired,
-unrevoked grants into bounded issue-key tombstones containing only controller,
-dispatch, operation and request ID. The registry compacts before issuing new
-grants and exposes the same operation to its trusted owner. This drops the
-expired bearer hash and full dispatch/lease claims while preserving permanent
-denial of the original issue key; it does not make issuance retryable or
-discard request history. Tombstone exhaustion fails closed. Revoked grants and
-their request receipts are intentionally retained: pruning those receipts
-needs a defined retry horizon and recovery contract, which O1 does not yet
-have. The new journal format is greenfield v2; compatibility with unpublished
-v1 development snapshots is not required. Focused O1 tests cover compaction,
-issue-key replay denial, and reopen.
+**Expiry compaction increment:** journal format v2 supports compacting expired
+grants and boot-revoked grants that have no explicit revocation receipt into
+bounded issue-key tombstones containing only controller, dispatch, operation
+and request ID. Grants referenced by any retained explicit revocation receipt
+remain intact so the receipt-to-grant binding continues to validate. The
+registry compacts before issuing new grants and exposes the same operation to
+its trusted owner. This drops an inactive grant's token hash and full
+dispatch/lease claims while preserving permanent denial of the original issue
+key; it does not make issuance retryable or discard request history. Tombstone
+exhaustion fails closed. Revocation receipts are never pruned: doing so needs a
+defined retry horizon and recovery contract, which O1 does not yet have. The
+new journal format is greenfield v2; compatibility with unpublished v1
+development snapshots is not required. Focused O1 tests cover expiry and
+boot-revoked compaction, receipt retention, issue-key replay denial, and
+reopen.

@@ -502,41 +502,46 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
         Ok(revision)
     }
 
-    /// Remove expired, unrevoked grant claims and token hashes while retaining
-    /// compact request-ID tombstones. This frees journal space without making
-    /// an old issuance request eligible for a fresh grant after compaction.
-    /// Revoked grants stay until receipt compaction has an explicit retry
-    /// horizon; revocation receipts are never discarded here.
+    /// Remove expired grants and boot-revoked grants without explicit receipt
+    /// bindings, retaining compact request-ID tombstones. This frees journal
+    /// space without making an old issuance request eligible for a fresh grant
+    /// after compaction. Explicitly revoked grants stay while their receipts
+    /// are retained; revocation receipts are never discarded here.
     pub(crate) fn compact_expired(&mut self) -> Result<usize, O1GrantStoreError> {
         self.ensure_healthy()?;
         let now_ms = self.checked_now()?;
-        let expired: Vec<_> = self
+        let compactable: Vec<_> = self
             .grants
             .iter()
-            .filter(|(_, record)| {
-                record.revoked_at_revision.is_none() && record.expires_at_ms <= now_ms
+            .filter(|(hash, record)| {
+                (record.revoked_at_revision.is_none() && record.expires_at_ms <= now_ms)
+                    || (record.revoked_at_revision.is_some()
+                        && !self
+                            .revocations
+                            .values()
+                            .any(|receipt| constant_time_eq(&receipt.token_hash, hash)))
             })
             .map(|(hash, record)| (*hash, issue_tombstone(&record.claims)))
             .collect();
-        if expired.is_empty() {
+        if compactable.is_empty() {
             return Ok(0);
         }
         if self
             .issue_tombstones
             .len()
-            .checked_add(expired.len())
+            .checked_add(compactable.len())
             .is_none_or(|count| count > MAX_ISSUE_TOMBSTONES)
         {
             return Err(O1GrantStoreError::Full);
         }
-        if expired
+        if compactable
             .iter()
             .any(|(_, tombstone)| self.issue_tombstones.contains(tombstone))
         {
             return Err(O1GrantStoreError::Corrupt);
         }
-        let mut removed = Vec::with_capacity(expired.len());
-        for (hash, tombstone) in &expired {
+        let mut removed = Vec::with_capacity(compactable.len());
+        for (hash, tombstone) in &compactable {
             let record = self.grants.remove(hash).ok_or(O1GrantStoreError::Corrupt)?;
             self.issue_tombstones.insert(tombstone.clone());
             removed.push((*hash, record, tombstone.clone()));
@@ -548,7 +553,7 @@ impl<C: O1ControlClock> O1ControlGrantRegistry<C> {
             }
             return Err(error);
         }
-        Ok(expired.len())
+        Ok(compactable.len())
     }
 
     fn checked_now(&self) -> Result<u64, O1GrantStoreError> {
@@ -1127,6 +1132,7 @@ mod tests {
         let revision = registry.revoke("revoke-1", &token_text).unwrap();
         assert_eq!(registry.revoke("revoke-1", &token_text), Ok(revision));
         assert_eq!(registry.revoke("revoke-2", &token_text), Ok(revision));
+        assert_eq!(registry.compact_expired(), Ok(0));
         let mut snapshot = Snapshot {
             format_version: JOURNAL_VERSION,
             issuer: issuer.clone(),
@@ -1264,6 +1270,54 @@ mod tests {
             ),
             Err(O1GrantStoreError::Conflict)
         ));
+        drop(reopened);
+        drop(token);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn boot_revoked_grants_compact_but_explicit_receipt_bindings_remain() {
+        let (directory, path) = directory();
+        let (issuer, provider) = authorities();
+        let clock = FakeClock::new();
+        let mut registry = open(
+            path.clone(),
+            issuer.clone(),
+            provider.clone(),
+            clock.clone(),
+        );
+        let token = issue(&mut registry, "request-1");
+        let token_text = token.expose_for_delivery().to_owned();
+        drop(registry);
+
+        *clock.epoch.borrow_mut() = "22345678-1234-1234-1234-123456789012".into();
+        let mut reopened = open(
+            path.clone(),
+            issuer.clone(),
+            provider.clone(),
+            clock.clone(),
+        );
+        assert_eq!(reopened.grants.len(), 1);
+        assert_eq!(reopened.compact_expired(), Ok(1));
+        assert!(reopened.grants.is_empty());
+        assert_eq!(reopened.issue_tombstones.len(), 1);
+        drop(reopened);
+
+        let mut reopened = open(path, issuer, provider, clock);
+        assert_eq!(reopened.issue_tombstones.len(), 1);
+        assert!(matches!(
+            reopened.issue_for_control_intent(
+                &controller(CapabilityControlOperation::Start),
+                &resolved(),
+                "request-1",
+                5000,
+            ),
+            Err(O1GrantStoreError::Conflict)
+        ));
+        assert_eq!(
+            reopened.revoke("revoke-unknown", &token_text),
+            Err(O1GrantStoreError::Denied)
+        );
         drop(reopened);
         drop(token);
         fs::remove_dir_all(directory).unwrap();
