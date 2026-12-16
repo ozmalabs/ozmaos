@@ -465,6 +465,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         "workload_submit_running",
         "sqlite_sidecar_path_acl",
         "workload_overlap_lifecycle",
+        "workload_active_admission_capacity",
         "workload_recovery_lost_stop",
         "workload_resource_limits",
         "restart_and_durable_replay",
@@ -1680,6 +1681,61 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "running",
             Duration::from_secs(30),
         )?;
+        set_stage(&mut evidence, "workload_active_admission_capacity");
+        let workload_database = fixture.root.join("state/workload.sqlite");
+        let admission_cap_config_sha256 = evidence
+            .config_sha256
+            .clone()
+            .ok_or("SCM report omitted the initial workload-cap config digest")?;
+        let capacity_before = query_workload_record_capacity_snapshot(&workload_database)?;
+        let active_before = query_active_workload_record_count(&workload_database)?;
+        if capacity_before.store_revision != 2 || active_before != 2 {
+            return Err(format!(
+                "workload admission cap fixture did not reach exactly two active workloads: snapshot={capacity_before:?}; active={active_before}"
+            ));
+        }
+        let overflow_payload = json!({
+            "workload_id":"lifecycle-cap-overflow",
+            "expected_store_revision":2,
+            "backend":"native_process",
+            "artifact_digest":fixture.artifact_sha256
+        });
+        let overflow_request_id = request_id_for("workload_submit", &overflow_payload)?;
+        let submit_trace_path = fixture.root.join("state/workload.submit-trace");
+        let launch_count_before_denial = fs::read_to_string(&submit_trace_path)
+            .map_err(|error| format!("read launch trace before workload-cap denial: {error}"))?
+            .lines()
+            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .count();
+        let denied_service = query_status(&fixture.service_name)
+            .map_err(|error| format!("query service before workload-cap denial: {error}"))?;
+        let overflow_error = pipe_request(&fixture.pipe_name, "workload_submit", overflow_payload)
+            .expect_err("a third Submit at the host-owned active workload cap must fail");
+        if !overflow_error.contains(r#"{"Err":"resource_exhausted"}"#) {
+            return Err(format!(
+                "workload-cap denial returned the wrong typed fault: {overflow_error}"
+            ));
+        }
+        let capacity_after_denial = query_workload_record_capacity_snapshot(&workload_database)?;
+        let active_after_denial = query_active_workload_record_count(&workload_database)?;
+        let launch_count_after_denial = fs::read_to_string(&submit_trace_path)
+            .map_err(|error| format!("read launch trace after workload-cap denial: {error}"))?
+            .lines()
+            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .count();
+        let denied_service_after = query_status(&fixture.service_name)
+            .map_err(|error| format!("query service after workload-cap denial: {error}"))?;
+        if capacity_after_denial != capacity_before
+            || active_after_denial != active_before
+            || launch_count_after_denial != launch_count_before_denial
+            || denied_service.current_state != ServiceState::Running
+            || denied_service.process_id != denied_service_after.process_id
+            || denied_service_after.current_state != ServiceState::Running
+        {
+            return Err(format!(
+                "workload-cap denial changed state, launched a process, or interrupted the service: before={capacity_before:?}; after={capacity_after_denial:?}; active={active_after_denial}; launches={launch_count_before_denial}->{launch_count_after_denial}; service={denied_service:?}->{denied_service_after:?}"
+            ));
+        }
         let overlap_stop = pipe_request(
             &fixture.pipe_name,
             "workload_stop",
@@ -1691,6 +1747,210 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if overlap_stop["store_revision"] != 3 || overlap_stop["workload_revision"] != 2 {
             return Err(format!(
                 "unexpected overlapping WorkloadStop receipt: {overlap_stop}"
+            ));
+        }
+        let active_after_release = query_active_workload_record_count(&workload_database)?;
+        let capacity_after_overlap_stop =
+            query_workload_record_capacity_snapshot(&workload_database)?;
+        if active_after_release != 1 || capacity_after_overlap_stop.store_revision != 3 {
+            return Err(format!(
+                "a committed Stop did not release exactly one workload slot: stop={overlap_stop}; active_after_stop={active_after_release}; snapshot={capacity_after_overlap_stop:?}"
+            ));
+        }
+
+        let concurrent_a = json!({
+            "workload_id":"lifecycle-cap-race-a",
+            "expected_store_revision":3,
+            "backend":"native_process",
+            "artifact_digest":fixture.artifact_sha256
+        });
+        let concurrent_b = json!({
+            "workload_id":"lifecycle-cap-race-b",
+            "expected_store_revision":3,
+            "backend":"native_process",
+            "artifact_digest":fixture.artifact_sha256
+        });
+        let concurrent_a_request_id = request_id_for("workload_submit", &concurrent_a)?;
+        let concurrent_b_request_id = request_id_for("workload_submit", &concurrent_b)?;
+        let pipe_a = fixture.pipe_name.clone();
+        let pipe_b = fixture.pipe_name.clone();
+        let payload_a = concurrent_a.clone();
+        let payload_b = concurrent_b.clone();
+        let submit_a = thread::spawn(move || pipe_request(&pipe_a, "workload_submit", payload_a));
+        let submit_b = thread::spawn(move || pipe_request(&pipe_b, "workload_submit", payload_b));
+        let result_a = submit_a
+            .join()
+            .map_err(|_| "concurrent workload Submit A panicked".to_owned())?;
+        let result_b = submit_b
+            .join()
+            .map_err(|_| "concurrent workload Submit B panicked".to_owned())?;
+        let (winner_id, winner_request_id, winner_receipt, loser_id, loser_request_id, loser_error) =
+            match (result_a, result_b) {
+                (Ok(receipt), Err(error)) if error.contains(r#"{"Err":"resource_exhausted"}"#) => (
+                    "lifecycle-cap-race-a",
+                    concurrent_a_request_id,
+                    receipt,
+                    "lifecycle-cap-race-b",
+                    concurrent_b_request_id,
+                    error,
+                ),
+                (Err(error), Ok(receipt)) if error.contains(r#"{"Err":"resource_exhausted"}"#) => (
+                    "lifecycle-cap-race-b",
+                    concurrent_b_request_id,
+                    receipt,
+                    "lifecycle-cap-race-a",
+                    concurrent_a_request_id,
+                    error,
+                ),
+                (a, b) => {
+                    return Err(format!(
+                        "concurrent Submit at the active-workload cap must admit exactly one: A={a:?}; B={b:?}"
+                    ));
+                }
+            };
+        if winner_receipt["store_revision"] != 4 || winner_receipt["workload_revision"] != 1 {
+            return Err(format!(
+                "concurrent active-slot winner returned an unexpected receipt: {winner_receipt}"
+            ));
+        }
+        let capacity_after_concurrent_start =
+            query_workload_record_capacity_snapshot(&workload_database)?;
+        let active_after_concurrent_start = query_active_workload_record_count(&workload_database)?;
+        let launch_count_after_concurrent_start = fs::read_to_string(&submit_trace_path)
+            .map_err(|error| format!("read launch trace after concurrent Submit: {error}"))?
+            .lines()
+            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .count();
+        if capacity_after_concurrent_start.store_revision != 4
+            || capacity_after_concurrent_start.record_count
+                != capacity_after_overlap_stop.record_count + 1
+            || capacity_after_concurrent_start.receipt_count
+                != capacity_after_overlap_stop.receipt_count + 1
+            || active_after_concurrent_start != 2
+            || launch_count_after_concurrent_start != launch_count_before_denial + 1
+            || !workload_record_absent(&workload_database, loser_id, &loser_request_id)?
+        {
+            return Err(format!(
+                "concurrent active-slot admission committed more than one effect or failed to reach capacity: snapshot={capacity_after_concurrent_start:?}; active={active_after_concurrent_start}; launches={launch_count_after_concurrent_start}; loser={loser_id}/{loser_request_id}"
+            ));
+        }
+        let winner_running = wait_workload_phase(
+            &fixture.pipe_name,
+            winner_id,
+            "running",
+            "running",
+            Duration::from_secs(30),
+        )?;
+
+        let after_stop_payload = json!({
+            "workload_id":"lifecycle-cap-after-stop",
+            "expected_store_revision":4,
+            "backend":"native_process",
+            "artifact_digest":fixture.artifact_sha256
+        });
+        let after_stop_request_id = request_id_for("workload_submit", &after_stop_payload)?;
+        let stop_pipe = fixture.pipe_name.clone();
+        let submit_pipe = fixture.pipe_name.clone();
+        let winner_id_owned = winner_id.to_owned();
+        let after_stop_payload_race = after_stop_payload.clone();
+        let racing_stop = thread::spawn(move || {
+            pipe_request(
+                &stop_pipe,
+                "workload_stop",
+                json!({"workload_id":winner_id_owned,"expected_workload_revision":1}),
+            )
+        });
+        let racing_submit = thread::spawn(move || {
+            pipe_request(&submit_pipe, "workload_submit", after_stop_payload_race)
+        });
+        let racing_stop_receipt = racing_stop
+            .join()
+            .map_err(|_| "Stop-at-cap thread panicked".to_owned())??;
+        let stop_race_error = racing_submit
+            .join()
+            .map_err(|_| "Submit racing the cap-releasing Stop panicked".to_owned())?
+            .expect_err("Submit racing Stop must not pass the full-capacity fence");
+        if !(stop_race_error.contains(r#"{"Err":"resource_exhausted"}"#)
+            || stop_race_error.contains(r#"{"Err":"conflict"}"#))
+            || racing_stop_receipt["store_revision"] != 5
+            || racing_stop_receipt["workload_revision"] != 2
+        {
+            return Err(format!(
+                "Stop-at-cap race violated capacity or receipt order: stop={racing_stop_receipt}; racing Submit={stop_race_error}"
+            ));
+        }
+        let winner_stopped = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":winner_id}),
+        )?;
+        let active_after_racing_stop = query_active_workload_record_count(&workload_database)?;
+        let launches_after_stop_race = fs::read_to_string(&submit_trace_path)
+            .map_err(|error| format!("read launch trace after Stop race: {error}"))?
+            .lines()
+            .filter(|line| line.starts_with("process:create:ready:pid="))
+            .count();
+        if winner_stopped["desired"]["phase"] != "stopped"
+            || winner_stopped["observed"]["phase"] != "stopped"
+            || active_after_racing_stop != 1
+            || launches_after_stop_race != launch_count_after_concurrent_start
+            || !workload_record_absent(
+                &workload_database,
+                "lifecycle-cap-after-stop",
+                &after_stop_request_id,
+            )?
+        {
+            return Err(format!(
+                "Stop-at-cap race admitted an effect before freeing its slot: state={winner_stopped}; active={active_after_racing_stop}; launches={launches_after_stop_race}; request={after_stop_request_id}"
+            ));
+        }
+        let readmission_submit = pipe_request(
+            &fixture.pipe_name,
+            "workload_submit",
+            json!({
+                "workload_id":"lifecycle-cap-after-stop",
+                "expected_store_revision":5,
+                "backend":"native_process",
+                "artifact_digest":fixture.artifact_sha256
+            }),
+        )?;
+        if readmission_submit["store_revision"] != 6 || readmission_submit["workload_revision"] != 1
+        {
+            return Err(format!(
+                "released workload slot did not admit exactly one retry: {readmission_submit}"
+            ));
+        }
+        let readmission_running = wait_workload_phase(
+            &fixture.pipe_name,
+            "lifecycle-cap-after-stop",
+            "running",
+            "running",
+            Duration::from_secs(30),
+        )?;
+        let active_after_readmission = query_active_workload_record_count(&workload_database)?;
+        let readmission_stop = pipe_request(
+            &fixture.pipe_name,
+            "workload_stop",
+            json!({
+                "workload_id":"lifecycle-cap-after-stop",
+                "expected_workload_revision":1
+            }),
+        )?;
+        let readmission_stopped = pipe_request(
+            &fixture.pipe_name,
+            "workload_get",
+            json!({"workload_id":"lifecycle-cap-after-stop"}),
+        )?;
+        let active_after_cleanup = query_active_workload_record_count(&workload_database)?;
+        if readmission_stop["store_revision"] != 7
+            || readmission_stop["workload_revision"] != 2
+            || readmission_stopped["desired"]["phase"] != "stopped"
+            || readmission_stopped["observed"]["phase"] != "stopped"
+            || active_after_readmission != 2
+            || active_after_cleanup != 1
+        {
+            return Err(format!(
+                "readmitted workload did not consume and release one slot: stop={readmission_stop}; state={readmission_stopped}; active_at_cap={active_after_readmission}; active_after_stop={active_after_cleanup}"
             ));
         }
         let original_still_running = wait_workload_phase(
@@ -1711,6 +1971,77 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
                     "surviving_workload":"lifecycle-ping",
                     "surviving_workload_observation":original_still_running["observed"]["phase"]
                 }
+            }),
+        );
+        let restored_admission_cap_config_sha256 = set_fixture_max_active_workloads(fixture, 64)?;
+        let before_policy_restore_pid = denied_service_after
+            .process_id
+            .ok_or("service report omitted the pre-policy-restore PID")?;
+        run_service_cli(fixture, "restart")?;
+        let after_policy_restore_pid = wait_running(
+            &fixture.service_name,
+            Some(before_policy_restore_pid),
+            Duration::from_secs(45),
+        )?;
+        evidence.config_sha256 = Some(restored_admission_cap_config_sha256.clone());
+        evidence.cases.insert(
+            "workload_active_admission_capacity".into(),
+            json!({
+                "status":"passed",
+                "policy_origin":"trusted_service_config",
+                "max_active_workloads":2,
+                "policy_config_sha256":admission_cap_config_sha256,
+                "client_selected_limit":false,
+                "overflow_request_id":overflow_request_id,
+                "overflow_fault":"resource_exhausted",
+                "active_records_before_denial":active_before,
+                "active_records_after_denial":active_after_denial,
+                "state_unchanged_after_denial":capacity_after_denial == capacity_before,
+                "receipt_and_store_state_unchanged":capacity_after_denial == capacity_before,
+                "launch_count_before_denial":launch_count_before_denial,
+                "launch_count_after_denial":launch_count_after_denial,
+                "service_pid_before_denial":denied_service.process_id,
+                "service_pid_after_denial":denied_service_after.process_id,
+                "service_running_after_denial":denied_service_after.current_state == ServiceState::Running,
+                "released_workload":"lifecycle-overlap",
+                "release_receipt":overlap_stop,
+                "active_records_after_release":active_after_release,
+                "concurrent_start": {
+                    "workload_ids":["lifecycle-cap-race-a","lifecycle-cap-race-b"],
+                    "accepted_workload_id":winner_id,
+                    "accepted_request_id":winner_request_id,
+                    "accepted_receipt":winner_receipt,
+                    "accepted_observation":winner_running["observed"]["phase"],
+                    "denied_workload_id":loser_id,
+                    "denied_request_id":loser_request_id,
+                    "denied_fault":"resource_exhausted",
+                    "denied_error":loser_error,
+                    "denied_record_and_receipt_absent":true,
+                    "active_workloads_after_race":active_after_concurrent_start
+                },
+                "stop_at_capacity_race": {
+                    "racing_workload_id":"lifecycle-cap-after-stop",
+                    "stop_receipt":racing_stop_receipt,
+                    "racing_submit_fault":if stop_race_error.contains("resource_exhausted") { "resource_exhausted" } else { "conflict" },
+                    "racing_submit_error":stop_race_error,
+                    "record_and_receipt_absent_before_stop_commit":true,
+                    "launch_count_after_race":launches_after_stop_race,
+                    "launch_count_before_race":launch_count_after_concurrent_start,
+                    "active_workloads_after_stop":active_after_racing_stop,
+                    "workload_after_stop":winner_stopped
+                },
+                "replacement_workload":"lifecycle-cap-after-stop",
+                "replacement_submit_receipt":readmission_submit,
+                "replacement_observation":readmission_running["observed"]["phase"],
+                "active_records_at_replacement_cap":active_after_readmission,
+                "replacement_stop_receipt":readmission_stop,
+                "replacement_final_state":readmission_stopped,
+                "active_records_after_cleanup":active_after_cleanup,
+                "restored_max_active_workloads":64,
+                "restored_policy_config_sha256":restored_admission_cap_config_sha256,
+                "service_pid_before_policy_restore":before_policy_restore_pid,
+                "service_pid_after_policy_restore":after_policy_restore_pid,
+                "service_restart_revalidated_policy":true
             }),
         );
         if diagnostic_private_window_objects {
@@ -2828,7 +3159,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         set_stage(&mut evidence, "restart_workload_stop_lost");
         let stopped_workload =
             pipe_request(&fixture.pipe_name, "workload_stop", stop_payload.clone())?;
-        if stopped_workload["workload_revision"] != 2 || stopped_workload["store_revision"] != 4 {
+        if stopped_workload["workload_revision"] != 2 || stopped_workload["store_revision"] != 8 {
             return Err(format!(
                 "Stop did not commit Lost workload: {stopped_workload}"
             ));
@@ -2898,7 +3229,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         set_stage(&mut evidence, "crash_recovery");
         let crash_submit_payload = json!({
             "workload_id":"lifecycle-hard-crash",
-            "expected_store_revision":4,
+            "expected_store_revision":8,
             "backend":"native_process",
             "artifact_digest":fixture.artifact_sha256
         });
@@ -2907,7 +3238,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "workload_submit",
             crash_submit_payload.clone(),
         )?;
-        if crash_submit["store_revision"] != 5 || crash_submit["workload_revision"] != 1 {
+        if crash_submit["store_revision"] != 9 || crash_submit["workload_revision"] != 1 {
             return Err(format!(
                 "unexpected live-crash Submit receipt: {crash_submit}"
             ));
@@ -3226,7 +3557,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "workload_stop",
             crash_stop_payload.clone(),
         )?;
-        if crash_stop["store_revision"] != 6 || crash_stop["workload_revision"] != 2 {
+        if crash_stop["store_revision"] != 10 || crash_stop["workload_revision"] != 2 {
             return Err(format!(
                 "unexpected Stop receipt for crashed workload: {crash_stop}"
             ));
@@ -3331,7 +3662,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         )?;
         if snapshot_after_stop.receipt_count != WORKLOAD_RECEIPT_CAPACITY + 1
             || snapshot_after_stop.record_count != workload_capacity_seed.record_count_before
-            || snapshot_after_stop.store_revision != 6
+            || snapshot_after_stop.store_revision != 10
             || snapshot_after_stop
                 .target_record
                 .as_ref()
@@ -3413,7 +3744,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         );
         let overflow_payload = json!({
             "workload_id":"lifecycle-stop-cap-overflow",
-            "expected_store_revision":6,
+            "expected_store_revision":10,
             "backend":"native_process",
             "artifact_digest":fixture.artifact_sha256
         });
@@ -3474,7 +3805,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         if seeded_rows_removed != workload_capacity_seed.receipt_count_added
             || cleaned_capacity_state.receipt_count
                 != workload_capacity_seed.receipt_count_before + 1
-            || cleaned_capacity_state.store_revision != 6
+            || cleaned_capacity_state.store_revision != 10
             || cleaned_capacity_state
                 .target_record
                 .as_ref()
@@ -3596,12 +3927,12 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "workload_submit",
             json!({
                 "workload_id":"lifecycle-process-limit",
-                "expected_store_revision":6,
+            "expected_store_revision":10,
                 "backend":"native_process",
                 "artifact_digest":fixture.artifact_sha256
             }),
         )?;
-        if limited_submit["store_revision"] != 7 || limited_submit["workload_revision"] != 1 {
+        if limited_submit["store_revision"] != 11 || limited_submit["workload_revision"] != 1 {
             return Err(format!(
                 "unexpected process-limit WorkloadSubmit receipt: {limited_submit}"
             ));
@@ -3664,7 +3995,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "workload_stop",
             json!({"workload_id":"lifecycle-process-limit","expected_workload_revision":1}),
         )?;
-        if limited_stop["store_revision"] != 8 || limited_stop["workload_revision"] != 2 {
+        if limited_stop["store_revision"] != 12 || limited_stop["workload_revision"] != 2 {
             return Err(format!(
                 "process-limit workload cleanup did not commit Stop: {limited_stop}"
             ));
@@ -3705,7 +4036,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
         set_stage(&mut evidence, "shutdown_drain_active_workload");
         let drain_submit_payload = json!({
             "workload_id":"lifecycle-shutdown-drain",
-            "expected_store_revision":8,
+            "expected_store_revision":12,
             "backend":"native_process",
             "artifact_digest":fixture.artifact_sha256
         });
@@ -3714,7 +4045,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "workload_submit",
             drain_submit_payload.clone(),
         )?;
-        if drain_submit["store_revision"] != 9 || drain_submit["workload_revision"] != 1 {
+        if drain_submit["store_revision"] != 13 || drain_submit["workload_revision"] != 1 {
             return Err(format!(
                 "unexpected shutdown-drain Submit receipt: {drain_submit}"
             ));
@@ -3933,7 +4264,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
 
         let cleanup_submit_payload = json!({
             "workload_id":"lifecycle-shutdown-cleanup",
-            "expected_store_revision":9,
+            "expected_store_revision":13,
             "backend":"native_process",
             "artifact_digest":fixture.artifact_sha256
         });
@@ -3942,7 +4273,7 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "workload_submit",
             cleanup_submit_payload.clone(),
         )?;
-        if cleanup_submit["store_revision"] != 10 {
+        if cleanup_submit["store_revision"] != 14 {
             return Err(format!(
                 "unexpected cleanup Submit receipt: {cleanup_submit}"
             ));
@@ -4145,12 +4476,12 @@ fn native_scm_lifecycle_settings_and_ozmafs_survive_restart() {
             "workload_submit",
             json!({
                 "workload_id":"lifecycle-shutdown-final-cleanup",
-                "expected_store_revision":10,
+                "expected_store_revision":14,
                 "backend":"native_process",
                 "artifact_digest":fixture.artifact_sha256
             }),
         )?;
-        if final_cleanup_submit["store_revision"] != 11 {
+        if final_cleanup_submit["store_revision"] != 15 {
             return Err(format!(
                 "unexpected final cleanup Submit receipt: {final_cleanup_submit}"
             ));
@@ -4467,6 +4798,7 @@ fn create_fixture_with_ace_crash(
             "logs_database": state_dir.join("logs.sqlite")
         },
         "health": {"supervisor_generation":1,"desired_workloads":0,"workload_backend":"native_process"},
+        "max_active_workloads":2,
         "timeouts": {"startup_millis":30000,"shutdown_millis":30000},
         "diagnostic_private_window_objects": diagnostic_private_window_objects,
         "diagnostic_dashboard_self_workload_get": include_dashboard_service_session,
@@ -5240,6 +5572,19 @@ fn set_fixture_active_process_limit(fixture: &Fixture, limit: u32) -> Result<Str
     let encoded = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
     fs::write(&fixture.config_path, &encoded)
         .map_err(|error| format!("write process-limit service config: {error}"))?;
+    Ok(hex(&Sha256::digest(&encoded)))
+}
+
+fn set_fixture_max_active_workloads(fixture: &Fixture, limit: u32) -> Result<String, String> {
+    let mut config: Value = serde_json::from_slice(
+        &fs::read(&fixture.config_path)
+            .map_err(|error| format!("read service config for workload-cap fixture: {error}"))?,
+    )
+    .map_err(|error| format!("parse service config for workload-cap fixture: {error}"))?;
+    config["max_active_workloads"] = json!(limit);
+    let encoded = serde_json::to_vec_pretty(&config).map_err(|error| error.to_string())?;
+    fs::write(&fixture.config_path, &encoded)
+        .map_err(|error| format!("write workload-cap service config: {error}"))?;
     Ok(hex(&Sha256::digest(&encoded)))
 }
 
@@ -7830,6 +8175,35 @@ fn query_workload_record_capacity_snapshot(
         receipts_sha256: workload_receipt_table_digest(&connection)?,
         integrity,
     })
+}
+
+fn query_active_workload_record_count(database: &Path) -> Result<u64, String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open workload journal for active count: {error}"))?;
+    connection
+        .query_row(
+            "SELECT count(*) FROM workload_records WHERE desired_phase='running'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| format!("count active workload records: {error}"))
+}
+
+fn workload_record_absent(
+    database: &Path,
+    workload_id: &str,
+    request_id: &str,
+) -> Result<bool, String> {
+    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("open workload journal for absence check: {error}"))?;
+    let (records, receipts): (u64, u64) = connection
+        .query_row(
+            "SELECT (SELECT count(*) FROM workload_records WHERE workload_id=?1),(SELECT count(*) FROM workload_receipts WHERE request_id=?2)",
+            params![workload_id, request_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| format!("query denied workload effect/receipt: {error}"))?;
+    Ok(records == 0 && receipts == 0)
 }
 
 fn seed_workload_records_to_capacity(

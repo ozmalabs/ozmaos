@@ -36,6 +36,7 @@ REQUIRED_CASES = {
     "keeper_release_outbox_crash",
     "keeper_release_outbox_signaled_crash",
     "workload_overlap_lifecycle",
+    "workload_active_admission_capacity",
     "workload_recovery_lost_stop",
     "restart_and_durable_replay",
     "crash_recovery",
@@ -1921,7 +1922,7 @@ def validate_workload_stop_receipt_capacity(
         or hard_get != {"desired": "running", "observed": "lost"}
         or not isinstance(hard_replay, dict)
         or hard_replay.get("replayed") is not True
-        or hard_replay.get("store_revision") != 5
+        or hard_replay.get("store_revision") != 9
         or hard_replay.get("workload_revision") != 1
         or hard.get("replay_did_not_launch") is not True
         or crash_recovery.get("recovered_observation") != "lost"
@@ -1932,7 +1933,7 @@ def validate_workload_stop_receipt_capacity(
         or stop.keys() != {"disposition", "execution", "store_revision", "workload_revision", "replayed"}
         or stop.get("disposition") != "desired_committed"
         or stop.get("execution") != "pending"
-        or stop.get("store_revision") != 6
+        or stop.get("store_revision") != 10
         or stop.get("workload_revision") != 2
         or stop.get("replayed") is not False
         or not isinstance(stop_replay, dict)
@@ -1947,6 +1948,94 @@ def validate_workload_stop_receipt_capacity(
         or value.get("overflow_receipt_present") is not False
     ):
         raise ValueError("workload_stop_receipt_capacity must prove Stop reserve, exact replay, bounded state, and a non-mutating Submit denial after hard-crash recovery")
+
+
+def validate_workload_active_admission_capacity(value: Any) -> None:
+    if not isinstance(value, dict) or value.get("status") != "passed":
+        raise ValueError("workload_active_admission_capacity must be passed")
+    concurrent = value.get("concurrent_start")
+    stop_race = value.get("stop_at_capacity_race")
+    release = value.get("release_receipt")
+    accepted = concurrent.get("accepted_receipt") if isinstance(concurrent, dict) else None
+    replaced = value.get("replacement_submit_receipt")
+    replacement_stop = value.get("replacement_stop_receipt")
+    final_state = value.get("replacement_final_state")
+    if (
+        value.get("policy_origin") != "trusted_service_config"
+        or value.get("max_active_workloads") != 2
+        or value.get("client_selected_limit") is not False
+        or not isinstance(value.get("policy_config_sha256"), str)
+        or not SHA256_RE.fullmatch(value["policy_config_sha256"])
+        or value.get("overflow_fault") != "resource_exhausted"
+        or not isinstance(value.get("overflow_request_id"), str)
+        or not SHA256_RE.fullmatch(value["overflow_request_id"])
+        or value.get("active_records_before_denial") != 2
+        or value.get("active_records_after_denial") != 2
+        or value.get("state_unchanged_after_denial") is not True
+        or value.get("receipt_and_store_state_unchanged") is not True
+        or type(value.get("launch_count_before_denial")) is not int
+        or value.get("launch_count_after_denial") != value.get("launch_count_before_denial")
+        or type(value.get("service_pid_before_denial")) is not int
+        or value.get("service_pid_after_denial") != value.get("service_pid_before_denial")
+        or value.get("service_running_after_denial") is not True
+        or not isinstance(release, dict)
+        or release.get("store_revision") != 3
+        or release.get("workload_revision") != 2
+        or value.get("active_records_after_release") != 1
+        or not isinstance(concurrent, dict)
+        or concurrent.get("workload_ids") != ["lifecycle-cap-race-a", "lifecycle-cap-race-b"]
+        or concurrent.get("accepted_workload_id") not in concurrent.get("workload_ids", [])
+        or concurrent.get("denied_workload_id") not in concurrent.get("workload_ids", [])
+        or concurrent.get("accepted_workload_id") == concurrent.get("denied_workload_id")
+        or not isinstance(concurrent.get("accepted_request_id"), str)
+        or not SHA256_RE.fullmatch(concurrent["accepted_request_id"])
+        or not isinstance(accepted, dict)
+        or accepted.get("store_revision") != 4
+        or accepted.get("workload_revision") != 1
+        or concurrent.get("accepted_observation") != "running"
+        or not isinstance(concurrent.get("denied_request_id"), str)
+        or not SHA256_RE.fullmatch(concurrent["denied_request_id"])
+        or concurrent.get("denied_fault") != "resource_exhausted"
+        or not isinstance(concurrent.get("denied_error"), str)
+        or '"resource_exhausted"' not in concurrent["denied_error"]
+        or concurrent.get("denied_record_and_receipt_absent") is not True
+        or concurrent.get("active_workloads_after_race") != 2
+        or not isinstance(stop_race, dict)
+        or stop_race.get("racing_workload_id") != "lifecycle-cap-after-stop"
+        or stop_race.get("stop_receipt", {}).get("store_revision") != 5
+        or stop_race.get("stop_receipt", {}).get("workload_revision") != 2
+        or stop_race.get("racing_submit_fault") not in {"resource_exhausted", "conflict"}
+        or not isinstance(stop_race.get("racing_submit_error"), str)
+        or f'"{stop_race.get("racing_submit_fault")}"' not in stop_race["racing_submit_error"]
+        or stop_race.get("record_and_receipt_absent_before_stop_commit") is not True
+        or type(stop_race.get("launch_count_before_race")) is not int
+        or stop_race.get("launch_count_after_race") != stop_race.get("launch_count_before_race")
+        or stop_race.get("active_workloads_after_stop") != 1
+        or stop_race.get("workload_after_stop", {}).get("desired", {}).get("phase") != "stopped"
+        or stop_race.get("workload_after_stop", {}).get("observed", {}).get("phase") != "stopped"
+        or not isinstance(replaced, dict)
+        or replaced.get("store_revision") != 6
+        or replaced.get("workload_revision") != 1
+        or value.get("replacement_observation") != "running"
+        or value.get("active_records_at_replacement_cap") != 2
+        or not isinstance(replacement_stop, dict)
+        or replacement_stop.get("store_revision") != 7
+        or replacement_stop.get("workload_revision") != 2
+        or not isinstance(final_state, dict)
+        or final_state.get("desired", {}).get("phase") != "stopped"
+        or final_state.get("observed", {}).get("phase") != "stopped"
+        or value.get("active_records_after_cleanup") != 1
+        or value.get("restored_max_active_workloads") != 64
+        or not isinstance(value.get("restored_policy_config_sha256"), str)
+        or not SHA256_RE.fullmatch(value["restored_policy_config_sha256"])
+        or type(value.get("service_pid_before_policy_restore")) is not int
+        or type(value.get("service_pid_after_policy_restore")) is not int
+        or value["service_pid_after_policy_restore"] == value["service_pid_before_policy_restore"]
+        or value.get("service_restart_revalidated_policy") is not True
+    ):
+        raise ValueError(
+            "workload_active_admission_capacity must prove host-owned bounded admission, no-effect denial, concurrent reservation safety, and Stop/re-admission cleanup"
+        )
 
 
 def validate_workload_record_capacity(value: Any, dashboard_session: Any, launch_artifact_sha256: str) -> None:
@@ -3273,6 +3362,7 @@ def validate(report: Any) -> None:
         or overlap_stop.get("surviving_workload_observation") != "running"
     ):
         raise ValueError("workload_overlap_lifecycle must prove one workload stopped while the other remained running")
+    validate_workload_active_admission_capacity(cases["workload_active_admission_capacity"])
     stale_peer = cases["stale_peer_authorization"]
     stale_settings_denied = stale_peer.get("settings_effects_after_denial") if isinstance(stale_peer, dict) else None
     stale_ozmafs_denied = stale_peer.get("ozmafs_effects_after_denial") if isinstance(stale_peer, dict) else None
@@ -3346,7 +3436,7 @@ def validate(report: Any) -> None:
             resource_limits["service_pid_limited"],
             resource_limits["service_pid_restored"],
         }) != 3
-        or resource_limits.get("submit_store_revision") != 7
+        or resource_limits.get("submit_store_revision") != 11
         or resource_limits.get("submit_workload_revision") != 1
         or resource_limits.get("configured_readback_marker") != (
             "submit:process:job:resource-limits:readback:cpu_rate_basis_points=10000:"
@@ -3359,7 +3449,7 @@ def validate(report: Any) -> None:
         or resource_limits.get("root_exited") is not True
         or resource_limits.get("descendant_created") is not False
         or resource_limits.get("stop_workload_revision") != 2
-        or resource_limits.get("stop_store_revision") != 8
+        or resource_limits.get("stop_store_revision") != 12
         or resource_limits.get("restored_active_process_limit") != 2
     ):
         raise ValueError(

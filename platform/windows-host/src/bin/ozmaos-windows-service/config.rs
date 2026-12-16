@@ -17,8 +17,16 @@ mod config_impl {
     const MIN_JOB_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_JOB_MEMORY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
     const MAX_JOB_PROCESSES: u32 = 1024;
+    const MAX_ACTIVE_WORKLOADS: u32 = 4096;
     const MAX_TIMEOUT_MILLIS: u64 = 5 * 60 * 1000;
     const MAX_STATUS_SOURCE_AGE_MILLIS: u64 = 5 * 60 * 1000;
+
+    fn validate_max_active_workloads(maximum: u32) -> Result<(), &'static str> {
+        if !(1..=MAX_ACTIVE_WORKLOADS).contains(&maximum) {
+            return Err("max_active_workloads must be between 1 and the workload record capacity");
+        }
+        Ok(())
+    }
 
     #[derive(Clone, Debug, Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -35,6 +43,10 @@ mod config_impl {
         #[serde(default)]
         pub status_source: Option<StatusSourceSpec>,
         pub timeouts: TimeoutSpec,
+        /// Host-owned ceiling on concurrently admitted Running workloads.
+        /// Lost/uncertain records retain their slot until an authorized Stop
+        /// commits; apps cannot select or raise this value.
+        pub max_active_workloads: u32,
         pub launches: Vec<LaunchSpec>,
         /// Enables the native private station/desktop experiment. Release
         /// services reject this diagnostic-only setting.
@@ -468,6 +480,7 @@ mod config_impl {
             {
                 return Err("recovery policy must restart on non-crash service failures".into());
             }
+            validate_max_active_workloads(self.max_active_workloads).map_err(str::to_owned)?;
             if self.launches.is_empty() || self.launches.len() > MAX_LAUNCH_ENTRIES {
                 return Err("at least one bounded artifact launch mapping is required".into());
             }
@@ -565,7 +578,10 @@ mod config_impl {
 
     #[cfg(test)]
     mod tests {
-        use super::{LaunchSpec, ServiceConfig, StorePaths};
+        use super::{
+            validate_max_active_workloads, LaunchSpec, ServiceConfig, StorePaths,
+            MAX_ACTIVE_WORKLOADS,
+        };
         use std::path::Path;
 
         const LAUNCH_WITHOUT_WORKDIR: &str = r#"{
@@ -601,6 +617,23 @@ mod config_impl {
             let launch = serde_json::from_str::<LaunchSpec>(&launch)
                 .expect_err("unknown launch fields must be rejected");
             assert!(launch.to_string().contains("unexpected"));
+        }
+
+        #[test]
+        fn host_active_workload_limit_is_required_and_bounded() {
+            let missing = config("").replace("\"max_active_workloads\":64,", "");
+            assert!(serde_json::from_str::<ServiceConfig>(&missing)
+                .expect_err("host active workload limit must be explicit")
+                .to_string()
+                .contains("max_active_workloads"));
+
+            for invalid in [0, 4097] {
+                assert!(validate_max_active_workloads(invalid)
+                    .expect_err("out-of-range host workload limit must fail")
+                    .contains("max_active_workloads"));
+            }
+            assert!(validate_max_active_workloads(1).is_ok());
+            assert!(validate_max_active_workloads(MAX_ACTIVE_WORKLOADS).is_ok());
         }
 
         #[cfg(not(feature = "scm-test-failpoints"))]
@@ -758,6 +791,7 @@ mod config_impl {
                 "trusted_launch_root":"C:\\launch",
                 "stores":{{"settings_database":"C:\\settings.sqlite","ozmafs_database":"C:\\fs.sqlite","workload_database":"C:\\workload.sqlite"}},
                 "health":{{"supervisor_generation":1,"desired_workloads":0,"workload_backend":"native_process"}},
+                "max_active_workloads":64,
                 {status_source}
                 "timeouts":{{"startup_millis":1000,"shutdown_millis":1000}},"launches":[]
             }}"#,

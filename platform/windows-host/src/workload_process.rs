@@ -206,6 +206,7 @@ const WORKLOAD_SQLITE_MAX_BYTES: u64 = 128 * 1024 * 1024;
 const WORKLOAD_SQLITE_MAX_ROW_BYTES: i32 = 1_100_000;
 const WORKLOAD_SQLITE_MAX_RECORDS: i64 = 4096;
 const WORKLOAD_SQLITE_MAX_RECEIPTS: i64 = 4096;
+const DEFAULT_MAX_ACTIVE_WORKLOADS: usize = 64;
 // Keep one durable Stop receipt available for each possible workload record,
 // even after the ordinary Submit/replay receipt budget is exhausted.
 const WORKLOAD_SQLITE_MAX_STOP_RESERVE: i64 = WORKLOAD_SQLITE_MAX_RECORDS;
@@ -292,13 +293,29 @@ impl Default for WindowsJobResourceLimits {
 
 /// Host-owned exact digest -> invocation mapping. Keep this registry separate
 /// from catalogs used to authenticate pipe clients.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct NativeProcessLaunchRegistry {
     entries: BTreeMap<String, NativeProcessLaunch>,
     ambiguous_digests: BTreeSet<String>,
     trusted_root: Option<Arc<TrustedLaunchRoot>>,
+    /// Host-owned ceiling on distinct workloads whose desired phase is
+    /// Running, including unresolved/lost records and in-flight starts.
+    max_active_workloads: usize,
     #[cfg(debug_assertions)]
     candidate_boundary_probe: Option<CandidateBoundaryProbeContext>,
+}
+
+impl Default for NativeProcessLaunchRegistry {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            ambiguous_digests: BTreeSet::new(),
+            trusted_root: None,
+            max_active_workloads: DEFAULT_MAX_ACTIVE_WORKLOADS,
+            #[cfg(debug_assertions)]
+            candidate_boundary_probe: None,
+        }
+    }
 }
 
 #[cfg(debug_assertions)]
@@ -3976,6 +3993,13 @@ impl NativeProcessLaunchRegistry {
         registry
     }
 
+    /// Select the host-owned global active-workload admission ceiling. This
+    /// policy never comes from an app request or signed app manifest.
+    pub fn with_max_active_workloads(mut self, maximum: usize) -> Self {
+        self.max_active_workloads = maximum;
+        self
+    }
+
     /// Attach diagnostic-only candidate-token boundary inputs. These values
     /// are not consulted by production launch policy and exist only in debug
     /// builds to compare candidate tokens with the configured pipe/SCM ACLs.
@@ -4899,7 +4923,8 @@ impl WindowsWorkloadProcessManager {
         let registry = match &self.registry.trusted_root {
             Some(root) => NativeProcessLaunchRegistry::with_trusted_root(root.clone(), entries),
             None => NativeProcessLaunchRegistry::new(entries),
-        };
+        }
+        .with_max_active_workloads(self.registry.max_active_workloads);
         #[cfg(debug_assertions)]
         let registry = if let Some(context) = &self.registry.candidate_boundary_probe {
             let registry = registry.with_candidate_boundary_probe(
@@ -5071,7 +5096,7 @@ impl WindowsWorkloadProcessManager {
                     BrokerFault::NotFound
                 });
             }
-            ensure_reservation_capacity(&state, true, None)?;
+            ensure_reservation_capacity(&state, true, None, self.registry.max_active_workloads)?;
             let desired = WorkloadGetDesired {
                 id: request.workload_id.clone(),
                 revision: 1,
@@ -5165,7 +5190,12 @@ impl WindowsWorkloadProcessManager {
             if state.store_revision >= i64::MAX as u64 {
                 return Err(BrokerFault::Unavailable);
             }
-            ensure_reservation_capacity(&state, false, Some(&request.workload_id))?;
+            ensure_reservation_capacity(
+                &state,
+                false,
+                Some(&request.workload_id),
+                self.registry.max_active_workloads,
+            )?;
             let token = next_reservation_token(&mut state)?;
             let reservation = Reservation {
                 token,
@@ -5626,6 +5656,7 @@ fn ensure_reservation_capacity(
     state: &State,
     new_record: bool,
     stopping_workload_id: Option<&str>,
+    max_active_workloads: usize,
 ) -> Result<(), BrokerFault> {
     let receipt_count = state.replay.len() + state.reservations.len();
     let active_records = state
@@ -5660,6 +5691,22 @@ fn ensure_reservation_capacity(
             .is_some_and(|record| record.desired.phase == WorkloadDesiredPhase::Running);
         active_after_pending_stops.saturating_sub(usize::from(target_is_active))
     };
+    let mut active_workload_ids = state
+        .records
+        .values()
+        .filter(|record| record.desired.phase == WorkloadDesiredPhase::Running)
+        .map(|record| record.desired.id.clone())
+        .collect::<BTreeSet<_>>();
+    active_workload_ids.extend(
+        state
+            .reservations
+            .values()
+            .filter(|reservation| reservation.desired.is_some())
+            .map(|reservation| reservation.workload_id.clone()),
+    );
+    if new_record && active_workload_ids.len() >= max_active_workloads {
+        return Err(BrokerFault::ResourceExhausted);
+    }
     if (new_record && state.records.len() >= WORKLOAD_SQLITE_MAX_RECORDS as usize)
         || (new_record && receipt_count >= WORKLOAD_SQLITE_MAX_RECEIPTS as usize)
         || receipt_count + 1 + active_after > WORKLOAD_SQLITE_MAX_TOTAL_RECEIPTS as usize
@@ -12530,6 +12577,31 @@ mod tests {
             WorkloadObservedPhase::Stopped
         );
         assert!(manager.stop(&session, "stop-1", &stop).unwrap().replayed);
+
+        // Workload IDs are durable identities, including after Stop. A new
+        // request cannot re-admit an existing stopped record; callers must
+        // choose a fresh ID, so the active-workload cap only needs to count
+        // new records and pending Starts.
+        let resubmit = WorkloadSubmitRequest {
+            expected_store_revision: 2,
+            ..submit.clone()
+        };
+        assert_eq!(
+            manager.submit(&session, "submit-after-stop", &resubmit),
+            Err(BrokerFault::Conflict)
+        );
+        assert_eq!(manager.launch_count_for_test(), 1);
+        let state = manager.state.lock().unwrap();
+        assert_eq!(state.store_revision, 2);
+        assert_eq!(state.records.len(), 1);
+        assert_eq!(
+            state.records["workload-a"].desired.phase,
+            WorkloadDesiredPhase::Stopped
+        );
+        assert!(!state.replay.contains_key(&ReplayKey {
+            binding: Binding::try_from(&session).unwrap(),
+            request_id: "submit-after-stop".to_owned(),
+        }));
     }
 
     #[test]
@@ -15028,6 +15100,143 @@ mod tests {
         assert_eq!(state.store_revision, 1);
         assert_eq!(state.records.len(), 1);
         assert_eq!(state.replay.len(), WORKLOAD_SQLITE_MAX_RECEIPTS as usize);
+    }
+
+    #[test]
+    fn active_workload_cap_counts_pending_starts_and_pending_stops() {
+        let session = test_session("owner-active-cap", "app-active-cap", "session-active-cap");
+        let binding = Binding::try_from(&session).unwrap();
+        let mut starting_state = State::default();
+        let starting_key = ReplayKey {
+            binding: binding.clone(),
+            request_id: "pending-start".to_owned(),
+        };
+        let starting_desired = WorkloadGetDesired {
+            id: "pending-start-workload".to_owned(),
+            revision: 1,
+            backend: WorkloadBackend::NativeProcess,
+            phase: WorkloadDesiredPhase::Running,
+            artifact_digest: "d".repeat(64),
+            requirements: WorkloadRequirements::default(),
+            admission_reservation_id: None,
+        };
+        starting_state.reservations.insert(
+            starting_key.clone(),
+            Reservation {
+                token: 1,
+                key: starting_key,
+                request_hash: [1; 32],
+                workload_id: "pending-start-workload".to_owned(),
+                binding: binding.clone(),
+                phase: WorkloadObservedPhase::Starting,
+                desired: Some(starting_desired),
+                uncertain: false,
+            },
+        );
+        assert_eq!(
+            ensure_reservation_capacity(&starting_state, true, None, 1),
+            Err(BrokerFault::ResourceExhausted),
+            "a reserved Start must consume a workload slot before it commits"
+        );
+
+        let mut stopping_state = State::default();
+        let workload_id = "pending-stop-workload".to_owned();
+        stopping_state.records.insert(
+            workload_id.clone(),
+            Record {
+                binding: binding.clone(),
+                desired: WorkloadGetDesired {
+                    id: workload_id.clone(),
+                    revision: 1,
+                    backend: WorkloadBackend::NativeProcess,
+                    phase: WorkloadDesiredPhase::Running,
+                    artifact_digest: "e".repeat(64),
+                    requirements: WorkloadRequirements::default(),
+                    admission_reservation_id: None,
+                },
+                process_group: None,
+                observation: PersistedObservation::Active,
+                transient_phase: Some(WorkloadObservedPhase::Stopping),
+            },
+        );
+        let stopping_key = ReplayKey {
+            binding: binding.clone(),
+            request_id: "pending-stop".to_owned(),
+        };
+        stopping_state
+            .reserved_workloads
+            .insert(workload_id.clone(), stopping_key.clone());
+        stopping_state.reservations.insert(
+            stopping_key.clone(),
+            Reservation {
+                token: 2,
+                key: stopping_key,
+                request_hash: [2; 32],
+                workload_id,
+                binding,
+                phase: WorkloadObservedPhase::Stopping,
+                desired: None,
+                uncertain: false,
+            },
+        );
+        assert_eq!(
+            ensure_reservation_capacity(&stopping_state, true, None, 1),
+            Err(BrokerFault::ResourceExhausted),
+            "an uncommitted Stop must not free a still-Running workload slot"
+        );
+    }
+
+    #[test]
+    fn stopped_workload_id_cannot_be_resubmitted() {
+        let session = test_session("owner-stopped-id", "app-stopped-id", "session-stopped-id");
+        let binding = Binding::try_from(&session).unwrap();
+        let manager = WindowsWorkloadProcessManager::new(
+            NativeProcessLaunchRegistry::default().with_max_active_workloads(1),
+        );
+        let request = WorkloadSubmitRequest {
+            workload_id: "stopped-id".to_owned(),
+            expected_store_revision: 1,
+            backend: WorkloadBackend::NativeProcess,
+            artifact_digest: "f".repeat(64),
+        };
+        manager.state.lock().unwrap().records.insert(
+            request.workload_id.clone(),
+            Record {
+                binding: binding.clone(),
+                desired: WorkloadGetDesired {
+                    id: request.workload_id.clone(),
+                    revision: 2,
+                    backend: WorkloadBackend::NativeProcess,
+                    phase: WorkloadDesiredPhase::Stopped,
+                    artifact_digest: request.artifact_digest.clone(),
+                    requirements: WorkloadRequirements::default(),
+                    admission_reservation_id: None,
+                },
+                process_group: None,
+                observation: PersistedObservation::Stopped,
+                transient_phase: None,
+            },
+        );
+        let key = ReplayKey {
+            binding: binding.clone(),
+            request_id: "new-submit".to_owned(),
+        };
+        assert!(
+            matches!(
+                manager.reserve_submit(
+                    binding,
+                    key,
+                    request_hash("submit", &request).unwrap(),
+                    &request,
+                ),
+                Err(BrokerFault::Conflict)
+            ),
+            "a new Submit for a stopped durable ID must be rejected before admission"
+        );
+        let state = manager.state.lock().unwrap();
+        assert_eq!(state.store_revision, 0);
+        assert_eq!(state.records.len(), 1);
+        assert!(state.reservations.is_empty());
     }
 
     #[test]

@@ -150,7 +150,8 @@ mod windows_main {
                 .iter()
                 .map(launch_entry)
                 .collect::<Vec<_>>();
-            let registry = NativeProcessLaunchRegistry::with_trusted_root(root, entries);
+            let registry = NativeProcessLaunchRegistry::with_trusted_root(root, entries)
+                .with_max_active_workloads(self.config.max_active_workloads as usize);
             #[cfg(debug_assertions)]
             let registry = registry.with_candidate_boundary_probe(
                 self.config.pipe.dacl_sddl.clone(),
