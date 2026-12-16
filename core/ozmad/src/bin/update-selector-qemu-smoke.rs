@@ -10,7 +10,10 @@ use ozmad::{
     },
     generation::{GenerationEnvelope, GenerationTrustKey, PqcGenerationIntent},
     generation_trust_policy::{generation_key_id, GenerationAlgorithm},
-    platform_update_authority::UnavailablePlatformRollbackFloor,
+    platform_update_authority::{
+        BootMetadataSnapshot, PlatformUpdateError, ProtectedRollbackFloor, RollbackFloorAdvance,
+        RollbackFloorState,
+    },
     update_transaction::{
         TrialOutcomeAttestation, TrialOutcomeDecision, TrialOutcomeTrustKey, UpdateTransaction,
         UpdateTrust,
@@ -74,6 +77,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     )
 }
 
+/// QEMU smoke fixture only. This in-memory value lets the selector exercise
+/// signed candidate validation; it is not durable, protected, or a production
+/// rollback authority. Production boot selection continues to fail closed
+/// while no platform-backed adapter is available.
+struct SimulatedQemuRollbackFloor(RollbackFloorState);
+
+impl ProtectedRollbackFloor for SimulatedQemuRollbackFloor {
+    fn read_floor(&mut self) -> Result<RollbackFloorState, PlatformUpdateError> {
+        Ok(self.0.clone())
+    }
+
+    fn compare_and_advance(
+        &mut self,
+        _expected: &RollbackFloorState,
+        _next: &RollbackFloorState,
+        _expected_metadata: &BootMetadataSnapshot,
+    ) -> Result<RollbackFloorAdvance, PlatformUpdateError> {
+        Err(PlatformUpdateError::BackendRejected)
+    }
+}
+
 fn write_test_root_policy(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[0x5a; 32])?;
     let public_key = key.public_key().as_ref();
@@ -125,9 +149,16 @@ fn initialize_ml_dsa_trial(
     };
     transaction.begin_trial(trial)?;
     let esp = esp.to_path_buf();
-    // No qualified platform floor adapter exists in this development image.
-    // Keep the selector fail-closed instead of substituting a software counter.
-    let mut floor = UnavailablePlatformRollbackFloor;
+    // This smoke executable is feature-gated and development-only. The
+    // in-memory fixture tests selection mechanics without claiming platform
+    // rollback enforcement; production retains its unavailable adapter.
+    let active = transaction.active_intent();
+    let mut floor = SimulatedQemuRollbackFloor(RollbackFloorState {
+        rollback_index: active.rollback_index,
+        generation_id: active.generation_id.clone(),
+        artifact_sha256: active.artifact_sha256.clone(),
+    });
+    println!("update-selector-rollback-floor=simulated-qemu-only");
     let config = write_loader_conf(&transaction, &esp, &mut floor)?;
     let one_shot = render_loader_entry_oneshot(&transaction, &mut floor)?
         .ok_or("pending trial did not produce a one-shot boot entry")?;
