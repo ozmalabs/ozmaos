@@ -5,6 +5,7 @@
 //! instance/session and apply policy before exposing any operation.
 
 use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65};
+#[cfg(test)]
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use ozmaos_session_contracts::SessionLogLimits;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,9 @@ pub const PRIVATE_SETTINGS_CAPABILITY: &str = "org.ozma.app.settings.private";
 pub const MAX_APP_LOG_BYTES: usize = 1_048_576;
 pub const MAX_APP_SETTING_BYTES: usize = 1_048_576;
 pub const MAX_SIGNED_MANIFEST_BYTES: usize = 1_048_576;
+#[cfg(test)]
 const SIGNED_MANIFEST_DOMAIN: &[u8] = b"ozma-portable-app-manifest-v1\0";
+#[cfg(test)]
 const REUSABLE_MANIFEST_DOMAIN: &[u8] = b"ozma-portable-app-manifest-v2\0";
 const ML_DSA_MANIFEST_DOMAIN: &[u8] = b"OZMAOS-PORTABLE-APP-MANIFEST\0v3\0";
 const ML_DSA_MANIFEST_PROFILE_ID: &str = "portable-app-manifest-v3";
@@ -30,6 +33,7 @@ const ML_DSA_65_PUBLIC_KEY_BYTES: usize = 1952;
 const ML_DSA_65_SIGNATURE_BYTES: usize = 3309;
 const REPLAY_JOURNAL_VERSION: u32 = 1;
 const MAX_REPLAY_JOURNAL_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(test)]
 const MAX_REPLAY_CAPACITY: usize = 16_384;
 const MAX_ML_DSA_REPLAY_CAPACITY: usize = 1_024;
 static REPLAY_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -52,9 +56,10 @@ pub struct SignedManifestEnvelope {
     pub signer_key_id: Option<String>,
 }
 
-/// Explicit publisher trust for legacy Ed25519 and ML-DSA-65 envelopes.
+/// Explicit publisher trust. Root-owned runtime catalogs accept ML-DSA-65 only.
 #[derive(Debug, Clone)]
 pub enum ManifestTrustKey {
+    #[cfg(test)]
     Ed25519(VerifyingKey),
     MlDsa65(Vec<u8>),
 }
@@ -65,12 +70,6 @@ impl ManifestTrustKey {
         public_key_hex: &str,
     ) -> Result<Self, ManifestError> {
         match algorithm {
-            "ed25519-v1" => {
-                let key = decode_public_key::<32>(public_key_hex)?;
-                let key =
-                    VerifyingKey::from_bytes(&key).map_err(|_| ManifestError::UnknownSigner)?;
-                Ok(Self::Ed25519(key))
-            }
             "ml-dsa-65-v1" => {
                 let key = decode_public_key::<ML_DSA_65_PUBLIC_KEY_BYTES>(public_key_hex)?;
                 Ok(Self::MlDsa65(key.to_vec()))
@@ -81,6 +80,7 @@ impl ManifestTrustKey {
 
     pub fn algorithm(&self) -> &'static str {
         match self {
+            #[cfg(test)]
             Self::Ed25519(_) => "ed25519-v1",
             Self::MlDsa65(_) => "ml-dsa-65-v1",
         }
@@ -88,6 +88,7 @@ impl ManifestTrustKey {
 
     pub fn fingerprint(&self) -> [u8; 32] {
         match self {
+            #[cfg(test)]
             Self::Ed25519(key) => Sha256::digest(key.as_bytes()).into(),
             Self::MlDsa65(key) => Sha256::digest(key).into(),
         }
@@ -95,6 +96,7 @@ impl ManifestTrustKey {
 
     pub fn key_id(&self) -> Option<String> {
         match self {
+            #[cfg(test)]
             Self::Ed25519(_) => None,
             Self::MlDsa65(key) => Some(format!("portable-app-{:x}", Sha256::digest(key))),
         }
@@ -102,6 +104,7 @@ impl ManifestTrustKey {
 
     fn verify(&self, envelope: &SignedManifestEnvelope) -> Result<(), ManifestError> {
         match self {
+            #[cfg(test)]
             Self::Ed25519(key)
                 if envelope.envelope_version == 1 || envelope.envelope_version == 2 =>
             {
@@ -140,12 +143,14 @@ impl ManifestTrustKey {
     }
 }
 
+#[cfg(test)]
 impl From<VerifyingKey> for ManifestTrustKey {
     fn from(value: VerifyingKey) -> Self {
         Self::Ed25519(value)
     }
 }
 
+#[cfg(test)]
 impl From<&VerifyingKey> for ManifestTrustKey {
     fn from(value: &VerifyingKey) -> Self {
         Self::Ed25519(*value)
@@ -225,6 +230,7 @@ impl ReplayGuard {
     /// its signer, nonce, manifest, or signature fail closed. The journal is
     /// durable across process crashes only and does not protect against a
     /// privileged owner rolling back the entire file.
+    #[cfg(test)]
     pub fn open_durable(
         path: impl Into<PathBuf>,
         owner_uid: u32,
@@ -249,6 +255,7 @@ impl ReplayGuard {
         capacity: usize,
     ) -> Result<Self, ManifestError> {
         let max_capacity = match pinned_signer {
+            #[cfg(test)]
             ManifestTrustKey::Ed25519(_) => MAX_REPLAY_CAPACITY,
             ManifestTrustKey::MlDsa65(_) => MAX_ML_DSA_REPLAY_CAPACITY,
         };
@@ -385,6 +392,7 @@ impl SignedManifestEnvelope {
     /// nonce in its signature; a fresh host challenge is supplied separately
     /// through `verify_reusable_and_negotiate`. V1 remains supported for
     /// callers migrating from nonce-per-signature envelopes.
+    #[cfg(test)]
     pub fn sign_reusable_for_development(
         manifest: &PortableAppManifest,
         executable_sha256: [u8; 32],
@@ -440,6 +448,7 @@ impl SignedManifestEnvelope {
     /// challenge. `proof.manifest_sha256` binds the challenge to these exact
     /// signed bytes; the challenge itself is consumed durably before
     /// negotiation, including on policy denial.
+    #[cfg(test)]
     pub fn verify_reusable_and_negotiate(
         &self,
         executable_sha256: [u8; 32],
@@ -468,7 +477,11 @@ impl SignedManifestEnvelope {
         host: &HostCapabilities,
         replay_guard: &mut ReplayGuard,
     ) -> Result<NegotiatedCapabilities, ManifestError> {
-        if (self.envelope_version != 2 && self.envelope_version != 3) || self.nonce != [0; 32] {
+        #[cfg(test)]
+        let supported_version = matches!(self.envelope_version, 2 | 3);
+        #[cfg(not(test))]
+        let supported_version = self.envelope_version == 3;
+        if !supported_version || self.nonce != [0; 32] {
             return Err(ManifestError::UnsupportedEnvelopeVersion);
         }
         let manifest_sha256: [u8; 32] = Sha256::digest(self.signed_manifest_identity()).into();
@@ -501,6 +514,7 @@ impl SignedManifestEnvelope {
         out
     }
 
+    #[cfg(test)]
     pub fn sign_for_development(
         manifest: &PortableAppManifest,
         executable_sha256: [u8; 32],
@@ -526,6 +540,7 @@ impl SignedManifestEnvelope {
         Ok(envelope)
     }
 
+    #[cfg(test)]
     pub fn verify_and_negotiate(
         &self,
         executable_sha256: [u8; 32],
@@ -551,7 +566,11 @@ impl SignedManifestEnvelope {
         host: &HostCapabilities,
         replay_guard: &mut ReplayGuard,
     ) -> Result<NegotiatedCapabilities, ManifestError> {
-        if self.envelope_version != 1 && self.envelope_version != 2 && self.envelope_version != 3 {
+        #[cfg(test)]
+        let supported_version = matches!(self.envelope_version, 1 | 2 | 3);
+        #[cfg(not(test))]
+        let supported_version = self.envelope_version == 3;
+        if !supported_version {
             return Err(ManifestError::UnsupportedEnvelopeVersion);
         }
         if self.manifest_bytes.len() > MAX_SIGNED_MANIFEST_BYTES {
@@ -598,22 +617,29 @@ impl SignedManifestEnvelope {
             append_len_bytes(&mut out, &self.manifest_bytes);
             return out;
         }
-        let mut out =
-            Vec::with_capacity(SIGNED_MANIFEST_DOMAIN.len() + self.manifest_bytes.len() + 160);
-        out.extend_from_slice(if self.envelope_version == 2 {
-            REUSABLE_MANIFEST_DOMAIN
-        } else {
-            SIGNED_MANIFEST_DOMAIN
-        });
-        out.extend_from_slice(&self.envelope_version.to_le_bytes());
-        append_len_bytes(&mut out, self.app_id.as_bytes());
-        out.extend_from_slice(&self.executable_sha256);
-        out.extend_from_slice(&self.signer_fingerprint);
-        if self.envelope_version == 1 {
-            out.extend_from_slice(&self.nonce);
+        #[cfg(test)]
+        {
+            let mut out =
+                Vec::with_capacity(SIGNED_MANIFEST_DOMAIN.len() + self.manifest_bytes.len() + 160);
+            out.extend_from_slice(if self.envelope_version == 2 {
+                REUSABLE_MANIFEST_DOMAIN
+            } else {
+                SIGNED_MANIFEST_DOMAIN
+            });
+            out.extend_from_slice(&self.envelope_version.to_le_bytes());
+            append_len_bytes(&mut out, self.app_id.as_bytes());
+            out.extend_from_slice(&self.executable_sha256);
+            out.extend_from_slice(&self.signer_fingerprint);
+            if self.envelope_version == 1 {
+                out.extend_from_slice(&self.nonce);
+            }
+            append_len_bytes(&mut out, &self.manifest_bytes);
+            out
         }
-        append_len_bytes(&mut out, &self.manifest_bytes);
-        out
+        #[cfg(not(test))]
+        {
+            Vec::new()
+        }
     }
 }
 

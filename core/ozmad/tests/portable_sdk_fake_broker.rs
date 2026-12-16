@@ -4,7 +4,7 @@
 //! It exercises framed broker dispatch and provider behavior, not a trusted
 //! launcher, real app identity, or a production authority.
 
-use ed25519_dalek::SigningKey;
+use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
 use ozmad::app_session::{AppSessionContext, SessionLogLimits, SessionRegistry};
 use ozmad::broker::{
     serve_one, BrokerRequest, Operation, PeerCredentials, RequestAuthorizer, StrictJson,
@@ -137,10 +137,10 @@ fn manifest_negotiation_drives_fake_broker_settings_and_lost_reply_replay() {
     let dir = temp_dir();
     let settings_path = dir.join("settings.json");
     let workload_path = dir.join("workloads.json");
-    let signing_key = SigningKey::from_bytes(&[41; 32]);
+    let signing_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[41; 32]).unwrap();
     let executable_digest = [12; 32];
     let nonce = [18; 32];
-    let signed = SignedManifestEnvelope::sign_reusable_for_development(
+    let signed = SignedManifestEnvelope::sign_reusable_ml_dsa65_for_development(
         &manifest(),
         executable_digest,
         &signing_key,
@@ -185,7 +185,8 @@ fn manifest_negotiation_drives_fake_broker_settings_and_lost_reply_replay() {
             instance_continuity_authorized: true,
         }),
     };
-    let pinned_signer = ozmad::portable_app::ManifestTrustKey::Ed25519(signing_key.verifying_key());
+    let pinned_signer =
+        ozmad::portable_app::ManifestTrustKey::MlDsa65(signing_key.public_key().as_ref().to_vec());
     let launch_authorization = authorize_manifest_launch(
         ManifestLaunchRequest {
             envelope: &signed,
@@ -310,10 +311,10 @@ fn absent_optional_settings_capability_is_denied_before_store_creation() {
     let dir = temp_dir();
     let settings_path = dir.join("settings.json");
     let app = manifest();
-    let signing_key = SigningKey::from_bytes(&[42; 32]);
+    let signing_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[42; 32]).unwrap();
     let executable_digest = [13; 32];
     let nonce = [19; 32];
-    let signed = SignedManifestEnvelope::sign_reusable_for_development(
+    let signed = SignedManifestEnvelope::sign_reusable_ml_dsa65_for_development(
         &app,
         executable_digest,
         &signing_key,
@@ -348,7 +349,8 @@ fn absent_optional_settings_capability_is_denied_before_store_creation() {
         }),
     };
     let mut replay = ReplayGuard::with_capacity(2);
-    let pinned_signer = ozmad::portable_app::ManifestTrustKey::Ed25519(signing_key.verifying_key());
+    let pinned_signer =
+        ozmad::portable_app::ManifestTrustKey::MlDsa65(signing_key.public_key().as_ref().to_vec());
     let launch_request = || ManifestLaunchRequest {
         envelope: &signed,
         expected_executable_sha256: executable_digest,

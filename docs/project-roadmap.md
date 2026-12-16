@@ -151,8 +151,9 @@ development evidence only and does not qualify 2C.
 OzmaOS portable-app publishers now have an ML-DSA-65 v3 envelope with a
 dedicated signed domain/profile, explicit algorithm and key ID, signer
 fingerprint, executable digest, and canonical manifest. The root-owned runtime
-catalog selects the publisher algorithm; Ed25519 v1/v2 remain explicit legacy
-paths. Vectors exercise wrong key, downgrade, tampering, catalog selection,
+catalog selects ML-DSA-65; the unpublished catalog rejects Ed25519 v1/v2, and
+the development signer now exposes only ML-DSA-65 commands. Vectors exercise
+wrong key, downgrade, tampering, catalog selection,
 and rejection of a consumed host challenge after replay-journal reopen. A
 focused ML-DSA regression also proves the same signed envelope accepts a fresh
 host challenge after journal reopen, then rejects replay of that challenge.
@@ -160,6 +161,12 @@ This is the OzmaOS side of A6, reviewed jointly for domain and algorithm
 alignment; shared signed-byte interoperability fixtures remain open. Component releases, device-update contracts,
 generation descriptors, portable-app publishers, trial outcomes, and
 controller capabilities retain separate domains and trust policies.
+The A6 component-release/distribution domain has no OzmaOS signer, release
+envelope parser, distributor verifier, or runtime trust callsite in this
+revision. The component signer located in the Rust controller is the only
+implementation found; OzmaOS does not execute or consume that profile, so no
+cross-consumer signed-byte claim is made. Portable-app publisher trust remains
+separate.
 Controller A6 at `controller-migration/a5-shared-crates` (`92d81b1`) reports
 six domains: component releases, device updates, portable-app publishers,
 core generations, trial outcomes, and controller capabilities. This records
@@ -6362,3 +6369,39 @@ rejection, and ML-DSA staging. The QEMU selector and joined 3B paths select
 only ML-DSA-65. Production provisioning/rotation, rollback floors, durable boot
 metadata publication, platform selection/appraisal, and qualification remain
 open; see [`pqc-alignment.md`](pqc-alignment.md).
+
+### A6 portable-app greenfield runtime signer gate (2026-12-16)
+
+The OzmaOS-owned portable-app runtime trust boundary now accepts only
+`ml-dsa-65-v1` publisher keys and v3 envelopes from its root-owned catalog.
+The Ed25519 trust variant and v1/v2 signing/verifying helpers are available
+only to in-crate historical tests; they are not compiled into production
+runtime binaries. The development signer exposes only `keygen-ml-dsa` and
+`sign-ml-dsa`. The app-host QEMU scripts explicitly populate
+`signer_algorithm=ml-dsa-65-v1` and produce v3 signatures.
+
+This keeps the portable-app profile's `OZMAOS-PORTABLE-APP-MANIFEST\0v3\0`
+prefix, `portable-app-manifest-v3` profile, suite byte 2 alias, and
+`portable-app-<public-key-hash>` key ID separate from component release,
+device update, core generation, trial outcome, and controller capability
+trust. The OzmaOS vector is byte-identical to SDK A6's
+`conformance/golden/portable-app-publisher-ml-dsa-65-v3.json` from candidate
+commit `92d81b1`, SHA-256
+`3d98fc78628fb58bd07d1eb769ceb0c184432b444f0ee2e73dc233ed39f39ca7`.
+`cargo test -p ozma-crypto-suite --test portable_app_a6_vector` in the SDK
+workspace passes 1/1, verifying it under `portable-app-publisher` trust.
+The prefix/profile is the SDK candidate's registered `portable-app-publisher`
+domain contract, not a distinct OS candidate profile; that SDK candidate is
+not a promoted pin. Inventory found no OzmaOS-owned component-release signer, distribution
+envelope parser, verifier, or runtime trust callsite; the component-release
+helper is in the Rust controller SDK. The controller owns that domain and no
+OzmaOS signed-byte interoperability claim applies until OS distribution
+consumption exists.
+
+Evidence on `codex/a6-portable-component-ml-dsa` based on `8e55174`:
+portable-app unit tests 14/14, root catalog ML-DSA acceptance and Ed rejection
+2/2, signer CLI 1/1, portable fake-broker integration 2/2, `cargo check -p
+ozmad --lib --bin sign-portable-app`, shell syntax, formatting and diff checks
+passed. A generated CLI envelope was v3 with `ml-dsa-65-v1` and a 3309-byte
+signature. This is development/test evidence; production publisher
+enrollment, key custody/rotation and anti-rollback remain open.

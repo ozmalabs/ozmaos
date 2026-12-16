@@ -1,7 +1,7 @@
 //! Fail-closed runtime owner for a recovered trusted app launcher.
 //!
 //! The Supervisor accepts an optional root-owned local catalog with a pinned
-//! Ed25519 signer. Missing or rejected configuration disables app sessions;
+//! ML-DSA-65 signer. Missing or rejected configuration disables app sessions;
 //! a valid catalog is verified through fresh host challenges and a durable
 //! replay journal before explicitly autostarted entries run. The broker uses
 //! the same durable session authority as the recovered singleton launcher.
@@ -725,6 +725,7 @@ fn read_trusted_app_catalog(path: &Path, owner_uid: u32) -> io::Result<Option<Ru
 
 fn validate_catalog(catalog: &RuntimeAppCatalog) -> io::Result<()> {
     if catalog.format != 1
+        || catalog.signer_algorithm != "ml-dsa-65-v1"
         || catalog.apps.is_empty()
         || catalog.apps.len() > MAX_APP_CATALOG_ENTRIES
         || !(1..=16_384).contains(&catalog.replay_capacity)
@@ -751,12 +752,7 @@ fn validate_catalog(catalog: &RuntimeAppCatalog) -> io::Result<()> {
     let mut app_ids = BTreeSet::new();
     for entry in &catalog.apps {
         if !app_ids.insert(entry.app_id.as_str())
-            || entry.manifest.envelope_version
-                != if catalog.signer_algorithm == "ml-dsa-65-v1" {
-                    3
-                } else {
-                    2
-                }
+            || entry.manifest.envelope_version != 3
             || entry.manifest.app_id != entry.app_id
             || entry.manifest.executable_sha256 != decode_digest(&entry.executable_sha256)?
             || entry.manifest.signer_fingerprint != signer_fingerprint
@@ -795,7 +791,7 @@ fn validate_catalog(catalog: &RuntimeAppCatalog) -> io::Result<()> {
 }
 
 fn default_app_signer_algorithm() -> String {
-    "ed25519-v1".to_owned()
+    "ml-dsa-65-v1".to_owned()
 }
 
 fn ensure_private_app_state_dir(path: &Path, owner_uid: u32) -> io::Result<()> {
@@ -1227,9 +1223,44 @@ mod tests {
     }
 
     #[test]
-    fn catalog_accepts_matching_v2_manifest_and_local_scope() {
+    fn root_catalog_rejects_legacy_ed25519_envelopes() {
         let dir = private_test_dir("valid");
         let (catalog, _) = catalog_fixture();
+        let path = write_catalog(&dir, &catalog);
+        assert_eq!(
+            read_trusted_app_catalog(&path, unsafe { libc::geteuid() })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn root_catalog_accepts_ml_dsa_v3_manifest_and_local_scope() {
+        let dir = private_test_dir("valid-ml-dsa");
+        let (mut catalog, _) = catalog_fixture();
+        let key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &[88; 32]).unwrap();
+        let digest = decode_digest(&catalog.apps[0].executable_sha256).unwrap();
+        catalog.signer_algorithm = "ml-dsa-65-v1".into();
+        catalog.signer_public_key_hex = hex(key.public_key().as_ref());
+        catalog.apps[0].manifest = SignedManifestEnvelope::sign_reusable_ml_dsa65_for_development(
+            &PortableAppManifest {
+                manifest_version: 1,
+                app_id: catalog.apps[0].app_id.clone(),
+                required_capabilities: vec![],
+                optional_capabilities: vec![PRIVATE_SETTINGS_CAPABILITY.into()],
+                settings: Some(SettingsManifest {
+                    namespace: "org.ozma.test.private".into(),
+                    max_value_bytes: 4096,
+                }),
+                max_log_bytes: 8192,
+                log_limits: None,
+            },
+            digest,
+            &key,
+        )
+        .unwrap();
         let path = write_catalog(&dir, &catalog);
         let loaded = read_trusted_app_catalog(&path, unsafe { libc::geteuid() })
             .unwrap()

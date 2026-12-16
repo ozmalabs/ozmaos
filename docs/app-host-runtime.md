@@ -19,17 +19,19 @@ The format is version 1 and rejects unknown fields. Top-level fields are:
 | Field | Meaning |
 |---|---|
 | `format` | Must be `1`. |
-| `signer_public_key_hex` | Pinned Ed25519 public key for every app envelope in this catalog. Root ownership of the catalog is the local trust decision. |
+| `signer_algorithm` | Must be `ml-dsa-65-v1`; older algorithm selectors are rejected. |
+| `signer_public_key_hex` | Pinned ML-DSA-65 public key (1952 bytes, hex encoded) for every app envelope in this catalog. Root ownership of the catalog is the local trust decision. |
 | `uid_range_start`, `uid_range_end` | Reserved, monotonic workload UID/GID range. Values below 10000, UID 65534, and ranges wider than 65536 are rejected. |
 | `limits` | Nonzero `cpu_quota_us`, `cpu_period_us`, `memory_max_bytes`, and `pids_max` applied to each app cgroup. |
-| `replay_capacity` | Durable v2 manifest challenge history bound to the pinned signer; 1 through 16384. |
+| `replay_capacity` | Durable v3 manifest challenge history bound to the pinned signer; 1 through 1024. |
 | `apps` | One or more unique app entries, at most 256. |
 
 Each app entry contains `app_id`, absolute `executable`, its 64-hex-character
 `executable_sha256`, bounded `arguments`, an `environment` map, a signed v2
 `manifest` envelope, `allowed_operations`, host-issued `owner` and
 `app_instance` context, optional local `settings` scope, and an `autostart`
-boolean. Only entries with `autostart: true` launch at startup. Arguments,
+boolean. The manifest envelope must use portable-app publisher v3. Only
+entries with `autostart: true` launch at startup. Arguments,
 environment values, IDs, settings namespaces and limits pass the same bounds
 as the launcher and settings provider. Protect the catalog as confidential
 because environment values may contain credentials.

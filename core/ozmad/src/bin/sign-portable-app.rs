@@ -1,15 +1,14 @@
-//! Development-only key and signer for portable-app v2 manifest envelopes.
+//! Development-only ML-DSA-65 key and signer for portable-app v3 envelopes.
 //!
 //! Usage:
-//!   sign-portable-app keygen PRIVATE_KEY_FILE
-//!   sign-portable-app sign MANIFEST.json EXECUTABLE PRIVATE_KEY_FILE ENVELOPE.json
+//!   sign-portable-app keygen-ml-dsa PRIVATE_KEY_FILE
+//!   sign-portable-app sign-ml-dsa MANIFEST.json EXECUTABLE PRIVATE_KEY_FILE ENVELOPE.json
 //!
-//! The key file is a raw 32-byte Ed25519 seed and is created owner-only. This
-//! utility does not provide hardware key custody, signer authorization,
+//! The key file is a raw 32-byte ML-DSA-65 seed and is created owner-only.
+//! This utility does not provide hardware key custody, signer authorization,
 //! rotation, production key provisioning, or runtime app policy.
 
 use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
-use ed25519_dalek::SigningKey;
 use ozmad::portable_app::{PortableAppManifest, SignedManifestEnvelope};
 use sha2::{Digest, Sha256};
 use std::env;
@@ -27,17 +26,6 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
-        Some("keygen") => {
-            let path = PathBuf::from(args.next().ok_or("missing private key path")?);
-            if args.next().is_some() {
-                return Err("too many arguments".into());
-            }
-            let mut seed = SecretSeed([0u8; 32]);
-            random_bytes(&mut seed.0)?;
-            let key = SigningKey::from_bytes(&seed.0);
-            publish_new_file(&path, &seed.0, 0o600)?;
-            println!("public_key_hex={}", hex(key.verifying_key().as_bytes()));
-        }
         Some("keygen-ml-dsa") => {
             let path = PathBuf::from(args.next().ok_or("missing private key path")?);
             if args.next().is_some() {
@@ -54,34 +42,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Sha256::digest(key.public_key().as_ref())
             );
             println!("public_key_hex={}", hex(key.public_key().as_ref()));
-        }
-        Some("sign") => {
-            let manifest_path = PathBuf::from(args.next().ok_or("missing manifest path")?);
-            let executable_path = PathBuf::from(args.next().ok_or("missing executable path")?);
-            let key_path = PathBuf::from(args.next().ok_or("missing private key path")?);
-            let output_path = PathBuf::from(args.next().ok_or("missing output envelope path")?);
-            if args.next().is_some() {
-                return Err("too many arguments".into());
-            }
-
-            let manifest_bytes = read_regular_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
-            let manifest: PortableAppManifest = serde_json::from_slice(&manifest_bytes)?;
-            manifest
-                .validate()
-                .map_err(|error| invalid(&format!("invalid portable-app manifest: {error:?}")))?;
-            let digest = hash_executable(&executable_path)?;
-            let seed = SecretSeed(read_private_key(&key_path)?);
-            let key = SigningKey::from_bytes(&seed.0);
-            let envelope =
-                SignedManifestEnvelope::sign_reusable_for_development(&manifest, digest, &key)
-                    .map_err(|error| invalid(&format!("cannot sign manifest: {error:?}")))?;
-            let envelope_bytes = serde_json::to_vec_pretty(&envelope)?;
-            publish_new_file(&output_path, &envelope_bytes, 0o600)?;
-            println!(
-                "signer_public_key_hex={}",
-                hex(key.verifying_key().as_bytes())
-            );
-            println!("executable_sha256={}", hex(&digest));
         }
         Some("sign-ml-dsa") => {
             let manifest_path = PathBuf::from(args.next().ok_or("missing manifest path")?);
@@ -116,7 +76,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("executable_sha256={}", hex(&digest));
         }
         _ => {
-            return Err("usage: sign-portable-app keygen PRIVATE_KEY_FILE | keygen-ml-dsa PRIVATE_KEY_FILE | sign MANIFEST.json EXECUTABLE PRIVATE_KEY_FILE ENVELOPE.json | sign-ml-dsa MANIFEST.json EXECUTABLE PRIVATE_KEY_FILE ENVELOPE.json".into());
+            return Err("usage: sign-portable-app keygen-ml-dsa PRIVATE_KEY_FILE | sign-ml-dsa MANIFEST.json EXECUTABLE PRIVATE_KEY_FILE ENVELOPE.json".into());
         }
     }
     Ok(())
@@ -377,11 +337,11 @@ mod tests {
 
         let mut seed = SecretSeed([0u8; 32]);
         random_bytes(&mut seed.0).unwrap();
-        let signing_key = SigningKey::from_bytes(&seed.0);
+        let signing_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed.0).unwrap();
         publish_new_file(&key_path, &seed.0, 0o600).unwrap();
         let loaded_seed = SecretSeed(read_private_key(&key_path).unwrap());
-        let loaded_key = SigningKey::from_bytes(&loaded_seed.0);
-        let envelope = SignedManifestEnvelope::sign_reusable_for_development(
+        let loaded_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &loaded_seed.0).unwrap();
+        let envelope = SignedManifestEnvelope::sign_reusable_ml_dsa65_for_development(
             &manifest,
             hash_executable(&executable_path).unwrap(),
             &loaded_key,
@@ -410,22 +370,25 @@ mod tests {
         };
         let mut replay = ReplayGuard::with_capacity(2);
         let proof = ManifestChallengeProof::for_host_challenge(&decoded, nonce);
+        let trust = ozmad::portable_app::ManifestTrustKey::MlDsa65(
+            signing_key.public_key().as_ref().to_vec(),
+        );
         decoded
-            .verify_reusable_and_negotiate(
+            .verify_reusable_and_negotiate_with_trust(
                 hash_executable(&executable_path).unwrap(),
                 proof,
                 nonce,
-                &signing_key.verifying_key(),
+                &trust,
                 &host,
                 &mut replay,
             )
             .unwrap();
         assert_eq!(
-            decoded.verify_reusable_and_negotiate(
+            decoded.verify_reusable_and_negotiate_with_trust(
                 [0; 32],
                 ManifestChallengeProof::for_host_challenge(&decoded, [10; 32]),
                 [10; 32],
-                &signing_key.verifying_key(),
+                &trust,
                 &host,
                 &mut ReplayGuard::with_capacity(2),
             ),

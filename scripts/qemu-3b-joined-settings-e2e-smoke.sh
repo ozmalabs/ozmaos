@@ -107,10 +107,10 @@ path = pathlib.Path(sys.argv[1])
 path.write_text(json.dumps({"format":1,"enabled":True,"profile":"org.ozma.indicators/1","generation":4,"sequence":9,"captured_at_ms":time.time_ns()//1_000_000,"flags_v1":[0x05],"max_age_ms":300000},sort_keys=True,separators=(",",":"))+"\n")
 path.chmod(0o600)
 PY
-PUBLIC_LINE="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- keygen "$APP_KEY")"
+PUBLIC_LINE="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- keygen-ml-dsa "$APP_KEY")"
 APP_PUBLIC_KEY="$(sed -n 's/^public_key_hex=//p' <<<"$PUBLIC_LINE")"
 printf '%s\n' "$APP_PUBLIC_KEY" > "$OUT/app-public-key.txt"
-cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$APP_MANIFEST" "$APP" "$APP_KEY" "$APP_ENVELOPE" > "$OUT/app-sign.log"
+cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign-ml-dsa "$APP_MANIFEST" "$APP" "$APP_KEY" "$APP_ENVELOPE" > "$OUT/app-sign.log"
 chmod 0600 "$APP_MANIFEST" "$APP_ENVELOPE" "$STATUS_CONFIG"
 install -m 0600 "$APP_MANIFEST" "$OUT/app-manifest.json"
 install -m 0600 "$APP_ENVELOPE" "$OUT/app-envelope.json"
@@ -176,6 +176,7 @@ scenario = {
 instance = "org.ozmaos.qemu.3b-joined-settings.instance-different" if phase == "different-instance" else "org.ozmaos.qemu.3b-joined-settings.instance"
 catalog = {
     "format": 1,
+    "signer_algorithm": "ml-dsa-65-v1",
     "signer_public_key_hex": public_key,
     "uid_range_start": 61000,
     "uid_range_end": 61010,

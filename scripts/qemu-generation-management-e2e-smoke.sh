@@ -68,9 +68,9 @@ config = {
 path.write_text(json.dumps(config, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
 path.chmod(0o600)
 PY
-PUBLIC_LINE="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- keygen "$KEY")"
+PUBLIC_LINE="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- keygen-ml-dsa "$KEY")"
 PUBLIC_KEY="$(sed -n 's/^public_key_hex=//p' <<<"$PUBLIC_LINE")"
-SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$MANIFEST" "$APP" "$KEY" "$ENVELOPE")"
+SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign-ml-dsa "$MANIFEST" "$APP" "$KEY" "$ENVELOPE")"
 grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$SIGN_OUTPUT"
 install -m 0555 "$APP" "$OUT/qemu-generation-management-e2e-app"
 install -m 0600 "$MANIFEST" "$OUT/app-manifest.json"
@@ -94,6 +94,7 @@ out, key, envelope_path, scenario = sys.argv[1:]
 envelope = json.loads(pathlib.Path(envelope_path).read_text(encoding="utf-8"))
 catalog = {
     "format": 1,
+    "signer_algorithm": "ml-dsa-65-v1",
     "signer_public_key_hex": key,
     "uid_range_start": 61000,
     "uid_range_end": 61010,

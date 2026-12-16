@@ -158,22 +158,23 @@ prevent rollback or deletion by the file owner without an external monotonic
 anchor. The local tests are contract scaffolding and do not satisfy the
 cross-host portable fixture above.
 
-For local development, `ozmad` includes a bounded v2 envelope signer:
+For local development, `ozmad` includes a bounded ML-DSA-65 v3 envelope signer:
 
 ```sh
-cargo run -p ozmad --bin sign-portable-app -- keygen /secure/ozma/app-signing.key
-cargo run -p ozmad --bin sign-portable-app -- sign app-manifest.json ./my-app /secure/ozma/app-signing.key app-envelope.json
+cargo run -p ozmad --bin sign-portable-app -- keygen-ml-dsa /secure/ozma/app-signing.key
+cargo run -p ozmad --bin sign-portable-app -- sign-ml-dsa app-manifest.json ./my-app /secure/ozma/app-signing.key app-envelope.json
 ```
 
-`keygen` creates a new owner-only 32-byte seed file without overwriting an
-existing path and prints only the public key. `sign` validates the manifest,
-hashes the executable, and writes a reusable signed envelope without
+`keygen-ml-dsa` creates a new owner-only 32-byte seed file without overwriting
+an existing path and prints the ML-DSA-65 public key. `sign-ml-dsa` validates
+the manifest, hashes the executable, and writes a reusable v3 envelope without
 overwriting an existing output. The printed public key and envelope can be
 placed in the root-owned runtime app catalog. Keep the seed outside the
 catalog; this CLI is development tooling and provides no production key
 custody, signer authorization, or rotation. The runtime creates a fresh
 challenge and records it in its local replay journal for each explicit
-autostart launch. The catalog schema and runtime lifecycle are documented in
+autostart launch. The catalog accepts ML-DSA-65 v3 only; it has no legacy
+algorithm fallback. The catalog schema and runtime lifecycle are documented in
 [the development app host catalog](app-host-runtime.md).
 
 Use the SDK’s exact settings receipt semantics: `accepted` means queued;

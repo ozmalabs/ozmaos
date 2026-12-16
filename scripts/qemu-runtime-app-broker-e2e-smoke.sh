@@ -423,22 +423,22 @@ validate_required_capability_operations(dashboard)
 pathlib.Path(sys.argv[5]).write_text(json.dumps(dashboard, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
-PUBLIC_LINE="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- keygen "$KEY")"
+PUBLIC_LINE="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- keygen-ml-dsa "$KEY")"
 PUBLIC_KEY="$(sed -n 's/^public_key_hex=//p' <<<"$PUBLIC_LINE")"
-[[ "$PUBLIC_KEY" =~ ^[[:xdigit:]]{64}$ ]] || { echo 'signer CLI did not report a 32-byte public key' >&2; exit 1; }
-SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$MANIFEST" "$APP" "$KEY" "$ENVELOPE")"
+[[ "$PUBLIC_KEY" =~ ^[[:xdigit:]]{3904}$ ]] || { echo 'signer CLI did not report a ML-DSA-65 public key' >&2; exit 1; }
+SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign-ml-dsa "$MANIFEST" "$APP" "$KEY" "$ENVELOPE")"
 grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$SIGN_OUTPUT"
 PEER_ENVELOPE="$WORK/peer-app-envelope.json"
-PEER_SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$PEER_MANIFEST" "$APP" "$KEY" "$PEER_ENVELOPE")"
+PEER_SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign-ml-dsa "$PEER_MANIFEST" "$APP" "$KEY" "$PEER_ENVELOPE")"
 grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$PEER_SIGN_OUTPUT"
 C_ABI_ENVELOPE="$WORK/cabi-status-envelope.json"
-C_ABI_SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$STATUS_C_MANIFEST" "$C_ABI_APP" "$KEY" "$C_ABI_ENVELOPE")"
+C_ABI_SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign-ml-dsa "$STATUS_C_MANIFEST" "$C_ABI_APP" "$KEY" "$C_ABI_ENVELOPE")"
 grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$C_ABI_SIGN_OUTPUT"
 C_ABI_SETTINGS_ENVELOPE="$WORK/cabi-settings-envelope.json"
-C_ABI_SETTINGS_SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$C_ABI_SETTINGS_MANIFEST" "$C_ABI_SETTINGS_APP" "$KEY" "$C_ABI_SETTINGS_ENVELOPE")"
+C_ABI_SETTINGS_SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign-ml-dsa "$C_ABI_SETTINGS_MANIFEST" "$C_ABI_SETTINGS_APP" "$KEY" "$C_ABI_SETTINGS_ENVELOPE")"
 grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$C_ABI_SETTINGS_SIGN_OUTPUT"
 DASHBOARD_ENVELOPE="$WORK/dashboard-cli-envelope.json"
-DASHBOARD_SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$DASHBOARD_MANIFEST" "$DASHBOARD_APP" "$KEY" "$DASHBOARD_ENVELOPE")"
+DASHBOARD_SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign-ml-dsa "$DASHBOARD_MANIFEST" "$DASHBOARD_APP" "$KEY" "$DASHBOARD_ENVELOPE")"
 grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$DASHBOARD_SIGN_OUTPUT"
 
 python3 - "$ROOTFS/etc/ozma/apps-v1.json" "$PUBLIC_KEY" "$ENVELOPE" "$PEER_ENVELOPE" "$C_ABI_ENVELOPE" "$C_ABI_SETTINGS_ENVELOPE" "$DASHBOARD_ENVELOPE" "$NEGATIVE_CASE" "$ROOT" <<'PY'
@@ -461,6 +461,7 @@ status_operation = [] if negative_case == "unauthorized-subscription" else ["sta
 mapping_operation = ["mapping_bootstrap"] if negative_case in {"mapping-no-common-profile", "mapping-ready"} else []
 catalog = {
     "format": 1,
+    "signer_algorithm": "ml-dsa-65-v1",
     "signer_public_key_hex": public_key,
     "uid_range_start": 61000,
     "uid_range_end": 61100,

@@ -81,10 +81,10 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({
 }, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
-PUBLIC_LINE="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- keygen "$KEY")"
+PUBLIC_LINE="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- keygen-ml-dsa "$KEY")"
 PUBLIC_KEY="$(sed -n 's/^public_key_hex=//p' <<<"$PUBLIC_LINE")"
-[[ "$PUBLIC_KEY" =~ ^[[:xdigit:]]{64}$ ]] || { echo 'signer CLI did not report a 32-byte public key' >&2; exit 1; }
-SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign "$MANIFEST" "$BUSYBOX" "$KEY" "$ENVELOPE")"
+[[ "$PUBLIC_KEY" =~ ^[[:xdigit:]]{3904}$ ]] || { echo 'signer CLI did not report a ML-DSA-65 public key' >&2; exit 1; }
+SIGN_OUTPUT="$(cargo run --quiet --manifest-path "$ROOT/Cargo.toml" -p ozmad --bin sign-portable-app -- sign-ml-dsa "$MANIFEST" "$BUSYBOX" "$KEY" "$ENVELOPE")"
 grep -Fq "signer_public_key_hex=$PUBLIC_KEY" <<<"$SIGN_OUTPUT"
 
 python3 - "$ROOTFS/etc/ozma/apps-v1.json" "$PUBLIC_KEY" "$ENVELOPE" <<'PY'
@@ -97,6 +97,7 @@ public_key = sys.argv[2]
 envelope = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
 catalog = {
     "format": 1,
+    "signer_algorithm": "ml-dsa-65-v1",
     "signer_public_key_hex": public_key,
     "uid_range_start": 61000,
     "uid_range_end": 61100,

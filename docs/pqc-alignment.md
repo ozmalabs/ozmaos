@@ -53,17 +53,26 @@ domain and profile (`OZMAOS-PORTABLE-APP-MANIFEST`,
 manifest version, executable digest, and canonical manifest bytes in the
 signed message. Runtime trust is selected by the root-owned catalog's
 `signer_algorithm`; it does not inherit generation or trial-outcome trust.
-Ed25519 v1/v2 envelopes remain on their original verification paths. Regression
-vectors cover wrong key, downgrade, tampering, catalog algorithm selection,
-and durable replay rejection after journal reopen. A focused ML-DSA regression
-also reopens the journal under the same trust key, accepts a fresh host
-challenge with the unchanged signed envelope, and rejects replay of that
-challenge. This is model-level publisher challenge replay evidence. The
-development signing CLI does not provide production key custody or publisher
-enrollment. Joint review with controller A6 confirms domain and algorithm
-alignment but has not produced shared signed-byte interoperability fixtures; it
-does not imply that controller capability signatures are trusted by the app
-catalog.
+The unpublished runtime catalog now accepts ML-DSA-65 v3 only; Ed25519 v1/v2
+are rejected and the development signer exposes only the ML-DSA commands.
+Regression vectors cover wrong key, downgrade, tampering, catalog algorithm
+selection, and durable replay rejection after journal reopen. A focused
+ML-DSA regression also reopens the journal under the same trust key, accepts a
+fresh host challenge with the unchanged signed envelope, and rejects replay
+of that challenge. This is model-level publisher challenge replay evidence.
+The development signing CLI does not provide production key custody or
+publisher enrollment. The portable-app publisher vector is byte-identical to
+the SDK A6 candidate's vector at `92d81b1` (SHA-256
+`3d98fc78628fb58bd07d1eb769ceb0c184432b444f0ee2e73dc233ed39f39ca7`), proving
+the exact candidate signed bytes across the two consumers. This confirms the
+registered `portable-app-publisher` prefix/profile; the SDK
+`portable_app_a6_vector` test passes 1/1. The SDK branch is not a promoted pin,
+and this does not transfer controller-capability trust to the app catalog.
+
+The separate A6 component-release/distribution domain has no OzmaOS signer,
+envelope parser, distribution verifier, or runtime trust callsite in this
+revision. It remains a controller-owned domain; portable-app publisher trust
+is not reused for it.
 
 OzmaFS also has opt-in `new_pqc_required` constructors for its remote
 object-origin and HTTP-item transports. They preserve platform certificate
