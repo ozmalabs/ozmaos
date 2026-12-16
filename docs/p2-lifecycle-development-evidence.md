@@ -402,3 +402,38 @@ guest log SHA-256
 `a41ad5d7cb69ca50ad4fc6dc29aaf6d64123a43cc62cf26f0768eedf350730fe`.
 Qualification remains `none`. Same-owner adoption after actual Ozmad restart,
 production authorization and provider-effect grants, and joined P2 remain open.
+
+### Forwarded O1 owner and native worker P2 rerun (2026-12-16)
+
+The rebased candidate at `9947fdc` (`1ab1b32` base) was exercised through the
+forwarded Unix socket, bounded queue and serialized owner loop. Its QEMU run
+used the existing provisional kernel and accepted the native worker's
+authenticated readiness frame, dropped and replayed the readiness
+acknowledgement, observed exactly one owner and one committed Start effect,
+then revoked/fenced and removed the cgroup. The controller integration test
+also launched the actual `o1-p2-dev-endpoint` binary and drove Prepare,
+Start/Observe, Reconcile, Revoke, Cancel, Stop and final Observe across the
+socket. It recorded nine executed receipts, one exact replay, one dropped
+Prepare reply, one Start effect, one fence, one launch delivery, and no live
+owners after cleanup.
+
+Rebased QEMU report:
+[`boot-report.json`](evidence/capability-p2-forwarded-owner-2026-12-16-r6/boot-report.json),
+SHA-256 `6f7d1e2109280cdd975c9b68adff844e652c5740b3ed590b8d31680c02744bc0`;
+guest log SHA-256
+`348412414048d9360a913dfa4eb5e33331e9d6328a986791c9edfd975a12a953`.
+Controller endpoint audit SHA-256
+`eef659dbbeebed91df897ca03b100618be610084128501bfd3d30eaa128fc3fc`.
+The candidate accepts the current unpublished schema directly; no legacy
+compatibility path is required. `cargo build` for the endpoint, the opt-in
+controller integration (1/1), the focused Ozmad P2 selector, warnings-denied
+Clippy, report validation, its 13 validator tests, formatting and diff checks
+passed.
+
+These are development-only results. The endpoint used by the controller
+integration has a logical synthetic owner and does not spawn a process or
+prove readiness. Native readiness is established only by the separate QEMU
+fixture. Same-owner adoption after an actual Ozmad restart remains unsupported;
+the fixture reconciles without replacement, then revokes and fences. Production
+issuer/bootstrap, provider-effect grants, production O1 installation and
+qualification remain open (`qualification=none`).

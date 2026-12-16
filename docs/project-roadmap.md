@@ -6256,7 +6256,7 @@ fence and zero live owners at cleanup. Controller package tests,
 warnings-denied Clippy, formatting and diff checks passed. This is local,
 opt-in development evidence. The controller candidate retains
 `/applications/data/projects/ozma-wt/controller-o1-backend/ozma-capability-workload/evidence/o1-p2-dev-endpoint-audit.json`
-(SHA-256 `0a493919d37aeea03f9e11aeec97c75c032ea7463cb60e7b729002bfb4202726`).
+(latest audit SHA-256 `eef659dbbeebed91df897ca03b100618be610084128501bfd3d30eaa128fc3fc`).
 
 The endpoint models a logical owner and does not spawn a worker. It binds the
 synthetic `b*64` artifact digest without loading or verifying an artifact, so
@@ -6266,6 +6266,20 @@ remains unsupported, and A4 provider-effect grants are outside the fixture.
 This greenfield endpoint accepts only the canonical schema-v3 request shape;
 it has no legacy wire reader. Joined P2 remains open and production endpoint
 support is not established.
+
+The re-based candidate at `9947fdc` on `1ab1b32` passed the controller
+integration against the built endpoint (1/1, 0.45 s) and a forwarded-owner
+QEMU P2 rerun. The latter used the native process worker and authenticated
+readiness ACK retry; report SHA-256
+`6f7d1e2109280cdd975c9b68adff844e652c5740b3ed590b8d31680c02744bc0`, guest
+log SHA-256 `348412414048d9360a913dfa4eb5e33331e9d6328a986791c9edfd975a12a953`,
+qualification `none`. The report/log are retained under
+`docs/evidence/capability-p2-forwarded-owner-2026-12-16-r6/`. Ozmad
+same-owner process restart adoption remains unsupported; reconciliation
+reports unsupported and starts no replacement. The cross-process endpoint
+itself still models only a logical owner; native readiness evidence comes
+from the separate QEMU fixture. There is no backward compatibility target for
+the unpublished contract.
 
 ### O1 native worker readiness acknowledgement retry (2026-12-16)
 
