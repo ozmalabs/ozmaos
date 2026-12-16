@@ -1,4 +1,4 @@
-//! Internal, development-only durable O1 endpoint receipt journal.
+//! Internal durable O1 endpoint receipt journal.
 //!
 //! This module deliberately knows nothing about SDK identities, grants, or
 //! public wire fields. A future trusted authorizer supplies an opaque scope

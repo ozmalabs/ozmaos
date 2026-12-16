@@ -6949,3 +6949,16 @@ case; it expected 4/5/6 while the report records 8/9/10. The validator and
 synthetic fixture now match the current ordered lifecycle, all 88 unit tests
 pass, and the retained report validates locally with that correction. A hosted
 rerun is pending; keep 2C `in_progress` and qualification `none`.
+
+
+### O1 lifecycle handler production build surface (2026-12-17)
+
+The durable capability launch, worker-control, receipt and lifecycle-handler
+modules are now available to ordinary Unix production builds instead of being
+hidden behind `test`/`qemu-smoke` cfg gates. This exposes the existing
+operation handler as a production composition surface; it does not install an
+authorized effect path. Production `main` still installs deny-all O1
+authorization and handling. The QEMU reconnect owner and native-process
+recovery-adoption activation remain feature-gated, so authenticated
+worker adoption across a real Supervisor restart is still open. No
+backward-compatible reader was added for these unpublished records.

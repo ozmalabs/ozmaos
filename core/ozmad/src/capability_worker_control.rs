@@ -1,9 +1,9 @@
-//! Development-only in-process coordinator for O1 capability workload stages.
+//! In-process coordinator for O1 capability workload stages.
 //!
-//! This module is not a broker handler and is not composed by production
-//! `main`. Callers must supply membership credentials and trusted workload
-//! context obtained from an authenticated policy path; this module does not
-//! derive principal/session identity or provider grants from request data.
+//! This module is not a broker handler. Callers must supply membership
+//! credentials and trusted workload context obtained from an authenticated
+//! policy path; it does not derive principal/session identity or provider
+//! grants from request data. Production `main` does not yet compose it.
 //!
 //! Preparation commits Ozmad's local workload/resource reservation before it
 //! stores the dispatch mapping. A crash in that interval leaves a held,

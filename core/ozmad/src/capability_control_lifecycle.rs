@@ -1,11 +1,10 @@
-//! Development O1 lifecycle handler over the durable Ozmad coordinator.
+//! O1 lifecycle handler over the durable Ozmad coordinator.
 //!
-//! This module is compiled only for tests or the QEMU smoke feature. A caller
-//! must build `AuthorizedCapabilityLifecycle` after authenticating the O1
-//! socket peer, checking controller scope and Ozmad control authorization,
-//! and resolving the workload authority from trusted state. Production
-//! controller identity, control-authorization verification, and endpoint
-//! receipt composition are not yet implemented.
+//! A caller must build `AuthorizedCapabilityLifecycle` after authenticating
+//! the O1 socket peer, checking controller scope and Ozmad control
+//! authorization, and resolving workload authority from trusted state. The
+//! production listener does not yet compose this handler or its trusted
+//! lifecycle context resolver.
 
 use crate::broker::{BrokerFault, StrictJson};
 use crate::capability_control_protocol::{
