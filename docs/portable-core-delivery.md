@@ -2380,3 +2380,16 @@ explicit; three OzmaOS domains have real cross-domain rejection vectors, while
 controller-capability and six-domain cross-consumer vectors remain open.
 Publisher trust does not transfer to controller capabilities. Enrollment,
 membership, revocation, status, and peer-wire formats remain out of scope.
+
+Hosted run `49712332470` on `a2603d5` passed the complete Core/QEMU job,
+including the fixed independent QUIC peer handshake, joined 3B, provisional
+2K linkage and payload slices, and admitted app workload evidence. The signed
+app StatusRead matrix passed. Native Windows host-boundary passed 225 tests
+(5 ignored), but SCM lifecycle again hit the 30-second Stop timeout at
+`wait_before_restore_file_entry_read_grant`; the service remained Running
+(PID 7204). Strict validation correctly rejected the partial report because
+seven required later cases were not reached. The Windows Server 2025
+Datacenter build 26100 report has SHA-256
+`4736ad5571ec8eafec1b0da0700a424b61b31ed51ecd984fdd1dd36bb95030b5`,
+cleanup=passed, failure non-null, and qualification=none. Keep 2C in progress;
+the successful Core/QEMU result does not close the full Windows matrix.

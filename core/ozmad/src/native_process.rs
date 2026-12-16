@@ -1767,7 +1767,10 @@ exec /bin/sleep "$@" 2>> "$log"
         let mut stream = UnixStream::connect(socket).unwrap();
         write_worker_frame(
             &mut stream,
-            &serde_json::json!({"schema_version": 1, "launch_handle": handle}),
+            &serde_json::json!({
+                "schema_version": crate::capability_worker_channel::CAPABILITY_WORKER_HANDSHAKE_VERSION,
+                "launch_handle": handle
+            }),
         );
         assert_eq!(read_worker_frame(&mut stream)["accepted"], true);
         write_worker_frame(&mut stream, &serde_json::json!({"ready": true}));
@@ -1857,7 +1860,10 @@ exec /bin/sleep "$@" 2>> "$log"
         let mut sibling = UnixStream::connect(&socket_path).unwrap();
         write_worker_frame(
             &mut sibling,
-            &serde_json::json!({"schema_version": 1, "launch_handle": raw_handle}),
+            &serde_json::json!({
+                "schema_version": crate::capability_worker_channel::CAPABILITY_WORKER_HANDSHAKE_VERSION,
+                "launch_handle": raw_handle
+            }),
         );
         assert_eq!(read_worker_frame(&mut sibling)["accepted"], false);
         assert_eq!(registry.lock().unwrap().pending_handles(), 1);

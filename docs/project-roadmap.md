@@ -5696,3 +5696,16 @@ the reliable stream. The revised QUIC source has compiled Go peers and the C
 kernel client against the run's pinned QUIC UAPI/helper. Hosted rerun is
 pending. All 2K evidence remains provisional development evidence with
 qualification none; 2C and joined production O1/P2 remain in progress.
+
+Hosted run `49712332470` on `a2603d5` passed the Core/QEMU job, including the
+corrected independent QUIC peer handshake, joined 3B and provisional 2K slices,
+and the admitted app workload evidence. The complete signed-app StatusRead
+matrix passed. The Windows host-boundary tests passed 225 cases (5 ignored),
+but SCM lifecycle again timed out stopping the service at
+`wait_before_restore_file_entry_read_grant`: it remained Running for 30 seconds
+(PID 7204). The strict validator rejected the partial report because seven
+later lifecycle cases were not reached. The report is from Windows Server
+2025 Datacenter build 26100, SHA-256
+`4736ad5571ec8eafec1b0da0700a424b61b31ed51ecd984fdd1dd36bb95030b5`; cleanup
+passed, failure is non-null, and qualification is none. This is an intermittent
+SCM stop-responsiveness failure on a later revision; keep 2C in progress.

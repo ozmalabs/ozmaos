@@ -726,7 +726,10 @@ mod tests {
         });
 
         let mut client = UnixStream::connect(&path).unwrap();
-        let hello = format!("{{\"schema_version\":1,\"launch_handle\":\"{handle}\"}}");
+        let hello = format!(
+            "{{\"schema_version\":{},\"launch_handle\":\"{handle}\"}}",
+            crate::capability_worker_channel::CAPABILITY_WORKER_HANDSHAKE_VERSION
+        );
         client
             .write_all(&(hello.len() as u32).to_be_bytes())
             .unwrap();
