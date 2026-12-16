@@ -8768,6 +8768,7 @@ mod sqlite_private_settings_tests {
         let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let server_shutdown = shutdown.clone();
         let (connected_tx, connected_rx) = mpsc::sync_channel(1);
+        let server_pipe_name = pipe_name.clone();
         let server = thread::spawn(move || {
             let sddl: Vec<u16> = "D:P(A;;GA;;;WD)".encode_utf16().chain(Some(0)).collect();
             let mut descriptor = null_mut();
@@ -8788,7 +8789,7 @@ mod sqlite_private_settings_tests {
                 unsafe { ServicePipeSecurity::from_raw_descriptor(descriptor).unwrap() };
             let mut bridge = bridge;
             serve_core_runtime_listener_concurrent_until_with_exchange_timeout_and_observer(
-                &pipe_name,
+                &server_pipe_name,
                 &mut security,
                 &authority,
                 Instant::now() + Duration::from_secs(15),

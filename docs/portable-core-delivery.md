@@ -2267,8 +2267,10 @@ SHA-256 is `ce7acd1dd260f7f48ba2a9dbde3b045b0a27e0d1c7314f8183505c3e3a5b4835`;
 cleanup passed and the event artifact is an empty JSON array. The strict SCM
 validator correctly rejects this partial report because later required cases
 were not reached. This is a recurrence of an intermittent stop timeout, not
-a passing SCM result. The Core job remained in progress at checkpoint time; the signed-app matrix
-completed successfully. Keep 2C in progress and qualification none.
+a passing SCM result. The Core job advanced through the boot and generic/ozmad guest lifecycle, then
+was canceled while continuing into the admitted app workload slice so current
+fixes could take priority. The signed-app matrix completed successfully. Keep
+2C in progress and qualification none.
 
 **SCM stop responsiveness follow-up (2026-12-16):** The intermittent failure
 above can occur because the concurrent Windows pipe listener polls SCM stop
@@ -2279,10 +2281,10 @@ queued bytes and checks shutdown every 10 ms before starting the overlapped
 read. This avoids canceling a pending read at a polling boundary, which could
 consume the byte in a completion race. The Windows GNU target compiles with
 `cargo check -p ozmaos-windows-host --target x86_64-pc-windows-gnu`; native SCM
-rerun is pending. Hosted Rust Core run `49702280857` advanced to admitted app
-workload Submit/Get/Stop after the forced-kernel StatusRead stage; its Core job
-is still running. This fix addresses the stop latency path but does not yet
-prove native SCM behavior.
+rerun is pending. Hosted run `49702280857` advanced through forced-kernel
+StatusRead and into admitted app workload Submit/Get/Stop before it was canceled
+as superseded. This fix addresses the stop latency path but does not yet prove
+native SCM behavior.
 
 **O1 composition review:** The production listener already has the right
 serialized integration point: `BrokerListener::run_with_ready_and_owner_work`
@@ -2300,6 +2302,9 @@ The listener follow-up now also has a Windows-native regression case,
 `concurrent_listener_shutdown_interrupts_idle_client_prefix_wait`: it waits
 until the server accepted a connected client with no frame bytes, signals
 shutdown, and requires listener exit within two seconds. This exercises the
-specific full-deadline wait implicated by the SCM trace. The regression case
-has not yet run; the native Windows job for `372a85c` is still building the
-Dashboard client, so the test and SCM rerun will be in the next hosted revision.
+specific full-deadline wait implicated by the SCM trace. The native Windows job for `5acfec3` failed before SCM execution because the
+new test moved `pipe_name` into its server thread and then reused it in the
+client. The code now clones the server pipe name;
+`cargo check -p ozmaos-windows-host --tests --target x86_64-pc-windows-gnu`
+passes. The next hosted revision will compile and execute the regression case
+and rerun SCM.
