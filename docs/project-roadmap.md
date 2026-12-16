@@ -717,10 +717,12 @@ are unresolved.
 
 The `sdk-a44` `Pending joint review` section proposes qualified
 `{mesh,id}` principal/session references (A44-QREF) and `context.provider_grant`
-(A44-PROVIDER-GRANT). The direction is sound: reject ambiguous legacy text
-before effects; negotiate a new minor and never reinterpret old frames; require
-both controller scope and the provider's own grant at the provider effect
-boundary. These remain non-normative proposals outside the pinned schemas.
+(A44-PROVIDER-GRANT). The direction is sound: reject ambiguous identity text
+before effects and require both controller scope and the provider's own grant
+at the provider effect boundary. These remain non-normative proposals outside
+the pinned schemas. Because the candidate is unpublished, select one direct
+versioned contract and reject unsupported versions before effects; no old-frame
+negotiation or backward-compatibility matrix is required.
 Before accepting them, specify whether `mesh` is a stable mesh ID or a key
 fingerprint, qualify cross-mesh node principals, and test equal local IDs on
 different meshes. Provider grants need integrity and issuer binding, principal,
