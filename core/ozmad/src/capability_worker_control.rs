@@ -193,7 +193,7 @@ pub struct CapabilityDispatchIntent {
     pub principal: QualifiedRef,
     pub instance: QualifiedRef,
     pub session: QualifiedRef,
-    pub sdk_lease: SdkServiceDispatchLease,
+    pub sdk_leases: Vec<SdkServiceDispatchLease>,
 }
 
 /// In-process O1 development coordinator. It owns the dispatch journal; the
@@ -278,9 +278,7 @@ impl CapabilityWorkerControl {
             dispatch_id: record.dispatch_id.clone(),
             generation,
             workload_id: record.ozma_workload_id.clone(),
-            sdk_lease_id: record.sdk_lease.lease_id.clone(),
-            sdk_lease_scope_kind: record.sdk_lease.scope_kind,
-            sdk_lease_scope: record.sdk_lease.scope.clone(),
+            sdk_leases: record.sdk_leases.clone(),
             resource_lease_id: record.ozma_resource_lease_id.clone(),
             resource_fencing_epoch: record.ozma_resource_fencing_epoch,
         })
@@ -313,7 +311,7 @@ impl CapabilityWorkerControl {
         }
         let fencing_epoch = workload.fencing_token;
         let record = CapabilityDispatchRecord {
-            schema_version: 3,
+            schema_version: 4,
             controller_id: request.intent.controller_id,
             dispatch_id: request.intent.dispatch_id,
             manifest_digest: request.intent.manifest_digest,
@@ -321,7 +319,7 @@ impl CapabilityWorkerControl {
             principal: request.intent.principal,
             instance: request.intent.instance,
             session: request.intent.session,
-            sdk_lease: request.intent.sdk_lease,
+            sdk_leases: request.intent.sdk_leases,
             ozma_workload_id: request.workload.workload_id.as_str().to_owned(),
             ozma_resource_lease_id: workload.lease_id.clone(),
             ozma_resource_fencing_epoch: fencing_epoch,
@@ -955,7 +953,7 @@ fn validate_dispatch_intent(
         return Err(CapabilityWorkerControlError::InvalidIntent);
     }
     let preview = CapabilityDispatchRecord {
-        schema_version: 3,
+        schema_version: 4,
         controller_id: intent.controller_id.clone(),
         dispatch_id: intent.dispatch_id.clone(),
         manifest_digest: intent.manifest_digest.clone(),
@@ -963,7 +961,7 @@ fn validate_dispatch_intent(
         principal: intent.principal.clone(),
         instance: intent.instance.clone(),
         session: intent.session.clone(),
-        sdk_lease: intent.sdk_lease.clone(),
+        sdk_leases: intent.sdk_leases.clone(),
         ozma_workload_id: request.workload_id.as_str().to_owned(),
         ozma_resource_lease_id: "lease-pending".into(),
         ozma_resource_fencing_epoch: 1,
@@ -1002,7 +1000,7 @@ mod tests {
 
     fn record() -> CapabilityDispatchRecord {
         CapabilityDispatchRecord {
-            schema_version: 3,
+            schema_version: 4,
             controller_id: "controller-test".into(),
             dispatch_id: "dispatch-1".into(),
             manifest_digest: "a".repeat(64),
@@ -1019,14 +1017,15 @@ mod tests {
                 mesh: "mesh-a".into(),
                 id: "session-1".into(),
             },
-            sdk_lease: SdkServiceDispatchLease {
+            sdk_leases: vec![SdkServiceDispatchLease {
+                resource_id: "pty".into(),
                 lease_id: "sdk-lease-1".into(),
                 scope_kind: SdkLeaseScopeKind::Session,
                 scope: QualifiedRef {
                     mesh: "mesh-a".into(),
                     id: "session-1".into(),
                 },
-            },
+            }],
             ozma_workload_id: "workload-1".into(),
             ozma_resource_lease_id: "resource-lease-1".into(),
             ozma_resource_fencing_epoch: 1,

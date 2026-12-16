@@ -29,20 +29,28 @@ pub struct CapabilityLaunchBinding {
     pub dispatch_id: String,
     pub generation: u64,
     pub workload_id: String,
-    pub sdk_lease_id: String,
-    pub sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind,
-    pub sdk_lease_scope: crate::capability_dispatch::QualifiedRef,
+    /// SDK lease identity/scope bindings remain distinct from the OS resource
+    /// lease. This authenticates identity evidence only; kind-specific grants
+    /// are not resolved or delivered by this launch binding.
+    pub sdk_leases: Vec<crate::capability_dispatch::SdkServiceDispatchLease>,
     pub resource_lease_id: String,
     pub resource_fencing_epoch: u64,
 }
 
 impl CapabilityLaunchBinding {
     fn validate(&self) -> Result<(), CapabilityLaunchError> {
+        let mut resources = std::collections::BTreeSet::new();
         if !valid_id(&self.dispatch_id)
             || self.generation == 0
             || WorkloadId::parse(self.workload_id.clone()).is_err()
-            || !valid_id(&self.sdk_lease_id)
-            || self.sdk_lease_scope.validate().is_err()
+            || self.sdk_leases.is_empty()
+            || self.sdk_leases.len() > 256
+            || self.sdk_leases.iter().any(|lease| {
+                !valid_id(&lease.resource_id)
+                    || !valid_id(&lease.lease_id)
+                    || lease.scope.validate().is_err()
+                    || !resources.insert(&lease.resource_id)
+            })
             || !valid_id(&self.resource_lease_id)
             || self.resource_fencing_epoch == 0
         {
@@ -418,12 +426,26 @@ mod tests {
             dispatch_id: "dispatch-a".into(),
             generation,
             workload_id: "workload-a".into(),
-            sdk_lease_id: "sdk-lease-a".into(),
-            sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
-            sdk_lease_scope: crate::capability_dispatch::QualifiedRef {
-                mesh: "mesh-a".into(),
-                id: "session-a".into(),
-            },
+            sdk_leases: vec![
+                crate::capability_dispatch::SdkServiceDispatchLease {
+                    resource_id: "pty".into(),
+                    lease_id: "sdk-lease-a".into(),
+                    scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+                    scope: crate::capability_dispatch::QualifiedRef {
+                        mesh: "mesh-a".into(),
+                        id: "session-a".into(),
+                    },
+                },
+                crate::capability_dispatch::SdkServiceDispatchLease {
+                    resource_id: "host-keys".into(),
+                    lease_id: "sdk-lease-b".into(),
+                    scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Principal,
+                    scope: crate::capability_dispatch::QualifiedRef {
+                        mesh: "mesh-a".into(),
+                        id: "principal-a".into(),
+                    },
+                },
+            ],
             resource_lease_id: "resource-lease-a".into(),
             resource_fencing_epoch: 10 + generation,
         }
@@ -506,25 +528,29 @@ mod tests {
 
         let replacement_binding = binding(8);
         let replacement = registry.mint(replacement_binding.clone()).unwrap();
-        assert_eq!(replacement_binding.sdk_lease_id, first_binding.sdk_lease_id);
+        assert_eq!(replacement_binding.sdk_leases, first_binding.sdk_leases);
         assert_ne!(
             replacement_binding.resource_fencing_epoch,
             first_binding.resource_fencing_epoch
         );
         assert_ne!(
-            replacement_binding.sdk_lease_id,
+            replacement_binding.sdk_leases[0].lease_id,
             replacement_binding.resource_lease_id
-        );
-        assert_eq!(
-            replacement_binding.sdk_lease_scope_kind,
-            binding(8).sdk_lease_scope_kind
-        );
-        assert_eq!(
-            replacement_binding.sdk_lease_scope,
-            binding(8).sdk_lease_scope
         );
         assert_eq!(registry.pending_handles(), 2);
         drop((first, replacement));
+    }
+
+    #[test]
+    fn launch_binding_requires_one_entry_per_distinct_sdk_resource() {
+        let mut registry =
+            CapabilityLaunchRegistry::new("/run/ozmad/capability.sock".into()).unwrap();
+        let mut duplicate = binding(1);
+        duplicate.sdk_leases[1].resource_id = duplicate.sdk_leases[0].resource_id.clone();
+        assert!(matches!(
+            registry.mint(duplicate),
+            Err(CapabilityLaunchError::InvalidBinding)
+        ));
     }
 
     #[test]

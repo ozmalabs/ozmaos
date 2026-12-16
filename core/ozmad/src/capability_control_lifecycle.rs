@@ -537,11 +537,12 @@ mod authorization_boundary_tests {
                 principal: qualified("principal-a"),
                 instance: qualified("instance-a"),
                 session: qualified("session-a"),
-                sdk_lease: SdkServiceDispatchLease {
+                sdk_leases: vec![SdkServiceDispatchLease {
+                    resource_id: "pty".into(),
                     lease_id: "sdk-lease-a".into(),
                     scope_kind: SdkLeaseScopeKind::Session,
                     scope: qualified("session-a"),
-                },
+                }],
             },
             workload: MeshWorkloadSubmit {
                 selected_node_id: "node-a".into(),

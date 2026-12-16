@@ -1721,6 +1721,7 @@ mod tests {
         };
         let lease = &fixture["identity"]["serviceDispatchLease"];
         SdkServiceDispatchLease {
+            resource_id: "pty".into(),
             lease_id: lease["leaseId"].as_str().unwrap().to_owned(),
             scope_kind: match lease["scopeKind"].as_str().unwrap() {
                 "principal" => SdkLeaseScopeKind::Principal,
@@ -1746,9 +1747,7 @@ mod tests {
             workload_id,
             desired_revision,
             generation,
-            sdk_lease_id: sdk_lease.lease_id.clone(),
-            sdk_lease_scope_kind: sdk_lease.scope_kind,
-            sdk_lease_scope: sdk_lease.scope.clone(),
+            sdk_leases: vec![sdk_lease.clone()],
             ozma_resource_lease_id: resource_lease_id,
             ozma_resource_fencing_epoch: resource_fencing_epoch,
             outcome: crate::capability_dispatch::ReadinessOutcome::Ready,
@@ -2417,9 +2416,7 @@ mod tests {
         expected_dispatch_id: String,
         expected_generation: u64,
         expected_workload_id: String,
-        expected_sdk_lease_id: String,
-        expected_sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind,
-        expected_sdk_lease_scope: crate::capability_dispatch::QualifiedRef,
+        expected_sdk_leases: Vec<crate::capability_dispatch::SdkServiceDispatchLease>,
         expected_resource_lease_id: String,
         expected_resource_fencing_epoch: u64,
     }
@@ -2434,9 +2431,7 @@ mod tests {
                 && binding.dispatch_id == self.expected_dispatch_id
                 && binding.generation == self.expected_generation
                 && binding.workload_id == self.expected_workload_id
-                && binding.sdk_lease_id == self.expected_sdk_lease_id
-                && binding.sdk_lease_scope_kind == self.expected_sdk_lease_scope_kind
-                && binding.sdk_lease_scope == self.expected_sdk_lease_scope
+                && binding.sdk_leases == self.expected_sdk_leases
                 && binding.resource_lease_id == self.expected_resource_lease_id
                 && binding.resource_fencing_epoch == self.expected_resource_fencing_epoch
         }
@@ -2562,14 +2557,7 @@ mod tests {
         let welcome = read_p2_worker_frame(&mut stream);
         assert_eq!(welcome["accepted"], true);
         let mut evidence = serde_json::to_value(evidence).unwrap();
-        for key in [
-            "dispatch_id",
-            "workload_id",
-            "generation",
-            "sdk_lease_id",
-            "sdk_lease_scope_kind",
-            "sdk_lease_scope",
-        ] {
+        for key in ["dispatch_id", "workload_id", "generation", "sdk_leases"] {
             evidence[key] = welcome["binding"][key].clone();
         }
         evidence["ozma_resource_lease_id"] = welcome["binding"]["resource_lease_id"].clone();
@@ -2715,7 +2703,8 @@ mod tests {
                             fixture["identity"]["session"].clone(),
                         )
                         .unwrap(),
-                        sdk_lease: SdkServiceDispatchLease {
+                        sdk_leases: vec![SdkServiceDispatchLease {
+                            resource_id: "pty".into(),
                             lease_id: fixture["identity"]["serviceDispatchLease"]["leaseId"]
                                 .as_str()
                                 .unwrap()
@@ -2734,7 +2723,7 @@ mod tests {
                                 fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
                             )
                             .unwrap(),
-                        },
+                        }],
                     },
                     workload: workload_submit("node-local"),
                 },
@@ -2777,9 +2766,7 @@ mod tests {
         let worker_policy_dispatch = dispatch_id.clone();
         let worker_policy_generation = generation;
         let worker_policy_workload = workload_id.as_str().to_owned();
-        let worker_policy_sdk_lease = readiness.sdk_lease_id.clone();
-        let worker_policy_sdk_scope_kind = readiness.sdk_lease_scope_kind;
-        let worker_policy_sdk_scope = readiness.sdk_lease_scope.clone();
+        let worker_policy_sdk_leases = readiness.sdk_leases.clone();
         let worker_policy_resource_lease = readiness.ozma_resource_lease_id.clone();
         let worker_policy_resource_epoch = readiness.ozma_resource_fencing_epoch;
         let worker_server = std::thread::spawn(move || {
@@ -2791,9 +2778,7 @@ mod tests {
                     expected_dispatch_id: worker_policy_dispatch.clone(),
                     expected_generation: worker_policy_generation,
                     expected_workload_id: worker_policy_workload.clone(),
-                    expected_sdk_lease_id: worker_policy_sdk_lease.clone(),
-                    expected_sdk_lease_scope_kind: worker_policy_sdk_scope_kind,
-                    expected_sdk_lease_scope: worker_policy_sdk_scope.clone(),
+                    expected_sdk_leases: worker_policy_sdk_leases.clone(),
                     expected_resource_lease_id: worker_policy_resource_lease.clone(),
                     expected_resource_fencing_epoch: worker_policy_resource_epoch,
                 }),
@@ -3113,9 +3098,7 @@ mod tests {
             workload_id: workload_id.as_str().to_owned(),
             desired_revision: 1,
             generation,
-            sdk_lease_id: sdk_lease.lease_id.clone(),
-            sdk_lease_scope_kind: sdk_lease.scope_kind,
-            sdk_lease_scope: sdk_lease.scope.clone(),
+            sdk_leases: vec![sdk_lease.clone()],
             ozma_resource_lease_id: "pending-resource-lease".into(),
             ozma_resource_fencing_epoch: 1,
             outcome: ReadinessOutcome::Ready,
@@ -3215,14 +3198,15 @@ mod tests {
                             fixture["identity"]["session"].clone(),
                         )
                         .unwrap(),
-                        sdk_lease: SdkServiceDispatchLease {
+                        sdk_leases: vec![SdkServiceDispatchLease {
+                            resource_id: sdk_lease.resource_id.clone(),
                             lease_id: sdk_lease.lease_id.clone(),
                             scope_kind: SdkLeaseScopeKind::Session,
                             scope: serde_json::from_value::<QualifiedRef>(
                                 fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
                             )
                             .unwrap(),
-                        },
+                        }],
                     },
                     workload: MeshWorkloadSubmit {
                         selected_node_id: "node-local".into(),
@@ -3577,6 +3561,7 @@ mod tests {
         };
         let submit = workload_submit("node-local");
         let sdk_lease = SdkServiceDispatchLease {
+            resource_id: "pty".into(),
             lease_id: "sdk-lease-1".into(),
             scope_kind: SdkLeaseScopeKind::Session,
             scope: QualifiedRef {
@@ -3601,7 +3586,7 @@ mod tests {
                 mesh: "mesh-a".into(),
                 id: "session-1".into(),
             },
-            sdk_lease: sdk_lease.clone(),
+            sdk_leases: vec![sdk_lease.clone()],
         };
         let prepared = control
             .prepare(
@@ -3780,14 +3765,15 @@ mod tests {
                             mesh: "mesh-a".into(),
                             id: "session-1".into(),
                         },
-                        sdk_lease: SdkServiceDispatchLease {
+                        sdk_leases: vec![SdkServiceDispatchLease {
+                            resource_id: "pty".into(),
                             lease_id: "sdk-lease-revoke".into(),
                             scope_kind: SdkLeaseScopeKind::Session,
                             scope: QualifiedRef {
                                 mesh: "mesh-a".into(),
                                 id: "session-1".into(),
                             },
-                        },
+                        }],
                     },
                     workload: workload_submit("node-local"),
                 },
@@ -3932,14 +3918,15 @@ mod tests {
                             mesh: "mesh-a".into(),
                             id: "session-1".into(),
                         },
-                        sdk_lease: SdkServiceDispatchLease {
+                        sdk_leases: vec![SdkServiceDispatchLease {
+                            resource_id: "pty".into(),
                             lease_id: "sdk-lease-uncertain".into(),
                             scope_kind: SdkLeaseScopeKind::Session,
                             scope: QualifiedRef {
                                 mesh: "mesh-a".into(),
                                 id: "session-1".into(),
                             },
-                        },
+                        }],
                     },
                     workload: workload_submit("node-local"),
                 },

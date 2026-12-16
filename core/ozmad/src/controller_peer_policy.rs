@@ -263,7 +263,7 @@ mod tests {
             id: "session-1".into(),
         };
         CapabilityDispatchRecord {
-            schema_version: 3,
+            schema_version: 4,
             controller_id: controller_id.into(),
             dispatch_id: "dispatch-1".into(),
             manifest_digest: "a".repeat(64),
@@ -277,11 +277,12 @@ mod tests {
                 id: "instance-1".into(),
             },
             session: session.clone(),
-            sdk_lease: SdkServiceDispatchLease {
+            sdk_leases: vec![SdkServiceDispatchLease {
+                resource_id: "pty".into(),
                 lease_id: "sdk-lease-1".into(),
                 scope_kind: SdkLeaseScopeKind::Session,
                 scope: session,
-            },
+            }],
             ozma_workload_id: "mesh-workload-1".into(),
             ozma_resource_lease_id: "resource-lease-1".into(),
             ozma_resource_fencing_epoch: 1,

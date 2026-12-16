@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 2;
+pub const CAPABILITY_WORKER_HANDSHAKE_VERSION: u16 = 3;
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 4096;
 const MAX_READINESS_FRAME_BYTES: usize = 4096;
 
@@ -361,9 +361,7 @@ pub fn receive_bound_readiness_with<T>(
     if evidence.dispatch_id != expected_binding.dispatch_id
         || evidence.generation != expected_binding.generation
         || evidence.workload_id != expected_binding.workload_id
-        || evidence.sdk_lease_id != expected_binding.sdk_lease_id
-        || evidence.sdk_lease_scope_kind != expected_binding.sdk_lease_scope_kind
-        || evidence.sdk_lease_scope != expected_binding.sdk_lease_scope
+        || evidence.sdk_leases != expected_binding.sdk_leases
         || evidence.ozma_resource_lease_id != expected_binding.resource_lease_id
         || evidence.ozma_resource_fencing_epoch != expected_binding.resource_fencing_epoch
         || expected_desired_revision == 0
@@ -490,12 +488,26 @@ mod tests {
             dispatch_id: "dispatch-worker".into(),
             generation: 5,
             workload_id: "workload-worker".into(),
-            sdk_lease_id: "sdk-worker".into(),
-            sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
-            sdk_lease_scope: crate::capability_dispatch::QualifiedRef {
-                mesh: "mesh-worker".into(),
-                id: "session-worker".into(),
-            },
+            sdk_leases: vec![
+                crate::capability_dispatch::SdkServiceDispatchLease {
+                    resource_id: "pty".into(),
+                    lease_id: "sdk-worker".into(),
+                    scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+                    scope: crate::capability_dispatch::QualifiedRef {
+                        mesh: "mesh-worker".into(),
+                        id: "session-worker".into(),
+                    },
+                },
+                crate::capability_dispatch::SdkServiceDispatchLease {
+                    resource_id: "host-keys".into(),
+                    lease_id: "sdk-worker-2".into(),
+                    scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Principal,
+                    scope: crate::capability_dispatch::QualifiedRef {
+                        mesh: "mesh-worker".into(),
+                        id: "principal-worker".into(),
+                    },
+                },
+            ],
             resource_lease_id: "resource-worker".into(),
             resource_fencing_epoch: 17,
         };
@@ -567,12 +579,26 @@ mod tests {
             dispatch_id: "dispatch-worker".into(),
             generation: 5,
             workload_id: "workload-worker".into(),
-            sdk_lease_id: "sdk-worker".into(),
-            sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
-            sdk_lease_scope: crate::capability_dispatch::QualifiedRef {
-                mesh: "mesh-worker".into(),
-                id: "session-worker".into(),
-            },
+            sdk_leases: vec![
+                crate::capability_dispatch::SdkServiceDispatchLease {
+                    resource_id: "pty".into(),
+                    lease_id: "sdk-worker".into(),
+                    scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+                    scope: crate::capability_dispatch::QualifiedRef {
+                        mesh: "mesh-worker".into(),
+                        id: "session-worker".into(),
+                    },
+                },
+                crate::capability_dispatch::SdkServiceDispatchLease {
+                    resource_id: "host-keys".into(),
+                    lease_id: "sdk-worker-2".into(),
+                    scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Principal,
+                    scope: crate::capability_dispatch::QualifiedRef {
+                        mesh: "mesh-worker".into(),
+                        id: "principal-worker".into(),
+                    },
+                },
+            ],
             resource_lease_id: "resource-worker".into(),
             resource_fencing_epoch: 17,
         };
@@ -606,9 +632,7 @@ mod tests {
             workload_id: binding.workload_id.clone(),
             desired_revision: 9,
             generation: binding.generation,
-            sdk_lease_id: binding.sdk_lease_id.clone(),
-            sdk_lease_scope_kind: binding.sdk_lease_scope_kind,
-            sdk_lease_scope: binding.sdk_lease_scope.clone(),
+            sdk_leases: binding.sdk_leases.clone(),
             ozma_resource_lease_id: binding.resource_lease_id.clone(),
             ozma_resource_fencing_epoch: binding.resource_fencing_epoch,
             outcome: crate::capability_dispatch::ReadinessOutcome::Ready,
@@ -632,7 +656,7 @@ mod tests {
         );
 
         wrong.desired_revision = 9;
-        wrong.sdk_lease_scope.id = "other-session".into();
+        wrong.sdk_leases[0].scope.id = "other-session".into();
         write_json_frame(&mut client, &wrong);
         assert_eq!(
             receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9,)
@@ -641,7 +665,27 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
 
-        wrong.sdk_lease_scope = binding.sdk_lease_scope.clone();
+        wrong.sdk_leases = binding.sdk_leases.clone();
+        wrong.sdk_leases.pop();
+        write_json_frame(&mut client, &wrong);
+        assert_eq!(
+            receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9,)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        wrong.sdk_leases = binding.sdk_leases.clone();
+        wrong.sdk_leases[1].scope.mesh = "mesh-other".into();
+        write_json_frame(&mut client, &wrong);
+        assert_eq!(
+            receive_bound_readiness(&mut server, Duration::from_secs(1), &registry, &session, 9,)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        wrong.sdk_leases = binding.sdk_leases.clone();
         write_json_frame(&mut client, &wrong);
         let callback_registry = Arc::clone(&registry);
         let (peer, evidence, persisted) = receive_bound_readiness_with(
