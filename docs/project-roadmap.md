@@ -6989,3 +6989,24 @@ ownership transfer, the
 QEMU-gated. Authenticated worker adoption across a real Supervisor restart is
 still open. No
 backward-compatible reader was added for these unpublished records.
+
+### O1 production trust-input composition (2026-12-17)
+
+`broker_runtime` now tries to load a strict root-owned O1 authority config at
+`/etc/ozma/o1-runtime.json`. Its single undeployed shape contains `format: 1`,
+qualified `issuer` and `authorization_provider` references, and the absolute
+path to the root-owned controller peer policy. The runtime resolves dispatches
+from `o1-dispatches.json`, verifies `ozc1_` grants using the root-owned
+`o1-control-grants.json` and pre-provisioned O1-only
+`o1-control-token-keys.json`, and journals terminal endpoint responses in
+`o1-endpoint-receipts.json`. If any input is absent or invalid, the owner loop
+uses deny-all authorization. There is no old-shape reader or fallback.
+
+Even with trusted inputs loaded, the installed production endpoint has no
+lifecycle effect handler: it records and denies the authorized operation until
+trusted workload admission, ozmad backend launch/restart/adoption, and the
+single-owner receipt/reconciliation path are composed. This work does not
+provide grant issuance or a provider-grant effect gate. The `O1RuntimeConfig`
+strict-shape selector passed locally. Kiro's joined controller adapter P2 is
+still blocked on this no-effect backend composition and trusted membership and
+admission context; no P2 closure or qualification is claimed.

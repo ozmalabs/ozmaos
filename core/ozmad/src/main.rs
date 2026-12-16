@@ -2148,6 +2148,7 @@ fn run_supervisor() -> io::Result<()> {
                     generation: listener_generation,
                     desired_workloads,
                     workload_backend: workload_backend_name,
+                    state_dir: PathBuf::from(&state_dir_for_listener),
                     owner_uid: unsafe { libc::geteuid() },
                     sessions: app_sessions,
                     settings_instance_continuity,

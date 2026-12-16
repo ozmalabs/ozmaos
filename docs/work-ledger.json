@@ -3413,6 +3413,24 @@
         "Hosted run 49734238928 on main commit 1076c9806961f7304d72704782c76fbae83d31d7 passed all 17 workflow jobs, including Core/QEMU, local conformance, the complete signed-app StatusRead matrix and aggregator, Windows/macOS SDK tests, and native Windows SCM lifecycle. Independently validated SCM artifact report SHA-256 ca0506d9db62aecf092854f77598fb370f2850d56f642ff37f65dfd5195319f0 records Windows Server 2025 Datacenter build 26100, 40 cases, 60 stages, failure=null, cleanup=passed, qualification=none. This is development evidence for that revision; 2C.5-2C.7 and the full provider/edition matrix remain open.",
         "Post-merge main run 49830398515 includes native SCM Dashboard session evidence. Its workload_get_observation reports source=scm_test_host_owned_observed_only, client_selected_process_fields=false, and matching workload_id=dashboard-self; this confirms the observed-only GET path through the signed session but does not add workload control or hard enforcement."
       ]
+    },
+    {
+      "id": "o1-production-trust-input-composition",
+      "stage": 3,
+      "owner": "ozmad-runtime",
+      "status": "in_progress",
+      "evidence": "local-unit-tested",
+      "prerequisites": [],
+      "evidence_paths": [
+        "core/ozmad/src/o1_runtime_authority.rs",
+        "core/ozmad/src/broker_runtime.rs",
+        "core/ozmad/src/main.rs",
+        "docs/project-roadmap.md"
+      ],
+      "limitations": [
+        "Production startup now loads strict root-owned issuer/provider references, peer policy, dispatch store, O1 token keyring/grant registry, and endpoint receipt journal as one optional authority package. Missing or invalid inputs install deny-all. Even with trusted inputs loaded, the lifecycle handler intentionally records and denies requests until trusted admission context and the ozmad backend lifecycle/adoption composition are connected. Grant issuance, provider-grant effect enforcement, and joined controller P2 remain open.",
+        "Focused selectors passed: `cargo test -p ozmad --lib o1_runtime_authority::tests::config_contract_is_strict_and_undeployed_shape_is_single_version -- --nocapture` (1/1) and `cargo test -p ozmad --lib broker_listener::tests::forwarded_o1_endpoint_uses_runtime_owner_and_deny_all_authority -- --nocapture` (1/1); `cargo check -p ozmad --bin ozmad`, `cargo fmt --check`, and `git diff --check` passed. These validate strict parsing, the existing deny-all queue path and production compilation only; no production authority files or lifecycle effects were exercised."
+      ]
     }
   ]
 }
