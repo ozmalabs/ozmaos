@@ -954,7 +954,7 @@ mod tests {
                 peer,
                 CapabilityControlRequest {
                     context: crate::capability_control_protocol::CapabilityControlContext {
-                        provider_grant: format!("pg1_{}", "A".repeat(43)),
+                        provider_grant: crate::capability_control_protocol::ProviderGrantContext::test_context(),
                     },
                     schema_version:
                         crate::capability_control_protocol::CAPABILITY_CONTROL_SCHEMA_VERSION,

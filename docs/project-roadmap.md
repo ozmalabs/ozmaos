@@ -5600,12 +5600,16 @@ artifact, backend, and requirements; observed live/failed/lost owners block
 the transition. Two focused tests prove no apply during prepare, one apply on
 the Running transition, and fail-closed behavior with a live owner.
 
-O1 request schema is now version 2 and carries the opaque provider token at
-`context.provider_grant`, while still rejecting claims, leases, and readiness
-assertions. Debug output redacts the token and drop zeroizes it. Receipt input
-binds a SHA-256 token digest, so the durable receipt journal does not persist
-the bearer token. The control suite passes (27 tests); the schema test checks
-invalid grant shape, redaction, and token omission from receipt identity bytes.
+O1 request schema is now version 2 and carries the A4 version-1
+`context.provider_grant` object: unique qualified provider selectors and
+opaque bearer tokens. A provider must select its exact `{mesh,id}` entry;
+selectors convey no authority. The envelope rejects malformed tokens,
+duplicate provider identities, and unsupported grant versions. Debug output
+redacts tokens and drop zeroizes them. Receipt input binds qualified provider
+identities plus domain-separated SHA-256 token digests, so the durable receipt
+journal does not persist bearer tokens. The control suite passes (28 tests); focused tests
+cover redaction, receipt token omission, provider selection, duplicate
+providers, and version rejection.
 Verification also passes `cargo check -p ozmad --features qemu-smoke` and the
 synthetic P2 lifecycle fixture (1 test). This prepares a backend-neutral
 Prepare/Start seam but does not implement production O1 claims resolution,

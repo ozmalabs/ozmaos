@@ -2,11 +2,12 @@
 //!
 //! This profile deliberately does not add operations to `contracts/broker`
 //! protocol v1. It defines independent framing and an accepted-stream serving
-//! path with injectable O1 authorizer/handler traits. The request carries only
-//! the opaque provider-minted grant token; claims and dispatch authority must
+//! path with injectable O1 authorizer/handler traits. Provider grant selectors
+//! and opaque tokens cross the boundary; claims and dispatch authority must
 //! be resolved from trusted state.
 
 use crate::broker::{self, BrokerFault, PeerCredentials, StrictJson};
+use crate::capability_dispatch::QualifiedRef;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io;
@@ -36,27 +37,111 @@ pub enum CapabilityControlOperation {
     Revoke,
 }
 
-/// Candidate A4 context fields accepted by O1. The grant is an opaque bearer
-/// token minted by the provider; claims are resolved internally and are never
-/// accepted from this envelope.
+/// A4 provider grant context. Provider identities select tokens and do not
+/// convey authority; tokens remain opaque and claims are resolved internally.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityControlContext {
-    pub provider_grant: String,
+    pub provider_grant: ProviderGrantContext,
 }
 
 impl std::fmt::Debug for CapabilityControlContext {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CapabilityControlContext")
-            .field("provider_grant", &"[REDACTED]")
+            .field("provider_grant", &self.provider_grant)
             .finish()
     }
 }
 
-impl Drop for CapabilityControlContext {
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderGrantContext {
+    pub version: u16,
+    pub grants: Vec<ProviderGrantEntry>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderGrantEntry {
+    pub provider: QualifiedRef,
+    pub token: String,
+}
+
+impl std::fmt::Debug for ProviderGrantContext {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProviderGrantContext")
+            .field("version", &self.version)
+            .field("grants", &self.grants)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ProviderGrantEntry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProviderGrantEntry")
+            .field("provider", &self.provider)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for ProviderGrantEntry {
     fn drop(&mut self) {
-        self.provider_grant.zeroize();
+        self.token.zeroize();
+    }
+}
+
+impl ProviderGrantContext {
+    pub fn validate(&self) -> Result<(), BrokerFault> {
+        use std::collections::BTreeSet;
+        if self.version != 1 || self.grants.is_empty() || self.grants.len() > 64 {
+            return Err(BrokerFault::InvalidRequest);
+        }
+        let mut providers = BTreeSet::new();
+        for grant in &self.grants {
+            grant
+                .provider
+                .validate()
+                .map_err(|_| BrokerFault::InvalidRequest)?;
+            if !valid_provider_grant(&grant.token)
+                || !providers.insert((&grant.provider.mesh, &grant.provider.id))
+            {
+                return Err(BrokerFault::InvalidRequest);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve exactly one opaque token for the provider identified by trusted
+    /// local configuration. A selector never authenticates that provider.
+    pub fn token_for_provider(&self, provider: &QualifiedRef) -> Result<&str, BrokerFault> {
+        self.validate()?;
+        let mut matches = self
+            .grants
+            .iter()
+            .filter(|grant| &grant.provider == provider);
+        let token = matches.next().ok_or(BrokerFault::Denied)?;
+        if matches.next().is_some() {
+            return Err(BrokerFault::Denied);
+        }
+        Ok(&token.token)
+    }
+
+    #[cfg(any(test, feature = "qemu-smoke"))]
+    pub(crate) fn test_context() -> Self {
+        Self {
+            version: 1,
+            grants: vec![ProviderGrantEntry {
+                provider: QualifiedRef {
+                    mesh: "test-mesh".into(),
+                    id: "test-provider".into(),
+                },
+                token: format!("pg1_{}", "A".repeat(43)),
+            }],
+        }
     }
 }
 
@@ -92,7 +177,7 @@ impl CapabilityControlRequest {
                 .request_id
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-            || !valid_provider_grant(&self.context.provider_grant)
+            || self.context.provider_grant.validate().is_err()
             || self.payload.dispatch_id.is_empty()
             || self.payload.dispatch_id.len() > MAX_REQUEST_ID_BYTES
             || !self
@@ -114,28 +199,48 @@ impl CapabilityControlRequest {
     /// placing its bearer grant token in a durable receipt journal.
     pub fn receipt_identity_bytes(&self) -> Result<Vec<u8>, BrokerFault> {
         #[derive(Serialize)]
-        struct ReceiptContext {
-            provider_grant_sha256: String,
+        struct ReceiptContext<'a> {
+            version: u16,
+            provider_grant: Vec<ReceiptProviderGrant<'a>>,
+        }
+        #[derive(Serialize)]
+        struct ReceiptProviderGrant<'a> {
+            provider: &'a QualifiedRef,
+            token_sha256: String,
         }
         #[derive(Serialize)]
         struct ReceiptRequest<'a> {
             schema_version: u16,
             request_id: &'a str,
             operation: CapabilityControlOperation,
-            context: ReceiptContext,
+            context: ReceiptContext<'a>,
             payload: &'a CapabilityDispatchTarget,
         }
-        let token_hash = Sha256::digest(self.context.provider_grant.as_bytes());
-        let provider_grant_sha256 = token_hash
+        let context = &self.context.provider_grant;
+        let provider_grant = context
+            .grants
             .iter()
-            .map(|byte| format!("{byte:02x}"))
+            .map(|grant| ReceiptProviderGrant {
+                provider: &grant.provider,
+                token_sha256: {
+                    let mut hasher = Sha256::new();
+                    hasher.update(b"OZMA-O1-RECEIPT-PROVIDER-GRANT\0v1\0");
+                    hasher.update(grant.token.as_bytes());
+                    hasher
+                        .finalize()
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect()
+                },
+            })
             .collect();
         serde_json::to_vec(&ReceiptRequest {
             schema_version: self.schema_version,
             request_id: &self.request_id,
             operation: self.operation,
             context: ReceiptContext {
-                provider_grant_sha256,
+                version: context.version,
+                provider_grant,
             },
             payload: &self.payload,
         })
@@ -487,7 +592,8 @@ mod tests {
     fn request(dispatch_id: &str) -> CapabilityControlRequest {
         CapabilityControlRequest {
             context: crate::capability_control_protocol::CapabilityControlContext {
-                provider_grant: format!("pg1_{}", "A".repeat(43)),
+                provider_grant:
+                    crate::capability_control_protocol::ProviderGrantContext::test_context(),
             },
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: "o1.start.1".into(),
@@ -550,7 +656,8 @@ mod tests {
     fn request_with_id(request_id: &str) -> CapabilityControlRequest {
         CapabilityControlRequest {
             context: crate::capability_control_protocol::CapabilityControlContext {
-                provider_grant: format!("pg1_{}", "A".repeat(43)),
+                provider_grant:
+                    crate::capability_control_protocol::ProviderGrantContext::test_context(),
             },
             request_id: request_id.into(),
             ..request("dispatch-1")
@@ -699,7 +806,8 @@ mod tests {
             .contains(&"A".repeat(43)));
 
         let mut invalid_grant = request("d1");
-        invalid_grant.context.provider_grant = "signed-claims-are-not-a-grant".into();
+        invalid_grant.context.provider_grant.grants[0].token =
+            "signed-claims-are-not-a-grant".into();
         assert_eq!(invalid_grant.validate(), Err(BrokerFault::InvalidRequest));
 
         let mut wrong_version = request("d1");
@@ -715,7 +823,8 @@ mod tests {
 
         let capabilities = CapabilityControlRequest {
             context: crate::capability_control_protocol::CapabilityControlContext {
-                provider_grant: format!("pg1_{}", "A".repeat(43)),
+                provider_grant:
+                    crate::capability_control_protocol::ProviderGrantContext::test_context(),
             },
             operation: CapabilityControlOperation::Capabilities,
             ..request("d1")
@@ -730,20 +839,57 @@ mod tests {
     fn strict_payload_rejects_nested_duplicate_keys_and_unknown_envelope_fields() {
         let grant = format!("pg1_{}", "A".repeat(43));
         let duplicate = format!(
-            r#"{{"schema_version":2,"request_id":"r1","operation":"start","context":{{"provider_grant":"{grant}"}},"payload":{{"dispatch_id":"d1","dispatch_id":"d2"}}}}"#
+            r#"{{"schema_version":2,"request_id":"r1","operation":"start","context":{{"provider_grant":{{"version":1,"grants":[{{"provider":{{"mesh":"test-mesh","id":"test-provider"}},"token":"{grant}"}}]}}}},"payload":{{"dispatch_id":"d1","dispatch_id":"d2"}}}}"#
         );
         assert!(serde_json::from_str::<CapabilityControlRequest>(&duplicate).is_err());
 
         let unknown = format!(
-            r#"{{"schema_version":2,"request_id":"r1","operation":"start","context":{{"provider_grant":"{grant}","controller":"claimed"}},"payload":{{"dispatch_id":"d1"}}}}"#
+            r#"{{"schema_version":2,"request_id":"r1","operation":"start","context":{{"provider_grant":{{"version":1,"grants":[{{"provider":{{"mesh":"test-mesh","id":"test-provider"}},"token":"{grant}"}}]}},"controller":"claimed"}},"payload":{{"dispatch_id":"d1"}}}}"#
         );
         assert!(serde_json::from_str::<CapabilityControlRequest>(&unknown).is_err());
 
         let claimed_readiness = format!(
-            r#"{{"schema_version":2,"request_id":"r1","operation":"readiness","context":{{"provider_grant":"pg1_{}"}},"payload":{{"dispatch_id":"d1"}}}}"#,
+            r#"{{"schema_version":2,"request_id":"r1","operation":"readiness","context":{{"provider_grant":{{"version":1,"grants":[{{"provider":{{"mesh":"test-mesh","id":"test-provider"}},"token":"pg1_{}"}}]}}}},"payload":{{"dispatch_id":"d1"}}}}"#,
             "A".repeat(43)
         );
         assert!(serde_json::from_str::<CapabilityControlRequest>(&claimed_readiness).is_err());
+    }
+
+    #[test]
+    fn provider_grants_are_qualified_unique_and_selected_by_provider_identity() {
+        let context = ProviderGrantContext::test_context();
+        let provider = QualifiedRef {
+            mesh: "test-mesh".into(),
+            id: "test-provider".into(),
+        };
+        assert_eq!(
+            context.token_for_provider(&provider).unwrap(),
+            format!("pg1_{}", "A".repeat(43))
+        );
+        assert_eq!(
+            context.token_for_provider(&QualifiedRef {
+                mesh: "other-mesh".into(),
+                id: "test-provider".into(),
+            }),
+            Err(BrokerFault::Denied)
+        );
+
+        let mut duplicate_provider = ProviderGrantContext::test_context();
+        duplicate_provider.grants.push(ProviderGrantEntry {
+            provider,
+            token: format!("pg1_{}", "B".repeat(43)),
+        });
+        assert_eq!(
+            duplicate_provider.validate(),
+            Err(BrokerFault::InvalidRequest)
+        );
+
+        let mut unsupported_version = ProviderGrantContext::test_context();
+        unsupported_version.version = 2;
+        assert_eq!(
+            unsupported_version.validate(),
+            Err(BrokerFault::InvalidRequest)
+        );
     }
 
     #[test]

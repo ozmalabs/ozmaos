@@ -818,7 +818,8 @@ fn invoke_o1_transport_with_prepare<B: LocalLeaseBackend>(
 ) -> io::Result<O1TransportOutcome> {
     let request = CapabilityControlRequest {
         context: crate::capability_control_protocol::CapabilityControlContext {
-            provider_grant: format!("pg1_{}", "A".repeat(43)),
+            provider_grant: crate::capability_control_protocol::ProviderGrantContext::test_context(
+            ),
         },
         schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
         request_id: request_id.to_owned(),
@@ -978,7 +979,8 @@ mod tests {
     ) -> CapabilityControlRequest {
         CapabilityControlRequest {
             context: crate::capability_control_protocol::CapabilityControlContext {
-                provider_grant: format!("pg1_{}", "A".repeat(43)),
+                provider_grant:
+                    crate::capability_control_protocol::ProviderGrantContext::test_context(),
             },
             schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
             request_id: request_id.into(),
@@ -1433,7 +1435,8 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
     let pending_id = "p2-qemu-o1-pending";
     let pending_request = CapabilityControlRequest {
         context: crate::capability_control_protocol::CapabilityControlContext {
-            provider_grant: format!("pg1_{}", "A".repeat(43)),
+            provider_grant: crate::capability_control_protocol::ProviderGrantContext::test_context(
+            ),
         },
         schema_version: CAPABILITY_CONTROL_SCHEMA_VERSION,
         request_id: pending_id.into(),
