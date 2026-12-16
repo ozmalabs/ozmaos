@@ -5401,6 +5401,21 @@ the hosted artifact. The Windows GNU test binary compiles without warnings;
 the diagnostic change still needs a native Windows rerun before attributing
 the cause or accepting the SCM gate.
 
+### Hosted SCM diagnostic rerun (2026-12-16)
+
+Run `49681352228` on `0100883` passed native SCM lifecycle execution and
+strict report validation on Windows Server 2025. The retained report
+`/tmp/ozmaos-run-496813-diagnostics/ozmaos-windows-service-scm.json` has
+SHA-256 `f765394da6a9232180201f9a30cb59dc4ed1cdc1bd3b69a86c6a9e4a8999f7cb`,
+schema 2, 40 cases, 60 stages, failure=null, cleanup=passed, and
+qualification=none. The previously failing `file_entry_cursor_authorization`
+case passed with successful signed grant revocation and restoration; the
+file-entry capacity and service-stop workload-drain cases also passed. The
+stop timeout did not reproduce, so the added last-status/trace/event
+diagnostics were not needed to explain this rerun. This is native development
+evidence only; full 2C remains open for the wider provider, concurrency,
+retention, other Windows editions, and physical durability matrix.
+
 ### SDK A4 candidate conformance correction (2026-12-16)
 
 SDK Core draft conformance runs `49678863384` and `49680125323` failed only
