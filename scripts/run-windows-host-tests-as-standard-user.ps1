@@ -244,10 +244,15 @@ $env:TEMP = $profileTemp
 $env:TMP = $profileTemp
 Write-Output "Test profile: $profileRoot"
 Write-Output "Test temp directory: $profileTemp"
+Write-Output 'Profile path ACL diagnostic:'
+& icacls.exe $profileRoot
+& icacls.exe (Split-Path -Parent $profileRoot)
+& icacls.exe $profileTemp
 $env:OZMAOS_WINDOWS_TEST_LAUNCH_ROOT = $LaunchRoot
 $env:OZMAOS_WINDOWS_TEST_UNSAFE_LAUNCH_ROOT = $UnsafeLaunchRoot
 $env:OZMAOS_WINDOWS_TEST_REPARSE_LAUNCH_ROOT = $ReparseLaunchRoot
 $env:OZMAOS_WINDOWS_REQUIRE_SECURITY_FIXTURES = '1'
+$env:OZMAOS_WINDOWS_ACL_DIAGNOSTICS = '1'
 $env:OZMAOS_WINDOWS_TEST_PING_IMAGE = Join-Path $LaunchRoot 'ping.exe'
 Write-Output "OZMAOS_WINDOWS_TEST_LAUNCH_ROOT=$LaunchRoot"
 Write-Output "OZMAOS_WINDOWS_TEST_UNSAFE_LAUNCH_ROOT=$UnsafeLaunchRoot"

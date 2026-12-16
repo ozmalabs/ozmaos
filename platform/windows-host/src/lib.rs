@@ -177,6 +177,13 @@ const WRITE_ACCESS_MASK: u32 = 0x4000_0000
     | 0x0004_0000
     | 0x0008_0000;
 
+#[cfg(test)]
+fn log_settings_acl_rejection(detail: impl std::fmt::Display) {
+    if std::env::var_os("OZMAOS_WINDOWS_ACL_DIAGNOSTICS").is_some() {
+        eprintln!("settings ACL rejection detail: {detail}");
+    }
+}
+
 fn is_non_destructive_child_create(write_mask: u32, is_directory: bool) -> bool {
     is_directory && write_mask == FILE_ADD_SUBDIRECTORY
 }
@@ -1226,7 +1233,14 @@ fn pin_sqlite_database_path_inner(
             .share_mode(sharing)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(&directory)
-            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+            .map_err(|_error| {
+                #[cfg(test)]
+                log_settings_acl_rejection(format!(
+                    "pin component open path={} error={_error:?}",
+                    directory.display()
+                ));
+                PrivateSettingsBackendError::Denied
+            })?;
         let metadata = handle
             .metadata()
             .map_err(|_| PrivateSettingsBackendError::Denied)?;
@@ -1244,7 +1258,14 @@ fn pin_sqlite_database_path_inner(
             .map_err(|_| PrivateSettingsBackendError::Denied)?;
         // The no-delete-sharing handle keeps this path bound to its object
         // while Windows reads the owner's security descriptor by name.
-        validate_windows_object_security(&directory, &service_sid, true)?;
+        if let Err(error) = validate_windows_object_security(&directory, &service_sid, true) {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "pin component security path={} error={error:?}",
+                directory.display()
+            ));
+            return Err(error);
+        }
         pinned_paths.push((directory, handle, true));
     }
 
@@ -1283,10 +1304,24 @@ fn pin_sqlite_database_path_inner(
                         .map_err(|_| PrivateSettingsBackendError::Denied)?;
                     (handle, true)
                 }
-                Err(_) => return Err(PrivateSettingsBackendError::Denied),
+                Err(_error) => {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "pin leaf create path={} error={_error:?}",
+                        leaf.display()
+                    ));
+                    return Err(PrivateSettingsBackendError::Denied);
+                }
             }
         }
-        Err(_) => return Err(PrivateSettingsBackendError::Denied),
+        Err(_error) => {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "pin leaf open path={} error={_error:?}",
+                leaf.display()
+            ));
+            return Err(PrivateSettingsBackendError::Denied);
+        }
     };
     if existed == preflight.leaf_missing {
         // The leaf appeared after an absent preflight, or disappeared after a
@@ -1315,7 +1350,14 @@ fn pin_sqlite_database_path_inner(
         .map_err(|_| PrivateSettingsBackendError::Denied)?;
     // The no-delete-sharing leaf handle keeps the path stable during this
     // query; identity is checked again before the SQLite open.
-    validate_windows_object_security(&leaf, &service_sid, false)?;
+    if let Err(error) = validate_windows_object_security(&leaf, &service_sid, false) {
+        #[cfg(test)]
+        log_settings_acl_rejection(format!(
+            "pin leaf security path={} error={error:?}",
+            leaf.display()
+        ));
+        return Err(error);
+    }
     pinned_paths.push((leaf, leaf_handle, false));
 
     // Check that every path name still resolves to the object pinned by its
@@ -1334,10 +1376,20 @@ fn pin_sqlite_database_path_inner(
         if !*is_directory {
             options.write(true);
         }
-        let current = options
-            .open(object_path)
-            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        let current = options.open(object_path).map_err(|_error| {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "pin final reopen path={} error={_error:?}",
+                object_path.display()
+            ));
+            PrivateSettingsBackendError::Denied
+        })?;
         if !same_windows_file_object(handle, &current) {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "pin final identity mismatch path={}",
+                object_path.display()
+            ));
             return Err(PrivateSettingsBackendError::Denied);
         }
     }
@@ -1438,7 +1490,14 @@ fn snapshot_settings_database_path_inner(
                 leaf_missing = true;
                 break;
             }
-            Err(_) => return Err(PrivateSettingsBackendError::Denied),
+            Err(_error) => {
+                #[cfg(test)]
+                log_settings_acl_rejection(format!(
+                    "snapshot open path={} error={_error:?}",
+                    candidate.display()
+                ));
+                return Err(PrivateSettingsBackendError::Denied);
+            }
         };
         let metadata = handle
             .metadata()
@@ -1454,7 +1513,14 @@ fn snapshot_settings_database_path_inner(
         {
             return Err(PrivateSettingsBackendError::Denied);
         }
-        validate_windows_object_security(&candidate, &service_sid, !is_leaf)?;
+        if let Err(error) = validate_windows_object_security(&candidate, &service_sid, !is_leaf) {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "snapshot security path={} error={error:?}",
+                candidate.display()
+            ));
+            return Err(error);
+        }
         let mut current_options = OpenOptions::new();
         current_options.read(true).share_mode(sharing).custom_flags(
             FILE_FLAG_OPEN_REPARSE_POINT
@@ -1464,9 +1530,14 @@ fn snapshot_settings_database_path_inner(
                     FILE_FLAG_BACKUP_SEMANTICS
                 },
         );
-        let current = current_options
-            .open(&candidate)
-            .map_err(|_| PrivateSettingsBackendError::Denied)?;
+        let current = current_options.open(&candidate).map_err(|_error| {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!(
+                "snapshot reopen path={} error={_error:?}",
+                candidate.display()
+            ));
+            PrivateSettingsBackendError::Denied
+        })?;
         if !same_windows_file_object(&handle, &current) {
             return Err(PrivateSettingsBackendError::Denied);
         }
@@ -1494,7 +1565,14 @@ fn snapshot_settings_database_path_inner(
                 sidecars.push(None);
                 continue;
             }
-            Err(_) => return Err(PrivateSettingsBackendError::Denied),
+            Err(_error) => {
+                #[cfg(test)]
+                log_settings_acl_rejection(format!(
+                    "snapshot sidecar open path={} error={_error:?}",
+                    sidecar_path.display()
+                ));
+                return Err(PrivateSettingsBackendError::Denied);
+            }
         };
         let metadata = handle
             .metadata()
@@ -1551,17 +1629,18 @@ fn pin_sqlite_database_sidecars_with(
     should_fail: impl Fn(usize) -> bool,
 ) -> Result<Vec<File>, PrivateSettingsBackendError> {
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     if expected.len() != 2 {
         return Err(PrivateSettingsBackendError::Denied);
     }
     // Retain whether each handle belongs to a sidecar created by this exact
-    // acquisition. If a later acquisition step fails, rollback may delete
-    // only those objects through their open handles; never unlink a sidecar by
-    // name, since an existing WAL can contain committed data needed at reopen.
-    let mut handles: Vec<(File, bool)> = Vec::with_capacity(2);
+    // acquisition. On rollback, close the no-delete-share identity handles,
+    // reopen only created paths with DELETE access, compare stable file IDs,
+    // and mark matching handles for deletion. Existing WAL files are never
+    // deleted because they may contain committed data needed at reopen.
+    let mut handles: Vec<(File, bool, PathBuf)> = Vec::with_capacity(2);
     let acquired = (|| {
         for (index, suffix) in ["-wal", "-shm"].iter().enumerate() {
             if should_fail(handles.len()) {
@@ -1585,27 +1664,45 @@ fn pin_sqlite_database_sidecars_with(
                 {
                     (handle, false)
                 }
-                (Some(_), _) => return Err(PrivateSettingsBackendError::Denied),
+                (Some(_), _result) => {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "pin sidecar existing path={} result={_result:?}",
+                        sidecar_path.display()
+                    ));
+                    return Err(PrivateSettingsBackendError::Denied);
+                }
                 (None, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
-                    use windows_sys::Win32::Storage::FileSystem::{
-                        DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-                    };
+                    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
                     let create = OpenOptions::new()
                         .read(true)
                         .write(true)
                         .create_new(true)
                         .share_mode(sharing)
-                        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
                         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                         .open(&sidecar_path);
                     match create {
                         Ok(handle) => (handle, true),
-                        Err(_) => return Err(PrivateSettingsBackendError::Denied),
+                        Err(_error) => {
+                            #[cfg(test)]
+                            log_settings_acl_rejection(format!(
+                                "pin sidecar create path={} error={_error:?}",
+                                sidecar_path.display()
+                            ));
+                            return Err(PrivateSettingsBackendError::Denied);
+                        }
                     }
                 }
-                (None, _) => return Err(PrivateSettingsBackendError::Denied),
+                (None, _result) => {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "pin sidecar open path={} result={_result:?}",
+                        sidecar_path.display()
+                    ));
+                    return Err(PrivateSettingsBackendError::Denied);
+                }
             };
-            handles.push((handle, created));
+            handles.push((handle, created, sidecar_path.clone()));
             let handle = &handles.last().expect("sidecar handle just inserted").0;
             let metadata = handle
                 .metadata()
@@ -1618,8 +1715,32 @@ fn pin_sqlite_database_sidecars_with(
             {
                 return Err(PrivateSettingsBackendError::CorruptState);
             }
-            validate_settings_database_path(&sidecar_path, false)?;
-            let current = open().map_err(|_| PrivateSettingsBackendError::Denied)?;
+            if let Err(error) = validate_settings_database_path(&sidecar_path, false) {
+                #[cfg(test)]
+                log_settings_acl_rejection(format!(
+                    "pin sidecar security path={} error={error:?}",
+                    sidecar_path.display()
+                ));
+                return Err(error);
+            }
+            // The retained pin handle has only read/write access and omits
+            // FILE_SHARE_DELETE, so SQLite and this same-object observer can
+            // open it while replacement remains blocked. Rollback obtains
+            // DELETE only after dropping the pin handles.
+            let current = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(sharing | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(&sidecar_path)
+                .map_err(|_error| {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "pin sidecar reopen path={} error={_error:?}",
+                        sidecar_path.display()
+                    ));
+                    PrivateSettingsBackendError::Denied
+                })?;
             if !same_windows_file_object(&handle, &current) {
                 return Err(PrivateSettingsBackendError::Denied);
             }
@@ -1628,11 +1749,19 @@ fn pin_sqlite_database_sidecars_with(
         Ok(())
     })();
     if let Err(error) = acquired {
+        // Drop every no-delete-share identity pin before reopening a created
+        // sidecar with DELETE access. The parent directories remain pinned and
+        // their validated ACL prevents untrusted replacement during rollback.
+        let created = handles
+            .iter()
+            .filter(|(_, was_created, _)| *was_created)
+            .map(|(handle, _, path)| (path.clone(), windows_file_identity(handle)))
+            .collect::<Vec<_>>();
+        drop(handles);
         let mut rollback_complete = true;
-        for (handle, created) in &handles {
-            if *created {
-                rollback_complete &= delete_opened_sqlite_sidecar(handle);
-            }
+        for (path, identity) in created {
+            rollback_complete &= identity
+                .is_some_and(|identity| delete_created_sqlite_sidecar_if_same(&path, identity));
         }
         return Err(if rollback_complete {
             error
@@ -1640,12 +1769,11 @@ fn pin_sqlite_database_sidecars_with(
             PrivateSettingsBackendError::CorruptState
         });
     }
-    Ok(handles.into_iter().map(|(handle, _)| handle).collect())
+    Ok(handles.into_iter().map(|(handle, _, _)| handle).collect())
 }
 
-/// Mark a newly-created SQLite sidecar for deletion by its handle. The handle
-/// identity is the authority for rollback; pathname deletion would race with
-/// replacement and could discard an unrelated committed WAL.
+/// Mark a SQLite sidecar for deletion through its open handle after identity
+/// has been checked against the creating acquisition's recorded file ID.
 fn delete_opened_sqlite_sidecar(handle: &File) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{
         FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
@@ -1662,20 +1790,47 @@ fn delete_opened_sqlite_sidecar(handle: &File) -> bool {
 }
 
 fn same_windows_file_object(left: &File, right: &File) -> bool {
+    windows_file_identity(left)
+        .is_some_and(|left_identity| windows_file_identity(right) == Some(left_identity))
+}
+
+fn windows_file_identity(file: &File) -> Option<(u32, u32, u32)> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
-    let mut left_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
-    let mut right_info = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
-    if unsafe { GetFileInformationByHandle(left.as_raw_handle() as HANDLE, &mut left_info) } == 0
-        || unsafe { GetFileInformationByHandle(right.as_raw_handle() as HANDLE, &mut right_info) }
-            == 0
+    let mut information = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) } == 0
     {
-        return false;
+        return None;
     }
-    left_info.dwVolumeSerialNumber == right_info.dwVolumeSerialNumber
-        && left_info.nFileIndexHigh == right_info.nFileIndexHigh
-        && left_info.nFileIndexLow == right_info.nFileIndexLow
+    Some((
+        information.dwVolumeSerialNumber,
+        information.nFileIndexHigh,
+        information.nFileIndexLow,
+    ))
+}
+
+/// Reopen and delete only the same file object recorded when this acquisition
+/// created it. The read/write pin handle is closed before this helper so the
+/// delete handle does not violate the pin handle's no-delete share mode.
+fn delete_created_sqlite_sidecar_if_same(path: &Path, expected_identity: (u32, u32, u32)) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let handle = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(handle) => handle,
+        Err(_) => return false,
+    };
+    windows_file_identity(&handle) == Some(expected_identity)
+        && delete_opened_sqlite_sidecar(&handle)
 }
 
 /// Validate every path component through a share-delete handle, query its
@@ -1719,7 +1874,16 @@ fn validate_settings_database_path(
         {
             return Err(PrivateSettingsBackendError::Denied);
         }
-        validate_windows_object_security(candidate, &service_sid, metadata.is_dir())?;
+        if let Err(error) =
+            validate_windows_object_security(candidate, &service_sid, metadata.is_dir())
+        {
+            eprintln!(
+                "settings-path diagnostic: ACL rejected candidate={} directory={} error={error:?}",
+                candidate.display(),
+                metadata.is_dir()
+            );
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -1740,6 +1904,16 @@ fn validate_windows_object_security(
             !metadata.is_file()
         }
     {
+        #[cfg(test)]
+        log_settings_acl_rejection(format!(
+            "metadata mismatch path={} symlink={} reparse={:#x} directory_expected={} is_dir={} is_file={}",
+            path.display(),
+            metadata.file_type().is_symlink(),
+            metadata.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+            is_directory,
+            metadata.is_dir(),
+            metadata.is_file()
+        ));
         return Err(PrivateSettingsBackendError::Denied);
     }
     let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -1761,9 +1935,29 @@ fn validate_windows_object_security(
     };
     let _descriptor = SecurityDescriptorAllocation(descriptor);
     if status != 0 || descriptor.is_null() || owner.is_null() || dacl.is_null() {
+        #[cfg(test)]
+        log_settings_acl_rejection(format!(
+            "GetNamedSecurityInfo path={} status={} descriptor_null={} owner_null={} dacl_null={}",
+            path.display(),
+            status,
+            descriptor.is_null(),
+            owner.is_null(),
+            dacl.is_null()
+        ));
         return Err(PrivateSettingsBackendError::Denied);
     }
-    validate_settings_security_descriptor(owner, dacl, descriptor, service_sid, is_directory)
+    let result =
+        validate_settings_security_descriptor(owner, dacl, descriptor, service_sid, is_directory);
+    #[cfg(test)]
+    if result.is_err() {
+        log_settings_acl_rejection(format!(
+            "descriptor rejected path={} owner={:02x?} service={:02x?}",
+            path.display(),
+            copy_security_sid(owner).ok(),
+            service_sid
+        ));
+    }
+    result
 }
 
 fn validate_settings_security_descriptor(
@@ -1777,10 +1971,16 @@ fn validate_settings_security_descriptor(
         || unsafe { IsValidSid(owner) } == 0
         || unsafe { IsValidAcl(dacl) } == 0
     {
+        #[cfg(test)]
+        log_settings_acl_rejection("invalid descriptor, owner SID, or DACL".to_owned());
         return Err(PrivateSettingsBackendError::Denied);
     }
     let owner_sid = copy_security_sid(owner)?;
     if !trusted_settings_owner(&owner_sid, service_sid) {
+        #[cfg(test)]
+        log_settings_acl_rejection(format!(
+            "untrusted owner owner={owner_sid:02x?} service={service_sid:02x?}"
+        ));
         return Err(PrivateSettingsBackendError::Denied);
     }
 
@@ -1799,11 +1999,18 @@ fn validate_settings_security_descriptor(
     } == 0
         || information.AceCount > MAX_ACL_ACE_COUNT
     {
+        #[cfg(test)]
+        log_settings_acl_rejection(format!(
+            "invalid ACL information count={} max={MAX_ACL_ACE_COUNT}",
+            information.AceCount
+        ));
         return Err(PrivateSettingsBackendError::Denied);
     }
     for index in 0..information.AceCount {
         let mut raw_ace = null_mut();
         if unsafe { GetAce(dacl, index, &mut raw_ace) } == 0 || raw_ace.is_null() {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!("GetAce failed index={index}"));
             return Err(PrivateSettingsBackendError::Denied);
         }
         let header = unsafe { &*raw_ace.cast::<windows_sys::Win32::Security::ACE_HEADER>() };
@@ -1818,6 +2025,10 @@ fn validate_settings_security_descriptor(
                 let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
                 let ace_size = usize::from(header.AceSize);
                 if ace_size < sid_offset + 8 {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "short allowed ACE index={index} size={ace_size} sid_offset={sid_offset}"
+                    ));
                     return Err(PrivateSettingsBackendError::Denied);
                 }
                 let ace = unsafe { &*raw_ace.cast::<ACCESS_ALLOWED_ACE>() };
@@ -1838,10 +2049,19 @@ fn validate_settings_security_descriptor(
                     .checked_add(sid_subauthority_count.saturating_mul(size_of::<u32>()))
                     .ok_or(PrivateSettingsBackendError::Denied)?;
                 if sid_size > ace_size - sid_offset || unsafe { IsValidSid(sid) } == 0 {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "invalid SID in ACE index={index} sid_size={sid_size} ace_size={ace_size}"
+                    ));
                     return Err(PrivateSettingsBackendError::Denied);
                 }
                 let sid = copy_security_sid(sid)?;
                 if !trusted_settings_owner(&sid, service_sid) && sid != owner_sid {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "untrusted write ACE index={index} mask={:#010x} sid={sid:02x?} owner={owner_sid:02x?} service={service_sid:02x?}",
+                        ace.Mask
+                    ));
                     return Err(PrivateSettingsBackendError::Denied);
                 }
             }
@@ -1849,7 +2069,14 @@ fn validate_settings_security_descriptor(
             // this validator does not interpret; reject them conservatively.
             // Deny, audit, and mandatory-label ACEs cannot grant write access.
             1 | 2 | 3 | 6 | 7 | 8 | 10 | 12 | 13 | 14 | 15 | 16 | 17 => {}
-            _ => return Err(PrivateSettingsBackendError::Denied),
+            _ => {
+                #[cfg(test)]
+                log_settings_acl_rejection(format!(
+                    "unknown ACE type={} index={index}",
+                    header.AceType
+                ));
+                return Err(PrivateSettingsBackendError::Denied);
+            }
         }
     }
     Ok(())
@@ -2872,6 +3099,7 @@ mod sqlite_private_settings_tests {
     use std::thread;
 
     static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
+    static ACL_DIAGNOSTIC_PRINTED: AtomicBool = AtomicBool::new(false);
 
     fn test_fixture_directory(prefix: &str) -> PathBuf {
         let test_root = std::env::var_os("USERPROFILE")
@@ -2976,6 +3204,15 @@ mod sqlite_private_settings_tests {
             let path = test_fixture_directory(".ozmaos-private-settings-dir-test");
             fs::create_dir(&path).expect("create private settings fixture directory");
             secure_test_directory(&path);
+            if std::env::var_os("OZMAOS_WINDOWS_ACL_DIAGNOSTICS").is_some()
+                && !ACL_DIAGNOSTIC_PRINTED.swap(true, Ordering::AcqRel)
+            {
+                eprintln!(
+                    "fixture ACL diagnostic path={}\n{}",
+                    path.display(),
+                    settings_object_acl_diagnostic(&path)
+                );
+            }
             Self(path)
         }
 
@@ -10437,8 +10674,22 @@ mod sqlite_private_settings_tests {
             moved.push(".moved");
             PathBuf::from(moved)
         };
-        for sidecar in &sidecars {
+        for (index, sidecar) in sidecars.iter().enumerate() {
             assert!(sidecar.is_file());
+            let pinned = &lease._sidecar_handles[index];
+            let observer = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .share_mode(
+                    windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                        | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE
+                        | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
+                )
+                .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(sidecar)
+                .expect("same-object sidecar observer should be admitted");
+            assert!(same_windows_file_object(pinned, &observer));
+            drop(observer);
             let moved = moved_path(sidecar);
             assert!(fs::rename(sidecar, &moved).is_err());
             assert!(!moved.exists());
