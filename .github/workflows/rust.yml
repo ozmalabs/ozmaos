@@ -421,7 +421,7 @@ jobs:
           OZMA_QEMU_BOOT_SECONDS: '60'
           OZMA_BOOTCOUNT_OUT: ${{ runner.temp }}/ozmaos-qemu-bootcount-trial
           OZMA_BOOTCOUNT_PQC_OUT: ${{ runner.temp }}/ozmaos-qemu-bootcount-trial-pqc
-          OZMA_BOOTCOUNT_GENERATION_ALGORITHM: ed25519-v1
+          OZMA_BOOTCOUNT_GENERATION_ALGORITHM: ml-dsa-65-v1
           OZMA_OVMF_CODE: /usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd
           OZMA_OVMF_VARS: /usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd
           OZMA_SECUREBOOT_TEST_KEY: /usr/share/ovmf/PkKek-1-snakeoil.key

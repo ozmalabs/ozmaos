@@ -358,8 +358,11 @@ fn counted_entry(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generation::GenerationIntent;
-    use crate::update_transaction::{TrialOutcomeAttestation, TrialOutcomeDecision};
+    use crate::generation::{GenerationEnvelope, PqcGenerationIntent};
+    use crate::update_transaction::{
+        TrialOutcomeAttestation, TrialOutcomeDecision, TrialOutcomeTrustKey, UpdateTrust,
+    };
+    use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
     use ed25519_dalek::SigningKey;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
@@ -393,10 +396,10 @@ mod tests {
             "recovery-r",
             &key,
         );
-        let transaction = UpdateTransaction::initialize(
+        let transaction = UpdateTransaction::initialize_with_trust(
             root.join("update-journal.json"),
             unsafe { libc::geteuid() },
-            key.verifying_key().to_bytes(),
+            trust(&key),
             active,
             recovery,
         )
@@ -410,20 +413,38 @@ mod tests {
         boot_entry: &str,
         id: &str,
         key: &SigningKey,
-    ) -> GenerationIntent {
+    ) -> GenerationEnvelope {
         let path = root.join("EFI/Ozma/slots").join(file);
         let bytes = format!("signed UKI fixture {id}").into_bytes();
         fs::write(&path, &bytes).unwrap();
         fs::write(root.join("EFI/Linux").join(boot_entry), &bytes).unwrap();
-        let mut intent = GenerationIntent {
-            version: 1,
+        let mut intent = PqcGenerationIntent {
+            version: 2,
+            signature_algorithm: "ml-dsa-65-v1".into(),
+            signer_key_id: String::new(),
             generation_id: id.into(),
             artifact_path: path.display().to_string(),
             artifact_sha256: format!("{:x}", Sha256::digest(&bytes)),
             signature_hex: String::new(),
         };
-        intent.sign_with_key(key).unwrap();
         intent
+            .sign_with_seed(key.verifying_key().as_bytes())
+            .unwrap();
+        intent.into()
+    }
+
+    fn trust(key: &SigningKey) -> UpdateTrust {
+        let generation =
+            PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, key.verifying_key().as_bytes()).unwrap();
+        let mut outcome_seed = *key.verifying_key().as_bytes();
+        outcome_seed[0] ^= 0xa5;
+        let outcome = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &outcome_seed).unwrap();
+        UpdateTrust::with_outcome_signer(
+            crate::generation::GenerationTrustKey::MlDsa65(
+                generation.public_key().as_ref().to_vec(),
+            ),
+            TrialOutcomeTrustKey::MlDsa65(outcome.public_key().as_ref().to_vec()),
+        )
     }
 
     #[test]
@@ -444,10 +465,10 @@ mod tests {
 
         transaction.rollback_trial(true).unwrap();
         drop(transaction);
-        let recovered = UpdateTransaction::open(
+        let recovered = UpdateTransaction::open_with_trust(
             root.join("update-journal.json"),
             unsafe { libc::geteuid() },
-            key.verifying_key().to_bytes(),
+            trust(&key),
         )
         .unwrap();
         assert_eq!(
@@ -515,9 +536,9 @@ mod tests {
         let counted = root.join("EFI/Linux/ozma-b+1-0.efi");
         fs::rename(&counted, root.join("EFI/Linux/ozma-b+0-1.efi")).unwrap();
         let mut outcome = TrialOutcomeAttestation {
-            version: 1,
-            signature_algorithm: None,
-            signer_key_id: None,
+            version: 2,
+            signature_algorithm: Some("ml-dsa-65-v1".into()),
+            signer_key_id: Some(String::new()),
             based_on_revision: transaction.revision(),
             generation_id: "trial-b".into(),
             artifact_sha256: trial_digest,
@@ -525,17 +546,19 @@ mod tests {
             decision: TrialOutcomeDecision::HealthApproved,
             signature_hex: String::new(),
         };
-        outcome.sign_with_key(&key).unwrap();
+        let mut outcome_seed = *key.verifying_key().as_bytes();
+        outcome_seed[0] ^= 0xa5;
+        outcome.sign_with_ml_dsa_seed(&outcome_seed).unwrap();
         transaction.apply_trial_outcome(outcome).unwrap();
         assert_eq!(transaction.active_generation(), "trial-b");
         assert!(transaction.trial_generation().is_none());
         assert!(stable_path.exists());
 
         drop(transaction);
-        let recovered = UpdateTransaction::open(
+        let recovered = UpdateTransaction::open_with_trust(
             root.join("update-journal.json"),
             unsafe { libc::geteuid() },
-            key.verifying_key().to_bytes(),
+            trust(&key),
         )
         .unwrap();
         assert_eq!(recovered.active_generation(), "trial-b");

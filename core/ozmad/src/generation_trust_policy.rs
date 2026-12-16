@@ -6,7 +6,6 @@
 //! publishing or selecting a generation.
 
 use crate::generation::{GenerationTrustKey, PqcGenerationIntent, ML_DSA_65_PUBLIC_KEY_BYTES};
-use ed25519_dalek::VerifyingKey;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
@@ -19,14 +18,12 @@ const MAX_POLICY_BYTES: u64 = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerationAlgorithm {
-    Ed25519V1,
     MlDsa65V1,
 }
 
 impl GenerationAlgorithm {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Ed25519V1 => "ed25519-v1",
             Self::MlDsa65V1 => "ml-dsa-65-v1",
         }
     }
@@ -98,16 +95,6 @@ impl CoreGenerationTrustPolicy {
         }
 
         let (algorithm, trust_key) = match config.algorithm.as_str() {
-            "ed25519-v1" => {
-                let bytes: [u8; 32] = key
-                    .try_into()
-                    .map_err(|_| invalid("Ed25519 key length is invalid"))?;
-                VerifyingKey::from_bytes(&bytes).map_err(invalid)?;
-                (
-                    GenerationAlgorithm::Ed25519V1,
-                    GenerationTrustKey::Ed25519(bytes),
-                )
-            }
             "ml-dsa-65-v1" => {
                 if key.len() != ML_DSA_65_PUBLIC_KEY_BYTES {
                     return Err(invalid("ML-DSA-65 key length is invalid"));
@@ -169,7 +156,7 @@ fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
 
-/// Canonical key ID syntax used by trust policy files for either profile.
+/// Canonical key ID syntax used by Core-generation trust policy files.
 pub fn generation_key_id(public_key: &[u8]) -> String {
     format!("core-gen-{:x}", Sha256::digest(public_key))
 }
@@ -220,17 +207,13 @@ mod tests {
     }
 
     #[test]
-    fn root_policy_binds_profile_to_validated_key_and_key_id() {
+    fn root_policy_rejects_legacy_ed25519_profile() {
         let owner = unsafe { libc::geteuid() };
         let dir = private_dir();
         let key = SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes();
         let key_id = generation_key_id(&key);
         let path = write_config(&dir, "ed25519-v1", &key_id, &hex(&key));
-        let policy = CoreGenerationTrustPolicy::load(&path, owner).unwrap();
-        assert_eq!(policy.algorithm(), GenerationAlgorithm::Ed25519V1);
-        assert_eq!(policy.algorithm().as_str(), "ed25519-v1");
-        assert_eq!(policy.key_id(), key_id);
-        assert!(matches!(policy.trust_key(), GenerationTrustKey::Ed25519(_)));
+        assert!(CoreGenerationTrustPolicy::load(&path, owner).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -245,11 +228,11 @@ mod tests {
         assert!(CoreGenerationTrustPolicy::load(&unknown, owner).is_err());
         fs::remove_file(&unknown).unwrap();
 
-        let mismatched = write_config(&dir, "ed25519-v1", "core-gen-wrong", &hex(&key));
+        let mismatched = write_config(&dir, "ml-dsa-65-v1", "core-gen-wrong", &hex(&key));
         assert!(CoreGenerationTrustPolicy::load(&mismatched, owner).is_err());
         fs::remove_file(&mismatched).unwrap();
 
-        let unsafe_mode = write_config(&dir, "ed25519-v1", &key_id, &hex(&key));
+        let unsafe_mode = write_config(&dir, "ml-dsa-65-v1", &key_id, &hex(&key));
         fs::set_permissions(&unsafe_mode, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(CoreGenerationTrustPolicy::load(&unsafe_mode, owner).is_err());
         fs::remove_dir_all(dir).unwrap();

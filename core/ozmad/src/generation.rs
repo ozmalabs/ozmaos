@@ -1,7 +1,7 @@
 //! Bounded validation for a staged Core generation intent.
 //!
-//! This module verifies an artifact digest and an Ed25519 signature over a
-//! canonical, domain-separated generation statement using a caller-pinned key.
+//! This module verifies artifact digests and ML-DSA-65 signatures over
+//! canonical, domain-separated generation statements using caller-pinned keys.
 //! Key authorization/rotation, measured boot, actual slot selection, and
 //! trustworthy trial-health appraisal remain platform-verifier/bootloader
 //! responsibilities. The separate update transaction models signed outcome
@@ -10,7 +10,6 @@
 use aws_lc_rs::signature::{
     KeyPair, PqdsaKeyPair, UnparsedPublicKey, ML_DSA_65, ML_DSA_65_SIGNING,
 };
-use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -23,8 +22,8 @@ pub const ML_DSA_65_SIGNATURE_BYTES: usize = 3309;
 pub const ML_DSA_65_PROFILE_ID: &str = "core-generation-v2";
 
 /// Version 2 generation envelope using the sibling Ozma `ml-dsa-65-v1`
-/// signature profile. Version 1 `GenerationIntent` remains readable for the
-/// explicitly legacy Ed25519 path.
+/// signature profile. Runtime descriptors require all algorithm and signer
+/// fields; v1 data is retained only as raw rejection-test evidence.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PqcGenerationIntent {
@@ -37,8 +36,7 @@ pub struct PqcGenerationIntent {
     pub signature_hex: String,
 }
 
-/// Persisted generation envelope accepted by the A/B journal. Legacy JSON
-/// omits the optional v2 fields and therefore keeps its existing wire shape.
+/// Persisted, ML-DSA-tagged generation envelope accepted by the A/B journal.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenerationEnvelope {
@@ -47,25 +45,20 @@ pub struct GenerationEnvelope {
     pub artifact_path: String,
     pub artifact_sha256: String,
     pub signature_hex: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signature_algorithm: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub signer_key_id: Option<String>,
+    pub signature_algorithm: String,
+    pub signer_key_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum GenerationTrustKey {
-    Ed25519([u8; 32]),
     MlDsa65(Vec<u8>),
 }
 
 impl GenerationTrustKey {
     pub fn verify(&self, envelope: &GenerationEnvelope) -> Result<ValidationReport, IntentError> {
-        match (self, envelope.signature_algorithm.as_deref()) {
-            (Self::Ed25519(key), None) if envelope.signer_key_id.is_none() => {
-                envelope.as_legacy().verify_with_pinned_key(key)
-            }
-            (Self::MlDsa65(key), Some("ml-dsa-65-v1")) => {
+        match self {
+            Self::MlDsa65(key) if envelope.signature_algorithm == "ml-dsa-65-v1" => {
                 envelope.as_pqc().verify_with_pinned_key(key)
             }
             _ => Err(IntentError::InvalidSignature),
@@ -74,39 +67,15 @@ impl GenerationTrustKey {
 }
 
 impl GenerationEnvelope {
-    fn as_legacy(&self) -> GenerationIntent {
-        GenerationIntent {
-            version: self.version,
-            generation_id: self.generation_id.clone(),
-            artifact_path: self.artifact_path.clone(),
-            artifact_sha256: self.artifact_sha256.clone(),
-            signature_hex: self.signature_hex.clone(),
-        }
-    }
-
     fn as_pqc(&self) -> PqcGenerationIntent {
         PqcGenerationIntent {
             version: self.version,
-            signature_algorithm: self.signature_algorithm.clone().unwrap_or_default(),
-            signer_key_id: self.signer_key_id.clone().unwrap_or_default(),
+            signature_algorithm: self.signature_algorithm.clone(),
+            signer_key_id: self.signer_key_id.clone(),
             generation_id: self.generation_id.clone(),
             artifact_path: self.artifact_path.clone(),
             artifact_sha256: self.artifact_sha256.clone(),
             signature_hex: self.signature_hex.clone(),
-        }
-    }
-}
-
-impl From<GenerationIntent> for GenerationEnvelope {
-    fn from(value: GenerationIntent) -> Self {
-        Self {
-            version: value.version,
-            generation_id: value.generation_id,
-            artifact_path: value.artifact_path,
-            artifact_sha256: value.artifact_sha256,
-            signature_hex: value.signature_hex,
-            signature_algorithm: None,
-            signer_key_id: None,
         }
     }
 }
@@ -119,20 +88,10 @@ impl From<PqcGenerationIntent> for GenerationEnvelope {
             artifact_path: value.artifact_path,
             artifact_sha256: value.artifact_sha256,
             signature_hex: value.signature_hex,
-            signature_algorithm: Some(value.signature_algorithm),
-            signer_key_id: Some(value.signer_key_id),
+            signature_algorithm: value.signature_algorithm,
+            signer_key_id: value.signer_key_id,
         }
     }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct GenerationIntent {
-    pub version: u32,
-    pub generation_id: String,
-    pub artifact_path: String,
-    pub artifact_sha256: String,
-    pub signature_hex: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,132 +135,6 @@ impl std::error::Error for IntentError {}
 impl From<std::io::Error> for IntentError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
-    }
-}
-
-impl GenerationIntent {
-    /// Produce the canonical domain-separated statement authenticated by the
-    /// descriptor signature. The artifact is bounded and hash-checked first.
-    pub fn signing_message(&self) -> Result<Vec<u8>, IntentError> {
-        let metadata = fs::metadata(&self.artifact_path)?;
-        if metadata.len() > MAX_ARTIFACT_BYTES {
-            return Err(IntentError::ArtifactTooLarge);
-        }
-        let artifact = fs::read(&self.artifact_path)?;
-        if artifact.len() as u64 != metadata.len() {
-            return Err(IntentError::Io(std::io::Error::other(
-                "artifact changed while reading",
-            )));
-        }
-        let digest = format!("{:x}", Sha256::digest(&artifact));
-        if !digest.eq_ignore_ascii_case(&self.artifact_sha256) {
-            return Err(IntentError::DigestMismatch);
-        }
-        if !token(&self.generation_id) {
-            return Err(IntentError::InvalidField("generation_id"));
-        }
-        let mut message = b"OZMAOS-CORE-GENERATION\0v1\0".to_vec();
-        message.extend_from_slice(&self.version.to_be_bytes());
-        message.extend_from_slice(&(self.generation_id.len() as u32).to_be_bytes());
-        message.extend_from_slice(self.generation_id.as_bytes());
-        message.extend_from_slice(&Sha256::digest(&artifact));
-        Ok(message)
-    }
-
-    pub fn sign_with_key(&mut self, key: &ed25519_dalek::SigningKey) -> Result<(), IntentError> {
-        use ed25519_dalek::Signer;
-        let signature = key.sign(&self.signing_message()?);
-        self.signature_hex = signature
-            .to_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        Ok(())
-    }
-
-    pub fn write_to_path(&self, path: impl AsRef<Path>) -> Result<(), IntentError> {
-        let bytes = serde_json::to_vec(self).map_err(|_| IntentError::InvalidDescriptor)?;
-        if bytes.len() > MAX_DESCRIPTOR_BYTES {
-            return Err(IntentError::TooLarge);
-        }
-        fs::write(path, bytes)?;
-        Ok(())
-    }
-
-    pub fn read_from_path(path: impl AsRef<Path>) -> Result<Self, IntentError> {
-        let metadata = fs::metadata(path.as_ref())?;
-        if metadata.len() > MAX_DESCRIPTOR_BYTES as u64 {
-            return Err(IntentError::TooLarge);
-        }
-        let bytes = fs::read(path)?;
-        if bytes.len() > MAX_DESCRIPTOR_BYTES {
-            return Err(IntentError::TooLarge);
-        }
-        serde_json::from_slice(&bytes).map_err(|_| IntentError::InvalidDescriptor)
-    }
-
-    pub fn validate(&self) -> Result<ValidationReport, IntentError> {
-        if self.version != 1 {
-            return Err(IntentError::UnsupportedVersion(self.version));
-        }
-        if !token(&self.generation_id) {
-            return Err(IntentError::InvalidField("generation_id"));
-        }
-        if self.artifact_path.is_empty() || self.artifact_path.len() > 4096 {
-            return Err(IntentError::InvalidField("artifact_path"));
-        }
-        if self.signature_hex.len() != 128
-            || !self.signature_hex.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(IntentError::InvalidSignatureEncoding);
-        }
-        if self.artifact_sha256.len() != 64
-            || !self.artifact_sha256.bytes().all(|b| b.is_ascii_hexdigit())
-        {
-            return Err(IntentError::InvalidField("artifact_sha256"));
-        }
-        let metadata = fs::metadata(&self.artifact_path)?;
-        if metadata.len() > MAX_ARTIFACT_BYTES {
-            return Err(IntentError::ArtifactTooLarge);
-        }
-        let bytes = fs::read(&self.artifact_path)?;
-        if bytes.len() as u64 != metadata.len() {
-            return Err(IntentError::Io(std::io::Error::other(
-                "artifact changed while reading",
-            )));
-        }
-        let actual = format!("{:x}", Sha256::digest(&bytes));
-        if !actual.eq_ignore_ascii_case(&self.artifact_sha256) {
-            return Err(IntentError::DigestMismatch);
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(self.version.to_be_bytes());
-        hasher.update(self.generation_id.as_bytes());
-        hasher.update(actual.as_bytes());
-        hasher.update(self.signature_hex.as_bytes());
-        let digest = format!("{:x}", hasher.finalize());
-        Ok(ValidationReport {
-            valid: true,
-            digest,
-            bytes: metadata.len(),
-        })
-    }
-
-    /// Verify using a public key already authorized by the caller's local
-    /// trust policy. This only authenticates the generation statement; callers
-    /// must still enforce signer policy and boot/update transition rules.
-    pub fn verify_with_pinned_key(
-        &self,
-        public_key: &[u8; 32],
-    ) -> Result<ValidationReport, IntentError> {
-        let report = self.validate()?;
-        let key =
-            VerifyingKey::from_bytes(public_key).map_err(|_| IntentError::InvalidSignature)?;
-        let signature_bytes = decode_hex_64(&self.signature_hex)?;
-        let signature = Signature::from_bytes(&signature_bytes);
-        key.verify_strict(&self.signing_message()?, &signature)
-            .map_err(|_| IntentError::InvalidSignature)?;
-        Ok(report)
     }
 }
 
@@ -430,18 +263,6 @@ fn decode_hex(value: &str) -> Result<Vec<u8>, IntentError> {
         .collect()
 }
 
-fn decode_hex_64(value: &str) -> Result<[u8; 64], IntentError> {
-    if value.len() != 128 {
-        return Err(IntentError::InvalidSignatureEncoding);
-    }
-    let mut out = [0u8; 64];
-    for (i, byte) in out.iter_mut().enumerate() {
-        let pair = &value[i * 2..i * 2 + 2];
-        *byte = u8::from_str_radix(pair, 16).map_err(|_| IntentError::InvalidSignatureEncoding)?;
-    }
-    Ok(out)
-}
-
 fn token(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -453,7 +274,6 @@ fn token(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::SigningKey;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -533,29 +353,15 @@ mod tests {
     }
 
     #[test]
-    fn verifies_digest_and_signature_with_pinned_key() {
-        let artifact = temp_file("artifact", b"fake image bytes");
-        let hash = format!("{:x}", Sha256::digest(b"fake image bytes"));
-        let signing_key = SigningKey::from_bytes(&[7u8; 32]);
-        let mut intent = GenerationIntent {
-            version: 1,
-            generation_id: "trial-1".into(),
-            artifact_path: artifact.display().to_string(),
-            artifact_sha256: hash,
-            signature_hex: String::new(),
-        };
-        intent.sign_with_key(&signing_key).unwrap();
-        let report = intent
-            .verify_with_pinned_key(signing_key.verifying_key().as_bytes())
-            .unwrap();
-        assert!(report.valid);
-        assert_eq!(report.bytes, 16);
-        let wrong_key = SigningKey::from_bytes(&[8u8; 32]);
-        assert!(matches!(
-            intent.verify_with_pinned_key(wrong_key.verifying_key().as_bytes()),
-            Err(IntentError::InvalidSignature)
-        ));
-        fs::remove_file(artifact).unwrap();
+    fn legacy_ed25519_generation_json_is_not_a_runtime_envelope() {
+        let legacy = serde_json::json!({
+            "version": 1,
+            "generation_id": "trial-1",
+            "artifact_path": "legacy.efi",
+            "artifact_sha256": "0".repeat(64),
+            "signature_hex": "0".repeat(128),
+        });
+        assert!(serde_json::from_value::<GenerationEnvelope>(legacy).is_err());
     }
 
     #[test]
@@ -600,20 +406,26 @@ mod tests {
     #[test]
     fn rejects_digest_mismatch_and_unknown_json_fields() {
         let artifact = temp_file("bad-artifact", b"x");
-        let intent = GenerationIntent {
-            version: 1,
+        let seed = [0x28; 32];
+        let public = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &seed).unwrap();
+        let intent = PqcGenerationIntent {
+            version: 2,
+            signature_algorithm: "ml-dsa-65-v1".into(),
+            signer_key_id: PqcGenerationIntent::signer_key_id(public.public_key().as_ref()),
             generation_id: "g1".into(),
             artifact_path: artifact.display().to_string(),
             artifact_sha256: "0".repeat(64),
-            signature_hex: "0".repeat(128),
+            signature_hex: "0".repeat(ML_DSA_65_SIGNATURE_BYTES * 2),
         };
         assert!(matches!(
-            intent.validate(),
+            intent.verify_with_pinned_key(public.public_key().as_ref()),
             Err(IntentError::DigestMismatch)
         ));
-        let path = temp_file("descriptor", br#"{"version":1,"generation_id":"g1","artifact_path":"x","artifact_sha256":"0000000000000000000000000000000000000000000000000000000000000000","signature_hex":"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","boot_now":true}"#);
+        let mut unknown = serde_json::to_value(&intent).unwrap();
+        unknown["boot_now"] = serde_json::json!(true);
+        let path = temp_file("descriptor", &serde_json::to_vec(&unknown).unwrap());
         assert!(matches!(
-            GenerationIntent::read_from_path(&path),
+            PqcGenerationIntent::read_from_path(&path),
             Err(IntentError::InvalidDescriptor)
         ));
         fs::remove_file(artifact).unwrap();

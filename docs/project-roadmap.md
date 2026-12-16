@@ -6350,3 +6350,15 @@ development bootcount runner requires an explicit profile. Its Ed25519 option
 is retained only to reproduce the historical development vector. Neither
 change wires a production boot authority or closes PQC qualification; see
 [`pqc-alignment.md`](pqc-alignment.md) and the `signed-update-metadata` ledger.
+
+### Core-generation and A/B update crypto policy (2026-12-16)
+
+Because OzmaOS is undeployed, the Core-generation and A/B update runtime now
+accepts ML-DSA-65 only. Legacy Ed25519 v1 generation descriptors and trial
+outcomes are rejected by policy loading, journal verification, and slot staging;
+historical vectors and hosted reports remain evidence only. Focused evidence
+covers policy, journal reopen, distinct generation/outcome keys, legacy
+rejection, and ML-DSA staging. The QEMU selector and joined 3B paths select
+only ML-DSA-65. Production provisioning/rotation, rollback floors, durable boot
+metadata publication, platform selection/appraisal, and qualification remain
+open; see [`pqc-alignment.md`](pqc-alignment.md).

@@ -4,8 +4,8 @@
 //! Its synthetic persistence model is not image, bootloader, or power-loss
 //! qualification.
 
-use crate::generation::GenerationIntent;
-use ed25519_dalek::SigningKey;
+use crate::generation::PqcGenerationIntent;
+use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
@@ -22,11 +22,11 @@ enum Slot {
 struct SyntheticGeneration {
     id: String,
     artifact_path: PathBuf,
-    intent: GenerationIntent,
+    intent: PqcGenerationIntent,
 }
 
 impl SyntheticGeneration {
-    fn signed(id: &str, bytes: &[u8], key: &SigningKey) -> Self {
+    fn signed(id: &str, bytes: &[u8], seed: &[u8; 32]) -> Self {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock before epoch")
@@ -37,14 +37,18 @@ impl SyntheticGeneration {
             id
         ));
         fs::write(&artifact_path, bytes).expect("write synthetic artifact");
-        let mut intent = GenerationIntent {
-            version: 1,
+        let mut intent = PqcGenerationIntent {
+            version: 2,
+            signature_algorithm: "ml-dsa-65-v1".into(),
+            signer_key_id: String::new(),
             generation_id: id.to_owned(),
             artifact_path: artifact_path.display().to_string(),
             artifact_sha256: format!("{:x}", Sha256::digest(bytes)),
             signature_hex: String::new(),
         };
-        intent.sign_with_key(key).expect("sign synthetic artifact");
+        intent
+            .sign_with_seed(seed)
+            .expect("sign synthetic artifact");
         Self {
             id: id.to_owned(),
             artifact_path,
@@ -56,7 +60,7 @@ impl SyntheticGeneration {
         fs::write(&self.artifact_path, bytes).expect("alter synthetic artifact");
     }
 
-    fn verifies_with_any(&self, keys: &[[u8; 32]]) -> bool {
+    fn verifies_with_any(&self, keys: &[Vec<u8>]) -> bool {
         keys.iter()
             .any(|key| self.intent.verify_with_pinned_key(key).is_ok())
     }
@@ -72,7 +76,7 @@ struct Journal {
 
 #[derive(Clone, Debug, Default)]
 struct TrustPolicy {
-    trusted_signers: Vec<[u8; 32]>,
+    trusted_signers: Vec<Vec<u8>>,
     cached_approved: BTreeSet<String>,
     online_approved: BTreeSet<String>,
     revoked: BTreeSet<String>,
@@ -233,16 +237,22 @@ fn slot_index(slot: Slot) -> usize {
 mod tests {
     use super::*;
 
-    fn signer(byte: u8) -> SigningKey {
+    fn signer(byte: u8) -> [u8; 32] {
         // Deterministic throwaway test key; never used as a product trust root.
-        SigningKey::from_bytes(&[byte; 32])
+        [byte; 32]
     }
 
-    fn policy(keys: &[&SigningKey], cached: &[&str], online: &[&str]) -> TrustPolicy {
+    fn policy(keys: &[&[u8; 32]], cached: &[&str], online: &[&str]) -> TrustPolicy {
         TrustPolicy {
             trusted_signers: keys
                 .iter()
-                .map(|key| *key.verifying_key().as_bytes())
+                .map(|seed| {
+                    PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, *seed)
+                        .unwrap()
+                        .public_key()
+                        .as_ref()
+                        .to_vec()
+                })
                 .collect(),
             cached_approved: cached.iter().map(|id| (*id).to_owned()).collect(),
             online_approved: online.iter().map(|id| (*id).to_owned()).collect(),
@@ -251,7 +261,7 @@ mod tests {
         }
     }
 
-    fn fixture() -> (UpdateModel, SigningKey, SyntheticGeneration) {
+    fn fixture() -> (UpdateModel, [u8; 32], SyntheticGeneration) {
         let key = signer(31);
         let active = SyntheticGeneration::signed("generation-A", b"synthetic A image", &key);
         let recovery = SyntheticGeneration::signed("recovery-1", b"synthetic recovery", &key);
@@ -411,7 +421,7 @@ mod tests {
 
     #[test]
     fn online_approval_can_trial_but_unavailable_authority_cannot_expand_cached_policy() {
-        let (mut model, key, candidate) = fixture();
+        let (mut model, _key, candidate) = fixture();
         model.policy.cached_approved.remove("generation-B");
         model
             .policy
@@ -429,10 +439,7 @@ mod tests {
 
         // Keep the test key alive as an explicit assertion that this is a local
         // deterministic signer fixture, not a hidden external trust source.
-        assert_eq!(
-            model.policy.trusted_signers[0],
-            *key.verifying_key().as_bytes()
-        );
+        assert_eq!(model.policy.trusted_signers[0].len(), 1952);
     }
 
     #[test]

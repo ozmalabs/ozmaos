@@ -25,7 +25,11 @@ const REQUEST_ID: &str = "trial-r2";
 fn main() {
     let mut args = std::env::args().skip(1);
     let scenario = args.next();
-    let update_algorithm = args.next().unwrap_or_else(|| "ed25519-v1".into());
+    let update_algorithm = args.next().unwrap_or_default();
+    if update_algorithm != "ml-dsa-65-v1" {
+        eprintln!("ozma-3b-joined-app: only explicit ML-DSA-65 update trust is supported");
+        process::exit(1);
+    }
     let result = match scenario.as_deref() {
         Some("active") => run_active_or_fallback(&update_algorithm),
         Some("trial") => run_trial_lost_reply(),
@@ -96,17 +100,6 @@ fn emit_fallback_boot_claim(update_algorithm: &str) -> io::Result<()> {
         .map_err(|_| invalid("Supervisor update outcome report is invalid"))?;
     let outcome = &report.trial_outcome;
     match update_algorithm {
-        "ed25519-v1" => {
-            let update_key = SigningKey::from_bytes(&[0x6b; 32]);
-            if outcome.signature_algorithm.is_some() {
-                return Err(invalid(
-                    "trial outcome algorithm differs from trusted app policy",
-                ));
-            }
-            outcome
-                .verify_with_pinned_key(update_key.verifying_key().as_bytes())
-                .map_err(|_| invalid("Supervisor trial outcome signature is invalid"))?;
-        }
         "ml-dsa-65-v1" => {
             if outcome.signature_algorithm.as_deref() != Some("ml-dsa-65-v1") {
                 return Err(invalid(

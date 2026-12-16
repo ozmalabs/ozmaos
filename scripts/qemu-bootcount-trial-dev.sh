@@ -24,7 +24,7 @@ SYSTEMD_BOOT="${OZMA_SYSTEMD_BOOT:-/tmp/ozmaos-uki-tools/extracted/usr/lib/syste
 PEFILE_PATH="${OZMA_PEFILE_PATH:-/tmp/ozmaos-uki-tools/extracted/usr/lib/python3/dist-packages}"
 
 case "$GENERATION_ALGORITHM" in
-  ed25519-v1|ml-dsa-65-v1) ;;
+  ml-dsa-65-v1) ;;
   *) echo "unsupported OZMA_BOOTCOUNT_GENERATION_ALGORITHM: $GENERATION_ALGORITHM" >&2; exit 2 ;;
 esac
 
@@ -143,18 +143,10 @@ mount -t ext4 /dev/vdb /state || { echo state-disk-mount-failed; exec /bin/ozmad
 chmod 0700 /state
 /bin/settings-smoke $phase || { echo settings-phase-failed=$phase; exec /bin/ozmad; }
 if [ "$phase" = verify ]; then
-  if [ "$GENERATION_ALGORITHM" = "ml-dsa-65-v1" ]; then
-    /bin/update-selector-smoke --ml-dsa-65 reject /state/update-journal.json recovery-after-bootcount-fallback || { echo update-selector-outcome-failed; exec /bin/ozmad; }
-  else
-    /bin/update-selector-smoke reject /state/update-journal.json recovery-after-bootcount-fallback || { echo update-selector-outcome-failed; exec /bin/ozmad; }
-  fi
+  /bin/update-selector-smoke --ml-dsa-65 reject /state/update-journal.json recovery-after-bootcount-fallback || { echo update-selector-outcome-failed; exec /bin/ozmad; }
 fi
 if [ "$phase" = active ] && [ ! -e /state/update-journal.json ]; then
-  if [ "$GENERATION_ALGORITHM" = "ml-dsa-65-v1" ]; then
-    /bin/update-selector-smoke --ml-dsa-65 /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
-  else
-    /bin/update-selector-smoke /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
-  fi
+  /bin/update-selector-smoke --ml-dsa-65 /boot /state/update-journal.json || { echo update-selector-seed-failed; exec /bin/ozmad; }
 fi
 printf '%s\n' "$phase" >> /boot/bootcount-phases.log
 sync
@@ -277,11 +269,7 @@ boot_once() {
 boot_once seed A 'settings-seed=committed revision=1 value=0x05' active
 grep -Fq 'update-selector-trial=selected' "$OUT/seed.qemu.log"
 grep -Fq 'update-selector-oneshot=selected entry=ozma-b*.efi' "$OUT/seed.qemu.log"
-if [[ "$GENERATION_ALGORITHM" == "ml-dsa-65-v1" ]]; then
-  grep -Eq '^update-selector-algorithm=ml-dsa-65-v1 generation-key-id=core-gen-[0-9a-f]{64}' "$OUT/seed.qemu.log"
-else
-  grep -Fq 'update-selector-algorithm=ed25519-v1' "$OUT/seed.qemu.log"
-fi
+grep -Eq '^update-selector-algorithm=ml-dsa-65-v1 generation-key-id=core-gen-[0-9a-f]{64}' "$OUT/seed.qemu.log"
 mcopy -o -i "$ESP_FS" ::/loader/loader.conf "$OUT/loader-after-seed.conf"
 grep -Fq 'default ozma-a.efi' "$OUT/loader-after-seed.conf"
 boot_once trial1 B 'settings-trial-commit=durable reply=discarded' $'active\ntrial-write'
@@ -301,11 +289,7 @@ printf 'default ozma-recovery.efi\ntimeout 0\nconsole-mode keep\n' > "$OUT/loade
 mcopy -o -i "$ESP_FS" "$OUT/loader-recovery.conf" ::/loader/loader.conf
 boot_once recovery recovery 'settings-recovery-verified revision=2 value=0x06 receipt=trial-r2' $'active\ntrial-write\nactive\nverify'
 grep -Fq 'update-selector-trial-outcome=recorded decision=health_rejected generation=trial-B journal-revision=3 attempt=recovery-after-bootcount-fallback trial-cleared=yes receipt-reopened=yes' "$OUT/recovery.qemu.log"
-if [[ "$GENERATION_ALGORITHM" == "ml-dsa-65-v1" ]]; then
-  grep -Eq '^update-selector-algorithm=ml-dsa-65-v1 generation-key-id=core-gen-[0-9a-f]{64}' "$OUT/recovery.qemu.log"
-else
-  grep -Fq 'update-selector-algorithm=ed25519-v1' "$OUT/recovery.qemu.log"
-fi
+grep -Eq '^update-selector-algorithm=ml-dsa-65-v1 generation-key-id=core-gen-[0-9a-f]{64}' "$OUT/recovery.qemu.log"
 
 echo 'result=passed Secure Boot trial counter/fallback, synthetic signed trial rejection receipt, and private-settings commit/readback development check'
 echo 'claim=synthetic host binding and test-only trial outcome signer; no authenticated Ozma app runtime, trusted health appraisal, production boot authority, revocation policy, full 3A qualification, or production key use'
@@ -395,21 +379,16 @@ algorithm_lines = {
     for line in (out / name).read_text(encoding="utf-8", errors="replace").splitlines()
     if line.startswith("update-selector-algorithm=")
 }
-if generation_algorithm == "ml-dsa-65-v1":
-    if len(algorithm_lines) != 1:
-        raise SystemExit("seed/recovery selector generation algorithm records differ")
-    algorithm_line = next(iter(algorithm_lines))
-    match = re.fullmatch(
-        r"update-selector-algorithm=ml-dsa-65-v1 generation-key-id=(core-gen-[0-9a-f]{64})",
-        algorithm_line,
-    )
-    if match is None:
-        raise SystemExit("ML-DSA selector did not record an algorithm-tagged key ID")
-    generation_key_id = match.group(1)
-else:
-    if algorithm_lines != {"update-selector-algorithm=ed25519-v1"}:
-        raise SystemExit("Ed25519 selector profile is not explicit in seed/recovery logs")
-    generation_key_id = None
+if len(algorithm_lines) != 1:
+    raise SystemExit("seed/recovery selector generation algorithm records differ")
+algorithm_line = next(iter(algorithm_lines))
+match = re.fullmatch(
+    r"update-selector-algorithm=ml-dsa-65-v1 generation-key-id=(core-gen-[0-9a-f]{64})",
+    algorithm_line,
+)
+if match is None:
+    raise SystemExit("ML-DSA selector did not record an algorithm-tagged key ID")
+generation_key_id = match.group(1)
 qemu_path = pathlib.Path(subprocess.run(["which", str(qemu)], check=True, text=True,
                                         stdout=subprocess.PIPE).stdout.strip())
 report = {

@@ -14,7 +14,6 @@ use crate::update_transaction::{
     UpdateTransaction, UpdateTrust,
 };
 use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
-use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -66,16 +65,12 @@ pub fn apply_fallback_outcome_from_root_policy() -> io::Result<Option<OutcomeRep
 
 fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<OutcomeReport> {
     let config = read_config(config_path, expected_owner_uid)?;
-    let ed25519_outcome_key = SigningKey::from_bytes(&TEST_OUTCOME_SEED);
     let outcome_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &TEST_OUTCOME_SEED)
         .map_err(|_| invalid_data("invalid ML-DSA outcome test key"))?;
-    let outcome_trust = match config.signature_algorithm.as_str() {
-        "ed25519-v1" => {
-            TrialOutcomeTrustKey::Ed25519(ed25519_outcome_key.verifying_key().to_bytes())
-        }
-        "ml-dsa-65-v1" => TrialOutcomeTrustKey::MlDsa65(outcome_key.public_key().as_ref().to_vec()),
-        _ => return Err(invalid_data("unsupported update signature algorithm")),
-    };
+    if config.signature_algorithm != "ml-dsa-65-v1" {
+        return Err(invalid_data("only ML-DSA-65 update trust is supported"));
+    }
+    let outcome_trust = TrialOutcomeTrustKey::MlDsa65(outcome_key.public_key().as_ref().to_vec());
     let generation_policy = CoreGenerationTrustPolicy::load(
         Path::new(CORE_GENERATION_TRUST_POLICY_PATH),
         expected_owner_uid,
@@ -102,9 +97,9 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
                 })
                 .ok_or_else(|| invalid_data("pending trial descriptor is absent"))?;
             let mut outcome = TrialOutcomeAttestation {
-                version: 1,
-                signature_algorithm: None,
-                signer_key_id: None,
+                version: 2,
+                signature_algorithm: Some("ml-dsa-65-v1".into()),
+                signer_key_id: Some(String::new()),
                 based_on_revision: transaction.revision(),
                 generation_id: trial.generation_id.clone(),
                 artifact_sha256: trial.artifact_sha256.clone(),
@@ -112,15 +107,9 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
                 decision: TrialOutcomeDecision::HealthRejected,
                 signature_hex: String::new(),
             };
-            if config.signature_algorithm == "ml-dsa-65-v1" {
-                outcome
-                    .sign_with_ml_dsa_seed(&TEST_OUTCOME_SEED)
-                    .map_err(invalid_data)?;
-            } else {
-                outcome
-                    .sign_with_key(&ed25519_outcome_key)
-                    .map_err(invalid_data)?;
-            }
+            outcome
+                .sign_with_ml_dsa_seed(&TEST_OUTCOME_SEED)
+                .map_err(invalid_data)?;
             transaction
                 .apply_trial_outcome(outcome)
                 .map_err(invalid_data)?;
@@ -146,15 +135,9 @@ fn process_fallback(config_path: &Path, expected_owner_uid: u32) -> io::Result<O
         .last_trial_outcome()
         .cloned()
         .ok_or_else(|| invalid_data("reopened update journal has no trial outcome"))?;
-    match config.signature_algorithm.as_str() {
-        "ml-dsa-65-v1" => outcome
-            .verify_with_ml_dsa_key(outcome_key.public_key().as_ref())
-            .map_err(invalid_data)?,
-        "ed25519-v1" => outcome
-            .verify_with_pinned_key(&ed25519_outcome_key.verifying_key().to_bytes())
-            .map_err(invalid_data)?,
-        _ => return Err(invalid_data("unsupported update signature algorithm")),
-    }
+    outcome
+        .verify_with_ml_dsa_key(outcome_key.public_key().as_ref())
+        .map_err(invalid_data)?;
     if outcome.decision != TrialOutcomeDecision::HealthRejected
         || outcome.generation_id != config.expected_trial_generation
         || outcome.boot_attempt_id != config.boot_attempt_id
@@ -228,10 +211,7 @@ fn read_config(path: &Path, expected_owner_uid: u32) -> io::Result<Config> {
     }
     let config: Config = serde_json::from_slice(&bytes).map_err(invalid_data)?;
     if config.format != 2
-        || !matches!(
-            config.signature_algorithm.as_str(),
-            "ed25519-v1" | "ml-dsa-65-v1"
-        )
+        || !matches!(config.signature_algorithm.as_str(), "ml-dsa-65-v1")
         || config.journal_path.as_os_str().is_empty()
         || config.report_path.as_os_str().is_empty()
         || config.expected_active_generation.is_empty()
@@ -316,7 +296,7 @@ mod tests {
         for contents in [
             r#"{"format":2,"journal_path":"journal","report_path":"report","expected_active_generation":"a","expected_trial_generation":"b","boot_attempt_id":"attempt"}"#,
             r#"{"format":2,"signature_algorithm":"future-v1","journal_path":"journal","report_path":"report","expected_active_generation":"a","expected_trial_generation":"b","boot_attempt_id":"attempt"}"#,
-            r#"{"format":1,"signature_algorithm":"ed25519-v1","journal_path":"journal","report_path":"report","expected_active_generation":"a","expected_trial_generation":"b","boot_attempt_id":"attempt"}"#,
+            r#"{"format":2,"signature_algorithm":"ed25519-v1","journal_path":"journal","report_path":"report","expected_active_generation":"a","expected_trial_generation":"b","boot_attempt_id":"attempt"}"#,
         ] {
             let (root, path) = write_policy(contents);
             assert!(read_config(&path, owner_uid).is_err());

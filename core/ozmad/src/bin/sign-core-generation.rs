@@ -1,10 +1,10 @@
 //! Development-only generation descriptor signer/verifier.
 //!
 //! Usage:
-//!   cargo run -p ozmad --bin sign-core-generation -- sign ARTIFACT ID KEY_HEX OUT.json
-//!   cargo run -p ozmad --bin sign-core-generation -- verify DESCRIPTOR PUBLIC_KEY_HEX
 //!   cargo run -p ozmad --bin sign-core-generation -- sign-ml-dsa ARTIFACT ID SEED_HEX OUT.json
 //!   cargo run -p ozmad --bin sign-core-generation -- verify-ml-dsa DESCRIPTOR PUBLIC_KEY_HEX
+//!
+//! The former Ed25519 `sign` and `verify` commands are rejected.
 //!
 //! Never use a production key with this binary. It does not define signer
 //! authorization, key custody, rotation, or a boot/update transaction.
@@ -12,44 +12,15 @@
 #[path = "../generation.rs"]
 mod generation;
 
-use ed25519_dalek::SigningKey;
-use generation::{
-    GenerationEnvelope, GenerationIntent, GenerationTrustKey, PqcGenerationIntent,
-    MAX_ARTIFACT_BYTES,
-};
+use generation::{GenerationEnvelope, GenerationTrustKey, PqcGenerationIntent, MAX_ARTIFACT_BYTES};
 use sha2::{Digest, Sha256};
 use std::{env, fs, path::PathBuf};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
-        Some("sign") => {
-            let artifact = PathBuf::from(args.next().ok_or("missing artifact")?);
-            let id = args.next().ok_or("missing generation ID")?;
-            let secret = decode_hex::<32>(&args.next().ok_or("missing test secret key")?)?;
-            let output = PathBuf::from(args.next().ok_or("missing output path")?);
-            if args.next().is_some() { return Err("too many arguments".into()); }
-            let bytes = fs::read(&artifact)?;
-            let key = SigningKey::from_bytes(&secret);
-            let mut intent = GenerationIntent {
-                version: 1,
-                generation_id: id,
-                artifact_path: artifact.display().to_string(),
-                artifact_sha256: format!("{:x}", Sha256::digest(&bytes)),
-                signature_hex: String::new(),
-            };
-            intent.sign_with_key(&key)?;
-            intent.write_to_path(output)?;
-            println!("public_key_hex={}", encode_hex(key.verifying_key().as_bytes()));
-        }
-        Some("verify") => {
-            let descriptor = PathBuf::from(args.next().ok_or("missing descriptor")?);
-            let key = decode_hex::<32>(&args.next().ok_or("missing pinned public key")?)?;
-            if args.next().is_some() { return Err("too many arguments".into()); }
-            let intent = GenerationIntent::read_from_path(descriptor)?;
-            let envelope: GenerationEnvelope = intent.into();
-            let report = GenerationTrustKey::Ed25519(key).verify(&envelope)?;
-            println!("verified bytes={} statement_digest={}", report.bytes, report.digest);
+        Some("sign") | Some("verify") => {
+            return Err("Ed25519 core-generation descriptors are unsupported; use the ML-DSA-65 commands".into());
         }
         Some("sign-ml-dsa") => {
             let artifact = PathBuf::from(args.next().ok_or("missing artifact")?);
@@ -85,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let report = GenerationTrustKey::MlDsa65(public_key).verify(&envelope)?;
             println!("verified algorithm=ml-dsa-65-v1 bytes={} statement_digest={}", report.bytes, report.digest);
         }
-        _ => return Err("usage: sign ARTIFACT ID TEST_SECRET_HEX OUT.json | verify DESCRIPTOR PINNED_PUBLIC_KEY_HEX | sign-ml-dsa ARTIFACT ID TEST_SEED_HEX OUT.json | verify-ml-dsa DESCRIPTOR PINNED_PUBLIC_KEY_HEX".into()),
+        _ => return Err("usage: sign-ml-dsa ARTIFACT ID TEST_SEED_HEX OUT.json | verify-ml-dsa DESCRIPTOR PINNED_PUBLIC_KEY_HEX".into()),
     }
     Ok(())
 }

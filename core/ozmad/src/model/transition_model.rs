@@ -254,6 +254,7 @@ impl Claim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
     use ed25519_dalek::{Signer, SigningKey};
     use sha2::{Digest, Sha256};
     use std::fs;
@@ -420,18 +421,38 @@ mod tests {
         id: &str,
         bytes: &[u8],
         key: &SigningKey,
-    ) -> ozmad::generation::GenerationIntent {
+    ) -> ozmad::generation::GenerationEnvelope {
         let artifact = dir.join(format!("{id}.bin"));
         fs::write(&artifact, bytes).unwrap();
-        let mut intent = ozmad::generation::GenerationIntent {
-            version: 1,
+        let mut intent = ozmad::generation::PqcGenerationIntent {
+            version: 2,
+            signature_algorithm: "ml-dsa-65-v1".into(),
+            signer_key_id: String::new(),
             generation_id: id.into(),
             artifact_path: artifact.display().to_string(),
             artifact_sha256: format!("{:x}", Sha256::digest(bytes)),
             signature_hex: String::new(),
         };
-        intent.sign_with_key(key).unwrap();
         intent
+            .sign_with_seed(key.verifying_key().as_bytes())
+            .unwrap();
+        intent.into()
+    }
+
+    fn update_trust(key: &SigningKey) -> ozmad::update_transaction::UpdateTrust {
+        let generation =
+            PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, key.verifying_key().as_bytes()).unwrap();
+        let mut outcome_seed = *key.verifying_key().as_bytes();
+        outcome_seed[0] ^= 0xa5;
+        let outcome = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &outcome_seed).unwrap();
+        ozmad::update_transaction::UpdateTrust::with_outcome_signer(
+            ozmad::generation::GenerationTrustKey::MlDsa65(
+                generation.public_key().as_ref().to_vec(),
+            ),
+            ozmad::update_transaction::TrialOutcomeTrustKey::MlDsa65(
+                outcome.public_key().as_ref().to_vec(),
+            ),
+        )
     }
 
     #[test]
@@ -455,10 +476,10 @@ mod tests {
         let candidate = test_generation_intent(&dir, "B", b"synthetic generation B", &key);
         let standby_digest = candidate.artifact_sha256.clone();
         let journal = dir.join("update.json");
-        let mut update = ozmad::update_transaction::UpdateTransaction::initialize(
+        let mut update = ozmad::update_transaction::UpdateTransaction::initialize_with_trust(
             &journal,
             unsafe { libc::geteuid() },
-            *key.verifying_key().as_bytes(),
+            update_trust(&key),
             active.clone(),
             recovery,
         )
@@ -466,19 +487,19 @@ mod tests {
         update.begin_trial(candidate).unwrap();
         assert_eq!(update.trial_generation(), Some("B"));
         drop(update);
-        let mut update = ozmad::update_transaction::UpdateTransaction::open(
+        let mut update = ozmad::update_transaction::UpdateTransaction::open_with_trust(
             &journal,
             unsafe { libc::geteuid() },
-            *key.verifying_key().as_bytes(),
+            update_trust(&key),
         )
         .unwrap();
         // Persist a signed test outcome for the exact trial revision and boot
         // attempt. This replaces the boolean rollback shortcut so the joined
         // boot claim below can bind to the transaction's retained receipt.
         let mut trial_outcome = ozmad::update_transaction::TrialOutcomeAttestation {
-            version: 1,
-            signature_algorithm: None,
-            signer_key_id: None,
+            version: 2,
+            signature_algorithm: Some("ml-dsa-65-v1".into()),
+            signer_key_id: Some(String::new()),
             based_on_revision: update.revision(),
             generation_id: "B".into(),
             artifact_sha256: standby_digest.clone(),
@@ -486,13 +507,15 @@ mod tests {
             decision: ozmad::update_transaction::TrialOutcomeDecision::HealthRejected,
             signature_hex: String::new(),
         };
-        trial_outcome.sign_with_key(&key).unwrap();
+        let mut outcome_seed = *key.verifying_key().as_bytes();
+        outcome_seed[0] ^= 0xa5;
+        trial_outcome.sign_with_ml_dsa_seed(&outcome_seed).unwrap();
         update.apply_trial_outcome(trial_outcome.clone()).unwrap();
         drop(update);
-        let update = ozmad::update_transaction::UpdateTransaction::open(
+        let update = ozmad::update_transaction::UpdateTransaction::open_with_trust(
             &journal,
             unsafe { libc::geteuid() },
-            *key.verifying_key().as_bytes(),
+            update_trust(&key),
         )
         .unwrap();
         assert_eq!(update.active_generation(), "A");

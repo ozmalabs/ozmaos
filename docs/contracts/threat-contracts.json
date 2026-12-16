@@ -112,10 +112,10 @@
       "normative_source": "docs/contracts/signed-slot-staging.md",
       "implementation_source": "core/ozmad/src/slot_stager.rs",
       "test_source": "core/ozmad/src/slot_stager.rs",
-      "test_selector": "published_intent_is_accepted_by_update_transaction",
+      "test_selector": "ml_dsa_slot_staging_reverifies_copy_and_feeds_update_trial_selection",
       "status": "partial",
       "limitations": [
-        "The local caller-pinned key does not establish signer authorization. Tests cover private staging and transaction integration, but EFI writing, boot metadata, anti-rollback, power-loss guarantees, production authority, and qualified boot appraisal remain open."
+        "ML-DSA-65 is the only accepted runtime generation profile. The local caller-pinned key does not establish production signer authorization. Tests cover private staging and transaction integration, but EFI writing, boot metadata, anti-rollback, power-loss guarantees, production authority, and qualified boot appraisal remain open."
       ],
       "normative_source_sha256": "b70f2f3052ec0ed245da4d2f5086e7fe95988a98677f567e44d6c92583c1b1fe"
     },

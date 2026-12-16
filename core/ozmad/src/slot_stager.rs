@@ -6,9 +6,7 @@
 //! It does not authorize keys, write boot metadata, enforce anti-rollback, or
 //! establish trusted boot/update authority.
 
-use crate::generation::{
-    GenerationEnvelope, GenerationIntent, GenerationTrustKey, IntentError, MAX_ARTIFACT_BYTES,
-};
+use crate::generation::{GenerationEnvelope, GenerationTrustKey, IntentError, MAX_ARTIFACT_BYTES};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -89,44 +87,13 @@ impl From<IntentError> for StageError {
 }
 
 #[derive(Debug, Clone)]
-pub struct StagedArtifact<T = GenerationIntent> {
+pub struct StagedArtifact<T = GenerationEnvelope> {
     pub generation_id: String,
     pub artifact_sha256: String,
     pub bytes: u64,
     pub path: PathBuf,
     /// Same signed statement rebound to its published local artifact path.
     pub intent: T,
-}
-
-/// Copy, verify, and atomically publish a signed generation artifact.
-/// `slot_dir` must already exist and be owned by the current effective UID.
-pub fn stage_generation(
-    intent: &GenerationIntent,
-    source: impl AsRef<Path>,
-    slot_dir: impl AsRef<Path>,
-    pinned_key: &[u8; 32],
-) -> Result<StagedArtifact<GenerationIntent>, StageError> {
-    let envelope: GenerationEnvelope = intent.clone().into();
-    let staged = stage_signed_generation_envelope(
-        &envelope,
-        source,
-        slot_dir,
-        &GenerationTrustKey::Ed25519(*pinned_key),
-    )?;
-    let intent = GenerationIntent {
-        version: staged.intent.version,
-        generation_id: staged.intent.generation_id,
-        artifact_path: staged.intent.artifact_path,
-        artifact_sha256: staged.intent.artifact_sha256,
-        signature_hex: staged.intent.signature_hex,
-    };
-    Ok(StagedArtifact {
-        generation_id: staged.generation_id,
-        artifact_sha256: staged.artifact_sha256,
-        bytes: staged.bytes,
-        path: staged.path,
-        intent,
-    })
 }
 
 /// Copy, verify, and atomically publish an algorithm-tagged signed generation
@@ -250,48 +217,8 @@ mod tests {
     use crate::generation::{PqcGenerationIntent, ML_DSA_65_PUBLIC_KEY_BYTES};
     use crate::update_transaction::{BootCandidate, UpdateTransaction, UpdateTrust};
     use aws_lc_rs::signature::{KeyPair, PqdsaKeyPair, ML_DSA_65_SIGNING};
-    use ed25519_dalek::SigningKey;
     use sha2::Digest;
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn setup() -> (PathBuf, PathBuf, SigningKey, GenerationIntent, Vec<u8>) {
-        let id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!("ozma-slot-stage-{id}"));
-        let slots = base.join("slots");
-        fs::create_dir_all(&slots).unwrap();
-        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&slots, fs::Permissions::from_mode(0o700)).unwrap();
-        let source = base.join("source.efi");
-        let bytes = b"provisional signed generation bytes".to_vec();
-        fs::write(&source, &bytes).unwrap();
-        let key = SigningKey::from_bytes(&[71; 32]);
-        let mut intent = GenerationIntent {
-            version: 1,
-            generation_id: "candidate-1".into(),
-            artifact_path: source.to_string_lossy().into_owned(),
-            artifact_sha256: format!("{:x}", Sha256::digest(&bytes)),
-            signature_hex: String::new(),
-        };
-        intent.sign_with_key(&key).unwrap();
-        (base, source, key, intent, bytes)
-    }
-
-    fn signed_intent(path: &Path, id: &str, bytes: &[u8], key: &SigningKey) -> GenerationIntent {
-        let artifact_path = path.join(format!("{id}.efi"));
-        fs::write(&artifact_path, bytes).unwrap();
-        let mut intent = GenerationIntent {
-            version: 1,
-            generation_id: id.into(),
-            artifact_path: artifact_path.to_string_lossy().into_owned(),
-            artifact_sha256: format!("{:x}", Sha256::digest(bytes)),
-            signature_hex: String::new(),
-        };
-        intent.sign_with_key(key).unwrap();
-        intent
-    }
 
     fn signed_pqc_intent(
         path: &Path,
@@ -315,54 +242,6 @@ mod tests {
     }
 
     #[test]
-    fn copies_verifies_and_publishes_read_only_slot_without_replacing() {
-        let (base, source, key, intent, bytes) = setup();
-        let slots = base.join("slots");
-        let staged =
-            stage_generation(&intent, &source, &slots, &key.verifying_key().to_bytes()).unwrap();
-        assert_eq!(fs::read(&staged.path).unwrap(), bytes);
-        assert_eq!(
-            fs::metadata(&staged.path).unwrap().permissions().mode() & 0o777,
-            0o444
-        );
-        staged
-            .intent
-            .verify_with_pinned_key(&key.verifying_key().to_bytes())
-            .unwrap();
-        assert!(matches!(
-            stage_generation(&intent, &source, &slots, &key.verifying_key().to_bytes()),
-            Err(StageError::AlreadyExists)
-        ));
-        fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
-    fn published_intent_is_accepted_by_update_transaction() {
-        let (base, source, key, candidate, _) = setup();
-        let staged = stage_generation(
-            &candidate,
-            &source,
-            base.join("slots"),
-            &key.verifying_key().to_bytes(),
-        )
-        .unwrap();
-        let active = signed_intent(&base, "active", b"active generation", &key);
-        let recovery = signed_intent(&base, "recovery", b"recovery generation", &key);
-        let journal = base.join("updates.json");
-        let mut transaction = crate::update_transaction::UpdateTransaction::initialize(
-            &journal,
-            unsafe { libc::geteuid() },
-            key.verifying_key().to_bytes(),
-            active,
-            recovery,
-        )
-        .unwrap();
-        transaction.begin_trial(staged.intent).unwrap();
-        assert_eq!(transaction.trial_generation(), Some("candidate-1"));
-        fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
     fn ml_dsa_slot_staging_reverifies_copy_and_feeds_update_trial_selection() {
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -381,7 +260,8 @@ mod tests {
             ML_DSA_65_PUBLIC_KEY_BYTES
         );
         let signer = GenerationTrustKey::MlDsa65(signing_key.public_key().as_ref().to_vec());
-        let outcome_key = SigningKey::from_bytes(&[0x62; 32]);
+        let outcome_seed = [0x62; 32];
+        let outcome_key = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &outcome_seed).unwrap();
 
         let candidate = signed_pqc_intent(&base, "pqc-candidate", b"candidate EFI", &seed);
         let source = PathBuf::from(&candidate.artifact_path);
@@ -399,7 +279,12 @@ mod tests {
         let mut transaction = UpdateTransaction::initialize_with_trust(
             &transaction_path,
             unsafe { libc::geteuid() },
-            UpdateTrust::new(signer.clone(), outcome_key.verifying_key().to_bytes()),
+            UpdateTrust::with_outcome_signer(
+                signer.clone(),
+                crate::update_transaction::TrialOutcomeTrustKey::MlDsa65(
+                    outcome_key.public_key().as_ref().to_vec(),
+                ),
+            ),
             active,
             recovery,
         )
@@ -421,67 +306,16 @@ mod tests {
     }
 
     #[test]
-    fn digest_and_signature_mismatch_never_publish() {
-        let (base, source, key, mut intent, _) = setup();
-        intent.artifact_sha256 = "00".repeat(32);
-        assert!(matches!(
-            stage_generation(
-                &intent,
-                &source,
-                base.join("slots"),
-                &key.verifying_key().to_bytes()
-            ),
-            Err(StageError::InvalidIntent(IntentError::DigestMismatch))
-        ));
-        intent.artifact_sha256 = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
-        let replacement = if intent.signature_hex.starts_with('0') {
-            '1'
-        } else {
-            '0'
-        };
-        intent
-            .signature_hex
-            .replace_range(..1, &replacement.to_string());
-        assert!(matches!(
-            stage_generation(
-                &intent,
-                &source,
-                base.join("slots"),
-                &key.verifying_key().to_bytes()
-            ),
-            Err(StageError::InvalidIntent(IntentError::InvalidSignature))
-        ));
-        assert!(!base.join("slots/candidate-1.efi").exists());
-        fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
-    fn rejects_symlink_source_and_insecure_slot_directory() {
-        let (base, source, key, intent, _) = setup();
-        let link = base.join("source-link.efi");
-        std::os::unix::fs::symlink(&source, &link).unwrap();
-        assert!(matches!(
-            stage_generation(
-                &intent,
-                &link,
-                base.join("slots"),
-                &key.verifying_key().to_bytes()
-            ),
-            Err(StageError::UnsafeSource)
-        ));
-        let public = base.join("public-slots");
-        fs::create_dir(&public).unwrap();
-        assert!(matches!(
-            stage_generation(&intent, &source, &public, &key.verifying_key().to_bytes()),
-            Err(StageError::UnsafeDirectory)
-        ));
-        fs::remove_dir_all(base).unwrap();
-    }
-
-    #[test]
     fn stale_temporary_name_collision_uses_a_fresh_file() {
-        let (base, _, _, _, _) = setup();
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("ozma-slot-stage-stale-{id}"));
         let slots = base.join("slots");
+        fs::create_dir_all(&slots).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&slots, fs::Permissions::from_mode(0o700)).unwrap();
         let stale = slots.join(".stage-123-0.tmp");
         fs::write(&stale, b"interrupted prior stage").unwrap();
 
