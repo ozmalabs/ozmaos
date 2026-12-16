@@ -25,9 +25,9 @@ intent into the durable update journal across injected pre-rename and
 post-rename journal cuts. Before rename, reopen sees no trial and the same
 staged intent can be retried. After rename with a failed directory sync, reopen
 revalidates the exact read-only staged bytes and exposes the already committed
-trial; a second begin-trial call is rejected so callers resolve uncertainty by
-inspection instead of duplicating the mutation. The 3A recovery runner includes
-this selector.
+trial. The uncertain transaction handle rejects further mutations until dropped
+and reopened, where callers can inspect the persisted revision before deciding
+how to resolve it. The 3A recovery runner includes this selector.
 
 This is a development host-side artifact staging primitive. It does not mount
 or write an EFI System Partition, update boot entries, authorize signer keys,

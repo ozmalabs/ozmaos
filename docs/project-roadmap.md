@@ -7117,7 +7117,10 @@ regular-file type, owner, mode and link count, then syncs the directory after
 deletion. Crash-cut coverage now requires pre-rename orphan files to be removed
 on reopen; a multi-journal test confirms one journal cannot remove another's
 temporary files. The focused update-transaction suite passed all 18 tests, including subprocess cuts for commit and rollback at TempWrite, TempSync, Rename and ParentSync. Reopen observed the old state before rename and resolved state after rename, with no stale trial or temporary file. `scripts/preflight.sh` passed all selectors (9 mesh contract selectors).
-This is local process-crash development evidence. It does not establish
-physical power-loss behavior, production boot authority, or full 3A
-qualification; kernel, signer, and health inputs remain provisional or
-synthetic and qualification remains `none`.
+A post-rename parent-sync error now marks that `UpdateTransaction` handle
+uncertain and rejects every subsequent mutation until the caller drops and
+reopens it. The focused test confirms the reopened revision can then be
+inspected and explicitly resolved. This is local process-crash development
+evidence. It does not establish physical power-loss behavior, production boot
+authority, or full 3A qualification; kernel, signer, and health inputs remain
+provisional or synthetic and qualification remains `none`.

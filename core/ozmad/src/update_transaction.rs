@@ -242,6 +242,9 @@ pub struct UpdateTransaction {
     owner_uid: u32,
     trust: UpdateTrust,
     journal: Journal,
+    /// A post-rename sync error leaves the durable head uncertain. Require
+    /// callers to drop and reopen so retries start from the observed journal.
+    commit_uncertain: bool,
     _writer_lock: File,
 }
 
@@ -329,6 +332,7 @@ impl UpdateTransaction {
                 recovery,
                 last_trial_outcome: None,
             },
+            commit_uncertain: false,
             _writer_lock: writer_lock,
         };
         transaction.persist()?;
@@ -379,6 +383,7 @@ impl UpdateTransaction {
             owner_uid,
             trust,
             journal,
+            commit_uncertain: false,
             _writer_lock: writer_lock,
         })
     }
@@ -559,6 +564,9 @@ impl UpdateTransaction {
         change: impl FnOnce(&mut Journal),
         persist: impl FnOnce(&Self) -> Result<(), UpdateError>,
     ) -> Result<u64, UpdateError> {
+        if self.commit_uncertain {
+            return Err(UpdateError::CommitOutcomeUnknown);
+        }
         let revision = self
             .journal
             .revision
@@ -568,7 +576,9 @@ impl UpdateTransaction {
         self.journal.revision = revision;
         change(&mut self.journal);
         if let Err(error) = persist(self) {
-            if !matches!(error, UpdateError::CommitOutcomeUnknown) {
+            if matches!(error, UpdateError::CommitOutcomeUnknown) {
+                self.commit_uncertain = true;
+            } else {
                 self.journal = previous;
             }
             return Err(error);
@@ -1568,11 +1578,19 @@ mod tests {
         assert!(matches!(result, Err(UpdateError::CommitOutcomeUnknown)));
         assert_eq!(transaction.revision(), 2);
         assert_eq!(transaction.trial_generation(), Some("candidate"));
+        assert!(matches!(
+            transaction.commit_trial(true),
+            Err(UpdateError::CommitOutcomeUnknown)
+        ));
+        assert_eq!(transaction.revision(), 2);
+        assert_eq!(transaction.trial_generation(), Some("candidate"));
 
         drop(transaction);
-        let reopened = open(&path, owner, key.verifying_key().to_bytes()).unwrap();
+        let mut reopened = open(&path, owner, key.verifying_key().to_bytes()).unwrap();
         assert_eq!(reopened.revision(), 2);
         assert_eq!(reopened.trial_generation(), Some("candidate"));
+        assert_eq!(reopened.commit_trial(true).unwrap(), 3);
+        assert_eq!(reopened.active_generation(), "candidate");
         fs::remove_dir_all(dir).unwrap();
     }
 
