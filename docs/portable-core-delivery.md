@@ -2415,3 +2415,16 @@ passed, failure non-null, qualification none. The final-instance trace contains
 idle pipe accept timeouts but no STOP/shutdown markers. Commit `8118ecd` adds
 PID-tagged diagnostic events without changing lifecycle behavior; its hosted
 verification is pending. Keep 2C in progress.
+
+Hosted run `49720762724` on `b7bd6ea` passed all workflow jobs. Core/QEMU
+passed joined 3B, provisional 2K source/report linkage and module-loader/image
+payload, QUIC-to-UKI packaging, the revised bidirectional kernel/quic-go peer
+exchange, and admitted app workload execution. All signed-app StatusRead cases
+passed. Native Windows host-boundary passed 225 tests (5 ignored), SCM
+lifecycle passed all 6 cases, and strict report validation passed on Windows
+Server 2025 Datacenter build 26100. The SCM report SHA-256 is
+`af6da102136aa3691446191745fcbd295741b9e943f8fbbe91b3a20939b02af2`;
+`failure=null`, `cleanup=passed`, `qualification=none`. The intermittent Stop
+timeout did not reproduce with PID-tagged diagnostics enabled. Keep the full 2C
+provider/edition matrix open; these are development results, and the kernel/2K
+artifacts remain provisional.

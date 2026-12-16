@@ -5732,3 +5732,17 @@ passed, failure is non-null, qualification is none. The trace ends with idle
 pipe-listener timeouts and no STOP/shutdown event for the final instance. PID
 and elapsed-time diagnostic tracing was added in `8118ecd`; hosted capture is
 pending. Keep 2C in progress.
+
+Hosted run `49720762724` on `b7bd6ea` completed successfully across all jobs.
+Core/QEMU passed the joined 3B settings/fallback appraisal; provisional 2K
+source linkage, module loader, kernel-enabled image, QUIC-to-UKI linkage and
+packaging; the bidirectional kernel/quic-go peer exchange; and admitted app
+workload execution. The full signed-app StatusRead matrix passed. Native
+Windows host-boundary passed 225 tests (5 ignored), SCM lifecycle passed all
+six cases, and strict report validation passed on Windows Server 2025
+Datacenter build 26100. SCM report SHA-256 is
+`af6da102136aa3691446191745fcbd295741b9e943f8fbbe91b3a20939b02af2`, with
+`failure=null`, `cleanup=passed`, and `qualification=none`. The intermittent
+Stop timeout did not reproduce on this instrumented run. These are
+host-specific development results; 2C's full provider/edition matrix remains
+open and no qualification is claimed. The QUIC/2K artifacts remain provisional.
