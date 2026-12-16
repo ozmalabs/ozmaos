@@ -5645,3 +5645,50 @@ collapsed, and lifecycle authorization receives a named trusted context
 record. Local `cargo clippy -p ozmad --all-targets --features qemu-smoke --
 -D warnings`, O1 control tests (28), and the synthetic P2 lifecycle test pass;
 the pushed rerun is still needed for workspace and hosted verification.
+
+### Controller A4/A6 and O1/P2 reconciliation (2026-12-16)
+
+The greenfield A4 candidate is SDK `controller-migration/a44-contract` at
+`89695df`. Review of its pending field map finds qualified `{mesh,id}`
+principal/session references and provider grants on HTTP, RPC, and
+effect-capable event contexts. Grants bind the provider audience, dispatch and
+generation, principal/session, request or delivery, and operation/object; a
+provider grant and controller route authorization are both required. SDK pins
+`549db9b` and `cb78be1` remain historical evidence, including their differing
+lease identity; the candidate has no compatibility requirement because this
+contract is unpublished. This is a candidate review, not promotion or
+production grant-verifier evidence.
+
+The SDK A6 suite keeps six independent domains: component releases, device
+updates, portable-app publishers, core generations, trial outcomes, and
+controller capabilities. OzmaOS maps `ml-dsa-65-v1` and the suite byte
+explicitly. The OS has real cross-domain rejection vectors for generation,
+trial-outcome, and portable-app publisher signatures; six directed sibling
+domain checks pass. Controller-capability and cross-consumer vectors for all
+six domains remain open. Enrollment, membership, revocation, status, and
+peer-wire formats remain outside this signing review. No publisher trust is
+transferred to controller capabilities.
+
+Ozmad's `ResourceLease`, fencing token, durable lease journal/coordinator, and
+worker channel binding already provide reusable OS-side records. They do not
+deliver SDK lease identity or define the full A4.4 lease hand-off. Preserve
+resource lease ID and SDK lease ID separately; exclusive lease epochs must
+reach launch/adoption and every protected write. Lease delivery, epoch
+delivery, and hot-swap hand-off therefore remain gaps at the OS adapter.
+
+Hosted run `49708538876` on `c520950` passed the joined 3B settings/fallback
+slice, provisional 2K source-report linkage, module-loader QEMU exercise,
+kernel-enabled image payload, QUIC-to-UKI report linkage, and the complete
+signed-app StatusRead matrix. The native Windows host suite passed 225 tests
+(5 ignored), the SCM lifecycle passed 6 cases, and the Dashboard Named Pipe
+smoke passed. Its SCM report is from Windows Server 2025 Datacenter build
+26100, SHA-256
+`21b362979d7258789c2bd174d2e16ffb0f7a588392055c432dce97e735f9e6cd`; failure
+is null and qualification is none. The sole failed workflow step was the
+bidirectional independent QUIC peer exchange in QEMU: the kernel client
+closed after queueing its datagram completion, racing the Go peer's read. A
+completion handshake is being added and its final server confirmation uses
+the reliable stream. The revised QUIC source has compiled Go peers and the C
+kernel client against the run's pinned QUIC UAPI/helper. Hosted rerun is
+pending. All 2K evidence remains provisional development evidence with
+qualification none; 2C and joined production O1/P2 remain in progress.

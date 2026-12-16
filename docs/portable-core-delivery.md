@@ -2334,3 +2334,44 @@ This foundation does not expose or share the backend, controller authorization,
 provider-grant resolution/effect journal, O1 receipt journal, or launch/readmit
 registry; it does not enable the production O1 listener. Those integrations and
 the complete P2 production-owner lifecycle remain open.
+
+**Hosted development update (2026-12-16, run `49708538876`, commit `c520950`):**
+The joined 3B settings/fallback appraisal passed. Provisional 2K source-report
+linkage, module-loader pair, kernel-enabled image payload, QUIC-to-UKI linkage,
+and packaging the runtime-tested QUIC module into Secure Boot UKIs all passed.
+The complete signed-app StatusRead matrix passed. Native Windows host-boundary
+passed 225 tests (5 ignored), SCM lifecycle passed all 6 cases, and the
+Dashboard Named Pipe smoke passed. The strict SCM report records Windows
+Server 2025 Datacenter build 26100, `failure=null`, `cleanup=passed`,
+`qualification=none`; SHA-256 is
+`21b362979d7258789c2bd174d2e16ffb0f7a588392055c432dce97e735f9e6cd`.
+
+The sole failed workflow step was the bidirectional independent QUIC peer
+exchange. Logs show handshake, stream, and initial datagram success; then the
+kernel client closed after queueing `DGRAM-DONE`, before the Go server's
+completion read. The local correction exchanges `SERVER-DONE` and
+`DGRAM-DONE-ACK`, retries the datagram ack, ignores late duplicate ping/ack
+packets, and returns `SERVER-ACK` over the reliable stream. Go peers build
+locally, and the C kernel client compiles with `-Wall -Werror` against the
+pinned UAPI and helper from this run. The QEMU rerun is pending. Keep the
+2K evidence provisional and qualification `none`; the Windows result does not
+close the full 2C provider matrix.
+
+**A4/A6 coordination review (2026-12-16):** SDK candidate
+`controller-migration/a44-contract` at `89695df` uses qualified `{mesh,id}`
+principal/session references and provider grants in HTTP, RPC, and
+effect-capable event contexts. Both controller route authorization and
+provider grant are required. Pins `549db9b` and `cb78be1` remain evidence only;
+the unpublished candidate has no backward-compatibility requirement. Ozmad
+already defines `ResourceLease`, fencing tokens, and a durable lease
+journal/coordinator, but the OS worker boundary does not yet deliver both SDK
+and resource lease identities, propagate exclusive epochs to launch/adoption
+and protected writes, or define A4.4 hot-swap hand-off.
+
+The A6 review retains six separate domains for component releases, device
+updates, portable-app publishers, core generations, trial outcomes, and
+controller capabilities. The `ml-dsa-65-v1` mapping and suite byte are
+explicit; three OzmaOS domains have real cross-domain rejection vectors, while
+controller-capability and six-domain cross-consumer vectors remain open.
+Publisher trust does not transfer to controller capabilities. Enrollment,
+membership, revocation, status, and peer-wire formats remain out of scope.

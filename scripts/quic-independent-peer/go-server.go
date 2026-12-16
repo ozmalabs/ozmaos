@@ -97,11 +97,48 @@ func main() {
 			if string(completion) != "DGRAM-DONE" {
 				log.Fatalf("unexpected datagram completion %q", completion)
 			}
-			if err := stream.Close(); err != nil {
+			if _, err := stream.Write([]byte("SERVER-DONE")); err != nil {
 				log.Fatal(err)
 			}
-			fmt.Println("go_server_datagram=passed")
-			return
+			// Keep the connection alive until the peer confirms that it received
+			// the reliable stream completion. The kernel socket otherwise closes
+			// immediately after queueing DGRAM-DONE, racing this read and turning
+			// a successful client send into a remote application close.
+			for {
+				ackCtx, ackCancel := context.WithTimeout(ctx, retryInterval)
+				ack, ackErr := connection.ReceiveDatagram(ackCtx)
+				ackCancel()
+				if ackErr != nil {
+					if ctx.Err() != nil {
+						log.Fatal(ctx.Err())
+					}
+					continue
+				}
+				if string(ack) == "ACK-DGRAM" {
+					// A retransmitted PONG can yield a duplicate acknowledgement
+					// after the stream completion phase has already begun.
+					continue
+				}
+				if string(ack) == "PING-DGRAM" {
+					// A delayed retry can arrive after the client has received a
+					// PONG and moved to the completion exchange.
+					if err := connection.SendDatagram([]byte("PONG-DGRAM")); err != nil {
+						log.Fatal(err)
+					}
+					continue
+				}
+				if string(ack) != "DGRAM-DONE-ACK" {
+					log.Fatalf("unexpected completion acknowledgement %q", ack)
+				}
+				if _, err := stream.Write([]byte("SERVER-ACK")); err != nil {
+					log.Fatal(err)
+				}
+				if err := stream.Close(); err != nil {
+					log.Fatal(err)
+				}
+				fmt.Println("go_server_datagram=passed")
+				return
+			}
 		default:
 			log.Fatalf("unexpected datagram %q", datagram)
 		}

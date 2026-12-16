@@ -42,6 +42,7 @@ int main(void) {
 	if (deadline < 0) { perror("clock_gettime"); return 8; }
 	deadline += 10000;
 	int datagram_seen = 0;
+	int completion_seen = 0;
 	int acknowledged = 0;
 	for (;;) {
 		long long now = monotonic_milliseconds();
@@ -58,6 +59,18 @@ int main(void) {
 				datagram_seen = 1;
 				if (quic_sendmsg(fd, "ACK-DGRAM", 9, sid, MSG_QUIC_DATAGRAM) != 9) { perror("datagram acknowledgement send"); return 10; }
 			} else {
+				if (n == 10 && memcmp(buf, "SERVER-ACK", 10) == 0) {
+					acknowledged = 1;
+					break;
+				}
+				if (n == 11 && memcmp(buf, "SERVER-DONE", 11) == 0) {
+					completion_seen = 1;
+					if (quic_sendmsg(fd, "DGRAM-DONE-ACK", 14, 0, MSG_QUIC_DATAGRAM) != 14) {
+						perror("completion acknowledgement send");
+						return 12;
+					}
+					continue;
+				}
 				if (n != 11 || memcmp(buf, "DGRAM-ACKED", 11) != 0) {
 					fprintf(stderr, "unexpected stream data n=%zd data=%.*s flags=%u\n", n, (int)n, buf, flags);
 					return 11;
@@ -66,8 +79,6 @@ int main(void) {
 					perror("stream completion acknowledgement");
 					return 12;
 				}
-				acknowledged = 1;
-				break;
 			}
 			continue;
 		}
@@ -75,7 +86,12 @@ int main(void) {
 			perror("datagram receive");
 			return 13;
 		}
-		if (!datagram_seen && quic_sendmsg(fd, "PING-DGRAM", 10, sid, MSG_QUIC_DATAGRAM) != 10) {
+		if (completion_seen) {
+			if (quic_sendmsg(fd, "DGRAM-DONE-ACK", 14, 0, MSG_QUIC_DATAGRAM) != 14) {
+				perror("completion acknowledgement retry send");
+				return 14;
+			}
+		} else if (!datagram_seen && quic_sendmsg(fd, "PING-DGRAM", 10, sid, MSG_QUIC_DATAGRAM) != 10) {
 			perror("datagram retry send");
 			return 14;
 		}
