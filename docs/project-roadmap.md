@@ -5518,6 +5518,35 @@ cross-domain rejection only for the three OS-owned profiles. It does not supply
 the controller-capability vector, cover the other SDK domains, or close joint
 six-domain A6 acceptance.
 
+### A6 controller-capability signed-byte vector (2026-12-16)
+
+SDK candidate `controller-migration/a5-shared-crates` commit `7d96569` adds
+the real signed-byte vector
+`conformance/golden/controller-capability-ml-dsa-65-a6-v1.json` and an SDK
+`DomainTrust` test that reconstructs RFC 8785 manifest bytes plus
+`algorithm-id-v1`, then accepts the signature only in the registered
+`controller-capability` domain. The fixture reuses the controller A4 candidate
+manifest `audio` from SDK `89695df` (source golden SHA-256
+`3a797c028a5155bba6f6e8612d883811be8d23677571954e93db8c7cf93a92d3`); the
+controller-capability signing message SHA-256 is
+`5b8d0105c89aade6652ef4d99f48edf6bd3275afe45f76e3958c9489ddc638fb`.
+
+The identical vector is copied to
+`docs/test-vectors/controller-capability-ml-dsa-65-a6-v1.json` in this OzmaOS
+candidate, SHA-256
+`aceb58b245939c313a6066f1177ccbfb257a3e9c7f9602e90b4fdee634ac37da`.
+Its test reconstructs and checks the signed message, verifies fixture
+integrity at the ML-DSA primitive, then rejects the signature after replacing
+the controller domain with each OS profile domain (portable-app publisher,
+core generation, and trial outcome). OzmaOS deliberately does not implement
+or trust the controller-capability domain: its registry owner is Ozma, and
+controller manifest admission belongs to the Rust controller. The OS test
+does not add a controller key to any publisher or boot trust store. SDK tests
+pass the controller vector and A6 SDK-only cross-domain suite; OzmaOS passes
+the copied-vector rejection test. This is cross-consumer candidate evidence,
+not joint promotion, and component-distribution/device-update interoperability
+or six-domain acceptance remains open.
+
 ### O1 provider-grant verification prototype (2026-12-16)
 
 Added `core/ozmad/src/provider_grant.rs` as an unpublished-contract prototype.
@@ -5736,12 +5765,15 @@ OzmaOS.
 The SDK A6 suite keeps six independent domains: component releases, device
 updates, portable-app publishers, core generations, trial outcomes, and
 controller capabilities. OzmaOS maps `ml-dsa-65-v1` and the suite byte
-explicitly. The OS has real cross-domain rejection vectors for generation,
-trial-outcome, and portable-app publisher signatures; six directed sibling
-domain checks pass. Controller-capability and cross-consumer vectors for all
-six domains remain open. Enrollment, membership, revocation, status, and
-peer-wire formats remain outside this signing review. No publisher trust is
-transferred to controller capabilities.
+explicitly. OS-owned generation, trial-outcome, and portable-app publisher
+signatures have six directed sibling-domain rejection checks. The new
+controller-capability vector is accepted by the SDK domain verifier and
+rejected under the three OS domain prefixes in OzmaOS. OzmaOS intentionally
+does not implement the controller-capability trust domain. Cross-consumer
+signed-byte interoperability for component-distribution and
+device-update-contract remains open. Enrollment, membership, revocation,
+status, and peer-wire formats remain outside this signing review. No publisher
+trust is transferred to controller capabilities.
 
 Ozmad's `ResourceLease`, fencing token, durable lease journal/coordinator, and
 worker channel binding already provide reusable OS-side records. Commit
