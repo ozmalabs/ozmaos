@@ -2,7 +2,7 @@
 //! backend. Synthetic membership and revocation keys are development fixtures;
 //! this does not provide the controller O1 endpoint or production authority.
 
-use crate::broker::{BrokerFault, PeerCredentials};
+use crate::broker::{AuthenticatedPeerCredentials, BrokerFault, PeerCredentials};
 use crate::broker_listener::BrokerListener;
 use crate::capability_control_lifecycle::{
     AuthorizedCapabilityLifecycle, CapabilityLifecycleHandler, VerifiedCapabilityLifecycleContext,
@@ -660,8 +660,10 @@ struct FixtureO1Authorizer {
 impl CapabilityControlAuthorizer for FixtureO1Authorizer {
     type Context = AuthorizedCapabilityLifecycle;
 
-    fn preflight(&mut self, peer: PeerCredentials) -> Result<(), BrokerFault> {
-        if peer == self.expected_peer && self.credential.identity == self.trusted.identity {
+    fn preflight(&mut self, peer: AuthenticatedPeerCredentials) -> Result<(), BrokerFault> {
+        if peer.credentials() == self.expected_peer
+            && self.credential.identity == self.trusted.identity
+        {
             Ok(())
         } else {
             Err(BrokerFault::Denied)
@@ -670,10 +672,10 @@ impl CapabilityControlAuthorizer for FixtureO1Authorizer {
 
     fn authorize(
         &mut self,
-        peer: PeerCredentials,
+        peer: AuthenticatedPeerCredentials,
         request: &CapabilityControlRequest,
     ) -> Result<Self::Context, BrokerFault> {
-        if peer != self.expected_peer
+        if peer.credentials() != self.expected_peer
             || request.payload.dispatch_id != self.dispatch_id
             || !self
                 .allowed
@@ -1072,13 +1074,15 @@ mod tests {
             },
             trusted_prepare: Some(trusted_prepare.clone()),
         };
-        let good_peer = peer();
+        let good_peer = crate::broker::test_authenticated_peer_credentials(peer());
         assert!(authorizer.preflight(good_peer).is_ok());
         assert!(authorizer
-            .preflight(PeerCredentials {
-                pid: good_peer.pid.wrapping_add(1),
-                ..good_peer
-            })
+            .preflight(crate::broker::test_authenticated_peer_credentials(
+                PeerCredentials {
+                    pid: peer().pid.wrapping_add(1),
+                    ..peer()
+                }
+            ))
             .is_err());
         assert!(authorizer
             .authorize(
