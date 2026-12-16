@@ -23,7 +23,6 @@ const MAX_NONCES_PER_KEY: u64 = 1_000_000;
 const KEY_BYTES: usize = 32;
 const KEY_DOMAIN: &[u8] = b"ozmaos.o1-token-wrap-key-id.v1\0";
 const FILE_DOMAIN: &[u8] = b"ozmaos.o1-token-wrap-keyring.v1\0";
-static TEMP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug)]
 pub enum KeyringError {
@@ -175,6 +174,7 @@ impl O1TokenKeyring {
             Err(error) => return Err(KeyringError::Io(error)),
         }
         let _lock = open_lock(&path, owner_uid)?;
+        recover_stale_temps(&path, owner_uid)?;
         if fs::symlink_metadata(&path).is_ok() {
             return Err(KeyringError::AlreadyProvisioned);
         }
@@ -192,6 +192,7 @@ impl O1TokenKeyring {
     fn open(path: PathBuf, owner_uid: u32) -> Result<Self, KeyringError> {
         validate_parent(&path, owner_uid)?;
         let lock = open_lock(&path, owner_uid)?;
+        recover_stale_temps(&path, owner_uid)?;
         let snapshot = read_snapshot(&path, owner_uid)?;
         let mut keys = BTreeMap::new();
         for mut record in snapshot.keys {
@@ -228,6 +229,7 @@ impl O1TokenKeyring {
     fn rotate(path: &Path, owner_uid: u32) -> Result<String, KeyringError> {
         validate_parent(path, owner_uid)?;
         let _lock = open_lock(path, owner_uid)?;
+        recover_stale_temps(path, owner_uid)?;
         let mut snapshot = read_snapshot(path, owner_uid)?;
         if snapshot.keys.len() >= MAX_KEYS {
             return Err(KeyringError::Full);
@@ -415,19 +417,8 @@ fn write_snapshot(
         return Err(KeyringError::Full);
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let seq = TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let temporary = parent.join(format!(
-        ".o1-token-keyring-{}-{seq}.tmp",
-        std::process::id()
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options
-        .mode(0o600)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    let (temporary, mut file) = create_temp(path, owner_uid)?;
     let result = (|| -> io::Result<()> {
-        let mut file = options.open(&temporary)?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
@@ -446,6 +437,100 @@ fn write_snapshot(
         return Err(KeyringError::Io(error));
     }
     validate_file(&open_read(path)?, owner_uid)?;
+    Ok(())
+}
+
+fn create_temp(path: &Path, owner_uid: u32) -> Result<(PathBuf, File), KeyringError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("keyring"))
+        .to_string_lossy();
+    for _ in 0..8 {
+        let mut suffix = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut suffix).map_err(|_| KeyringError::KeyUnavailable)?;
+        let temporary = parent.join(format!(".o1-token-keyring-{name}-{}.tmp", hex(&suffix)));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        match options.open(&temporary) {
+            Ok(file) => {
+                if let Err(error) = validate_file(&file, owner_uid) {
+                    drop(file);
+                    let _ = fs::remove_file(&temporary);
+                    return Err(error);
+                }
+                return Ok((temporary, file));
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(KeyringError::Io(error)),
+        }
+    }
+    Err(KeyringError::Io(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate a unique O1 keyring temporary file",
+    )))
+}
+
+/// Recover interrupted snapshot writes under the keyring's exclusive lock.
+/// A crash during initial hard-link publication can leave the target and its
+/// temporary name pointing to the same inode; removing the private temporary
+/// link restores the required single-link target. Randomized temporary names
+/// avoid stale PID/sequence collisions, and this target-specific prefix lets
+/// open remove interrupted rename temporaries safely.
+fn recover_stale_temps(path: &Path, owner_uid: u32) -> Result<(), KeyringError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("keyring"))
+        .to_string_lossy();
+    let prefix = format!(".o1-token-keyring-{name}-");
+    let target = match fs::symlink_metadata(path) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(KeyringError::Io(error)),
+    };
+    let mut removed_any = false;
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        let entry_name = entry.file_name();
+        let entry_name = entry_name.to_string_lossy();
+        if !entry_name.starts_with(&prefix) || !entry_name.ends_with(".tmp") {
+            continue;
+        }
+        let metadata = fs::symlink_metadata(entry.path())?;
+        #[cfg(unix)]
+        if !metadata.is_file() || metadata.uid() != owner_uid || metadata.mode() & 0o077 != 0 {
+            return Err(KeyringError::Unsafe);
+        }
+        #[cfg(not(unix))]
+        if !metadata.is_file() {
+            return Err(KeyringError::Unsafe);
+        }
+        if let Some(target) = &target {
+            #[cfg(unix)]
+            let is_published_link =
+                metadata.dev() == target.dev() && metadata.ino() == target.ino();
+            #[cfg(not(unix))]
+            let is_published_link = false;
+            if is_published_link && metadata.nlink() != 2 {
+                return Err(KeyringError::Unsafe);
+            }
+        }
+        fs::remove_file(entry.path())?;
+        removed_any = true;
+    }
+    if removed_any {
+        File::open(parent)?.sync_all()?;
+    }
+    match open_read(path) {
+        Ok(file) => validate_file(&file, owner_uid)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(KeyringError::Io(error)),
+    }
     Ok(())
 }
 
@@ -598,6 +683,55 @@ mod tests {
         ));
         O1TokenKeyring::provision(path.clone(), unsafe { libc::geteuid() }).unwrap();
         assert!(path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn open_recovers_crash_between_keyring_link_and_temp_unlink() {
+        let (dir, path) = temp_key_path();
+        let owner_uid = unsafe { libc::geteuid() };
+        let key_id = O1TokenKeyring::provision(path.clone(), owner_uid).unwrap();
+        let prefix = format!(
+            ".o1-token-keyring-{}-",
+            path.file_name().unwrap().to_string_lossy()
+        );
+        let stale_temp = dir.join(format!("{prefix}deadbeef.tmp"));
+        fs::hard_link(&path, &stale_temp).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().nlink(), 2);
+
+        let opened = O1TokenKeyring::open(path.clone(), owner_uid).unwrap();
+        assert_eq!(opened.active_key_id(), key_id);
+        assert!(!stale_temp.exists());
+        assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
+        drop(opened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn randomized_temp_names_ignore_stale_pid_sequence_names() {
+        let (dir, path) = temp_key_path();
+        let stale_temp = dir.join(format!(".o1-token-keyring-{}-0.tmp", std::process::id()));
+        fs::write(&stale_temp, b"stale temporary file from an earlier version").unwrap();
+
+        let owner_uid = unsafe { libc::geteuid() };
+        O1TokenKeyring::provision(path.clone(), owner_uid).unwrap();
+        assert!(stale_temp.exists());
+        let opened = O1TokenKeyring::open(path.clone(), owner_uid).unwrap();
+        let original_key_id = opened.active_key_id().to_owned();
+        drop(opened);
+        let interrupted_rotation_temp = dir.join(format!(
+            ".o1-token-keyring-{}-deadbeef.tmp",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        fs::write(&interrupted_rotation_temp, b"interrupted rotation snapshot").unwrap();
+        fs::set_permissions(
+            &interrupted_rotation_temp,
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let rotated_key_id = O1TokenKeyring::rotate(&path, owner_uid).unwrap();
+        assert_ne!(rotated_key_id, original_key_id);
+        assert!(!interrupted_rotation_temp.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 
