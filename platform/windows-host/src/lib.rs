@@ -177,6 +177,13 @@ const WRITE_ACCESS_MASK: u32 = 0x4000_0000
     | 0x0004_0000
     | 0x0008_0000;
 
+#[cfg(test)]
+fn log_settings_acl_rejection(detail: impl std::fmt::Display) {
+    if std::env::var_os("OZMAOS_WINDOWS_ACL_DIAGNOSTICS").is_some() {
+        eprintln!("settings ACL rejection detail: {detail}");
+    }
+}
+
 fn is_non_destructive_child_create(write_mask: u32, is_directory: bool) -> bool {
     is_directory && write_mask == FILE_ADD_SUBDIRECTORY
 }
@@ -1749,6 +1756,16 @@ fn validate_windows_object_security(
             !metadata.is_file()
         }
     {
+        #[cfg(test)]
+        log_settings_acl_rejection(format!(
+            "metadata mismatch path={} symlink={} reparse={:#x} directory_expected={} is_dir={} is_file={}",
+            path.display(),
+            metadata.file_type().is_symlink(),
+            metadata.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
+            is_directory,
+            metadata.is_dir(),
+            metadata.is_file()
+        ));
         return Err(PrivateSettingsBackendError::Denied);
     }
     let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -1770,9 +1787,29 @@ fn validate_windows_object_security(
     };
     let _descriptor = SecurityDescriptorAllocation(descriptor);
     if status != 0 || descriptor.is_null() || owner.is_null() || dacl.is_null() {
+        #[cfg(test)]
+        log_settings_acl_rejection(format!(
+            "GetNamedSecurityInfo path={} status={} descriptor_null={} owner_null={} dacl_null={}",
+            path.display(),
+            status,
+            descriptor.is_null(),
+            owner.is_null(),
+            dacl.is_null()
+        ));
         return Err(PrivateSettingsBackendError::Denied);
     }
-    validate_settings_security_descriptor(owner, dacl, descriptor, service_sid, is_directory)
+    let result =
+        validate_settings_security_descriptor(owner, dacl, descriptor, service_sid, is_directory);
+    #[cfg(test)]
+    if result.is_err() {
+        log_settings_acl_rejection(format!(
+            "descriptor rejected path={} owner={:02x?} service={:02x?}",
+            path.display(),
+            copy_security_sid(owner).ok(),
+            service_sid
+        ));
+    }
+    result
 }
 
 fn validate_settings_security_descriptor(
@@ -1786,10 +1823,16 @@ fn validate_settings_security_descriptor(
         || unsafe { IsValidSid(owner) } == 0
         || unsafe { IsValidAcl(dacl) } == 0
     {
+        #[cfg(test)]
+        log_settings_acl_rejection("invalid descriptor, owner SID, or DACL".to_owned());
         return Err(PrivateSettingsBackendError::Denied);
     }
     let owner_sid = copy_security_sid(owner)?;
     if !trusted_settings_owner(&owner_sid, service_sid) {
+        #[cfg(test)]
+        log_settings_acl_rejection(format!(
+            "untrusted owner owner={owner_sid:02x?} service={service_sid:02x?}"
+        ));
         return Err(PrivateSettingsBackendError::Denied);
     }
 
@@ -1808,11 +1851,18 @@ fn validate_settings_security_descriptor(
     } == 0
         || information.AceCount > MAX_ACL_ACE_COUNT
     {
+        #[cfg(test)]
+        log_settings_acl_rejection(format!(
+            "invalid ACL information count={} max={MAX_ACL_ACE_COUNT}",
+            information.AceCount
+        ));
         return Err(PrivateSettingsBackendError::Denied);
     }
     for index in 0..information.AceCount {
         let mut raw_ace = null_mut();
         if unsafe { GetAce(dacl, index, &mut raw_ace) } == 0 || raw_ace.is_null() {
+            #[cfg(test)]
+            log_settings_acl_rejection(format!("GetAce failed index={index}"));
             return Err(PrivateSettingsBackendError::Denied);
         }
         let header = unsafe { &*raw_ace.cast::<windows_sys::Win32::Security::ACE_HEADER>() };
@@ -1827,6 +1877,10 @@ fn validate_settings_security_descriptor(
                 let sid_offset = std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
                 let ace_size = usize::from(header.AceSize);
                 if ace_size < sid_offset + 8 {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "short allowed ACE index={index} size={ace_size} sid_offset={sid_offset}"
+                    ));
                     return Err(PrivateSettingsBackendError::Denied);
                 }
                 let ace = unsafe { &*raw_ace.cast::<ACCESS_ALLOWED_ACE>() };
@@ -1847,10 +1901,19 @@ fn validate_settings_security_descriptor(
                     .checked_add(sid_subauthority_count.saturating_mul(size_of::<u32>()))
                     .ok_or(PrivateSettingsBackendError::Denied)?;
                 if sid_size > ace_size - sid_offset || unsafe { IsValidSid(sid) } == 0 {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "invalid SID in ACE index={index} sid_size={sid_size} ace_size={ace_size}"
+                    ));
                     return Err(PrivateSettingsBackendError::Denied);
                 }
                 let sid = copy_security_sid(sid)?;
                 if !trusted_settings_owner(&sid, service_sid) && sid != owner_sid {
+                    #[cfg(test)]
+                    log_settings_acl_rejection(format!(
+                        "untrusted write ACE index={index} mask={:#010x} sid={sid:02x?} owner={owner_sid:02x?} service={service_sid:02x?}",
+                        ace.Mask
+                    ));
                     return Err(PrivateSettingsBackendError::Denied);
                 }
             }
@@ -1858,7 +1921,14 @@ fn validate_settings_security_descriptor(
             // this validator does not interpret; reject them conservatively.
             // Deny, audit, and mandatory-label ACEs cannot grant write access.
             1 | 2 | 3 | 6 | 7 | 8 | 10 | 12 | 13 | 14 | 15 | 16 | 17 => {}
-            _ => return Err(PrivateSettingsBackendError::Denied),
+            _ => {
+                #[cfg(test)]
+                log_settings_acl_rejection(format!(
+                    "unknown ACE type={} index={index}",
+                    header.AceType
+                ));
+                return Err(PrivateSettingsBackendError::Denied);
+            }
         }
     }
     Ok(())
