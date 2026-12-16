@@ -413,7 +413,7 @@ struct ReadinessHandler {
     expected_gid: u32,
     expected_cgroup_leaf: String,
     closed: Arc<AtomicBool>,
-    result_tx: mpsc::Sender<(u32, bool, bool, ReadinessEvidence)>,
+    result_tx: mpsc::Sender<(u32, bool, bool, ReadinessEvidence, bool)>,
 }
 
 impl CapabilityWorkerChannelHandler for ReadinessHandler {
@@ -460,16 +460,19 @@ impl CapabilityWorkerChannelHandler for ReadinessHandler {
             self.debug_directory.join("server-stage"),
             "readiness_receive",
         );
-        let result = capability_worker_channel::receive_and_record_readiness(
+        let result = capability_worker_channel::receive_and_ack_readiness(
             stream,
             Duration::from_secs(5),
-            &registry,
-            session,
-            self.expected_revision,
-            &self.request_id,
-            &mut control,
+            capability_worker_channel::ReadinessAcknowledgementContext {
+                registry: &registry,
+                session,
+                expected_desired_revision: self.expected_revision,
+                request_id: &self.request_id,
+                control: &mut control,
+            },
+            |acknowledgement| !acknowledgement.replayed,
         );
-        let (peer, evidence, mutation) = match result {
+        let (peer, evidence, mutation, dropped_ack) = match result {
             Ok(value) => value,
             Err(error) => {
                 let _ = fs::write(
@@ -506,7 +509,13 @@ impl CapabilityWorkerChannelHandler for ReadinessHandler {
         drop(control);
         if self
             .result_tx
-            .send((peer.pid, mutation.replayed, status_is_valid, evidence))
+            .send((
+                peer.pid,
+                mutation.replayed,
+                status_is_valid,
+                evidence,
+                dropped_ack,
+            ))
             .is_err()
         {
             return;
@@ -572,6 +581,34 @@ fn worker_entrypoint_inner() -> io::Result<()> {
     evidence["ozma_resource_fencing_epoch"] = binding["resource_fencing_epoch"].clone();
     worker_stage("readiness_write");
     write_frame(&mut stream, &evidence).map_err(|error| stage_error("readiness_write", error))?;
+    worker_stage("readiness_ack_read");
+    stream.set_read_timeout(Some(Duration::from_millis(300)))?;
+    let request_id = std::env::var("P2_WORKER_READINESS_REQUEST_ID")
+        .map_err(|_| invalid("readiness request ID env"))?;
+    let acknowledgement = match read_frame(&mut stream) {
+        Ok(value) => value,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            worker_stage("readiness_retry_write");
+            write_frame(&mut stream, &evidence)
+                .map_err(|error| stage_error("readiness_retry_write", error))?;
+            read_frame(&mut stream)
+                .map_err(|error| stage_error("readiness_retry_ack_read", error))?
+        }
+        Err(error) => return Err(stage_error("readiness_ack_read", error)),
+    };
+    stream.set_read_timeout(None)?;
+    if acknowledgement["schema_version"] != 1
+        || acknowledgement["request_id"] != request_id
+        || acknowledgement["replayed"] != true
+    {
+        return Err(invalid("readiness retry acknowledgement mismatch"));
+    }
+    worker_stage("readiness_ack_replayed");
     let status = fs::read_to_string("/proc/self/status")?;
     let no_new_privs = status_field(&status, "NoNewPrivs:")?
         .parse::<u64>()
@@ -1035,7 +1072,9 @@ mod tests {
                     resource_id: "pty".into(),
                     lease_id: "sdk-lease-1".into(),
                     scope_kind: SdkLeaseScopeKind::Session,
-                    scope: qualified_ref("session-1"),
+                    scope: crate::capability_dispatch::SdkLeaseScope::Qualified(qualified_ref(
+                        "session-1",
+                    )),
                 }],
             },
             workload: MeshWorkloadSubmit {
@@ -1240,6 +1279,10 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
                     (
                         "P2_WORKER_DEBUG_DIR".into(),
                         debug_directory.to_string_lossy().into_owned(),
+                    ),
+                    (
+                        "P2_WORKER_READINESS_REQUEST_ID".into(),
+                        fixture_request(&fixture, "readiness"),
                     ),
                 ]
                 .into(),
@@ -1716,7 +1759,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
             ))
         })?;
     let control = CapabilityWorkerControl::open(&dispatch_path).map_err(io::Error::other)?;
-    if ready.0 == 0 || !ready.2 {
+    if ready.0 == 0 || !ready.2 || !ready.1 || !ready.4 {
         return Err(invalid("worker peer identity/privilege report mismatch"));
     }
     let leaf = cgroup_leaf(workload_id.as_str());
@@ -1769,6 +1812,7 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         return Err(invalid("reopened readiness observation mismatch"));
     }
     eprintln!("p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0");
+    eprintln!("p2-cgroup-readiness-ack=first-reply-dropped,exact-retry-replayed=true");
 
     // Same-owner adoption after a real Ozmad restart remains unsupported.
     // O1 Reconcile reports that recovery is required without attempting a

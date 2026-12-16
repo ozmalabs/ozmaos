@@ -98,6 +98,7 @@ if [[ "$P2_ENABLED" -eq 1 ]]; then
     'p2-cgroup-o1-prepare=trusted-intent,committed,spawned=0'
     'p2-cgroup-start=one-owner,one-effect,populated-1'
     'p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0'
+    'p2-cgroup-readiness-ack=first-reply-dropped,exact-retry-replayed=true'
     'p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=capabilities,prepare,start,observe,reconcile,revoke,stop,cancel'
     'p2-cgroup-o1-receipts=auth-before-receipt,pending-durable,reopen-unresolved,changed-typed-request-conflict,reply-dropped,reopened-exact-response-replay,outer-receipt-replays=1,inner-workload-start-effects=1,owners=1'
     'p2-cgroup-o1-reconcile=recovery-required,readmission-unsupported,replacement-starts=0'
@@ -164,6 +165,7 @@ if p2_enabled:
         'p2-cgroup-o1-prepare=trusted-intent,committed,spawned=0',
         'p2-cgroup-start=one-owner,one-effect,populated-1',
         'p2-cgroup-readiness=authenticated,interrupted-reply-replayed,observe=running,uid-drop=nnp:1,caps:0',
+        'p2-cgroup-readiness-ack=first-reply-dropped,exact-retry-replayed=true',
         'p2-cgroup-o1-transport=unix-pair,serve-one-with-receipts,peer-bound-synthetic,allowlist=capabilities,prepare,start,observe,reconcile,revoke,stop,cancel',
         'p2-cgroup-o1-receipts=auth-before-receipt,pending-durable,reopen-unresolved,changed-typed-request-conflict,reply-dropped,reopened-exact-response-replay,outer-receipt-replays=1,inner-workload-start-effects=1,owners=1',
         'p2-cgroup-o1-reconcile=recovery-required,readmission-unsupported,replacement-starts=0',
@@ -200,6 +202,7 @@ if p2_enabled:
         'cgroup_populated_during_run': True,
         'worker_readiness_authenticated': True,
         'interrupted_readiness_replayed': True,
+        'worker_readiness_ack_retry': 'first_reply_dropped_exact_retry_replayed',
         'readmit_after_restart': 'unsupported',
         'replacement_after_readmit_attempt': False,
         'fences': 1,
