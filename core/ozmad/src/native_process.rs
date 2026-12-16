@@ -26,7 +26,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const JOURNAL_FORMAT: u32 = 1;
+// Unpublished development journal. Format 2 adds process identity and trusted
+// dispatch/fencing binding; no v1 compatibility path is required.
+const JOURNAL_FORMAT: u32 = 2;
 const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
 const MAX_REGISTERED_ARGS: usize = 256;
 const MAX_ARGUMENT_BYTES: usize = 4096;
@@ -41,6 +43,32 @@ pub struct RegisteredArtifact {
     executable: PathBuf,
     arguments: Vec<String>,
     environment: BTreeMap<String, String>,
+}
+
+/// Trusted lifecycle binding required before a cgroup process can be held as
+/// an adoption candidate. This must come from authorized O1 context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdoptionBinding {
+    pub dispatch_id: String,
+    pub generation: u64,
+    pub fencing_epoch: u64,
+}
+
+impl AdoptionBinding {
+    fn validate(&self) -> Result<(), WorkloadError> {
+        let valid_id = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        };
+        if !valid_id(&self.dispatch_id) || self.generation == 0 || self.fencing_epoch == 0 {
+            return Err(WorkloadError::Invalid("adoption binding"));
+        }
+        Ok(())
+    }
 }
 
 impl RegisteredArtifact {
@@ -153,6 +181,18 @@ struct JournalRecord {
     artifact_digest: String,
     state: JournalState,
     pid: Option<u32>,
+    identity: Option<AdoptionIdentity>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdoptionIdentity {
+    boot_id: String,
+    pid_start_time: u64,
+    workload_uid: u32,
+    workload_gid: u32,
+    cgroup_leaf: String,
+    binding: Option<AdoptionBinding>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -176,11 +216,19 @@ struct CgroupLaunchConfig {
 
 pub struct NativeProcessBackend {
     journal_path: PathBuf,
+    // Held for the backend lifetime so a second supervisor cannot inspect,
+    // adopt, or control the same cgroup while this owner is alive.
+    _owner_lock: File,
     registry: ArtifactRegistry,
     records: BTreeMap<WorkloadId, JournalRecord>,
     active: BTreeMap<WorkloadId, ActiveChild>,
     pending_launches: BTreeMap<WorkloadId, LaunchSecret>,
+    pending_adoption_bindings: BTreeMap<WorkloadId, AdoptionBinding>,
     recovered_uncertain: BTreeSet<WorkloadId>,
+    // A fully identity-checked process can be held by pidfd while recovery
+    // waits for the separate worker reconnect/adoption proof. Holding it does
+    // not grant a worker session or permit effects.
+    held_recovery: BTreeMap<WorkloadId, File>,
     stop_grace: Duration,
     cgroup: Option<CgroupLaunchConfig>,
     #[cfg(test)]
@@ -188,6 +236,48 @@ pub struct NativeProcessBackend {
 }
 
 impl NativeProcessBackend {
+    /// Bind the next launch to trusted dispatch generation and fencing state.
+    /// Adoption remains disabled unless this is durably recorded before start.
+    pub fn bind_adoption_context(
+        &mut self,
+        id: &WorkloadId,
+        binding: AdoptionBinding,
+    ) -> Result<(), WorkloadError> {
+        binding.validate()?;
+        if self.active.contains_key(id)
+            || self
+                .records
+                .get(id)
+                .is_some_and(|record| record.pid.is_some())
+            || self.pending_adoption_bindings.contains_key(id)
+        {
+            return Err(WorkloadError::Backend(
+                "adoption binding conflicts with workload state".into(),
+            ));
+        }
+        self.pending_adoption_bindings.insert(id.clone(), binding);
+        Ok(())
+    }
+
+    /// Compare the persisted launch binding with current trusted dispatch
+    /// state. A match is necessary for recovery but does not authenticate the
+    /// worker or activate its session; the caller must still require a fresh
+    /// reconnect proof and durable adoption receipt.
+    pub fn recovery_binding_matches(
+        &self,
+        id: &WorkloadId,
+        current: &AdoptionBinding,
+    ) -> Result<bool, WorkloadError> {
+        current.validate()?;
+        Ok(self.held_recovery.contains_key(id)
+            && self
+                .records
+                .get(id)
+                .and_then(|record| record.identity.as_ref())
+                .and_then(|identity| identity.binding.as_ref())
+                == Some(current))
+    }
+
     pub fn open(
         journal_path: impl Into<PathBuf>,
         registry: ArtifactRegistry,
@@ -208,6 +298,7 @@ impl NativeProcessBackend {
         stop_grace: Duration,
     ) -> Result<Self, WorkloadError> {
         let journal_path = journal_path.into();
+        let owner_lock = open_owner_lock(&journal_path)?;
         let mut records = match open_journal(&journal_path) {
             Ok(file) => {
                 let metadata = file.metadata()?;
@@ -255,11 +346,14 @@ impl NativeProcessBackend {
             .collect();
         Ok(Self {
             journal_path,
+            _owner_lock: owner_lock,
             registry,
             records,
             active: BTreeMap::new(),
             pending_launches: BTreeMap::new(),
+            pending_adoption_bindings: BTreeMap::new(),
             recovered_uncertain,
+            held_recovery: BTreeMap::new(),
             stop_grace,
             cgroup: None,
             #[cfg(test)]
@@ -291,6 +385,12 @@ impl NativeProcessBackend {
             .map(|id| id.as_str().to_owned())
             .collect();
         for id in stale {
+            let workload_id =
+                WorkloadId::parse(id.clone()).map_err(|_| WorkloadError::CorruptState)?;
+            if let Some(pidfd) = backend.validate_recovery_candidate(&workload_id)? {
+                backend.held_recovery.insert(workload_id, pidfd);
+                continue;
+            }
             backend
                 .cgroup
                 .as_ref()
@@ -299,6 +399,100 @@ impl NativeProcessBackend {
                 .cleanup_stale(&cgroup_leaf(&id), Duration::from_secs(5))?;
         }
         Ok(backend)
+    }
+
+    fn validate_recovery_candidate(&self, id: &WorkloadId) -> Result<Option<File>, WorkloadError> {
+        let Some(record) = self.records.get(id) else {
+            return Ok(None);
+        };
+        let (Some(pid), Some(identity), Some(config)) =
+            (record.pid, record.identity.as_ref(), self.cgroup.as_ref())
+        else {
+            return Ok(None);
+        };
+        if identity.boot_id != current_boot_id()? {
+            return Ok(None);
+        }
+        let Some(binding) = identity.binding.as_ref() else {
+            return Ok(None);
+        };
+        binding.validate()?;
+        let cgroup = match config.manager.open_existing(&identity.cgroup_leaf) {
+            Ok(cgroup) => cgroup,
+            Err(_) => return Ok(None),
+        };
+        let members = cgroup.process_ids()?;
+        if !members.contains(&pid) || process_start_time(pid)? != identity.pid_start_time {
+            return Ok(None);
+        }
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let process_metadata = match fs::metadata(&proc_dir) {
+            Ok(metadata) => metadata,
+            Err(_) => return Ok(None),
+        };
+        let status = fs::read_to_string(proc_dir.join("status"))?;
+        let uid = status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Uid:")
+                    .and_then(|v| v.split_whitespace().next())
+            })
+            .and_then(|value| value.parse::<u32>().ok());
+        let gid = status
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Gid:")
+                    .and_then(|v| v.split_whitespace().next())
+            })
+            .and_then(|value| value.parse::<u32>().ok());
+        if uid != Some(identity.workload_uid)
+            || gid != Some(identity.workload_gid)
+            || process_metadata.uid() != identity.workload_uid
+        {
+            return Ok(None);
+        }
+        let artifact = self.registry.get(&record.artifact_digest)?;
+        let mut executable = match File::open(proc_dir.join("exe")) {
+            Ok(file) => file,
+            Err(_) => return Ok(None),
+        };
+        let mut hasher = Sha256::new();
+        let mut buffer = [0; 32 * 1024];
+        loop {
+            let read = executable.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        if format!("{:x}", hasher.finalize()) != artifact.digest {
+            return Ok(None);
+        }
+        // pidfd pins this exact kernel process across subsequent PID reuse.
+        // SAFETY: pidfd_open has no pointer parameters; successful result is
+        // immediately wrapped as an owned descriptor.
+        let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+        if raw_fd < 0 {
+            return Ok(None);
+        }
+        let pidfd = unsafe { File::from_raw_fd(raw_fd) };
+        // PID may have exited and been reused between the initial /proc
+        // reads and pidfd_open. Revalidate through the pinned numeric PID and
+        // kernel cgroup membership before retaining this candidate.
+        if process_start_time(pid)? != identity.pid_start_time
+            || !cgroup.process_ids()?.contains(&pid)
+        {
+            return Ok(None);
+        }
+        let mut poll = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, 0) } != 0 || poll.revents != 0 {
+            return Ok(None);
+        }
+        Ok(Some(pidfd))
     }
 
     /// Confirm that `pid` is the still-running direct child retained for this
@@ -374,6 +568,7 @@ impl NativeProcessBackend {
                 artifact_digest: digest,
                 state: JournalState::Launching,
                 pid: None,
+                identity: None,
             },
         )?;
 
@@ -391,6 +586,7 @@ impl NativeProcessBackend {
                             artifact_digest: artifact.digest,
                             state: JournalState::StartFailed,
                             pid: None,
+                            identity: None,
                         },
                     )?;
                     return Err(error.into());
@@ -445,6 +641,7 @@ impl NativeProcessBackend {
                         artifact_digest: artifact.digest,
                         state: JournalState::StartFailed,
                         pid: None,
+                        identity: None,
                     },
                 )?;
                 return Err(WorkloadError::Backend(format!(
@@ -462,12 +659,26 @@ impl NativeProcessBackend {
                 cgroup,
             },
         );
+        let identity = if let Some(config) = self.cgroup.as_mut() {
+            let workload_identity = config.uid_allocator.allocate(desired.id.as_str())?;
+            Some(AdoptionIdentity {
+                boot_id: current_boot_id()?,
+                pid_start_time: process_start_time(pid)?,
+                workload_uid: workload_identity.uid,
+                workload_gid: workload_identity.gid,
+                cgroup_leaf: cgroup_leaf(desired.id.as_str()),
+                binding: self.pending_adoption_bindings.get(&desired.id).cloned(),
+            })
+        } else {
+            None
+        };
         let record = JournalRecord {
             workload_id: desired.id.as_str().to_owned(),
             revision: desired.revision,
             artifact_digest: artifact.digest.clone(),
             state: JournalState::Running,
             pid: Some(pid),
+            identity,
         };
         if let Err(error) = self.write_record(&desired.id, record) {
             // We still own this Child handle, so terminate only its group while
@@ -483,6 +694,7 @@ impl NativeProcessBackend {
                         artifact_digest: artifact.digest,
                         state: JournalState::Exited,
                         pid: None,
+                        identity: None,
                     },
                 );
             } else {
@@ -532,6 +744,10 @@ impl NativeProcessBackend {
                 .ok_or(WorkloadError::CorruptState)?,
             state: JournalState::Stopping,
             pid: Some(pid as u32),
+            identity: self
+                .records
+                .get(id)
+                .and_then(|record| record.identity.clone()),
         };
         // Failure to update the journal must not make us discard the live
         // Child handle without attempting a safe stop. The older durable
@@ -619,6 +835,35 @@ impl NativeProcessBackend {
         record.state = JournalState::Uncertain;
         self.write_record(id, record)
     }
+}
+
+fn open_owner_lock(journal_path: &Path) -> Result<File, WorkloadError> {
+    validate_journal_parent(journal_path)?;
+    let mut lock_path = journal_path.as_os_str().to_os_string();
+    lock_path.push(".owner-lock");
+    let lock_path = PathBuf::from(lock_path);
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    let file = options.open(lock_path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o077 != 0
+    {
+        return Err(WorkloadError::CorruptState);
+    }
+    // SAFETY: flock operates on the live descriptor owned by `file`.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(WorkloadError::Backend(
+            "another native workload owner holds the journal lock".into(),
+        ));
+    }
+    Ok(file)
 }
 
 impl WorkloadBackend for NativeProcessBackend {
@@ -893,6 +1138,7 @@ impl WorkloadBackend for NativeProcessBackend {
                             artifact_digest: digest,
                             state: JournalState::Stopped,
                             pid: None,
+                            identity: None,
                         },
                     )?;
                 }
@@ -1208,6 +1454,38 @@ fn valid_digest(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn current_boot_id() -> Result<String, WorkloadError> {
+    let value = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let value = value.trim();
+    if value.len() != 36
+        || !value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+    {
+        return Err(WorkloadError::CorruptState);
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+fn process_start_time(pid: u32) -> Result<u64, WorkloadError> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let after_comm = stat
+        .rfind(')')
+        .and_then(|end| stat.get(end + 1..))
+        .ok_or(WorkloadError::CorruptState)?;
+    // /proc/PID/stat field 22 (starttime), counting the state field after
+    // the closing comm parenthesis as field 3.
+    after_comm
+        .split_whitespace()
+        .nth(19)
+        .and_then(|value| value.parse().ok())
+        .ok_or(WorkloadError::CorruptState)
+}
+
 fn valid_env_key(key: &str) -> bool {
     !key.is_empty()
         && key.bytes().enumerate().all(|(i, byte)| {
@@ -1229,6 +1507,32 @@ fn validate_record(record: &JournalRecord) -> Result<(), WorkloadError> {
         | JournalState::Exited => record.pid.is_none(),
     };
     if !pid_valid || record.pid == Some(0) {
+        return Err(WorkloadError::CorruptState);
+    }
+    if let Some(identity) = &record.identity {
+        if record.pid.is_none()
+            || identity.pid_start_time == 0
+            || identity.workload_uid < 10_000
+            || identity.workload_gid < 10_000
+            || identity.cgroup_leaf != cgroup_leaf(&record.workload_id)
+        {
+            return Err(WorkloadError::CorruptState);
+        }
+        validate_boot_id(&identity.boot_id)?;
+    }
+    Ok(())
+}
+
+fn validate_boot_id(value: &str) -> Result<(), WorkloadError> {
+    if value.len() != 36
+        || !value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+    {
         return Err(WorkloadError::CorruptState);
     }
     Ok(())

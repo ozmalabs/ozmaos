@@ -437,3 +437,24 @@ fixture. Same-owner adoption after an actual Ozmad restart remains unsupported;
 the fixture reconciles without replacement, then revokes and fences. Production
 issuer/bootstrap, provider-effect grants, production O1 installation and
 qualification remain open (`qualification=none`).
+
+### Same-owner recovery identity foundation (2026-12-16)
+
+The native workload journal is now greenfield format 2 and records the
+launch-time boot ID, process start time, assigned workload UID/GID, cgroup
+leaf, and optional trusted dispatch/generation/fencing binding. A lifetime
+single-writer lock prevents two backend instances from controlling the same
+journal. Cgroup recovery can open an existing private leaf without cleanup;
+when all persisted identity checks match, it pins the exact process with a
+pidfd and holds it while recovery remains unresolved. PID start time and
+cgroup membership are checked again after `pidfd_open` to close the PID-reuse
+race. Exact artifact bytes and workload UID/GID are also checked.
+
+This is only the process identity and hold seam. It does not restore a
+`CapabilityWorkerSession`, authenticate worker reconnect, compare the current
+resource lease/fencing epoch from a production trusted resolver, or create a
+durable adoption receipt. A held process remains `recovery_required`; O1
+effects remain denied. The existing reconnect issuer cannot currently derive
+a distinct reconnect credential from trusted persisted state, so no candidate
+is promoted to an active worker. The P2 adoption gate and actual Ozmad process
+restart fixture remain open. Journal format 1 has no compatibility path.

@@ -6475,3 +6475,21 @@ hardware/firmware authority or physical durability gates. Runtime inputs are
 ML-DSA-65 only because the OS is undeployed; historical Ed25519 evidence does
 not create a compatibility requirement. See `signed-update-metadata` in the
 work ledger.
+ 
+### Native worker recovery identity foundation (2026-12-16)
+
+NativeProcessBackend's unpublished journal is now format 2. It records the
+boot ID, process start time, workload UID/GID, cgroup leaf, and optional
+trusted dispatch/generation/fencing binding. A backend lifetime lock
+serializes owners. Cgroup recovery can inspect an existing private leaf and
+retain an exact identity-checked process by pidfd instead of killing it
+immediately. It rechecks process start time and cgroup membership after
+pidfd_open, and verifies the executable digest and workload credentials.
+
+This is an observed/held recovery candidate only. It remains recovery-required
+and cannot serve worker evidence or effects until current trusted lease/fence
+state is re-resolved, the worker proves a fresh reconnect credential distinct
+from its one-shot launch handle, and an adoption receipt is committed. The
+current launch registry does not supply that reconnect protocol. Therefore no
+actual process-restart adoption or joined P2 pass is claimed. No journal
+compatibility path is required for this unpublished candidate.
