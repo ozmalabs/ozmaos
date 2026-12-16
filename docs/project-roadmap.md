@@ -6959,8 +6959,9 @@ hidden behind `test`/`qemu-smoke` cfg gates. This exposes the existing
 operation handler as a production composition surface; it does not install an
 authorized effect path. Production `main` still installs deny-all O1
 authorization and handling. Worker-channel peer checks, reconnect proof, and
-native-process recovery-candidate inspection are production-visible on
-Linux/macOS; native-process ownership transfer, the
+native-process recovery-candidate inspection and trusted existing-lease
+readmission proof are production-visible on Linux/macOS; native-process
+ownership transfer, the
 `CapabilityWorkerControl` adoption operation, and reconnect owner remain
 QEMU-gated. Authenticated worker adoption across a real Supervisor restart is
 still open. No

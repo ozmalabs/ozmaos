@@ -818,8 +818,8 @@ pub struct MeshWorkloadService<'a> {
 /// Unforgeable-in-crate result of revalidating a persisted resource lease
 /// against current membership, revocation, workload and dispatch bindings.
 #[derive(Clone)]
-#[cfg(any(test, feature = "qemu-smoke"))]
-#[allow(dead_code)] // Consumed by the QEMU development reconnect owner.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)] // Consumed by the authenticated O1 reconnect owner.
 pub struct ResourceLeaseReadmissionProof {
     pub(crate) binding: crate::capability_launch::CapabilityLaunchBinding,
     pub(crate) lease: ResourceLease,
@@ -855,8 +855,8 @@ impl MeshWorkloadService<'_> {
     /// can become an active native backend owner. The current lease authority
     /// must still be present and active; this method never renews or replaces
     /// an expired/fenced lease.
-    #[cfg(any(test, feature = "qemu-smoke"))]
-    #[allow(dead_code)] // Used by the QEMU development reconnect owner.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[allow(dead_code)] // Used by the authenticated O1 reconnect owner.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn readmit_existing_worker(
         &mut self,
