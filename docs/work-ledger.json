@@ -3242,7 +3242,7 @@
       "stage": 2,
       "owner": "ozmaos-controller-coordination",
       "status": "in_progress",
-      "evidence": "none",
+      "evidence": "none\n\n2026-12-16 O1 trusted dispatch authorization composition: new capability_control_authority module requires authenticated UID/GID-to-controller policy, exact validated durable dispatch resolution, and a separately configured Ozmad control-grant verifier. A4 provider_grant is not accepted. Reopened/recovery-required dispatch denies all lifecycle operations except Reconcile before token verification; receipt scope is stable across lifecycle revisions and excludes bearer tokens. Three focused tests pass; cargo check -p ozmad --lib passes. This is an owner-loop seam only: no concrete authority verifier/trusted time, production resolver over mutable dispatch owner state, receipt journal installation, effect handler, or main composition.",
       "prerequisites": [
         "local-broker-authority",
         "a6-portable-app-publisher-signing"

@@ -5855,3 +5855,23 @@ fixture SHA-256 remains
 `545bde19801149c67da641cdcbe1d743b6b202d5fd2308f2228e8dc6e6c1dfbc`.
 Qualification remains `none`; the run still uses synthetic authority and
 does not establish production O1 or joined controller P2.
+
+### O1 trusted dispatch authorization composition (2026-12-16)
+
+Added `capability_control_authority.rs` as the owner-loop authorization
+composition seam. It requires three independent inputs for each request:
+root-owned local peer policy, an exact validated dispatch snapshot resolved
+from trusted state, and an Ozmad control-grant verifier selected by trusted
+provider configuration. A4 `provider_grant` is not accepted. Recovery-required
+dispatches deny lifecycle operations except explicit reconcile, and receipt
+scope derives from authenticated controller/peer, dispatch, manifest and
+configured authority without including bearer tokens or mutable lifecycle
+revision. Three focused tests cover the dual/triple gate, recovery denial,
+dispatch and peer mismatch. `cargo check -p ozmad --lib` and the focused test
+selector pass.
+
+This does not supply the concrete trusted-time/revision control-grant issuer
+or verifier, production dispatch resolver over the owner’s mutable store,
+receipt-journal installation, handler effect implementation, or `main`
+composition. `DenyAllO1ControlGrantVerifier` is available to keep incomplete
+assemblies fail-closed. O1 and joined P2 remain open.

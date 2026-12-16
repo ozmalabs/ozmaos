@@ -63,6 +63,24 @@ pub struct ControllerPeerContext {
 }
 
 impl ControllerPeerPolicy {
+    #[cfg(test)]
+    pub(crate) fn test_policy() -> Self {
+        Self::from_policy_file(PolicyFile {
+            format: 1,
+            bindings: vec![PolicyBinding {
+                uid: 41001,
+                gid: 41001,
+                controller_id: "controller-east".into(),
+                operations: BTreeSet::from([
+                    CapabilityControlOperation::Capabilities,
+                    CapabilityControlOperation::Reconcile,
+                    CapabilityControlOperation::Start,
+                ]),
+            }],
+        })
+        .expect("valid test policy")
+    }
+
     pub fn load_root_owned(path: &Path) -> io::Result<Self> {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
