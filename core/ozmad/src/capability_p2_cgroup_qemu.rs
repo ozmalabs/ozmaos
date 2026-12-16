@@ -554,14 +554,7 @@ fn worker_entrypoint_inner() -> io::Result<()> {
     let mut evidence: serde_json::Value =
         serde_json::from_str(&evidence).map_err(|_| invalid("readiness JSON"))?;
     let binding = &response["binding"];
-    for key in [
-        "dispatch_id",
-        "workload_id",
-        "generation",
-        "sdk_lease_id",
-        "sdk_lease_scope_kind",
-        "sdk_lease_scope",
-    ] {
+    for key in ["dispatch_id", "workload_id", "generation", "sdk_leases"] {
         evidence[key] = binding[key].clone();
     }
     evidence["ozma_resource_lease_id"] = binding["resource_lease_id"].clone();
@@ -1025,11 +1018,12 @@ mod tests {
                 principal: qualified_ref("user-1"),
                 instance: qualified_ref("instance-1"),
                 session: qualified_ref("session-1"),
-                sdk_lease: SdkServiceDispatchLease {
+                sdk_leases: vec![SdkServiceDispatchLease {
+                    resource_id: "pty".into(),
                     lease_id: "sdk-lease-1".into(),
                     scope_kind: SdkLeaseScopeKind::Session,
                     scope: qualified_ref("session-1"),
-                },
+                }],
             },
             workload: MeshWorkloadSubmit {
                 selected_node_id: "node-local".into(),
@@ -1201,12 +1195,15 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
         workload_id: workload_id.as_str().to_owned(),
         desired_revision: 1,
         generation,
-        sdk_lease_id: sdk_lease_id.clone(),
-        sdk_lease_scope_kind: SdkLeaseScopeKind::Session,
-        sdk_lease_scope: serde_json::from_value::<QualifiedRef>(
-            fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
-        )
-        .map_err(io::Error::other)?,
+        sdk_leases: vec![SdkServiceDispatchLease {
+            resource_id: "pty".into(),
+            lease_id: sdk_lease_id.clone(),
+            scope_kind: SdkLeaseScopeKind::Session,
+            scope: serde_json::from_value::<QualifiedRef>(
+                fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
+            )
+            .map_err(io::Error::other)?,
+        }],
         ozma_resource_lease_id: "pending-resource-lease".into(),
         ozma_resource_fencing_epoch: 1,
         outcome: ReadinessOutcome::Ready,
@@ -1353,14 +1350,15 @@ pub fn run(workloads_root: &Path, probe_executable: &Path) -> io::Result<()> {
             .map_err(io::Error::other)?,
         session: serde_json::from_value::<QualifiedRef>(fixture["identity"]["session"].clone())
             .map_err(io::Error::other)?,
-        sdk_lease: SdkServiceDispatchLease {
+        sdk_leases: vec![SdkServiceDispatchLease {
+            resource_id: "pty".into(),
             lease_id: sdk_lease_id.clone(),
             scope_kind: SdkLeaseScopeKind::Session,
             scope: serde_json::from_value::<QualifiedRef>(
                 fixture["identity"]["serviceDispatchLease"]["scope"].clone(),
             )
             .map_err(io::Error::other)?,
-        },
+        }],
     };
     let o1_allowlist = fixture_o1_allowlist(&fixture);
     let o1_receipt_path = directory.join("o1-endpoint-receipts.json");

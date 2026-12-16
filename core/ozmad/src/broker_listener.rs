@@ -690,12 +690,15 @@ mod tests {
             dispatch_id: "listener-dispatch".into(),
             generation: 1,
             workload_id: "worker-1".into(),
-            sdk_lease_id: "sdk-lease-1".into(),
-            sdk_lease_scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
-            sdk_lease_scope: crate::capability_dispatch::QualifiedRef {
-                mesh: "mesh-a".into(),
-                id: "session-1".into(),
-            },
+            sdk_leases: vec![crate::capability_dispatch::SdkServiceDispatchLease {
+                resource_id: "pty".into(),
+                lease_id: "sdk-lease-1".into(),
+                scope_kind: crate::capability_dispatch::SdkLeaseScopeKind::Session,
+                scope: crate::capability_dispatch::QualifiedRef {
+                    mesh: "mesh-a".into(),
+                    id: "session-1".into(),
+                },
+            }],
             resource_lease_id: "resource-lease-1".into(),
             resource_fencing_epoch: 1,
         };

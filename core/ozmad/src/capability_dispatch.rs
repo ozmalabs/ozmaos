@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_ID_BYTES: usize = 128;
-const DISPATCH_STORE_VERSION: u32 = 4;
+const DISPATCH_STORE_VERSION: u32 = 5;
 const MAX_DISPATCH_STORE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DISPATCH_RECORDS: usize = 4096;
 const MAX_DISPATCH_RECEIPTS: usize = 8192;
@@ -50,6 +50,8 @@ pub enum SdkLeaseScopeKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SdkServiceDispatchLease {
+    /// Resource identifier from the SDK service-dispatch template.
+    pub resource_id: String,
     pub lease_id: String,
     pub scope_kind: SdkLeaseScopeKind,
     pub scope: QualifiedRef,
@@ -57,6 +59,7 @@ pub struct SdkServiceDispatchLease {
 
 impl SdkServiceDispatchLease {
     fn validate(&self) -> Result<(), DispatchRecordError> {
+        validate_component(&self.resource_id, "SDK lease resource id")?;
         validate_component(&self.lease_id, "SDK lease id")?;
         self.scope.validate()
     }
@@ -74,7 +77,10 @@ pub struct CapabilityDispatchRecord {
     pub principal: QualifiedRef,
     pub instance: QualifiedRef,
     pub session: QualifiedRef,
-    pub sdk_lease: SdkServiceDispatchLease,
+    /// Identity/scope evidence for each SDK service-dispatch resource lease.
+    /// Kind-specific A4 grants are resolved and delivered by a separate
+    /// provider path; this list does not itself confer resource access.
+    pub sdk_leases: Vec<SdkServiceDispatchLease>,
     pub ozma_workload_id: String,
     pub ozma_resource_lease_id: String,
     /// Fencing epoch from the exact Ozma ResourceLease, kept separate from
@@ -84,7 +90,7 @@ pub struct CapabilityDispatchRecord {
 
 impl CapabilityDispatchRecord {
     pub fn validate(&self) -> Result<(), DispatchRecordError> {
-        if self.schema_version != 3 {
+        if self.schema_version != 4 {
             return Err(DispatchRecordError::UnsupportedVersion);
         }
         validate_component(&self.dispatch_id, "dispatch id")?;
@@ -94,14 +100,23 @@ impl CapabilityDispatchRecord {
         self.principal.validate()?;
         self.instance.validate()?;
         self.session.validate()?;
-        self.sdk_lease.validate()?;
-        let expected_scope = match self.sdk_lease.scope_kind {
-            SdkLeaseScopeKind::Principal => &self.principal,
-            SdkLeaseScopeKind::Session => &self.session,
-            SdkLeaseScopeKind::Instance => &self.instance,
-        };
-        if &self.sdk_lease.scope != expected_scope {
-            return Err(DispatchRecordError::Invalid("SDK lease scope binding"));
+        if self.sdk_leases.is_empty() || self.sdk_leases.len() > 256 {
+            return Err(DispatchRecordError::Invalid("SDK lease bindings"));
+        }
+        let mut resources = BTreeSet::new();
+        for lease in &self.sdk_leases {
+            lease.validate()?;
+            if !resources.insert(&lease.resource_id) {
+                return Err(DispatchRecordError::Invalid("duplicate SDK lease resource"));
+            }
+            let expected_scope = match lease.scope_kind {
+                SdkLeaseScopeKind::Principal => &self.principal,
+                SdkLeaseScopeKind::Session => &self.session,
+                SdkLeaseScopeKind::Instance => &self.instance,
+            };
+            if &lease.scope != expected_scope {
+                return Err(DispatchRecordError::Invalid("SDK lease scope binding"));
+            }
         }
         WorkloadId::parse(self.ozma_workload_id.clone())
             .map_err(|_| DispatchRecordError::Invalid("Ozma workload id"))?;
@@ -271,9 +286,7 @@ pub struct ReadinessEvidence {
     pub workload_id: String,
     pub desired_revision: u64,
     pub generation: u64,
-    pub sdk_lease_id: String,
-    pub sdk_lease_scope_kind: SdkLeaseScopeKind,
-    pub sdk_lease_scope: QualifiedRef,
+    pub sdk_leases: Vec<SdkServiceDispatchLease>,
     pub ozma_resource_lease_id: String,
     pub ozma_resource_fencing_epoch: u64,
     pub outcome: ReadinessOutcome,
@@ -1335,9 +1348,7 @@ fn readiness_matches(
 ) -> bool {
     evidence.dispatch_id == record.dispatch_id
         && evidence.workload_id == record.ozma_workload_id
-        && evidence.sdk_lease_id == record.sdk_lease.lease_id
-        && evidence.sdk_lease_scope_kind == record.sdk_lease.scope_kind
-        && evidence.sdk_lease_scope == record.sdk_lease.scope
+        && evidence.sdk_leases == record.sdk_leases
         && evidence.ozma_resource_lease_id == record.ozma_resource_lease_id
         && evidence.ozma_resource_fencing_epoch == record.ozma_resource_fencing_epoch
         && evidence.desired_revision == desired_revision
@@ -1451,7 +1462,7 @@ mod tests {
 
     fn record() -> CapabilityDispatchRecord {
         CapabilityDispatchRecord {
-            schema_version: 3,
+            schema_version: 4,
             controller_id: "controller-test".into(),
             dispatch_id: "dispatch-1".into(),
             manifest_digest: "a".repeat(64),
@@ -1468,14 +1479,26 @@ mod tests {
                 mesh: "mesh-a".into(),
                 id: "session-1".into(),
             },
-            sdk_lease: SdkServiceDispatchLease {
-                lease_id: "sdk-lease-1".into(),
-                scope_kind: SdkLeaseScopeKind::Session,
-                scope: QualifiedRef {
-                    mesh: "mesh-a".into(),
-                    id: "session-1".into(),
+            sdk_leases: vec![
+                SdkServiceDispatchLease {
+                    resource_id: "pty".into(),
+                    lease_id: "sdk-lease-1".into(),
+                    scope_kind: SdkLeaseScopeKind::Session,
+                    scope: QualifiedRef {
+                        mesh: "mesh-a".into(),
+                        id: "session-1".into(),
+                    },
                 },
-            },
+                SdkServiceDispatchLease {
+                    resource_id: "host-keys".into(),
+                    lease_id: "sdk-lease-2".into(),
+                    scope_kind: SdkLeaseScopeKind::Principal,
+                    scope: QualifiedRef {
+                        mesh: "mesh-a".into(),
+                        id: "user-1".into(),
+                    },
+                },
+            ],
             ozma_workload_id: "workload-1".into(),
             ozma_resource_lease_id: "resource-lease-9".into(),
             ozma_resource_fencing_epoch: 12,
@@ -1498,14 +1521,14 @@ mod tests {
         later.dispatch_id = "dispatch-z".into();
         later.ozma_workload_id = "workload-z".into();
         later.ozma_resource_lease_id = "resource-lease-z".into();
-        later.sdk_lease.lease_id = "sdk-lease-z".into();
+        later.sdk_leases[0].lease_id = "sdk-lease-z".into();
         store.prepare("prepare-z", later).unwrap();
 
         let mut earlier = record();
         earlier.dispatch_id = "dispatch-a".into();
         earlier.ozma_workload_id = "workload-a".into();
         earlier.ozma_resource_lease_id = "resource-lease-a".into();
-        earlier.sdk_lease.lease_id = "sdk-lease-a".into();
+        earlier.sdk_leases[0].lease_id = "sdk-lease-a".into();
         store.prepare("prepare-a", earlier).unwrap();
         store
             .record_start_intent("start-a", "dispatch-a", 12)
@@ -1537,12 +1560,26 @@ mod tests {
             workload_id: "workload-1".into(),
             desired_revision: 3,
             generation: 7,
-            sdk_lease_id: "sdk-lease-1".into(),
-            sdk_lease_scope_kind: SdkLeaseScopeKind::Session,
-            sdk_lease_scope: QualifiedRef {
-                mesh: "mesh-a".into(),
-                id: "session-1".into(),
-            },
+            sdk_leases: vec![
+                SdkServiceDispatchLease {
+                    resource_id: "pty".into(),
+                    lease_id: "sdk-lease-1".into(),
+                    scope_kind: SdkLeaseScopeKind::Session,
+                    scope: QualifiedRef {
+                        mesh: "mesh-a".into(),
+                        id: "session-1".into(),
+                    },
+                },
+                SdkServiceDispatchLease {
+                    resource_id: "host-keys".into(),
+                    lease_id: "sdk-lease-2".into(),
+                    scope_kind: SdkLeaseScopeKind::Principal,
+                    scope: QualifiedRef {
+                        mesh: "mesh-a".into(),
+                        id: "user-1".into(),
+                    },
+                },
+            ],
             ozma_resource_lease_id: "resource-lease-9".into(),
             ozma_resource_fencing_epoch: 12,
             outcome,
@@ -1554,20 +1591,24 @@ mod tests {
         let record = record();
         record.validate().unwrap();
         let value = serde_json::to_value(&record).unwrap();
-        assert_eq!(value["sdk_lease"]["lease_id"], "sdk-lease-1");
+        assert_eq!(value["sdk_leases"][0]["resource_id"], "pty");
+        assert_eq!(value["sdk_leases"][0]["lease_id"], "sdk-lease-1");
         assert_eq!(value["ozma_resource_lease_id"], "resource-lease-9");
         assert_ne!(
-            value["sdk_lease"]["lease_id"],
+            value["sdk_leases"][0]["lease_id"],
             value["ozma_resource_lease_id"]
         );
         let readiness = serde_json::to_value(ready_evidence(ReadinessOutcome::Ready)).unwrap();
-        assert_eq!(readiness["sdk_lease_id"], "sdk-lease-1");
-        assert_eq!(readiness["sdk_lease_scope_kind"], "session");
-        assert_eq!(readiness["sdk_lease_scope"]["mesh"], "mesh-a");
+        assert_eq!(readiness["sdk_leases"][0]["resource_id"], "pty");
+        assert_eq!(readiness["sdk_leases"][0]["lease_id"], "sdk-lease-1");
+        assert_eq!(readiness["sdk_leases"][0]["scope_kind"], "session");
+        assert_eq!(readiness["sdk_leases"][0]["scope"]["mesh"], "mesh-a");
+        assert_eq!(readiness["sdk_leases"][1]["resource_id"], "host-keys");
+        assert_eq!(readiness["sdk_leases"][1]["scope_kind"], "principal");
         assert_eq!(readiness["ozma_resource_lease_id"], "resource-lease-9");
         assert_eq!(readiness["ozma_resource_fencing_epoch"], 12);
         assert_ne!(
-            readiness["sdk_lease_id"],
+            readiness["sdk_leases"][0]["lease_id"],
             readiness["ozma_resource_lease_id"]
         );
         assert_eq!(value["principal"]["mesh"], "mesh-a");
@@ -1591,14 +1632,14 @@ mod tests {
         );
 
         let mut scope = record();
-        scope.sdk_lease.scope.id = "session@mesh-a".into();
+        scope.sdk_leases[0].scope.id = "session@mesh-a".into();
         assert_eq!(
             scope.validate(),
             Err(DispatchRecordError::Invalid("qualified id"))
         );
 
         let mut misbound = record();
-        misbound.sdk_lease.scope_kind = SdkLeaseScopeKind::Principal;
+        misbound.sdk_leases[0].scope_kind = SdkLeaseScopeKind::Principal;
         assert_eq!(
             misbound.validate(),
             Err(DispatchRecordError::Invalid("SDK lease scope binding"))
@@ -1606,16 +1647,40 @@ mod tests {
     }
 
     #[test]
+    fn validates_each_resource_lease_binding_and_rejects_duplicate_resources() {
+        let mut mismatched_scope = record();
+        mismatched_scope.sdk_leases[1].scope.mesh = "mesh-b".into();
+        assert_eq!(
+            mismatched_scope.validate(),
+            Err(DispatchRecordError::Invalid("SDK lease scope binding"))
+        );
+
+        let mut duplicate_resource = record();
+        duplicate_resource.sdk_leases[1].resource_id = "pty".into();
+        assert_eq!(
+            duplicate_resource.validate(),
+            Err(DispatchRecordError::Invalid("duplicate SDK lease resource"))
+        );
+
+        let mut empty = record();
+        empty.sdk_leases.clear();
+        assert_eq!(
+            empty.validate(),
+            Err(DispatchRecordError::Invalid("SDK lease bindings"))
+        );
+    }
+
+    #[test]
     fn rejects_unknown_versions_and_unknown_fields() {
         let mut newer = record();
-        newer.schema_version = 4;
+        newer.schema_version = 5;
         assert_eq!(
             newer.validate(),
             Err(DispatchRecordError::UnsupportedVersion)
         );
 
         let mut value = serde_json::to_value(record()).unwrap();
-        value["sdk_lease"]["flattened_identity"] = serde_json::json!("wrong");
+        value["sdk_leases"][0]["flattened_identity"] = serde_json::json!("wrong");
         assert!(serde_json::from_value::<CapabilityDispatchRecord>(value).is_err());
     }
 
@@ -1670,7 +1735,7 @@ mod tests {
         let mut another_session = record();
         another_session.dispatch_id = "dispatch-session-2".into();
         another_session.session.id = "session-2".into();
-        another_session.sdk_lease.scope.id = "session-2".into();
+        another_session.sdk_leases[0].scope.id = "session-2".into();
         let session_reply = store.prepare("same-request", another_session).unwrap();
         assert!(!session_reply.replayed);
 
@@ -1679,7 +1744,8 @@ mod tests {
         another_mesh.principal.mesh = "mesh-b".into();
         another_mesh.instance.mesh = "mesh-b".into();
         another_mesh.session.mesh = "mesh-b".into();
-        another_mesh.sdk_lease.scope.mesh = "mesh-b".into();
+        another_mesh.sdk_leases[0].scope.mesh = "mesh-b".into();
+        another_mesh.sdk_leases[1].scope.mesh = "mesh-b".into();
         let mesh_reply = store.prepare("same-request", another_mesh).unwrap();
         assert!(!mesh_reply.replayed);
         assert_eq!(store.revision(), 3);

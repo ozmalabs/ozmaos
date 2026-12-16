@@ -5798,3 +5798,25 @@ exist as primitives, but `main` does not compose them, load the dispatch store
 or controller policy, or supply trusted provider time/revision. No production
 effect path should be enabled until these inputs and the joined controller
 adapter lifecycle prove the dual authorization gate.
+
+### A4 multi-resource worker lease identity binding (2026-12-16)
+
+The dispatch record now stores a bounded, nonempty `sdk_leases` vector with a
+resource ID, SDK lease ID, scope kind and qualified scope for each resource.
+Validation rejects duplicate resource IDs and scope mismatches against the
+dispatch principal, session or instance. Dispatch-store envelope version is 5
+and the record schema version is 4. Ozma's one resource lease ID/fencing epoch
+remain separate. The authenticated worker launch binding carries the full
+vector, handshake schema is version 3, and readiness must echo the exact vector
+along with the OS resource lease/fence fields. Focused dispatch validation,
+launch validation and authenticated worker-channel tests pass with multiple
+SDK resources.
+
+This increment transports SDK lease identity and scope evidence only. It does
+not resolve or deliver the A4 `register.leases` kind-specific grant fields
+(`path`, `handle`, `address`, `egress`, etc.); there is still no trusted
+manifest resource set, grant resolver, per-kind provider adapter, or proof that
+each manifest resource is covered exactly once. The shared P2 fixture remains
+a single-resource development vector. No legacy record/handshake fallback is
+provided because these contracts are unpublished. Hot-swap lease transfer and
+restart adoption remain open.
