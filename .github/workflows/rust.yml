@@ -168,10 +168,11 @@ jobs:
         shell: pwsh
         run: |
           $since = (Get-Date).AddMinutes(-30)
-          $events = Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7000,7009,7011,7023,7024,7031,7034,7036; StartTime = $since } -ErrorAction SilentlyContinue |
+          $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 7000,7009,7011,7023,7024,7031,7034,7036; StartTime = $since } -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -match 'OzmaScm' } |
-            Select-Object TimeCreated, Id, LevelDisplayName, ProviderName, Message
-          $events | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 "${{ runner.temp }}/ozmaos-windows-scm-events.json"
+            Select-Object TimeCreated, Id, LevelDisplayName, ProviderName, Message)
+          $eventJson = if ($events.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject $events -Depth 4 }
+          Set-Content -Encoding utf8 -Path "${{ runner.temp }}/ozmaos-windows-scm-events.json" -Value $eventJson
       - name: Probe private WindowStation/Desktop cleanup (diagnostic)
         if: ${{ always() && matrix.os == 'windows-latest' && github.event_name == 'workflow_dispatch' && inputs.run_private_window_objects_diagnostic }}
         continue-on-error: true
